@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -805,6 +806,99 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
     }
   }
 }
+
+// Gate and up stored apart on mapped expert pages (qwen4exp_wide: two layers of 32 experts, top 4, whose gate, up
+// and down planes each pass the driver's 2 MiB mapping granularity, layer 0's up in Q4_0 beside a Q8_0 gate): at every
+// split, with prompt passes staged or read in place, verification rounds gathered or not, and residency moved at
+// quiescence, the tokens of full residency, greedy and sampled.  Off the mapped path (expert_direct=0) those layers
+// keep every expert on the device, the CPU path's kernels taking only stacked gate|up.
+void test_mapped_separate(const std::string& dir, bool fused) {
+  const std::string path = dir + "/qwen4exp_wide.gguf";
+  const std::string base = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + ",expert_profile=0";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  auto load = [&](Engine& e, const std::string& options) {
+    EngineOptions opt;
+    opt.backend = "cuda";
+    opt.backend_options = base + options;
+    opt.prefill_chunk = 32;
+    opt.max_ctx = 128;
+    load_or_throw(e, path, opt, "qwen4exp_wide" + options);
+  };
+  auto estimate = [&](Engine& e, const std::string& options) {
+    const std::string all = base + options;
+    flyx_open_options oo{};
+    oo.options = all.c_str();
+    flyx_load_estimate est{};
+    require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
+            "estimate_load (" + options + ")");
+    return est;
+  };
+  auto weights = [](Engine& e) {
+    flyx_memory_info info{};
+    require(e.api()->memory(e.bmodel(), &info) == 0, "memory()");
+    return info.weights;
+  };
+  const auto greedy = make_text_req(prompt, 24, false), sampled = make_text_req(prompt, 24, true);
+  std::vector<int32_t> want, want_sampled;
+  uint64_t full_weights = 0;
+  {
+    Engine full;
+    load(full, "");
+    want = fresh_generate(full, greedy);
+    want_sampled = fresh_generate(full, sampled);
+    full_weights = weights(full);
+    const auto est = estimate(full, "");
+    check(est.experts_per_layer == 32 && !est.cpu_experts,
+          "the estimate counts the separately stored experts (" + std::to_string(est.experts_per_layer) + " a layer)");
+  }
+  // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
+  // 4 MiB); at 16 and 24 they come to about as much.
+  for (const auto& [split, smaller] : std::vector<std::pair<std::string, bool>>{
+           {",gpu_experts=0", true}, {",gpu_experts=8", true}, {",gpu_experts=16,expert_prefill_min=2", false},
+           {",gpu_experts=24,expert_gather=0", false}, {",gpu_experts=4,expert_overlap=0", true}}) {
+    Engine e;
+    load(e, split);
+    const auto est = estimate(e, split);
+    check(est.experts_per_layer == 32 && !est.cpu_experts, "mapped pages, not the CPU path (" + split + ")");
+    if (smaller) check(weights(e) < full_weights, "cold experts leave the device (" + split + ")");
+    check(fresh_generate(e, greedy) == want, "full residency's greedy tokens (" + split + ")");
+    check(fresh_generate(e, sampled) == want_sampled, "full residency's sampled tokens (" + split + ")");
+    // Given-draft chain and tree rounds of 3 to 15 rows, accepted and rejected, against this engine's plain rounds
+    // (check_rounds prefills its prompt in one call: one prefill chunk of it).
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  {  // residency moved at quiescence: every count, full residency's tokens; a count and back, the bytes exactly.  At
+     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), its Q4_0 up none.
+    Engine e;
+    load(e, ",gpu_experts=16");
+    const auto* api = e.api();
+    require(api->set_expert_residency, "the CUDA backend moves mapped residency (set_expert_residency)");
+    const uint64_t at_load = weights(e);
+    int from = 16;
+    for (int n : {0, 32, 8, 16}) {
+      const uint64_t before = weights(e);
+      flyx_residency_cost cost{};
+      const int rc = api->set_expert_residency(e.bmodel(), n, &cost);
+      const int64_t moved = int64_t(weights(e)) - int64_t(before);
+      check(rc == 0 && cost.pages > 0 && uint64_t(std::llabs(moved)) == cost.bytes && (n > from) == (moved > 0),
+            "from " + std::to_string(from) + " to " + std::to_string(n) + " resident: rc " + std::to_string(rc) + ", " +
+                std::to_string(cost.pages) + " pages, the device bytes moved by " + std::to_string(moved));
+      check(fresh_generate(e, greedy) == want, std::to_string(n) + " of 32 resident: full residency's tokens");
+      from = n;
+    }
+    check(weights(e) == at_load, "a count and back returns the load's device bytes exactly");
+  }
+  {  // off the mapped path: every expert of these layers stays on the device, full residency's tokens and bytes
+    Engine e;
+    const std::string cpu = ",gpu_experts=8,expert_direct=0";
+    load(e, cpu);
+    const auto est = estimate(e, cpu);
+    check(!est.cpu_experts && est.experts_per_layer == 0, "expert_direct=0 leaves no cold expert to the CPU");
+    check(weights(e) == full_weights, "expert_direct=0 keeps every separately stored expert on the device");
+    check(fresh_generate(e, greedy) == want, "expert_direct=0: full residency's tokens");
+  }
+}
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -835,6 +929,7 @@ int main(int argc, char** argv) {
     if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", ",moe_mmq=0");
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);
+    if (backend == "cuda") test_mapped_separate(dir, fused);
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "%s\n", ex.what());
     return 1;

@@ -44,8 +44,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   OffloadPlan plan;
   plan.experts.resize(size_t(d.n_weights));
   std::vector<char> draft(size_t(d.n_blocks), 0);
-  // MoE blocks whose gate and up projections are stored apart: never offloaded (the expert planes stack gate|up).
-  std::vector<char> separate(size_t(d.n_blocks), 0);
   std::map<int, int> partner;
   auto link = [&](int a, int b) {
     auto [it, inserted] = partner.emplace(a, b);
@@ -60,6 +58,19 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     if (!t.data || t.ndim != int(shape.size()) || !std::equal(shape.begin(), shape.end(), t.shape))
       throw std::runtime_error("MoE projection dimensions do not match block");
   };
+  // A layer's expert projections: stacked gate|up and down, or gate, up and down stored apart (the GPU's kernels take
+  // either, the CPU path's only the stacked form).  The first names the layer (OffloadPlan::groups, the histograms).
+  auto projections = [](const flyx_moe_block& f) {
+    return f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
+  };
+  auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
+  // No other layer shares any of the layer's weights (a looped program revisits all of them together).
+  auto own = [&](const flyx_moe_block& f) {
+    const auto ws = projections(f);
+    return std::all_of(ws.begin(), ws.end() - 1, [&](int w) { return w != f.down && partner[w] == f.down; }) &&
+           partner[f.down] == first(f);
+  };
+  const bool mapped = o.expert_direct && expert_pages_supported();
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if (o.gpu_layers != INT_MAX && b.kind == FLYX_BLOCK_MTP) {
@@ -67,22 +78,17 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;
-    if (f.separate_gate_up) {
-      separate[size_t(i)] = 1;
-      for (int w : {f.gate, f.up, f.down}) {
-        if (plan.experts.at(size_t(w))) continue;
-        plan.experts[size_t(w)] = 1;
-        plan.resident_expert_bytes =
-            size_add(plan.resident_expert_bytes, expert_layout(weight(w), o.packed_blocks).bytes());
-      }
-      continue;
-    }
     if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.n_experts > kMoeRouteMaxExperts ||
         f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK))
       throw std::runtime_error("invalid MoE dimensions");
     dimensions(f.router, {f.n_experts, f.hidden});
     check_linear_payload(weight(f.router));
-    dimensions(f.gate_up, {f.n_experts, 2 * f.inter, f.hidden});
+    if (f.separate_gate_up) {
+      dimensions(f.gate, {f.n_experts, f.inter, f.hidden});
+      dimensions(f.up, {f.n_experts, f.inter, f.hidden});
+    } else {
+      dimensions(f.gate_up, {f.n_experts, 2 * f.inter, f.hidden});
+    }
     dimensions(f.down, {f.n_experts, f.hidden, f.inter});
     if (f.router_bias >= 0) {
       dimensions(f.router_bias, {f.n_experts});
@@ -92,40 +98,46 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         int64_t(f.hidden) * f.top_k > INT_MAX)
       throw std::runtime_error("MoE routed row exceeds CUDA row dimensions");
 
-    link(f.gate_up, f.down);
-    link(f.down, f.gate_up);
+    for (int w : projections(f))
+      if (w != f.down) link(w, f.down);
+    link(f.down, first(f));
   }
   plan.hot.assign(size_t(d.n_weights), o.gpu_experts);
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.gate_up != f.down && partner[f.gate_up] == f.down && partner[f.down] == f.gate_up &&
-        seen.insert(f.gate_up).second && o.gpu_experts < f.n_experts)
+    if (f.separate_gate_up && !mapped) {
+      // Off the mapped path every expert stays on the device: the CPU path computes only stacked gate|up.
+      if (o.gpu_experts < f.n_experts && seen.insert(f.gate).second) ++plan.separate_resident;
+      for (int w : projections(f)) plan.hot[w] = f.n_experts;
+      continue;
+    }
+    if (own(f) && seen.insert(first(f)).second && o.gpu_experts < f.n_experts)
       groups[{f.n_experts, f.top_k}].push_back(&f);
   }
   // Mapped experts: mapped_cold_split.  The CPU path pays a hand-off for every visit with a cold expert: below one
   // expected cold selection a visit it consolidates them into as few layers as that allows, and keeps every layer's
   // full opportunity for local promotion as the expected number reaches one.
-  const bool mapped = o.expert_direct && expert_pages_supported();
   for (auto& [shape, group] : groups) {
     const auto [experts, routed] = shape;
     const int cold = experts - o.gpu_experts;
     // Evict the larger projections first so the redistribution never adds resident weight bytes.
     auto bytes = [&](const flyx_moe_block* f) {
-      return size_add(expert_layout(weight(f->gate_up), o.packed_blocks).bytes(),
-                      expert_layout(weight(f->down), o.packed_blocks).bytes());
+      size_t sum = 0;
+      for (int w : projections(*f)) sum = size_add(sum, expert_layout(weight(w), o.packed_blocks).bytes());
+      return sum;
     };
     std::stable_sort(group.begin(), group.end(), [&](auto* a, auto* b) { return bytes(a) > bytes(b); });
     if (mapped) {
       auto& kept = plan.groups.emplace_back();
       kept.experts = experts;
       kept.routed = routed;
-      for (const auto* f : group) kept.layers.emplace_back(f->gate_up, f->down);
+      for (const auto* f : group) kept.layers.emplace_back(first(*f), f->down);
       const auto split = mapped_cold_split(experts, routed, group.size(), o.gpu_experts);
       for (size_t i = 0; i < group.size(); ++i)
-        plan.hot[group[i]->gate_up] = plan.hot[group[i]->down] = experts - split[i];
+        for (int w : projections(*group[i])) plan.hot[w] = experts - split[i];
       continue;
     }
     if (expects_cold_route(experts, cold, routed)) continue;
@@ -138,19 +150,21 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     }
   }
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (plan.hot[f.gate_up] < f.n_experts) {
-      if (o.expert_direct && expert_pages_supported())
+    if (plan.hot[first(f)] < f.n_experts) {
+      if (mapped)
         plan.direct = true;
       else
         plan.cold.include(f.hidden, f.inter, f.top_k);
     }
-    for (int w : {f.gate_up, f.down}) {
+    const auto ws = projections(f);
+    for (size_t k = 0; k < ws.size(); ++k) {
+      const int w = ws[k];
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
           expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
         const auto projection = expert_layout(weight(w), o.packed_blocks);
-        auto& slot = plan.prefill_slots[w == f.down];
+        auto& slot = plan.prefill_slots[size_t(prompt_slot(f.separate_gate_up, w == f.down ? 2 : int(k)))];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
         const size_t gran = vmm_granularity();
         auto rounded = [gran](size_t n) { return size_add(n, gran - 1) / gran * gran; };
@@ -195,9 +209,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     std::set<std::pair<int, int>> pairs;
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
     for (int i = 0; i < d.n_blocks; ++i) {
-      if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
       const auto& f = d.blocks[i].moe;
-      if (plan.hot[f.gate_up] < f.n_experts && pairs.emplace(f.gate_up, f.down).second) {
+      if (plan.hot[first(f)] < f.n_experts && pairs.emplace(first(f), f.down).second) {
         const size_t n = f.n_experts;
         plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
         plan.pageable_bytes =
@@ -207,7 +221,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   }
   std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || d.blocks[i].moe.separate_gate_up) continue;
     const auto& f = d.blocks[i].moe;
     if (plan.direct || !o.keep_expert_archive || !o.expert_adapt || !plan.hot[f.gate_up] ||
         plan.hot[f.gate_up] >= f.n_experts || f.gate_up == f.down || partner[f.gate_up] != f.down ||
@@ -226,9 +240,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
 }
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options) {
   auto plan = make_plan(desc, options);
-  // Cold experts on the CPU: expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
+  // Cold experts on the CPU, or layers of separately stored gate and up kept whole: expert_direct=0 asks for it, else
+  // what keeps them off mapped pages (said at load).
   auto said = [&](OffloadPlan& p, std::string why) {
-    if (p.cold.pairs) p.cpu_why = std::move(why);
+    if (p.cold.pairs || p.separate_resident) p.cpu_why = std::move(why);
   };
   if (!options.expert_direct) said(plan, "expert_direct=0 asks for it");
   else if (!plan.direct) said(plan, expert_pages_refusal());

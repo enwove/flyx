@@ -66,9 +66,14 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
     add_norm(p + "ffn_gate_inp_shexp.weight", H, mean=0.0, sd=0.1)
 
 
-def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
+def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False):
     torch.manual_seed(31415)
     H, C, D, I, R = 64, 4, 32, 64, 16
+    E, K = 4, 2
+    if wide:
+        # Mapped expert pages: every expert plane past the driver's 2 MiB mapping granularity (32 experts of 256 x 512,
+        # Q8_0 gate and down 4.5 MB, Q4_0 up 2.4 MB). No logits oracle: the test compares placements of one engine.
+        H, I, E, K = 512, 256, 32, 4
     tokens = sorted(ByteLevel.alphabet()) + [
         "aa",
         "<|vision_start|>",
@@ -94,8 +99,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
         linear_value_head_dim=D,
         linear_num_key_heads=nk,
         linear_num_value_heads=nv,
-        num_experts=4,
-        num_experts_per_tok=2,
+        num_experts=E,
+        num_experts_per_tok=K,
         moe_intermediate_size=I,
         shared_expert_intermediate_size=I,
         max_position_embeddings=128,
@@ -136,6 +141,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
         index_qk[D : 2 * D].copy_(-index_qk[:D])
     if embedded_mtp:
         stem = "qwen4exp_embedded_mtp"
+    elif wide:
+        stem = "qwen4exp_wide"
     else:
         stem = "qwen4exp_mmq" if mmq else "qwen4exp_mixed" if mixed else "qwen4exp_parent" if ple else "qwen4exp_coder"
     w = gguf.GGUFWriter(out / (stem + ".gguf"), "qwen4exp")
@@ -174,8 +181,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
         "attention.indexer.head_count": 2,
         "attention.indexer.key_length": D,
         "attention.indexer.top_k": 8,
-        "expert_count": 4,
-        "expert_used_count": 2,
+        "expert_count": E,
+        "expert_used_count": K,
         "expert_feed_forward_length": I,
         "expert_shared_feed_forward_length": I,
     }.items():
@@ -230,7 +237,11 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
         f = layer.mlp
         tensor(p + "ffn_gate_inp.weight", f.gate.weight)
         gate, up = f.experts.gate_up_proj.chunk(2, dim=1)
-        if mixed and i == 0:
+        if wide:
+            q8, q4 = gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q4_0
+            quantized(p + "ffn_gate_exps.weight", gate, q8)
+            quantized(p + "ffn_up_exps.weight", up, q4 if i == 0 else q8)
+        elif mixed and i == 0:
             # mmq: a type the 64-row prompt kernel takes, the gate and up stored apart (prompt passes of 19 rows).
             gate_type = gguf.GGMLQuantizationType.MXFP4 if mmq else gguf.GGMLQuantizationType.Q8_0
             up_type = gguf.GGMLQuantizationType.MXFP4 if mmq else gguf.GGMLQuantizationType.Q4_0
@@ -246,6 +257,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
             # a scale applied before the bf16 rounding of the values or after it then gives other products.
             E = f.experts.down_proj.shape[0]
             fp8(p + "ffn_down_exps", f.experts.down_proj, [0.0137 * (1 + 0.11 * e) for e in range(E)])
+        elif wide:
+            quantized(p + "ffn_down_exps.weight", f.experts.down_proj, gguf.GGMLQuantizationType.Q8_0)
         else:
             tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
         for key in ("gate", "up", "down"):
@@ -329,7 +342,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False):
     w.close()
     if fp8_names:
         _retype(out / (stem + ".gguf"), fp8_names, F8_E4M3)
-    if embedded_mtp:
+    if embedded_mtp or wide:
         return len(tokens)
     prompt = [42, 43, 44, 2, 57, 8, 11, 32, 7, 13, 39, 81, 49, 0, 28, 34, 12, eos, 42]
     if mixed:
@@ -878,6 +891,7 @@ if __name__ == "__main__":
     write_fixture(target, True, mixed=True)
     write_fixture(target, True, mixed=True, mmq=True)
     write_fixture(target, True, embedded_mtp=True)
+    write_fixture(target, False, wide=True)
     write_mmproj(target, proj_dim=64, stem="qwen4exp_mmproj")
     write_mmproj(target, proj_dim=32, stem="qwen4exp_mmproj_bad")
     write_mtp_companion(target, vocab, shared=False, stem="qwen4exp_mtp_full", seed=7201)

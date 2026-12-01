@@ -37,13 +37,15 @@ struct MappedExpertPair {
     // `count` copies of its experts in `buffer` (gather's layout), and the planes that copy into them.
     ExpertMat copies(uint8_t* buffer, int count, GatherPlanes* planes) const;
   };
-  Projection gate, down;
+  // gate: the stacked gate|up, or the gate where gate and up are stored apart (separate: up then holds the up).
+  Projection gate, up, down;
+  bool separate = false;
   const std::atomic<bool>* gather = nullptr;
-  // [n_experts] by physical slot: every page of both projections on the device (ExpertAddressSpace::resident).
+  // [n_experts] by physical slot: every page of its projections on the device (ExpertAddressSpace::resident).
   const uint8_t* resident = nullptr;
   int stage_min_rows = INT_MAX;
   class ExpertAddressSpace* owner = nullptr;
-  std::pair<int, int> weights{-1, -1};  // the gate|up and down weights
+  std::pair<int, int> weights{-1, -1};  // the gate|up (or gate) and down weights
   int hidden = 0, top_k = 0;  // the block's; the hybrid's calibration routes its visits
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
@@ -74,8 +76,11 @@ struct MappedExpertPair {
 class ExpertAddressSpace {
 public:
   void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot);
+  // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
+  // its view.
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
-              const std::array<const flyx_tensor_view*, 4>& views);
+              const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
+              const flyx_tensor_view* up_view = nullptr);
   void load_profile();
   void request_boundary(bool begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
@@ -117,6 +122,10 @@ private:
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
+  // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
+  // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
+  bool holds(std::pair<int, int> layer, int weight) const;
+  std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;

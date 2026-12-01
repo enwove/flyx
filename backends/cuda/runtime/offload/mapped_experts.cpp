@@ -25,8 +25,10 @@ size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
 
 size_t ExpertAddressSpace::gather_bytes(int pairs) const {
   size_t max = 0;
-  for (const auto& layer : pairs_)
+  for (const auto& layer : pairs_) {
     max = std::max({max, layer.gate.gather_bytes(pairs), layer.down.gather_bytes(pairs)});
+    if (layer.separate) max = std::max(max, layer.up.gather_bytes(pairs));
+  }
   return max;
 }
 
@@ -91,8 +93,10 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   prefill_ring_.allocate(model, slots, false, nullptr, backing);
   for (auto& pair : pairs_) {
     if (pair.stage_min_rows == INT_MAX) continue;
-    for (size_t i = 0; i < slots.size(); ++i) {
-      auto& projection = i ? pair.down : pair.gate;
+    for (int k = 0; k < 3; ++k) {
+      if (k == 1 && !pair.separate) continue;
+      auto& projection = k == 0 ? pair.gate : k == 1 ? pair.up : pair.down;
+      const size_t i = size_t(prompt_slot(pair.separate, k));
       auto& mat = projection.prompt = projection.mat;
       size_t first = 0;
       auto bind = [&](auto& ptr, size_t bytes, size_t index) {
@@ -134,15 +138,22 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   const auto& b = ps.v.b;
   const auto& launch = ps.v.L;
   const int H = f.hidden, I = f.inter, K = f.top_k, R = ps.rows;
+  const bool separate = f.mapped->separate;
   int grouped = 0;
-  for (int i = 0; i < 2; ++i) {
-    const auto& projection = i ? f.mapped->down : f.mapped->gate;
+  for (int k = 0; k < 3; ++k) {
+    if (k == 1 && !separate) continue;
+    const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
     const auto& mat = projection.prompt;
-    StagingRing<2>::Lease lease(prefill_ring_, i, launch.st, [&](uint8_t*, size_t, cudaStream_t copy) {
-      for (const auto& plane : projection.planes) plane.upload(copy);
-    });
+    StagingRing<2>::Lease lease(prefill_ring_, size_t(prompt_slot(separate, k)), launch.st,
+                                [&](uint8_t*, size_t, cudaStream_t copy) {
+                                  for (const auto& plane : projection.planes) plane.upload(copy);
+                                });
     lease.wait();
-    if (!i) {
+    if (k < 2 && separate) {
+      // moe_layer's: each projection writes I raw rows of its own dtype into one half of [R, K, 2I], then SwiGLU.
+      grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, 0, 0, false, b.moe_gu + (k ? I : 0), 2 * I, sc, launch);
+      if (k) swiglu(b.moe_gu, 2 * I, I, b.moe_act, I, R * K, launch.st);
+    } else if (!k) {
       grouped = moe_gate_up(b.h, H, mat, b.moe_idx, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
                             fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, launch);
       if (!fused) situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, R * K, launch.st);
@@ -179,9 +190,12 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
 }
 
 void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
-                                const std::array<const flyx_tensor_view*, 4>& views) {
+                                const std::array<const flyx_tensor_view*, 4>& views, int up,
+                                const flyx_tensor_view* up_view) {
   verbose_ = model->verbose != 0;
   const size_t n = block.n_experts;
+  if (up >= 0 && !ups_.emplace(gate, up).second && ups_.at(gate) != up)
+    throw std::logic_error("a mapped layer's gate with two separately stored ups");
   auto [it, added] = histograms_.try_emplace({gate, down}, n);
   auto& h = it->second;
   if (added) {
@@ -194,9 +208,11 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
         std::fprintf(stderr, "flyx-cuda: expert router %d %d %016llx\n", gate, down,
                      static_cast<unsigned long long>(router));
     }
-    if (!profile_.empty())
+    if (!profile_.empty()) {
       for (size_t i = 0; i < views.size(); ++i)
         fingerprint_ = fingerprint_tensor(fingerprint_, views[i], i < 2);
+      fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);  // none where gate|up are stacked
+    }
     h.device = model->alloc<uint32_t>(2 * n);
     h.slots = model->alloc<int>(n);
     h.resident = model->alloc<uint8_t>(n);
@@ -219,6 +235,10 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     auto& mapped = pairs_.emplace_back();
     projection(gate, block.gate_up, mapped.gate);
     projection(down, block.down, mapped.down);
+    if (up >= 0) {
+      projection(up, block.up, mapped.up);
+      mapped.separate = true;
+    }
     mapped.weights = {gate, down};
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
@@ -276,9 +296,15 @@ void ExpertAddressSpace::note_rows(int rows) {
   if (rows > 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
 }
 
+bool ExpertAddressSpace::holds(std::pair<int, int> layer, int weight) const {
+  if (weight == layer.first || weight == layer.second) return true;
+  const auto it = ups_.find(layer.first);
+  return it != ups_.end() && it->second == weight;
+}
+
 bool ExpertAddressSpace::resident(std::pair<int, int> pair, size_t slot) const {
   for (const auto& plane : planes_) {
-    if (plane.hot.empty() || (plane.weight != pair.first && plane.weight != pair.second)) continue;
+    if (plane.hot.empty() || !holds(pair, plane.weight)) continue;
     const size_t first = slot * plane.stride / granule_, last = ((slot + 1) * plane.stride - 1) / granule_;
     for (size_t p = first; p <= last; ++p)
       if (!plane.hot[p]) return false;
@@ -425,10 +451,11 @@ void ExpertAddressSpace::rank_experts(bool all) {
   for (auto& [pair, h] : histograms_) {
     ++uses[pair.first];
     ++uses[pair.second];
+    if (const auto up = ups_.find(pair.first); up != ups_.end()) ++uses[up->second];
     h.desired = 0;
     size_t bytes = 0;
     for (const auto& plane : planes_)
-      if (!plane.hot.empty() && (plane.weight == pair.first || plane.weight == pair.second)) bytes += plane.stride;
+      if (!plane.hot.empty() && holds(pair, plane.weight)) bytes += plane.stride;
     if (bytes)
       for (const auto score : h.order.scores) candidates.push_back({&h, bytes, double(score) / bytes});
   }
@@ -443,10 +470,12 @@ void ExpertAddressSpace::rank_experts(bool all) {
   // Group a layer's hot experts before moving pages. Neighbours then share device pages even
   // when an expert or its scale plane is smaller than the driver's mapping granularity.
   for (auto& [pair, h] : histograms_) {
-    if (uses[pair.first] != 1 || uses[pair.second] != 1) continue;
+    const auto up = ups_.find(pair.first);
+    if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
     const auto changed = h.order.update(int(h.desired), h.order.scores.data(), [&](int a, int b) {
+      // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
       for (const auto& plane : planes_) {
-        if (plane.weight != pair.first && plane.weight != pair.second) continue;
+        if (!holds(pair, plane.weight)) continue;
         for (size_t i = 0; i < plane.stride; i += granule_) {
           const size_t n = std::min(granule_, plane.stride - i);
           auto* x = plane.data + size_t(a) * plane.stride + i;
@@ -491,7 +520,7 @@ void ExpertAddressSpace::promote(Placement mode) {
   for (auto& plane : planes_) {
     std::vector<uint64_t> scores;
     for (const auto& [pair, h] : histograms_)
-      if (plane.weight == pair.first || plane.weight == pair.second) {
+      if (holds(pair, plane.weight)) {
         scores.resize(h.order.id.size());
         for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
       }
@@ -566,7 +595,8 @@ std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) con
     std::vector<size_t> with;
     size_t spare = 0, held = 0;
     for (size_t i = 0; i < g.layers.size(); ++i) {
-      if (paged(g.layers[i].first) || paged(g.layers[i].second)) {
+      const auto up = ups_.find(g.layers[i].first);
+      if (paged(g.layers[i].first) || paged(g.layers[i].second) || (up != ups_.end() && paged(up->second))) {
         with.push_back(i);
         held += size_t(cold[i]);
       } else {
@@ -581,8 +611,10 @@ std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) con
       for (size_t k = 0; k < m; ++k)
         cold[with[k]] = int(std::min(size_t(g.experts), total / m + (k < total % m ? 1 : 0)));
     }
-    for (size_t i = 0; i < g.layers.size(); ++i)
+    for (size_t i = 0; i < g.layers.size(); ++i) {
       hot[g.layers[i].first] = hot[g.layers[i].second] = {g.experts - cold[i], g.experts};
+      if (const auto up = ups_.find(g.layers[i].first); up != ups_.end()) hot[up->second] = hot[g.layers[i].first];
+    }
   }
   return hot;
 }
@@ -628,7 +660,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         // A page's demand: its experts' scores by the bytes of them it holds (promote's).
         std::vector<uint64_t> scores;
         for (const auto& [pair, h] : histograms_)
-          if (plane.weight == pair.first || plane.weight == pair.second) {
+          if (holds(pair, plane.weight)) {
             scores.resize(h.order.id.size());
             for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
           }
@@ -927,7 +959,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      if (!g.packed() || !g.blk.q8 || !cpu_gate_up_type(g.blk.dtype) || layer.hidden % 256) continue;
+      // The CPU's kernel computes stacked gate|up rows and their SiTU: none of a layer storing gate and up apart.
+      if (layer.separate || !g.packed() || !g.blk.q8 || !cpu_gate_up_type(g.blk.dtype) || layer.hidden % 256) continue;
       // Its gate|up payload and scale planes: the host reads of their host pages, and the workers' map of them.  A
       // scale plane small enough to sit in device memory leaves the CPU a host copy; a payload plane that small
       // keeps the layer's experts the GPU's.

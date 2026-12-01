@@ -1907,13 +1907,34 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
       moe_bank_gate_up(rv.b.h, H, w, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, false, rv.b.moe_gu,
                        2 * I, msc, L, staged, nullptr, bank);
   };
-  copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
-  gate_up(f.gate_up, in_place);
-  CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-  gate_up(gate_copies, copied);
-  copy_beside(down_planes, rv.b.gather_slot, gs.join);
-  if (hybrid) hybrid_land(ps, f, *msc, fused, act_bf16);
-  if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st);
+  if (f.separate_gate_up) {
+    // Gate and up stored apart take the scratch in turn as gate|up does, each projection writing I raw rows of its own
+    // dtype into one half of [R, K, 2I] (moe_layer's), then SwiGLU.
+    GatherPlanes up_planes;
+    const ExpertMat up_copies = f.mapped->up.copies(rv.b.gathered, M, &up_planes);
+    auto half = [&](const ExpertMat& w, BankRange bank, int column) {
+      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, false,
+                       nullptr, bank);
+    };
+    copy_beside(gate_planes, rv.b.gather_slot, s->gather_gate);
+    half(f.gate_up, in_place, 0);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    half(gate_copies, copied, 0);
+    copy_beside(up_planes, rv.b.gather_slot, s->gather_gate);
+    half(f.up, in_place, I);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    half(up_copies, copied, I);
+    copy_beside(down_planes, rv.b.gather_slot, gs.join);
+    swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, M, st);
+  } else {
+    copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
+    gate_up(f.gate_up, in_place);
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+    gate_up(gate_copies, copied);
+    copy_beside(down_planes, rv.b.gather_slot, gs.join);
+    if (hybrid) hybrid_land(ps, f, *msc, fused, act_bf16);
+    if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st);
+  }
   moe_bank_down(rv.b.moe_act, I, f.down, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, act_bf16, 0,
                 {in_place, true});
   CK(cudaStreamWaitEvent(st, gs.join, 0));
@@ -2031,13 +2052,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool gather = ps.round && R > 1 && R <= rv.b.gather_rows && f.mapped &&
                         f.mapped->gather->load(std::memory_order_relaxed) && R * K <= E;
     ExpertMat staged;
-    auto projection = [&](const ExpertMat& original, bool down) -> const ExpertMat& {
+    // which: 0 gate|up (or gate), 1 a separately stored up, 2 down.  Each gathers into the one scratch once the GEMM
+    // before it is done with it (stream order).
+    auto projection = [&](const ExpertMat& original, int which) -> const ExpertMat& {
       if (!gather) return original;
-      const auto& src = down ? f.mapped->down : f.mapped->gate;
+      const auto& src = which == 2 ? f.mapped->down : which == 1 ? f.mapped->up : f.mapped->gate;
       staged = src.gather(rv.b.gathered, rv.b.moe_idx, rv.b.gather_ids, R * K, st);
       return staged;
     };
-    const auto& gate = projection(f.gate_up, false);
+    const auto& gate = projection(f.gate_up, 0);
     const int* ids = gather ? rv.b.gather_ids : rv.b.moe_idx;
     bf16* act_bf16 =
         round_q8 && moe_round_bf16_down(f.down, R, K, I, msc, L) ? reinterpret_cast<bf16*>(rv.b.moe_act) : nullptr;
@@ -2057,8 +2080,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       if (!fused) situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
     } else if (f.separate_gate_up) {
       // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
-      moe_gate_up(rv.b.h, H, f.gate_up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
-      grouped = moe_gate_up(rv.b.h, H, f.up, rv.b.moe_idx, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc, L);
+      moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
+      grouped = moe_gate_up(rv.b.h, H, projection(f.up, 1), ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc,
+                            L);
       swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
     } else if (fused) {
       grouped = moe_gate_up(rv.b.h, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
@@ -2068,7 +2092,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                             2 * I, msc, L);
       situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st);
     }
-    const auto& down = projection(f.down, true);
+    const auto& down = projection(f.down, 2);
     moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, !f.post_conv && !f.body_only, msc, L,
              act_bf16, grouped);
   }
