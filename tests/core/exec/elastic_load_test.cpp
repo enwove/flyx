@@ -4710,6 +4710,34 @@ int main(int argc, char** argv) {
             "post-open shortfall larger than prefill savings fails in 1 open instead of halving prefill (opens " +
                 std::to_string(g_open_calls) + "): " + err);
     }
+    // Mapped experts cut short of --ctx max (e.g., Flash-Next 302 -> 296 experts): context_trades reclaims the needed
+    // experts in place via set_expert_residency and re-runs plan_memory in 1 open instead of reopening the model.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      device(256ull << 10, 0, 0);
+      g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 512ull << 20;      // 8 experts = 4 GiB, whole = 6 GiB
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = 256ull << 10;  // 4096 trained_ctx = 1088 MiB
+      g_est_session_less = 512ull << 20;   // pre-open fit picks 6 mapped experts; 5 experts fit full 4096 context
+      g_free_vram = (5952ull << 20) + reserve;
+      delegated.set_expert_residency = hook_set_residency;
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = true;
+      eo.kv_ram = int64_t(16ull << 30);
+      eo.plan_switch = "off";
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      delegated.set_expert_residency = nullptr;
+      check(loaded && g_open_calls == 1 && g_residency_calls > 0 && e.options().max_ctx == 4096 &&
+                int(g_used_experts) - 1 == 5,
+            "mapped experts short of --ctx max reclaim in place in 1 open (opens " + std::to_string(g_open_calls) +
+                ", moves " + std::to_string(g_residency_calls) + ", ctx " + std::to_string(e.options().max_ctx) +
+                ", experts " + std::to_string(int(g_used_experts) - 1) + "): " + err);
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

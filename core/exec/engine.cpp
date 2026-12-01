@@ -2698,6 +2698,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         !cpu_path()) {
       flyx_load_estimate est{};
       const int had = opt_.max_ctx;
+      const int had_experts = resident_experts;
       // Where the cache keeps this configuration's session room (a dense load), what the session took past the
       // estimate on this open is what the next load's fit counts from the start, so it opens once at the split this
       // trade reaches (the synthetic Qwen4 27B Q4_K at the default 8,192 tokens: 47 layers, the context cut to 7,168
@@ -2712,6 +2713,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           fit_weights(est, attempt_free, attempt_total, true, budget_.ctx_need_more)) {
         if (trade_extra && *trade_extra > int64_t(room_kept)) room_kept = uint64_t(*trade_extra);
         ++context_trades;
+        const int target_ctx = budget_.ctx_host_cap > 0 ? budget_.ctx_host_cap : asked_ctx;
+        const uint64_t need_more = budget_.ctx_need_more;
         // Host memory short of the whole context: the shortfall is the GPU's for the longest it holds.
         const std::string reach =
             budget_.ctx_host_cap > 0
@@ -2722,12 +2725,58 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 ? " (a session takes " + gb(room_kept) + " more GPU memory than the load's estimate, measured on this "
                   "open: kept for the next load of this configuration)"
                 : std::string();
-        log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s%s", had, asked_ctx,
-                  gb(budget_.ctx_need_more).c_str(), reach.c_str(),
-                  load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str(), kept.c_str());
-        attempt_err = "the context asked for";
-        ok = false;
-        reopen = true;
+        // Where mapped experts are already active (had_experts > 0), reclaim the needed VRAM in place via
+        // set_expert_residency and re-run plan_memory instead of tearing down and reopening the model.
+        bool in_place = false;
+        flyx_memory_info held{};
+        if (fit_experts && had_experts > 0 && resident_experts < had_experts && api_->set_expert_residency &&
+            !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
+          const uint64_t before = held.weights;
+          uint64_t moved = 0;
+          const double t0 = os::now_ms();
+          int to = had_experts;
+          int next = resident_experts;
+          while (to > 0) {
+            flyx_residency_cost cost{};
+            if (api_->set_expert_residency(bm_, next, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
+            to = next;
+            moved += cost.bytes;
+            std::string why;
+            opt_.max_ctx = initial_max_ctx;
+            if (plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why)) {
+              if (opt_.max_ctx >= target_ctx || budget_.ctx_limit != plan::CtxLimit::kGpu ||
+                  budget_.ctx_need_more == 0) {
+                in_place = true;
+                break;
+              }
+            }
+            next = to - 1;
+          }
+          if (in_place) {
+            resident_experts = to;
+            const auto n = std::to_string(to);
+            upsert_adj("gpu_experts", "all", n,
+                       n + " resident experts per layer on average, remaining weights in host memory (" +
+                           std::to_string(had_experts - to) + " fewer at load, in place, for context)");
+            if (budget_.whole_bytes) {
+              auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+              if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+            }
+            log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %d resident experts a layer "
+                      "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
+                      had, asked_ctx, gb(need_more).c_str(), reach.c_str(), to, had_experts, os::now_ms() - t0,
+                      double(moved) / 1e6, gb(before - std::min(before, held.weights)).c_str(), kept.c_str());
+          }
+        }
+        if (!in_place) {
+          log::info("flyx: context %d tokens of %d asked: %s more GPU memory holds %s; %s%s", had, asked_ctx,
+                    gb(need_more).c_str(), reach.c_str(),
+                    load_adjustments_.empty() ? "a smaller split" : load_adjustments_.back().detail.c_str(),
+                    kept.c_str());
+          attempt_err = "the context asked for";
+          ok = false;
+          reopen = true;
+        }
       }
     }
     // The joint fit again, on the session this load placed: the backend's own placement (plan::place_in_room) of the
