@@ -832,7 +832,7 @@ int probe(flyx_device_info* out) {
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
   for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
@@ -860,7 +860,9 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
       else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
     }
     size_t free_b = 0, total_b = 0;
-    const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
+    const bool have_free =
+        free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
+    const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
     if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide

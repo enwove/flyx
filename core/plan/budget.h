@@ -23,6 +23,9 @@ struct GpuHeld {
   bool runtime_known = false;
 };
 
+// Minimum context length (and binary-search step granule) for fitted context / OOM reporting.
+inline constexpr int kLeastCtx = 1024;
+
 // A context shorter than the one wanted, where account() fitted it to memory: what a longer one did not fit in,
 // the GPU or the host memory K/V may take.
 enum class CtxLimit { kNone, kGpu, kHost };

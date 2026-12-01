@@ -871,7 +871,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   tiers->ram_reserve = opt_.ram_reserve;
   tiers->gpu_paged = os::gpu_memory_paged();
   // --ctx max: the longest the GPU and host memory hold, or with no host memory for K/V the longest the GPU holds.
-  const int min_ctx = opt_.ctx_max ? 1024 : opt_.ctx_given ? 0 : kMinFittedCtx;
+  const int min_ctx = opt_.ctx_max ? plan::kLeastCtx : opt_.ctx_given ? 0 : kMinFittedCtx;
   // Not even one session fits (in any layout account() takes, its K/V in host memory or its context shrunk
   // included): one step of what the backend keeps for speed, and the budget again.  Only when nothing is left to give
   // is it an error.  The K/V of the context asked for comes before the copies only the target's rounds read to run
@@ -2145,7 +2145,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // shorten fit_ctx under --ctx max so it never trails an explicit --ctx N, and under default context
             // shorten fit_ctx when whole weights do not fit on the GPU either.
             const bool ple_may_move = ple && ple_placement == FLYX_PLE_AUTO && est.ple_placement == FLYX_PLE_GPU;
-            if (est.session_bytes && fit_ctx > 1024 && !ple_may_move &&
+            if (est.session_bytes && fit_ctx > plan::kLeastCtx && !ple_may_move &&
                 !(kept_split_for_drafter && probe == Probe::none)) {
               auto est_for = [&](int ctx, int exp_cap, int lay_cap) -> std::optional<flyx_load_estimate> {
                 flyx_open_options oo = make_open_options();
@@ -2185,7 +2185,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               bool host_capped = false;
               if (fit_experts && est.experts_per_layer > 0) {
                 const int cur = resident_experts < 0 ? est.experts_per_layer : resident_experts;
-                const auto e0 = est_for(1024, 0, min_lay);
+                const auto e0 = est_for(plan::kLeastCtx, 0, min_lay);
                 if (e0 && beside_drafter && e0->cpu_experts) {
                   min_exp = plain_experts.value_or(cur);
                 } else if (e0 && host_ok(*e0)) {
@@ -2194,7 +2194,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
-                    if (auto em = est_for(1024, mid, min_lay);
+                    if (auto em = est_for(plan::kLeastCtx, mid, min_lay);
                         em && host_ok(*em) && !(beside_drafter && em->cpu_experts && mid != plain_experts.value_or(cur))) {
                       best = mid;
                       hi = mid - 1;
@@ -2208,14 +2208,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
               if (fit_layers && est.dense_layers > 0) {
                 const int cur = resident_layers < 0 ? est.dense_layers : resident_layers;
-                const auto e0 = est_for(1024, min_exp, 0);
+                const auto e0 = est_for(plan::kLeastCtx, min_exp, 0);
                 if (e0 && host_ok(*e0)) {
                   min_lay = 0;
                 } else {
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
-                    if (auto em = est_for(1024, min_exp, mid); em && host_ok(*em)) {
+                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid); em && host_ok(*em)) {
                       best = mid;
                       hi = mid - 1;
                     } else {
@@ -2226,16 +2226,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   if (min_lay > 0) host_capped = true;
                 }
               }
-              const auto e_min_1024 = est_for(1024, min_exp, min_lay);
+              const auto e_min_least = est_for(plan::kLeastCtx, min_exp, min_lay);
               const auto e_min_full = est_for(fit_ctx, min_exp, min_lay);
-              if (e_min_1024 && e_min_full && e_min_1024->session_bytes < e_min_full->session_bytes) {
+              // Distinguish true GPU-resident K/V growth (e.g. QSA) from tiny per-token non-KV metadata (such as
+              // CUDA's 4 B/token oracle array or FP8 scale vectors on host-tierable models) so host-tierable and
+              // fully resident loads never falsely fast-fail or offload before open().
+              const uint64_t sess_growth = e_min_least && e_min_full &&
+                                                   e_min_full->session_bytes > e_min_least->session_bytes
+                                               ? e_min_full->session_bytes - e_min_least->session_bytes
+                                               : 0;
+              const uint64_t per_tok = sess_growth / uint64_t(fit_ctx - plan::kLeastCtx);
+              const bool gpu_only_kv =
+                  e_min_least && e_min_full &&
+                  per_tok >= std::max<uint64_t>(128, e_min_full->target_kv_bytes_per_position / 2);
+              if (gpu_only_kv) {
                 int max_fit_ctx = 0;
-                if (fits_est(*e_min_1024)) {
-                  int lo = 1, hi = (fit_ctx - 1) / 1024;
+                if (fits_est(*e_min_least)) {
+                  int lo = 1, hi = (fit_ctx - 1) / plan::kLeastCtx;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
-                    if (auto em = est_for(mid * 1024, min_exp, min_lay); em && fits_est(*em)) {
-                      max_fit_ctx = mid * 1024;
+                    if (auto em = est_for(mid * plan::kLeastCtx, min_exp, min_lay); em && fits_est(*em)) {
+                      max_fit_ctx = mid * plan::kLeastCtx;
                       lo = mid + 1;
                     } else {
                       hi = mid - 1;
@@ -2245,15 +2256,26 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 const bool offloaded =
                     (fit_experts && min_exp >= 0 && min_exp < e_min_full->experts_per_layer) ||
                     (fit_layers && min_lay >= 0 && min_lay < e_min_full->dense_layers);
-                auto format_fast_fail = [&] {
-                  const int rows_min = fit_rows(*e_min_full, free_vram);
-                  const uint64_t sess_need = uint64_t(session_at(*e_min_full, rows_min));
+                const int min_rows = (opt_.prefill_chunk > 0 || (drafter_named && probe != Probe::plain))
+                                         ? fit_rows(*e_min_full, free_vram)
+                                         : std::min(kElasticMinPrefill, max_auto_prefill_rows());
+                const uint64_t cached_slack = extra_measured ? 0 : session_extra;
+                auto format_fast_fail = [&](bool host_reason) {
+                  const uint64_t sess_need = uint64_t(session_at(*e_min_full, min_rows)) + session_extra;
                   const uint64_t prefill_min =
-                      e_min_full->prefill_fixed_bytes + uint64_t(rows_min) * e_min_full->prefill_row_bytes;
+                      e_min_full->prefill_fixed_bytes + uint64_t(min_rows) * e_min_full->prefill_row_bytes;
                   const uint64_t after_weights =
                       room > e_min_full->weights_bytes + prefill_min ? room - e_min_full->weights_bytes - prefill_min : 0;
-                  std::string msg = "Not enough VRAM for " + std::to_string(fit_ctx) + "-token context (needs " +
-                                    gb(sess_need) + ", " + gb(after_weights) + " free after weights).";
+                  std::string msg;
+                  if (host_reason) {
+                    const uint64_t off_need = e_min_full->offload_pinned_bytes + e_min_full->offload_pageable_bytes;
+                    msg = "Not enough host memory for " + std::to_string(fit_ctx) +
+                          "-token context (offloaded weights need " + gb(off_need) + ", " + gb(hroom) +
+                          " available).";
+                  } else {
+                    msg = "Not enough VRAM for " + std::to_string(fit_ctx) + "-token context (needs " + gb(sess_need) +
+                          ", " + gb(after_weights) + " free after weights).";
+                  }
                   if (max_fit_ctx > 0) {
                     msg += " Max supported context: " + std::to_string(max_fit_ctx) + " tokens";
                     if (offloaded)
@@ -2261,14 +2283,24 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     msg += ".";
                   } else {
                     msg += host_capped
-                               ? " Even a 1024-token context does not fit (host RAM limits further weight offloading)."
-                               : " Even a 1024-token context does not fit on this GPU.";
+                               ? " Even a " + std::to_string(plan::kLeastCtx) +
+                                     "-token context does not fit (host RAM limits further weight offloading)."
+                               : " Even a " + std::to_string(plan::kLeastCtx) +
+                                     "-token context does not fit on this GPU.";
                   }
                   return msg;
                 };
                 if (opt_.ctx_given && !opt_.ctx_max) {
                   if (fits_est(*e_min_full)) continue;  // reclaimed host pages made fit_ctx feasible
-                  fast_fail_err = format_fast_fail();
+                  const uint64_t need_min = e_min_full->weights_bytes + runtime_at(*e_min_full, min_rows);
+                  const uint64_t vram_deficit = need_min > room ? need_min - room : 0;
+                  // Allow borderline deficits within estimate_load's arena rounding (<=64 MiB) + cached session_extra
+                  // to proceed to open() + give_back() + plan_memory() rather than falsely rejecting a fitting load.
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_full->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_full);
+                  if (host_fail || vram_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && vram_deficit <= est_slack);
                   break;
                 }
                 if (opt_.ctx_max) {
@@ -2276,19 +2308,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     fit_ctx = max_fit_ctx;
                     continue;
                   }
-                  fast_fail_err = format_fast_fail();
+                  const uint64_t need_least = e_min_least->weights_bytes + runtime_at(*e_min_least, min_rows);
+                  const uint64_t least_deficit = need_least > room ? need_least - room : 0;
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_least);
+                  if (host_fail || least_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
                   break;
                 }
-                // Default context (no --ctx given): keep whole weights on GPU if they fit at 1024 tokens
+                // Default context (no --ctx given): keep whole weights on GPU if they fit at plan::kLeastCtx tokens
                 // (plan_memory picks the longest GPU context beside them); only when whole weights exceed VRAM do we
                 // offload at max_fit_ctx.
-                const auto e_cur_1024 = est_for(1024, resident_experts, resident_layers);
-                if (!e_cur_1024 || !fits_est(*e_cur_1024)) {
+                const auto e_cur_least = est_for(plan::kLeastCtx, resident_experts, resident_layers);
+                if (!e_cur_least || !fits_est(*e_cur_least)) {
                   if (max_fit_ctx > 0) {
                     fit_ctx = max_fit_ctx;
                     continue;
                   }
-                  fast_fail_err = format_fast_fail();
+                  const uint64_t need_least = e_min_least->weights_bytes + runtime_at(*e_min_least, min_rows);
+                  const uint64_t least_deficit = need_least > room ? need_least - room : 0;
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
+                  const bool host_fail = !host_ok(*e_min_least);
+                  if (host_fail || least_deficit > est_slack)
+                    fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
                 }
               }
             }
@@ -3064,7 +3108,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     const uint64_t shortfall = measured_shortfall ? measured_shortfall : budget_.ctx_need_more;
     if (bm_ && opened && !session_host_least) {
-      const int least_ctx = opt_.ctx_max     ? 1024
+      const int least_ctx = opt_.ctx_max     ? plan::kLeastCtx
                             : opt_.ctx_given ? initial_max_ctx
                                              : std::min(initial_max_ctx, kMinFittedCtx);
       // Placed whole (INT32_MAX, as account() and #113's tiered() place a session that fits): a device part ending at

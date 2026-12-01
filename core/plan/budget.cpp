@@ -429,7 +429,6 @@ bool fit_gpu_only(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& t
 
 // The device bytes of the shortest session there is (kLeastCtx tokens): `in_host`, with its K/V and their copies in
 // host memory, which is the least a session keeps on the GPU; else wholly on the GPU.  0: the backend sizes none.
-constexpr int kLeastCtx = 1024;
 uint64_t least_session(const TierPlacer& placer, bool in_host) {
   uint64_t bytes = 0;
   if (!in_host) return device_bytes(placer.api, placer.bm, kLeastCtx, placer.tiers, &bytes) ? bytes : 0;
@@ -452,12 +451,12 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
     fit_ctx = placer.longest_placed(max_ctx, &l, &placed);
   }
   if (!fit_ctx) {
-    int lo = 1, hi = (max_ctx - 1) / 1024;
+    int lo = 1, hi = (max_ctx - 1) / kLeastCtx;
     while (lo <= hi) {
       const int mid = lo + (hi - lo) / 2;
       uint64_t b = 0;
-      if (device_bytes(placer.api, placer.bm, mid * 1024, placer.tiers, &b) && b <= left) {
-        fit_ctx = mid * 1024;
+      if (device_bytes(placer.api, placer.bm, mid * kLeastCtx, placer.tiers, &b) && b <= left) {
+        fit_ctx = mid * kLeastCtx;
         lo = mid + 1;
       } else {
         hi = mid - 1;

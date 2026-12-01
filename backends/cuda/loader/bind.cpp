@@ -1713,7 +1713,7 @@ struct RuntimeShape {
 // way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq,
-                                          const std::vector<char>& is_mtp_blk) try {
+                                          const std::vector<char>& is_mtp_blk, uint64_t free_after_weights) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
@@ -1727,7 +1727,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   const StateMap sm = bind_states(&m, d);
   m.blocks.resize(size_t(d.n_blocks));
   if (!shape_blocks(&m, d, sm, dq, is_mtp_blk)) return std::nullopt;
-  settle_rows(&m, d);
+  settle_rows(&m, d, free_after_weights);
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
   const int ctx = opts->max_ctx;
@@ -2741,8 +2741,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
+  const uint64_t free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q,
-                                   is_mtp_blk)) {
+                                   is_mtp_blk, free_after_weights)) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
