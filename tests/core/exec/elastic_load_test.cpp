@@ -2709,10 +2709,10 @@ int main(int argc, char** argv) {
                 std::to_string(int(g_used_experts == 0)) + ", faulted " + std::to_string(int(g_faulted)) + "): " + err);
     }
     // The engine's reserve not met even at the least prefill passes (the backend's allocator, keeping only its own
-    // floor, takes them; 16 experts of 256 MiB, 3 MiB of buffers a row): the passes halved to 256 rows as before, then
-    // the deficit measured from the memory figures (the reserve and the least a session keeps on the GPU) and the split
-    // down by it at once: 13 experts, four opens.  Before: the fitter's backoff, one expert then the session's
-    // shortfall, five opens.
+    // floor, takes them; 16 experts of 256 MiB, 3 MiB of buffers a row): the deficit at the least passes measured on the
+    // first open (1,024-row passes; the reserve and the least a session keeps on the GPU), so the passes go to 256 rows
+    // and the split down by it in one reload: 13 experts, two opens.  Before: the passes halved to 512 and 256 rows
+    // first, one reload each (four opens); before that the fitter's backoff too (five).
     {
       device(3ull << 20, 128ull << 20, 0);
       g_model_experts = 16;
@@ -2720,8 +2720,9 @@ int main(int argc, char** argv) {
       Engine e;
       err.clear();
       const bool loaded = e.load(model, options(), &err);
-      check(loaded && g_open_calls == 4 && e.prefill_chunk() == kElasticMinPrefill && int(g_used_experts) - 1 == 13,
-            "the reserve not met at the least passes: measured, the split down at once (opens " +
+      check(loaded && g_open_calls == 2 && e.prefill_chunk() == kElasticMinPrefill && int(g_used_experts) - 1 == 13,
+            "the reserve not met at the least passes: measured at the first open, the passes and the split down at "
+            "once (opens " +
                 std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
                 std::to_string(int(g_used_experts) - 1) + " experts): " + err);
     }

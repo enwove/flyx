@@ -1525,11 +1525,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<ProbeState> before_probe;
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
-  auto smaller_prefill = [&] {
+  // least: to kElasticMinPrefill rows at once (the split's shortfall at them measured: no width between fits).
+  auto smaller_prefill = [&](bool least = false) {
     if (opt_.prefill_chunk > 0) return false;
     // The size a pass then takes (a whole multiple of the alignment, as build_and_calibrate_plans makes it): a
     // retry only for fewer rows.
-    const int cap = std::max(kElasticMinPrefill, prefill_chunk_ / 2);
+    const int cap = least ? kElasticMinPrefill : std::max(kElasticMinPrefill, prefill_chunk_ / 2);
     const int next = std::max(prefill_align_, cap / prefill_align_ * prefill_align_);
     if (next >= prefill_chunk_) return false;
     if (drafter_named && probe != Probe::plain) return kept_for_drafter = true, false;  // as plain decoding's load
@@ -1676,15 +1677,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // fixed part too errs toward a few experts fewer, never too few bytes); passes at the least are measured as they are.
   // Where no session is placed (not even the reserve, or its fixed state), the deficit is the reserve's and the least a
   // session keeps on the GPU.  0: not known (the least rows do not lower).
-  auto measure_shortfall = [&](plan::KvTiers at, int sessions) -> uint64_t {
+  // *at_least (where given): what passes of the least rows alone lack beside the session; 0 where they and a session
+  // fit at this split.  Lowering fewer rows keeps the shared buffers a wider plan of this open made, so the room the
+  // session was placed in is short by the wider buffers less the least rows' (taken as the wider ones scaled to the
+  // rows, their fixed part too: the split may come out a step large, and the next attempt measures again).  Plans
+  // lowered at the least rows whose calibration ran short count as lowered here: the session is what is measured.
+  auto measure_shortfall = [&](plan::KvTiers at, int sessions, uint64_t* at_least = nullptr) -> uint64_t {
     const int rows = prefill_chunk_, cap = prefill_cap_;
     const bool relower = rows > kElasticMinPrefill;
     std::string why;
     bool lowered_least = !relower && plans_.prefill != nullptr;  // at the least rows already: the plans as they are
+    if (at_least) *at_least = 0;
+    uint64_t wide = 0;  // the shared buffers the wider plan made
+    if (flyx_memory_info mi{}; relower && api_->memory && api_->memory(bm_, &mi) == 0) wide = mi.workspace;
     if (relower) {
       plans_.free(api_);
       prefill_cap_ = kElasticMinPrefill;
-      lowered_least = lower_and_time(&why);
+      lowered_least = lower_and_time(&why) || (at_least && plans_.prefill != nullptr);
     }
     uint64_t need = 0;
     if (lowered_least) {
@@ -1708,6 +1717,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
       if (least && (placed || session))
         need = session + (relower ? least / uint64_t(prefill_chunk_) * uint64_t(rows - prefill_chunk_) : 0);
+      if (at_least && least && session) {
+        const uint64_t kept = wide && least >= wide ? wide - wide / uint64_t(rows) * uint64_t(prefill_chunk_) : 0;
+        *at_least = session - std::min(session, kept);
+      }
     }
     if (relower) {
       plans_.free(api_);
@@ -1992,10 +2005,24 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t measured_shortfall = 0;
     const bool passes_kept = opt_.prefill_chunk > 0 || prefill_chunk_ <= kElasticMinPrefill ||
                              (drafter_named && probe != Probe::plain);
-    if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) && passes_kept &&
+    // Passes the ladder would shorten next: where even the least of them and a session lack room at this split, no
+    // width between fits either, so the passes go to the least at once and the split down by what they lack there: one
+    // reload where halving took one per width before the split moved (Qwen3.8-27B Q4_K_M at --ctx 4096, an RTX 5070 Ti:
+    // 61 layers at 1,024, 512 and 256 rows, then 58; qwen4exp UD-IQ1_S: 168 experts at 1,024 and 512, then 163).
+    bool to_least = false;
+    if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) &&
         (!lowered || !budget_.ctx_need_more)) {
-      measured_shortfall = measure_shortfall(attempt_tiers, session_limit);
-      if (measured_shortfall)
+      const int rows = prefill_chunk_;
+      uint64_t at_least = 0;
+      measured_shortfall = passes_kept ? measure_shortfall(attempt_tiers, session_limit)
+                                       : (measure_shortfall(attempt_tiers, session_limit, &at_least), at_least);
+      to_least = !passes_kept && measured_shortfall;
+      if (to_least)
+        log::info("flyx: %s at %d-row prefill passes beside this split's weights, and at %d rows the load lacks %s of "
+                  "GPU memory for them and a session: the passes go to %d rows and the split down at once",
+                  lowered ? "no session fits" : "the plans do not fit", rows, kElasticMinPrefill,
+                  gb(measured_shortfall).c_str(), kElasticMinPrefill);
+      else if (measured_shortfall)
         log::info("flyx: %s at %d-row prefill passes beside this split's weights: measured on the open model, the "
                   "load lacks %s of GPU memory for them and a session",
                   lowered ? "no session fits" : "the plans do not fit", prefill_chunk_, gb(measured_shortfall).c_str());
@@ -2268,8 +2295,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     flyx_load_estimate est{};
     const bool have_est = query_estimate(free_vram, total_vram, &est);
     const auto fits = [&] { return have_est && total_vram && fit_weights(est, free_vram, total_vram, true, shortfall); };
-    bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram) ||
-                  (opened && smaller_prefill()) || fits();
+    bool fitted = step_down(/*comfort_only=*/false, have_est ? &est : nullptr, free_vram, total_vram);
+    // The least passes measured short (to_least): there, and the split down by it in the same reload.
+    if (!fitted && opened && to_least) {
+      const auto adjustments = load_adjustments_;
+      const int cap = prefill_cap_, before_cut = passes_before_cut;
+      fitted = smaller_prefill(/*least=*/true) && fits();
+      if (!fitted) load_adjustments_ = adjustments, prefill_cap_ = cap, passes_before_cut = before_cut;
+    }
+    if (!fitted) fitted = (opened && smaller_prefill()) || fits();
     // Plain decoding's own load first: the target alone, from the split it was held to.
     if (!fitted && kept_split_for_drafter && probe == Probe::none) fitted = begin_plain_probe();
     if (!fitted) {
