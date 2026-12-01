@@ -554,6 +554,54 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   return 0;
 }
 
+// Temporary wide prefill buffers owned by a single plan: allocated when a wider prefill plan is lowered while
+// sessions are already live, leaving m->prefill_slab and existing sessions' Strata VMM mappings untouched.
+// Freed immediately on plan_free() so device memory returns before lent expert pages are restored.
+int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  void* base = nullptr;
+  size_t total = 0;
+  try {
+    auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+    total = prefill_layout_bytes(m, rows);
+    base = device_malloc(total);
+    CK(cudaMemset(base, 0, total));
+    size_t off = 0;
+    alloc_rows(m, rows, true, &p->loan_bufs, [&](size_t bytes) {
+      void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
+      off += align256(bytes);
+      return q;
+    });
+    CK(cudaDeviceSynchronize());
+  } catch (const std::exception& e) {
+    if (base) cudaFree(base);
+    p->loan_alloc = nullptr;
+    p->loan_bytes = 0;
+    p->loan_bufs = {};
+    const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
+    return (oom ? fail_oom : fail)(std::string("loan prefill buffers: ") + e.what());
+  }
+  p->loan_alloc = base;
+  p->loan_bytes = total;
+  m->loan_prefill_bytes.fetch_add(total, std::memory_order_relaxed);
+  return 0;
+}
+
+void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
+  if (!p || !p->loan_alloc) return;
+  if (m) {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
+    cudaFree(p->loan_alloc);
+    m->loan_prefill_bytes.fetch_sub(p->loan_bytes, std::memory_order_relaxed);
+  } else {
+    cudaFree(p->loan_alloc);
+  }
+  p->loan_alloc = nullptr;
+  p->loan_bytes = 0;
+  p->loan_bufs = {};
+}
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);
 
 namespace {
@@ -1002,6 +1050,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   } catch (const std::exception& e) {
     return fail_exception(e, "seq_new: ");
   }
+  if (!capture_only) m->live_sessions.fetch_add(1, std::memory_order_relaxed);
   *out = s.release();
   return 0;
 }
@@ -1064,7 +1113,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
-  out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
+  out->workspace = m->prefill_bytes + m->loan_prefill_bytes.load(std::memory_order_relaxed) +
+                   m->prefill_embeds_cap * sizeof(float) +
                    m->prefill_embed_rows_cap * sizeof(int32_t) +
                    m->prefill_pos3d_cap * sizeof(int32_t);
   size_t fr = 0, tot = 0;
@@ -1368,6 +1418,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->index_selected = s->alloc<int>(size_t(kIndexTile) * m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
+  s->max_pass_rows = kMaxPrefillRows;
+  s->ring_snap_cap = kMaxPrefillRows;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
   for (const KvSpec& k : m->states.kv) {
@@ -1402,6 +1454,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (ring > 0) {
         b.ring = positions = ring;
         s->dring.init(ring, dflash->window);
+        s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
     } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && m->opt.kernels.mtp_window > 0 &&
                (long long)s->cap > 8ll * m->opt.kernels.mtp_window) {
@@ -1419,6 +1472,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
     }
+    if (b.swa_ring) {
+      const int win = b.window > 0 ? b.window : k.window;
+      s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
+    }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
     const size_t n = size_t(k.layers) * b.layer_stride;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16);
@@ -1428,6 +1485,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const int scale_floats = k.fp8 ? k.nkv : 0;  // the scales go where the positions go
       const int layer_i = copy_i;
       const bool use_pageable = strata && nh_most > 0 && is_pageable(layer_i);
+      if (use_pageable)
+        s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, page_ring_tail - 64));
       const flyx_seq::Tiered tk =
           s->tiered_alloc(s->cap, b.row, 0, parity, scale_floats, use_pageable, page_ring_tail, page_eligible);
       const flyx_seq::Tiered tv =
@@ -1946,7 +2005,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
   }
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
-  if (m->wide_rows > FLYX_MAX_ROWS || m->need.index_group) s->P_shift = s->alloc<DevParams>(1);
+  s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
@@ -2103,6 +2162,7 @@ void seq_free(flyx_seq* s) {
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);
+  if (m) m->live_sessions.fetch_sub(1, std::memory_order_relaxed);
   delete s;
 }
 

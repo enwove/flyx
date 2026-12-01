@@ -793,7 +793,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         return fail("lower: tree rounds of more than " + std::to_string(FLYX_MAX_ROWS) +
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {
-    if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+    if (m->live_sessions.load(std::memory_order_relaxed) > 0 && prog->max_rows > m->prefill_rows) {
+      if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
+    } else {
+      if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+    }
   }
   if (m->verbose && !used.empty()) {
     std::fprintf(stderr, "flyx-cuda: %s plan (%d rows):", p->phase == FLYX_PHASE_ROUND ? "round" : "prefill",
@@ -818,6 +822,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->loan_alloc) free_loan_prefill(p->m, p);
   delete p;
 }
 
