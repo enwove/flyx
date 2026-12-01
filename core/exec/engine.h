@@ -435,11 +435,12 @@ class Engine {
     // device room they take at the load's placement: a plan that takes room leaves them theirs (plan_candidate).
     int planned = 2;
     uint64_t planned_room = 0;
-    // At load: the weights memory() reported, the weights' lease and the sessions' room.  A residency change sets the
-    // lease and the room from these and the weights the device holds then (plan_follow_weights), never step by step:
-    // a step refused or undone left them apart from what the device held (an undone grow, its lease refused, left the
-    // lease the whole grow short).
-    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0;
+    // At load: the weights memory() reported, the weights' lease, the sessions' room and the K/V's host budget.  A
+    // residency change sets the lease, the room and the host budget from these and the weights the device holds then
+    // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
+    // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
+    // the load's and lowered in full, lost every undone grow for good).
+    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -466,8 +467,9 @@ class Engine {
   };
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
-  // The weights' lease and the sessions' room where the device holds `weights` (memory()), from the load's: the lease
-  // records what the device holds even past the budget (false, *why: the budget did not hold it).
+  // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
+  // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
+  // it); the host budget gives the pinned pages the experts left on the host theirs, never more than the load's.
   bool plan_follow_weights(uint64_t weights, std::string* why);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
                            const flyx_open_options& open, const std::string& open_text, int session_limit);

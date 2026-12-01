@@ -844,14 +844,17 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   more.request_ms = 1e300;
   std::vector<int32_t> prompt(800, 7);
   Engine::PlanChange c;
+  const uint64_t host = e.host_room();  // the K/V's host budget: an undone grow leaves it as it was
   e.plan_move(*s, more, prompt, "test: more experts", &c);
   PrefixCache::Choice grown;
   grown.id = first.id;
   Session* again = cache.acquire(e.full_session(), prompt, {}, &grown, &err);
   check(c.epoch == 0 && e.plan_facts(e.full_session()).experts == experts && again && !grown.pressure &&
-            again->capacity() >= 4096,
-        "a move taking that room made anyway: undone, and the conversation grown to the full context admitted at "
-        "once (" + c.why + (again ? "" : "; " + err) + ")");
+            again->capacity() >= 4096 && e.host_room() == host,
+        "a move taking that room made anyway: undone, the K/V's host budget as it was (" +
+            std::to_string(e.host_room() >> 20) + " MiB of " + std::to_string(host >> 20) +
+            "), and the conversation grown to the full context admitted at once (" + c.why +
+            (again ? "" : "; " + err) + ")");
   if (!again) return;
   // A session with a state, moved to a layout whose sequence takes no snapshot of it: undone, the state back on the
   // layout it left; not tried again from there; its next request reuses the state and is admitted at once.
@@ -914,7 +917,7 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   flyx_memory_info now{};
   e.api()->memory(e.bmodel(), &now);
   check(c.epoch == 0 && small.seq() && now.weights == held.weights && e.budget().weights.bytes() == lease &&
-            e.budget().sessions_room == room && e.ledger().used() == used &&
+            e.budget().sessions_room == room && e.ledger().used() == used && e.host_room() == host &&
             c.why.find("the weights' lease found no room") != std::string::npos,
         "pages past the weights' lease: undone, the lease " + std::to_string(e.budget().weights.bytes() >> 20) +
             " MiB as before (" + std::to_string(lease >> 20) + "), the sessions' room " +

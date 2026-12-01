@@ -89,10 +89,13 @@ Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
 }
 
 bool Engine::plan_follow_weights(uint64_t weights, std::string* why) {
-  // What the device holds more (or less) than at load: the lease that much more, the sessions' room that much less.
+  // What the device holds more (or less) than at load: the lease that much more, the sessions' room that much less,
+  // and the experts' pinned pages on the host that much fewer (more), the K/V's host budget up to the load's (down).
   const int64_t more = int64_t(weights) - int64_t(dyn_.weights_at_load);
   const uint64_t lease = uint64_t(std::max<int64_t>(0, int64_t(dyn_.lease_at_load) + more));
   budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(dyn_.room_at_load) - more));
+  host_ledger_.set_budget(uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0,
+                                                       int64_t(dyn_.host_at_load))));
   return ledger_.resize(&budget_.weights, lease, why, /*past_budget=*/true);
 }
 
@@ -375,21 +378,13 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     api_->memory(bm_, &before);
     const int rc = api_->set_expert_residency(bm_, experts, c);
     api_->memory(bm_, &after);
-    // The weights' lease and the sessions' room follow the pages (from the load's: plan_follow_weights); the K/V's
-    // host budget gives the pinned pages theirs.  A lease past the budget records the pages anyway: the move undoes.
+    // The weights' lease, the sessions' room and the K/V's host budget follow the pages (from the load's:
+    // plan_follow_weights).  A lease past the budget records the pages anyway: the move undoes.
     if (after.weights != before.weights) {
       std::string why;
       if (!plan_follow_weights(after.weights, &why)) {
         log::warn("flyx: the weights' lease after a residency change: %s", why.c_str());
         lease_short = true;
-      }
-      if (after.weights > before.weights) {
-        const uint64_t more = after.weights - before.weights;
-        host_ledger_.set_budget(host_ledger_.budget() + std::min(more, budget_.host_budget - std::min(
-                                                                           budget_.host_budget, host_ledger_.budget())));
-      } else {
-        const uint64_t fewer = before.weights - after.weights;
-        host_ledger_.set_budget(host_ledger_.budget() - std::min(host_ledger_.budget(), fewer));
       }
     }
     return rc;
