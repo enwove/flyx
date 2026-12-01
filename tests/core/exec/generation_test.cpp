@@ -5,6 +5,8 @@
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
 // 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
 // 5. A state an aligned backend keeps inside a longer pass never restarts a round's rows or fewer of its prompt.
+// 6. A launch refused with a round still in flight: the request fails, its round is read and the session is reset, so
+//    that its next request runs as on a new session (a backend that refuses to reset a sequence with a round unread).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -279,6 +281,116 @@ void test_prepare_failure_resets_session(const char* model, const flyx_backend_a
                            &rf, &err);
   check(rc3 == 0 && rcf == 0 && r3.usage.reused_tokens == 0 && after_toks == fresh_toks,
         "session recovers cleanly after prepare() failure and matches fresh session");
+}
+
+// A backend that refuses a rewind, a restore or a checkpoint while a round (or the entry of a prefill or a head replay
+// that samples) is unread, on the CPU one (the CUDA backend's rule for a checkpoint; its rewind and restore wait for
+// such rounds and drop them); and the g_refuse_launch-th launch is refused.
+std::map<flyx_seq*, int> g_unread;
+int g_launches = 0, g_refuse_launch = -1;
+std::string g_hook_error;
+
+const char* idle_error() { return g_hook_error.empty() ? g_cpu->last_error() : g_hook_error.c_str(); }
+bool refused_busy(flyx_seq* s) {
+  g_hook_error.clear();
+  if (g_unread[s] <= 0) return false;
+  g_hook_error = "rounds still in flight";
+  return true;
+}
+int idle_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  g_hook_error.clear();
+  const int rc = g_cpu->prefill(p, s, t, n, g);
+  if (rc == 0 && g) ++g_unread[s];
+  return rc;
+}
+int idle_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  g_hook_error.clear();
+  const int rc = g_cpu->prefill_ex(p, s, in, g);
+  if (rc == 0 && g) ++g_unread[s];
+  return rc;
+}
+int idle_replay(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  g_hook_error.clear();
+  const int rc = g_cpu->replay_head(p, s, g);
+  if (rc == 0 && g) ++g_unread[s];
+  return rc;
+}
+int idle_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  g_hook_error.clear();
+  if (++g_launches == g_refuse_launch) {
+    g_hook_error = "launch refused (test)";
+    return -1;
+  }
+  const int rc = g_cpu->launch(p, s, g);
+  if (rc == 0) ++g_unread[s];
+  return rc;
+}
+int idle_read(flyx_seq* s, flyx_round_result* r) {
+  g_hook_error.clear();
+  const int rc = g_cpu->read(s, r);
+  if (rc == 0) --g_unread[s];
+  return rc;
+}
+int idle_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  return refused_busy(s) ? -1 : g_cpu->rewind(s, pos, anchor);
+}
+int idle_restore(flyx_seq* s, int32_t c, int32_t anchor) {
+  return refused_busy(s) ? -1 : g_cpu->restore(s, c, anchor);
+}
+int idle_checkpoint(flyx_seq* s, int32_t c) { return refused_busy(s) ? -1 : g_cpu->checkpoint(s, c); }
+
+void test_launch_refused_with_round_in_flight(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_unread.clear();
+  g_launches = 0;
+  g_refuse_launch = -1;
+  auto delegated = *cpu;
+  delegated.prefill = idle_prefill;
+  delegated.launch = idle_launch;
+  delegated.read = idle_read;
+  delegated.rewind = idle_rewind;
+  delegated.restore = idle_restore;
+  delegated.checkpoint = idle_checkpoint;
+  delegated.last_error = idle_error;
+  if (cpu->prefill_ex) delegated.prefill_ex = idle_prefill_ex;
+  if (cpu->replay_head) delegated.replay_head = idle_replay;
+  flyx_test_delegate(&delegated);
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.speculative = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) return check(false, "load engine for the refused launch test: " + err);
+  const auto prompt = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = 6;
+  rq.ignore_eos = true;
+  auto run = [&](Session& s, std::vector<int32_t>* tokens, GenerateResult* res, std::string* why) {
+    return generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
+      tokens->insert(tokens->end(), t, t + nt);
+      return true;
+    }, res, why);
+  };
+  Session s(&engine), fresh(&engine);
+  if (!s.init(&err) || !fresh.init(&err)) return check(false, "sessions: " + err);
+  // Plain decoding keeps two rounds in flight: the second launch, with the first unread, refused.
+  g_launches = 0;
+  g_refuse_launch = 2;
+  std::vector<int32_t> failed, again, want;
+  GenerateResult r1, r2, rf;
+  std::string why1, why2, whyf;
+  const int rc1 = run(s, &failed, &r1, &why1);
+  g_refuse_launch = -1;
+  check(rc1 != 0 && why1.rfind("launch:", 0) == 0 && g_unread[s.seq()] == 0,
+        "a launch refused with a round in flight fails the request, its round read (" + why1 + "; " +
+            std::to_string(g_unread[s.seq()]) + " unread)");
+  const int rc2 = run(s, &again, &r2, &why2);
+  const int rcf = run(fresh, &want, &rf, &whyf);
+  check(rc2 == 0 && rcf == 0 && r2.usage.reused_tokens == 0 && !want.empty() && again == want,
+        "the session's next request then runs as on a new session (" + why2 + whyf + ")");
+  flyx_test_delegate(cpu);
 }
 
 void test_empty_history_text_tokenize(const char* model, const flyx_backend_api* cpu) {
@@ -1368,6 +1480,7 @@ int main(int argc, char** argv) {
   }
   test_grammar_rollback_near_max_ctx(argv[1], cpu);
   test_prepare_failure_resets_session(argv[1], cpu);
+  test_launch_refused_with_round_in_flight(argv[1], cpu);
   test_empty_history_text_tokenize(argv[1], cpu);
   test_round_costs_learned(argv[1], cpu);
   test_default_max_new_tokens(argv[1], cpu);

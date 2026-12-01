@@ -253,7 +253,8 @@ class Generation {
   bool finish_up();
   // The next call that waits for the device would not wait.
   bool device_ready() const;
-  // The request is over with an error; reset: the device state is unknown.
+  // The request is over with an error; reset: the device state is unknown (the rounds in flight read first, the
+  // session reset).
   bool fail(std::string msg, bool reset);
   bool cancelled() const;
   bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }

@@ -124,7 +124,16 @@ bool Generation::fail(std::string msg, bool reset) {
   e_->end_prefill_loan(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
-  if (reset) s_->reset_after_error();
+  if (reset) {
+    // The rounds it launched and has not read go first, their results dropped (nothing reads them after this): a
+    // backend may refuse to reset a sequence with one unread (the CUDA one waits for them at a rewind and drops them,
+    // the state then unknown past the host's position), and the session's next request would find them.  The first
+    // read that fails ends it, as one would again.
+    flyx_round_result r{};
+    while (in_flight_ > 0 && api_->read(s_->seq(), &r) == 0) --in_flight_;
+    in_flight_ = 0;
+    s_->reset_after_error();
+  }
   phase_ = Phase::kDone;
   return false;
 }
