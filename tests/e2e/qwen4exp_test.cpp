@@ -906,8 +906,9 @@ void test_mapped_separate(const std::string& dir, bool fused) {
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
 std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
-                            bool fused, int tier, const std::vector<int32_t>& prompt) {
+                            bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "") {
   EngineOptions opt = base_opts(backend, fused);
+  if (!extra.empty()) opt.backend_options += "," + extra;
   opt.ple_placement = tier;
   opt.ple_hot_bytes = 1024;
   opt.shards = shards;
@@ -1052,6 +1053,18 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                   trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
+
+  // The offload paths over the merged matrices' views: the dense layers past the first streamed through VRAM
+  // (gpu_layers=1: the GDN layers' qkv|gate and beta|alpha and the hyper-connections' down|inject, row views all), and
+  // experts asked off the device (gpu_experts=2: planes this small take no mapped pages, so gate and up stored apart
+  // stay whole off that path), the whole model's bits.
+  if (backend == "cuda")
+    for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
+      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt);
+      for (const std::string place : {"gpu_layers=1", "gpu_experts=2", "gpu_layers=1,gpu_experts=2"})
+        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place), at),
+              file + " with " + place + ": the whole model's bits");
+    }
 }
 
 // A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
