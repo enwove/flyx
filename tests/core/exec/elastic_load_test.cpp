@@ -78,6 +78,7 @@ uint64_t g_mem_workspace = 0;
 uint64_t g_mem_dflash = 0, g_mem_mtp = 0;  // what a model opened with DFlash2 / MTP holds of the GPU besides
 bool g_opened_dflash = false, g_opened_mtp = false;
 uint64_t g_seq_per_ctx_bytes = 0;
+uint64_t g_seq_fixed_bytes = 64ull << 20;  // beside g_seq_per_ctx_bytes: a session's fixed state on the device
 uint64_t g_oom_raise_floor = 0;
 int g_seq_new_calls = 0;
 // A strata-capable backend under the cpu_ref one (ABI 60, FLYX_KV_AUTO): its switch a backend option's
@@ -295,7 +296,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     g_err = g_backend->last_error();
   } else if (g_seq_per_ctx_bytes > 0) {
     const int dev_pos = std::min(layout->max_ctx, layout->device_positions);
-    out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + (64ull << 20);
+    out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
     out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
@@ -475,6 +476,7 @@ void reset_hooks() {
   g_mem_workspace = 0;
   g_mem_dflash = g_mem_mtp = 0;
   g_seq_per_ctx_bytes = 0;
+  g_seq_fixed_bytes = 64ull << 20;
   g_oom_raise_floor = 0;
   g_seq_new_calls = 0;
   g_total_vram = 0;
@@ -2505,6 +2507,59 @@ int main(int argc, char** argv) {
             "passes the ladder shortened widen back after the split went down (" + std::to_string(e.prefill_chunk()) +
                 " rows, " + std::to_string(int(g_used_layers) - 1) + " layers, opens " + std::to_string(g_open_calls) +
                 "): " + err);
+    }
+    // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
+    // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass
+    // buffers a row.  The passes halve to 256 rows, the session's fixed state still short, a layer more streams, and
+    // the session then takes 2,048 positions on the GPU, leaving no spare room (Qwen3.8-27B Q4_K_M at --ctx 4096, 58
+    // layers: 256-row passes beside 2,048 positions, where --gpu-layers 58 loads 1,024-row passes).  With the switch at
+    // 1,024 the positions past it cost a round nothing (it reads the copy there): the passes take that room back,
+    // 512 rows beside 1,024 positions, a request filling the context priced (fewer passes streaming the layer left in
+    // host memory, no more read by its rounds); 768 rows would leave no position on the GPU, and the rounds reading
+    // 1,024 more over the link cost more than the two passes it saves.  Every position read exactly (the switch at the
+    // context): each position given up is read every round, the passes stay.  The switch is the load's (a backend
+    // option here) and the tokens those of the same split at its own 256-row passes.  Before: 256 rows and 2,048
+    // positions both times.
+    for (const int at : {1024, 4096}) {
+      const auto streamed = [&] {
+        device(512ull << 10, 0, 600ull << 20);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + (600ull << 20);
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 128ull << 10;
+        g_seq_fixed_bytes = 640ull << 20;
+        g_strata = true;
+        EngineOptions eo = options();
+        eo.kv_ram = int64_t(4ull << 30);
+        eo.backend_options = "strata_from=" + std::to_string(at);
+        return eo;
+      };
+      const EngineOptions eo = streamed();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int layers = int(g_used_layers) - 1, positions = loaded ? e.kv_layout().device_positions : -1;
+      const std::string what = std::to_string(e.prefill_chunk()) + " rows, " + std::to_string(positions) +
+                               " positions on the GPU, " + std::to_string(layers) + " layers, opens " +
+                               std::to_string(g_open_calls) + "): " + err;
+      if (at < 4096)
+        check(loaded && layers == 7 && e.prefill_chunk() == 512 && positions == 1024,
+              "passes the ladder shortened take back the session's positions past the switch (" + what);
+      else
+        check(loaded && layers == 7 && e.prefill_chunk() == 256 && positions == 2048,
+              "every position read exactly: the session's positions on the GPU outprice wider passes (" + what);
+      if (!loaded || at == 4096) continue;
+      const auto restored = tokens(e, 300);
+      EngineOptions given = streamed();
+      given.gpu_layers = 7;
+      given.prefill_chunk = 256;
+      Engine same;
+      err.clear();
+      check(same.load(model, given, &err) && same.prefill_chunk() == 256 && !restored.empty() &&
+                tokens(same, 300) == restored,
+            "the restored passes give the tokens of the same split at its own 256-row passes: " + err);
     }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes

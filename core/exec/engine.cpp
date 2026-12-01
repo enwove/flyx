@@ -415,6 +415,10 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
                    &plans_, err, opt_.adaptive))
     return false;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace) {
+    auto [at, fresh] = workspace_at_.emplace(prefill_chunk_, mi.workspace);
+    if (!fresh) at->second = std::min(at->second, mi.workspace);
+  }
   // A drafter whose rounds the backend runs at no width is not in use: named by the caller, the load fails (as a
   // drafter's refused round does, plans.h); chosen by default, the rounds are the ones without it.
   const int refused = plans_.refused_drafter;
@@ -590,8 +594,10 @@ int Engine::auto_prefill_chunk() const {
 }
 
 // Spend only the room left after placing the experts, K/V and the sessions the load planned, on passes of at most
-// `most_rows`.
-bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows) {
+// `most_rows`.  `restore`: passes the ladder shortened before the split went down (their rows before the cut,
+// restore->rows) may also take room the sessions' placement holds, priced (below).
+bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows,
+                           const PassPrice* restore) {
   flyx_seq_size before{};
   if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
   auto host = tiers;
@@ -612,12 +618,75 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
   const int base = prefill_chunk_;
   const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
-  const int rows = base * std::max(1, int(std::min<double>(most, fits)));
+  int rows = base * std::max(1, int(std::min<double>(most, fits)));
+  // Passes the ladder shortened (restore): the split it then took down freed room the session's placement took (the
+  // placer gives one session all the room it holds: more of its K/V positions or low-bit copies on the GPU), so
+  // spare room alone never widens them (Qwen3.8-27B Q4_K_M at --ctx 4096, 58 of 64 layers: 256-row passes beside
+  // 2,048 positions on the GPU).  Up to their rows before the cut, a wider pass also takes the sessions' room, each
+  // session placed again in what the passes leave (account()'s placement, at the load's frozen switch: the same
+  // tokens), where a request filling the context costs less link time with it: its prompt in fewer passes (each
+  // streams the layers left in host memory and reads the cold experts and the prompt's K/V in host memory once,
+  // plan::request_cost's prefill) against its decode rounds reading what then stays in host memory (its K/V below
+  // the switch, the hosted copies past it).  A reply of kReplyGuess tokens (request_plans' prior for a reply not seen
+  // yet); the link's rate prices both alike.  Positions past the switch cost no round (a round reads the copy there),
+  // so they go first.  The 27B's do not pay: its positions come in steps of 2,048 there, so 512-row passes would
+  // leave none, and its rounds would read the 1,377 below the switch (39.5 MB) over the link.
+  flyx_seq_layout layout = budget_.layout;  // the sessions' placement beside the passes chosen
+  if (restore && restore->rows > rows) {
+    constexpr int kReplyGuess = 512;
+    const int ctx = layout.max_ctx;
+    plan::RequestSpan span;
+    span.end = ctx;
+    span.begin = std::max(1, ctx - kReplyGuess);
+    const plan::LinkModel link{};
+    auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
+      const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
+                              std::min(s.strata_from, ctx)};
+      span.chunk = r;
+      const double passes = double((span.begin + r - 1) / r);
+      return plan::request_cost(restore->shape, p, span, link).total() +
+             passes * restore->streamed_bytes / plan::kDefaultLinkBytesPerMs;
+    };
+    // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
+    // seen, else this one's scaled, its fixed part too), and as much more a session as the whole session at the
+    // context was seen to take beside it (its buffers sized by the passes': rings of sliding windows, staging).  The
+    // backend's bills, checked once the wider plan is lowered (refit_workspace), decide; a refusal reloads a quarter
+    // narrower, as for the spare room's passes.
+    const uint64_t ws = budget_.workspace.bytes();
+    const auto widest = workspace_at_.empty() ? workspace_at_.end() : std::prev(workspace_at_.end());
+    auto workspace_at = [&](int r) -> uint64_t {
+      if (const auto at = workspace_at_.find(r); at != workspace_at_.end()) return std::max(at->second, ws);
+      if (widest != workspace_at_.end() && widest->first > base && widest->second > ws)
+        return ws + (widest->second - ws) / uint64_t(widest->first - base) * uint64_t(r - base);
+      return ws / uint64_t(base) * uint64_t(r);
+    };
+    auto session_more = [&](int r) -> uint64_t {
+      const auto a = whole_session_at_.find(base), b = whole_session_at_.find(r);
+      return a != whole_session_at_.end() && b != whole_session_at_.end() ? b->second - std::min(b->second, a->second)
+                                                                          : 0;
+    };
+    double least = cost(rows, layout, before);
+    for (int r = std::min(most, restore->rows / base) * base; r > rows; r -= base) {
+      const uint64_t grow = workspace_at(r) - ws;
+      if (grow >= budget_.sessions_room) continue;
+      const uint64_t each = (budget_.sessions_room - grow) / sessions;
+      if (session_more(r) >= each) continue;
+      flyx_seq_layout l{};
+      flyx_seq_size s{};
+      if (!plan::place_in_room(api_, bm_, tiers, budget_, each - session_more(r), host_room / sessions, &l, &s, ctx,
+                               layout.strata_from))
+        continue;
+      if (const double c = cost(r, l, s); c < least) least = c, rows = r, layout = l;
+    }
+  }
   if (rows <= base) return true;
   retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
+  const flyx_seq_layout kept = budget_.layout;
+  budget_.layout = layout;
   if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
+    budget_.layout = kept;
     api_->plan_free(wide);
     return false;
   }
@@ -929,6 +998,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  workspace_at_.clear();
+  whole_session_at_.clear();
   active_draft_weights_.clear();
   apply_environment(&opt_);
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
@@ -1909,6 +1980,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok) {
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       oom = !ok && budget_.oom;
+      if (budget_.whole_bytes) {
+        auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+        if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+      }
     }
     // What this attempt lacks where its weights opened but its plans (a prefill pass's buffers, a round's graphs) or
     // its session did not fit beside them, the session's shortfall is not known, and the ladder's next step is the
@@ -2069,11 +2144,37 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Passes the ladder shortened before the split went down (the shortening came first, its room then freed by the
     // split) widen back toward their automatic size into the room the load leaves, as mapped experts' do past it:
     // Qwen3.8-27B with streamed layers kept 256-row passes and prefilled 18% slower than at the same split given.
+    // The sessions' placement took that room, so widen_prefill prices taking it back (PassPrice); not where cold
+    // experts run on the CPU, whose passes' cost is not link bytes.
     const bool restore = passes_before_cut > prefill_chunk_;
+    std::optional<PassPrice> price;
+    if (ok && restore && api_->estimate_load) {
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      flyx_load_estimate now{};
+      if (query_estimate(free, total, &now) && !now.cpu_experts) {
+        PassPrice p;
+        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
+        p.rows = passes_before_cut;
+        // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
+        if (resident_layers >= 0 && now.dense_layers > resident_layers) {
+          auto every = make_open_options();
+          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+          flyx_load_estimate all{};
+          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+            p.streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          }
+        }
+        price = p;
+      }
+    }
     bool retry_prefill = false;
     if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
         prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
-        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, wide_prefill ? 4096 : passes_before_cut)) {
+        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, wide_prefill ? 4096 : passes_before_cut,
+                       price ? &*price : nullptr)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;

@@ -493,7 +493,22 @@ class Engine {
   // plans freed to be lowered again; false when nothing is left to give.
   bool give_back();
   bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows);
+  // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
+  // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
+  // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
+  struct PassPrice {
+    plan::JointShape shape;
+    int experts = 0;
+    double streamed_bytes = 0;
+    int rows = 0;
+  };
+  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows,
+                     const PassPrice* restore = nullptr);
+  // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
+  // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan
+  // lowered after a wider one in the same open reports the wider's buffers).  widen_prefill prices wider passes by
+  // them rather than by scaling the workspace it has.
+  std::map<int, uint64_t> workspace_at_, whole_session_at_;
   void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.
