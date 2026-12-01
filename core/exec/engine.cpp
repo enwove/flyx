@@ -1144,6 +1144,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   if (!opt_.vision) opt_.mmproj_file.clear();
   plan::KvTiers tiers;
   if (!set_kv_method(opt_, &tiers, err)) return false;
+  host_keep_profile_ = plan::HostKeepProfile{};
+  host_keep_measured_.store(false);
+  host_keep_session_pending_ = false;
+  host_keep_profile_.exec_working_set = plan::sample_exec_working_set(os::host_memory());
   // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
   double t[7] = {os::now_ms()};
   if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
@@ -1352,6 +1356,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
   const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
+  host_keep_dir_ = os::strata_profile_dir();
+  host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
+  host_keep_key_ = plan::host_keep_key(os::os_release(), opt_.backend, device_.name, os::host_memory());
+  if (host_keep_cache_on_) {
+    if (const auto cached = plan::read_host_keep(host_keep_dir_, host_keep_key_)) {
+      const uint64_t exec_ws = host_keep_profile_.exec_working_set;
+      host_keep_profile_ = *cached;
+      host_keep_profile_.exec_working_set = exec_ws;
+      if (opt_.verbose)
+        log::info("flyx: host_keep profile loaded (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+                  gb(host_keep_profile_.measured_extra).c_str(),
+                  double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+                  host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+    }
+  }
   auto make_open_options = [&]() {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
@@ -1362,9 +1381,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.verbose = opt_.verbose;
     oo.ple_placement = ple_placement;
     oo.ple_hot_bytes = opt_.ple_hot_bytes;
-    const auto mem = os::system_memory();
+    const auto mem = os::host_memory();
     oo.ple_host_room =
-        plan::ResidencyFitter::ple_host_room(mem.total, mem.available, opt_.host_reserved, opt_.ram_reserve);
+        plan::ResidencyFitter::ple_host_room(mem, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
     oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
     oo.auto_from = auto_from;
     oo.kv_fp8 = opt_.kv == FLYX_KV_FP8 ? 1 : 0;
@@ -1381,8 +1400,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<flyx_load_estimate> joint_estimate;
   const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
   auto joint_host_room = [&] {
-    const auto ram = os::system_memory();
-    return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+    const auto ram = os::host_memory();
+    return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   };
   // Of the splits `model`'s weights fit at (resident experts a layer, the other axis as asked), the one whose rounds of
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
@@ -1516,8 +1535,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               return est;
             };
             auto host_room = [&] {
-              const auto ram = os::system_memory();
-              return plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+              const auto ram = os::host_memory();
+              return plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
             plan::ResidencyFitter target_fit;
             if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}))
@@ -1844,9 +1863,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto fit_weights = [&](const flyx_load_estimate& current, uint64_t free, uint64_t total, bool retry,
                          uint64_t shortfall) {
     auto host_room = [&] {
-      const auto ram = os::system_memory();
+      const auto ram = os::host_memory();
       const uint64_t r =
-          plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+          plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
       return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
     };
     auto reclaim = [&] {
@@ -2165,9 +2184,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 return e;
               };
               auto host_avail_now = [&] {
-                const auto ram = os::system_memory();
+                const auto ram = os::host_memory();
                 const uint64_t r =
-                    plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+                    plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
                 return r == UINT64_MAX ? r : r - std::min(r, session_host_least);
               };
               uint64_t hroom = host_avail_now();
@@ -2565,16 +2584,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // non-offloading servers keep their original default full_context_sessions.
     bool wide_prefill = false;
     bool fully_resident = false;
-    if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
-      // Probe before open: the load estimate tests its host backing against available pinned RAM.
+    uint64_t open_pinned = 0, open_pageable = 0;
+    {
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
       if (query_estimate(free, total, &est)) {
-        const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
-                            est.offload_pinned_bytes && !est.cpu_experts;
-        fully_resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
-        wide_prefill = mapped || fully_resident;
+        open_pinned = est.offload_pinned_bytes;
+        open_pageable = est.offload_pageable_bytes;
+        if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
+          const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
+                              est.offload_pinned_bytes && !est.cpu_experts;
+          fully_resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
+          wide_prefill = mapped || fully_resident;
+        }
       }
     }
     if (!link_rate_probed_ && api_->link_rate) {
@@ -2593,6 +2616,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
+    const os::HostMemory before_open = os::host_memory();
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -2601,6 +2625,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
+    if (ok) plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable);
     if (ok && trees_by_switch) {
       const int ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed)
                                    : opt_.max_ctx;
@@ -2618,12 +2643,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok) {
       lower_ms_ = timed_ms_ = 0;
       given_back_ = 0;
+      const os::HostMemory before_lower = os::host_memory();
       ok = lower_and_time(&attempt_err);
+      if (ok) plan::observe_lower(&host_keep_profile_, before_lower, os::host_memory());
       oom = !ok && plans_.oom;
     }
     bool lowered = ok;
     bool host_ctx_oom = false;
     if (ok) {
+      attempt_tiers.host_keep_profile = host_keep_profile_;
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       if (opt_.kv_ram < 0 && budget_.ctx_limit == plan::CtxLimit::kHost) {
         const uint64_t before_host = budget_.host_budget;
@@ -2828,10 +2856,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (fit_experts && had_experts > 0 && resident_experts < had_experts && resident_layers == had_layers &&
             api_->set_expert_residency && !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
           const uint64_t before = held.weights;
-          const auto ram_start = os::system_memory();
+          const auto ram_start = os::host_memory();
           const uint64_t hroom_start =
-              plan::ResidencyFitter::host_room(ram_start.total, ram_start.available, opt_.host_reserved,
-                                               opt_.ram_reserve);
+              plan::ResidencyFitter::host_room(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
           auto host_allows_step = [&](int from_exp, int next_exp) {
             if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_room for resident_experts
             auto oo_from = estimate_options();
@@ -2846,10 +2873,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const uint64_t off_next = e_next.offload_pinned_bytes + e_next.offload_pageable_bytes;
             const uint64_t added_step = off_next > off_from ? off_next - off_from : 0;
             const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
-            const auto ram_now = os::system_memory();
+            const auto ram_now = os::host_memory();
             const uint64_t hroom_now =
-                plan::ResidencyFitter::host_room(ram_now.total, ram_now.available, opt_.host_reserved,
-                                                 opt_.ram_reserve);
+                plan::ResidencyFitter::host_room(ram_now, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             const bool total_ok =
                 hroom_start == UINT64_MAX || (off_next <= hroom_start && sess_host <= hroom_start - off_next);
             const bool step_ok =
@@ -3312,6 +3338,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
   host.reserved = opt_.host_reserved;
   host.ram_reserve = opt_.ram_reserve;
+  host.host_keep_profile = host_keep_profile_;
   host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host) : budget_.host_budget);
   if (full_session_.size.host_mapped > full_session_.size.host ||
       (ledger_.budget() && full_session_.size.device > budget_.sessions_room)) {
@@ -3512,6 +3539,57 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
   return true;
+}
+
+std::optional<os::HostMemory> Engine::begin_host_keep_measure(const plan::SessionPlan& plan) {
+  if (host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  // Measure only when this session is the sole live host allocation; this also lets the first real host-K/V
+  // session replace the GPU-only placeholder held at load once PrefixCache releases it.
+  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return std::nullopt;
+  return os::host_memory();
+}
+
+void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before) {
+  const os::HostMemory after = os::host_memory();
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
+  const bool changed = plan::observe_first_session(&host_keep_profile_, before, after, plan.size.host,
+                                                   plan.size.host_mapped);
+  if (changed && host_keep_cache_on_) plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_);
+  if (changed && opt_.verbose)
+    log::info("flyx: host_keep session alloc (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+              gb(host_keep_profile_.measured_extra).c_str(),
+              double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+              host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+  host_keep_before_alloc_ = before;
+  host_keep_after_alloc_ = after;
+  host_keep_planned_host_ = plan.size.host;
+  host_keep_planned_mapped_ = plan.size.host_mapped;
+  host_keep_session_pending_ = true;
+}
+
+void Engine::observe_first_request(uint64_t snapshot_reserved) {
+  if (host_keep_measured_.load(std::memory_order_acquire)) return;
+  const os::HostMemory after = os::host_memory();
+  std::lock_guard<std::mutex> lock(host_keep_mu_);
+  if (!host_keep_session_pending_) return;
+  // Stop tracking once another session allocates/frees host K/V or SnapshotStore parks a conversation so those
+  // separately budgeted bytes are never attributed to single-session runtime overhead.
+  if (host_in_use() != host_keep_planned_host_ || snapshot_reserved > 0) {
+    host_keep_session_pending_ = false;
+    host_keep_measured_.store(true, std::memory_order_release);
+    return;
+  }
+  if (plan::observe_first_session(&host_keep_profile_, host_keep_before_alloc_, after, host_keep_planned_host_,
+                                  host_keep_planned_mapped_, &host_keep_after_alloc_)) {
+    if (host_keep_cache_on_) plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_);
+    if (opt_.verbose)
+      log::info("flyx: host_keep measured (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
+                gb(host_keep_profile_.measured_extra).c_str(),
+                double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
+                host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
+  }
 }
 
 int Engine::sessions_that_fit() const {

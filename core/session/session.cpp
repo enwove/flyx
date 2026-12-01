@@ -28,6 +28,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
   }
+  const auto hk_before = e_->begin_host_keep_measure(plan);
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     e_->release_mapped(plan.size.host_mapped);
     host_lease_.release();
@@ -41,6 +42,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     }
     return refused("seq_new: " + seq_err);
   }
+  if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   init_error_.clear();
   return true;

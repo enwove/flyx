@@ -4047,20 +4047,34 @@ int main(int argc, char** argv) {
 
   {
     using Fitter = plan::ResidencyFitter;
+    auto mk_mem = [](uint64_t total, uint64_t avail, uint64_t min_free = 0, uint64_t exec_ws = 0) {
+      os::HostMemory m;
+      m.total = m.host_total = total;
+      m.available = m.host_available = avail;
+      m.min_free = min_free;
+      m.process_file = exec_ws;
+      return m;
+    };
+    plan::HostKeepProfile prof;
+    prof.has_measurement = true;
+    prof.measured_extra = 512ull << 20;
+    prof.exec_working_set = 256ull << 20;
+    const uint64_t keep = plan::host_keep(mk_mem(32ull << 30, 10ull << 30, 64ull << 20, 256ull << 20), prof);
     // Only an unreported machine leaves the cap open: none available is none (a memory cgroup at its limit reports 0,
     // and offloading into it gets the process killed).
-    check(Fitter::host_room(0, 0, 0) == UINT64_MAX && Fitter::host_room(16ull << 30, 0, 0) == 0,
+    check(Fitter::host_room(mk_mem(0, 0), 0) == UINT64_MAX && Fitter::host_room(mk_mem(16ull << 30, 0), 0) == 0,
           "unreported host RAM leaves the cap open; none available leaves no room");
-    // --ram-reserve takes host_keep()'s place (32 GiB: 2 GiB) in the room offloaded weights may take.
-    check(Fitter::host_room(32ull << 30, 10ull << 30, 1ull << 30) == (7ull << 30) &&
-              Fitter::host_room(32ull << 30, 10ull << 30, 1ull << 30, 0) == (9ull << 30) &&
-              Fitter::host_room(32ull << 30, 10ull << 30, 0, int64_t(4ull << 30)) == (6ull << 30),
-          "ram_reserve replaces host_keep in the offload host room");
+    // --ram-reserve takes measured host_keep()'s place in the room offloaded weights may take.
+    const os::HostMemory m32 = mk_mem(32ull << 30, 10ull << 30, 64ull << 20, 256ull << 20);
+    check(Fitter::host_room(m32, 1ull << 30, -1, prof) == (10ull << 30) - keep - (1ull << 30) &&
+              Fitter::host_room(m32, 1ull << 30, 0, prof) == (9ull << 30) &&
+              Fitter::host_room(m32, 0, int64_t(4ull << 30), prof) == (6ull << 30),
+          "ram_reserve replaces measured host_keep in the offload host room");
     // A host PLE table's room takes off the same reserves, the host reservation included (review r3).
-    constexpr uint64_t kTotal = 32ull << 30, kAvailable = 10ull << 30;
-    check(Fitter::ple_host_room(kTotal, kAvailable, 1ull << 30) == Fitter::host_room(kTotal, kAvailable, 1ull << 30) &&
-              Fitter::ple_host_room(kTotal, kAvailable, 3ull << 30, 0) == (7ull << 30) &&
-              Fitter::ple_host_room(16ull << 30, 0, 0) == 0 && Fitter::ple_host_room(0, 8ull << 30, 0) == 0,
+    check(Fitter::ple_host_room(m32, 1ull << 30, -1, prof) == Fitter::host_room(m32, 1ull << 30, -1, prof) &&
+              Fitter::ple_host_room(m32, 3ull << 30, 0, prof) == (7ull << 30) &&
+              Fitter::ple_host_room(mk_mem(16ull << 30, 0), 0) == 0 &&
+              Fitter::ple_host_room(mk_mem(0, 8ull << 30), 0) == 0,
           "the PLE table's host room is the offload host room, none where memory is unreported");
     for (bool pages_reclaimed : {false, true}) {
       Fitter fitter;

@@ -235,6 +235,9 @@ HostMemory host_memory() {
   HostMemory m;
   m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
   m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
+  // Unmovable pinned host allocations cannot claim MIGRATE_CMA pages even when page cache currently sits inside CMA
+  // (counted in MemAvailable) or when Linux 7.0 reports dynamic hugetlb CMA in CmaFree with CmaTotal=0.
+  m.cma_free = std::max(proc_kb("/proc/meminfo", "CmaTotal:"), proc_kb("/proc/meminfo", "CmaFree:"));
   if (m.host_total == 0) {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0) m.host_total = uint64_t(pages) * uint64_t(page);

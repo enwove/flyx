@@ -126,6 +126,7 @@ SystemMemory system_memory();
 struct HostMemory {
   uint64_t total = 0, available = 0;            // effective total / available (clamped by cgroup if tighter)
   uint64_t host_total = 0, host_available = 0;  // machine physical RAM before cgroup clamp
+  uint64_t cma_free = 0;  // Linux /proc/meminfo CmaFree: counted in MemAvailable, unclaimable by pinned allocations
   uint64_t min_free = 0;                        // OS reserve watermark (Linux /proc/sys/vm/min_free_kbytes; 0 unknown)
   uint64_t process_rss = 0;                     // process resident set (VmRSS / WorkingSetSize)
   uint64_t process_anon = 0;                    // process anonymous RSS (RssAnon / PrivateUsage)

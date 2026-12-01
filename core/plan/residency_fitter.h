@@ -15,18 +15,19 @@ namespace flyx::plan {
 class ResidencyFitter {
  public:
   using Caps = std::array<int, 2>;
-  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: host_keep()).  Unknown
-  // (UINT64_MAX) only where the machine reports no memory at all: none available is no room (a memory cgroup at its
-  // limit reports 0, and offloading past it gets the process killed).
-  static uint64_t host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
-    if (!total) return UINT64_MAX;
-    available -= std::min(available, ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(total));
-    return available - std::min(available, reserved);
+  // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: measured host_keep()).
+  // Unknown (UINT64_MAX) only where the machine reports no memory at all: none available is no room (a memory cgroup
+  // at its limit reports 0, and offloading past it gets the process killed).
+  static uint64_t host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
+                            const HostKeepProfile& profile = {}) {
+    if (!mem.total) return UINT64_MAX;
+    return host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true);
   }
   // The host room a PLE table may take: host_room()'s, less the same reserves, so the table's placement and the
   // offloaded weights' fit agree on what the host has; none where the machine reports no memory.
-  static uint64_t ple_host_room(uint64_t total, uint64_t available, uint64_t reserved, int64_t ram_reserve = -1) {
-    return total && available ? host_room(total, available, reserved, ram_reserve) : 0;
+  static uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
+                                const HostKeepProfile& profile = {}) {
+    return mem.total && mem.available ? host_room(mem, reserved, ram_reserve, profile) : 0;
   }
 
   // The split with the most on the GPU among those that fit it but not the host room (fit_weights), and its host bytes

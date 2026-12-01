@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -1555,11 +1556,193 @@ int main() {
     check_shortfall_replay(api_auto, tiers, b, 262144, 1024, true, b.ctx_host_cap);
     g_others = 0, g_split = false;
   }
-  // What --kv-ram auto leaves to the rest of the machine: 2 GiB up to 32 GiB of RAM (a 32 GB machine shows 31.2 GiB
-  // to Windows), then a sixteenth.
-  check(plan::host_keep(16 * kGiB) == 2 * kGiB && plan::host_keep(31 * kGiB + kGiB / 5) == 2 * kGiB &&
-            plan::host_keep(64 * kGiB) == 4 * kGiB && plan::host_keep(128 * kGiB) == 8 * kGiB,
-        "host memory kv_ram auto leaves: 2 GiB at least, a sixteenth of the RAM");
+  // Measured host_keep: zero hardcoded RAM fractions (does not scale as total/16 across 16..256 GiB),
+  // physical cold-start floor (2*min_free + exec_ws + load_runtime_growth), Linux CmaFree exclusion,
+  // cgroup v2 kernel accounting cap, first-session overshoot measurement, and atomic per-machine persistence.
+  {
+    os::HostMemory m32, m128, m256;
+    m32.total = m32.host_total = 32 * kGiB;
+    m32.available = m32.host_available = 24 * kGiB;
+    m32.min_free = 67 * kMiB;
+    m32.process_file = 300 * kMiB;
+    m128 = m32;
+    m128.total = m128.host_total = 128 * kGiB;
+    m128.available = m128.host_available = 110 * kGiB;
+    m256 = m32;
+    m256.total = m256.host_total = 256 * kGiB;
+    m256.available = m256.host_available = 220 * kGiB;
+
+    plan::HostKeepProfile cold;
+    cold.exec_working_set = 300 * kMiB;
+    cold.load_runtime_growth = 420 * kMiB;
+    const uint64_t expected_cold = 2 * 67 * kMiB + 300 * kMiB + 420 * kMiB;
+    check(plan::physical_host_floor(m32, cold) == 2 * 67 * kMiB + 300 * kMiB &&
+              plan::host_keep(m32, cold) == expected_cold &&
+              plan::host_keep(m128, cold) == expected_cold &&
+              plan::host_keep(m256, cold) == expected_cold,
+          "cold-start host_keep is physically grounded and does not scale as total/16 across 32..256 GiB");
+
+    // Roomy host (64/128 GiB) gets MORE host K/V budget than old total/16 (4/8 GiB) reserve.
+    plan::KvTiers roomy_tiers{-1, -1};
+    roomy_tiers.host_keep_profile = cold;
+    check(plan::host_budget(roomy_tiers, m128) == m128.host_available - expected_cold &&
+              plan::host_budget(roomy_tiers, m128) > m128.host_available - 8 * kGiB,
+          "roomy 128 GiB host does not shorten context with a 1/16 RAM fraction");
+
+    // Linux 7.0 CmaFree is counted inside MemAvailable but unclaimable by pinned K/V allocations.
+    os::HostMemory m_cma = m32;
+    m_cma.cma_free = 3 * kGiB;
+    check(plan::host_pinnable_available(m_cma, cold) == m32.host_available - 3 * kGiB &&
+              plan::host_budget(roomy_tiers, m_cma) == m32.host_available - 3 * kGiB - expected_cold,
+          "CmaFree is excluded from pinnable host memory");
+
+    // Cgroup v2 kernel-accounted pinned memory detection (at open and first session) and cgroup ceiling.
+    os::HostMemory cg_before = m128;
+    cg_before.cgroup_v2 = true;
+    cg_before.cgroup_limit = 30 * kGiB;
+    cg_before.cgroup_current = 8 * kGiB;
+    cg_before.cgroup_active_file = 1 * kGiB;
+    cg_before.cgroup_inactive_file = 2 * kGiB;
+    cg_before.cgroup_anon = 1 * kGiB;
+    cg_before.cgroup_shmem = 512 * kMiB;
+    cg_before.cgroup_kernel = 3500 * kMiB;
+    cg_before.cgroup_available = 25 * kGiB;
+    cg_before.total = cg_before.cgroup_limit;
+    cg_before.available = cg_before.cgroup_available;
+
+    os::HostMemory cg_after = cg_before;
+    const uint64_t planned_kv = 18 * kGiB;
+    const uint64_t real_extra = 480 * kMiB;
+    cg_after.cgroup_kernel += planned_kv;
+    cg_after.cgroup_anon += 180 * kMiB;
+    cg_after.cgroup_shmem += 300 * kMiB;
+    cg_after.cgroup_current += planned_kv + real_extra;
+    cg_after.process_anon += 180 * kMiB;
+    cg_after.process_shmem += 300 * kMiB;
+    // Simulate +1.2% proportional pinning overhead in MemAvailable drop beyond cgroup delta.
+    const uint64_t pin_overhead = (planned_kv * 12) / 1000;
+    cg_after.host_available -= (planned_kv + real_extra + pin_overhead);
+
+    plan::HostKeepProfile measured;
+    measured.exec_working_set = 300 * kMiB;
+    check(plan::observe_first_session(&measured, cg_before, cg_after, planned_kv, planned_kv) &&
+              measured.has_measurement && measured.cgroup_kernel_accounted &&
+              measured.measured_extra == real_extra &&
+              measured.pin_overhead_ppm >= 11000 && measured.pin_overhead_ppm <= 13000,
+          "observe_first_session detects cgroup v2 kernel accounting, exact overshoot, and pin overhead ppm");
+
+    // Planning on the cgroup v2 host caps K/V at what the cgroup can pin (not 110 GiB machine RAM) and accounts for
+    // measured_extra + physical floor + pin_overhead_ppm.
+    plan::KvTiers cg_tiers{-1, -1};
+    cg_tiers.host_keep_profile = measured;
+    const uint64_t cg_budget = plan::host_budget(cg_tiers, cg_before);
+    const uint64_t expected_cg_keep = 2 * 67 * kMiB + 300 * kMiB + real_extra;
+    const uint64_t raw_cg_spare = cg_before.cgroup_available - expected_cg_keep;
+    check(cg_budget < raw_cg_spare && cg_budget > raw_cg_spare - 512 * kMiB && cg_budget < cg_before.cgroup_limit,
+          "cgroup v2 kernel-accounted host caps K/V to cgroup pinnable room minus measured keep and pin overhead");
+
+    // observe_open detects cgroup v2 kernel accounting and pin overhead on Load #1 from offloaded weights,
+    // and observe_lower accumulates cold-start load_runtime_growth.
+    {
+      os::HostMemory bo = cg_before, ao = cg_before;
+      const uint64_t off_pin = 6 * kGiB;
+      ao.cgroup_kernel += off_pin;
+      ao.cgroup_current += off_pin + 128 * kMiB;
+      ao.process_anon += 128 * kMiB;
+      ao.host_available -= off_pin + 128 * kMiB + (off_pin * 10) / 1000;
+      plan::HostKeepProfile load1;
+      load1.exec_working_set = 300 * kMiB;
+      check(plan::observe_open(&load1, bo, ao, off_pin, 0) && load1.cgroup_kernel_accounted &&
+                load1.load_runtime_growth == 128 * kMiB &&
+                load1.pin_overhead_ppm >= 9000 && load1.pin_overhead_ppm <= 11000,
+            "observe_open detects cgroup v2 kernel accounting, open runtime growth, and pin overhead on Load #1");
+      os::HostMemory al = ao;
+      al.process_anon += 200 * kMiB;
+      al.cgroup_anon += 200 * kMiB;
+      al.cgroup_current += 200 * kMiB;
+      plan::observe_lower(&load1, ao, al);
+      check(load1.load_runtime_growth == 328 * kMiB,
+            "observe_lower accumulates cold-start runtime growth across lower_and_time()");
+    }
+
+    // Linux < 5.18 cgroup v2 (e.g. Linux 5.15) omits `kernel` from memory.stat, yet still charges cuMemCreate(HOST)
+    // mapped K/V to memory.current. observe_first_session must detect that via non-file growth beyond anon + shmem
+    // and NOT misattribute the planned mapped K/V as measured_extra.
+    {
+      os::HostMemory l515_before = cg_before;
+      l515_before.cgroup_kernel = 0;
+      l515_before.cgroup_current = 6 * kGiB;
+      l515_before.cgroup_anon = 900 * kMiB;
+      l515_before.cgroup_shmem = 500 * kMiB;
+      os::HostMemory l515_after = l515_before;
+      const uint64_t planned_total = 23 * kGiB;
+      const uint64_t planned_mapped = 17 * kGiB;
+      const uint64_t planned_shmem = planned_total - planned_mapped;
+      const uint64_t real_extra = 250 * kMiB;
+      l515_after.cgroup_kernel = 0;  // Linux 5.15 omits `kernel` from memory.stat
+      l515_after.cgroup_anon += 50 * kMiB;
+      l515_after.cgroup_shmem += planned_shmem + 200 * kMiB;
+      l515_after.cgroup_current += planned_total + real_extra;
+      // Linux /proc/self/status RssShmem counts BOTH cuMemCreate(HOST) mapped K/V and cudaHostAlloc.
+      l515_after.process_anon += 50 * kMiB;
+      l515_after.process_shmem += planned_total + 200 * kMiB;
+      l515_after.host_available -= planned_total + real_extra;
+
+      plan::HostKeepProfile p515;
+      check(plan::observe_first_session(&p515, l515_before, l515_after, planned_total, planned_mapped) &&
+                p515.has_measurement && p515.cgroup_kernel_accounted && p515.measured_extra == real_extra,
+            "Linux < 5.18 cgroup v2 with RssShmem covering mapped K/V detects accounting and measures exact extra");
+
+      // Even when NVIDIA driver KReclaimable pool reuse keeps cgroup_current delta equal to shmem alone,
+      // RssShmem covering full planned_total must still report exact real_extra (~250 MiB), not planned_mapped!
+      os::HostMemory reuse_after = l515_after;
+      reuse_after.cgroup_current = l515_before.cgroup_current + planned_shmem + real_extra;
+      plan::HostKeepProfile p_reuse;
+      check(plan::observe_first_session(&p_reuse, l515_before, reuse_after, planned_total, planned_mapped) &&
+                p_reuse.has_measurement && p_reuse.measured_extra == real_extra,
+            "RssShmem covering cuMemCreate(HOST) mapped K/V does not inflate measured_extra under driver pool reuse");
+
+      // Post-allocation request growth (after_alloc -> after_peak: CUDA graphs, prefill staging, runtime buffers)
+      // must be captured even when seq_new_in did not fault every planned non-mapped checkpoint byte eagerly.
+      os::HostMemory lazy_alloc = l515_before;
+      lazy_alloc.process_shmem += planned_mapped;  // mapped K/V allocated, 1 GiB planned checkpoints not faulted yet
+      os::HostMemory req_peak = lazy_alloc;
+      req_peak.process_anon += 70 * kMiB;
+      req_peak.process_shmem += 230 * kMiB;  // +300 MiB total post-alloc request growth (< 1 GiB lazy headroom)
+      plan::HostKeepProfile p_post;
+      const bool post_ok =
+          plan::observe_first_session(&p_post, l515_before, req_peak, planned_total, planned_mapped, &lazy_alloc);
+      check(post_ok && p_post.has_measurement && p_post.measured_extra == 300 * kMiB,
+            "observe_first_session with after_alloc captures post-alloc request growth (" +
+                std::to_string(p_post.measured_extra) + " == " + std::to_string(300 * kMiB) + ")");
+    }
+
+    // Atomic per-machine persistence round-trip, staging cleanup, and cache opt-out checks.
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("flyx_hk_test_" + std::to_string(os::process_id()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const std::string key = plan::host_keep_key("Linux 7.0.0-43-generic", "cuda", "RTX 5060 Ti", cg_before);
+    check(plan::host_keep_cache_enabled(tmp_dir.string(), "") &&
+              plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "expert_direct=1,strata_profile=nocache") &&
+              !plan::host_keep_cache_enabled("", ""),
+          "host_keep_cache_enabled honors empty/off dir and strata_profile=off|nocache");
+    check(plan::write_host_keep(tmp_dir.string(), key, measured), "write_host_keep writes atomically");
+    int file_count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
+      (void)entry;
+      ++file_count;
+    }
+    check(file_count == 1, "write_host_keep leaves no stray temp files beside the record");
+    const auto reloaded = plan::read_host_keep(tmp_dir.string(), key);
+    check(reloaded.has_value() && reloaded->has_measurement && reloaded->measured_extra == measured.measured_extra &&
+              reloaded->pin_overhead_ppm == measured.pin_overhead_ppm &&
+              reloaded->cgroup_kernel_accounted == measured.cgroup_kernel_accounted,
+          "read_host_keep round-trips measured_extra, pin_overhead_ppm, and cgroup_kernel_accounted");
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
 
   // seq_size() failure must fail plan::account() with the backend's error instead of succeeding with session_bytes == 0,
   // and distinguish FLYX_ERR_OOM from generic non-OOM failures.

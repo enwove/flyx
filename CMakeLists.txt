@@ -189,6 +189,7 @@ add_library(flyx_core STATIC
   core/vision/image.cpp
   core/plan/plans.cpp
   core/plan/budget.cpp
+  core/plan/host_keep.cpp
   core/plan/joint_fit.cpp
   core/plan/pass_width.cpp
   core/plan/request_plan.cpp

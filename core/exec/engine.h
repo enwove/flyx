@@ -121,7 +121,7 @@ struct EngineOptions {
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
   // kept on the GPU at most (-1: as many as fit).  kv_ram: bytes of host memory for the rest (-1: what the machine
-  // can spare, its available memory less plan::host_keep(): a sixteenth of all of it, at least 2 GiB; 0: none, and
+  // and its cgroup can pin less plan::host_keep(); 0: none, and
   // a context that does not fit the GPU shrinks as before).  kv_method: how attention reads the caches ("exact":
   // every position, every step; "strata[:BITS]": a low-bit copy, "auto[:BITS]": exact, then the copy).
   int kv_gpu = -1;
@@ -133,8 +133,8 @@ struct EngineOptions {
   // Host memory the process takes besides, which kv_ram's auto leaves aside.  (The server's store of parked
   // conversations, is not: it takes what the sessions' K/V leave, Scheduler.)
   uint64_t host_reserved = 0;
-  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / plan::host_keep defaults; 0: let flyx use
-  // all free VRAM / available RAM on a dedicated machine or headless VM).
+  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / measured plan::host_keep defaults; 0: let
+  // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
@@ -367,6 +367,10 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  const plan::HostKeepProfile& host_keep_profile() const { return host_keep_profile_; }
+  std::optional<os::HostMemory> begin_host_keep_measure(const plan::SessionPlan& plan);
+  void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
+  void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
@@ -617,6 +621,15 @@ class Engine {
   ResourceLedger host_ledger_;
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
+  mutable std::mutex host_keep_mu_;
+  plan::HostKeepProfile host_keep_profile_;
+  std::string host_keep_dir_, host_keep_key_;
+  bool host_keep_cache_on_ = false;
+  bool host_keep_session_pending_ = false;
+  os::HostMemory host_keep_before_alloc_;
+  os::HostMemory host_keep_after_alloc_;
+  uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
+  std::atomic<bool> host_keep_measured_{false};
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

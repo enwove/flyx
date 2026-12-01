@@ -10,8 +10,6 @@
 
 namespace flyx::plan {
 
-uint64_t host_keep(uint64_t total_ram) { return std::max<uint64_t>(2ull << 30, total_ram / 16); }
-
 uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
   // Windows pages a process's GPU memory out rather than refuse it, and does so before the GPU is full, the earlier
   // the larger the allocation (backends/cuda/runtime/device_stats.cpp): a 27B session filling the budget on a 16 GB
@@ -48,14 +46,16 @@ GpuHeld held_of(const flyx_memory_info& mi) {
   return h;
 }
 
-// The host memory K/V may take: as asked, or what the machine can spare (its available memory less host_keep() or
-// tiers.ram_reserve, and less what the process takes besides).
+// The host memory K/V may take: as asked, or what the machine and its cgroup can pin (less host_keep() or
+// tiers.ram_reserve, tiers.reserved, and measured proportional pinning overhead).
+uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem) {
+  if (tiers.ram >= 0) return uint64_t(tiers.ram);
+  return host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/true);
+}
+
 uint64_t host_budget(const KvTiers& tiers) {
   if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  const os::SystemMemory m = os::system_memory();
-  const uint64_t base_keep = tiers.ram_reserve >= 0 ? uint64_t(tiers.ram_reserve) : host_keep(m.total);
-  const uint64_t spare = m.available - std::min(m.available, base_keep);
-  return spare - std::min(spare, tiers.reserved);
+  return host_budget(tiers, os::host_memory());
 }
 
 namespace {

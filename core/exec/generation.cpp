@@ -798,6 +798,7 @@ bool Generation::finish_up() {
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
   e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
+  e_->observe_first_request(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,

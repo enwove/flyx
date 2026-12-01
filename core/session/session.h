@@ -127,6 +127,7 @@ class Session {
     store_ = store;
   }
   bool disk_cache() const { return store_ && store_->disk_enabled(); }
+  uint64_t snapshot_store_reserved() const { return store_ ? store_->reserved() : 0; }
   // Before the session goes to another conversation: its checkpoints worth
   // keeping, into `store` (the one kept through tool turns, and the newest),
   // those of its current tokens only.  Returns how many tokens the longest

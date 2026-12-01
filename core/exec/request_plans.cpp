@@ -334,9 +334,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
   // The session's state goes through host memory as a snapshot: a long conversation's may not fit there beside the
   // K/V the host already holds.
-  const auto ram = os::system_memory();
-  const uint64_t host_room = plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved,
-                                                              opt_.ram_reserve);
+  const auto ram = os::host_memory();
+  const uint64_t host_room =
+      plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   if (est.state_bytes > host_room)
     return *note = "kept: the session's state (" + gb(est.state_bytes) + ") does not fit in the host memory free (" +
                    gb(host_room) + ")",
