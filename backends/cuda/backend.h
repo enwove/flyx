@@ -283,7 +283,7 @@ struct BackendOptions {
   // Where the load's strata advice has nothing to measure (the switch at its floor, or no depth worth measuring) but
   // rounds past the switch read the copy: 1 launches the probe's kernels once at load all the same (the unpriced
   // warm-up), so their modules load there and not in a request's first round past the switch.
-  int strata_warm = 0;
+  int strata_warm = 1;
 };
 // The core's placement trial is authoritative over a backend default.
 inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* out) {
