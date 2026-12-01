@@ -76,10 +76,34 @@ double best_pass(int threads, size_t n, Fn fn) {
 }
 
 // The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them: with expert_cpu_kernels ggml's Q8_0 inputs
-// and integer dot, or the GPU's q8 order with expert_cpu_order=gpu, else the generic float kernel) over GGUF NVFP4 rows
-// of the plane, one input row.
-double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool gpu_order) {
+// and integer dot, or the GPU's q8 order with expert_cpu_order=gpu — directly from planes under expert_cpu_planes —
+// else the generic float kernel) over NVFP4 rows of the plane, one input row.
+double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool gpu_order, bool planes) {
   const int dt = FLYX_DT_GGML_NVFP4;
+  if (fast && gpu_order && planes) {
+    PlaneExpertKernel shared = nullptr;
+    const PlaneQuantDot dot = cold_gpu_q8_plane_kernel(dt, kHidden, isa, &shared);
+    if (!dot || !shared) return 0;
+    const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
+    const uint8_t* payload = plane;
+    const uint8_t* scales = plane + rows * p_row;
+    const std::vector<float> x32(kHidden, 1.f);
+    std::vector<ColdQ8> x8(kHidden / 32);
+    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
+    const int slot = 0;
+    ActRows x{&slot, 1, 1, kHidden, dt, x32.data(), x8.data(), 1.f, nullptr, nullptr};
+    std::atomic<float> sink{0};
+    const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
+      float buf[64], sum = 0;
+      for (size_t r = first; r < last; r += 64) {
+        const size_t stop = std::min(r + 64, last);
+        shared(payload, p_row, scales, s_row, int(r), int(stop), x, buf, 64);
+        for (size_t i = 0; i < stop - r; ++i) sum += buf[i];
+      }
+      sink.store(sum, std::memory_order_relaxed);
+    });
+    return s > 0 ? double(rows * row) / s / 1e9 : 0;
+  }
   const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
   const size_t rows = kPlaneBytes / row;
   const QuantDot quant = !fast        ? nullptr
@@ -169,6 +193,7 @@ std::string path_machine(const BackendOptions& o) {
   // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)));
+  if (o.expert_cpu_planes) s += "|planes";
   return s + part;
 }
 
@@ -185,8 +210,10 @@ PathRates measure_rates(const BackendOptions& o) {
   }
   // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
   const CpuIsa isa = cpu_isa_limit(o.expert_simd);
-  r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false);
-  r.cpu_gpu = o.expert_cpu_kernels ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true) : r.cpu_ggml;
+  r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false, false);
+  r.cpu_gpu = o.expert_cpu_kernels
+                  ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true, o.expert_cpu_planes)
+                  : r.cpu_ggml;
   r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
   r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
   r.cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
