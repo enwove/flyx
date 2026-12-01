@@ -437,11 +437,28 @@ void* device_alias(size_t bytes, DevicePieces* out) {
 }
 
 VmmSlab::~VmmSlab() {
-  if (handles.empty()) return;
+  if (handles.empty() && kept.empty()) return;
   const Vmm& v = vmm();
   if (!v.missing.empty()) return;
   for (unsigned long long h : handles)
     if (h) v.release(CUmemGenericAllocationHandle(h));
+  for (unsigned long long h : kept)
+    if (h) v.release(CUmemGenericAllocationHandle(h));
+}
+
+void VmmSlab::hold(size_t pieces) {
+  std::lock_guard<std::mutex> lock(mu);
+  holders.insert(pieces);
+}
+
+void VmmSlab::unhold(size_t pieces) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (const auto it = holders.find(pieces); it != holders.end()) holders.erase(it);
+}
+
+size_t VmmSlab::held() {
+  std::lock_guard<std::mutex> lock(mu);
+  return holders.empty() ? 0 : *holders.rbegin();
 }
 
 void prefill_vmm_free(flyx_bmodel* m) {
@@ -450,21 +467,23 @@ void prefill_vmm_free(flyx_bmodel* m) {
   if (m->prefill_va && v.missing.empty() && m->prefill_slab) {
     const size_t g = m->prefill_slab->gran;
     for (size_t o = 0; o < m->prefill_va_bytes; o += g) v.unmap(CUdeviceptr(m->prefill_va) + o, g);
-    v.address_free(CUdeviceptr(m->prefill_va), m->prefill_va_bytes);
+    v.address_free(CUdeviceptr(m->prefill_va), std::max(m->prefill_va_reserved, m->prefill_va_bytes));
   }
   m->prefill_va = 0;
   m->prefill_va_bytes = 0;
+  m->prefill_va_reserved = 0;
   m->prefill_slab.reset();
   m->prefill_zero_ptr = nullptr;
   m->prefill_zero_bytes = 0;
   m->prefill_dirty = false;
 }
 
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes) {
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve) {
   const Vmm& v = vmm();
   if (!v.missing.empty() || bytes == 0) return nullptr;
   const size_t total = round_up(bytes, v.gran);
   const size_t pieces = total / v.gran;
+  const size_t reserved = std::max(total, round_up(reserve, v.gran));
   auto slab = std::make_shared<VmmSlab>();
   slab->gran = v.gran;
   slab->bytes = total;
@@ -476,11 +495,11 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes) {
   access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
   CUdeviceptr va = 0;
-  if (v.reserve(&va, total, v.gran, 0, 0) != CUDA_SUCCESS) return nullptr;
+  if (v.reserve(&va, reserved, v.gran, 0, 0) != CUDA_SUCCESS) return nullptr;
   size_t mapped_n = 0;
   auto cleanup = [&] {
     for (size_t i = 0; i < mapped_n; ++i) v.unmap(va + i * v.gran, v.gran);
-    v.address_free(va, total);
+    v.address_free(va, reserved);
   };
   for (size_t i = 0; i < pieces; ++i) {
     CUmemGenericAllocationHandle h = 0;
@@ -502,9 +521,84 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes) {
   CK(cudaMemset(reinterpret_cast<void*>(va), 0, bytes));
   m->prefill_va = va;
   m->prefill_va_bytes = total;
+  m->prefill_va_reserved = reserved;
   m->prefill_slab = std::move(slab);
   if (actual_bytes) *actual_bytes = total;
   return reinterpret_cast<void*>(va);
+}
+
+bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
+  const Vmm& v = vmm();
+  VmmSlab* slab = m ? m->prefill_slab.get() : nullptr;
+  if (!slab || !m->prefill_va || !v.missing.empty() || bytes == 0) return false;
+  const size_t total = round_up(bytes, slab->gran);
+  if (total > m->prefill_va_reserved) return false;
+  const size_t g = slab->gran, want = total / g, have = slab->handles.size();
+  const CUdeviceptr va = CUdeviceptr(m->prefill_va);
+  if (fresh) *fresh = total;
+  if (want < have) {
+    // The pieces past the narrower slab: unmapped here; released but where a pool still maps them (kept, in order,
+    // before the ones an earlier narrowing kept): released while a pool maps one, the device would keep it anyway and
+    // a wider slab would make another beside it.
+    const size_t held = slab->held();
+    std::vector<unsigned long long> tail(slab->handles.begin() + std::ptrdiff_t(want), slab->handles.end());
+    tail.insert(tail.end(), slab->kept.begin(), slab->kept.end());
+    for (size_t i = want; i < have; ++i) v.unmap(va + i * g, g);
+    slab->handles.resize(want);
+    slab->kept.clear();
+    for (size_t i = 0; i < tail.size(); ++i) {
+      if (want + i < held) slab->kept.push_back(tail[i]);
+      else if (tail[i]) v.release(CUmemGenericAllocationHandle(tail[i]));
+    }
+  } else if (want > have) {
+    CUmemAllocationProp dp{};
+    dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    CUmemAccessDesc access{};
+    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // Kept pieces back first (a pool's: not zeroed), then new ones; refused part way, the slab as it was.
+    std::vector<unsigned long long> made;
+    size_t reused = 0, mapped = have;
+    auto undo = [&] {
+      for (size_t i = have; i < mapped; ++i) v.unmap(va + i * g, g);
+      for (unsigned long long h : made) v.release(CUmemGenericAllocationHandle(h));
+    };
+    try {
+      for (size_t i = have; i < want; ++i) {
+        CUmemGenericAllocationHandle h = 0;
+        if (reused < slab->kept.size()) {
+          h = CUmemGenericAllocationHandle(slab->kept[reused++]);
+        } else {
+          device_room(g, pieces_floor());
+          if (v.create(&h, g, &dp, 0) != CUDA_SUCCESS) throw OutOfDeviceMemory("prefill buffers: a wider slab's piece");
+          made.push_back(h);
+        }
+        if (v.map(va + i * g, g, 0, h, 0) != CUDA_SUCCESS) {
+          if (!made.empty() && made.back() == h) {
+            v.release(h);
+            made.pop_back();
+          }
+          throw std::runtime_error("prefill buffers: mapping a wider slab's piece");
+        }
+        ++mapped;
+      }
+      if (v.set_access(va + have * g, (want - have) * g, &access, 1) != CUDA_SUCCESS)
+        throw std::runtime_error("prefill buffers: granting access to a wider slab");
+    } catch (...) {
+      undo();
+      throw;
+    }
+    for (size_t i = 0; i < reused; ++i) slab->handles.push_back(slab->kept[i]);
+    slab->kept.erase(slab->kept.begin(), slab->kept.begin() + std::ptrdiff_t(reused));
+    slab->handles.insert(slab->handles.end(), made.begin(), made.end());
+    const size_t first_new = (have + reused) * g;
+    if (fresh) *fresh = first_new;
+    if (total > first_new) CK(cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new));
+  }
+  slab->bytes = total;
+  m->prefill_va_bytes = total;
+  return true;
 }
 
 }  // namespace flyx::cuda
@@ -826,6 +920,7 @@ void flyx_seq::pool_finish() {
   }
   if (shared_pieces > 0) {
     shared_prefill = slab;
+    slab->hold(shared_pieces);
     for (size_t i = 0; i < shared_pieces; ++i)
       check(v.map(va + (owned_pieces + i) * v.gran, v.gran, 0,
                   CUmemGenericAllocationHandle(shared_prefill->handles[i]), 0),
@@ -1674,6 +1769,7 @@ void flyx_seq::release_mapped() {
     }
     for (unsigned long long h : pool_pieces) v.release(CUmemGenericAllocationHandle(h));
     pool_pieces.clear();
+    if (shared_prefill) shared_prefill->unhold(prefill_shared / v.gran);
     shared_prefill.reset();
     pool_va = 0;
     mapped.clear();

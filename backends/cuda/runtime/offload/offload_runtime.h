@@ -33,6 +33,8 @@ class OffloadRuntime {
   // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
   // thrown here, once.
   void take_cold_error(const flyx_seq* sequence);
+  // expert_cold_routes (ABI 66): entries written, 0 without mapped experts.
+  int expert_cold_routes(int rows, double* out, int n_out);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;

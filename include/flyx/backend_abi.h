@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 65u
+#define FLYX_BACKEND_ABI_VERSION 66u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1231,6 +1231,10 @@ typedef struct {
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
    * memory, where without them that context's K/V fits on the device.  0: none. */
   uint64_t speed;
+  /* ABI 66: of `workspace`, what narrower prefill passes keep on the device: the shared prefill buffers' memory a
+   * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
+   * past max(its own, this).  0: all of it. */
+  uint64_t workspace_kept;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -1546,6 +1550,18 @@ typedef struct flyx_backend_api {
    * applies a plan only with no request in flight on the model.  Negative where this model's representation has no
    * such plan (nothing changed).  NULL: the backend applies no plans. */
   int (*plan_apply)(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
+  /* ABI 66: optional.  Where the experts are mapped over host pages, the experts off the device that `rows` rows route
+   * to, were each layer to keep what set_expert_residency(n) keeps, as the placement ranks them (its routing profile,
+   * the scores it places by): out[n] for n = 0 .. n_out - 1, the expected distinct (visit, expert) pairs over every
+   * mapped MoE visit, each expert taken by a row as often as top_k times its share of the layer's scores, the rows
+   * independent.  rows 1: a decoded token's cold routes; a prompt pass's rows: the cold experts it reads.  Returns the
+   * entries written (at most n_out; 0 where the model maps no experts).  Reads only: no page moves, any time. */
+  int32_t (*expert_cold_routes)(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
+  /* ABI 66: optional.  The host link's rate as measured: bytes a millisecond of a copy from pinned host memory to the
+   * device (the copies a prompt pass's cold experts and a residency change's pages take), measured once a process the
+   * first time it is asked (some tens of milliseconds) and kept.  0 with *out set; non-zero where it could not be
+   * measured.  NULL: not reported. */
+  int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

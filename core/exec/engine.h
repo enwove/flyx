@@ -303,7 +303,8 @@ class Engine {
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
-  int prefill_end(int pos, int tokens, int next_cut) const;
+  // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
+  int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
@@ -356,6 +357,7 @@ class Engine {
     flyx_seq_layout layout{};
     int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
     int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
+    int rows = 0;         // the rows a prefill pass took at most
   };
   // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
   // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
@@ -373,11 +375,13 @@ class Engine {
     int expected_length = 0;  // its expected end position (prompt and reply); 0: the prompt and the expected reply
     enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
     bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
+    int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)
   };
   struct PlanEstimate {
     bool ok = false;           // false: why
     std::string why;
     int experts = -1;          // resident experts a layer
+    int rows = 0;              // the rows a prefill pass takes at most (whole passes of the load's joined)
     int copies_gpu = 0, copies_host = 0;
     int device_positions = 0, strata_from = 0;
     uint64_t room_left = 0;    // device bytes the session leaves free
@@ -386,8 +390,14 @@ class Engine {
     uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
     uint32_t expert_pages = 0; // pages whose backing moves (2 MiB each on the CUDA backend)
     int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
+    // The session stays as it is (its placement the same, its sequence holding the passes' rows): residency and
+    // passes move alone, its state not copied (plan_move).
+    bool in_place = false;
     double request_ms = 0;     // the request's predicted link time on it
-    double switch_ms = 0;      // the switch's predicted time
+    double switch_ms = 0;      // the switch's predicted time (a width change's with it)
+    // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a
+    // continued state cannot come back from wider passes: plan_estimate).
+    double back_ms = 0;
     bool switch_pays = false;  // the rule would move there (judge_switch)
     plan::SessionPlan session; // the session's plan there
     plan::RequestSpan span;    // the request it priced
@@ -398,6 +408,12 @@ class Engine {
   std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
+  // Whether a request plan of `experts` a layer and `rows`-row prefill passes fits the device for `session` (holding
+  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes.
+  bool plan_fits(const plan::SessionPlan& session, int experts, int rows) const;
+  // Whether a request plan of `experts` a layer and `rows`-row passes is one a move was undone for, with the engine and
+  // `session` where they were then (plan_estimate passes it over).
+  bool plan_refused(const plan::SessionPlan& session, int experts, int rows) const;
   // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
   // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
   // again); *note says what was decided.
@@ -425,6 +441,18 @@ class Engine {
     int experts = -1;          // resident experts a layer now
     int load_experts = -1;     // ... at load
     int high = 0;              // the most a split may take (the estimate's whole fit)
+    // Prefill passes: the load's own rows (the passes a request's join whole, so their bits are the load's), and the
+    // full-context sessions the room a wider pass takes leaves (the load's widening keeps as many: widen_prefill),
+    // with the device room they take at the load's placement; widths: whether a request's plan may change them (no
+    // --prefill-chunk).
+    int base_rows = 0, planned = 2;
+    uint64_t planned_room = 0;
+    // The most device bytes a residency change towards more experts took beyond the estimate's difference (pages are
+    // placed a plane at a time: about 54 MB for one expert a layer more on Q2_K_XL, 71 MB for sixteen), measured on
+    // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
+    // place does not run the device short part way.
+    uint64_t overshoot = 0;
+    bool widths = false;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -440,17 +468,47 @@ class Engine {
     int since_switch = 1 << 20;  // requests since the last switch
     uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
     int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
+    // Moves undone (plan_move): the split and passes they went for, and where the engine and the session were then
+    // (their split, passes and placement, the device memory free).  A plan does not choose one again while those are
+    // the same (plan_estimate): it would cost the move both ways again for nothing.
+    struct Refused {
+      int experts = -1, rows = 0;
+      int from_experts = -1, from_rows = 0, positions = 0, hosted = 0;
+      uint64_t available = 0;
+      bool short_of_room = false;  // the device ran short part way: no split as large either, at any width
+    };
+    std::deque<Refused> refused;  // newest first, a few
   };
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& open, const std::string& open_text);
+                           const flyx_open_options& open, const std::string& open_text, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
-  // own_held: the session's leases are still held (its own room counts as free for it).
-  bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, plan::PlanPoint* point,
-                      plan::SessionPlan* placed, uint64_t* room_left) const;
+  // own_held: the session's leases are still held (its own room counts as free for it).  keep: the session stays
+  // where it is (its placement and sequence: plan_move in place), the split and passes moving around it.
+  bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows, plan::PlanPoint* point,
+                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false) const;
+  // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
+  // context, and the current (just the current where they are given).
+  std::vector<int> plan_widths() const;
+  // The shared workspace with prefill passes of `rows` rows: as measured at that width (workspace_at_), else on the
+  // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
+  // rows).
+  uint64_t workspace_at(int rows) const;
+  // Prefill passes of `rows` rows from now on (whole passes of the load's joined: the same bits), the shared buffers
+  // and the workspace's lease following: lowered wider first (the buffers grow), or after the wider plan went (they
+  // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  False with *err: the passes as
+  // they were.
+  bool set_pass_rows(int rows, std::string* err);
+  std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
   plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
+  // The backend's cold routes a token at every split (expert_cold_routes, ABI 66) into dyn_.shape, where it reports
+  // them: the placement's routing profile moves with the requests.
+  void plan_refresh_routes();
+  // The request plans' link at load, measured: the backend's copy rate (host_copy_rate, ABI 66) for the reads it prices,
+  // and one expert a layer's residency down and back (set_expert_residency) for a move's rate and fixed time.
+  void plan_seed_link();
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
@@ -466,6 +524,13 @@ class Engine {
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
   uint64_t scratch_keep_ = 0, scratch_short_ = 0;
+  // The calibration prompt's prefill timed once warm (spec::time_rounds, warm_rounds: its rows in one pass): a prompt
+  // pass's cost beside its rows' (the request plans' price of a pass, plan_seed_link).
+  double calib_pass_ms_ = 0;
+  int calib_pass_rows_ = 0;
+  // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
+  // memory a session's strata pool maps), read at each request plan's estimate and move.
+  mutable uint64_t ws_kept_ = 0;
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
@@ -493,7 +558,7 @@ class Engine {
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
-  int unmerged_chunk_ = 0;  // Original automatic chunk when mapped passes share a larger workspace.
+  int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have

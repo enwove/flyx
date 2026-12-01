@@ -471,13 +471,73 @@ void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_r
   }
 }
 
-// The prefill buffers all sessions share, for passes of up to `rows` rows: a
-// wider plan replaces them; sessions only borrow them during a pass.  Allocated
-// from one VMM slab when the driver supports VMM so tiered strata pools can
-// share the same physical memory during decode.
-int ensure_prefill_rows(flyx_bmodel* m, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
-  if (rows <= m->prefill_rows) return 0;
+namespace {
+
+// The bytes the shared prefill buffers of `rows` rows take (alloc_rows' carve, each buffer 256-aligned).
+size_t prefill_rows_bytes(flyx_bmodel* m, int rows) {
+  size_t total = 0;
+  RowBufs probe{};
+  alloc_rows(m, rows, true, &probe, [&](size_t bytes) {
+    const size_t off = total;
+    total += (bytes + 255) / 256 * 256;
+    return reinterpret_cast<void*>(uintptr_t(256) + off);
+  });
+  return total;
+}
+
+// The buffers of `rows` rows carved from `base`, the scratch header a strata session's use dirties noted, and the
+// multimodal staging where the model has vision blocks (so memory() reports it before planning).
+void carve_prefill_rows(flyx_bmodel* m, int rows, void* base) {
+  size_t off = 0;
+  alloc_rows(m, rows, true, &m->prefill_bufs, [&](size_t bytes) {
+    void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
+    off += (bytes + 255) / 256 * 256;
+    return q;
+  });
+  m->prefill_zero_ptr = nullptr;
+  m->prefill_zero_bytes = 0;
+  if (m->prefill_bufs.scratch.row_scale && m->prefill_bufs.scratch.q8) {
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.row_scale);
+    const uintptr_t hi = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.q8);
+    if (hi > lo) {
+      m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
+      m->prefill_zero_bytes = size_t(hi - lo);
+    }
+  }
+  for (const Block& b : m->blocks)
+    if (std::holds_alternative<VisionStemBlock>(b)) {
+      reserve_prefill_inputs(m, rows, rows);
+      break;
+    }
+}
+
+// The addresses a slab reserves: room for passes of 4,096 rows (the widest a request's plan takes on its own), or of
+// `rows` where wider, so a request's plan resizes it in place.
+constexpr int kSlabRows = 4096;
+
+// The shared prefill buffers for `rows` rows.  Over VMM at the slab's own addresses where they hold them
+// (prefill_vmm_resize): narrower, the pieces past them go back to the device but those a strata pool maps (a new slab
+// beside the old one, which such a pool kept whole, took new room for a narrower width: a request's plan moving back
+// to more experts after a document's wide passes found the device short); wider, made in place, a refusal changing
+// nothing.  A strata session occupying the slab keeps its copies (the next pass saves them first: prefill_owner) and
+// the header a pass needs zeroed is zeroed again then (prefill_dirty).  Else made anew: the old ones released first
+// (their room is the new ones'), throwing as the allocations do and leaving none.
+void make_prefill_rows(flyx_bmodel* m, int rows) {
+  const size_t total = prefill_rows_bytes(m, rows);
+  if (m->prefill_slab) {
+    if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
+    size_t fresh = 0;
+    if (prefill_vmm_resize(m, total, &fresh)) {  // throws, the slab and its buffers as they were, where refused
+      const VmmSlab& slab = *m->prefill_slab;
+      m->prefill_bufs = {};
+      carve_prefill_rows(m, rows, reinterpret_cast<void*>(m->prefill_va));
+      m->prefill_bytes = (slab.handles.size() + slab.kept.size()) * slab.gran;
+      m->prefill_dirty = true;
+      CK(cudaDeviceSynchronize());
+      m->prefill_rows = rows;
+      return;
+    }
+  }
   try {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
     // Any session that mapped the previous VMM slab retains its own shared_ptr to the old handles.
@@ -488,14 +548,6 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
-    auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
-    size_t total = 0;
-    RowBufs probe{};
-    alloc_rows(m, rows, true, &probe, [&](size_t bytes) {
-      const size_t off = total;
-      total += align256(bytes);
-      return reinterpret_cast<void*>(uintptr_t(256) + off);
-    });
     // Never in host memory (device_room, device_malloc): a pass reads them a layer at a time.  Where the copies of the
     // head kept for speed left no room, lowering fails and the engine has the backend give those back (trim).  In
     // pieces of the granularity (prefill_vmm_alloc, the whole last one) the floor of pieces; without them,
@@ -503,7 +555,8 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     const size_t gran = vmm_granularity();
     device_room((total + gran - 1) / gran * gran, pieces_floor());
     size_t actual = 0;
-    void* base = prefill_vmm_alloc(m, total, &actual);
+    const size_t reserve = rows < kSlabRows ? prefill_rows_bytes(m, kSlabRows) : total;
+    void* base = prefill_vmm_alloc(m, total, &actual, reserve);
     if (!base) {
       base = device_malloc(total);
       CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
@@ -511,40 +564,45 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
       actual = total;
     }
     m->prefill_bytes = actual;
-    size_t off = 0;
-    alloc_rows(m, rows, true, &m->prefill_bufs, [&](size_t bytes) {
-      void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
-      off += align256(bytes);
-      return q;
-    });
-    if (m->prefill_bufs.scratch.row_scale && m->prefill_bufs.scratch.q8) {
-      const uintptr_t lo = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.row_scale);
-      const uintptr_t hi = reinterpret_cast<uintptr_t>(m->prefill_bufs.scratch.q8);
-      if (hi > lo) {
-        m->prefill_zero_ptr = m->prefill_bufs.scratch.row_scale;
-        m->prefill_zero_bytes = size_t(hi - lo);
-      }
-    }
-    // Pre-allocate multimodal prefill staging when the model has vision blocks so memory() reports it before planning.
-    bool has_vision = false;
-    for (const Block& b : m->blocks)
-      if (std::holds_alternative<VisionStemBlock>(b)) {
-        has_vision = true;
-        break;
-      }
-    if (has_vision) reserve_prefill_inputs(m, rows, rows);
+    carve_prefill_rows(m, rows, base);
     CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
-  } catch (const std::exception& e) {
+  } catch (...) {
     prefill_vmm_free(m);
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
     m->prefill_bufs = {};
     m->prefill_rows = 0;
+    throw;
+  }
+  m->prefill_rows = rows;
+}
+
+}  // namespace
+
+// The prefill buffers all sessions share, for passes of up to `rows` rows: a
+// wider plan replaces them; sessions only borrow them during a pass.  Allocated
+// from one VMM slab when the driver supports VMM so tiered strata pools can
+// share the same physical memory during decode.
+int ensure_prefill_rows(flyx_bmodel* m, int rows) {
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
+  // Wider: always.  Narrower: only over VMM, in place at the slab's addresses (make_prefill_rows); without it the
+  // buffers stay as wide as the widest plan lowered (one allocation).
+  if (rows == m->prefill_rows || (rows < m->prefill_rows && !m->prefill_slab)) return 0;
+  const int had = m->prefill_rows;
+  try {
+    make_prefill_rows(m, rows);
+  } catch (const std::exception& e) {
+    // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
+    // serving left none, and the next prefill read a null buffer); none where even those find no room now.
+    if (had > 0 && had != rows) try {
+        make_prefill_rows(m, had);
+      } catch (const std::exception&) {
+      }
     const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
     return (oom ? fail_oom : fail)(std::string("prefill buffers: ") + e.what());
   }
-  m->prefill_rows = rows;
   return 0;
 }
 
@@ -1041,6 +1099,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
                    m->prefill_embed_rows_cap * sizeof(int32_t) +
                    m->prefill_pos3d_cap * sizeof(int32_t);
+  if (m->prefill_slab) out->workspace_kept = m->prefill_slab->held() * m->prefill_slab->gran;
   size_t fr = 0, tot = 0;
   if (!gpu_memory(&fr, &tot)) return fail("cudaMemGetInfo failed");
   out->free = fr;

@@ -300,7 +300,7 @@ bool Generation::prefill() {
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
+  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_, s_->pass_rows());
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
@@ -319,7 +319,7 @@ bool Generation::prefill() {
   // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
   // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
   if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-    if (const int rows = Session::first_long_pass(n_ - pos_, e_->prefill_chunk())) end = pos_ + rows;
+    if (const int rows = Session::first_long_pass(n_ - pos_, s_->pass_rows())) end = pos_ + rows;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;
