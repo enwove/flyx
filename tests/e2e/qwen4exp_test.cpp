@@ -1358,14 +1358,18 @@ void test_qsa_host(const std::string& dir, bool fused) {
   require(host.api()->restore(b.seq(), 0, anchor) == int(prompt.size()), host.api()->last_error());
   check(decode(host, b, 300) == ta, "the prompt's checkpoint restored after 300 rounds: the same 300 tokens again");
   // A prompt pass of the plan's rows right after a round that wrote as many rows as a round can (given drafts, all of
-  // them accepted): together more than the ring holds, so the round's rows must reach host memory before the pass's
-  // rows take their cells (a chat's next turn after a reply).
-  {
-    const auto& widths = full.lookup_widths();
-    require(!widths.empty() && widths == host.lookup_widths(), "given-draft plans");
+  // them accepted: 16 rows, and 64 with wide rows, the ring then 72 cells): together more than the ring holds, so the
+  // round's rows must reach host memory before the pass's rows take their cells (a chat's next turn after a reply).
+  for (const std::string wide : {std::string(), std::string(",wide=1")}) {
+    Engine wf, wh;
+    load_or_throw(wf, moe, opts(",qsa_host=0" + wide), "qwen4_moe, full residency" + wide);
+    load_or_throw(wh, moe, opts(small + wide), "qwen4_moe, K/V in host memory" + wide);
+    const auto& widths = wf.lookup_widths();
+    require(!widths.empty() && widths == wh.lookup_widths(), "given-draft plans");
     const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
     const int width = widths[widest];
-    require(width < int(ta.size()), "drafts to give");
+    require(width == (wide.empty() ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS) - 1 && width < int(ta.size()),
+            "a given-draft round of as many rows as a round takes" + wide);
     auto turn = [&](Engine& e, Session& s) {
       start(e, s);
       auto given = g;
@@ -1382,11 +1386,12 @@ void test_qsa_host(const std::string& dir, bool fused) {
       read(e, s);
       return decode(e, s, 60);
     };
-    Session c(&full), d(&host);
-    const auto tc = turn(full, c), td = turn(host, d);
+    Session c(&wf), d(&wh);
+    const auto tc = turn(wf, c), td = turn(wh, d);
     check(td == tc, "a prompt pass right after a round of " + std::to_string(width + 1) +
                         " rows, the K/V in host memory: full residency's tokens");
-    check(snapshot(full, c) == snapshot(host, d), "... and the state after them byte for byte");
+    check(snapshot(wf, c) == snapshot(wh, d), "... and the state after them byte for byte (" +
+                                                  std::to_string(width + 1) + " rows)");
   }
 }
 
