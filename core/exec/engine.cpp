@@ -1157,6 +1157,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit_long");
   }
   cost_rows_ = 0;
+  // cost_switch=on|off (with cost_fit=on): the AUTO switch follows the split the cost fit chooses for the target
+  // before the first open (from the load estimate: its rates, the CPU path's routing profile, the session placed as the
+  // joint fit places it), pinned (strata_from) for plain decoding and a drafter alike.  off (the default): the switch
+  // the experts-first fit leaves, as without the cost fit (so today's tokens).
+  bool cost_switch_on = false;
+  if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "cost_switch"); !mode.empty()) {
+    if (mode == "on") cost_switch_on = true;
+    else if (mode != "off") return *err = "invalid cost_switch: " + mode + " (on or off)", false;
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_switch");
+  }
   // plan_switch=auto|on|off (a backend option, as joint_fit): per-request plans (core/exec/request_plans.cpp).  auto
   // and on: where they apply (mapped experts, no --gpu-experts or K/V tiers given); off: the load's plan throughout.
   bool plan_switch = true;
@@ -1354,6 +1364,102 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             room -= std::min(room, held);
           const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
           auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
+          // cost_switch=on: the cost fit's split for the target, before any open, and the switch at its session's exact
+          // positions on the GPU (a whole multiple of 4,096, so plain decoding's and a drafter's loads, estimating from a
+          // few megabytes more or less free memory, freeze the same one); pinned for both (strata_from).  Plain decoding
+          // opens at that split and passes.
+          if (cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts && !joint_estimate &&
+              opt_.prefill_chunk <= 0 && base.cold_path == 3 && base.link_rate > 0 && base.cold_dot_rate > 0 &&
+              base.experts_per_layer > 0 && interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty()) {
+            const int ctx = std::max(1, joint_ctx);
+            const int all_experts = base.experts_per_layer;
+            const int have = resident_experts >= 0 ? resident_experts : [&] {
+              // the experts-first fit's split: the most whose weights and runtime fit
+              for (int n = all_experts; n > 0; --n) {
+                auto opts = make_open_options();
+                opts.gpu_experts_plus_one = flyx_encode_cap(n);
+                flyx_load_estimate e{};
+                if (api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &e) == 0 &&
+                    e.min_runtime_bytes <= device_room && e.weights_bytes <= device_room - e.min_runtime_bytes)
+                  return n;
+              }
+              return 0;
+            }();
+            plan::JointShape shape = joint_shape(target, base, tiers.method, tiers.method_arg);
+            if (api_->estimate_cold_routes && shape.experts > 0) {
+              for (int r = 1; r <= 4096; r *= 2) {
+                std::vector<double> touched(size_t(shape.experts) + 1);
+                const int n = api_->estimate_cold_routes(&target.desc(), &oo, r, touched.data(), int(touched.size()));
+                if (n <= 0) {
+                  shape.cold_rows.clear();
+                  shape.cold_touched.clear();
+                  break;
+                }
+                touched.resize(size_t(n));
+                shape.cold_rows.push_back(r);
+                shape.cold_touched.push_back(std::move(touched));
+              }
+            }
+            plan::LinkModel link;
+            link.bytes_per_ms = base.link_rate / 1e3;
+            link.cold_cost = base.link_rate / base.cold_dot_rate;
+            const uint64_t host_room = joint_host_room(), session_host = uint64_t(ctx) * position;
+            const uint64_t host = host_room - std::min(host_room, session_host);
+            // A split's weights, its runtime at `rows`-row passes (the estimate's, at the automatic 1,024 rows, taken to
+            // grow with the rows: the opened load's own fit measures it), and the one session placed beside them as
+            // the joint fit places it; the incumbent at the experts-first split, today's switch.
+            auto candidate = [&](int n, int rows) {
+              plan::LoadFitCandidate c;
+              auto opts = make_open_options();
+              opts.gpu_experts_plus_one = flyx_encode_cap(n);
+              flyx_load_estimate e{};
+              if (n <= 0 || api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &e) != 0 ||
+                  e.offload_pinned_bytes > host || e.offload_pageable_bytes > host - e.offload_pinned_bytes)
+                return c;
+              plan::JointRequest req;
+              req.ctx = ctx;
+              req.room = device_room;
+              req.min_positions = 1024;
+              req.exact_floor = 4096;
+              const plan::JointCandidate j = plan::joint_candidate(
+                  shape, req, n,
+                  plan::JointWeights{e.weights_bytes, uint64_t(double(e.min_runtime_bytes) * rows / 1024.0)});
+              if (!j.fits) return c;
+              c.point = plan::PlanPoint{n, j.device_positions, j.copies_host,
+                                        std::min(ctx, std::max(j.device_positions, req.exact_floor)), rows};
+              c.fits = true;
+              return c;
+            };
+            std::vector<plan::LoadFitCandidate> cands{candidate(have, 1024)};
+            if (cands[0].fits) cands[0].point.strata_from = std::min(cands[0].point.strata_from, std::max(1, auto_from));
+            for (int rows : {1024, 2048, 4096})
+              for (int n = have; n >= std::max(1, have - 64); --n) {
+                if (n == have && rows == 1024) continue;
+                const plan::LoadFitCandidate c = candidate(n, rows);
+                if (!c.fits) continue;
+                cands.push_back(c);
+                if (c.point.hosted == 0 && c.point.device_positions >= ctx) break;
+              }
+            plan::LoadFitGuard guard;
+            guard.long_weight = cost_long;
+            const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard);
+            if (pick > 0) {
+              const plan::PlanPoint& p = cands[size_t(pick)].point;
+              const int s = std::min(ctx, std::max(4096, p.device_positions / 4096 * 4096));
+              log::info("flyx: cost fit before the open (the target, its estimate): %d experts, %d-row passes, %d "
+                        "positions on the GPU, %d copies hosted: the AUTO switch at %d (the experts-first fit's: %d)",
+                        p.experts, p.rows, p.device_positions, p.hosted, s, auto_from);
+              auto_from = s;
+              clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" +
+                                    std::to_string(s);
+              if (model_->drafters() == 0) {  // plain decoding opens at the target's split and passes
+                resident_experts = p.experts;
+                cost_rows_ = p.rows;
+              }
+            } else if (opt_.verbose) {
+              log::info("flyx: cost fit before the open (the target, its estimate) keeps the experts-first split");
+            }
+          }
         }
       }
     }
