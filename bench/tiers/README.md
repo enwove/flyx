@@ -1,14 +1,15 @@
 # Choosing a model's tiers and drafters
 
 How to measure one model's quantization tiers (GGUF files from the Hub) against its speculative drafters, recommend
-which tiers flyx ships and the drafters of each, choose for every graphics card size the tiers to offer, their
-drafters and context, pack the tiers into `.flyx` files, and check them on a real card. The output is a results report
-(one table of every tier against every drafter, one of every card size, and the recommendation) and one packed file
-per tier offered. People decide what ships and what is uploaded; this procedure measures, recommends and packs.
+which tiers flyx ships and the drafters of each, choose for every graphics card size the tiers to offer, their drafters
+and context, pack the tiers into `.flyx` files, and check them on a real card. The output is a results report (one table
+of every tier against every drafter, one of every card size, and the recommendation) and one packed file per tier
+offered, with the manifest flyx picks among them by. People decide what ships and what is uploaded; this procedure
+measures, recommends and packs.
 
 The tools are in this directory: `run_tiers.sh` (phases `fetch`, `speed`, `oneoff`, `kl`, `fit`, `table`, `pack`,
-`verify`), `tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/` (`qwen38-27b.sh` is the
-worked example). Read `run_tiers.sh`'s header before the first run.
+`manifest`, `verify`), `tiers_table.py`, `setup_box.sh`, and one configuration file per model in `models/`
+(`qwen38-27b.sh` is the worked example). Read `run_tiers.sh`'s header before the first run.
 
 ## 1. Choose the candidates
 
@@ -142,12 +143,14 @@ python3 bench/tiers/tiers_table.py --cards out-27b/cards.json out-9b/cards.json 
 
 KL is against each model's own unquantized weights: it ranks one model's tiers, not one model against another. Where the
 models share a tokenizer, `PPL_BASIS` (the same word in each configuration; run_tiers.sh adds the KL texts' hash) ranks
-them against each other by perplexity over the KL texts, which `kl` measures for every tier: a card's quality tier is
-the lowest ppl of every model's tiers that get `MIN_CTX` there, its long-context tier the lowest of those that get their
-model's own context. Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer
-adds audio tokens no text uses). Without one basis, a card's quality tier is the first model's that offers one, and its
-long-context tier the first model's that gets that model's own context: which model a card gets past the first is the
-order given and `MAX_KL` (set it in the larger model's configuration where its smallest tiers are too far from it).
+them against each other by perplexity over the KL texts, which `kl` measures for every tier: each model picks its own
+tiers by KL as above, and a card's quality tier is the lowest ppl of the models' quality picks there, its long-context
+tier the lowest of their long-context picks. Within a model ppl does not rank: neighbouring tiers differ by less than
+its noise (Qwen3.8-27B UD-Q4_K_M KL 0.0085, ppl 4.1435; UD-IQ4_XS KL 0.0133, ppl 4.1265). Qwen3.8-27B, Qwen3.5-9B and
+Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds audio tokens no text uses). Without one basis,
+a card's quality tier is the first model's that offers one, and its long-context tier the first model's that gets that
+model's own context: which model a card gets past the first is the order given and `MAX_KL` (set it in the larger
+model's configuration where its smallest tiers are too far from it).
 
 The speeds are the timing GPU's unless the card's own were measured: run `speed` on the real card too (`REPS=1` is
 enough: the drafters' order is the timing GPU's), and copy its `speed/`, `mismatches.txt` and `speed-header.txt` into
@@ -191,6 +194,18 @@ are.
 A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
 such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the
 Hub is the people's decision: say where they are and their sizes in `results.md`.
+
+Then write the repository's manifest, what `flyx run <org>/<name>` reads to pick the tier for the user's card
+([models](../../docs/models.md)):
+
+```
+bash bench/tiers/run_tiers.sh manifest bench/tiers/models/<model>.sh
+```
+
+It writes `$OUT/pack/flyx-tiers.json` from `$OUT/cards.json`: per card of the table (with a display and headless), its
+quality and long-context tiers by file name, their drafter and tok/s, and the context each gets at every RAM size. The
+"no drafter" rows are the table's alone. `SMALLER` in the configuration names the smaller model's repository, which
+flyx names to a card no tier suits. Publish it beside the `.flyx` files, at the repository's top, with them.
 
 ## 8. Check on a real card
 
