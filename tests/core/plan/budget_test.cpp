@@ -719,7 +719,10 @@ void check_measured_switch() {
     g_m.answer = 3000;
     Loaded opt;
     load_m(10000000, kCtx, &opt);
-    check(opt.ok && g_m.calls == 0 && opt.budget.layout.strata_from == 5000, "a backend option's switch: not measured");
+    // Asked once all the same (the backend loads what reads past the switch: CUDA's probe kernels), the switch the
+    // option's whatever it answers.
+    check(opt.ok && g_m.calls == 1 && opt.budget.layout.strata_from == 5000,
+          "a backend option's switch: the backend asked once, the option's switch kept");
     reset_m();
     g_b.lock = 3072;
     g_m.answer = 3000;

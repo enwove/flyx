@@ -835,10 +835,8 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
   if (!req) return finish(FLYX_STRATA_DEFAULT, "measurements forgotten");
   try {
     if (layout->method != FLYX_KV_AUTO) return finish(FLYX_STRATA_DEFAULT, "not --kv-method auto");
-    if (m->opt.kernels.strata_from >= 0) return finish(FLYX_STRATA_PINNED, "backend option strata_from");
     if (!strata_takes(m, layout->method_arg ? layout->method_arg : 2))
       return finish(FLYX_STRATA_DEFAULT, "the backend keeps no copy for this model");
-    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     const int n = std::clamp<int>(req->n_widths, 0, FLYX_STRATA_WIDTHS);
     // Rounds past the switch read the copy whether a probe measured it or not: where none ran (the switch nothing
     // prices, at its floor, with no depth worth measuring, or from the profile cache), the probe's kernels' modules
@@ -872,10 +870,17 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
         probe_strata(m, *layout, placed, plan, &unused, &warm_ms, &ignored);
       }
     };
-    const auto unpriced = [&](const char* why) {
+    const auto unpriced = [&](const char* why, int source = FLYX_STRATA_DEFAULT) {
       load_copy_kernels();
-      return finish(FLYX_STRATA_DEFAULT, why);
+      return finish(source, why);
     };
+    // A switch a backend option sets is measured against nothing, but rounds past it read the copy all the same: its
+    // kernels launched once here too (a pinned switch's first request otherwise loaded their modules in its rounds:
+    // Inkling-2-Mini NVFP4 at 256K, a 2.9K request 22% slower on the load that pinned it).
+    if (m->opt.kernels.strata_from >= 0)
+      return m->opt.kernels.strata_from < layout->max_ctx ? unpriced("backend option strata_from", FLYX_STRATA_PINNED)
+                                                           : finish(FLYX_STRATA_PINNED, "backend option strata_from");
+    if (m->opt.strata_profile == strata_profile::Mode::off) return finish(FLYX_STRATA_DEFAULT, "strata_profile=off");
     // Every round the advice guards was timed at load: a width without its own time would price the switch from none.
     std::vector<strata_profile::Width> widths;
     for (int i = 0; i < n; ++i) {

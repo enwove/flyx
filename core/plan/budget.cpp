@@ -789,9 +789,18 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   // layout's, or the backend keeps no copy for this model (every position exact whatever the switch).
   flyx_seq_layout one = kept;
   one.strata_from = 1;
-  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
+  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1) {
+    // A switch an option sets is priced against nothing, but rounds past it read the copy: the backend is asked once
+    // all the same, so it loads what reads it (CUDA launches the probe's kernels, their modules loaded here and not in
+    // a request's first rounds: a 2.9K request on a load that pinned its switch ran 22% slower without).
+    if (measure && api->prepare_strata_advice && pinned && at_one.strata_from < ctx) {
+      budget->switch_measured = api->prepare_strata_advice(bm, &kept, measure, &budget->switch_report) == 0;
+      budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
+      if (!budget->switch_measured) budget->switch_report = flyx_strata_report{};
+    }
     return freeze(kept, now,
                   at_one.strata_from < ctx || pinned ? "a backend option" : "the backend keeps no copy for this model");
+  }
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
   // A backend that measures (prepare_strata_advice) may find the copy faster even with every position on the GPU: a
