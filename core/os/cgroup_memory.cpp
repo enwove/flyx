@@ -85,13 +85,48 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
       // memory.high too (systemd's MemoryHigh=, Kubernetes' memory QoS, often 0.9 of the limit): past it the kernel
       // throttles every allocation of the cgroup, and pinned pages cannot be reclaimed to get back under it, so a load
       // sized past it stalls where one past memory.max is killed.  "max" in either: no limit there.
-      uint64_t max = 0, high = 0, used = 0;
+      uint64_t used = 0;
       if (!number(read(dir + "/memory.current"), &used)) continue;
+      const std::string stat = read(dir + "/memory.stat");
+      const uint64_t anon = stat_value(stat, "anon");
+      const uint64_t shmem = stat_value(stat, "shmem");
+      const uint64_t kernel = stat_value(stat, "kernel");
+      const uint64_t file_mapped = stat_value(stat, "file_mapped");
+      const uint64_t active_file = stat_value(stat, "active_file");
+      const uint64_t inactive_file = stat_value(stat, "inactive_file");
+      uint64_t swap_max = UINT64_MAX;
+      if (uint64_t s = 0; number(read(dir + "/memory.swap.max"), &s) && s < kNoLimit) swap_max = s;
+      const bool first_v2 = !m.v2;
+      m.v2 = true;
+      m.swap_limit = std::min(m.swap_limit, swap_max);
+      if (first_v2 && !m.limited()) {
+        m.current = used;
+        m.anon = anon;
+        m.shmem = shmem;
+        m.kernel = kernel;
+        m.file_mapped = file_mapped;
+        m.active_file = active_file;
+        m.inactive_file = inactive_file;
+      }
+      uint64_t max = 0, high = 0;
       const bool has_max = number(read(dir + "/memory.max"), &max), has_high = number(read(dir + "/memory.high"), &high);
       if (!has_max && !has_high) continue;
       const uint64_t limit = std::min(has_max ? max : UINT64_MAX, has_high ? high : UINT64_MAX);
-      const std::string stat = read(dir + "/memory.stat");
-      take(&m, limit, used, stat_value(stat, "active_file") + stat_value(stat, "inactive_file"));
+      if (limit >= kNoLimit) continue;
+      const uint64_t held = used - std::min(used, active_file + inactive_file);
+      const uint64_t avail = limit - std::min(limit, held);
+      const bool tighter = !m.limited() || avail < m.available;
+      m.limit = std::min(m.limit, limit);
+      m.available = std::min(m.available, avail);
+      if (tighter) {
+        m.current = used;
+        m.anon = anon;
+        m.shmem = shmem;
+        m.kernel = kernel;
+        m.file_mapped = file_mapped;
+        m.active_file = active_file;
+        m.inactive_file = inactive_file;
+      }
     }
     if (m.limit != UINT64_MAX) return m;
   }
@@ -105,7 +140,9 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
     const std::string stat = read(dir + "/memory.stat");
     // The hierarchy's limit (a parent's tighter one included) where the kernel gives it.
     if (const uint64_t h = stat_value(stat, "hierarchical_memory_limit"); h > 0) limit = std::min(limit, h);
+    const uint64_t prev_limit = m.limit;
     take(&m, limit, used, stat_value(stat, "total_active_file") + stat_value(stat, "total_inactive_file"));
+    if (m.limit != prev_limit) m.v2 = false;
   }
   return m;
 }

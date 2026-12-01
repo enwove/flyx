@@ -317,16 +317,28 @@ ProcessUsage process_usage() {
 
 bool gpu_memory_paged() { return false; }  // the CUDA backend keeps Windows' floors itself (os.h)
 
-SystemMemory system_memory() {
-  SystemMemory m;
+HostMemory host_memory() {
+  HostMemory m;
   MEMORYSTATUSEX s{};
   s.dwLength = sizeof(s);
   if (GlobalMemoryStatusEx(&s)) {
-    m.total = s.ullTotalPhys;
-    m.available = s.ullAvailPhys;
+    m.total = m.host_total = s.ullTotalPhys;
+    m.available = m.host_available = s.ullAvailPhys;
+  }
+  PROCESS_MEMORY_COUNTERS_EX pm{};
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
+    m.process_rss = pm.WorkingSetSize;
+    m.process_anon = pm.PrivateUsage;
   }
   return m;
 }
+
+SystemMemory system_memory() {
+  const HostMemory m = host_memory();
+  return {m.total, m.available};
+}
+
+std::string os_release() { return "Windows"; }
 
 double system_cpu_seconds() {
   FILETIME idle, kernel, user;  // kernel's time counts the idle time in

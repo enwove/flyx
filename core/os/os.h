@@ -2,6 +2,7 @@
 // Everything that differs between operating systems lives behind this header.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -119,6 +120,40 @@ struct SystemMemory {
   uint64_t total = 0, available = 0;
 };
 SystemMemory system_memory();
+
+// Detailed host memory snapshot: machine figures, process resident parts, OS reserve watermark, and (on Linux)
+// the memory cgroup's counters so callers can measure host growth and detect cgroup-charged pinned memory.
+struct HostMemory {
+  uint64_t total = 0, available = 0;            // effective total / available (clamped by cgroup if tighter)
+  uint64_t host_total = 0, host_available = 0;  // machine physical RAM before cgroup clamp
+  uint64_t min_free = 0;                        // OS reserve watermark (Linux /proc/sys/vm/min_free_kbytes; 0 unknown)
+  uint64_t process_rss = 0;                     // process resident set (VmRSS / WorkingSetSize)
+  uint64_t process_anon = 0;                    // process anonymous RSS (RssAnon / PrivateUsage)
+  uint64_t process_file = 0;                    // process file-backed RSS (RssFile: executable, shared libs, mmaps)
+  uint64_t process_shmem = 0;                   // process shared RSS (RssShmem: cudaHostAlloc)
+  bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
+  uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
+  uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
+  uint64_t cgroup_current = 0;                  // cgroup memory.current
+  uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
+  uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
+  uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
+  uint64_t cgroup_file_mapped = 0;              // cgroup memory.stat: file_mapped
+  uint64_t cgroup_active_file = 0;              // cgroup memory.stat: active_file
+  uint64_t cgroup_inactive_file = 0;            // cgroup memory.stat: inactive_file
+  uint64_t cgroup_swap_limit = UINT64_MAX;      // cgroup memory.swap.max (0 when swap disabled; UINT64_MAX unlimited)
+
+  bool cgroup_limited() const { return cgroup_limit != UINT64_MAX; }
+  uint64_t cgroup_held() const {
+    return cgroup_current - std::min(cgroup_current, cgroup_active_file + cgroup_inactive_file);
+  }
+};
+HostMemory host_memory();
+
+// Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows"): distinguishes hosts whose
+// kernel memory accounting differs when persisting per-machine measurements.
+std::string os_release();
+
 // The seconds the machine's processors have been busy since it started, all of them added up (a second of 16 busy
 // processors is 16): two readings give its load between them.  0 where the system does not say.
 double system_cpu_seconds();

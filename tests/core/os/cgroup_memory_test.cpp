@@ -117,7 +117,52 @@ int main() {
     fs.f["/sys/fs/cgroup/memory/memory.limit_in_bytes"] = "9223372036854771712\n";
     fs.f["/sys/fs/cgroup/memory/memory.usage_in_bytes"] = std::to_string(GiB);
     const auto m = fs.of("5:memory:/\n");
-    check(m.limit == UINT64_MAX && m.available == UINT64_MAX, "v1 unlimited: no limit");
+    check(m.limit == UINT64_MAX && m.available == UINT64_MAX && !m.v2, "v1 unlimited: no limit");
+  }
+  {  // v2 with kernel-charged pinned memory and swap disabled (Linux >= 7.0 container).
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = std::to_string(30 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.swap.max"] = "0\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(24 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(800 * MiB) + "\nshmem " + std::to_string(500 * MiB) + "\nkernel " +
+        std::to_string(6 * GiB) + "\nfile_mapped " + std::to_string(17 * GiB) + "\nactive_file " +
+        std::to_string(1 * GiB) + "\ninactive_file " + std::to_string(15 * GiB) + "\n";
+    const auto m = fs.of("0::/\n");
+    check(m.v2 && m.limited(), "v2 kernel-charged container detected");
+    check(m.current == 24 * GiB && m.anon == 800 * MiB && m.shmem == 500 * MiB && m.kernel == 6 * GiB &&
+              m.file_mapped == 17 * GiB && m.active_file == GiB && m.inactive_file == 15 * GiB,
+          "v2 memory.stat fields parsed");
+    check(m.held() == 8 * GiB && m.available == 22 * GiB, "v2 held() and available match");
+    check(m.swap_limit == 0, "v2 memory.swap.max=0 parsed");
+  }
+  {  // v2 unlimited: limit and available stay UINT64_MAX, while v2 counters are still readable.
+    Files fs;
+    fs.f["/sys/fs/cgroup/memory.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/memory.swap.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/memory.current"] = std::to_string(12 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/memory.stat"] =
+        "anon " + std::to_string(2 * GiB) + "\nkernel " + std::to_string(5 * GiB) + "\nactive_file " +
+        std::to_string(3 * GiB) + "\ninactive_file " + std::to_string(2 * GiB) + "\n";
+    const auto m = fs.of("0::/\n");
+    check(m.v2 && !m.limited() && m.limit == UINT64_MAX && m.available == UINT64_MAX,
+          "v2 unlimited keeps UINT64_MAX limit/available");
+    check(m.kernel == 5 * GiB && m.held() == 7 * GiB && m.swap_limit == UINT64_MAX,
+          "v2 unlimited still exposes kernel/held/swap_limit");
+  }
+  {  // Nested v2: counters come from the level with the least headroom; swap_limit is the tightest.
+    Files fs;
+    fs.f["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(16 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.swap.max"] = "max\n";
+    fs.f["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(2 * GiB);
+    fs.f["/sys/fs/cgroup/a/b/memory.stat"] = "kernel " + std::to_string(1 * GiB) + "\n";
+    fs.f["/sys/fs/cgroup/a/memory.max"] = std::to_string(64 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.swap.max"] = "0\n";
+    fs.f["/sys/fs/cgroup/a/memory.current"] = std::to_string(60 * GiB);
+    fs.f["/sys/fs/cgroup/a/memory.stat"] = "kernel " + std::to_string(12 * GiB) + "\n";
+    const auto m = fs.of("0::/a/b\n");
+    check(m.v2 && m.limit == 16 * GiB && m.available == 4 * GiB && m.kernel == 12 * GiB && m.swap_limit == 0,
+          "nested v2 picks counters from tightest-headroom cgroup and tightest swap_limit");
   }
   return flyx::test::finish("cgroup_memory_test");
 }

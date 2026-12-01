@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -230,15 +231,25 @@ ProcessUsage process_usage() {
   return u;
 }
 
-SystemMemory system_memory() {
-  SystemMemory m;
-  m.total = proc_kb("/proc/meminfo", "MemTotal:");
-  m.available = proc_kb("/proc/meminfo", "MemAvailable:");
-  if (m.total == 0) {
+HostMemory host_memory() {
+  HostMemory m;
+  m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
+  m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
+  if (m.host_total == 0) {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page > 0) m.total = uint64_t(pages) * uint64_t(page);
+    if (pages > 0 && page > 0) m.host_total = uint64_t(pages) * uint64_t(page);
   }
+  m.total = m.host_total;
+  m.available = m.host_available;
+  m.process_rss = proc_kb("/proc/self/status", "VmRSS:");
+  m.process_anon = proc_kb("/proc/self/status", "RssAnon:");
+  m.process_file = proc_kb("/proc/self/status", "RssFile:");
+  m.process_shmem = proc_kb("/proc/self/status", "RssShmem:");
 #if defined(__linux__)
+  if (std::ifstream mf("/proc/sys/vm/min_free_kbytes"); mf) {
+    uint64_t kb = 0;
+    if (mf >> kb) m.min_free = kb * 1024;
+  }
   // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
   // the process, however much the machine has free.
   const auto read = [](const std::string& path) {
@@ -247,10 +258,32 @@ SystemMemory system_memory() {
     return text;
   };
   const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
+  m.cgroup_v2 = cg.v2;
+  m.cgroup_limit = cg.limit;
+  m.cgroup_available = cg.available;
+  m.cgroup_current = cg.current;
+  m.cgroup_anon = cg.anon;
+  m.cgroup_shmem = cg.shmem;
+  m.cgroup_kernel = cg.kernel;
+  m.cgroup_file_mapped = cg.file_mapped;
+  m.cgroup_active_file = cg.active_file;
+  m.cgroup_inactive_file = cg.inactive_file;
+  m.cgroup_swap_limit = cg.swap_limit;
   m.total = std::min(m.total, cg.limit);
   m.available = std::min(m.available, cg.available);
 #endif
   return m;
+}
+
+SystemMemory system_memory() {
+  const HostMemory m = host_memory();
+  return {m.total, m.available};
+}
+
+std::string os_release() {
+  utsname u{};
+  if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+  return "posix";
 }
 
 double system_cpu_seconds() {

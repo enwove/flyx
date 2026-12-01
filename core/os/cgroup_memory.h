@@ -5,6 +5,7 @@
 // by it would be stopped by the kernel's out-of-memory killer instead of a clear refusal.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -12,16 +13,30 @@
 namespace flyx::os {
 
 struct CgroupMemory {
-  uint64_t limit = UINT64_MAX;      // the tightest limit of the process's cgroup and its parents
-  uint64_t available = UINT64_MAX;  // the least headroom among them: limit less what that cgroup holds for good
+  uint64_t limit = UINT64_MAX;       // the tightest limit of the process's cgroup and its parents
+  uint64_t available = UINT64_MAX;   // the least headroom among them: limit less what that cgroup holds for good
+  bool v2 = false;                   // true when a cgroup v2 hierarchy was read
+  uint64_t current = 0;              // memory.current of the limiting cgroup (or deepest v2 cgroup when unlimited)
+  uint64_t anon = 0;                 // memory.stat: anonymous pages
+  uint64_t shmem = 0;                // memory.stat: shared / cudaHostAlloc page-locked pages
+  uint64_t kernel = 0;               // memory.stat: kernel pages (on Linux >= 7.0, cuMemCreate(HOST) / pinned driver pages)
+  uint64_t file_mapped = 0;          // memory.stat: mapped file pages (executables, shared libraries, mmaps)
+  uint64_t active_file = 0;          // memory.stat: active reclaimable file cache
+  uint64_t inactive_file = 0;        // memory.stat: inactive reclaimable file cache
+  uint64_t swap_limit = UINT64_MAX;  // tightest memory.swap.max (0 when swap is disabled; UINT64_MAX when unlimited)
+
+  bool limited() const { return limit != UINT64_MAX; }
+  uint64_t held() const { return current - std::min(current, active_file + inactive_file); }
 };
 
 // read(path) returns a file's text, empty when it cannot be read.  proc_self_cgroup: /proc/self/cgroup's text.
 // A cgroup's headroom is its limit less what it holds, its page cache's file pages (active and inactive, which
-// reclaim gives back before the limit stops anything) not counted.  Pinned host memory is shared memory there (shmem),
-// not file pages, so it counts as held.  cgroup v2 (memory.max, memory.current, memory.stat) is read first, then v1
+// reclaim gives back before the limit stops anything) not counted.  Pinned host memory is shared memory (shmem) or,
+// on Linux >= 7.0 with cgroup v2, kernel memory (kernel), not file pages, so it counts as held.  cgroup v2
+// (memory.max, memory.high, memory.current, memory.stat, memory.swap.max) is read first, then v1
 // (memory.limit_in_bytes, memory.usage_in_bytes, memory.stat's total_ fields); a private cgroup namespace shows its
-// own cgroup as the root, which is read as well.  No limit anywhere: both UINT64_MAX.
+// own cgroup as the root, which is read as well.  No limit anywhere: limit and available are UINT64_MAX (v2 stat
+// counters are still filled from the deepest readable v2 cgroup).
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read);
 
