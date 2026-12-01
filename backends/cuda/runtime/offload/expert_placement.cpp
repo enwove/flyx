@@ -75,8 +75,8 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   cold_ = std::move(w);
 }
 
-void OffloadRuntime::finish_prompt(cudaStream_t stream, int decode_limit) {
-  if (mapped_) mapped_->finish_prompt(stream, decode_limit);
+void OffloadRuntime::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
+  if (mapped_) mapped_->finish_prompt(stream, decode_limit, context_room);
 }
 
 void OffloadRuntime::start_rounds(cudaStream_t stream) {

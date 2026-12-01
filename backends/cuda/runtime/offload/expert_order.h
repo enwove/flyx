@@ -2,14 +2,19 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <numeric>
 #include <span>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "core/interfaces/atomic_file.h"
+#include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
 
@@ -115,8 +120,16 @@ inline std::string encode_learned(const LearnedPlacement& l) {
     }
   return out;
 }
+constexpr size_t kMaxLearnedBytes = 4096;
+
+inline double max_learned_rows(int max_ctx = INT_MAX) {
+  return double(std::max(0, max_ctx)) * double(FLYX_MAX_WIDE_ROWS);
+}
+
 // False (and *l untouched) for anything but encode_learned's text: another version, a value out of range.
-inline bool decode_learned(const std::string& text, LearnedPlacement* l) {
+// `rows` must be either -1 (no reply measured yet) or in [0, max_rows].
+inline bool decode_learned(const std::string& text, LearnedPlacement* l, double max_rows = max_learned_rows()) {
+  if (!std::isfinite(max_rows) || max_rows < 0) return false;
   std::istringstream in(text);
   std::string word;
   int version = 0;
@@ -125,6 +138,7 @@ inline bool decode_learned(const std::string& text, LearnedPlacement* l) {
   while (in >> word) {
     if (word == "rows") {
       if (!(in >> got.rows) || !std::isfinite(got.rows)) return false;
+      if (got.rows != -1.0 && !(got.rows >= 0.0 && got.rows <= max_rows)) return false;
     } else if (word == "octave") {
       int o = -1;
       double lambda = -1;
@@ -137,6 +151,27 @@ inline bool decode_learned(const std::string& text, LearnedPlacement* l) {
   }
   *l = got;
   return true;
+}
+
+// Reads and decodes a learned-*.txt file, refusing files larger than kMaxLearnedBytes without buffering the tail.
+inline bool load_learned_file(const std::filesystem::path& path, LearnedPlacement* l,
+                              double max_rows = max_learned_rows()) {
+  const auto text = interfaces::read_small_file(path, kMaxLearnedBytes);
+  return text && decode_learned(*text, l, max_rows);
+}
+
+// Expected decode rows a prompt's placement serves.  `decode_limit` (< 0 when the request named no limit below
+// max_ctx) and `context_room` (max_ctx - position, < 0 when unknown) are hard upper bounds in tokens (scaled by
+// planned_rows for speculative verification rows per token); `replies` (< 0 before any reply was measured) falls back
+// to `decode_limit` when named else `prompt_rows`, still capped by `context_room`.
+inline double expected_decode_rows(double replies, double prompt_rows, int decode_limit, int context_room,
+                                   int planned_rows) {
+  const double rows_per_tok = double(std::max(1, planned_rows));
+  const double limit_cap = decode_limit >= 0 ? double(decode_limit) * rows_per_tok : HUGE_VAL;
+  const double ctx_cap = context_room >= 0 ? double(context_room) * rows_per_tok : HUGE_VAL;
+  if (replies >= 0) return std::min({replies, limit_cap, ctx_cap});
+  const double base = decode_limit >= 0 ? double(decode_limit) : std::max(0.0, prompt_rows);
+  return std::min(base, ctx_cap);
 }
 
 // How many of a placement's moves pay, taken in the order of their gain: move i saves gain_ms[i] ms a decode row over

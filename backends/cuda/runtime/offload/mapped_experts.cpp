@@ -813,15 +813,11 @@ void ExpertAddressSpace::measure_copies() {
   if (ms > 0) copy_ms_per_byte_ = double(ms) / double(pages.size() * granule_);
 }
 
-double ExpertAddressSpace::expected_rows(int decode_limit, cudaStream_t stream) const {
-  const auto session = sessions_learned_.find(stream);
+double ExpertAddressSpace::expected_rows(int decode_limit, cudaStream_t stream, int context_room) const {
+  const auto session = stream ? sessions_learned_.find(stream) : sessions_learned_.end();
   const double replies =
       session != sessions_learned_.end() && session->second.rows >= 0 ? session->second.rows : learned_.rows;
-  const double cap = decode_limit >= 0 ? double(decode_limit) * std::max(1, planned_rows()) : HUGE_VAL;
-  if (replies >= 0) return std::min(replies, cap);
-  // No reply measured yet: the limit the request names; one naming none (its limit the context's end, a million
-  // tokens or so) is no measure of its reply, which is taken as long as its prompt.
-  return decode_limit >= 0 ? double(decode_limit) : mix_rows_;
+  return expected_decode_rows(replies, mix_rows_, decode_limit, context_room, planned_rows());
 }
 
 std::filesystem::path ExpertAddressSpace::learned_file() const {
@@ -1134,7 +1130,7 @@ void ExpertAddressSpace::fit_prompt_mixture(cudaStream_t stream) {
                  rows, expected, mix_rows_, fit, sessions_learned_[stream].mixture.at(mix_rows_, kUnfittedPromptWeight));
 }
 
-void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit) {
+void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   // One session, or one request among resident sessions: a server keeps a session for each conversation it has
@@ -1152,7 +1148,7 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit) {
     // The moves wait for the request's first round (start_rounds): the first token goes out without them, and a reply
     // that ends with it moves nothing.
     if (pending_ && moves_due()) {
-      move_rows_ = expected_rows(decode_limit, stream);
+      move_rows_ = expected_rows(decode_limit, stream, context_room);
       move_due_.store(true, std::memory_order_release);
       pending_ = false;
     }
@@ -1273,7 +1269,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
         fit_prompt_mixture(stream);
         if (pending_ && moves_due()) {
           try {
-            promote(Placement::BetweenRequests, expected_rows(-1, stream));
+            promote(Placement::BetweenRequests, expected_rows(-1, nullptr));
             refused_moves_ = 0;
           } catch (const PageMoveRefused& e) {
             move_refused(e);
@@ -1331,9 +1327,7 @@ void ExpertAddressSpace::load_profile() {
   if (!profile_.empty()) {
     load_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers);
     if (learned_cache_) {
-      std::ifstream in(learned_file(), std::ios::binary);
-      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      if (decode_learned(text, &learned_) && verbose_)
+      if (load_learned_file(learned_file(), &learned_) && verbose_ && learned_.rows >= 0)
         std::fprintf(stderr, "flyx-cuda: this machine's earlier requests: %.0f decode rows a reply\n", learned_.rows);
     }
   }
@@ -1734,8 +1728,8 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     sc.max_top_k = top_k;
     sc.pairs = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
     sc.tasks = static_cast<MoeTask*>(dev(size_t(top_k) * sizeof(MoeTask)));
-    // The down GEMM's per-route outputs, as a round's scratch holds them: without them moe_down takes a serial path
-    // (k_moe_nvfp4_down_serial, without the 8-bit staging) that decode never runs.
+    // The down GEMM's per-route outputs, as a round's scratch holds them: without down_buf, packed GGML skips 8-bit
+    // staging (can_q8) and NVFP4 falls back to k_moe_nvfp4_vec_sum (with moe_vec) or k_moe_nvfp4_down_serial.
     sc.down_buf = static_cast<float*>(dev(size_t(top_k) * K * sizeof(float)));
     sc.n_tasks = static_cast<int*>(dev(sizeof(int)));
     sc.stage_elems = size_t(top_k) * std::max(K, I);  // either GEMM's rows staged

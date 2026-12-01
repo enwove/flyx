@@ -107,7 +107,7 @@ public:
   // kind of request was fitted to (PromptMixture), and price the moves the decode after it repays, `decode_limit`
   // tokens at most (negative: the request named none, its limit the context's end).  The moves wait for its first
   // round (start_rounds).
-  void finish_prompt(cudaStream_t stream, int decode_limit);
+  void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
   void start_rounds(cudaStream_t stream);
@@ -213,7 +213,7 @@ private:
   // The decode rows a placement made now is expected to serve: the recent replies' (the session's on `stream`, else
   // this machine's, kept between loads), at most the request's own limit (`decode_limit` tokens of planned_rows() rows;
   // negative: none named).  Before any reply: that limit, or where it names none the prompt's rows.
-  double expected_rows(int decode_limit, cudaStream_t stream) const;
+  double expected_rows(int decode_limit, cudaStream_t stream, int context_room = -1) const;
   // learned_, kept between loads beside the decode profile (read by load_profile; written after a request's end that
   // learned, outside the locks, one write at a time under save_mu_).
   std::filesystem::path learned_file() const;

@@ -119,6 +119,82 @@ int main() {
                     back.mixture.at(3000, -1) == -1,
                 "nothing learned yet reads back as nothing learned");
 
+    // Bounds on decode_learned: accept -1, 0, and values up to max_learned_rows(max_ctx); reject negative values
+    // other than -1, non-finite values, and values above the ceiling without modifying *l.
+    {
+      cuda::LearnedPlacement guard;
+      guard.rows = 19;
+      const double lim4k = cuda::max_learned_rows(4096);
+      test::check(!cuda::decode_learned("flyx-expert-learned 1\nrows 1e300\n", &guard) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows " +
+                                                std::to_string(cuda::max_learned_rows() * 2.0) + "\n",
+                                            &guard) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows " + std::to_string(lim4k + 1.0) + "\n",
+                                            &guard, lim4k) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows -5\n", &guard) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows -0.5\n", &guard) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows inf\n", &guard) &&
+                      !cuda::decode_learned("flyx-expert-learned 1\nrows nan\n", &guard) &&
+                      guard.rows == 19,
+                  "decode_learned rejects out-of-range, negative (other than -1), and non-finite rows");
+      cuda::LearnedPlacement ok_val;
+      test::check(cuda::decode_learned("flyx-expert-learned 1\nrows 0\n", &ok_val, lim4k) && ok_val.rows == 0 &&
+                      cuda::decode_learned("flyx-expert-learned 1\nrows -1\n", &ok_val, lim4k) && ok_val.rows == -1 &&
+                      cuda::decode_learned("flyx-expert-learned 1\nrows " + std::to_string(lim4k) + "\n", &ok_val,
+                                           lim4k) &&
+                      ok_val.rows == lim4k,
+                  "decode_learned accepts -1, 0, and max_learned_rows(max_ctx)");
+    }
+
+    // load_learned_file enforces the 4 KiB file-size cap without overwriting *out.
+    {
+      namespace fs = std::filesystem;
+      const fs::path cap_dir = fs::temp_directory_path() / "flyx_learned_cap_test";
+      std::error_code ec;
+      fs::remove_all(cap_dir, ec);
+      fs::create_directories(cap_dir, ec);
+      const fs::path ok_file = cap_dir / "ok.txt";
+      const fs::path big_file = cap_dir / "big.txt";
+      {
+        std::ofstream out(ok_file, std::ios::binary);
+        out << cuda::encode_learned(l);
+      }
+      {
+        std::ofstream out(big_file, std::ios::binary);
+        std::string padded = cuda::encode_learned(l);
+        padded.append(cuda::kMaxLearnedBytes + 1 - padded.size(), ' ');
+        out.write(padded.data(), std::streamsize(padded.size()));
+      }
+      cuda::LearnedPlacement loaded;
+      test::check(cuda::load_learned_file(ok_file, &loaded) && loaded.rows == 412.5,
+                  "load_learned_file loads valid file within 4 KiB cap");
+      loaded.rows = 77;
+      test::check(!cuda::load_learned_file(big_file, &loaded) && loaded.rows == 77,
+                  "load_learned_file rejects file exceeding 4 KiB cap without touching output");
+      fs::remove_all(cap_dir, ec);
+    }
+
+    // expected_decode_rows enforces remaining context_room even when decode_limit is unset (-1, i.e. sample->limit
+    // >= max_ctx), on both warm (measured replies) and cold (prompt-length fallback) paths.
+    {
+      // Warm: measured 500 rows, no explicit decode_limit (-1), only 6 tokens left before max_ctx.
+      test::check(cuda::expected_decode_rows(500.0, 4090.0, -1, 6, 1) == 6.0 &&
+                      cuda::expected_decode_rows(500.0, 4090.0, -1, 6, 4) == 24.0 &&
+                      cuda::expected_decode_rows(500.0, 4096.0, -1, 0, 4) == 0.0,
+                  "expected_decode_rows warm path caps replies by remaining context_room");
+      // Cold: no reply measured yet (-1), prompt 4090 rows, no explicit decode_limit (-1), only 6 tokens left.
+      test::check(cuda::expected_decode_rows(-1.0, 4090.0, -1, 6, 1) == 6.0 &&
+                      cuda::expected_decode_rows(-1.0, 4090.0, -1, 6, 4) == 24.0 &&
+                      cuda::expected_decode_rows(-1.0, 4096.0, -1, 0, 4) == 0.0,
+                  "expected_decode_rows cold path caps prompt fallback by remaining context_room");
+      // Tighter explicit decode_limit still wins over larger context_room and replies.
+      test::check(cuda::expected_decode_rows(500.0, 4000.0, 10, 100, 1) == 10.0 &&
+                      cuda::expected_decode_rows(500.0, 4000.0, 10, 100, 4) == 40.0 &&
+                      cuda::expected_decode_rows(-1.0, 4000.0, 10, 100, 4) == 10.0 &&
+                      cuda::expected_decode_rows(500.0, 4000.0, -1, -1, 4) == 500.0,
+                  "expected_decode_rows honors explicit decode_limit and unbounded (-1, -1)");
+    }
+
     // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
     // Windows), stages via a unique sibling file (never touching a pre-existing .part), cleans up temp files on
     // failure, handles concurrent writers cleanly, retries transient Windows sharing violations, and bounds reads.
