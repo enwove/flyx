@@ -262,6 +262,56 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+template <bool MINS>
+__global__ void __launch_bounds__(256)
+    k_swiglu_moe_q8(const float* __restrict__ gu, int ld_gu, int I, int8_t* __restrict__ q8_a,
+                    float* __restrict__ q8_d, float* __restrict__ q8_s) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int units = I >> 5;
+  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const size_t row_at = size_t(r) * ld_gu;
+  const bool aligned4 = (ld_gu & 3) == 0 && (I & 3) == 0 && (reinterpret_cast<uintptr_t>(gu) & 15u) == 0;
+  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
+    const int grp = base + g_in_warp;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (grp < units) {
+      const size_t off = size_t(grp) * 32 + 4 * sub;
+      const float* gs = gu + row_at + off;
+      const float* us = gs + I;
+      float4 g4, u4;
+      if (aligned4) {
+        g4 = *reinterpret_cast<const float4*>(gs);
+        u4 = *reinterpret_cast<const float4*>(us);
+      } else {
+        g4 = make_float4(gs[0], gs[1], gs[2], gs[3]);
+        u4 = make_float4(us[0], us[1], us[2], us[3]);
+      }
+      v = make_float4(silu(g4.x) * u4.x, silu(g4.y) * u4.y, silu(g4.z) * u4.z, silu(g4.w) * u4.w);
+    }
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float dg = 0.f;
+    int s16 = 0;
+    if (grp < units) {
+      dg = m / 127.f;
+      const int p0 = q8_of(v.x, dg), p1 = q8_of(v.y, dg), p2 = q8_of(v.z, dg), p3 = q8_of(v.w, dg);
+      const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
+                              (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
+      reinterpret_cast<uint32_t*>(q8_a + size_t(r) * I + size_t(grp) * 32)[sub] = packed;
+      if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
+      if constexpr (MINS) s16 = p0 + p1 + p2 + p3;
+    }
+    if constexpr (MINS) {
+      s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
+      s16 += __shfl_xor_sync(0xffffffffu, s16, 2);
+      if (grp < units && (sub & 3) == 0) q8_s[(size_t(r) * units + grp) * 2 + (sub >> 2)] = dg * float(s16);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(256)
     k_moe_stage_bf16(const float* x, int ldx, int K, bf16* __restrict__ out) {
   pdl_trigger();
@@ -1724,6 +1774,21 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
   return sums_ok && sc->q8_a && sc->q8_d && sc->stage_elems >= size_t(rows) * K;
 }
 
+bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
+  if (!W.packed() || !W.blk.q8 || rows <= 0 || top_k <= 0 || K <= 0 || K % 32 != 0 || !sc || !sc->q8_a || !sc->q8_d ||
+      !sc->down_buf)
+    return false;
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  if (!ops) return false;
+  if (ops->mins && (!sc->q8_s || K % 128 != 0)) return false;
+  if (sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K)) return false;
+  const bool has_sc = sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
+  const int pass = L.pass_rows ? L.pass_rows : rows;
+  const int chunk =
+      moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K, W.blk.q8 && ops->mmq);
+  return rows <= chunk;
+}
+
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
   return !opts(L).moe_vec && !W.packed() && W.q && K > 0 && K % 64 == 0 && moe_round_scratch(W, rows, top_k, sc) &&
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
@@ -1738,9 +1803,27 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
     throw std::runtime_error("MoE bank requires grouped projection scratch for the entire tile");
 }
 
+void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {
+  if (rows <= 0 || I <= 0) return;
+  if (I % 32 != 0 || (mins && I % 128 != 0) || !sc.q8_a || !sc.q8_d || (mins && !sc.q8_s))
+    throw std::runtime_error("swiglu_moe_q8: invalid dimensions or Q8 scratch");
+  const int units = I >> 5;
+  for (int at = 0; at < rows;) {
+    const int count = std::min(rows - at, kMaxGridY);
+    const float* g = gu + size_t(at) * ld_gu;
+    int8_t* a = sc.q8_a + size_t(at) * I;
+    float* d = sc.q8_d + size_t(at) * units;
+    float* s = sc.q8_s ? sc.q8_s + size_t(at) * units * 2 : nullptr;
+    if (mins) k_swiglu_moe_q8<true><<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
+    else k_swiglu_moe_q8<false><<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
+    at += count;
+  }
+}
+
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank) {
+                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank,
+                     const ExpertMat* W_up) {
   check_bank(bank, W, rows, top_k, sc, L);
   const int first = bank.first;
   cudaStream_t st = L.st;
@@ -1749,13 +1832,16 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     throw std::runtime_error("moe_gate_up: pre-staged input and BF16 output require a staged Q8 round");
   if (act_bf16 && (!fuse_act || ld_out != I))
     throw std::runtime_error("moe_gate_up: BF16 output requires contiguous fused activations");
+  if (W_up && (!fuse_act || !W.packed() || !W_up->packed() || W.blk.dtype != W_up->blk.dtype || !W.blk.q8 ||
+               !W_up->blk.q8 || W.N != I || W_up->N != I || W.n_experts != W_up->n_experts))
+    throw std::runtime_error("moe_gate_up: separate W_up requires matching packed Q8 gate/up weights with N == I");
   if (W.packed()) {
     blocks_init();
     const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int pass = L.pass_rows ? L.pass_rows : rows;
-    const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I);
+    const bool mmq = !W_up && ops->mmq && (!fuse_act || W.N == 2 * I);
     const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(K), W.blk.q8 && mmq);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -1767,8 +1853,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       if (can_q8 && !q8_ready) moe_stage_q8(xc, ldx, K, rc, *sc, ops->mins, st);
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
-      // rows: separately stored gate and up (Qwen4Exp) take it unfused.
-      const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
+      // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
+      const int mma = (!W_up && can_q8 && has_sc) ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -1777,7 +1863,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         grouped = rc == rows ? bm : 0;
       }
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16);
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, W_up);
     }
     return grouped;
   }
@@ -1825,7 +1911,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
 
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch) {
+                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, bool q8_ready) {
   check_bank(dispatch.range, W, rows, top_k, sc, L);
   const int first = dispatch.range.first;
   if ((dispatch.defer_reduce || first >= 0) && (!sc || !sc->down_buf))
@@ -1842,6 +1928,10 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     const int pass = L.pass_rows ? L.pass_rows : rows;
     const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K,
                                        W.blk.q8 && ops->mmq);
+    if (q8_ready && (rows > chunk || !W.blk.q8 || !sc || !sc->q8_a || !sc->q8_d || !sc->down_buf ||
+                     (ops->mins && (!sc->q8_s || K % 128 != 0)) ||
+                     sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K)))
+      throw std::runtime_error("moe_down: q8_ready requires a single staged Q8 chunk");
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
       const float* ac = act + size_t(r0) * top_k * ld_act;
@@ -1850,7 +1940,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       float* oc = out + size_t(r0) * ld_out;
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
-      if (can_q8) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
+      if (can_q8 && !q8_ready) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
       const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma) && has_sc) {
@@ -1902,15 +1992,16 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
 
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready, bf16* act_bf16) {
+                const Launch& L, bool q8_ready, bf16* act_bf16, const ExpertMat* W_up) {
   return moe_bank_gate_up(x, ldx, W, eidx, rows, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, out, ld_out, sc, L,
-                          q8_ready, act_bf16, {});
+                          q8_ready, act_bf16, {}, W_up);
 }
 
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16, int grouped) {
-  moe_bank_down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, {});
+              const bf16* act_bf16, int grouped, bool q8_ready) {
+  moe_bank_down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, {},
+                q8_ready);
 }
 
 }  // namespace flyx::cuda

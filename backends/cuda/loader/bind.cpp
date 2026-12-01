@@ -1236,7 +1236,10 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
         const auto& hc = std::get<HcBlock>(m->blocks[size_t(hb)]);
         out.push_back(&hc.down);
         out.push_back(&hc.up);
-        if (hc.phase == FLYX_HC_MIX) out.push_back(&hc.inject);
+        if (hc.phase == FLYX_HC_MIX) {
+          out.push_back(&hc.inject);
+          out.push_back(&hc.down_inject);
+        }
       }
     }
   } else if (const auto* d = std::get_if<DFlashBlock>(&m->blocks[size_t(block)])) {
@@ -1493,7 +1496,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
           hc.down = shape_lin(d, o, {b.hc.down});
           hc.up = shape_lin(d, o, {b.hc.up});
-          if (hc.phase == FLYX_HC_MIX) hc.inject = shape_lin(d, o, {b.hc.inject});
+          if (hc.phase == FLYX_HC_MIX) {
+            hc.inject = shape_lin(d, o, {b.hc.inject});
+            hc.down_inject = shape_lin(d, o, {b.hc.down, b.hc.inject});
+          }
         }
         put_block(m, i, std::move(hc));
         break;
@@ -2005,9 +2011,13 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         hc.rank = b.hc.rank;
         if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
           hc.norm = norm(L, b.hc.norm);
-          hc.down = L.lin(b.hc.down);
+          if (hc.phase == FLYX_HC_MIX && L.can_stack({b.hc.down, b.hc.inject})) {
+            hc.down_inject = L.lin_stack({b.hc.down, b.hc.inject});
+          } else {
+            hc.down = L.lin(b.hc.down);
+            if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin(b.hc.inject);
+          }
           hc.up = L.lin(b.hc.up);
-          if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin(b.hc.inject);
         }
         put_block(m, i, std::move(hc));
         break;
@@ -2092,9 +2102,13 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         hc.rank = b.hc.rank;
         if (hc.phase == FLYX_HC_MIX || hc.phase == FLYX_HC_COLLAPSE) {
           hc.norm = norm(L, b.hc.norm);
-          hc.down = L.lin(b.hc.down);
+          if (hc.phase == FLYX_HC_MIX && L.can_stack({b.hc.down, b.hc.inject})) {
+            hc.down_inject = L.lin_stack({b.hc.down, b.hc.inject});
+          } else {
+            hc.down = L.lin(b.hc.down);
+            if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin(b.hc.inject);
+          }
           hc.up = L.lin(b.hc.up);
-          if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin(b.hc.inject);
         }
         put_block(m, i, std::move(hc));
         break;
