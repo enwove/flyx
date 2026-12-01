@@ -570,17 +570,34 @@ bool Generation::finish_prefill() {
   return true;
 }
 
+static bool single_allowed_token(const std::vector<uint32_t>& mask) {
+  int found = 0;
+  for (uint32_t w : mask) {
+    if (!w) continue;
+    if ((w & (w - 1)) != 0 || ++found > 1) return false;
+  }
+  return found == 1;
+}
+
 void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan) {
   *params = g_;
   // A token the thinking budget forces is chosen under the mask from the start, not chosen again after: where no round
   // is in flight, so that the budget's state is the reply's.  Behind one in flight it may be stale (that round may
   // write the forced token, or the marker's last), and a mask from it would force the token again: such a round goes
   // unmasked, rejected() checks it when it is read.  No mask once the reply the grammar holds has ended (rejected()):
-  // its matcher has none to give.
+  // its matcher has none to give.  On the reply's opening round with none in flight, also mask when the grammar allows
+  // exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked rejection,
+  // rollback, and discarded in-flight round.
   masked = (masked || (thinking_.forced() >= 0 && in_flight_ == 0)) && constrained();
   if (masked) {
     fill_mask();
     params->mask = mask_.data();
+  } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
+    req_.grammar->allowed(mask_.data());
+    if (single_allowed_token(mask_)) {
+      masked = true;
+      params->mask = mask_.data();
+    }
   }
   if (round.lookup) {
     params->drafts = s_->rounds().drafts().data();
@@ -606,12 +623,26 @@ bool Generation::launch(const RoundChoice& round, bool masked) {
   flyx_plan* plan = nullptr;
   prepare_round(round, masked, &params, &plan);
   launch_epoch_[in_flight_] = e_->generation_epoch();
+  // One-time round-graph capture on an idle sequence (nothing in flight) is host setup, not GPU decode work.
+  // Exclude that setup span from decoding_ms_ and launch_ms_[0] when graph_stats reports a new capture.
+  const bool check_capture = alone_ && !batched_ && in_flight_ == 0 && api_->graph_stats != nullptr;
+  flyx_graph_stats gs_before{};
+  const bool have_before = check_capture && api_->graph_stats(s_->seq(), &gs_before) == 0;
   const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
   if (api_->launch(plan, s_->seq(), &params) != 0) {
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
   }
-  launch_ms_[in_flight_] = alone_ && !batched_ ? launching : kUntimed;
+  double launch_at = launching;
+  if (have_before) {
+    flyx_graph_stats gs_after{};
+    if (api_->graph_stats(s_->seq(), &gs_after) == 0 && gs_after.captured > gs_before.captured) {
+      const double after = os::now_ms();
+      decoding_ms_ += after - launching;
+      launch_at = after;
+    }
+  }
+  launch_ms_[in_flight_] = alone_ && !batched_ ? launch_at : kUntimed;
   launch_at_[in_flight_] = static_cast<int>(s_->tokens().size());
   launch_idle_[in_flight_] = in_flight_ == 0;
   launched_[in_flight_++] = round;
@@ -632,7 +663,8 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
 }
 
 bool Generation::round_ready() const {
-  return in_rounds() && !stage_due_ && in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
+  return in_rounds() && !stage_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
+         in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
 bool Generation::next_round(NextRound* out) {
