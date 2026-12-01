@@ -1567,11 +1567,11 @@ void forget_f32_copies();
 void make_dv_tables(flyx_bmodel* m, int i);
 
 // loader/weights.cpp
-void make_draft_weights(flyx_bmodel* m);
+void make_draft_weights(flyx_bmodel* m, int max_ctx = 0);
 void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
-uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: what trim() gives back first
+uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: everything trim() gives back
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);

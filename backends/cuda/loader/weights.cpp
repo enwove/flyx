@@ -243,7 +243,7 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
   }
 }
 
-// trim()'s first two steps: the head's W12 copies, then the certified head's (the target's rounds alone read them).
+// Everything trim() gives back: W12 and certified target heads, NVFP4 draft head, and 1-bit draft/Markov heads.
 uint64_t head_speed_bytes(const flyx_bmodel* m) {
   uint64_t n = 0;
   const auto& ko = m->opt.kernels;
@@ -251,7 +251,17 @@ uint64_t head_speed_bytes(const flyx_bmodel* m) {
     if (const auto* h = std::get_if<HeadBlock>(&b)) {
       n += w12_bytes(h->w12, size_t(h->vocab), size_t(h->hidden), size_t(h->w12_escapes));
       if (ko.head_cert && !ko.head_fp8) n += cert_bytes(*h);
+      if (h->draft.q) {
+        const size_t vh = size_t(h->vocab) * size_t(h->hidden);
+        n += vh / 2 + vh / 16 + size_t(h->vocab) * sizeof(float);
+      }
+      if (h->coarse.bits || h->coarse.scales) n += sign_head_bytes(h->vocab, h->hidden);
     }
+  if (m->dspark_block >= 0) {
+    const auto& d = block<DSparkBlock>(m, m->dspark_block);
+    if (d.markov_coarse.bits || d.markov_coarse.scales)
+      n += sign_head_bytes(block<HeadBlock>(m, d.head).vocab, d.markov_rank);
+  }
   return n;
 }
 
@@ -312,7 +322,7 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
 // Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
 // left here are the head copies drafts pick candidates from, for every drafter that reads the target's head (MTP,
 // DFlash2, DSpark).
-void make_draft_weights(flyx_bmodel* m) {
+void make_draft_weights(flyx_bmodel* m, int max_ctx) {
   if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact ||
       (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
     return;
@@ -324,6 +334,51 @@ void make_draft_weights(flyx_bmodel* m) {
   if (m->mtp_block >= 0) add_head(block<MtpBlock>(m, m->mtp_block).head);
   if (m->dflash_block >= 0) add_head(block<DFlashBlock>(m, m->dflash_block).head);
   if (m->dspark_block >= 0) add_head(block<DSparkBlock>(m, m->dspark_block).head);
+
+  uint64_t need_copy = 0;
+  for (int hid : head_ids) {
+    const auto& h = block<HeadBlock>(m, hid);
+    const bool want_sign =
+        !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
+    if (want_sign && (h.wb.data || h.w))
+      need_copy += sign_head_bytes(h.vocab, h.hidden);
+    else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
+      const size_t vh = size_t(h.vocab) * size_t(h.hidden);
+      need_copy += vh / 2 + vh / 16 + size_t(h.vocab) * sizeof(float);
+    }
+  }
+  if (m->dspark_block >= 0) {
+    const auto& d = block<DSparkBlock>(m, m->dspark_block);
+    const auto& h = block<HeadBlock>(m, d.head);
+    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
+    if (same_rows && d.markov_rank % 128 == 0 && h.vocab >= kDraftPickFloats)
+      need_copy += sign_head_bytes(h.vocab, d.markov_rank);
+  }
+  if (need_copy > 0) {
+    size_t free_b = 0, total_b = 0;
+    if (gpu_memory(&free_b, &total_b) && total_b > 0) {
+      const uint64_t reserve =
+          std::max<uint64_t>(std::max<uint64_t>(384ull << 20, total_b / 40), device_reserve_floor());
+      uint64_t floor_need = reserve + need_copy;
+      if (max_ctx > 0) {
+        const int saved_rows = m->prefill_rows;
+        m->prefill_rows = 256;
+        const flyx_seq_layout least{max_ctx, 0, m->auto_from >= 0 ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
+                                    FLYX_STRATA_INHERIT};
+        flyx_seq_size sz{};
+        if (seq_size(m, &least, &sz) == 0) floor_need += sz.device + prefill_rows_bytes(m, 256);
+        m->prefill_rows = saved_rows;
+      }
+      if (free_b < floor_need) {
+        if (m->verbose)
+          std::fprintf(stderr,
+                       "flyx-cuda: skipping optional draft head copies (%.1f MB): tight VRAM (%.2f GB free, %.2f GB "
+                       "needed)\n",
+                       double(need_copy) / 1e6, double(free_b) / 1e9, double(floor_need) / 1e9);
+        return;
+      }
+    }
+  }
 
   for (int hid : head_ids) {
     auto& h = block<HeadBlock>(m, hid);
