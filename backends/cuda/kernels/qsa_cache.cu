@@ -110,18 +110,19 @@ __device__ void store_round(float (&x)[E], int mode, bool v_part, int lane) {
   if (turn) walsh_hadamard<E>(x, lane);
 }
 
-// qsa_host_store (an ablation, for KL): positions [lo, hi) to host memory as a 4-bit store would give them back,
-// still in the cache's own format (FP8: re-encoded on the position's scale), so that whatever comes back from host
-// memory has that store's values.  A warp a row (a position's K or V of a head).
+// Position-only host store rule: round the pass's rows with logical position >= c.sink in place in their device cells
+// (kv.slot_of(P->position + r)), leaving positions < c.sink exact.  Every subsequent read (this pass, ring window,
+// host flush, cache slot, spill) sees the same values for a given position.  A warp a row (a row's K or V of a head).
 template <int E>
-__device__ void round_to_host(const QsaCache& c, const KvRef& kv, int lo, int hi) {
-  const bool fp8 = c.host_ks != nullptr;
+__global__ void k_qsa_round_rows(QsaCache c, KvRef kv, const DevParams* P, int rows, const TreeRows* tree) {
+  const bool fp8 = kv.ks != nullptr;
   constexpr int hd = 32 * E;
-  const int lane = threadIdx.x & 31;
-  const size_t warps = size_t(gridDim.x) * blockDim.x / 32, rows = size_t(hi - lo) * c.nkv * 2;
-  for (size_t r = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; r < rows; r += warps) {
-    const int v_part = int(r % 2), head = int(r / 2 % c.nkv), p = lo + int(r / 2 / c.nkv);
-    const size_t cell = size_t(kv.slot_of(p)) * c.nkv + head, at = cell * hd, to = (size_t(p) * c.nkv + head) * hd;
+  const int lane = threadIdx.x & 31, base = P->position;
+  const size_t warps = size_t(gridDim.x) * blockDim.x / 32, total = size_t(rows) * c.nkv * 2;
+  for (size_t idx = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; idx < total; idx += warps) {
+    const int v_part = int(idx % 2), head = int(idx / 2 % c.nkv), r = int(idx / 2 / c.nkv);
+    if (base + tree_depth(tree, r) < c.sink) continue;
+    const size_t cell = size_t(kv.slot_of(base + r)) * c.nkv + head, at = cell * hd;
     const float rs = fp8 ? (v_part ? kv.vs : kv.ks)[cell] : 1.f;
     float x[E];
 #pragma unroll
@@ -132,10 +133,10 @@ __device__ void round_to_host(const QsaCache& c, const KvRef& kv, int lo, int hi
 #pragma unroll
     for (int i = 0; i < E; ++i) {
       if (fp8)
-        static_cast<uint8_t*>(v_part ? c.host_v : c.host_k)[to + i * 32 + lane] =
+        static_cast<uint8_t*>(v_part ? kv.v : kv.k)[at + i * 32 + lane] =
             rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
       else
-        static_cast<kv16*>(v_part ? c.host_v : c.host_k)[to + i * 32 + lane] = __float2half_rn(x[i]);
+        static_cast<kv16*>(v_part ? kv.v : kv.k)[at + i * 32 + lane] = __float2half_rn(x[i]);
     }
   }
 }
@@ -146,13 +147,7 @@ __device__ void copy_positions(const QsaCache& c, const KvRef& kv, int lo, int h
   const int words = c.row / 16;
   const size_t stride = size_t(gridDim.x) * blockDim.x;
   const size_t n = size_t(hi - lo) * words;
-  if (to_host && c.host_store) {
-    const int hd = c.row / c.nkv / (c.host_ks ? 1 : 2);
-    if (hd == 256) round_to_host<8>(c, kv, lo, hi);
-    else if (hd == 128) round_to_host<4>(c, kv, lo, hi);
-    else if (hd == 64) round_to_host<2>(c, kv, lo, hi);
-    else round_to_host<1>(c, kv, lo, hi);
-  } else for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
     const int p = lo + int(i / words), w = int(i % words);
     const size_t d = size_t(kv.slot_of(p)) * words + w, h = size_t(p) * words + w;
     uint4* dk = static_cast<uint4*>(kv.k) + d;
@@ -357,6 +352,18 @@ __global__ void k_qsa_init(QsaCache c, int groups) {
 int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work + kThreads - 1) / kThreads, 1), 512)); }
 
 }  // namespace
+
+void qsa_round_rows(const QsaCache& c, const KvRef& kv, const DevParams* p, int rows, const TreeRows* tree,
+                    cudaStream_t st) {
+  if (rows <= 0 || !c.host_store) return;
+  const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
+  const size_t warps = size_t(rows) * c.nkv * 2;
+  const int blocks = int(std::min<size_t>(std::max<size_t>((warps * 32 + kThreads - 1) / kThreads, 1), 128));
+  if (hd == 256) k_qsa_round_rows<8><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
+  else if (hd == 128) k_qsa_round_rows<4><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
+  else if (hd == 64) k_qsa_round_rows<2><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
+  else k_qsa_round_rows<1><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
+}
 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.

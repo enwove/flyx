@@ -774,13 +774,22 @@ void test_qsa_cache(bool fp8, bool overflow) {
   };
   const char* store_names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
   for (int mode : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
+    for (int p = at; p < at + R; ++p) place(p);
     c.host_store = mode;
+    qsa_round_rows(c, cached, params(at), R, nullptr, 0);
     CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
     qsa_flush(c, cached, params(at), R, 0, 0);
     CK(cudaDeviceSynchronize());
     c.host_store = 0;
     bool rounded = true, changed = false;
-    for (int p = at; p < at + R; ++p)
+    std::vector<uint8_t> dev_k(row), dev_v(row);
+    for (int p = at; p < at + R; ++p) {
+      const size_t cell = size_t(cached.slot_of(p));
+      CK(cudaMemcpy(dev_k.data(), static_cast<const uint8_t*>(cached.k) + cell * row, row, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(dev_v.data(), static_cast<const uint8_t*>(cached.v) + cell * row, row, cudaMemcpyDeviceToHost));
+      rounded = rounded &&
+                std::memcmp(dev_k.data(), static_cast<const uint8_t*>(c.host_k) + size_t(p) * row, row) == 0 &&
+                std::memcmp(dev_v.data(), static_cast<const uint8_t*>(c.host_v) + size_t(p) * row, row) == 0;
       for (int part = 0; part < 2; ++part)
         for (int h = 0; h < nkv; ++h) {
           const uint8_t* src = (part ? vbytes : kbytes).data() + size_t(p) * row + size_t(h) * hd * elem;
@@ -832,10 +841,44 @@ void test_qsa_cache(bool fp8, bool overflow) {
           }
           rounded = rounded && std::sqrt(err) <= std::sqrt(bound) + std::sqrt(own) + 1e-9;
         }
+    }
     rounded = rounded && changed;
-    std::printf("  %-4s qsa cache, %s: qsa_host_store=%s keeps that store's values in host memory\n",
+    std::printf("  %-4s qsa cache, %s: qsa_round_rows(%s) rounds in place and flushes exact rounded bytes\n",
                 rounded ? "ok" : "FAIL", fp8 ? "FP8" : "binary16", store_names[mode]);
     g_fail += !rounded;
+  }
+  // Sink boundary and tree depths: positions < sink stay bit-exact unchanged while logical positions >= sink round.
+  {
+    const int base_s = c.sink - 2;
+    for (int r = 0; r < 4; ++r) place(base_s + r);
+    TreeRows tr{};
+    tr.n = 4;
+    tr.depth[0] = 0;  // pos = sink - 2 (< sink -> exact)
+    tr.depth[1] = 1;  // pos = sink - 1 (< sink -> exact)
+    tr.depth[2] = 1;  // pos = sink - 1 (< sink, even though slot is base_s + 2 == sink -> exact!)
+    tr.depth[3] = 2;  // pos = sink     (>= sink -> rounded)
+    TreeRows* d_tr = dev<TreeRows>(1);
+    CK(cudaMemcpy(d_tr, &tr, sizeof tr, cudaMemcpyHostToDevice));
+    c.host_store = kQsaStoreQ4_0;
+    qsa_round_rows(c, cached, params(base_s), 4, d_tr, 0);
+    CK(cudaDeviceSynchronize());
+    c.host_store = 0;
+    bool sink_ok = true;
+    std::vector<uint8_t> dev_k(row), dev_v(row);
+    for (int r = 0; r < 4; ++r) {
+      const int slot = cached.slot_of(base_s + r);
+      CK(cudaMemcpy(dev_k.data(), static_cast<const uint8_t*>(cached.k) + size_t(slot) * row, row,
+                    cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(dev_v.data(), static_cast<const uint8_t*>(cached.v) + size_t(slot) * row, row,
+                    cudaMemcpyDeviceToHost));
+      const bool same_k = std::memcmp(dev_k.data(), kbytes.data() + size_t(base_s + r) * row, row) == 0;
+      const bool same_v = std::memcmp(dev_v.data(), vbytes.data() + size_t(base_s + r) * row, row) == 0;
+      if (base_s + tr.depth[r] < c.sink) sink_ok = sink_ok && same_k && same_v;
+      else sink_ok = sink_ok && (!same_k || !same_v);
+    }
+    std::printf("  %-4s qsa cache, %s: qsa_round_rows keeps < sink exact and rounds >= sink (tree depths)\n",
+                sink_ok ? "ok" : "FAIL", fp8 ? "FP8" : "binary16");
+    g_fail += !sink_ok;
   }
   const std::string f = std::string(fp8 ? "FP8" : "binary16") + (overflow ? ", tiles past the slots" : "");
   std::printf("  %-4s qsa cache, %s: the whole cache's outputs bit for bit (%llu groups found, %llu missed, %llu of "

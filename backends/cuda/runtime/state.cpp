@@ -1504,8 +1504,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.slots = std::max(c.slots, qs.keep);
       c.protect = m->opt.qsa_protect;
       c.host_store = m->opt.qsa_host_store;
-      if (c.host_store && (k.hd % 32 || k.hd > 256 || (c.host_store >= kQsaStoreQ4_0 && k.hd != 256)))
-        throw std::runtime_error("qsa_host_store: head dims of 32 to 256 (q4_0, k8v4 and nvfp4: 256)");
+      if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
+        throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.nkv = k.nkv;
       c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
       positions = b.qsa_cells();

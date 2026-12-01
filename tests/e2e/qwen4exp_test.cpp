@@ -1415,6 +1415,66 @@ void test_qsa_host(const std::string& dir, bool fused) {
     check(snapshot(wf, c) == snapshot(wh, d), "... and the state after them byte for byte (" +
                                                   std::to_string(width + 1) + " rows)");
   }
+  // Position-only qsa_host_store=q4_0 rule: positions < sink exact, >= sink rounded in place right after attn_prep,
+  // so Gate 4 (MTP + given-draft chain/tree rounds), prompt chunk splits (aligned to prefill_align: 32 vs 64), and
+  // device-vs-host reads match bit for bit, while the rounded state differs from exact K/V. Test both binary16 (where
+  // qwen4_moe's hd=64 GQA=8 MTP layer runs) and FP8 K/V (with given-draft rounds, chunk splits, and device-vs-host
+  // parity).
+  std::vector<int32_t> long_prompt;
+  for (int i = 0; i < 120; ++i) long_prompt.push_back((i * 37 + 11) % 250);
+  const auto long_greedy = make_text_req(long_prompt, 120, false),
+             long_sampled = make_text_req(long_prompt, 120, true);
+  auto check_q4 = [&](int kv, bool with_mtp, const std::string& tag) {
+    auto q4_opts = [&](const std::string& extra, int chunk = 32, const char* drafter = "none") {
+      EngineOptions o = opts(",qsa_host=1,qsa_host_store=q4_0" + extra, drafter);
+      o.kv = kv;
+      o.prefill_chunk = chunk;
+      return o;
+    };
+    Engine q4_small, q4_def, q4_chunk, q4_mtp, exact_kv;
+    load_or_throw(q4_small, moe, q4_opts(",qsa_window=4", 32), "qwen4_moe " + tag + " qsa_host_store=q4_0 small window");
+    load_or_throw(q4_def, moe, q4_opts("", 32), "qwen4_moe " + tag + " qsa_host_store=q4_0 default window");
+    load_or_throw(q4_chunk, moe, q4_opts(",qsa_window=4", 64), "qwen4_moe " + tag + " qsa_host_store=q4_0 chunk=64");
+    if (with_mtp)
+      load_or_throw(q4_mtp, moe, q4_opts(",qsa_window=4", 32, "mtp"), "qwen4_moe " + tag + " qsa_host_store=q4_0 MTP");
+    {
+      EngineOptions eo = opts(",qsa_host=1,qsa_window=4");
+      eo.kv = kv;
+      eo.prefill_chunk = 32;
+      load_or_throw(exact_kv, moe, eo, "qwen4_moe " + tag + " exact");
+    }
+    const auto g_small = fresh_generate(q4_small, greedy), s_small = fresh_generate(q4_small, sampled);
+    check(fresh_generate(q4_def, greedy) == g_small && fresh_generate(q4_def, sampled) == s_small,
+          "qsa_host_store=q4_0 (" + tag + "): device-ring vs host-cache reads give identical greedy and sampled tokens");
+    check(fresh_generate(q4_chunk, long_greedy) == fresh_generate(q4_small, long_greedy) &&
+              fresh_generate(q4_chunk, long_sampled) == fresh_generate(q4_small, long_sampled),
+          "qsa_host_store=q4_0 (" + tag + "): chunk=64 vs chunk=32 give identical greedy and sampled tokens");
+    if (with_mtp)
+      check(fresh_generate(q4_mtp, greedy) == g_small && fresh_generate(q4_mtp, sampled) == s_small,
+            "qsa_host_store=q4_0 (" + tag + "): MTP drafting matches plain decoding (Gate 4)");
+    check_rounds(q4_small, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    auto snap_of = [&](Engine& e, const std::vector<int32_t>& p, int chunk) {
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      for (int at = 0; at < int(p.size()); at += chunk) {
+        const int n = std::min(chunk, int(p.size()) - at);
+        require(e.api()->prefill(e.prefill_plan(), s.seq(), p.data() + at, n, &g) == 0, e.api()->last_error());
+        read(e, s);
+      }
+      decode(e, s, 60);
+      return snapshot(e, s);
+    };
+    const auto sn_small = snap_of(q4_small, prompt, 32), sn_def = snap_of(q4_def, prompt, 32),
+               sn_exact = snap_of(exact_kv, prompt, 32);
+    check(sn_small == sn_def, "qsa_host_store=q4_0 (" + tag + "): device-ring vs host-cache state byte for byte");
+    check(snap_of(q4_small, long_prompt, 32) == snap_of(q4_chunk, long_prompt, 64),
+          "qsa_host_store=q4_0 (" + tag + "): chunk=64 vs chunk=32 state byte for byte");
+    check(sn_small != sn_exact,
+          "qsa_host_store=q4_0 (" + tag + ") actually rounds K/V past sink (state differs from exact)");
+  };
+  check_q4(FLYX_KV_16, true, "bf16");
+  check_q4(FLYX_KV_FP8, false, "fp8");
 }
 
 // A conversation of one user message.

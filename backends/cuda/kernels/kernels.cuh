@@ -1129,7 +1129,7 @@ struct QsaCache {
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
   int nkv = 0, row = 0;  // bytes a position of k (and of v)
-  int host_store = 0;    // qsa_host_store (an ablation): host memory keeps the values of such a store (qsa_flush)
+  int host_store = 0;    // qsa_host_store: positions >= sink rounded in place as such a store gives them back (qsa_round_rows)
   int* trace = nullptr;
   int trace_cap = 0;
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
@@ -1138,6 +1138,10 @@ struct QsaCache {
     return window > 0 && window < w ? window : w;
   }
 };
+// Position-only host store rule: round the pass's rows with logical position >= c.sink in place in their device cells
+// (kv.slot_of(P->position + r)), leaving positions < c.sink exact.
+void qsa_round_rows(const QsaCache& c, const KvRef& kv, const DevParams* p, int rows, const TreeRows* tree,
+                    cudaStream_t st);
 // Before a pass writes (its rows take ring cells that positions before it may hold) or after (a prompt pass, whose
 // rows are final): the positions [host_hi, P->position + add) from the device cells to host memory; a position below
 // host_hi (a rewind) drops the cached groups from it on first.  host_hi is then P->position + add + coming: the
