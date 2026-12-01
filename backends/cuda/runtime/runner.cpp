@@ -592,6 +592,16 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->publish(s->m->verbose);
       s->bus_bill.reset();
     }
+    // Option checkpoint_ahead: the session's next empty checkpoint slots pinned now, between its requests (the reply
+    // sent, the device idle), rather than at the next request's checkpoints on its way to the first token.
+    if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {
+      int added = 0;
+      for (int c = 0; c < FLYX_CHECKPOINTS && added < s->m->opt.checkpoint_ahead; ++c)
+        if (!s->ckp_arena[c]) {
+          ensure_checkpoint_slot(s, c);
+          ++added;
+        }
+    }
     return 0;
   });
 }

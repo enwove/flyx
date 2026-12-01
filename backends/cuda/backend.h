@@ -162,6 +162,11 @@ struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
   bool ddr_probe = false;
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
+  // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
+  // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc
+  // of a slot: 14-67 ms for Inkling-2-Mini's 107-205 MiB).  0: each slot at its first checkpoint.  The bytes are the
+  // ones the session's budget counts already (dry_host_bytes); the bits are the same.
+  int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
