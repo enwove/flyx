@@ -939,25 +939,44 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
-  if (b.gate_b >= 0 || b.up_b >= 0) {  // an expert's gate then up biases, as its fused rows
+  std::vector<float> gu_b;  // an expert's gate then up biases, as its fused rows
+  if (b.gate_b >= 0 || b.up_b >= 0) {
     expect(b.gate_up < 0, "biases on an MoE block's fused gate|up");
-    std::vector<float> gu(E * 2 * I, 0.f);
+    gu_b.assign(E * 2 * I, 0.f);
     for (auto [w, off] : {std::pair{b.gate_b, size_t(0)}, {b.up_b, I}}) {
       if (w < 0) continue;
       const std::vector<float> v = L.host_f32(w);
       expect(v.size() == E * I, "an MoE block's gate or up biases are not [E, I]");
-      for (size_t e = 0; e < E; ++e) std::copy_n(v.data() + e * I, I, gu.data() + e * 2 * I + off);
+      for (size_t e = 0; e < E; ++e) std::copy_n(v.data() + e * I, I, gu_b.data() + e * 2 * I + off);
     }
-    float* bias = L.model()->alloc<float>(gu.size());
-    CK(cudaMemcpy(bias, gu.data(), gu.size() * sizeof(float), cudaMemcpyHostToDevice));
-    f.act.bias = bias;
   }
   if (b.down_b >= 0) {
     expect(b.post_conv < 0, "down biases on an MoE block with a post-FFN ShortConv");
     expect(L.t(b.down_b)->ndim == 2 && size_t(L.t(b.down_b)->shape[0]) == E && size_t(L.t(b.down_b)->shape[1]) == H,
            "an MoE block's down biases are not [E, H]");
-    f.down_b = L.vec(b.down_b);
   }
+  // The experts' biases on the device, the GEMMs reading them by the slot a route maps to: where the layer maps
+  // experts, beside its pages as rows that move with their experts' slots (ExpertAddressSpace::rows, named by the
+  // projection they follow: gate_rows for the gate|up biases, the down for the down's); else in model memory.
+  auto biases = [&](int gate_rows, bool mapped) {
+    auto beside = [&](const std::vector<float>& v, int weight) {
+      const size_t bytes = v.size() * sizeof(float), row = v.size() / E;
+      auto& mapped_experts = L.model()->offload->mapped_experts();
+      auto* rows = static_cast<float*>(mapped_experts.rows(L.model(), weight, bytes, E));
+      // A load that puts the experts in their placement's slots at once (load_order, as expert_mat uploads the
+      // planes) puts each expert's row at its slot too.
+      std::vector<float> placed;
+      if (const auto order = mapped_experts.load_order(weight); !order.empty()) {
+        placed.resize(v.size());
+        for (size_t slot = 0; slot < E; ++slot)
+          std::copy_n(v.data() + size_t(order[slot]) * row, row, placed.data() + slot * row);
+      }
+      CK(cudaMemcpy(rows, placed.empty() ? v.data() : placed.data(), bytes, cudaMemcpyHostToDevice));
+      return rows;
+    };
+    if (!gu_b.empty()) f.act.bias = mapped ? beside(gu_b, gate_rows) : L.put(gu_b);
+    if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
+  };
   f.separate_gate_up = b.separate_gate_up != 0;
   if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
@@ -968,11 +987,13 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
     f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
     f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
+    biases(b.gate, plan.direct && hot < b.n_experts);
   } else if (b.gate_up >= 0) {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
+    biases(b.gate_up, plan.direct && plan.hot[b.gate_up] < b.n_experts);
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix: the offload plan keeps such a layer's experts on
     // the device (OffloadPlan::kept_whole)
@@ -981,6 +1002,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
     f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, b.n_experts, false, gate_cold);
     f.down = L.expert_mat(b.down, b.n_experts, false, down_cold);
+    biases(b.gate, false);
   }
   bind_mapped_moe(L, b, plan, &f);
   if (b.has_shared) {
@@ -1970,7 +1992,8 @@ bool keeps_f32_copy(const flyx_weight& w, uint64_t instance) {
 // The expert gather buffers a session keeps where the split maps experts (alloc_rows: gather_rows, the widest round
 // the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
 // ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
-// row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0).
+// row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0); a layer with expert biases
+// gathers none (MappedExpertPair::biased).
 uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo,
                           size_t gather_pool, size_t gather_lse) {
   if (!plan.direct || !bo.expert_gather) return 0;
@@ -1982,6 +2005,7 @@ uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, con
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const flyx_moe_block& f = d.blocks[i].moe;
+    if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) continue;  // expert biases: never gathers
     const int first = f.separate_gate_up ? f.gate : f.gate_up;
     if (first < 0 || size_t(first) >= plan.hot.size() || plan.hot[size_t(first)] >= f.n_experts) continue;
     const std::vector<int> ws = f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down}

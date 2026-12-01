@@ -40,6 +40,9 @@ struct MappedExpertPair {
   // gate: the stacked gate|up, or the gate where gate and up are stored apart (separate: up then holds the up).
   Projection gate, up, down;
   bool separate = false;
+  // Its experts have biases (ExpertAddressSpace::rows, read by slot): its rounds never gather, a gathered copy's id
+  // being no slot, and the hybrid takes none of its experts.
+  bool biased = false;
   // [2]: [0] single-row rounds (R == 1, measured at load), [1] multi-row rounds (R > 1).
   const std::atomic<bool>* gather = nullptr;
   bool gather_for(int rows) const { return gather && gather[rows > 1].load(std::memory_order_relaxed); }
@@ -99,6 +102,11 @@ public:
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
   std::span<const int> load_order(int weight) const;
+  // `experts` rows of `bytes` in all, one an expert of the layer `weight` names (one of its projections' weights), in
+  // model memory: a placement or an exchange that moves an expert to another slot moves its row with it, so the row
+  // at a slot is always its expert's (an expert's biases, which the GEMMs read by the slot the route maps to).  A
+  // planned load (load_order) leaves the caller to write each expert's row at its slot.
+  void* rows(flyx_bmodel* model, int weight, size_t bytes, size_t experts);
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
@@ -236,6 +244,7 @@ private:
     bool lifetime_scores = false;
     size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
+    bool biased = false;  // a layer of these weights with expert biases (MappedExpertPair::biased): never gathers
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;

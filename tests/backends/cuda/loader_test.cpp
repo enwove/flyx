@@ -1387,6 +1387,100 @@ void single_row_bank_and_gather() {
   }
 }
 
+// Expert biases on a mapped layer (gpt-oss's, ABI 86): the GEMMs read them by the slot a route maps to, so where a
+// placement moves experts between slots their rows move with them (ExpertAddressSpace::rows).  generic_expert_prior's
+// layer with a down bias an expert, its prior placing the upper half on device pages at load: every expert's row at
+// the slot route_slots maps it to, and the layer never gathering (a gathered copy's id is no slot).
+void mapped_expert_biases() {
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > (4u << 20)) {
+    std::printf("  skip mapped_expert_biases: the driver maps no expert pages at <= 4 MiB granularity\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  std::vector<float> down_b(size_t(E) * H);
+  for (size_t i = 0; i < down_b.size(); ++i) down_b[i] = float(i / H * 1000 + i % H);  // expert e: e * 1000 + h
+  std::array<uint16_t, E> prior{};
+  for (int e = 0; e < E; ++e) prior[size_t(e)] = e < E / 2 ? 1 : 1000;
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_tensor_view tv_down_b{"down_b", FLYX_DT_F32, 2, {E, H}, down_b.data(), down_b.size() * 4};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_down}, {&tv_head}, {&tv_down_b}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 4;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.down = 4;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  mb.gate = mb.up = mb.gate_b = mb.up_b = mb.router_logit_b = -1;
+  mb.down_b = 6;
+  mb.expert_prior = prior.data();
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 7;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-mapped-biases";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+  flyx_open_options opts{};
+  opts.options = opt_str.c_str();
+  opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped layer with down biases");
+  const auto& f = std::get<MoeBlock>(m->blocks[1]);
+  require(f.mapped != nullptr && f.route_slots != nullptr && f.down_b != nullptr && f.mapped->biased &&
+              !f.mapped->gather_for(1) && !f.mapped->gather_for(2),
+          "a mapped layer with expert biases: mapped, biased, never gathering");
+  std::vector<int> slots(E);
+  std::vector<float> rows(down_b.size());
+  CK(cudaMemcpy(slots.data(), f.route_slots, E * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(rows.data(), f.down_b, rows.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  api->close(m);
+  std::filesystem::remove_all(tmp_dir, ec);
+  bool moved = false, follow = true;
+  for (int e = 0; e < E; ++e) {
+    moved = moved || slots[size_t(e)] != e;
+    follow = follow && std::equal(down_b.begin() + size_t(e) * H, down_b.begin() + size_t(e + 1) * H,
+                                  rows.begin() + size_t(slots[size_t(e)]) * H);
+  }
+  require(moved, "the prior moved experts between slots at load");
+  require(follow, "each expert's down biases at the slot its routes map to");
+}
+
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
 // relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
 // the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
@@ -7492,6 +7586,7 @@ int main(int argc, char** argv) {
     arena_packing();
     hybrid_share_accounting();
     generic_expert_prior();
+    mapped_expert_biases();
     page_move_faults();
     refused_page_moves();
     round_planes_placement();

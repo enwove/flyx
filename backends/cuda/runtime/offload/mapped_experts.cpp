@@ -35,6 +35,7 @@ size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
 size_t ExpertAddressSpace::gather_bytes(int pairs) const {
   size_t max = 0;
   for (const auto& layer : pairs_) {
+    if (layer.biased) continue;  // never gathers
     max = std::max({max, layer.gate.gather_bytes(pairs), layer.down.gather_bytes(pairs)});
     if (layer.separate) max = std::max(max, layer.up.gather_bytes(pairs));
   }
@@ -276,6 +277,16 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
   return address;
 }
 
+void* ExpertAddressSpace::rows(flyx_bmodel* model, int weight, size_t bytes, size_t experts) {
+  if (!bytes) return nullptr;
+  granule_ = vmm_granularity();  // the step of the moves' copies
+  auto& plane = planes_.emplace_back();
+  plane.weight = weight;
+  plane.stride = bytes / experts;
+  plane.data = model->alloc<uint8_t>(bytes);
+  return plane.data;
+}
+
 void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, int resident, size_t n,
                                         const std::array<const flyx_tensor_view*, 4>& views, int up,
                                         const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
@@ -367,13 +378,16 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     mapped.owner = this;
     mapped.gather = h.gather;
     mapped.resident = h.resident;
+    mapped.biased = block.act.bias || block.down_b;
     block.mapped = &mapped;
     h.top_k = block.top_k;
     ++h.visits;
+    h.biased = h.biased || mapped.biased;
+    const bool cold_routes = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
     h.gather[0] = false;
-    h.gather[1] = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
+    h.gather[1] = cold_routes && !h.biased;
     const int configured = model->opt.expert_prefill_min;
-    if (model->opt.keep_expert_archive && h.gather[1])
+    if (model->opt.keep_expert_archive && cold_routes)
       mapped.stage_min_rows =
           std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }
@@ -499,9 +513,9 @@ void ExpertAddressSpace::select_gather(bool r1_only) {
         cold_routes = double(h.top_k) * double(cold_slots) / double(h.order.slot.size());
       }
     }
-    if (!r1_only && share >= 0) set_flag(h.gather[1], share >= kGatherRowShare);
+    if (!r1_only && share >= 0) set_flag(h.gather[1], !h.biased && share >= kGatherRowShare);
     const bool r1 = r1_gather_save_per_cold_ > 0 && cold_routes * r1_gather_save_per_cold_ >= r1_gather_overhead_;
-    set_flag(h.gather[0], r1);
+    set_flag(h.gather[0], !h.biased && r1);
   }
   if (changed) gather_gen_.fetch_add(1, std::memory_order_relaxed);
   if (verbose_) {
@@ -649,7 +663,8 @@ void ExpertAddressSpace::rank_experts(bool upload) {
     const int desired = int(h.desired);
     auto exchange = [&](int a, int b) {
       if (!upload) return;
-      // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
+      // Every plane of the layer, its separately stored up and its experts' rows included: the slots the routes map to
+      // move whole.
       for (const auto& plane : planes_) {
         if (!holds(pair, plane.weight)) continue;
         for (size_t i = 0; i < plane.stride; i += granule_) {
@@ -946,7 +961,7 @@ size_t ExpertAddressSpace::exchange_experts(double rows) {
     if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
     size_t expert = 0, paged = 0;
     for (const auto& plane : planes_)
-      if (holds(pair, plane.weight)) {  // every projection of the layer, a separately stored up included
+      if (holds(pair, plane.weight)) {  // every plane of the layer, a separately stored up and rows included
         expert += plane.stride;
         if (!plane.hot.empty()) paged += plane.stride;
       }
@@ -1806,7 +1821,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     std::lock_guard lock(mutex_);
     for (auto& layer : pairs_) {
       const ExpertMat& g = layer.gate.mat;
-      // The hybrid's finish applies SiTU or SwiGLU with no biases: none of a layer of another activation (base_act).
+      // The hybrid's finish applies SiTU or SwiGLU with no biases: none of a layer of another activation (base_act),
+      // nor of one with expert biases (its GEMM leaves the CPU's experts out as a bank, which takes no bias).
       // GGML blocks on 8-bit inputs (dp4a rounds), or NVFP4 with its rounds on the vector kernels
       // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
       // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
@@ -1819,7 +1835,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       };
       const int dtype = mat_dtype(g);
       const int up_dtype = layer.separate ? mat_dtype(layer.up.mat) : dtype;
-      if (!layer.base_act || !cpu_gate_up_type(dtype) ||
+      if (!layer.base_act || layer.biased || !cpu_gate_up_type(dtype) ||
           (layer.separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
                               layer.up.mat.N != g.N)) ||
           layer.hidden % 256 || layer.hidden > kCpuGateUpMaxK)
@@ -2288,7 +2304,9 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }
     if (timed_routes) host_bytes /= double(timed_routes);
   }
-  const bool can_gather = model->opt.expert_gather && top_k <= E;
+  // A layer with expert biases never gathers: its copies have no room in gather_bytes, and its single-row gather is not
+  // timed (select_gather keeps it off whatever another layer's timing finds).
+  const bool can_gather = model->opt.expert_gather && top_k <= E && !layer->biased;
   const bool use_overlap = can_gather && model->opt.expert_overlap && layer->resident && top_k <= kGatherPlanPairs;
   std::vector<void*> buffers;
   cudaStream_t st = nullptr;
