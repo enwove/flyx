@@ -473,10 +473,12 @@ class Engine {
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
     std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
-    // The recent moves' measurements the price follows (link.switch_scale and link.relayout_ms, their lower medians):
-    // each page move's residency time over its pages' price (the seed's own, 1, first), and each move's time beside
-    // its residency and state; the first move's apart (it may carry a first capture), counted only until another.
-    std::deque<double> scale_samples{1.0}, relayout_samples;
+    // The recent moves' measurements the price follows (link.switch_scale, link.relayout_ms and
+    // link.state_bytes_per_ms, their lower medians): each page move's residency time over its pages' price (the seed's
+    // own, 1, first), each move's time beside its residency and state (the first move's apart: it may carry a first
+    // capture, counted only until another), and each move's state transfer rate (bytes each way per ms, seeded from
+    // load calibration when available).
+    std::deque<double> scale_samples{1.0}, relayout_samples, state_rate_samples;
     double first_relayout_ms = -1;
     double output_ewma = 0;    // a reply's tokens (0: none seen)
     double tokens_per_round = 1;
@@ -594,7 +596,11 @@ class Engine {
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
   uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
   std::string backend_build_;  // the backend library's file by path, size and time ("built in": none)
+  // Measures H2D pinned staging rate (ABI 65 link_rate) once per load when the load actually moves weights or K/V over
+  // the host-device link; skipped on fully resident loads.
+  void measure_link_rate();
   double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
+  bool link_rate_probed_ = false;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

@@ -1146,6 +1146,7 @@ int measure_link_rate(double* bytes_per_ms) {
     cudaEvent_t& t0;
     cudaEvent_t& t1;
     ~Guard() {
+      if (stream && !device_lost()) (void)cudaStreamSynchronize(stream);
       if (t0) (void)cudaEventDestroy(t0);
       if (t1) (void)cudaEventDestroy(t1);
       if (stream) (void)cudaStreamDestroy(stream);

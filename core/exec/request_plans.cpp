@@ -612,17 +612,17 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // What the move took against its price, each part apart: the state's legs at the slowest rate a move gave; the
-    // residency change, where it planned pages, by the backend's own time for it against those pages at the seed's
-    // rate and fixed time; the rest of the move (sequences made again, graphs captured) as relayout_ms.  The scale and
-    // the relayout time follow the recent moves (their lower medians), not the most one took: a move another program
-    // slowed (or the WDDM's paging) priced every later one at it for the rest of the load, and plans stopped moving.
+    // What the move took against its price, each part apart: the state's legs as a transfer rate (bytes each way per
+    // ms); the residency change, where it planned pages, by the backend's own time for it against those pages at the
+    // seed's rate and fixed time; the rest of the move (sequences made again, graphs captured) as relayout_ms.  All
+    // three follow the recent moves (their lower medians), not the worst one took: a move another program slowed (or
+    // the WDDM's paging) priced every later one at it for the rest of the load, and plans stopped moving.
     // A move of the placement alone, priced against no pages at the seed's fixed time (on CUDA the residency's time
     // covers its whole call, so that is a call's overhead), drove the scale to eight before.
     if (ok && !undone && r.bytes && state_ms > 0) {
-      const double rate = 2.0 * double(r.bytes) / state_ms;
-      dyn_.link.state_bytes_per_ms =
-          dyn_.link.state_bytes_per_ms > 0 ? std::min(dyn_.link.state_bytes_per_ms, rate) : rate;
+      dyn_.state_rate_samples.push_back(2.0 * double(r.bytes) / state_ms);
+      while (dyn_.state_rate_samples.size() > kRecentMoves) dyn_.state_rate_samples.pop_front();
+      dyn_.link.state_bytes_per_ms = lower_median(dyn_.state_rate_samples);
     }
     if (ok && !undone) {
       if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0) {

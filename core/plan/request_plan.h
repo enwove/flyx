@@ -64,8 +64,8 @@ struct LinkModel {
   // again, their graphs captured), the recent ones' lower median.  0 until a move was measured.
   double relayout_ms = 0;
   // A session's state through host memory and back (the snapshot's bytes each way, both counted, a millisecond): its
-  // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the slowest a
-  // move took.  0: priced as pages.
+  // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the recent
+  // moves' lower median.  0: priced as pages.
   double state_bytes_per_ms = 0;
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes

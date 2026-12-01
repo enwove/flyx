@@ -160,7 +160,7 @@ int g_query_errors = 0;
 int g_shrink_refusals = 0;
 // A residency change's driver work: it takes this much more of the wall clock, its reported time the whole call's
 // (as the CUDA backend's).  And a session's sequence made this much slower (seq_new_in).
-int g_residency_sleep_ms = 0, g_seq_sleep_ms = 0;
+int g_residency_sleep_ms = 0, g_seq_sleep_ms = 0, g_snapshot_sleep_ms = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
@@ -646,6 +646,7 @@ int hook_snapshot_save(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host
     g_err = "snapshot_save: no host memory (the test's)";
     return -1;
   }
+  if (g_snapshot_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g_snapshot_sleep_ms));
   return g_backend->snapshot_save(s, slot, begin, dst, bytes);
 }
 int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
@@ -751,7 +752,7 @@ void reset_hooks() {
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
-  g_residency_sleep_ms = g_seq_sleep_ms = 0;
+  g_residency_sleep_ms = g_seq_sleep_ms = g_snapshot_sleep_ms = 0;
   g_shrink_refusals = 0;
   g_pass_rows.clear();
 }
@@ -1651,6 +1652,57 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "the relayout time back with normal moves (" + std::to_string(int(settled.switch_ms)) + " ms, " +
               std::to_string(int(pages.switch_ms)) + " before the slow one)");
   }
+  {  // A session's state transfer rate (state_bytes_per_ms) follows the recent moves' lower median rather than keeping
+     // the slowest move forever: two slow state snapshots raise the state part of switch_ms, and normal moves after
+     // them bring it back down.
+    setup();
+    g_residency_sleep_ms = 10;
+    Engine st;
+    if (!st.load(model, options(""), &err)) {
+      check(false, "request plans: state rate window: load: " + err);
+      return;
+    }
+    Session ss(&st);
+    if (!ss.init(&err)) {
+      check(false, "request plans: state rate window: session: " + err);
+      return;
+    }
+    request(ss, short_prompt, 8, &r);  // populate resident state so plan_move saves and reloads it
+    Engine::PlanQuery lq_no_state, lq_state;
+    lq_no_state.prompt = lq_state.prompt = 3500;
+    lq_no_state.expected_length = lq_state.expected_length = 3532;
+    lq_state.reused = int(ss.resident_tokens());
+    const int at = st.plan_facts(ss.plan()).experts;
+    const int target = st.plan_estimate(lq_state, ss.plan()).experts;
+    auto do_moves = [&](int n, int snap_ms) {
+      g_snapshot_sleep_ms = snap_ms;
+      for (int k = 0; k < n; ++k) {
+        Engine::PlanEstimate t = st.plan_estimate(lq_state, ss.plan());
+        t.experts = st.plan_facts(ss.plan()).experts == at ? target : at;
+        t.request_ms = 1e300;
+        Engine::PlanChange c;
+        st.plan_move(ss, t, short_prompt, "test: state rate move", &c);
+      }
+      g_snapshot_sleep_ms = 0;
+    };
+    auto state_part_ms = [&] {
+      if (st.plan_facts(ss.plan()).experts != at) do_moves(1, 0);
+      const Engine::PlanEstimate a = st.plan_estimate(lq_no_state, ss.plan());
+      const Engine::PlanEstimate b = st.plan_estimate(lq_state, ss.plan());
+      check(a.ok && b.ok && a.experts == b.experts && b.state_bytes > 0,
+            "state rate window: state query matches split and prices state bytes");
+      return b.switch_ms - a.switch_ms;
+    };
+    const double before_state = state_part_ms();
+    do_moves(2, 200);
+    const double slowed_state = state_part_ms();
+    do_moves(4, 0);
+    const double recovered_state = state_part_ms();
+    check(target != at && slowed_state > std::max(50.0, 5.0 * before_state) && recovered_state < slowed_state / 4.0,
+          "state_bytes_per_ms rolling window: before " + std::to_string(int(before_state)) + " ms, after 2 slow moves " +
+              std::to_string(int(slowed_state)) + " ms, recovered after 4 normal moves to " +
+              std::to_string(int(recovered_state)) + " ms");
+  }
   {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
      // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
      // expert a layer fewer), as a plan's way back does (it warned and went on, the split recorded one the pages were
@@ -1692,8 +1744,9 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     check(!pinned.plan_dynamic() && pinned.plan_dynamic_off() == "--gpu-experts gives the split",
           "--gpu-experts: the load's plan throughout");
   }
-  {  // Measured H2D link rate (ABI 65): probed once and cached beside session-room, wired into dyn_.link.bytes_per_ms
-     // (scaling plan_estimate's request_ms and Policy A's switch_pays), with 16 GB/s fallback when NULL or failed.
+  {  // Measured H2D link rate (ABI 65): probed fresh on every load that places experts, dense layers, or K/V in host
+     // memory (no disk cache), skipped completely on fully resident loads, wired into dyn_.link.bytes_per_ms (scaling
+     // plan_estimate's request_ms and Policy A's switch_pays), with 16 GB/s fallback when NULL or failed.
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     auto set_dir = [](const std::string& v) {
 #if defined(_WIN32)
@@ -1727,9 +1780,82 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     lq.prompt = 3500;
     lq.expected_length = 3532;
 
-    // 1. NULL link_rate: fallback to 16 GB/s.
+    // 1. Probe scope: fully resident dense and MoE loads skip link_rate completely (0 calls).
+    delegated->link_rate = hook_link_rate;
+    set_dir(dir);
+    {
+      setup();
+      g_expert_caps = false;
+      g_layer_caps = false;
+      g_allocator_experts = -1;
+      g_free_vram = 12ull << 30;  // ample for all weights + full 4096 GPU K/V
+      g_link_rate_bytes_per_ms = 64e6;
+      Engine e_dense;
+      const bool ok = e_dense.load(model, options(""), &err);
+      check(ok && g_link_rate_calls == 0 && e_dense.link_bytes_per_ms() == 0.0,
+            "link_rate scope: fully resident dense load skips probe (calls=" + std::to_string(g_link_rate_calls) +
+                "): " + err);
+    }
+    {
+      setup();
+      g_allocator_experts = -1;
+      g_free_vram = 12ull << 30;  // ample for all 4 experts + full 4096 GPU K/V
+      g_link_rate_bytes_per_ms = 64e6;
+      Engine e_moe;
+      const bool ok = e_moe.load(model, options(""), &err);
+      check(ok && g_link_rate_calls == 0 && e_moe.link_bytes_per_ms() == 0.0,
+            "link_rate scope: fully resident MoE load skips probe (calls=" + std::to_string(g_link_rate_calls) +
+                "): " + err);
+    }
+
+    // 2. Probe scope: offloaded dense layers, explicit host K/V, and automatic host K/V spill each probe once.
+    {
+      setup();
+      g_expert_caps = false;
+      g_layer_caps = true;
+      g_allocator_experts = -1;
+      g_free_vram = 12ull << 30;
+      g_link_rate_bytes_per_ms = 64e6;
+      EngineOptions eo = options("");
+      eo.gpu_layers = 2;
+      Engine e_layers;
+      const bool ok = e_layers.load(model, eo, &err);
+      check(ok && g_link_rate_calls == 1 && e_layers.link_bytes_per_ms() == 64e6,
+            "link_rate scope: offloaded dense layers probe once (calls=" + std::to_string(g_link_rate_calls) +
+                "): " + err);
+    }
+    {
+      setup();
+      g_expert_caps = false;
+      g_layer_caps = false;
+      g_allocator_experts = -1;
+      g_free_vram = 12ull << 30;
+      g_link_rate_bytes_per_ms = 64e6;
+      EngineOptions eo = options("");
+      eo.kv_gpu = 512;
+      Engine e_kv_explicit;
+      const bool ok = e_kv_explicit.load(model, eo, &err);
+      check(ok && g_link_rate_calls == 1 && e_kv_explicit.link_bytes_per_ms() == 64e6,
+            "link_rate scope: explicit host K/V probes once (calls=" + std::to_string(g_link_rate_calls) +
+                "): " + err);
+    }
+    {
+      setup();
+      g_expert_caps = false;
+      g_layer_caps = false;
+      g_allocator_experts = -1;
+      // Weights fit on GPU, but free VRAM holds only ~1024 of 4096 K/V positions, spilling K/V to host automatically.
+      g_link_rate_bytes_per_ms = 64e6;
+      Engine e_kv_spill;
+      const bool ok = e_kv_spill.load(model, options(""), &err);
+      check(ok && e_kv_spill.kv_layout().device_positions < 4096 && g_link_rate_calls == 1 &&
+                e_kv_spill.link_bytes_per_ms() == 64e6,
+            "link_rate scope: automatic host K/V spill probes once (calls=" + std::to_string(g_link_rate_calls) +
+                "): " + err);
+    }
+
+    // 3. NULL link_rate: fallback to 16 GB/s.
     delegated->link_rate = nullptr;
-    set_dir("off");
     double fallback_ms = 0;
     {
       setup();
@@ -1743,7 +1869,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
       check(est.ok && fallback_ms > 0, "link_rate NULL: plan_estimate produces positive request_ms");
     }
 
-    // 2. Failing link_rate: falls back to 16 GB/s and still loads cleanly.
+    // 4. Failing link_rate: falls back to 16 GB/s and still loads cleanly.
     delegated->link_rate = hook_link_rate;
     {
       setup();
@@ -1758,50 +1884,40 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
             "link_rate failure: request_ms matches 16 GB/s fallback");
     }
 
-    // 3. Measured link_rate (64 GB/s = 4x fallback): cached across loads, scales request_ms by 1/4, re-measures on corrupt cache.
-    set_dir(dir);
-    double fast_ms = 0;
+    // 5. Measured link_rate: measured fresh on every offloaded load (no disk cache), scaling request_ms accordingly.
     {
       setup();
       g_link_rate_bytes_per_ms = 64e6;
       Engine e1;
       check(e1.load(model, options(""), &err) && g_link_rate_calls == 1 && e1.link_bytes_per_ms() == 64e6,
-            "link_rate cold: probed once and stored 64 GB/s: " + err);
+            "link_rate 64 GB/s: probed once and stored 64 GB/s: " + err);
       Session s1(&e1);
-      check(s1.init(&err), "link_rate cold: session: " + err);
+      check(s1.init(&err), "link_rate 64 GB/s: session: " + err);
       const Engine::PlanEstimate est1 = e1.plan_estimate(lq, s1.plan());
-      fast_ms = est1.request_ms;
-      check(est1.ok && std::abs(fast_ms * 4.0 - fallback_ms) <= 0.02 * fallback_ms,
+      check(est1.ok && std::abs(est1.request_ms * 4.0 - fallback_ms) <= 0.02 * fallback_ms,
             "link_rate 64 GB/s: dyn_.link.bytes_per_ms scales request_ms to 1/4 of 16 GB/s fallback");
     }
-    {
-      setup();
-      g_link_rate_bytes_per_ms = 8e6;  // must NOT be read when cache hits
-      Engine e2;
-      check(e2.load(model, options(""), &err) && g_link_rate_calls == 0 && e2.link_bytes_per_ms() == 64e6,
-            "link_rate warm: read 64 GB/s from cache without probing: " + err);
-      Session s2(&e2);
-      check(s2.init(&err), "link_rate warm: session: " + err);
-      const Engine::PlanEstimate est2 = e2.plan_estimate(lq, s2.plan());
-      check(est2.ok && std::abs(est2.request_ms - fast_ms) <= 1e-6 * fast_ms,
-            "link_rate warm: request_ms matches cold load");
+    bool wrote_link_cache = false;
+    if (std::filesystem::exists(dir, ec)) {
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        if (f.path().filename().string().rfind("link-rate-", 0) == 0) wrote_link_cache = true;
+      }
     }
-    for (const auto& f : std::filesystem::directory_iterator(dir, ec)) std::ofstream(f.path()) << "corrupt";
+    check(!wrote_link_cache, "link_rate writes no link-rate-*.txt cache file to disk");
     {
       setup();
-      g_link_rate_bytes_per_ms = 8e6;
-      Engine e3;
-      check(e3.load(model, options(""), &err) && g_link_rate_calls == 1 && e3.link_bytes_per_ms() == 8e6,
-            "link_rate corrupt cache: re-measured 8 GB/s: " + err);
-      Session s3(&e3);
-      check(s3.init(&err), "link_rate corrupt cache: session: " + err);
-      const Engine::PlanEstimate est3 = e3.plan_estimate(lq, s3.plan());
-      check(est3.ok && std::abs(est3.request_ms - fallback_ms * 2.0) <= 0.02 * fallback_ms,
+      g_link_rate_bytes_per_ms = 8e6;  // must be re-measured fresh on the next load
+      Engine e2;
+      check(e2.load(model, options(""), &err) && g_link_rate_calls == 1 && e2.link_bytes_per_ms() == 8e6,
+            "link_rate fresh: next offloaded load re-measures 8 GB/s: " + err);
+      Session s2(&e2);
+      check(s2.init(&err), "link_rate fresh: session: " + err);
+      const Engine::PlanEstimate est2 = e2.plan_estimate(lq, s2.plan());
+      check(est2.ok && std::abs(est2.request_ms - fallback_ms * 2.0) <= 0.02 * fallback_ms,
             "link_rate 8 GB/s: request_ms doubles relative to 16 GB/s fallback");
     }
 
-    // 4. Policy A switch_pays flips with measured link rate against the same measured switch cost.
-    set_dir("off");
+    // 6. Policy A switch_pays flips with measured link rate against the same measured switch cost.
     Engine::PlanEstimate est_slow, est_fast;
     {
       setup();
