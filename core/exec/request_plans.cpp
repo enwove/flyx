@@ -283,7 +283,6 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   const bool moves = best != experts || best_point.device_positions != now.device_positions ||
                      best_point.hosted != now.hosted;
   const uint64_t state = moves ? uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
-  e.expert_pages = uint32_t(pages >> 21);
   e.state_bytes = state;
   e.link_bytes = pages + 2 * state;
   e.graph_rebuilds = moves ? 1 : 0;

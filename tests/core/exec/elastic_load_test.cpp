@@ -952,7 +952,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     q.expected_length = 3532;
     const Engine::PlanEstimate est = e.plan_estimate(q, s.plan());
     check(est.ok && est.experts < 3 && est.device_positions > at_load.device_positions && est.gate4 &&
-              est.switch_pays && est.link_bytes > 0 && est.expert_pages > 0 && g_residency_calls == probed,
+              est.switch_pays && est.link_bytes > 0 && g_residency_calls == probed,
           "estimate: a long request's plan, fewer experts and more positions on the GPU, nothing moved (" +
               std::to_string(est.experts) + " experts, " + std::to_string(est.device_positions) + " positions" +
               (est.ok ? "" : ": " + est.why) + ")");

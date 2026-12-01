@@ -390,7 +390,6 @@ class Engine {
     bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
     uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
     uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
-    uint32_t expert_pages = 0; // pages whose backing moves (2 MiB each on the CUDA backend)
     int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
     double request_ms = 0;     // the request's predicted link time on it
     double switch_ms = 0;      // the switch's predicted time
