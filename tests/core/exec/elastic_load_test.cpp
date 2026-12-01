@@ -5454,6 +5454,61 @@ int main(int argc, char** argv) {
         std::error_code ec;
         std::filesystem::remove(packed_adv, ec);
       }
+
+      // 5) strata_profile=off and strata_profile=nocache disable both session-room reads and writes; last-wins
+      // strata_profile=off,strata_profile=auto re-enables them.
+      clear_dir();
+      const auto run_room_mode = [&](const std::string& bopt) {
+        device(256ull << 10, 640ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                      256 * g_ws_per_row + (g_session_bytes - g_est_session_less) + (32ull << 20);
+        EngineOptions eo = options();
+        eo.ram_reserve = 0;
+        eo.backend_options = bopt;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, err};
+      };
+      for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+        const auto m1 = run_room_mode(mode);
+        const auto mc1 = read_all_cached();
+        check(std::get<0>(m1) && std::get<1>(m1) == 5 && std::get<2>(m1) == 2 && mc1.empty(),
+              "session-room " + mode + " (empty dir): refits in 2 opens without writing disk (files=" +
+                  std::to_string(mc1.size()) + "): " + std::get<3>(m1));
+      }
+      // Seed the cache with auto (writes 64 MiB), then verify off/nocache neither read nor alter it, while
+      // strata_profile=off,strata_profile=auto reads it in 1 open.
+      {
+        const auto seed = run_room_mode("strata_profile=auto");
+        const auto sc = read_cached();
+        check(std::get<0>(seed) && std::get<1>(seed) == 5 && std::get<2>(seed) == 2 && sc && *sc == (64ull << 20),
+              "session-room strata_profile=auto seeds 64 MiB record: " + std::get<3>(seed));
+      }
+      for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+        const auto m2 = run_room_mode(mode);
+        const auto mc2 = read_cached();
+        check(std::get<0>(m2) && std::get<1>(m2) == 5 && std::get<2>(m2) == 2 && mc2 && *mc2 == (64ull << 20),
+              "session-room " + mode + " (warm dir): ignores cached 64 MiB (2 opens) and leaves file untouched: " +
+                  std::get<3>(m2));
+      }
+      clear_dir();
+      {
+        const auto lw1 = run_room_mode("strata_profile=off,strata_profile=auto");
+        const auto lwc = read_cached();
+        check(std::get<0>(lw1) && std::get<1>(lw1) == 5 && std::get<2>(lw1) == 2 && lwc && *lwc == (64ull << 20),
+              "session-room strata_profile=off,strata_profile=auto load 1: last-wins enables cache write: " +
+                  std::get<3>(lw1));
+        const auto lw2 = run_room_mode("strata_profile=off,strata_profile=auto");
+        check(std::get<0>(lw2) && std::get<1>(lw2) == 5 && std::get<2>(lw2) == 1,
+              "session-room strata_profile=off,strata_profile=auto load 2: last-wins hits cached 64 MiB in 1 open: " +
+                  std::get<3>(lw2));
+      }
 #if defined(_WIN32)
       _putenv_s(env::kStrataProfileDir, "");
 #else

@@ -2,7 +2,6 @@
 #include "core/plan/host_keep.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -13,6 +12,7 @@
 #include <string_view>
 
 #include "core/interfaces/atomic_file.h"
+#include "core/interfaces/options.h"
 #include "core/os/path.h"
 
 namespace flyx::plan {
@@ -66,13 +66,6 @@ std::string sanitize_field(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   for (unsigned char c : s) out.push_back(c == '\n' || c == '\r' || c == '|' ? ' ' : char(c));
-  return out;
-}
-
-std::string lower_ascii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) out.push_back(char(std::tolower(c)));
   return out;
 }
 
@@ -338,24 +331,7 @@ std::string host_keep_key(const std::string& os_release, const std::string& driv
 }
 
 bool host_keep_cache_enabled(const std::string& dir, const std::string& backend_opts) {
-  if (dir.empty()) return false;
-  bool enabled = true;
-  size_t i = 0;
-  while (i < backend_opts.size()) {
-    while (i < backend_opts.size() && (backend_opts[i] == ',' || std::isspace(static_cast<unsigned char>(backend_opts[i]))))
-      ++i;
-    size_t j = i;
-    while (j < backend_opts.size() && backend_opts[j] != ',' && !std::isspace(static_cast<unsigned char>(backend_opts[j])))
-      ++j;
-    const std::string_view tok(backend_opts.data() + i, j - i);
-    const size_t eq = tok.find('=');
-    if (eq != std::string_view::npos && lower_ascii(tok.substr(0, eq)) == "strata_profile") {
-      const std::string val = lower_ascii(tok.substr(eq + 1));
-      enabled = (val != "off" && val != "nocache");
-    }
-    i = j;
-  }
-  return enabled;
+  return interfaces::strata_cache_enabled(dir, backend_opts);
 }
 
 std::string host_keep_path(const std::string& dir, const std::string& key) {

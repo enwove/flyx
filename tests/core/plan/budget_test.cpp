@@ -1931,10 +1931,13 @@ int main() {
           "v2 host_keep_key distinguishes driver version and backend build");
     check(plan::host_keep_cache_enabled(tmp_dir.string(), "") &&
               plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto") &&
+              plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off,strata_profile=auto") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "expert_direct=1,strata_profile=nocache") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "STRATA_PROFILE=OFF") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "expert_direct=1, strata_profile=nocache") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto,strata_profile=nocache") &&
               !plan::host_keep_cache_enabled("", ""),
-          "host_keep_cache_enabled honors empty/off dir and strata_profile=off|nocache");
+          "host_keep_cache_enabled honors empty/off dir, case-insensitive strata_profile=off|nocache, and last-wins");
     check(plan::write_host_keep(tmp_dir.string(), key, measured, m128.host_total / 2),
           "write_host_keep writes atomically");
     int file_count = 0;

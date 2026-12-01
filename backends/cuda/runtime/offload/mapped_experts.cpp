@@ -209,6 +209,7 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     profiles_enabled_ = model->opt.expert_adapt && model->opt.expert_profile != "0";
     if (profiles_enabled_) {
       profile_ = expert_profile_folder(model->opt.expert_profile);
+      learned_cache_ = !profile_.empty() && model->opt.strata_profile == strata_profile::Mode::automatic;
       if (expert_prior && std::any_of(expert_prior, expert_prior + n, [](uint16_t v) { return v != 0; }))
         h.prior.assign(expert_prior, expert_prior + n);
       if (verbose_ && model->opt.profile) {
@@ -835,7 +836,7 @@ void ExpertAddressSpace::save_learned() noexcept {
   std::filesystem::path file;
   try {
     std::lock_guard lock(mutex_);
-    if (!learned_due_ || profile_.empty()) return;
+    if (!learned_due_ || !learned_cache_) return;
     learned_due_ = false;
     text = encode_learned(learned_);
     file = learned_file();
@@ -1290,7 +1291,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
     }
   }
   if (save) save_profile();
-  if (!profile_.empty()) save_learned();
+  if (learned_cache_) save_learned();
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
@@ -1329,10 +1330,12 @@ void ExpertAddressSpace::load_profile() {
   auto layers = profile_layers();
   if (!profile_.empty()) {
     load_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers);
-    std::ifstream in(learned_file(), std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (decode_learned(text, &learned_) && verbose_)
-      std::fprintf(stderr, "flyx-cuda: this machine's earlier requests: %.0f decode rows a reply\n", learned_.rows);
+    if (learned_cache_) {
+      std::ifstream in(learned_file(), std::ios::binary);
+      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      if (decode_learned(text, &learned_) && verbose_)
+        std::fprintf(stderr, "flyx-cuda: this machine's earlier requests: %.0f decode rows a reply\n", learned_.rows);
+    }
   }
   uint64_t local_slots = 0;
   for (const auto& layer : layers)

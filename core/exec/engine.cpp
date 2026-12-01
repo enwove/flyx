@@ -1589,7 +1589,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   uint64_t room_final_layer_bytes = 0;    // one resident dense layer's device weight bytes (lowering threshold)
   std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
   std::vector<std::pair<std::string, uint64_t>> pending_room_writes;  // records measured under earlier drafters
-  const std::string room_dir = os::strata_profile_dir();
+  const std::string strata_dir = os::strata_profile_dir();
+  const std::string room_dir =
+      interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
   // buffers for the widest round this load lowers (ABI 64: prompt lookup's widest and a drafter's verify FLYX_MAX_ROWS
   // rows; plain decoding's rounds one), and what an open measured past it.
