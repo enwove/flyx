@@ -157,7 +157,17 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
 
 void Session::abandon(Parked& parked) {
   if (seq_) return;
+  // Nothing of the conversation stays: a history kept here matched its next turn to this session, which the prefix
+  // cache handed back by its capacity to fail ("the session has no sequence"), turn after turn.  No plan either: no
+  // capacity, no bytes, no room it would free (PrefixCache::acquire releases it).
   forget_state();
+  history_.clear();
+  history_text_.clear();
+  history_encoding_ = {};
+  history_media_.clear();
+  history_images_.clear();
+  plan_ = {};
+  init_error_ = "the session's state was given up: no layout could be made for it";
   parked = {};
 }
 

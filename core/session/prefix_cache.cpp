@@ -228,6 +228,10 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     choice->room_host = room_host;
     return nullptr;
   };
+  // A session left without a sequence (a request plan's move gave its state up: Session::abandon) holds nothing and
+  // serves nothing: its slot goes, and its conversation is placed again as a new one.
+  for (auto it = slots_.begin(); it != slots_.end();)
+    it = !it->s->seq() && !it->s->in_use() ? slots_.erase(it) : std::next(it);
   const int previous = choice->id;
   auto preferred = by_id(previous);
   if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);

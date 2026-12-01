@@ -911,6 +911,24 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
         "its next request admitted at once and reusing the state (" + std::to_string(after.usage.reused_tokens) +
             " tokens reused of " + std::to_string(state) + (turn ? "" : "; " + err) + ")");
   if (!turn) return;
+  // A move every layout of which is refused (beside the new split, the one it left, the most of it the room holds):
+  // the state is given up and nothing of the conversation stays, and its next turn is a new session's, admitted at
+  // once and run (the slot, its history and capacity kept, was handed back to fail every turn: "the session has no
+  // sequence").
+  g_fail_seqs_on_move = 2;
+  e.plan_move(*turn, more, follow, "test: every layout refused", &c);
+  g_seq_failures = 0;
+  check(!turn->seq() && turn->capacity() == 0 && turn->history().empty() && turn->bytes().device == 0,
+        "every layout refused: the state given up, nothing of the conversation kept (" + c.why + ")");
+  PrefixCache::Choice lost;
+  lost.id = next.id;
+  Session* placed = cache.acquire(e.full_session(), follow, {}, &lost, &err);
+  GenerateResult anew;
+  const bool served = placed && generate(*placed, rq, {}, &anew, &err) == 0;
+  check(placed && lost.id != next.id && !lost.pressure && served,
+        "its next turn: a new session, admitted at once and run (" + (served ? lost.reason : err) + ")");
+  turn = placed;
+  if (!turn) return;
   // A move whose pages take more than the ledger has left (the residency's bytes past its estimate): the weights' lease
   // records them past the budget, the move undoes, and back where it was the lease, the sessions' room and the ledger
   // are what they were, as the device's weights are (the lease was left the whole grow short, the room the ledger
