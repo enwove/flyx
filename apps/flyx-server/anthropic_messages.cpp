@@ -105,6 +105,8 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   if (!rules_from_anthropic(body, in->tools, &in->rules, err)) return false;
   if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
   ojson request_kwargs = ojson::object();
+  bool enabled = false;  // thinking.type "enabled": the reply must think, refused where the format has no thinking
+                         // markers
   if (const auto t_it = body.find("thinking"); t_it != body.end() && !t_it->is_null()) {
     if (!t_it->is_object()) return *err = "thinking must be an object", false;
     std::string t = "enabled";
@@ -113,6 +115,7 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
       t = ty->get<std::string>();
     }
     request_kwargs["enable_thinking"] = t != "disabled";
+    enabled = t == "enabled";
     // The most tokens the reply thinks: its thinking is closed when they are spent (core/exec/thinking_budget.h).
     if (const auto b = t_it->find("budget_tokens"); t != "disabled" && b != t_it->end() && !b->is_null()) {
       if (!b->is_number_integer() || b->get<int64_t>() < 1)
@@ -126,10 +129,18 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
     request_kwargs["enable_thinking"] = false;
   }
   // Whether the reply thinks, as read_chat_options will resolve it below: the server's defaults (--no-think,
-  // --chat-template-kwargs), this request's thinking, its own chat_template_kwargs.
+  // --chat-template-kwargs), this request's thinking, its own chat_template_kwargs, which are checked first (an
+  // enable_thinking that is not a boolean is the request's fault, as read_chat_options says).
   ojson asked = request_kwargs;
-  if (const auto kw = body.find("chat_template_kwargs"); kw != body.end() && kw->is_object()) asked.update(*kw);
+  if (const auto kw = body.find("chat_template_kwargs"); kw != body.end() && !kw->is_null()) {
+    if (!apps::valid_chat_kwargs(*kw, err)) return *err = "chat_template_kwargs " + *err, false;
+    asked.update(*kw);
+  }
   const bool thinking_off = !apps::resolve_chat_options(s->cfg.chat_defaults, asked).enable_thinking;
+  // "enabled" asks for thinking, which a format without any cannot give (render_request refuses it before anything
+  // streams), unless chat_template_kwargs turn thinking off; "adaptive" leaves it to the model (Claude Code sends it
+  // with every request) and "disabled" asks for none, so both are taken whatever the format.
+  in->thinking_required = enabled && !thinking_off;
   if (const auto oc = body.find("output_config"); oc != body.end() && oc->is_object()) {
     if (const auto ef = oc->find("effort"); ef != oc->end() && !ef->is_null()) {
       if (!ef->is_string()) return *err = "output_config.effort must be a string", false;
@@ -145,6 +156,9 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   if (!read_optional_token_limit(body, "max_tokens", true, &in->gen.prefill_only, &in->gen.max_new_tokens, err))
     return false;
   if (body.contains("stop_sequences") && !read_stop(body["stop_sequences"], &in->gen.stop, err)) return false;
+  // A JSON answer cannot go on from an assistant message the client wrote: the payload's fault, count_tokens's too.
+  if (in->rules.json && !in->messages.empty() && in->messages.back().role == "assistant")
+    return *err = "output_config.format cannot be combined with an assistant message prefill", false;
   return true;
 }
 
@@ -166,8 +180,6 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
   if (!read_request(s, body, &in, &err)) return send_anthropic_error(res, 400, err);
   bool stream = false;
   if (!read_optional_bool(body, "stream", &stream, &err)) return send_anthropic_error(res, 400, err);
-  if (in.rules.json && !in.messages.empty() && in.messages.back().role == "assistant")
-    return send_anthropic_error(res, 400, "output_config.format cannot be combined with an assistant message prefill");
   if (in.gen.prefill_only) {
     const auto thinking = body.find("thinking");
     const auto kwargs = body.find("chat_template_kwargs");

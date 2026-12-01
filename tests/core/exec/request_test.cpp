@@ -257,6 +257,37 @@ void special_spelling_across_modes(Engine& e) {
 
 }  // namespace
 
+// A reply asked to think (Request::thinking_required: Anthropic's thinking.type "enabled"): rendered where the format
+// has thinking (Qwen3.5's template), refused where its replies have none (a template that writes no thinking markers),
+// the request's fault, before anything runs: render_request is the step the server takes as a request arrives, and
+// count_tokens takes it too.  Not asked: rendered either way.
+void thinking_required(Engine& thinks, const std::string& model) {
+  EngineOptions o;
+  o.backend = "cpu_ref";
+  o.max_ctx = 512;
+  o.speculative = false;
+  o.chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+                    "{% if add_generation_prompt %}assistant:{% endif %}";
+  Engine plain;
+  std::string err;
+  if (!plain.load(model, o, &err)) return check(false, "load " + model + " with a template without thinking: " + err);
+  check(std::string(plain.chat().format()) == "plain", "a template without thinking markers: the plain format");
+  Request rq;
+  rq.messages = {msg("user", "Think it over.")};
+  rq.thinking_required = true;
+  RenderedChat rc;
+  check(render_request(thinks.chat(), thinks.tokenizer(), rq, &rc, &err) && !rc.text.empty(),
+        "thinking asked of Qwen3.5's template: rendered " + err);
+  std::string why;
+  const bool refused = !render_request(plain.chat(), plain.tokenizer(), rq, &rc, &why);
+  check(refused && why == "thinking: this model's chat template has no thinking markers this build reads (plain): "
+                          "thinking cannot be enabled",
+        "thinking asked of a template without thinking: refused before anything runs (" + why + ")");
+  rq.thinking_required = false;
+  check(render_request(plain.chat(), plain.tokenizer(), rq, &rc, &err) && !rc.text.empty(),
+        "  not asked: rendered " + err);
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
@@ -454,6 +485,7 @@ int main(int argc, char** argv) {
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
+  thinking_required(e, argv[1]);
   special_spelling_across_modes(e);
 
   // Rewriting an early block invalidates its suffix, but we can resume from the natural prefill pass
