@@ -34,7 +34,6 @@ constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen 
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
-constexpr double kMostSwitchScale = 8;  // the most a move's overrun scales the next ones' price (LinkModel)
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
 std::string layout_text(int experts, const plan::PlanPoint& p) {
@@ -604,22 +603,22 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // What the move took against its price, kept at the most (moves whose price runs low are the ones that hurt): the
-    // state's legs at the slowest rate a move gave; the rest against its planned pages at the seed's rate and fixed
-    // time.  These were averages of the whole move's time before, the state's legs among the fixed time: a 512K
-    // document's move (24.6 GB of state) then priced a stateless one after it 26.9 s, which took 1.0 s.
+    // What the move took against its price, each part apart and kept at the most (moves whose price runs low are the
+    // ones that hurt): the state's legs at the slowest rate a move gave; the residency change, where it planned pages,
+    // by the backend's own time for it against those pages at the seed's rate and fixed time; the rest of the move
+    // (sequences made again, graphs captured) as relayout_ms.  A move of the placement alone, priced against no pages
+    // at the seed's fixed time (on CUDA the residency's time covers its whole call, so that is a call's overhead),
+    // drove the scale to its cap and priced every later page eight times over.
     if (ok && !undone && r.bytes && state_ms > 0) {
       const double rate = 2.0 * double(r.bytes) / state_ms;
       dyn_.link.state_bytes_per_ms =
           dyn_.link.state_bytes_per_ms > 0 ? std::min(dyn_.link.state_bytes_per_ms, rate) : rate;
     }
     if (ok && !undone) {
-      plan::LinkModel unscaled = dyn_.link;
-      unscaled.switch_scale = 1;
-      const double priced = plan::switch_ms(planned, unscaled);
-      const double rest = std::max(0.0, seconds * 1000 - (r.bytes ? state_ms : 0.0));
-      if (priced > 0)
-        dyn_.link.switch_scale = std::min(kMostSwitchScale, std::max(dyn_.link.switch_scale, rest / priced));
+      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0)
+        dyn_.link.switch_scale = std::max(dyn_.link.switch_scale, cost.ms / priced);
+      const double rest = seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0);
+      dyn_.link.relayout_ms = std::max(dyn_.link.relayout_ms, rest);
     }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",

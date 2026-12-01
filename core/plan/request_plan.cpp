@@ -138,13 +138,20 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   return c;
 }
 
-double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes) {
+double pages_ms(uint64_t bytes, const LinkModel& link) {
   const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
                       : link.bytes_per_ms > 0      ? link.bytes_per_ms
                                                    : kDefaultLinkBytesPerMs;
+  return link.switch_fixed_ms + double(bytes) / rate;
+}
+
+double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes) {
   const double scale = std::max(1.0, link.switch_scale);
-  const double pages = (link.switch_fixed_ms + double(bytes) / rate) * scale;
+  const double pages = pages_ms(bytes, link) * scale + std::max(0.0, link.relayout_ms);
   if (!state_bytes) return pages;
+  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
+                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
+                                                   : kDefaultLinkBytesPerMs;
   return pages + (link.state_bytes_per_ms > 0 ? 2.0 * double(state_bytes) / link.state_bytes_per_ms
                                               : 2.0 * double(state_bytes) / rate * scale);
 }

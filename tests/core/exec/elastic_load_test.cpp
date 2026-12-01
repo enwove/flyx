@@ -138,8 +138,9 @@ int g_remap_refusals = 0;
 int g_query_errors = 0;
 // Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
 int g_shrink_refusals = 0;
-// A residency change's driver work beside its copies (which report 1 ms): it takes this much more of the wall clock.
-int g_residency_sleep_ms = 0;
+// A residency change's driver work: it takes this much more of the wall clock, its reported time the whole call's
+// (as the CUDA backend's).  And a session's sequence made this much slower (seq_new_in).
+int g_residency_sleep_ms = 0, g_seq_sleep_ms = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
@@ -429,6 +430,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
 }
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  if (g_seq_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g_seq_sleep_ms));
   ++g_seq_new_calls;
   if (g_seq_failures > 0) {
     --g_seq_failures;
@@ -483,10 +485,15 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
-  out->ms = 1;
+  // The call's whole time, measured, as the CUDA backend reports it: a millisecond of copies (spun, so no timer's
+  // resolution stretches it) and the driver's work beside them.
+  const auto started = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1)) {
+  }
   if (g_residency_sleep_ms > 0 && to != now) std::this_thread::sleep_for(std::chrono::milliseconds(g_residency_sleep_ms));
   // The device as memory (g_ws_per_row): the open's weights follow the experts moved.
   if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
+  out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   g_used_experts = uint32_t(to + 1);
   for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
@@ -629,7 +636,7 @@ void reset_hooks() {
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
-  g_residency_sleep_ms = 0;
+  g_residency_sleep_ms = g_seq_sleep_ms = 0;
   g_shrink_refusals = 0;
   g_pass_rows.clear();
 }
@@ -1239,10 +1246,9 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
                 next.copies_host == go.copies_host),
           "a failed residency query: the move refused, not the plan from there again (" + qc.why + ")");
   }
-  {  // A move's price, measured: the load's seed (one expert a layer down and back) gives the pages' rate and fixed time
-     // (here a relocation's 40 ms of driver work beside 1 ms of copies), and a move slower than its price raises the
-     // next ones' (the most it took, here eight times).  At the copy rate alone a 104 -> 105 move was priced 7 ms and
-     // took 1.90 s.
+  {  // A move's price, measured: the load's seed (one expert a layer down and back) gives the pages' rate (here a
+     // relocation's 40 ms of driver work, the call's whole time), and a residency change slower than its price raises
+     // the next ones' (the most it took).  At the copy rate alone a 104 -> 105 move was priced 7 ms and took 1.90 s.
     setup();
     g_residency_sleep_ms = 40;
     Engine m;
@@ -1262,7 +1268,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const double seeded = go.switch_ms;
     const int moved_experts = std::abs(go.experts - 3);
     go.request_ms = 1e300;
-    g_residency_sleep_ms = 400;  // the move itself ten times slower
+    g_residency_sleep_ms = 1200;  // the move itself ten times slower than its pages' price
     Engine::PlanChange pc;
     m.plan_move(ps, go, long_prompt, "test: a slow move", &pc);
     g_residency_sleep_ms = 40;
@@ -1308,6 +1314,39 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "a grow stopped part way, its way back refused: the split recorded is where the pages are (" +
               std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
               " on the device; " + pc.why + ")");
+  }
+  {  // A move of the session's placement alone (no expert page) does not price the pages: its time (here its sequence
+     // made 150 ms slower) is a move's relayout time, not the residency's overrun.  It drove the scale to its cap of 8
+     // before (priced against the seed's fixed time, a call's overhead), every later page priced eight times over.
+    setup();
+    g_residency_sleep_ms = 40;
+    Engine lo;
+    if (!lo.load(model, options(""), &err)) {
+      check(false, "request plans: placement alone: load: " + err);
+      return;
+    }
+    Session ls(&lo);
+    if (!ls.init(&err)) {
+      check(false, "request plans: placement alone: session: " + err);
+      return;
+    }
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    const Engine::PlanEstimate pages = lo.plan_estimate(lq, ls.plan());
+    Engine::PlanEstimate placement = pages;
+    placement.experts = lo.plan_facts(ls.plan()).experts;  // the split it is at: the placement alone moves
+    placement.request_ms = 1e300;
+    g_seq_sleep_ms = 150;
+    Engine::PlanChange pc;
+    const bool moved = lo.plan_move(ls, placement, long_prompt, "test: the placement alone", &pc);
+    g_seq_sleep_ms = 0;
+    const Engine::PlanEstimate after = lo.plan_estimate(lq, ls.plan());
+    check(pages.ok && pages.experts != placement.experts && moved && pc.pages == 0 && after.experts == pages.experts &&
+              after.switch_ms < 3 * pages.switch_ms && after.switch_ms >= pages.switch_ms + 100,
+          "a move of the placement alone prices no page: the expert move's " + std::to_string(int(pages.switch_ms)) +
+              " ms before it, " + std::to_string(int(after.switch_ms)) + " ms after (its relayout time added; " +
+              pc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();

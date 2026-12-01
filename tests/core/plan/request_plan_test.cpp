@@ -207,6 +207,10 @@ int main() {
                 std::to_string(plain) + ", " + std::to_string(with_state) + ", " + std::to_string(scaled) + ", " +
                 std::to_string(scaled_state) + " ms)");
       m.switch_scale = 1;
+      m.relayout_ms = 100;  // the rest of a move, unscaled, beside the pages and the state
+      check(std::abs(plan::switch_ms(gb, m) - 400) < 1e-6 && std::abs(plan::switch_ms(0, m) - 150) < 1e-6,
+            "a move's relayout time added once, unscaled (" + std::to_string(plan::switch_ms(gb, m)) + " ms)");
+      m.relayout_ms = 0;
       const auto light = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
                                             policy, false);
       const auto heavy = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
