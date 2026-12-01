@@ -172,6 +172,16 @@ class Scheduler {
   // What the scheduler is doing and has done, and the device's live figures
   // (*device_ok false when there are none: no model loaded, or a CPU backend).  Any thread.
   void telemetry(TelemetrySnapshot* out, flyx_device_stats* device, bool* device_ok) const;
+  // The loaded engine's per-request plans as /v1/telemetry reports them (Engine::plan_dynamic and the rest), copied
+  // under the engine's lock: the scheduler thread unloads (keep-alive) and reloads it meanwhile.  False while none is
+  // loaded.  Any thread.
+  struct PlanState {
+    bool dynamic = false;
+    std::string off;
+    uint64_t epoch = 0;
+    std::vector<Engine::PlanChange> changes;
+  };
+  bool plan_state(PlanState* out) const;
   int max_sessions() const {
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
     return max_sessions_;

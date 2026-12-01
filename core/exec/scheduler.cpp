@@ -287,6 +287,16 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   *device_ok = engine_ && engine_->device_stats(device);
 }
 
+bool Scheduler::plan_state(PlanState* out) const {
+  std::shared_lock<std::shared_mutex> lock(engine_mu_);
+  if (!engine_) return false;
+  out->dynamic = engine_->plan_dynamic();
+  out->off = engine_->plan_dynamic_off();
+  out->epoch = engine_->plan_epoch();
+  out->changes = engine_->plan_changes();
+  return true;
+}
+
 void Scheduler::cancel_all_locked(bool closing) {
   for (auto& j : queue_) {
     if (!j->cancelled_.exchange(true) && closing) j->closed_.store(true);

@@ -1544,10 +1544,19 @@ int main(int argc, char** argv) {
     if (!sched_idle.ok(&err_idle)) {
       check(false, "idle-reload scheduler load failed: " + err_idle);
     } else {
+      // /v1/telemetry's plans (Scheduler::plan_state) polled all along, as the dashboard does: copied under the
+      // engine's lock, never from an engine the unload or the reload has freed.
+      std::atomic<bool> polling{true};
+      std::thread poller([&] {
+        Scheduler::PlanState p;
+        while (polling.load()) sched_idle.plan_state(&p);
+      });
       const double deadline = os::now_ms() + 6000;
       while (sched_idle.is_loaded() && os::now_ms() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       const bool unloaded = !sched_idle.is_loaded();
+      Scheduler::PlanState plans;
+      const bool no_plans = !sched_idle.plan_state(&plans);
       Request too_long;
       too_long.chat = false;
       too_long.label = "too_long";
@@ -1559,8 +1568,12 @@ int main(int argc, char** argv) {
       // Wait past one 1s scheduler idle wakeup tick (still well below keep_alive_ms = 2200 ms).
       std::this_thread::sleep_for(std::chrono::milliseconds(1300));
       const bool stayed_loaded = sched_idle.is_loaded();
+      const bool reloaded_plans = sched_idle.plan_state(&plans);
+      polling = false;
+      poller.join();
       check(unloaded && !r->done && !r->error.empty() && reloaded && stayed_loaded,
             "idle reload refreshes last_active_ even when the triggering request fails in start()");
+      check(no_plans && reloaded_plans, "the telemetry's plans: none while unloaded, the reloaded engine's after");
     }
   }
 
