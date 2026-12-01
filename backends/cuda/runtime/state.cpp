@@ -557,6 +557,26 @@ bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
   return n >= 2;
 }
 
+// A QSA layer's cache (KvSpec::sparse): its group and the groups its rows keep, from the attention block that reads it.
+struct QsaShape {
+  int group = 0, keep = 0;
+};
+QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->index_state >= 0 && a->group > 0)
+      return {a->group, a->budget / a->group};
+  return {};
+}
+
+// Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
+// positions in host memory, for a context past the positions below sink.  The layout's device part sets nothing
+// else: a QSA layer's device cells are as many at any split (KvBuf::qsa).
+bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
+  if (q.group <= 0 || q.keep <= 0 || m->opt.qsa_host == 0) return false;
+  if (s->cap <= (q.keep + 1) * q.group) return false;
+  return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
+}
+
 // Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits.
 bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
@@ -1400,6 +1420,36 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
     }
+    // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
+    // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:
+    // one is always free), and the ring: the window before a pass, its rows, and a group.
+    const QsaShape qs = k.sparse ? qsa_shape(m, int(s->kv.size())) : QsaShape{};
+    const bool qsa = qsa_hosted(m, s, qs);
+    if (qsa) {
+      QsaCache& c = b.qsa;
+      c.group = qs.group;
+      c.keep = qs.keep;
+      c.sink = (qs.keep + 1) * qs.group;
+      // The ring: the most rows a pass writes and two groups (the one before the pass's first position, and one
+      // the rows of a round before it may have reached past it); in a round it holds the positions before the round
+      // that a prompt pass's rows would take.  The slots: the cells the layout gives the device past sink and the
+      // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile reads more where
+      // its rows' groups outnumber the slots: in host memory), nor more than the context's groups; qsa_slots=N
+      // instead (ablation).
+      const int rows = std::max({s->rows_cap, m->wide_rows, FLYX_MAX_ROWS, m->eagle4_block >= 0 ? kEagleSlots : 0});
+      c.tail = (rows + 3 * qs.group - 1) / qs.group * qs.group;
+      c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
+      c.window = m->opt.qsa_window;
+      const long long given = s->device_positions >= 0 && s->device_positions < s->max_ctx
+                                  ? ((long long)s->device_positions - c.sink - c.tail) / qs.group
+                                  : 0;
+      c.slots = m->opt.qsa_slots > 0 ? m->opt.qsa_slots : int(std::min<long long>(given, s->cap / qs.group + 1));
+      c.slots = std::max(c.slots, qs.keep);
+      c.protect = m->opt.qsa_protect;
+      c.nkv = k.nkv;
+      c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
+      positions = b.qsa_cells();
+    }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
     const size_t n = size_t(k.layers) * b.layer_stride;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16);
@@ -1491,6 +1541,28 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     } else if (k.fp8) {
       b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
       b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
+    }
+    if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
+      QsaCache& c = b.qsa;
+      c.host_k = s->host_alloc<uint8_t>(size_t(s->cap) * c.row);
+      c.host_v = s->host_alloc<uint8_t>(size_t(s->cap) * c.row);
+      if (k.fp8) {
+        c.host_ks = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+        c.host_vs = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+      }
+      const int groups = s->cap / c.group + 1;
+      c.map = s->alloc<int>(size_t(groups));
+      c.owner = s->alloc<int>(size_t(c.slots));
+      c.stamp = s->alloc<int>(size_t(c.slots));
+      c.misses = s->alloc<int>(size_t(kIndexTile) * c.keep);
+      c.placed = s->alloc<int>(size_t(kIndexTile) * c.keep);
+      c.ctl = s->alloc<QsaCtl>(1);
+      if (m->opt.qsa_trace > 0) {
+        c.trace_cap = m->opt.qsa_trace;
+        c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
+      }
+      if (!s->dry && !s->capture_only) qsa_init(c, groups, s->st);
+      s->qsa_layers.push_back(int(s->kv.size()));
     }
     if (mtp.copy) {  // every position's copy (strata's layout), read by strata attention
       const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->mtp_block).attn);
@@ -2051,6 +2123,36 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 }
 
 void seq_free(flyx_seq* s) {
+  // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
+  // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
+  // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).
+  if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
+    cudaStreamSynchronize(s->st);
+    for (int idx : s->qsa_layers) {
+      const QsaCache& c = s->kv[size_t(idx)].qsa;
+      QsaCtl ctl{};
+      if (cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+      if (s->m->opt.qsa_stats)
+        std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %llu groups "
+                             "found, %llu missed (%llu of them read in host memory; %.1f MiB), %llu positions to host "
+                             "memory (%.1f MiB), %d tiles\n",
+                     idx, c.slots, c.group, c.ring_window(1), c.tail, ctl.hits, ctl.missed, ctl.overflow,
+                     double(ctl.missed) * c.group * c.row * 2 / 1048576.0, ctl.flushed,
+                     double(ctl.flushed) * c.row * 2 / 1048576.0, ctl.now);
+      if (!c.trace) continue;
+      const int tiles = ctl.now, kept = std::min(tiles, c.trace_cap), first = tiles - kept;
+      std::vector<int> rows(size_t(c.trace_cap) * (c.keep + 1));
+      if (cudaMemcpy(rows.data(), c.trace, rows.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) break;
+      const std::string name = "qsa-trace-kv" + std::to_string(idx) + ".bin";
+      if (FILE* f = std::fopen(name.c_str(), "wb")) {
+        const int head[4] = {c.keep, c.group, kept, first};
+        std::fwrite(head, sizeof head, 1, f);
+        for (int i = first; i < tiles; ++i)
+          std::fwrite(rows.data() + size_t(i % c.trace_cap) * (c.keep + 1), sizeof(int), size_t(c.keep + 1), f);
+        std::fclose(f);
+      }
+    }
+  }
   // -v: what its rounds ran from (a run's rounds without a graph: the sum of these lines).
   if (s && s->m && s->m->verbose && s->m->allows_graphs() &&
       (s->graph_stats.from_graph || s->graph_stats.without_graph))

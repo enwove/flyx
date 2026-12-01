@@ -177,6 +177,10 @@ int main(int argc, char** argv) {
     test_sparse_index_wide(false, rotary);
     test_sparse_index_wide(true, rotary);
   }
+  for (bool overflow : {false, true}) {
+    test_qsa_cache(false, overflow);
+    test_qsa_cache(true, overflow);
+  }
   test_ple();
   test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
   test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model

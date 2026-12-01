@@ -1520,6 +1520,39 @@ void flyx_seq::reload_page_ring(int pos) {
   }
 }
 
+void flyx_seq::qsa_resync(int committed, int pos, int reload) {
+  for (int idx : qsa_layers) {
+    const KvBuf& b = kv[size_t(idx)];
+    const QsaCache& c = b.qsa;
+    const KvRef r = b.ref();
+    qsa_sync(c, r, committed, pos, st);
+    // Positions [lo, hi) from host memory to their cells: below sink in place, the others in the ring (to its end at
+    // a time).
+    auto load = [&](int lo, int hi) {
+      for (int p = lo; p < hi;) {
+        const int cell = r.slot_of(p), chunk = std::min(hi, p < c.sink ? c.sink : p + (r.ring - cell)) - p;
+        const size_t at = size_t(cell) * c.row, from = size_t(p) * c.row, bytes = size_t(chunk) * c.row;
+        CK(cudaMemcpyAsync(static_cast<uint8_t*>(b.k) + at, static_cast<const uint8_t*>(c.host_k) + from, bytes,
+                           cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(static_cast<uint8_t*>(b.v) + at, static_cast<const uint8_t*>(c.host_v) + from, bytes,
+                           cudaMemcpyHostToDevice, st));
+        if (c.host_ks) {
+          const size_t sc = size_t(chunk) * c.nkv * sizeof(float);
+          CK(cudaMemcpyAsync(b.ks + size_t(cell) * c.nkv, c.host_ks + size_t(p) * c.nkv, sc, cudaMemcpyHostToDevice, st));
+          CK(cudaMemcpyAsync(b.vs + size_t(cell) * c.nkv, c.host_vs + size_t(p) * c.nkv, sc, cudaMemcpyHostToDevice, st));
+        }
+        p += chunk;
+      }
+    };
+    load(std::min(reload, c.sink), std::min(c.sink, pos));
+    load(std::max(c.sink, pos - c.ring_window(1)), pos);  // the window the next pass reads there, at most
+  }
+}
+
+void flyx_seq::qsa_settle(int pos) {
+  for (int idx : qsa_layers) qsa_sync(kv[size_t(idx)].qsa, kv[size_t(idx)].ref(), pos, pos, st);
+}
+
 void flyx_seq::release_mapped() {
   if (st) cudaStreamSynchronize(st);
   if (!mapped.empty() || !staging.empty()) {

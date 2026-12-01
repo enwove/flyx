@@ -279,6 +279,12 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 | `pinned_host_mb` | `N` (≥ 0) | unset (auto) | Override the pinned host K/V budget in MiB for `pageable_kv=auto` (unset: the DXGI non-local budget on Windows, unlimited on Linux). |
 | `strata_grid` | `range` \| `normal` | `range` | StrataFlux low-bit quantization grid mode. |
 | `strata_chunk` | `N` (≥ 1) | `16384` | Selection chunk size in pairs (test/debug knob). |
+| `qsa_host` | `auto` \| `0` \| `1` | `auto` | A QSA layer's K/V (qwen4exp) in page-locked host memory, its selected groups read through a device cache of as many positions as the layout gives the device (`auto`: where the layout puts K/V positions in host memory; `1`: always; `0`: never). The output bits are full residency's. |
+| `qsa_slots` | `N` (≥ 0) | `0` | Ablation: the QSA cache's groups a layer (`0`: from the layout's device positions; never fewer than 8 times the groups a row keeps). |
+| `qsa_window` | `N` (≥ 0) | `0` | Ablation: at most `N` positions before a pass read in the QSA ring rather than cached (`0`: what the ring holds). |
+| `qsa_protect` | `N` (≥ 0) | `0` | Ablation: a cached group read in the last `N` tiles is passed over once by the replacement hand. |
+| `qsa_stats` | `0` \| `1` | `0` | Print each QSA layer's cache counts (groups found, fetched, positions copied to host memory) when a session ends. |
+| `qsa_trace` | `N` (≥ 0) | `0` | Write each QSA layer's last `N` tiles' selected groups to `qsa-trace-kvK.bin` in the working directory when a session ends (hit-rate curves). |
 | `mtp_window` | `N` (≥ 0) | `4096` | Above `8 * N` context, MTP reads last `N` positions exact (`0` = full exact device cache). |
 | `mtp_copy` | `0` \| `2..4` | `2` | StrataFlux bit-width for MTP layer beyond `mtp_window` (`0` = disabled). |
 | `mtp_sink` | `N` (≥ 0) | `64` | Initial sink positions kept exact for MTP when `mtp_copy=0`. |

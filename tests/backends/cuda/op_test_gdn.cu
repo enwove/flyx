@@ -192,6 +192,150 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
   expect("sparse selected attention, " + what, down(out, R * nh * hd), expected, 2e-6);
 }
 
+// A QSA layer's K/V in host memory, read through the device's cache (qsa_cache.cu): at Qwen4's widths (16 groups of 4
+// kept), 24 steps of 3 rows from position 3000, each step's queries random so that its rows keep other groups.  The
+// outputs with the cache (positions below sink in place, 128 slots taken and given back across the steps, the ring's
+// window a group) bit for bit as with every position in place, the same groups kept, the groups the cache found and
+// fetched counted; and qsa_flush copying a pass's rows from the ring to host memory.  Binary16 or FP8.  `overflow`:
+// steps of a whole tile's rows (8) and as many slots as a row keeps, so that most tiles' groups outnumber the slots
+// and the rest are read in host memory, the same bits.
+void test_qsa_cache(bool fp8, bool overflow) {
+  constexpr int D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256, steps = 24, base0 = 3000;
+  const int R = overflow ? kIndexTile : 3;
+  const int positions = base0 + steps * R + 16, groups = positions / G;
+  const size_t elem = fp8 ? 1 : 2, row = size_t(nkv) * hd * elem;
+  seed("qsa cache", fp8, overflow);
+  // Every position's K and V (and FP8 scales), in place on the device and in host memory.
+  std::vector<uint8_t> kbytes(size_t(positions) * row), vbytes(kbytes.size());
+  std::vector<float> kscale(size_t(positions) * nkv), vscale(kscale.size());
+  if (fp8) {
+    std::uniform_int_distribution<int> code(0, 0x7e);
+    std::uniform_real_distribution<double> scale(0.01, 0.02);
+    for (auto& b : kbytes) b = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+    for (auto& b : vbytes) b = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+    for (size_t i = 0; i < kscale.size(); ++i) kscale[i] = float(scale(rng)), vscale[i] = float(scale(rng));
+  } else {
+    const Vec kv = randv(kbytes.size() / 2 + vbytes.size() / 2);
+    for (size_t i = 0; i < kbytes.size() / 2; ++i) {
+      const uint16_t a = to_f16(kv[i]), b = to_f16(kv[kbytes.size() / 2 + i]);
+      std::memcpy(&kbytes[2 * i], &a, 2);
+      std::memcpy(&vbytes[2 * i], &b, 2);
+    }
+  }
+  KvRef full{};
+  full.k = upload_values(kbytes.data(), kbytes.size());
+  full.v = upload_values(vbytes.data(), vbytes.size());
+  if (fp8) full.ks = upload_values(kscale.data(), kscale.size()), full.vs = upload_values(vscale.data(), vscale.size());
+  QsaCache c;
+  c.group = G;
+  c.keep = keep;
+  c.sink = (keep + 1) * G;
+  c.slots = overflow ? keep : kIndexTile * keep;
+  c.window = G;
+  c.tail = c.window + FLYX_MAX_ROWS + 2 * G;
+  c.nkv = nkv;
+  c.row = int(row);
+  auto pinned = [](const void* from, size_t bytes) {
+    void* p = nullptr;
+    CK(cudaHostAlloc(&p, bytes, cudaHostAllocMapped));
+    std::memcpy(p, from, bytes);
+    return p;
+  };
+  c.host_k = pinned(kbytes.data(), kbytes.size());
+  c.host_v = pinned(vbytes.data(), vbytes.size());
+  if (fp8) {
+    c.host_ks = static_cast<float*>(pinned(kscale.data(), kscale.size() * 4));
+    c.host_vs = static_cast<float*>(pinned(vscale.data(), vscale.size() * 4));
+  }
+  const int cells = c.sink + c.slots * G + c.tail;
+  KvRef cached{};
+  cached.k = dev<uint8_t>(size_t(cells) * row);
+  cached.v = dev<uint8_t>(size_t(cells) * row);
+  if (fp8) cached.ks = dev<float>(size_t(cells) * nkv), cached.vs = dev<float>(size_t(cells) * nkv);
+  cached.ring = cells;
+  cached.sink = c.sink;
+  cached.ring_pad = c.slots * G;
+  c.map = dev<int>(size_t(groups) + 1);
+  c.owner = dev<int>(size_t(c.slots));
+  c.stamp = dev<int>(size_t(c.slots));
+  c.misses = dev<int>(size_t(kIndexTile) * keep);
+  c.placed = dev<int>(size_t(kIndexTile) * keep);
+  c.ctl = dev<QsaCtl>(1);
+  qsa_init(c, groups + 1, 0);
+  // Position p's bytes to its cell (as a pass writes it).
+  auto place = [&](int p) {
+    const int cell = cached.slot_of(p);
+    CK(cudaMemcpy(static_cast<uint8_t*>(cached.k) + size_t(cell) * row, kbytes.data() + size_t(p) * row, row,
+                  cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(static_cast<uint8_t*>(cached.v) + size_t(cell) * row, vbytes.data() + size_t(p) * row, row,
+                  cudaMemcpyHostToDevice));
+    if (fp8) {
+      CK(cudaMemcpy(cached.ks + size_t(cell) * nkv, kscale.data() + size_t(p) * nkv, nkv * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(cached.vs + size_t(cell) * nkv, vscale.data() + size_t(p) * nkv, nkv * 4, cudaMemcpyHostToDevice));
+    }
+  };
+  for (int p = 0; p < c.sink; ++p) place(p);
+  // Raw index keys (their coordinates every axis the position), the same for both.
+  const Vec raw = randv(size_t(positions) * D);
+  std::vector<float> key_floats(size_t(positions) * (D + 3));
+  for (int t = 0; t < positions; ++t) {
+    for (int d = 0; d < D; ++d) key_floats[size_t(t) * (D + 3) + d] = float(raw[size_t(t) * D + d]);
+    for (int a = 0; a < 3; ++a) std::memcpy(&key_floats[size_t(t) * (D + 3) + D + a], &t, sizeof(float));
+  }
+  float* keys[2] = {upload_values(key_floats.data(), key_floats.size()),
+                    upload_values(key_floats.data(), key_floats.size())};
+  auto* ones = up(Vec(D, 1));
+  SparseIndex ix{D, Q, G, keep, 0, 10000.0, MRoPE{}, ones, ones, 1e-6f, 0.f};
+  float* scores = dev<float>(size_t(kIndexTile) * (groups + 1));
+  int* selected[2] = {dev<int>(kIndexTile * keep), dev<int>(kIndexTile * keep)};
+  float* out[2] = {dev<float>(R * nh * hd), dev<float>(R * nh * hd)};
+  bool same = true, same_groups = true;
+  for (int i = 0; i < steps; ++i) {
+    const int base = base0 + i * R;
+    for (int p = base - c.window; p < base + R; ++p) place(p);
+    const Vec packed = randv(size_t(R) * (Q + 1) * D), q = randv(size_t(R) * nh * hd), gate = randv(R * nh * hd);
+    float *packed_up = up(packed), *q_up = up(q), *gate_up = up(gate);
+    DevParams* P = params(base);
+    for (int k = 0; k < 2; ++k) {
+      float* proj = dev<float>(packed.size());
+      CK(cudaMemcpy(proj, packed_up, packed.size() * 4, cudaMemcpyDeviceToDevice));
+      indexed_attention(ix, proj, keys[k], scores, groups + 1, selected[k], q_up, k ? cached : full, nh, nkv, hd,
+                        gate_up, nh * hd, out[k], R, P, nullptr, 0, k ? &c : nullptr);
+    }
+    const auto a = down(out[0], R * nh * hd), b = down(out[1], R * nh * hd);
+    same = same && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+    same_groups = same_groups && down_i(selected[0], R * keep) == down_i(selected[1], R * keep);
+  }
+  QsaCtl ctl{};
+  CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
+  const bool counted = ctl.hits > 0 && ctl.missed > uint64_t(c.slots) && ctl.now == steps &&
+                       (overflow ? ctl.overflow > 0 : ctl.overflow == 0);
+  // A pass's rows from the ring to host memory: from host_hi (set) to the pass's end.
+  const int at = base0 + steps * R;
+  for (int p = at; p < at + R; ++p) place(p);
+  std::memset(static_cast<uint8_t*>(c.host_k) + size_t(at) * row, 0, R * row);
+  std::memset(static_cast<uint8_t*>(c.host_v) + size_t(at) * row, 0, R * row);
+  if (fp8) std::memset(c.host_ks + size_t(at) * nkv, 0, R * nkv * 4);
+  CK(cudaMemcpy(&c.ctl->host_hi, &at, sizeof at, cudaMemcpyHostToDevice));
+  qsa_flush(c, cached, params(at), R, 0);
+  CK(cudaDeviceSynchronize());
+  bool flushed = std::memcmp(static_cast<uint8_t*>(c.host_k) + size_t(at) * row, kbytes.data() + size_t(at) * row,
+                             R * row) == 0 &&
+                 std::memcmp(static_cast<uint8_t*>(c.host_v) + size_t(at) * row, vbytes.data() + size_t(at) * row,
+                             R * row) == 0;
+  if (fp8) flushed = flushed && std::memcmp(c.host_ks + size_t(at) * nkv, kscale.data() + size_t(at) * nkv, R * nkv * 4) == 0;
+  CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
+  flushed = flushed && ctl.host_hi == at + R;
+  const std::string f = std::string(fp8 ? "FP8" : "binary16") + (overflow ? ", tiles past the slots" : "");
+  std::printf("  %-4s qsa cache, %s: the whole cache's outputs bit for bit (%llu groups found, %llu missed, %llu of "
+              "them read in host memory)\n",
+              same && same_groups ? "ok" : "FAIL", f.c_str(), (unsigned long long)ctl.hits,
+              (unsigned long long)ctl.missed, (unsigned long long)ctl.overflow);
+  std::printf("  %-4s qsa cache, %s: slots given back, counted\n", counted ? "ok" : "FAIL", f.c_str());
+  std::printf("  %-4s qsa cache, %s: a pass's rows flushed to host memory\n", flushed ? "ok" : "FAIL", f.c_str());
+  g_fail += !(same && same_groups) + !counted + !flushed;
+}
+
 void test_ple() {
   constexpr int R = 13, H = 32, C = 2, W = H * C, S = W + 1, N = 3;
   uint64_t m[]{3, 5, 7}, of[]{0, 23}, mod[]{23, 29};

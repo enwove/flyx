@@ -678,6 +678,20 @@ const std::vector<OptionSpec>& option_specs() {
                 : o.pageable_kv == PageableKvMode::off ? "pageable_kv=off"
                                                        : "pageable_kv=auto";
        }},
+      {"qsa_host",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->qsa_host = val == "auto" ? -1 : val == "1" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_host == def.qsa_host ? "" : std::string("qsa_host=") + (o.qsa_host < 0 ? "auto" : o.qsa_host ? "1" : "0");
+       }},
+      whole_opt("qsa_slots", &BackendOptions::qsa_slots),
+      whole_opt("qsa_window", &BackendOptions::qsa_window),
+      whole_opt("qsa_protect", &BackendOptions::qsa_protect),
+      flag_opt("qsa_stats", &BackendOptions::qsa_stats),
+      whole_opt("qsa_trace", &BackendOptions::qsa_trace),
       {"strata_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;

@@ -1071,7 +1071,8 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
 // kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
 // rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
 // result does not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, and those
-// against Transformers.
+// against Transformers.  On CUDA the same with the QSA layer's K/V in host memory (qsa_host=1, its cache's slots read
+// at the smallest window): full residency's state byte for byte.
 void test_qwen4_passes(const std::string& dir, const std::string& backend, bool fused) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4_wide.json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
@@ -1079,11 +1080,12 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   EngineOptions opt = base_opts(backend, fused);
   opt.max_ctx = 256;
   opt.prefill_chunk = 64;
-  Engine engine;
+  if (backend == "cuda") opt.backend_options += ",qsa_host=0";
+  Engine engine, hosted;
   load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide");
   const auto* api = engine.api();
   const int vocab = engine.model().desc().vocab;
-  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) {
+  auto state_of = [&](Engine& engine, const std::vector<int>& passes, std::vector<float>* last) {
     Session s(&engine);
     std::string err;
     require(s.init(&err), err);
@@ -1107,16 +1109,136 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
     require(api->snapshot_save(s.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
     return out;
   };
+  auto state = [&](const std::vector<int>& passes, std::vector<float>* last) { return state_of(engine, passes, last); };
   std::vector<float> fresh_last, resumed_last;
   const auto fresh = state({64, 56}, &fresh_last), resumed = state({32, 64, 24}, &resumed_last);
   check(fresh == resumed, "a prompt's state across the dense/QSA boundary does not depend on its passes (" + backend +
                               ")");
   check(same_bits(fresh_last, resumed_last), "... nor its last logits");
+  if (backend == "cuda") {
+    opt.backend_options += ",qsa_host=1,qsa_window=4";
+    load_or_throw(hosted, dir + "/qwen4_wide.gguf", opt, "qwen4_wide, K/V in host memory");
+    for (const auto& passes : std::vector<std::vector<int>>{{64, 56}, {32, 64, 24}}) {
+      std::vector<float> last;
+      const auto host = state_of(hosted, passes, &last);
+      check(host == fresh && same_bits(last, fresh_last),
+            "the K/V in host memory: full residency's state byte for byte, its last logits (" +
+                std::to_string(passes.size()) + " passes)");
+    }
+  }
   double maximum = 0;
   for (int j = 0; j < vocab; ++j)
     maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
   std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
   check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
+}
+
+// A QSA layer's K/V in host memory (qsa_host=1: qsa_cache.cu), its selected groups read through the device's cache:
+// the tokens and state of full residency, bit for bit.  qwen4_moe keeps 2 groups of 4 (12 positions below sink, 16
+// cache slots): from a 45-token prompt in passes of 32, 360 tokens fetch and evict groups every round, the ring's
+// window the smallest and the default, slots kept by recent use or not, greedy and sampled, its MTP layer drafting
+// (Gate 4), and given-draft chain and tree rounds with a snapshot, a restore and a rewind (check_rounds).  Then through
+// the backend's calls: 300 rounds the same tokens, the state after them byte for byte, a snapshot of each placement
+// loaded into the other going on as it would, and the prompt's checkpoint restored after them (the ring and the cache
+// read back from host memory) giving the same 300 tokens again.
+void test_qsa_host(const std::string& dir, bool fused) {
+  const std::string moe = dir + "/qwen4_moe.gguf";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  auto opts = [&](const std::string& extra, const char* drafter = "none") {
+    EngineOptions o = base_opts("cuda", fused);
+    o.backend_options += extra;
+    o.max_ctx = 512;
+    o.drafter = drafter;
+    return o;
+  };
+  const auto greedy = make_text_req(prompt, 360, false), sampled = make_text_req(prompt, 360, true);
+  Engine full;
+  load_or_throw(full, moe, opts(",qsa_host=0"), "qwen4_moe, full residency");
+  const auto want = fresh_generate(full, greedy), want_sampled = fresh_generate(full, sampled);
+  const std::string small = ",qsa_host=1,qsa_window=4";
+  for (const std::string& host : {small, std::string(",qsa_host=1"), small + ",qsa_protect=3", small + ",qsa_slots=40"}) {
+    Engine e;
+    load_or_throw(e, moe, opts(host), "qwen4_moe" + host);
+    check(fresh_generate(e, greedy) == want, "K/V in host memory: full residency's greedy tokens (" + host + ")");
+    check(fresh_generate(e, sampled) == want_sampled,
+          "K/V in host memory: full residency's sampled tokens (" + host + ")");
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  {
+    Engine e;
+    load_or_throw(e, moe, opts(small, "mtp"), "qwen4_moe, K/V in host memory, MTP");
+    check(e.model().drafters() == 1, "qwen4_moe's MTP layer drafts");
+    check(fresh_generate(e, greedy) == want && fresh_generate(e, sampled) == want_sampled,
+          "K/V in host memory, the MTP layer drafting: plain full residency's tokens (Gate 4)");
+  }
+  Engine host;
+  load_or_throw(host, moe, opts(small), "qwen4_moe, K/V in host memory");
+  flyx_gen_params g{};
+  auto read = [](Engine& e, Session& s) {
+    flyx_round_result r{};
+    require(e.api()->read(s.seq(), &r) == 0, e.api()->last_error());
+    return r;
+  };
+  auto start = [&](Engine& e, Session& s) {  // the prompt in passes of the plan's 32 rows
+    std::string err;
+    require(s.init(&err), err);
+    int anchor = -1;
+    for (int at = 0; at < int(prompt.size()); at += 32) {
+      const int n = std::min(32, int(prompt.size()) - at);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data() + at, n, &g) == 0, e.api()->last_error());
+      anchor = read(e, s).tokens[0];
+    }
+    return anchor;
+  };
+  auto decode = [&](Engine& e, Session& s, int n) {
+    std::vector<int32_t> out;
+    auto plan = e.round_plan(0);
+    for (int i = 0; i < n; ++i) {
+      require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
+      out.push_back(read(e, s).tokens[0]);
+    }
+    return out;
+  };
+  auto snapshot = [&](Engine& e, Session& s) {
+    const int pos = e.api()->checkpoint(s.seq(), 1);
+    require(pos > 0, "checkpoint");
+    uint64_t bytes = 0;
+    require(e.api()->snapshot_bytes(s.seq(), 1, 0, &bytes) == 0, e.api()->last_error());
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* data = out.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(e.api()->snapshot_save(s.seq(), 1, 0, &pieces, bytes) == pos, e.api()->last_error());
+    return out;
+  };
+  auto load = [&](Engine& e, Session& s, std::vector<uint8_t>& snap, int anchor) {
+    std::string err;
+    require(s.init(&err), err);
+    void* data = snap.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, snap.size())};
+    require(e.api()->snapshot_load(s.seq(), &pieces, snap.size(), anchor) > 0, e.api()->last_error());
+  };
+  Session a(&full), b(&host);
+  const int anchor = start(full, a);
+  check(start(host, b) == anchor, "K/V in host memory: the prompt's anchor");
+  require(host.api()->checkpoint(b.seq(), 0) == int(prompt.size()), "checkpoint at the prompt's end");
+  const auto ta = decode(full, a, 300), tb = decode(host, b, 300);
+  check(tb == ta, "300 rounds with the K/V in host memory: full residency's tokens");
+  auto sa = snapshot(full, a), sb = snapshot(host, b);
+  check(sa == sb, "... and the state after them byte for byte (a snapshot of each)");
+  const auto more = decode(full, a, 40);
+  {
+    Session c(&host);
+    load(host, c, sa, ta.back());
+    check(decode(host, c, 40) == more, "full residency's snapshot loaded with the K/V in host memory goes on as it did");
+  }
+  {
+    Session c(&full);
+    load(full, c, sb, tb.back());
+    check(decode(full, c, 40) == more, "a snapshot with the K/V in host memory loaded into full residency goes on");
+  }
+  require(host.api()->restore(b.seq(), 0, anchor) == int(prompt.size()), host.api()->last_error());
+  check(decode(host, b, 300) == ta, "the prompt's checkpoint restored after 300 rounds: the same 300 tokens again");
 }
 
 // A conversation of one user message.
@@ -1259,6 +1381,7 @@ int main(int argc, char** argv) {
     if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", {}, "", ",moe_mmq=0");
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
+    if (backend == "cuda") test_qsa_host(dir, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

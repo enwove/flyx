@@ -138,6 +138,12 @@ inline void destroy_side(SideStream& s) {
 //                         for: none, then its first mtp_sink=N exactly, 64);
 //                         mtp_ring=0: its cache a slot a position, not a ring (tests)
 //                         dflash_ring=0: a sliding-window DFlash2 cache flat, not a ring (tests)
+//   qsa_host=auto|0|1     a QSA layer's K/V in host memory, its selected groups read through a device cache
+//                         (auto: where the layout puts positions in host memory, the cache as large as its device
+//                         positions); ablations: qsa_slots=N the cache's groups (at least 8 x the layer's kept
+//                         groups), qsa_window=N at most N positions before a pass read in its ring, qsa_protect=N
+//                         tiles a group read lately stays; qsa_stats=1 its counts printed when a session ends,
+//                         qsa_trace=N its last N tiles' selections written to qsa-trace-kvK.bin
 //   strata_denom=N strata attention refines one pair of positions in N a row (default 16 with
 //                         a 2-bit copy, 64 with more; 0: none, the copy alone), at least strata_least=N pairs (32),
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
@@ -219,6 +225,15 @@ struct BackendOptions {
   //   off:  always pin all host K/V via cuMemCreate/cudaHostAlloc.
   PageableKvMode pageable_kv = PageableKvMode::automatic;
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
+  // A QSA layer's K/V (KvBuf::qsa, qsa_cache.cu): qsa_host=auto in host memory where the layout puts positions there
+  // (its device part short of the context), 1 always, 0 never.  Ablations and diagnostics: qsa_slots=N the device
+  // cache's groups (0: as the layout's device positions give, at least kIndexTile times the layer's keep);
+  // qsa_window=N at most N positions before a pass read in the ring (0: what it holds); qsa_protect=N tiles a group
+  // read lately stays (0: the hand takes any slot the tile does not read); qsa_stats=1 prints each layer's cache
+  // counts when its session ends; qsa_trace=N writes its tiles' selections.
+  int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
+  bool qsa_stats = false;
+  int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
 // The core's placement trial is authoritative over a backend default.
@@ -1289,6 +1304,14 @@ struct flyx_seq {
   std::vector<std::pair<void*, size_t>> pageable_allocs;
   std::deque<flyx::cuda::PageGatherCtx> page_ctxs;  // stable pointers captured by cudaLaunchHostFunc graph nodes
   std::vector<int> page_layers;                     // kv[] indices backed by pageable host RAM
+  std::vector<int> qsa_layers;                      // kv[] indices of QSA layers whose K/V is in host memory (KvBuf::qsa)
+  // QSA layers' K/V in host memory (qsa_cache.cu): `committed` the position whose earlier positions are final, `pos`
+  // the position the sequence goes on from (a rewind, a restore, a snapshot loaded): what host memory lacks of them
+  // copied there, the cached groups from the earlier of the two on forgotten, the ring's window and the positions below
+  // sink from `reload` on read back from host memory.  Then a snapshot reads (or a load wrote) host memory.
+  void qsa_resync(int committed, int pos, int reload);
+  // The positions [0, pos) of every QSA layer's K/V in host memory, final (after qsa_resync's copy).
+  void qsa_settle(int pos);
   void* page_pinned_host = nullptr;                 // single mapped pinned allocation for gather bounce + round drain
   void* page_pinned_dev = nullptr;
   flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;

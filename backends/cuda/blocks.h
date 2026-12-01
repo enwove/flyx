@@ -561,12 +561,19 @@ struct KvBuf {
   float *ks_page = nullptr, *vs_page = nullptr;
   int page_ring_base = 0, page_ring = 0, page_safe = 0;
   PageGatherCtx* page_ctx = nullptr;
+  // A QSA layer's K/V in host memory (QsaCache; qsa.host_k null: on the device whole): every position there, and k, v
+  // (ks, vs) the device cells its passes write and its attention reads: positions [0, qsa.sink) in place, then the
+  // cache's slots, then the ring (ref(): KvRef::ring).  `ring` stays 0: a snapshot holds its positions in order.
+  QsaCache qsa;
+  bool qsa_host() const { return qsa.host_k != nullptr; }
+  int qsa_cells() const { return qsa.sink + qsa.slots * qsa.group + qsa.tail; }
   KvRef ref() const {  // where a pass writes
     KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
             vk ? device_positions : INT32_MAX, pageable ? page_ring : ring, pageable ? device_positions : sink};
     if (ks_host) r.ks_far = ks_host, r.vs_far = vs_host, r.scale_split = device_positions;
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
+    if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
     r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host);
     return r;
   }

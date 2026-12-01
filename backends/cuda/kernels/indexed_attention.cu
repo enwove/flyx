@@ -231,11 +231,14 @@ constexpr int kAttendWarps = 16, kAttendBatch = 4;
 // Row r's attention over its positions for head h, in the order qsa_positions gives them.  The warps take the
 // positions in turn, four at a time (warp w positions 4w.., 4w + 64.., ...), each its own running softmax, which the
 // block then adds up in warp order: a row's output depends on its own positions alone.  A lane holds HD / 32
-// adjacent values of the head.
+// adjacent values of the head.  Where a position is (map: group_to_slot, null for none): a selected group's position
+// before P->position at map[g] + pos % group where map[g] >= 0, in host memory (`far`: K/V and FP8 scales as kv's,
+// position by position) at -2 - map[g] + pos % group where map[g] <= -2; every other at kv.slot_of(tree_slot(pos)).
 template <int HD>
 __global__ void __launch_bounds__(kAttendWarps * 32)
     selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv,
-                       const float* gate, int ld, float* out, int first, const DevParams* p, const TreeRows* tree) {
+                       const float* gate, int ld, float* out, int first, const DevParams* p, const TreeRows* tree,
+                       const int* map, KvRef far) {
   constexpr int E = HD / 32;
   __shared__ float partial[kAttendWarps][HD];
   __shared__ float maxima[kAttendWarps], denoms[kAttendWarps];
@@ -250,20 +253,32 @@ __global__ void __launch_bounds__(kAttendWarps * 32)
   float maximum = -INFINITY, denom = 0.f;
   for (int i0 = warp * kAttendBatch; i0 < count; i0 += kAttendWarps * kAttendBatch) {
     size_t cells[kAttendBatch];
+    bool host[kAttendBatch];
     float z[kAttendBatch];
 #pragma unroll
     for (int b = 0; b < kAttendBatch; ++b) {
-      int j = min(i0 + b, count - 1);
-      if (groups > ix.keep)
-        j = j < complete ? selected[size_t(blockIdx.y) * ix.keep + j / ix.group] * ix.group + j % ix.group
-                         : groups * ix.group + j - complete;
-      cells[b] = size_t(tree_slot(tree, r, base, j)) * nkv + kv_head;
+      int j = min(i0 + b, count - 1), cell = -1;
+      host[b] = false;
+      if (groups > ix.keep) {
+        if (j < complete) {
+          const int g = selected[size_t(blockIdx.y) * ix.keep + j / ix.group], pos = g * ix.group + j % ix.group;
+          const int at = map && pos < base ? map[g] : -1;
+          if (at >= 0) cell = at + j % ix.group;
+          else if (at <= -2) cell = -2 - at + j % ix.group, host[b] = true;
+          j = pos;
+        } else {
+          j = groups * ix.group + j - complete;
+        }
+      }
+      if (cell < 0) cell = kv.slot_of(tree_slot(tree, r, base, j));
+      cells[b] = size_t(cell) * nkv + kv_head;
+      const KvRef& at = host[b] ? far : kv;
       float dot = 0;
 #pragma unroll
       for (int e = 0; e < E; ++e) {
         const size_t k = cells[b] * HD + lane * E + e;
-        dot += query[e] * (kv.fp8() ? e4m3_to_float(static_cast<uint8_t*>(kv.k)[k]) * kv.ks[cells[b]]
-                                    : __half2float(static_cast<kv16*>(kv.k)[k]));
+        dot += query[e] * (kv.fp8() ? e4m3_to_float(static_cast<uint8_t*>(at.k)[k]) * at.ks[cells[b]]
+                                    : __half2float(static_cast<kv16*>(at.k)[k]));
       }
       z[b] = warp_sum(dot) * scale;
     }
@@ -271,11 +286,12 @@ __global__ void __launch_bounds__(kAttendWarps * 32)
     for (int b = 0; b < kAttendBatch; ++b) {
       if (i0 + b >= count) break;
       const float next = fmaxf(maximum, z[b]), a = expf(maximum - next), w = expf(z[b] - next);
+      const KvRef& at = host[b] ? far : kv;
 #pragma unroll
       for (int e = 0; e < E; ++e) {
         const size_t k = cells[b] * HD + lane * E + e;
-        const float vval = kv.fp8() ? e4m3_to_float(static_cast<uint8_t*>(kv.v)[k]) * kv.vs[cells[b]]
-                                    : __half2float(static_cast<kv16*>(kv.v)[k]);
+        const float vval = kv.fp8() ? e4m3_to_float(static_cast<uint8_t*>(at.v)[k]) * at.vs[cells[b]]
+                                    : __half2float(static_cast<kv16*>(at.v)[k]);
         acc[e] = acc[e] * a + w * vval;
       }
       denom = denom * a + w;
@@ -316,7 +332,7 @@ bool index_fits(int heads, int dim) {
 
 void indexed_attention(SparseIndex ix, float* proj, float* keys, float* scores, int stride, int* selected,
                        const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate, int ld, float* out,
-                       int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+                       int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st, const QsaCache* cache) {
   const int threads = (ix.dim + 31) / 32 * 32;
   write_index<<<dim3(ix.heads + 1, rows), threads, threads * sizeof(float), st>>>(ix, proj, keys, p, tree);
   // Warps enough to fill the device at the longest context; more groups take a warp in turn.
@@ -332,8 +348,12 @@ void indexed_attention(SparseIndex ix, float* proj, float* keys, float* scores, 
     else if (ix.dim <= 128) score(score_groups<4>);
     else score(score_groups<8>);
     select_groups<<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected, first, p, tree);
+    if (cache) qsa_prepare(*cache, selected, first, n, rows, kv, p, tree, st);
     auto attend = [&](auto kernel) {
-      kernel<<<dim3(nh, n), kAttendWarps * 32, 0, st>>>(ix, selected, q, kv, nh, nkv, gate, ld, out, first, p, tree);
+      KvRef far{};
+      if (cache) far.k = cache->host_k, far.v = cache->host_v, far.ks = cache->host_ks, far.vs = cache->host_vs;
+      kernel<<<dim3(nh, n), kAttendWarps * 32, 0, st>>>(ix, selected, q, kv, nh, nkv, gate, ld, out, first, p, tree,
+                                                         cache ? cache->map : nullptr, far);
     };
     if (hd == 32) attend(selected_attention<32>);
     else if (hd == 64) attend(selected_attention<64>);

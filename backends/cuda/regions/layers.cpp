@@ -1010,9 +1010,14 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
+  // A QSA layer's K/V in host memory: a round's positions before it are final there before its rows take their ring
+  // cells; a prompt pass's rows are final once written.
+  const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
+  if (qsa && ps.round) qsa_flush(*qsa, kv, s->P, 0, st);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
             use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d));
+  if (qsa && !ps.round) qsa_flush(*qsa, kv, s->P, R, st);
   if (use_stage) {
     const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
     CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
@@ -1067,7 +1072,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, keys, s->index_scores,
                         s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
                         nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                        rv.b.act + dense * q_row, R - dense, P, tree, st);
+                        rv.b.act + dense * q_row, R - dense, P, tree, st, qsa);
     }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;

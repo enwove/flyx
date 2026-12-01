@@ -296,6 +296,7 @@ void reset_state(flyx_seq* s, int anchor) {
   s->head_pos = -1;
   s->ring_hi = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
+  s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
@@ -1898,8 +1899,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0)
+  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies; a batch's
+  // attention has no indexed (QSA) path.
+  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_group)
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
@@ -2212,6 +2214,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       s->rope_delta = mt.rope_delta;
       s->prev_pos3d_at = -1;
       if (pos < s->head_pos) s->head_pos = -1;
+      s->qsa_resync(s->position, pos, pos);
       set_params(s, pos, anchor, r + 1);
       s->reload_page_ring(pos);
       CK(cudaGetLastError());
@@ -2274,6 +2277,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // The rings as the checkpoint saved them, at most a pass past its position (which their headroom covers); the
     // rounds rewinds go back to are those after it.
     s->ring_hi = s->ckp[c].pos;
+    s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
     set_params(s, s->ckp[c].pos, anchor, s->round);
     s->dring.restored(c);
     s->reload_page_ring(s->position);
@@ -2399,6 +2403,18 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
                     save ? static_cast<const void*>(p) : static_cast<const void*>(h), len);
       });
     };
+    if (b.qsa_host()) {  // in host memory (qsa_settle before a save; qsa_resync after a load), in a cache's layout
+      auto part = [&](void* base, size_t unit) {
+        copy_page(static_cast<uint8_t*>(base) + size_t(first) * unit, size_t(end - first) * unit);
+      };
+      part(b.qsa.host_k, width * elem);
+      part(b.qsa.host_v, width * elem);
+      if (k.fp8) {
+        part(b.qsa.host_ks, k.nkv * sizeof(float));
+        part(b.qsa.host_vs, k.nkv * sizeof(float));
+      }
+      continue;
+    }
     if (b.swa_ring && save) {
       const size_t bytes = size_t(end - first) * width * elem;
       copy(b.ckp_k[c], bytes);
@@ -2519,6 +2535,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     HostCursor host{dst};
     host.put(&h, sizeof h);
     s->copy_home(false);  // the copy saved from its host home
+    s->qsa_settle(s->position);  // QSA layers' K/V saved from host memory
     snapshot_parts(s, c, begin, pos, flags, host, true);
     sync_stream(s);
     return pos;
@@ -2545,7 +2562,12 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot
+    if (!s->qsa_layers.empty()) {  // QSA layers' K/V loaded to host memory: what it holds before begin final first
+      s->qsa_resync(s->position, h.begin, INT_MAX);
+      sync_stream(s);
+    }
     snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
+    s->qsa_resync(h.begin, h.pos, h.begin);
     s->reload_page_ring(h.pos);
     s->copy_written(h.begin);
     for (auto& mt : s->meta) mt = {};

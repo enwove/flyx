@@ -1063,9 +1063,59 @@ struct SparseIndex {
   const float *qn, *kn;
   float eps, offset;
 };
+// A QSA layer's K/V in host memory, read by selection (qsa_cache.cu): every position in page-locked host memory
+// (host_k, host_v: [cap][nkv][hd] binary16 or e4m3; host_ks, host_vs: FP8 scales [cap][nkv], null for binary16), and
+// on the device the KvRef the layer writes and its attention reads: positions [0, sink) whole, then `slots` slots of a
+// group's positions each, then a ring of `tail` cells (KvRef::slot_of: ring = sink + slots * group + tail, ring_pad
+// = slots * group).  map (group_to_slot, [cap / group + 1]): the cell of group g's first position where g is cached
+// or below sink, -2 - its first position where the tile reads it in host memory (no slot left), else -1; owner and
+// stamp a slot's group (-1: none) and the tile that last read it.  The ring holds a
+// pass's rows, what qsa_flush has not yet copied to host memory, and before P->position as many positions as the rows
+// of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
+// read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
+// first row's position and selected groups, trace_cap tiles round.
+struct QsaCtl {
+  int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
+  // Groups found and missed (fetched, or read in host memory: overflow); positions copied to host memory.
+  unsigned long long hits, missed, overflow, flushed;
+};
+struct QsaCache {
+  void *host_k = nullptr, *host_v = nullptr;
+  float *host_ks = nullptr, *host_vs = nullptr;
+  int *map = nullptr, *owner = nullptr, *stamp = nullptr;
+  int* misses = nullptr;  // [kIndexTile * keep]: a tile's missed groups, then their slots (placed)
+  int* placed = nullptr;
+  QsaCtl* ctl = nullptr;
+  int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
+  int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
+  int nkv = 0, row = 0;  // bytes a position of k (and of v)
+  int* trace = nullptr;
+  int trace_cap = 0;
+  // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
+  __host__ __device__ int ring_window(int reach) const {
+    const int w = tail - (reach > wide_rows ? reach : wide_rows) - group;
+    return window > 0 && window < w ? window : w;
+  }
+};
+// Before a pass writes (a round: rows not yet accepted) or after (a prompt pass, whose rows are final): the positions
+// [host_hi, P->position + add) from the device cells to host memory; a position below host_hi (a rewind) drops the
+// cached groups from it on first.
+void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, cudaStream_t st);
+// Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
+// into slots (from host memory), map updated (rows first .. first + n of a pass of `reach` rows past P->position;
+// `selected` the tile's).
+void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
+                 const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
+// host_hi = pos (a rewind, a restore, a snapshot loaded: position pos); `pos` 0 forgets every cached group.
+void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st);
+// The map and the slots as allocated: no group cached, host_hi 0.
+void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
+// indexed_attention with `cache`: its K/V cells are the cache's, its selected groups found through cache->map.
 void indexed_attention(SparseIndex index, float* proj, float* keys, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
-                       int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+                       int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                       const QsaCache* cache = nullptr);
 // The raw index keys of `rows` rows of a prompt pass (no tree) and their rotated indexer queries, as indexed_attention
 // writes them, for rows that attend to every position before them.
 void index_keys(SparseIndex index, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st);
