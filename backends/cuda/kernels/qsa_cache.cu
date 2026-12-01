@@ -20,36 +20,122 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kStampFree = INT_MIN / 2;  // a slot no tile has read (now - kStampFree never overflows)
 
-// qsa_host_bits=4 (an ablation, for KL): positions [lo, hi) to host memory as a 4-bit store would keep them, 32
-// values a scale (symmetric: amax / 7), still in the cache's own format (FP8: re-encoded on the position's scale), so
-// that whatever comes back from host memory has a 4-bit store's values.  A thread a block of 32 values.
+// The orthonormal Walsh-Hadamard transform of a row of 32 E values held E a lane (value i * 32 + lane in x[i]): its
+// own inverse, and it keeps every inner product (<Hq, Hk> = <q, k>).
+template <int E>
+__device__ void walsh_hadamard(float (&x)[E], int lane) {
+#pragma unroll
+  for (int b = 1; b < 32; b <<= 1)
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      const float o = __shfl_xor_sync(0xffffffffu, x[i], b);
+      x[i] = (lane & b) ? o - x[i] : x[i] + o;
+    }
+#pragma unroll
+  for (int s = 1; s < E; s <<= 1)
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+      if (!(i & s)) {
+        const float u = x[i], w = x[i + s];
+        x[i] = u + w, x[i + s] = u - w;
+      }
+  const float scale = rsqrtf(32.f * E);
+#pragma unroll
+  for (int i = 0; i < E; ++i) x[i] *= scale;
+}
+
+__device__ float warp_max_abs(float v) {
+  v = fabsf(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  return v;
+}
+
+// The nearest E2M1 value (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives; ties to the even code).
+__device__ float e2m1_nearest(float v) {
+  const float a = fabsf(v);
+  const float m = a <= 0.25f ? 0.f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.f : a < 1.75f ? 1.5f
+                : a <= 2.5f ? 2.f : a < 3.5f ? 3.f : a <= 5.f ? 4.f : 6.f;
+  return copysignf(m, v);
+}
+
+// A row as a store of `mode` (QsaCache::host_store) would give it back, each block of 32 values a lane's x[i] across
+// the warp.  sym4: amax / 7 a block, the nearest code.  q4_0: ggml's Q4_0 (d = the block's value of largest magnitude
+// / -8, codes trunc(x / d + 8.5) in [0, 15], decoded (code - 8) d with d in binary16) of the row's Walsh-Hadamard
+// transform, transformed back (the stored codes then score a transformed query exactly so).  k8v4: K in 8 bits, 64
+// values a binary16 scale (amax / 127, the nearest code), not transformed; V as q4_0.  nvfp4: 16 values an E4M3 scale
+// (amax / 6, at least 2^-9) and E2M1 codes, K transformed, V not.
+template <int E>
+__device__ void store_round(float (&x)[E], int mode, bool v_part, int lane) {
+  const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && v_part);
+  const bool turn = q4 || (mode == kQsaStoreNvfp4 && !v_part);
+  if (turn) walsh_hadamard<E>(x, lane);
+  if (mode == kQsaStoreSym4) {
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      const float q = warp_max_abs(x[i]) / 7.f;
+      x[i] = q > 0.f ? rintf(x[i] / q) * q : 0.f;
+    }
+  } else if (q4) {
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      float big = fabsf(x[i]), value = x[i];  // the largest magnitude's value; between equal magnitudes the larger
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float b = __shfl_xor_sync(0xffffffffu, big, o), v = __shfl_xor_sync(0xffffffffu, value, o);
+        if (b > big || (b == big && v > value)) big = b, value = v;
+      }
+      const float d = value / -8.f, id = d != 0.f ? 1.f / d : 0.f;
+      const int code = min(15, max(0, __float2int_rz(x[i] * id + 8.5f)));
+      x[i] = float(code - 8) * __half2float(__float2half_rn(d));
+    }
+  } else if (mode == kQsaStoreK8V4) {  // K: 64 values (two of a lane's blocks) a scale
+#pragma unroll
+    for (int i = 0; i < E; i += 2) {
+      const float second = i + 1 < E ? x[i + 1] : 0.f;
+      const float s = __half2float(__float2half_rn(fmaxf(warp_max_abs(x[i]), warp_max_abs(second)) / 127.f));
+#pragma unroll
+      for (int k = i; k < i + 2 && k < E; ++k) x[k] = s > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(x[k] / s))) * s : 0.f;
+    }
+  } else if (mode == kQsaStoreNvfp4) {  // a block of 16: half a warp's lanes
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      float amax = fabsf(x[i]);
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 16));
+      const float s = e4m3_to_float(__nv_cvt_float_to_fp8(fmaxf(amax, 6.f / 512.f) / 6.f, __NV_SATFINITE, __NV_E4M3));
+      x[i] = e2m1_nearest(fminf(6.f, fmaxf(-6.f, x[i] / s))) * s;
+    }
+  }
+  if (turn) walsh_hadamard<E>(x, lane);
+}
+
+// qsa_host_store (an ablation, for KL): positions [lo, hi) to host memory as a 4-bit store would give them back,
+// still in the cache's own format (FP8: re-encoded on the position's scale), so that whatever comes back from host
+// memory has that store's values.  A warp a row (a position's K or V of a head).
+template <int E>
 __device__ void round_to_host(const QsaCache& c, const KvRef& kv, int lo, int hi) {
   const bool fp8 = c.host_ks != nullptr;
-  const int hd = c.row / c.nkv / (fp8 ? 1 : 2), blocks = hd / 32;
-  const size_t stride = size_t(gridDim.x) * blockDim.x;
-  const size_t n = size_t(hi - lo) * c.nkv * blocks * 2;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
-    const int v_part = int(i % 2), b = int(i / 2 % blocks), head = int(i / 2 / blocks % c.nkv);
-    const int p = lo + int(i / 2 / blocks / c.nkv);
-    const size_t cell = size_t(kv.slot_of(p)) * c.nkv + head, at = cell * hd + size_t(b) * 32;
-    const size_t to = (size_t(p) * c.nkv + head) * hd + size_t(b) * 32;
-    float x[32], amax = 0.f;
+  constexpr int hd = 32 * E;
+  const int lane = threadIdx.x & 31;
+  const size_t warps = size_t(gridDim.x) * blockDim.x / 32, rows = size_t(hi - lo) * c.nkv * 2;
+  for (size_t r = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; r < rows; r += warps) {
+    const int v_part = int(r % 2), head = int(r / 2 % c.nkv), p = lo + int(r / 2 / c.nkv);
+    const size_t cell = size_t(kv.slot_of(p)) * c.nkv + head, at = cell * hd, to = (size_t(p) * c.nkv + head) * hd;
     const float rs = fp8 ? (v_part ? kv.vs : kv.ks)[cell] : 1.f;
+    float x[E];
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-      x[j] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(v_part ? kv.v : kv.k)[at + j]) * rs
-                 : __half2float(static_cast<const kv16*>(v_part ? kv.v : kv.k)[at + j]);
-      amax = fmaxf(amax, fabsf(x[j]));
-    }
-    const float q = amax / 7.f;
+    for (int i = 0; i < E; ++i)
+      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(v_part ? kv.v : kv.k)[at + i * 32 + lane]) * rs
+                 : __half2float(static_cast<const kv16*>(v_part ? kv.v : kv.k)[at + i * 32 + lane]);
+    store_round<E>(x, c.host_store, v_part, lane);
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-      const float y = q > 0.f ? rintf(x[j] / q) * q : 0.f;
+    for (int i = 0; i < E; ++i) {
       if (fp8)
-        static_cast<uint8_t*>(v_part ? c.host_v : c.host_k)[to + j] =
-            rs > 0.f ? __nv_cvt_float_to_fp8(y / rs, __NV_SATFINITE, __NV_E4M3) : 0;
+        static_cast<uint8_t*>(v_part ? c.host_v : c.host_k)[to + i * 32 + lane] =
+            rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
       else
-        static_cast<kv16*>(v_part ? c.host_v : c.host_k)[to + j] = __float2half_rn(y);
+        static_cast<kv16*>(v_part ? c.host_v : c.host_k)[to + i * 32 + lane] = __float2half_rn(x[i]);
     }
   }
 }
@@ -60,8 +146,13 @@ __device__ void copy_positions(const QsaCache& c, const KvRef& kv, int lo, int h
   const int words = c.row / 16;
   const size_t stride = size_t(gridDim.x) * blockDim.x;
   const size_t n = size_t(hi - lo) * words;
-  if (to_host && c.host_bits == 4) round_to_host(c, kv, lo, hi);
-  else for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
+  if (to_host && c.host_store) {
+    const int hd = c.row / c.nkv / (c.host_ks ? 1 : 2);
+    if (hd == 256) round_to_host<8>(c, kv, lo, hi);
+    else if (hd == 128) round_to_host<4>(c, kv, lo, hi);
+    else if (hd == 64) round_to_host<2>(c, kv, lo, hi);
+    else round_to_host<1>(c, kv, lo, hi);
+  } else for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += stride) {
     const int p = lo + int(i / words), w = int(i % words);
     const size_t d = size_t(kv.slot_of(p)) * words + w, h = size_t(p) * words + w;
     uint4* dk = static_cast<uint4*>(kv.k) + d;

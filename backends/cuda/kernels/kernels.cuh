@@ -1075,6 +1075,11 @@ struct SparseIndex {
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
 // first row's position and selected groups, trace_cap tiles round.
+// Stores qsa_host_store emulates (their values kept in the cache's own format): none (exact), sym4 (32 values a scale,
+// amax / 7), q4_0 (the 256-point Walsh-Hadamard transform, then ggml's Q4_0), k8v4 (K in 8 bits, 64 values a scale;
+// V as q4_0), nvfp4 (E2M1 codes, an E4M3 scale a 16; K transformed).  The transform and the formats after Basalt's
+// kv_q4 / kv_q8 / kv_fp4 (docs/prior-art.md).
+constexpr int kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3, kQsaStoreNvfp4 = 4;
 struct QsaCtl {
   int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
   int round;                             // the tile is a round's (a pass of at most wide_rows rows)
@@ -1095,7 +1100,7 @@ struct QsaCache {
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
   int nkv = 0, row = 0;  // bytes a position of k (and of v)
-  int host_bits = 0;     // 4 (qsa_host_bits, an ablation): host memory keeps a 4-bit store's values (qsa_flush)
+  int host_store = 0;    // qsa_host_store (an ablation): host memory keeps the values of such a store (qsa_flush)
   int* trace = nullptr;
   int trace_cap = 0;
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
