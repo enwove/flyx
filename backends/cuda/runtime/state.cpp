@@ -1793,7 +1793,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.misses = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
       c.placed = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
       c.ctl = s->alloc<QsaCtl>(1);
-      c.last = s->alloc<int>(size_t(groups));
+      if (m->opt.qsa_reuse) c.last = s->alloc<int>(size_t(groups));
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
       const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
       s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));

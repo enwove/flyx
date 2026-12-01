@@ -726,6 +726,7 @@ const std::vector<OptionSpec>& option_specs() {
          static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
          return o.qsa_host_store != def.qsa_host_store ? std::string("qsa_host_store=") + names[o.qsa_host_store] : "";
        }},
+      flag_opt("qsa_reuse", &BackendOptions::qsa_reuse),
       {"strata_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;

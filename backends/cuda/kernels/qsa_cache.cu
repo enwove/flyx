@@ -238,7 +238,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   for (int k = threadIdx.x; k < c.keep; k += blockDim.x) {
     const int g = selected[size_t(blockIdx.x) * c.keep + k];
     if ((g + 1) * c.group <= c.sink || g * c.group >= ring_lo) continue;
-    if (const int before = atomicExch(c.last + g, now); round && before != now)  // once a tile
+    if (const int before = c.last ? atomicExch(c.last + g, now) : now; round && before != now)  // once a tile
       atomicAdd(reuse + (before ? min(31 - __clz(now - before), kQsaReuseBuckets - 1) : kQsaReuseBuckets), 1u);
     const int m = c.map[g];
     if (m >= 0) hits += atomicExch(c.stamp + (m - c.sink) / c.group, now) != now;  // a group once a tile
