@@ -254,6 +254,32 @@ void write_session_room(const std::string& dir, const std::string& key, uint64_t
                                 key + "\n" + std::to_string(bytes) + "\n");
 }
 
+constexpr int kPassComputeSamples = 2;
+constexpr double kPassComputeMaxSpread = 0.25;
+constexpr double kPassComputeBudgetMs = 4000.0;
+constexpr size_t kMaxPassComputePoints = 32;
+constexpr int kMaxPassComputeRows = 1 << 20;
+constexpr double kMaxPassComputeMs = 600000.0;
+constexpr uint64_t kRefitVramCreditCapBytes = 128ull << 20;
+constexpr int kPassComputeStaleStreak = 3;
+constexpr double kPassComputeStaleMinMs = 25.0;
+constexpr double kPassComputeStaleRelDiff = 0.40;
+
+std::string sanitize_key_field(std::string s) {
+  for (char& c : s) {
+    if (c == '\r' || c == '\n' || c == '|') c = ' ';
+  }
+  return s;
+}
+
+// 0 when fully resident; otherwise 1..8 (octile of offloaded fraction) so distinct offload regimes never share a
+// pass-compute cache entry whose DMA-compute overlap differs.
+int offload_bucket(int active, int total) {
+  if (total <= 0 || active < 0 || active >= total) return 0;
+  const int offloaded = total - active;
+  return 1 + int((7ll * offloaded) / total);
+}
+
 std::string pass_compute_path(const std::string& dir, const std::string& key) {
   uint64_t h = 1469598103934665603ull;  // FNV-1a
   for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
@@ -272,10 +298,18 @@ std::optional<plan::PassCompute> read_pass_compute(const std::string& dir, const
   if (!stored.empty() && stored.back() == '\r') stored.pop_back();
   if (stored != key) return std::nullopt;
   plan::PassCompute out;
-  int rows = 0;
-  double ms = 0;
-  while (in >> rows >> ms) {
-    if (rows <= 0 || !std::isfinite(ms) || ms < 0) return std::nullopt;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    std::istringstream ls(line);
+    int rows = 0;
+    double ms = 0;
+    std::string extra;
+    if (!(ls >> rows >> ms) || (ls >> extra)) return std::nullopt;
+    if (rows <= 0 || rows > kMaxPassComputeRows || !std::isfinite(ms) || ms < 0 || ms > kMaxPassComputeMs)
+      return std::nullopt;
+    if (out.has(rows) || out.points.size() >= kMaxPassComputePoints) return std::nullopt;
     out.set(rows, ms);
   }
   if (out.empty()) return std::nullopt;
@@ -283,9 +317,12 @@ std::optional<plan::PassCompute> read_pass_compute(const std::string& dir, const
 }
 
 void write_pass_compute(const std::string& dir, const std::string& key, const plan::PassCompute& c) {
-  if (dir.empty() || key.empty() || c.empty()) return;
+  if (dir.empty() || key.empty() || c.empty() || c.points.size() > kMaxPassComputePoints) return;
   std::string body = key + "\n";
   for (const auto& pt : c.points) {
+    if (pt.rows <= 0 || pt.rows > kMaxPassComputeRows || !std::isfinite(pt.ms) || pt.ms < 0 ||
+        pt.ms > kMaxPassComputeMs)
+      return;
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%d %.17g\n", pt.rows, pt.ms);
     body += buf;
@@ -760,6 +797,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
       if (const auto at = workspace_at_.find(r); at != workspace_at_.end()) return std::max(at->second, ws);
       if (widest != workspace_at_.end() && widest->first > base && widest->second > ws)
         return ws + (widest->second - ws) / uint64_t(widest->first - base) * uint64_t(r - base);
+      if (restore->prefill_row_bytes > 0) return ws + uint64_t(r - base) * restore->prefill_row_bytes;
       return ws / uint64_t(base) * uint64_t(r);
     };
     auto session_more = [&](int r) -> uint64_t {
@@ -803,6 +841,25 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
     budget_.layout = kept;
     api_->plan_free(wide);
     return false;
+  }
+  // Re-expand K/V placement into the actual post-lowering sessions_room (keeping frozen strata_from) so a
+  // conservative pre-lowering workspace estimate never strands GPU K/V capacity.
+  if (restore && (budget_.layout.device_positions < budget_.layout.max_ctx || budget_.layout.copy_host > 0)) {
+    flyx_seq_layout expanded{};
+    flyx_seq_size exp_size{};
+    const uint64_t each_after = budget_.sessions_room / sessions;
+    if (plan::place_in_room(api_, bm_, tiers, budget_, each_after, host_room / sessions, &expanded, &exp_size,
+                            budget_.layout.max_ctx, budget_.layout.strata_from) &&
+        exp_size.device <= each_after && exp_size.host <= host_room / sessions &&
+        exp_size.host_mapped <= exp_size.host &&
+        (expanded.copy_host < budget_.layout.copy_host ||
+         (expanded.copy_host == budget_.layout.copy_host &&
+          expanded.device_positions > budget_.layout.device_positions))) {
+      budget_.layout = expanded;
+      budget_.session_bytes = exp_size.device;
+      budget_.session_host_bytes = exp_size.host;
+      budget_.session_host_mapped = exp_size.host_mapped;
+    }
   }
   api_->plan_free(plans_.prefill);
   plans_.prefill = wide;
@@ -879,7 +936,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
                                                          device_.reserve_floor);
     const uint64_t adj = base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
     tiers->vram_reserve = int64_t(adj);
-    tiers->min_vram_reserve = std::min(device_.reserve_floor, adj);
+    tiers->min_vram_reserve = device_.reserve_floor;
   } else {
     tiers->vram_reserve = opt_.vram_reserve;
     tiers->min_vram_reserve = device_.reserve_floor;
@@ -1302,12 +1359,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   refit_vram_paid_ = 0;
   measure_vram_paid_ = 0;
+  auto base_device_reserve = [&](uint64_t total_vram) {
+    return plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+  };
   auto device_reserve = [&](uint64_t total_vram) {
-    const uint64_t base = plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+    const uint64_t base = base_device_reserve(total_vram);
     return base > refit_vram_paid_ ? base - refit_vram_paid_ : 0;
   };
   auto post_open_reserve = [&](uint64_t total_vram) {
-    const uint64_t base = plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+    const uint64_t base = base_device_reserve(total_vram);
     return base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
   };
 
@@ -1439,7 +1499,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // it as account() places them; nullopt where the model has no expert axis or no split fits.
   auto joint_fit_of = [&](const interfaces::Model& model, int rows, int method, int bits,
                           std::vector<plan::JointCandidate>* all) -> std::optional<std::pair<int, flyx_load_estimate>> {
-    const uint64_t room = device_.mem_free - std::min(device_.mem_free, device_reserve(device_.mem_total));
+    const uint64_t room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
     const auto oo = make_open_options();
     flyx_load_estimate whole{};
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
@@ -1501,6 +1561,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return std::string(s);
   };
 
+  // Whether the target alone is fully resident under automatic fitting yet cannot fit full-GPU K/V beside its
+  // automatic wide pass (and host K/V tiering is allowed): computed from the target alone so plain decoding and any
+  // named drafter make identical pass-boundary choices (Gate 4), and unconstrained resident loads skip the probe.
+  bool target_resident_auto = false;
   // Resolve target arithmetic from the same text-only, drafter-free description as plain decoding.
   // This is a metadata open. No device allocations or timing runs are needed to set the contract.
   {
@@ -1546,7 +1610,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // the target's own fit leaves (its split, as plain decoding's load fits it), not none: priced at every weight
           // resident, an offloaded model's switch would be 0 and every context read through the copy.
           const uint64_t device_room =
-              device_.mem_free - std::min(device_.mem_free, device_reserve(device_.mem_total));
+              device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
           if (joint_estimate) {
             base = *joint_estimate;  // the room the target's joint split leaves
           } else if (opt_.elastic_load && (fit_experts || fit_layers) &&
@@ -1574,10 +1638,44 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (const auto fitted = at(*cap)) base = *fitted;
           }
           uint64_t room = device_.mem_free;
-          for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, device_reserve(device_.mem_total)})
+          for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, base_device_reserve(device_.mem_total)})
             room -= std::min(room, held);
           const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
           auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
+        }
+      }
+    }
+    if (opt_.elastic_load && !opt_.prefill_chunk && opt_.kv_ram != 0 && api_->estimate_load &&
+        device_.mem_total > 0 && device_.mem_free > 0) {
+      auto oo = make_open_options();
+      oo.max_ctx = joint_ctx;
+      flyx_load_estimate t{};
+      if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &t) == 0 &&
+          t.session_bytes > 0 && !t.cpu_experts && !t.offload_pinned_bytes && !t.offload_pageable_bytes &&
+          (fit_experts || t.experts_per_layer == 0) && (fit_layers || t.dense_layers == 0) &&
+          t.target_kv_bytes_per_position > 0) {
+        const int max_rows = max_auto_prefill_rows();
+        const int min_pf = std::min(kElasticMinPrefill, max_rows);
+        const int t_wide = auto_prefill_rows(device_.mem_free - std::min(device_.mem_free, t.weights_bytes), max_rows);
+        if (min_pf < std::min(t_wide, joint_ctx)) {
+          auto target_rt = [&](int rows) -> uint64_t {
+            const int64_t sess =
+                std::max<int64_t>(0, int64_t(t.session_bytes) + int64_t(rows - 256) * int64_t(t.session_row_bytes));
+            return uint64_t(sess) + t.prefill_fixed_bytes + uint64_t(std::max(rows, 0)) * t.prefill_row_bytes;
+          };
+          const uint64_t t_room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
+          const uint64_t t_rt_min = target_rt(min_pf);
+          const uint64_t t_rt_wide = target_rt(t_wide);
+          if (t_rt_min <= t_room && t.weights_bytes <= t_room - t_rt_min) {
+            const int want_kv_pos = opt_.kv_gpu >= 0 ? std::min(joint_ctx, opt_.kv_gpu) : std::max(0, joint_ctx);
+            const uint64_t avail_at_wide =
+                (t_rt_wide <= t_room && t.weights_bytes <= t_room - t_rt_wide) ? (t_room - t_rt_wide - t.weights_bytes)
+                                                                               : 0;
+            const uint64_t want_sessions = session_limit > 0 ? uint64_t(session_limit) : 1ull;
+            const uint64_t per_sess_avail = avail_at_wide / want_sessions;
+            target_resident_auto =
+                want_kv_pos > 0 && uint64_t(want_kv_pos) > per_sess_avail / t.target_kv_bytes_per_position;
+          }
         }
       }
     }
@@ -1631,8 +1729,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto fit_rows = [&](const flyx_load_estimate& e, uint64_t free) {
     if (opt_.prefill_chunk > 0) return opt_.prefill_chunk;
     const int max_rows = max_auto_prefill_rows();
-    return drafter_named ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
-                         : std::min(kElasticMinPrefill, max_rows);
+    return drafter_named && !target_resident_auto
+               ? auto_prefill_rows(free - std::min(free, e.weights_bytes), max_rows)
+               : std::min(kElasticMinPrefill, max_rows);
   };
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
   // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
@@ -1648,6 +1747,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const std::string strata_dir = os::strata_profile_dir();
   const std::string room_dir =
       interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
+  plan::PassCompute pass_compute;
+  std::string pass_compute_key;
+  bool pass_compute_measured = false;
+  bool pass_compute_loaded_from_disk = false;
+  int compute_least = 0, compute_wide = 0;
+  bool price_widths_ran = false;
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
   // buffers for the widest round this load lowers (ABI 64: prompt lookup's widest and a drafter's verify FLYX_MAX_ROWS
   // rows; plain decoding's rounds one), and what an open measured past it.
@@ -1739,6 +1844,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto on_drafter_changed = [&] {
     save_pending_room();
     init_room_cache();
+    pass_compute.points.clear();
+    pass_compute_key.clear();
+    pass_compute_measured = false;
+    pass_compute_loaded_from_disk = false;
   };
 
   // Ordered VRAM degradation ladder (each step preserves identical target output tokens):
@@ -2076,11 +2185,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // passes into what the session's placement leaves (widen_prefill).  Qwen3.8 Flash-Next UD-IQ1_S at --ctx 4096 on an
   // RTX 5070 Ti: 168 experts and 256-row passes, its 3K prompt 17.9 s, or 163 at 512 rows, 11.0 s, decode 24.3 and
   // 23.0 tokens/s.  Not on the CPU path (its passes' cost is not link bytes, and the split changes its tokens).
-  plan::PassCompute pass_compute;
-  std::string pass_compute_key;
-  bool pass_compute_measured = false;
-  int compute_least = 0, compute_wide = 0;
-  bool price_widths_ran = false;
   auto has_all_widths = [](const plan::PassCompute& c, int least, int wide) {
     if (least <= 0 || wide <= least) return true;
     for (int r = least; r <= wide; r *= 2)
@@ -2442,20 +2546,51 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               !est.cpu_experts &&
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
                (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
-          const bool resident_auto =
-              !est.cpu_experts && !est.offload_pinned_bytes && !est.offload_pageable_bytes &&
-              (fit_experts || est.experts_per_layer == 0) && (fit_layers || est.dense_layers == 0);
-          if (est.session_bytes && !opt_.prefill_chunk && !drafter_named && least < wide && !prefill_cap_ &&
-              (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
+          const bool resident_auto = target_resident_auto && !est.cpu_experts;
+          const int effective_wide = std::min(wide, fit_ctx);
+          if (est.session_bytes && !opt_.prefill_chunk && (!drafter_named || resident_auto) && least < effective_wide &&
+              !prefill_cap_ && (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
             prefill_cap_ = least;
             passes_before_cut = wide;
             priced_cut = resident_auto;
             compute_least = least;
-            compute_wide = std::min(wide, fit_ctx);
+            compute_wide = effective_wide;
             upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
                        "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
                            " (a slower prompt)");
-            price_widths(est, free_vram, total_vram, least, wide);
+            if (api_->link_rate) {
+              const int exp_bucket = offload_bucket(resident_experts, est.experts_per_layer);
+              const int lay_bucket = offload_bucket(resident_layers, est.dense_layers);
+              const std::string next_key =
+                  "flyx pass compute 2|files " + std::to_string(files_id_) + "|backend " +
+                  sanitize_key_field(backend_name_) + "|device " + sanitize_key_field(device_.name) + " " +
+                  std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
+                  std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
+                  sanitize_key_field(os::gpu_driver_version()) + "|abi " +
+                  std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " + sanitize_key_field(backend_build_) +
+                  "|kv " + std::to_string(opt_.kv) + "|act " + sanitize_key_field(opt_.activations) + "|drafter " +
+                  sanitize_key_field(opt_.drafter) + ":" + interfaces::draft_weights_name(cur_dw) + "|offload " +
+                  std::to_string(exp_bucket) + ":" + std::to_string(lay_bucket) + "|opts " +
+                  sanitize_key_field(clean_backend_opts);
+              if (next_key != pass_compute_key) {
+                pass_compute_key = next_key;
+                pass_compute.points.clear();
+                pass_compute_measured = false;
+                pass_compute_loaded_from_disk = false;
+                if (const auto cached = read_pass_compute(room_dir, pass_compute_key)) {
+                  pass_compute = *cached;
+                  pass_compute_loaded_from_disk = true;
+                  if (opt_.verbose) {
+                    std::string pts;
+                    for (const auto& pt : pass_compute.points)
+                      pts += (pts.empty() ? "" : ", ") + std::to_string(pt.rows) + "r=" +
+                             std::to_string(int(std::lround(pt.ms))) + "ms";
+                    log::info("flyx: prefill pass compute (%s) from cache %s", pts.c_str(), room_dir.c_str());
+                  }
+                }
+              }
+            }
+            price_widths(est, free_vram, total_vram, least, effective_wide);
           }
           break;
         }
@@ -2504,24 +2639,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
   };
   init_room_cache();
-  if (api_->link_rate) {
-    pass_compute_key = "flyx pass compute 1|files " + std::to_string(files_id_) + "|backend " + backend_name_ +
-                       "|device " + device_.name + " " + std::to_string(device_.mem_total) + " sm " +
-                       std::to_string(device_.sm_major) + "." + std::to_string(device_.sm_minor) + " sms " +
-                       std::to_string(device_.sm_count) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) +
-                       "|build " + backend_build_ + "|kv " + std::to_string(opt_.kv) + "|act " + opt_.activations +
-                       "|opts " + clean_backend_opts;
-    if (const auto cached = read_pass_compute(room_dir, pass_compute_key)) {
-      pass_compute = *cached;
-      if (opt_.verbose) {
-        std::string pts;
-        for (const auto& pt : pass_compute.points)
-          pts += (pts.empty() ? "" : ", ") + std::to_string(pt.rows) + "r=" + std::to_string(int(std::lround(pt.ms))) +
-                 "ms";
-        log::info("flyx: prefill pass compute (%s) from cache %s", pts.c_str(), room_dir.c_str());
-      }
-    }
-  }
   fit_before_open();
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
@@ -2790,16 +2907,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         tok_buf.reserve(static_cast<size_t>(compute_wide) + seed.size());
         while (static_cast<int>(tok_buf.size()) < compute_wide) tok_buf.insert(tok_buf.end(), seed.begin(), seed.end());
         tok_buf.resize(static_cast<size_t>(compute_wide));
+        plan::PassCompute probed;
         bool grew_workspace = false;
-        bool measured_any = false;
+        bool probe_failed = false;
+        bool probe_noisy = false;
         const double t_comp = os::now_ms();
         for (int r = compute_least; r <= compute_wide; r *= 2) {
-          if (pass_compute.has(r)) continue;
+          if (r > compute_least && (os::now_ms() - t_comp) >= kPassComputeBudgetMs) {
+            probe_failed = true;
+            break;
+          }
           flyx_plan* temp_plan = nullptr;
           flyx_plan* use_plan = nullptr;
           if (r <= prefill_chunk_) {
             use_plan = plans_.prefill;
           } else {
+            grew_workspace = true;
             int rc = plan::lower_prefill(api_, bm_, *model_, r, &temp_plan);
             while (rc != 0 && fit_experts && temp_experts > 0 && api_->set_expert_residency) {
               flyx_residency_cost cost{};
@@ -2807,13 +2930,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               --temp_experts;
               rc = plan::lower_prefill(api_, bm_, *model_, r, &temp_plan);
             }
-            if (rc != 0 || !temp_plan) break;
-            grew_workspace = true;
+            if (rc != 0 || !temp_plan) {
+              probe_failed = true;
+              break;
+            }
             use_plan = temp_plan;
           }
           flyx_seq* seq = nullptr;
+          flyx_memory_info mi_before_seq{};
+          bool have_before_seq = false;
           for (;;) {
-            const int rc = api_->seq_new(bm_, r + 16, &seq);
+            have_before_seq = api_->memory && api_->memory(bm_, &mi_before_seq) == 0 && mi_before_seq.total;
+            const int rc = api_->seq_new(bm_, r + FLYX_MAX_ROWS, &seq);
             bool tight = false;
             if (rc == 0 && seq && scratch_keep_ && api_->memory) {
               flyx_memory_info mi{};
@@ -2835,57 +2963,101 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           if (!seq) {
             if (temp_plan) api_->plan_free(temp_plan);
+            probe_failed = true;
             break;
           }
-          flyx_memory_info mi_before{}, mi_after{};
-          const bool have_before = api_->memory && api_->memory(bm_, &mi_before) == 0 && mi_before.total;
           flyx_gen_params g{};
           flyx_round_result rr{};
           bool pass_ok = (api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
                           api_->read(seq, &rr) == 0);
-          double best_ms = 1e30;
-          for (int rep = 0; pass_ok && rep < 2; ++rep) {
-            if (api_->rewind(seq, 0, 0) < 0) {
-              pass_ok = false;
-              break;
-            }
+          double samples[kPassComputeSamples + 1];
+          int n_samples = 0;
+          auto time_one = [&](double* out_ms) -> bool {
+            if (api_->rewind(seq, 0, 0) < 0) return false;
             const double t0 = os::now_ms();
-            if (api_->prefill(use_plan, seq, tok_buf.data(), r, &g) != 0 || api_->read(seq, &rr) != 0) {
+            if (api_->prefill(use_plan, seq, tok_buf.data(), r, &g) != 0 || api_->read(seq, &rr) != 0) return false;
+            *out_ms = os::now_ms() - t0;
+            return true;
+          };
+          for (int rep = 0; pass_ok && rep < kPassComputeSamples; ++rep) {
+            double dt = 0.0;
+            if (!time_one(&dt)) {
               pass_ok = false;
               break;
             }
-            best_ms = std::min(best_ms, os::now_ms() - t0);
+            samples[n_samples++] = dt;
           }
-          if (have_before && api_->memory(bm_, &mi_after) == 0 && mi_before.free > mi_after.free)
-            probe_prefill_delta += mi_before.free - mi_after.free;
+          auto spread_ok = [](double a, double b) {
+            const double lo = std::min(a, b), hi = std::max(a, b);
+            return (hi - lo) <= 1.0 || hi <= lo * (1.0 + kPassComputeMaxSpread);
+          };
+          // If the two timed samples disagree beyond kPassComputeMaxSpread (e.g., a single OS scheduling hiccup),
+          // take one tie-breaker sample and check whether the two fastest samples agree.
+          if (pass_ok && n_samples >= 2 && !spread_ok(samples[0], samples[1])) {
+            double dt = 0.0;
+            if (!time_one(&dt)) {
+              pass_ok = false;
+            } else {
+              samples[n_samples++] = dt;
+            }
+          }
           api_->seq_free(seq);
+          // Measure persistent prefill-module VRAM delta only after seq_free() and minus tracked weights/workspace
+          // growth so non-persistent sequence buffers cannot inflate measure_vram_paid_.
+          flyx_memory_info mi_after_seq{};
+          if (have_before_seq && api_->memory && api_->memory(bm_, &mi_after_seq) == 0 && mi_after_seq.total &&
+              mi_before_seq.free > mi_after_seq.free) {
+            const uint64_t w_grow =
+                mi_after_seq.weights > mi_before_seq.weights ? mi_after_seq.weights - mi_before_seq.weights : 0;
+            const uint64_t ws_grow =
+                mi_after_seq.workspace > mi_before_seq.workspace ? mi_after_seq.workspace - mi_before_seq.workspace : 0;
+            const uint64_t tracked = w_grow + ws_grow;
+            const uint64_t drop = mi_before_seq.free - mi_after_seq.free;
+            if (drop > tracked) probe_prefill_delta += drop - tracked;
+          }
           if (temp_plan) api_->plan_free(temp_plan);
-          if (!pass_ok || !(best_ms < 1e29)) break;
+          if (!pass_ok || n_samples < 2) {
+            probe_failed = true;
+            break;
+          }
+          std::sort(samples, samples + n_samples);
+          const double best_ms = samples[0];
+          if (!std::isfinite(best_ms) || best_ms < 0) {
+            probe_failed = true;
+            break;
+          }
+          if (!spread_ok(samples[0], samples[1])) probe_noisy = true;
           const double link_bytes = plan::round_cold_bytes(shape, r, temp_experts) + streamed_bytes;
           if (link_bytes > 0) measure_link_rate();
           const double rate = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
           const double link_ms = link_bytes / rate;
-          pass_compute.set(r, std::max(0.0, best_ms - link_ms));
-          measured_any = true;
+          probed.set(r, std::max(0.0, best_ms - link_ms));
         }
-        if (measured_any) {
-          write_pass_compute(room_dir, pass_compute_key, pass_compute);
+        const bool complete = !probe_failed && has_all_widths(probed, compute_least, compute_wide);
+        if (complete) {
+          pass_compute = std::move(probed);
+          pass_compute_loaded_from_disk = false;
+          if (!probe_noisy) write_pass_compute(room_dir, pass_compute_key, pass_compute);
           if (opt_.verbose) {
             std::string pts;
             for (const auto& pt : pass_compute.points)
               pts += (pts.empty() ? "" : ", ") + std::to_string(pt.rows) + "r=" +
                      std::to_string(int(std::lround(pt.ms))) + "ms";
             log::info("flyx: prefill pass compute (%s) measured in %.0f ms%s", pts.c_str(), os::now_ms() - t_comp,
-                      room_dir.empty() ? "" : (", cached to " + room_dir).c_str());
+                      probe_noisy       ? " (noisy; not cached)"
+                      : room_dir.empty() ? ""
+                                         : (", cached to " + room_dir).c_str());
           }
-          if (grew_workspace || temp_experts != active_experts || price_widths_ran) {
-            workspace_at_.clear();
-            whole_session_at_.clear();
-            refit = true;
-            compute_refit = true;
-            ok = false;
-            attempt_err = "repricing pass widths with measured compute";
-          }
+        }
+        const bool dirty = grew_workspace || temp_experts != active_experts;
+        if (dirty || (complete && price_widths_ran)) {
+          workspace_at_.clear();
+          whole_session_at_.clear();
+          refit = true;
+          compute_refit = true;
+          ok = false;
+          attempt_err = complete ? "repricing pass widths with measured compute"
+                                 : "restoring clean backend state after incomplete pass-compute probe";
         }
       }
     }
@@ -3318,6 +3490,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
         p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         p.rows = passes_before_cut;
+        p.prefill_row_bytes = now.prefill_row_bytes;
         p.compute = pass_compute;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
@@ -3341,7 +3514,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int keep_sessions =
         session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
     const int max_auto = max_auto_prefill_rows();
-    if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
+    if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
                          wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
@@ -3447,7 +3620,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (attempt_free > after_free && after_total > 0) {
           const uint64_t total_drop = attempt_free - after_free;
           const uint64_t base = plan::effective_device_reserve(after_total, gpu_paged, opt_.vram_reserve, vram_floor);
-          const uint64_t cap = std::min<uint64_t>(base / 2, 128ull << 20);
+          const uint64_t cap = std::min<uint64_t>(base / 2, kRefitVramCreditCapBytes);
           refit_vram_paid_ = std::min(total_drop, cap);
           measure_vram_paid_ = std::min({probe_prefill_delta, total_drop, cap});
           if (opt_.verbose) {
@@ -3617,6 +3790,44 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
                       session_limit);
+  {
+    std::lock_guard<std::mutex> lock(pass_compute_mu_);
+    pass_compute_from_cache_ = false;
+    pass_compute_cache_dir_.clear();
+    pass_compute_cache_key_.clear();
+    pass_compute_cached_.points.clear();
+    pass_compute_shape_ = {};
+    pass_compute_experts_ = 0;
+    pass_compute_streamed_bytes_ = 0;
+    pass_compute_rate_ = plan::kDefaultLinkBytesPerMs;
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+    if (pass_compute_loaded_from_disk && !room_dir.empty() && !pass_compute_key.empty() && !pass_compute.empty() &&
+        api_->estimate_load) {
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      flyx_load_estimate now{};
+      if (query_estimate(free, total, &now) && !now.cpu_experts) {
+        pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
+        if (resident_layers >= 0 && now.dense_layers > resident_layers) {
+          auto every = make_open_options();
+          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+          flyx_load_estimate all{};
+          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+            pass_compute_streamed_bytes_ =
+                double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          }
+        }
+        pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
+        pass_compute_cache_dir_ = room_dir;
+        pass_compute_cache_key_ = pass_compute_key;
+        pass_compute_cached_ = pass_compute;
+        pass_compute_from_cache_ = true;
+      }
+    }
+  }
   if (opt_.verbose)
     log::info("flyx: prefill passes of %d rows, %.1f MiB shared workspace", prefill_chunk_,
               double(budget_.workspace.bytes()) / (1 << 20));
@@ -3991,6 +4202,49 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   vision_cache_.put(key, cv);
   *out = std::move(cv);
   return true;
+}
+
+void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
+  if (prompt_tokens <= 0 || !std::isfinite(prefill_ms) || prefill_ms <= 0 || prefill_chunk_ <= 0) return;
+  std::lock_guard<std::mutex> lock(pass_compute_mu_);
+  if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
+      pass_compute_cached_.empty())
+    return;
+  const int width = prefill_chunk_;
+  const int full_passes = prompt_tokens / width;
+  const int rem = prompt_tokens % width;
+  double expected_ms = 0;
+  auto pass_ms = [&](int rows) {
+    const double link_bytes =
+        plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
+    return pass_compute_cached_.at(rows) + link_bytes / pass_compute_rate_;
+  };
+  if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
+  if (rem > 0) expected_ms += pass_ms(rem);
+  if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
+  const double diff = prefill_ms - expected_ms;
+  const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
+  if (std::abs(diff) <= thresh) {
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+    return;
+  }
+  const int dir = diff > 0 ? 1 : -1;
+  if (dir == pass_compute_stale_dir_) {
+    ++pass_compute_stale_streak_;
+  } else {
+    pass_compute_stale_dir_ = dir;
+    pass_compute_stale_streak_ = 1;
+  }
+  if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
+    std::error_code ec;
+    std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
+    log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
+              pass_compute_stale_streak_, expected_ms, prefill_ms);
+    pass_compute_from_cache_ = false;
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+  }
 }
 
 }  // namespace flyx

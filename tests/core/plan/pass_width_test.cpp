@@ -147,6 +147,13 @@ int main() {
     check(std::fabs(nonlinear.at(768) - 125.0) < 1e-9 && std::fabs(nonlinear.at(2048) - 250.0) < 1e-9 &&
               nonlinear.at(0) == 0.0 && empty.at(512) == 0.0,
           "PassCompute piecewise-linear evaluation");
+    // Negative-slope clamping symmetrically below points.front().rows and above points.back().rows.
+    plan::PassCompute nonmono;
+    nonmono.set(256, 100.0);
+    nonmono.set(512, 90.0);
+    check(std::fabs(nonmono.at(128) - 100.0) < 1e-9 && std::fabs(nonmono.at(1024) - 90.0) < 1e-9 &&
+              std::fabs(nonmono.at(384) - 95.0) < 1e-9,
+          "PassCompute clamps negative slope symmetrically at both ends");
   }
   return flyx::test::finish("pass_width_test");
 }

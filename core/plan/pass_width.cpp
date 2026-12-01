@@ -53,8 +53,9 @@ double PassCompute::at(int rows) const {
   }
   const Point& a = points[lo];
   const Point& b = points[lo + 1];
-  double slope = (b.ms - a.ms) / double(b.rows - a.rows);
-  if (rows > b.rows) slope = std::max(0.0, slope);
+  const double slope = (b.ms - a.ms) / double(b.rows - a.rows);
+  if (rows < a.rows) return std::max(0.0, a.ms + std::max(0.0, slope) * double(rows - a.rows));
+  if (rows > b.rows) return std::max(0.0, b.ms + std::max(0.0, slope) * double(rows - b.rows));
   return std::max(0.0, a.ms + slope * double(rows - a.rows));
 }
 
