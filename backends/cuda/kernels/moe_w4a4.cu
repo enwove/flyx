@@ -7,7 +7,9 @@
 // 64-value step), over a task's routed rows of one expert (moe.cu's group_tasks).  The inputs' two FP4 terms, and a
 // weight fragment taking both into one float32 chain, are Basalt's (src/prefill/moe_fp4.cu, MIT, Copyright (c) 2026
 // Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.
+#include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -137,7 +139,8 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only (numerics
 // classes R and K).  Rows: the planes' row of a pair (gate|up: its token row, down: the
 // pair).  K % 128 == 0.
-template <int TERMS, bool PAIRED>
+// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.
+template <int TERMS, bool PAIRED, bool OUT16 = false>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
@@ -266,6 +269,7 @@ __global__ void __launch_bounds__(kThreads, 1)
       if (r >= nb) continue;
       const float ar = Ar[a_row(r)];
       float* o = out + size_t(sm.pid[r]) * ld_out;
+      __half* o16 = reinterpret_cast<__half*>(out) + size_t(sm.pid[r]) * ld_out;
 #pragma unroll
       for (int i = 0; i < (PAIRED ? 2 : 4); ++i)
 #pragma unroll
@@ -281,6 +285,12 @@ __global__ void __launch_bounds__(kThreads, 1)
               o[col] = v;
               o[col + I_or_H] = u;
             }
+          } else if constexpr (OUT16) {
+            if (c == 0 && col + 1 < N_work) {  // both columns in one store (col even, rows of even ld_out)
+              *reinterpret_cast<__half2*>(o16 + col) = __floats2half2_rn(v, acc[mi][i][2 * hr + 1] * rs * ar);
+              break;
+            }
+            o16[col] = __float2half_rn(v);
           } else {
             o[col] = v;
           }
@@ -413,12 +423,12 @@ __global__ void __launch_bounds__(THREADS)
   }
 }
 
-template <int TERMS, bool PAIRED>
+template <int TERMS, bool PAIRED, bool OUT16 = false>
 bool prepare_one() {
   cudaFuncAttributes a{};
-  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED>) == cudaSuccess;
+  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16>) == cudaSuccess;
   cudaGetLastError();
-  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED>,
+  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        int(sizeof(Smem<TERMS>))) == cudaSuccess;
 }
@@ -426,7 +436,7 @@ bool prepare_one() {
 template <int TERMS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
                   const ExpertMat& W, int I_or_H, int K, int top_k, float beta, float lbeta, bool fuse, float* out,
-                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L) {
+                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
   const int N_work = paired ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
   const size_t smem = sizeof(Smem<TERMS>);
@@ -436,6 +446,7 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
                           int(fuse));
   };
   if (paired) go(k_moe_w4a4_tiles<TERMS, true>);
+  else if (out16) go(k_moe_w4a4_tiles<TERMS, false, true>);
   else go(k_moe_w4a4_tiles<TERMS, false>);
 }
 
@@ -447,7 +458,8 @@ bool moe_w4a4_supported() {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return major == 12 && minor == 0 && prepare_one<kMoeA4Terms, true>() && prepare_one<kMoeA4Terms, false>();
+    return major == 12 && minor == 0 && prepare_one<kMoeA4Terms, true>() && prepare_one<kMoeA4Terms, false>() &&
+           prepare_one<kMoeA4Terms, false, true>();
   }();
   return ok;
 }
@@ -487,12 +499,14 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L) {
+              const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
   const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
+  if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
+    throw std::logic_error("moe_w4a4: binary16 pairs need an even row stride and 4-byte aligned rows");
   launch_terms<kMoeA4Terms>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, situ_beta, situ_linear_beta,
-                            fuse, out, ld_out, sc, max_tiles, L);
+                            fuse, out, ld_out, sc, max_tiles, L, out16 && is_down && !paired);
 }
 
 }  // namespace flyx::cuda

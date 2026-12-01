@@ -141,11 +141,13 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
   }
 }
 
-template <class T, int NQ>
+// Lean (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
+// The batch groups loads only: the same sums in the same order.
+template <bool Lean, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
                                                     float& ss, float (&dq)[NQ]) {
   // Bound the number of live float4s when several queries share the same state load.
-  constexpr int batch = NQ == 1 ? 6 : 3;
+  constexpr int batch = Lean ? (NQ == 4 ? 1 : 2) : NQ == 1 ? 6 : 3;
   int i = lane;
   for (; i < count - 32 * (batch - 1); i += 32 * batch)
     attn_res_dot_batch<batch>(src, queries, count, i, ss, dq);
@@ -154,7 +156,7 @@ __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queri
 
 // CL > 1 (RowSpan): each state's values stay in the block of the warp that took them and every block copies all M,
 // so each takes the same softmax.
-template <int NQ, int CL = 1>
+template <int NQ, int CL = 1, bool Lean = false>
 __device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, const float* queries, int H,
                                                  bool vec4, float (&alpha)[NQ][kMaxResStates]) {
   const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
@@ -166,10 +168,10 @@ __device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, c
     const float* src = row.state(m);
     float ss = 0.f, dq[NQ]{};
     if (vec4)
-      attn_res_state_dots(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
-                          H / 4, lane, ss, dq);
+      attn_res_state_dots<Lean>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
+                                H / 4, lane, ss, dq);
     else
-      attn_res_state_dots(src, queries, H, lane, ss, dq);
+      attn_res_state_dots<Lean>(src, queries, H, lane, ss, dq);
     const float inv_rms = rsqrtf(warp_sum(ss) / float(H) + 1e-6f);
     const float scale = inv_rms * inv_sqrt_h;
     if (lane == 0) inv[m] = inv_rms;
@@ -261,12 +263,12 @@ __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int
   }
 }
 
-template <int NQ, int CL = 1>
+template <int NQ, int CL = 1, bool Lean = false>
 __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
   const int M = row.n_blocks + int(row.pushed != nullptr) + 1;
   __shared__ float alpha[NQ][kMaxResStates];
-  attn_res_weights<NQ, CL>(row, M, queries, H, vec4, alpha);
+  attn_res_weights<NQ, CL, Lean>(row, M, queries, H, vec4, alpha);
   if (vec4 && ((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0)
     attn_res_mix_channels<CL>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
                               reinterpret_cast<float4*>(out), row.stride / 4);
@@ -274,10 +276,10 @@ __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const fl
     attn_res_mix_channels<CL>(row, M, H, alpha, out0, out, row.stride);
 }
 
-template <int NQ>
-__global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ bank, int n_blocks,
-                                                      const float* __restrict__ cur, const float* __restrict__ queries,
-                                                      int q0, int rows, int H, float* __restrict__ out) {
+template <int NQ, bool Lean>
+__device__ __forceinline__ void attn_res_mix_block(const float* __restrict__ bank, int n_blocks,
+                                                   const float* __restrict__ cur, const float* __restrict__ queries,
+                                                   int q0, int rows, int H, float* __restrict__ out) {
   pdl_trigger();
   const size_t offset = size_t(blockIdx.x) * H, stride = size_t(rows) * H;
   const AttnResRow row{n_blocks ? bank + offset : nullptr, stride, n_blocks, nullptr, cur + offset};
@@ -285,7 +287,22 @@ __global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ 
                                       reinterpret_cast<uintptr_t>(queries)) & 15u) == 0;
   const int query = q0 + int(blockIdx.y);
   float* dest = out + size_t(query) * stride + offset;
-  attn_res_mix_row<NQ>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(512) k_attn_res_mix(const float* __restrict__ bank, int n_blocks,
+                                                      const float* __restrict__ cur, const float* __restrict__ queries,
+                                                      int q0, int rows, int H, float* __restrict__ out) {
+  attn_res_mix_block<NQ, false>(bank, n_blocks, cur, queries, q0, rows, H, out);
+}
+
+// Option attn_res_lean: four queries in two blocks an SM (k_attn_res_mix<4> takes 86 registers: one block).  Measured
+// on fewer queries the same way, the one-query mix was slower at three blocks and the three-query one no faster.
+__global__ void __launch_bounds__(512, 2)
+    k_attn_res_mix_lean4(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
+                         const float* __restrict__ queries, int q0, int rows, int H, float* __restrict__ out) {
+  attn_res_mix_block<4, true>(bank, n_blocks, cur, queries, q0, rows, H, out);
 }
 
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
@@ -419,6 +436,118 @@ __global__ void __launch_bounds__(512, 2)
     const float gn = tanhf(gr[i]), fg = tanhf(fr[i]);
     const float v = __fmaf_rn(gn, m, __fmaf_rn(-fg, c, c));
     const float out_v = (v * inv) * (norm_offset + norm_w[i]);
+    yr[i] = out_v;
+    if (ar) ar[i] = __float2bfloat16_rn(out_v);
+  }
+}
+
+// ---- loop_ctrl_up_apply (option loop_ctrl_up_fuse) ------------------------------------------------------------
+// A prompt pass's LoopCtrl up projection (the gate [rows][rank] -> gain | forget, the stacked bf16 weight [2 H][rank])
+// and its apply in one kernel.  An output's gain and forget come from k_gemm_tc's arithmetic: the gate rounded to
+// bf16 as rows_to_bf16 rounds it, mma.m16n8k16 over 16 values of the rank at a time from zero, in order; so the
+// float32 values gemm writes.  Then k_loop_ctrl_apply's operations: out = fma(tanh(gain), msg, fma(-tanh(forget),
+// cur, cur)), the bits of gemm + loop_ctrl_apply without the 2 H floats a row written and read back.  A block 64 rows x
+// 64 columns of H, a warp 16 rows; rank % 32 == 0 (gemm's k-tiles), up to kLcMaxRank.  out may alias cur.
+constexpr int kLcRows = 64, kLcCols = 64, kLcMaxRank = 128;
+constexpr size_t lc_smem(int rank) { return size_t(kLcRows + 2 * kLcCols) * (rank + 8) * sizeof(bf16); }
+
+__global__ void __launch_bounds__(128)
+    k_loop_ctrl_up_apply(const float* __restrict__ gate, const bf16* __restrict__ W, int rank, const float* cur,
+                         const float* __restrict__ msg, int rows, int H, float* out) {
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char lc_raw[];
+  const int ld = rank + 8;
+  bf16* sa = reinterpret_cast<bf16*>(lc_raw);
+  bf16* sg = sa + kLcRows * ld;
+  bf16* sf = sg + kLcCols * ld;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int m0 = blockIdx.y * kLcRows, n0 = blockIdx.x * kLcCols;
+  for (int i = tid; i < kLcRows * rank / 2; i += 128) {  // the gate rows in bf16 (rows past the pass: zeros)
+    const int r = i / (rank / 2), c = 2 * (i % (rank / 2));
+    float2 v = make_float2(0.f, 0.f);
+    if (m0 + r < rows) v = *reinterpret_cast<const float2*>(gate + size_t(m0 + r) * rank + c);
+    *reinterpret_cast<__nv_bfloat162*>(sa + r * ld + c) = __floats2bfloat162_rn(v.x, v.y);
+  }
+  for (int i = tid; i < kLcCols * rank / 8; i += 128) {  // the gain and forget rows of these columns
+    const int r = i / (rank / 8), c = 8 * (i % (rank / 8));
+    uint4 vg = make_uint4(0u, 0u, 0u, 0u), vf = vg;
+    if (n0 + r < H) {
+      vg = *reinterpret_cast<const uint4*>(W + size_t(n0 + r) * rank + c);
+      vf = *reinterpret_cast<const uint4*>(W + size_t(H + n0 + r) * rank + c);
+    }
+    *reinterpret_cast<uint4*>(sg + r * ld + c) = vg;
+    *reinterpret_cast<uint4*>(sf + r * ld + c) = vf;
+  }
+  __syncthreads();
+  float ag[8][4], af[8][4];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) ag[ni][e] = af[ni][e] = 0.f;
+  for (int kk = 0; kk < rank; kk += 16) {
+    uint32_t a[4];
+    ldmatrix_x4(a, sa + (warp * 16 + (lane & 15)) * ld + kk + (lane >> 4) * 8);
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+      uint32_t b[2];
+      ldmatrix_x2(b, sg + (ni * 8 + (lane & 7)) * ld + kk + ((lane >> 3) & 1) * 8);
+      mma_bf16(ag[ni], a, b);
+      ldmatrix_x2(b, sf + (ni * 8 + (lane & 7)) * ld + kk + ((lane >> 3) & 1) * 8);
+      mma_bf16(af[ni], a, b);
+    }
+  }
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = m0 + warp * 16 + g + 8 * h, c = n0 + ni * 8 + 2 * t;
+      if (r >= rows || c >= H) continue;
+      const size_t at = size_t(r) * H + c;
+      const float2 cv = *reinterpret_cast<const float2*>(cur + at), mv = *reinterpret_cast<const float2*>(msg + at);
+      const float v0 = __fmaf_rn(tanhf(ag[ni][2 * h]), mv.x, __fmaf_rn(-tanhf(af[ni][2 * h]), cv.x, cv.x));
+      const float v1 = __fmaf_rn(tanhf(ag[ni][2 * h + 1]), mv.y, __fmaf_rn(-tanhf(af[ni][2 * h + 1]), cv.y, cv.y));
+      *reinterpret_cast<float2*>(out + at) = make_float2(v0, v1);
+    }
+}
+
+// k_loop_ctrl_apply_norm's norm of rows k_loop_ctrl_up_apply applied: the same values in the same order (each thread
+// its kLoopNormCache values, then the rest, block512_sum), so its bits.
+__global__ void __launch_bounds__(512, 2)
+    k_loop_ctrl_norm_rows(const float* __restrict__ v_in, const float* __restrict__ norm_w, float norm_offset,
+                          float norm_eps, int H, float* __restrict__ y, int ldy, bf16* __restrict__ abuf) {
+  pdl_trigger();
+  const int r = blockIdx.x, tid = threadIdx.x;
+  const float* vr = v_in + size_t(r) * H;
+  float* yr = y + size_t(r) * ldy;
+  bf16* ar = abuf ? abuf + size_t(r) * H : nullptr;
+  float xv[kLoopNormCache], wv[kLoopNormCache];
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) {
+      const float v = vr[i];
+      xv[u] = v;
+      wv[u] = norm_w[i];
+      ss = __fmaf_rn(v, v, ss);
+    }
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
+    const float v = vr[i];
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(block512_sum(ss) / float(H) + norm_eps);
+#pragma unroll
+  for (int u = 0; u < kLoopNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < H) {
+      const float v = (xv[u] * inv) * (norm_offset + wv[u]);
+      yr[i] = v;
+      if (ar) ar[i] = __float2bfloat16_rn(v);
+    }
+  }
+  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
+    const float out_v = (vr[i] * inv) * (norm_offset + norm_w[i]);
     yr[i] = out_v;
     if (ar) ar[i] = __float2bfloat16_rn(out_v);
   }
@@ -1604,6 +1733,53 @@ __device__ __forceinline__ float rel_bias_dot16(float4 rq0, float4 rq1, float4 r
   return __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
 }
 
+// The flash kernel's output rows in 8 bits (option attn_out_q8): blocks_stage's groups of 32 columns of a row, its
+// scale the group's largest |value| / 127 and each value rint(v / scale), here from the same float32 values the
+// float32 epilogue writes (v = o / l, times the gate's sigmoid).  A head's group G is the warp's n-tiles 4G .. 4G + 3:
+// eight values in each of the four lanes of a row, whose maximum two shuffles finish.
+template <int NT>
+__device__ __forceinline__ void rel_flash_q8_out(const Out& out, const float (&o)[NT][4], const float (&l)[2],
+                                                 int wrow0, int rows, int col0, int g, int t,
+                                                 const float* __restrict__ gate, int ld_gate) {
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    const int row = wrow0 + g + 8 * half;
+    const bool live = row < rows;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+#pragma unroll
+    for (int G = 0; G < NT / 4; ++G) {
+      float v[4][2];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int d = (4 * G + j) * 8 + 2 * t + e;
+          float x = o[4 * G + j][2 * half + e] * inv;
+          if (gate && live) x *= sigm(gate[size_t(row) * ld_gate + col0 + d]);
+          v[j][e] = x;
+        }
+      float mx = fabsf(v[0][0]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fmaxf(fabsf(v[j][0]), fabsf(v[j][1])));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float dg = mx / 127.f;
+      if (!live) continue;
+      int8_t* q = out.q8 + size_t(row) * out.q8_k + col0 + 32 * G;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int p0 = q8_of(v[j][0], dg), p1 = q8_of(v[j][1], dg);
+        *reinterpret_cast<uint16_t*>(q + 8 * j + 2 * t) =
+            uint16_t(uint8_t(int8_t(p0))) | uint16_t(uint16_t(uint8_t(int8_t(p1))) << 8);
+      }
+      if (t == 0) out.q8_d[size_t(row) * (out.q8_k / 32) + (col0 >> 5) + G] = dg;
+    }
+  }
+}
+
 template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
@@ -1944,6 +2120,12 @@ __global__ void __launch_bounds__(128 * HG)
   if (state && !last_win) {
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
+  }
+  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
+    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
+      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
+      return;
+    }
   }
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
@@ -2656,8 +2838,8 @@ template <int HD, bool FP8>
 bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                       const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent, int window, int rows,
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
-                      const RelWindow& win) {
-  if (d_rel > 64) return false;
+                      const RelWindow& win, bool q8 = false) {
+  if (d_rel > 64 || (q8 && (out || win.state || HD % 32 || !FP8))) return false;
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
   const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
   static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
@@ -2666,7 +2848,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const int first_win = win.state ? int(win.first) : 1;
   const int last_win = win.state ? int(win.last) : 1;
-  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, false))
+  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
     kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
@@ -2736,10 +2918,13 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   if (rows > FLYX_MAX_ROWS && !L.round_rows && opts(L).attention != kAttnSplit) {
     const bool ok = kv.fp8()
                         ? launch_rel_flash<HD, true>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                                     rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win)
+                                                     rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win,
+                                                     q8)
                         : launch_rel_flash<HD, false>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                                      rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win);
+                                                      rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win,
+                                                      q8);
     if (ok) return;
+    if (q8) throw std::invalid_argument("rel_attention: 8-bit output rows of a prompt pass need the flash kernel");
   }
   const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
   const int k_lo = win.state ? win.k_lo : 0;
@@ -2800,7 +2985,7 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 }
 
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
-                  int H, float* out, cudaStream_t st) {
+                  int H, float* out, cudaStream_t st, bool lean) {
   if (n_blocks < 0 || n_blocks >= kMaxResStates)
     throw std::runtime_error("attn_res_mix: bank depth exceeds kMaxResStates");
   if (rows <= 0 || n_queries <= 0) return;
@@ -2812,6 +2997,10 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
   }
   for (int q0 = 0; q0 < n_queries; q0 += 4) {
     const int nq = std::min(4, n_queries - q0);
+    if (lean && nq == 4) {  // option attn_res_lean
+      k_attn_res_mix_lean4<<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out);
+      continue;
+    }
     switch (nq) {
       case 1: k_attn_res_mix<1><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       case 2: k_attn_res_mix<2><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
@@ -2852,6 +3041,27 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
   if (rows <= 0 || H <= 0) return;
   k_loop_ctrl_apply_norm<<<rows, 512, 0, st>>>(cur, msg, gain, ld_gain, forget, ld_forget, norm_w, norm_offset,
                                                norm_eps, H, y, ldy, abuf);
+}
+
+bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L) {
+  // where gemm takes k_gemm_tc for the up projection (gemm.cu: more than 16 rows, not a round's or a draft's, no
+  // row_gemms, tc_fits), the stacked weight's halves 64-column tiles
+  return opts(L).loop_ctrl_up_fuse && rows > 16 && !L.round_rows && !L.draft && !opts(L).row_gemms &&
+         rank % 32 == 0 && rank <= kLcMaxRank && H % kLcCols == 0 && (reinterpret_cast<uintptr_t>(gate) % 8) == 0;
+}
+
+void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
+                        int H, float* out, cudaStream_t st) {
+  static const bool ready = set_dynamic_smem(k_loop_ctrl_up_apply, lc_smem(kLcMaxRank));
+  (void)ready;
+  k_loop_ctrl_up_apply<<<dim3(H / kLcCols, ceil_div(rows, kLcRows)), 128, lc_smem(rank), st>>>(gate, W, rank, cur, msg,
+                                                                                              rows, H, out);
+}
+
+void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
+                         float* y, int ldy, cudaStream_t st, bf16* abuf) {
+  if (rows <= 0 || H <= 0) return;
+  k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
 void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st) {
@@ -3173,8 +3383,8 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add, const RelWindow& win, bool q8) {
-  if (q8 && (out || win.state || rows < 1 || rows > FLYX_MAX_ROWS))
-    throw std::invalid_argument("rel_attention: Q8 output needs 1..16 rows, null out and no prefill window state");
+  if (q8 && (out || win.state || rows < 1))
+    throw std::invalid_argument("rel_attention: Q8 output needs null out and no prefill window state");
   const float scale = 1.f / std::sqrt(float(hd));
   switch (hd) {
     case 32:

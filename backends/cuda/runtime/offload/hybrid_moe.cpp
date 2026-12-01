@@ -33,6 +33,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       if (ps.rows - base - rows == 1) --rows;
       auto sc = scratch;
       sc.down_buf += size_t(base) * K * H;
+      if (sc.down16) sc.down16 += size_t(base) * K * H;
       const int* ids = b.moe_idx + size_t(base) * K;
       float* act = b.moe_act + size_t(base) * K * I;
       // A call over part of the pass (vec kernels' 16 rows) has other rows: it neither reuses nor leaves a staging.
@@ -122,7 +123,8 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     }
   }
   begin_down();
-  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast);
+  moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
+                scratch.down16);
 }
 // The host side of one chunk of a visit once its routes and inputs are in host memory (ws.ids, ws.input): the cold
 // pairs' rows into ws.cpu_slots, and the counters.  The launching thread runs it for the visits it waits on itself, the
@@ -235,6 +237,14 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
   const int min_rows =
       std::min(configured < 0 ? rows_per_expert_route(f.n_experts, K) : configured, FLYX_MAX_ROWS + 1);
   const bool stage = !ps.round && ws.staging.stream() && sc && sc->chunk_rows >= 3 && ps.rows >= std::max(2, min_rows);
+  // Option moe_pairs_f16 covers the staged pass's pairs only (every one from the GPU's prompt kernels); a pass the
+  // CPU's experts take a part of keeps float32 pairs.
+  MoeScratch plain;
+  if (sc && sc->down16 && !stage) {
+    plain = *sc;
+    plain.down16 = nullptr;
+    sc = &plain;
+  }
   const auto placement = ws.placements.find(f.cold_gu.get());
   const bool mapped_chunk = placement != ws.placements.end() && !stage && ps.rows <= ColdShape::chunk;
   const bool direct = mapped_chunk && ws.mapped_ids && ws.mapped_input && ps.rows * K <= 128;

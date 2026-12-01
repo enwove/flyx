@@ -2,7 +2,9 @@
 // CUDA kernel tests for Inkling-2 target ops (softcap, AttnRes, loop control, ShortConv,
 // relative-position-bias attention, sparse MoE) and DSpark drafter kernels against float64 refs.
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
@@ -135,7 +137,7 @@ __global__ void attn_res_order_reference(const float* states, const float* queri
 }
 
 void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int output_offset = 0,
-                        bool special_values = false) {
+                        bool special_values = false, bool lean = false) {
   const int nb = M - 1;
   seed("inkling2_attn_res", nb, nq, R, H);
   const size_t row_bytes = size_t(H) * sizeof(float), count = size_t(nq) * R * H;
@@ -165,14 +167,14 @@ void check_attn_res_mix(int H, int M, int nq, int R, int input_offset = 0, int o
   float* dout_base = dev<float>(output_offset + count);
   float* dout = dout_base + output_offset;
   float* dref = dev<float>(count);
-  attn_res_mix(nb ? ds : nullptr, nb, ds + size_t(nb) * R * H, dq, nq, R, H, dout, 0);
+  attn_res_mix(nb ? ds : nullptr, nb, ds + size_t(nb) * R * H, dq, nq, R, H, dout, 0, lean);
   const int channels_per_lane = H % 4 == 0 && input_offset == 0 ? 4 : 1;
   attn_res_order_reference<<<dim3(R, nq), 32>>>(ds, dq, M, R, H, channels_per_lane, dref);
   CK(cudaGetLastError());
   const std::string label = "attn_res_mix H=" + std::to_string(H) + " M=" + std::to_string(M) +
                             " nq=" + std::to_string(nq) + " R=" + std::to_string(R) +
                             (input_offset ? " shifted input" : "") + (output_offset ? " shifted output" : "") +
-                            (special_values ? " special values" : "");
+                            (special_values ? " special values" : "") + (lean ? " attn_res_lean" : "");
   expect_device_bits(label + " FMA order", dout, dref, count);
 
   if (!special_values) {
@@ -224,6 +226,14 @@ void test_inkling2_attn_res() {
   check_attn_res_mix(2308, 64, 4, 4);         // maximum depth and one float4 after 18 complete lane strides
   check_attn_res_mix(2304, 10, 5, 8, 1);      // scalar lane order and a second query group
   check_attn_res_mix(2304, 10, 5, 8, 0, 1);   // float4 dots with a scalar output mix
+  // Option attn_res_lean (passes of more than 16 rows): the same FMA order from the four-query kernel with smaller load
+  // batches (fewer queries, and a group's last ones, keep the default kernels).
+  for (int nq : {1, 2, 3, 4, 7}) check_attn_res_mix(2304, 10, nq, 17, 0, 0, false, true);
+  check_attn_res_mix(260, 5, 4, 17, 0, 0, true, true);
+  check_attn_res_mix(259, 17, 2, 20, 0, 0, false, true);
+  check_attn_res_mix(2308, 64, 4, 17, 0, 0, false, true);
+  check_attn_res_mix(2304, 10, 5, 20, 1, 0, false, true);
+  check_attn_res_mix(2304, 10, 5, 20, 0, 1, false, true);
 }
 
 void test_inkling2_loop_ctrl() {
@@ -335,6 +345,53 @@ void test_inkling2_loop_ctrl() {
     cudaFree(dtmp);
     cudaFree(dref);
     cudaFree(dfused);
+  }
+
+  // Option loop_ctrl_up_fuse (a prompt pass's 150 rows): the stacked up projection and the apply in one kernel, the
+  // bits of gemm + loop_ctrl_apply (also in place), and with loop_ctrl_norm_rows after it those of
+  // loop_ctrl_apply_norm (its rows and their bf16 copy).
+  {
+    const int R2 = 150;
+    Vec gate2 = randv(size_t(R2) * rank, 0.5), cur2 = randv(size_t(R2) * H), msg2 = randv(size_t(R2) * H);
+    Vec stack(w_gain);
+    stack.insert(stack.end(), w_forget.begin(), w_forget.end());
+    Vec nw = randv(size_t(H), 0.3);
+    float *dg2 = up(gate2), *dc2 = up(cur2), *dm2 = up(msg2), *dnw = up(nw);
+    bf16* dws = up_bf16(stack);
+    float* dgf2 = dev<float>(size_t(R2) * 2 * H);
+    float *dwant = dev<float>(size_t(R2) * H), *dgot = dev<float>(size_t(R2) * H), *dv = dev<float>(size_t(R2) * H);
+    bf16 *dab_want = dev<bf16>(size_t(R2) * H), *dab_got = dev<bf16>(size_t(R2) * H);
+    KernelOptions fo = opts(TL);
+    fo.loop_ctrl_up_fuse = true;
+    Launch LF = TL;
+    LF.opt = &fo;
+    if (!loop_ctrl_up_apply_takes(dg2, rank, R2, H, LF)) {
+      std::printf("  FAIL loop_ctrl_up_apply does not take a 150-row pass\n");
+      ++g_fail;
+    }
+    gemm(dg2, rank, dws, 2 * H, rank, dgf2, 2 * H, R2, false, TL);
+    loop_ctrl_apply(dc2, dm2, dgf2, 2 * H, dgf2 + H, 2 * H, R2, H, dwant, 0, true);
+    loop_ctrl_up_apply(dg2, dws, rank, dc2, dm2, R2, H, dgot, 0);
+    CK(cudaGetLastError());
+    const Vec want2 = down(dwant, size_t(R2) * H);
+    expect_bits("loop_ctrl_up_apply == gemm + loop_ctrl_apply (150 rows)", down(dgot, size_t(R2) * H), want2);
+    float* dcur_ip = up(cur2);
+    loop_ctrl_up_apply(dg2, dws, rank, dcur_ip, dm2, R2, H, dcur_ip, 0);
+    expect_bits("loop_ctrl_up_apply in place", down(dcur_ip, size_t(R2) * H), want2);
+    loop_ctrl_apply_norm(dc2, dm2, dgf2, 2 * H, dgf2 + H, 2 * H, dnw, 1.f, 1e-6f, R2, H, dwant, H, 0, dab_want);
+    loop_ctrl_up_apply(dg2, dws, rank, dc2, dm2, R2, H, dv, 0);
+    loop_ctrl_norm_rows(dv, dnw, 1.f, 1e-6f, R2, H, dgot, H, 0, dab_got);
+    CK(cudaGetLastError());
+    expect_bits("loop_ctrl_up_apply + loop_ctrl_norm_rows == loop_ctrl_apply_norm (150 rows)",
+                down(dgot, size_t(R2) * H), down(dwant, size_t(R2) * H));
+    std::vector<uint16_t> ab_w(size_t(R2) * H), ab_g(ab_w.size());
+    CK(cudaMemcpy(ab_w.data(), dab_want, ab_w.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ab_g.data(), dab_got, ab_g.size() * 2, cudaMemcpyDeviceToHost));
+    std::printf("  %-4s loop_ctrl_norm_rows' bf16 copy == loop_ctrl_apply_norm's\n", ab_w == ab_g ? "ok" : "FAIL");
+    g_fail += ab_w != ab_g;
+    for (void* q : {(void*)dg2, (void*)dc2, (void*)dm2, (void*)dnw, (void*)dws, (void*)dgf2, (void*)dwant,
+                    (void*)dgot, (void*)dv, (void*)dab_want, (void*)dab_got, (void*)dcur_ip})
+      cudaFree(q);
   }
 
   cudaFree(d_cur);
@@ -1168,6 +1225,44 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
+      // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer, FP8 caches):
+      // blocks_stage's bits of the generic kernel's float32 rows (d_out), with no options and with every attention
+      // option; binary16 caches refuse them (the layer does not ask)
+      if (c.hd % 32 == 0 && c.d_rel <= 64 && !kv.fp8()) {
+        bool refused = false;
+        try {
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, TL, 0, {}, true);
+        } catch (const std::invalid_argument&) {
+          refused = true;
+        }
+        std::printf("  %-4s rel_attn flash 8-bit output rows refused on binary16 caches (%s)\n",
+                    refused ? "ok" : "FAIL", c.name);
+        g_fail += !refused;
+      }
+      if (c.hd % 32 == 0 && c.d_rel <= 64 && kv.fp8()) {
+        const size_t n = size_t(c.rows) * q_dim;
+        std::vector<int8_t> q_want(n), q_got(n);
+        std::vector<float> d_want(n / 32), d_got(n / 32);
+        blocks_stage(d_out, q_dim, q_dim, c.rows, TL, true);
+        CK(cudaMemcpy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+        staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
+        for (const Launch* lq : {&TL, &Ls}) {
+          CK(cudaMemset(TL.scratch->q8, 0x55, n));
+          CK(cudaMemset(TL.scratch->q8_scale, 0xFF, n / 32 * 4));
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, *lq, 0, {}, true);
+          CK(cudaGetLastError());
+          CK(cudaMemcpy(q_got.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(d_got.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+          const bool same = q_got == q_want &&
+                            std::memcmp(d_got.data(), d_want.data(), d_got.size() * sizeof(float)) == 0;
+          std::printf("  %-4s rel_attn flash 8-bit output rows == blocks_stage of the float32 rows (%s, %s)\n",
+                      same ? "ok" : "FAIL", c.name, lq == &TL ? "no options" : "every attention option");
+          g_fail += !same;
+        }
+      }
       cudaFree(d_os);
     }
 
@@ -2027,6 +2122,54 @@ void test_moe_dp4a_variants() {
 }
 
 }  // namespace
+
+// Option moe_pairs_f16: a prompt pass's down GEMM with its pairs in binary16, against the host's sums of the pass's
+// float32 pairs each rounded to binary16 once (the device's FMAs, in pair order): through moe_down, and through one
+// bank over every expert leaving the pairs at their places, summed by moe_sum_slots (scalar and float4).
+static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool nvfp4, int dtype, bool q8,
+                          const float* act, int I, const int* d_eidx, const float* d_ew, int R, int top_k, int H,
+                          MoeScratch sc, const Launch& L, float* y) {
+  const int E = w_dn.n_experts;
+  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, I, &sc, L)) {
+    std::printf("  FAIL moe_pairs_f16 %s: the pass does not take binary16 pairs\n", what.c_str());
+    ++g_fail;
+    return;
+  }
+  const size_t n_pairs = size_t(R) * top_k;
+  CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+  moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  const Vec pairs = down(sc.down_buf, n_pairs * H), ew = down(d_ew, n_pairs);
+  Vec want(size_t(R) * H);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < H; ++c) {
+      float t = 0.f;
+      for (int k = 0; k < top_k; ++k) {
+        const size_t pr = size_t(r) * top_k + k;
+        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(pairs[pr * H + c]))), t);
+      }
+      want[size_t(r) * H + c] = t;
+    }
+  MoeScratch s16 = sc;
+  s16.down16 = reinterpret_cast<__half*>(sc.down_buf);
+  CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+  moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L);
+  CK(cudaGetLastError());
+  const bool direct = down(y, size_t(R) * H) == want;
+  bool slots = true;
+  for (bool fast : {false, true}) {
+    CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+    moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L, nullptr, 0, {{0, E}, true});
+    CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+    moe_sum_slots(sc.down_buf, d_ew, R, top_k, H, y, false, L.st, fast, s16.down16);
+    CK(cudaGetLastError());
+    slots = slots && down(y, size_t(R) * H) == want;
+  }
+  std::printf("  %-4s moe_pairs_f16 %s: moe_down == the host's sums of binary16 pairs\n", direct ? "ok" : "FAIL",
+              what.c_str());
+  std::printf("  %-4s moe_pairs_f16 %s: deferred bank + moe_sum_slots (scalar, float4) == the same\n",
+              slots ? "ok" : "FAIL", what.c_str());
+  g_fail += !direct + !slots;
+}
 
 void test_inkling2_moe() {
   {
@@ -3432,6 +3575,17 @@ void test_inkling2_moe() {
         cudaFree(x_in);
         cudaFree(act_in);
       }
+      {  // option moe_pairs_f16 on the W4A4 kernel
+        KernelOptions o16 = a4_opts;
+        o16.moe_pairs_f16 = true;
+        Launch L16 = L4;
+        L16.opt = &o16;
+        L16.pass_rows = R;
+        MoeScratch m16 = m;
+        m16.group_rows = R;
+        check_pairs16("moe_nvfp4=2 W4A4", nvfp4_down, true, -1, false, act, I, d_eidx, d_ew, R, top_k, H, m16, L16,
+                      y_s);
+      }
       // A round's 37 rows (Launch::round_rows): the 16-row kernel's bits, option moe_nvfp4=0's on the same pass.
       {
         Launch round = L4;
@@ -3934,6 +4088,106 @@ void test_moe_prompt_fast() {
   expect_bits("moe_q8_fast Q8_0 gate|up raw columns", got[1], want[1]);
   expect_bits("moe_q8_fast Q8_0 down, float4 weighted sum", got[2], want[2]);
   expect_bits("moe_q8_fast Q8_0 down, accumulating", got[3], want[3]);
+  {  // option moe_pairs_f16 on the Q8_0 prompt kernel
+    KernelOptions o = opts(TL);
+    o.moe_mmq = true;
+    o.moe_q8_fast = o.moe_pairs_f16 = true;
+    Launch L = TL;
+    L.opt = &o;
+    L.pass_rows = R;
+    check_pairs16("Q8_0 moe_q8_fast", w_dn, false, FLYX_DT_GGML_Q8_0, true, act, I, d_eidx, d_ew, R, top_k, H, sc, L,
+                  y);
+  }
+  {  // option moe_group_wide: a 2,100-row pass of top 8 (16,800 pairs, past the 16 a thread keeps in registers), whole
+     // and in banks of 4 experts (each bank's pairs filtered from all of them, streamed_prefill's order): the bits of
+     // the 256-thread grouping
+    const int R2 = 2100, k2 = 8, M2 = R2 * k2;
+    seed("moe_group_wide", R2, E, k2, H, I);
+    Vec x2 = randv(size_t(R2) * H, 0.5), lg = randv(size_t(R2) * E, 1.0);
+    for (int r = 0; r < R2; ++r) lg[size_t(r) * E + r % 3] += 2.0;
+    std::vector<int> e2(static_cast<size_t>(M2));
+    Vec w2(static_cast<size_t>(M2));
+    for (int r = 0; r < R2; ++r)
+      ops::moe_route(&lg[size_t(r) * E], nullptr, E, k2, true, true, 1e-20, 1.0, &e2[size_t(r) * k2],
+                     &w2[size_t(r) * k2]);
+    float* d_x2 = up(x2);
+    float* d_w2 = up(w2);
+    int* d_e2 = dev<int>(e2.size());
+    CK(cudaMemcpy(d_e2, e2.data(), e2.size() * sizeof(int), cudaMemcpyHostToDevice));
+    const std::vector<uint8_t> gu_file = random_blocks(qbt, size_t(E) * 2 * I * (H / 32)),
+                               dn_file = random_blocks(qbt, size_t(E) * H * (I / 32));
+    auto experts = [&](const std::vector<uint8_t>& file, int N, int at, int count) {  // experts [at, at + count)
+      const size_t per = file.size() / E;
+      ExpertMat w{};
+      w.n_experts = count;
+      w.N = N;
+      w.blk = up_blocks(FLYX_DT_GGML_Q8_0,
+                        std::vector<uint8_t>(file.begin() + at * per, file.begin() + (at + count) * per), count * N);
+      w.blk.q8 = true;
+      w.rs = w_gu.rs + at;
+      return w;
+    };
+    MoeScratch s2 = sc;
+    s2.pairs = dev<int>(size_t(M2));
+    s2.tasks = dev<MoeTask>(size_t(M2));
+    s2.down_buf = dev<float>(size_t(M2) * H);
+    s2.stage_elems = std::max(size_t(R2) * H, size_t(M2) * I);
+    const size_t qa2 = (s2.stage_elems + 255) / 256 * 256;
+    const size_t qd2 = (((s2.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+    const size_t qs2 = (((s2.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+    uint8_t* stage2 = dev<uint8_t>(std::max(s2.stage_elems * sizeof(bf16), qa2 + qd2 + qs2));
+    s2.q8_a = reinterpret_cast<int8_t*>(stage2);
+    s2.q8_d = reinterpret_cast<float*>(stage2 + qa2);
+    s2.q8_s = reinterpret_cast<float*>(stage2 + qa2 + qd2);
+    s2.bf16_a = reinterpret_cast<bf16*>(stage2);
+    s2.chunk_rows = s2.group_rows = R2;
+    s2.max_top_k = k2;
+    float* act2 = dev<float>(size_t(M2) * I);
+    float* y2 = dev<float>(size_t(R2) * H);
+    const ExpertMat gu_all = experts(gu_file, 2 * I, 0, E), dn_all = experts(dn_file, H, 0, E);
+    std::vector<ExpertMat> gu_banks, dn_banks;
+    for (int at = 0; at < E; at += 4) {
+      gu_banks.push_back(experts(gu_file, 2 * I, at, std::min(4, E - at)));
+      dn_banks.push_back(experts(dn_file, H, at, std::min(4, E - at)));
+    }
+    auto run2 = [&](bool wide) {
+      KernelOptions o = opts(TL);
+      o.moe_mmq = o.moe_q8_fast = true;
+      o.moe_group_wide = wide;
+      Launch L = TL;
+      L.opt = &o;
+      L.pass_rows = R2;
+      std::vector<Vec> got;
+      moe_gate_up(d_x2, H, gu_all, d_e2, R2, k2, I, H, 0.6f, 0.1f, true, act2, I, &s2, L);
+      got.push_back(down(act2, size_t(M2) * I));
+      moe_down(act2, I, dn_all, d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L);
+      got.push_back(down(y2, size_t(R2) * H));
+      CK(cudaMemset(act2, 0, size_t(M2) * I * sizeof(float)));
+      for (size_t b = 0; b < gu_banks.size(); ++b)
+        moe_bank_gate_up(d_x2, H, gu_banks[b], d_e2, R2, k2, I, H, 0.6f, 0.1f, true, act2, I, &s2, L, false,
+                         nullptr, {int(b) * 4, gu_banks[b].n_experts, nullptr});
+      got.push_back(down(act2, size_t(M2) * I));
+      for (size_t b = 0; b < dn_banks.size(); ++b)
+        moe_bank_down(act2, I, dn_banks[b], d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L, nullptr, 0,
+                      {{int(b) * 4, dn_banks[b].n_experts, nullptr}, true});
+      moe_sum_slots(s2.down_buf, d_w2, R2, k2, H, y2, false, TL.st);
+      got.push_back(down(y2, size_t(R2) * H));
+      return got;
+    };
+    const std::vector<Vec> want2 = run2(false), got2 = run2(true);
+    expect_bits("moe_group_wide Q8_0 gate|up, 2100 rows top 8", got2[0], want2[0]);
+    expect_bits("moe_group_wide Q8_0 down, 2100 rows top 8", got2[1], want2[1]);
+    expect_bits("moe_group_wide Q8_0 gate|up banks of 4", got2[2], want2[2]);
+    expect_bits("moe_group_wide Q8_0 down banks of 4", got2[3], want2[3]);
+    std::vector<const void*> frees = {d_x2, d_w2, d_e2, s2.pairs, s2.tasks, s2.down_buf, stage2, act2, y2,
+                                      gu_all.blk.data, gu_all.blk.scales, dn_all.blk.data, dn_all.blk.scales};
+    for (size_t b = 0; b < gu_banks.size(); ++b)
+      for (const ExpertMat* w : {&gu_banks[b], &dn_banks[b]}) {
+        frees.push_back(w->blk.data);
+        frees.push_back(w->blk.scales);
+      }
+    for (const void* p : frees) cudaFree(const_cast<void*>(p));
+  }
   for (void* p : {(void*)d_x, (void*)d_ew, (void*)d_eidx, (void*)w_gu.blk.data, (void*)w_gu.blk.scales,
                   (void*)w_dn.blk.data, (void*)w_dn.blk.scales, (void*)w_gu.rs, (void*)sc.pairs, (void*)sc.tasks,
                   (void*)sc.n_tasks, (void*)sc.down_buf, (void*)stage, (void*)act, (void*)raw, (void*)y})

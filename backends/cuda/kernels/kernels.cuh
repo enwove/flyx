@@ -225,8 +225,12 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
+  bool moe_group_wide = false;  // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
+                                // experts' ids read once in one batch (group_tasks)
+  bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
+                                // (moe_down_pairs16): other bits than float32 pairs (numerics.md, moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
-  bool prefill_proj_fuse = true;  // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
+  bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
@@ -234,6 +238,12 @@ struct KernelOptions {
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool attn_out_q8 = false;        // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
+  bool attn_res_lean = false;      // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
+                                   // a kernel that fits two blocks an SM
+  bool loop_ctrl_up_fuse = false;  // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
+  bool proj_norm_q8 = false;       // ... its q (and global k, v) projections and their companions: the norm writes the
+                                   // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
@@ -1879,8 +1889,10 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 // Block Attention Residuals depth-wise mixing (ops/attnres/ref.h):
 //   bank [n_blocks, rows, H] (may be null when n_blocks == 0), cur [rows, H], queries [n_queries, H]
 //   -> out [n_queries, rows, H] (query-major so each query's output is contiguous [rows, H]).
+// lean (option attn_res_lean, passes of more than 16 rows): groups of four queries the same bits from a kernel that
+// fits two blocks an SM.
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
-                  int H, float* out, cudaStream_t st);
+                  int H, float* out, cudaStream_t st, bool lean = false);
 
 // Cross-pass loop gate controller prep and apply (ops/attnres/ref.h):
 //   prep:  cat_out [rows, 2*H] = [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]
@@ -1893,6 +1905,16 @@ void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int 
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
                           float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+// Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
+// takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
+bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L);
+// The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one
+// kernel: out [rows][H] (may alias cur), the bits of gemm + loop_ctrl_apply.
+void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
+                        int H, float* out, cudaStream_t st);
+// loop_ctrl_apply_norm's norm on rows v [rows][H] the apply already wrote: its bits.
+void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
+                         float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {
@@ -2025,6 +2047,9 @@ struct MoeScratch {
   MoeTask* tasks = nullptr;    // [max(chunk_rows, group_rows) * max_top_k] (compacted per-expert BM-row tiles)
   int* n_tasks = nullptr;      // [1]
   float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
+  // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
+  // pair element i at half i.  Every producer of the pass writes them so and its sum reads them so.
+  __half* down16 = nullptr;
   // The q8 planes and bf16_a alias one buffer. Each view has its own capacity.
   int8_t* q8_a = nullptr;      // [q8_capacity()]
   float* q8_d = nullptr;       // [q8_capacity() / 32]
@@ -2062,9 +2087,10 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 // the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): SiTU (fuse) or
 // both raw columns of each output; else the raw columns [pairs][ld_out] (gate|up) or the down projection into
 // down_buf's rows (is_down).  K % 128 == 0.
+// out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L);
+              const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2154,8 +2180,14 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
 // the ones this GEMM would group (0: group them here).
 // Reduce unweighted GPU and CPU slots in the router's original order.
+// pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st, bool fast = false);
+                   bool accumulate, cudaStream_t st, bool fast = false, const __half* pairs16 = nullptr);
+// Option moe_pairs_f16: whether every expert kernel a prompt pass of pass_rows rows takes for down projections of this
+// format writes its pairs in binary16 (NVFP4 experts on NVFP4 inputs, moe_nvfp4=2's W4A4 kernel; Q8_0 experts on
+// moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int K, const MoeScratch* sc,
+                      const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0);
