@@ -912,6 +912,18 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
 }
 
 bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+  // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
+  // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
+  // the device and pinned memory, and this load's fit would count what the first holds.
+  if (api_) {
+    plans_.free(api_);
+    if (bm_) {
+      api_->close(bm_);
+      bm_ = nullptr;
+    }
+    budget_ = plan::Budget{};
+    ledger_.set_budget(0);
+  }
   opt_ = opt;
   joint_lowered_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included

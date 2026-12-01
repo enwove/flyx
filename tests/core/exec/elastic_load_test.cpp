@@ -48,6 +48,7 @@ int g_auto_switch = -1;
 bool g_non_vram_error = false;
 bool g_generic_rc_with_vram_text = false;
 int g_open_calls = 0;
+int g_open_now = 0, g_open_most = 0;  // models open at once (hook_open, hook_close), and the most
 bool g_expert_caps = false, g_layer_caps = false;
 bool g_mapped_experts = false;
 bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU's arithmetic (cpu_experts)
@@ -256,7 +257,13 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   clean.options = "";
   const int rc = g_backend->open(desc, &clean, out);
   if (rc != 0) g_err = g_backend->last_error();
+  if (rc == 0) g_open_most = std::max(g_open_most, ++g_open_now);
   return rc;
+}
+
+void hook_close(flyx_bmodel* m) {
+  if (m) --g_open_now;
+  g_backend->close(m);
 }
 
 int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
@@ -906,6 +913,7 @@ int main(int argc, char** argv) {
   delegated.probe = hook_probe;
   delegated.device_stats = hook_device_stats;
   delegated.open = hook_open;
+  delegated.close = hook_close;
   delegated.lower = hook_lower;
   delegated.memory = hook_memory;
   delegated.seq_size = hook_size;
@@ -1371,6 +1379,23 @@ int main(int argc, char** argv) {
       std::error_code ec;
       std::filesystem::remove(packed, ec);
     }
+  }
+
+  // A load that comes back to an engine with a model open (load()'s retry without the joint fit after an exit that
+  // left the first open, or a load again) closes it before it opens another: never two at once.
+  {
+    reset_hooks();
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.speculative = false;
+    Engine e;
+    err.clear();
+    g_open_now = g_open_most = 0;
+    const bool first = e.load(model, eo, &err), second = first && e.load(model, eo, &err);
+    check(first && second && g_open_now == 1 && g_open_most == 1,
+          "a load into an engine with a model open closes it first (" + std::to_string(g_open_most) +
+              " open at once): " + err);
   }
 
   // Where host memory, not the GPU, stops the elastic fit (no RAM left beside --ram-reserve for the experts that would
