@@ -42,6 +42,12 @@ bool chat_from_anthropic(const ojson& request, std::vector<ChatMessage>* out, st
 // Whether a line is Claude Code's billing line.
 bool is_billing_line(std::string_view line);
 
+// Whether one of the tools ({"type": "function", "function": {...}} or the
+// function itself) is a function named `name`.
+bool has_tool(const std::vector<ojson>& tools, const std::string& name);
+// Whether any of the tools is a function (has_tool's reading of them, any name).
+bool has_function(const std::vector<ojson>& tools);
+
 // OpenAI tool_choice ("auto" | "none" | "required" | {"type": "function",
 // "function": {"name"}}) and parallel_tool_calls; a forced name must be one
 // of the tools.

@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "core/os/os.h"
+#include "core/render/chat_json.h"
 
 namespace flyx {
 namespace {
@@ -315,6 +316,19 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     gen.keep_checkpoint = gen.checkpoints.back();
   if (!rq.chat || gen.prefill_only) return true;
 
+  // A tool call required of a request with no function among its tools, or forced to a function not among them: the
+  // request's own fault, whatever the format can constrain (in rules_from_openai's order: the forced function first).
+  const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
+  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
+    out->invalid = true;
+    return *err = "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools", false;
+  }
+  if (call && !has_function(rq.tools)) {
+    out->invalid = true;
+    return *err = rq.tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                   : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
+  }
   // The grammar the reply must match: tool calls in the format's syntax with
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);

@@ -347,6 +347,33 @@ int main(int argc, char** argv) {
   must.split_output = false;
   check(ready(e, s, must, &rc, &p, &err) && p.grammar && !p.parser,
         "tool_choice required: a grammar; output not split: no parser " + err);
+  // A call forced to a function the request does not offer, or required of a request with no tools, on a format
+  // whose grammars hold tool calls: the request's own fault, refused as that.
+  Request unknown = must;
+  unknown.rules.tools = ReplyRules::kForced;
+  unknown.rules.forced = "get_time";
+  const bool refused_unknown = !ready(e, s, unknown, &rc, &p, &err);  // before the message reads err
+  check(refused_unknown && p.invalid && !p.grammar &&
+            err == "tool_choice names the function 'get_time', which is not among the tools",
+        "a call forced to a function not among the tools: refused, the request's fault (" + err + ")");
+  Request toolless = must;
+  toolless.tools.clear();
+  const bool refused_toolless = !ready(e, s, toolless, &rc, &p, &err);
+  check(refused_toolless && p.invalid && !p.grammar &&
+            err == "tool_choice requires a tool call, but no tools are given",
+        "a call required with no tools: refused, the request's fault (" + err + ")");
+  Request forced_toolless = unknown;  // the forced function checked first, as rules_from_openai checks it
+  forced_toolless.tools.clear();
+  const bool refused_forced_toolless = !ready(e, s, forced_toolless, &rc, &p, &err);
+  check(refused_forced_toolless && p.invalid &&
+            err == "tool_choice names the function 'get_time', which is not among the tools",
+        "a call forced with no tools: refused for the function it names (" + err + ")");
+  Request no_function = must;  // tools, none of them a function
+  no_function.tools = {ojson::parse(R"({"type": "web_search"})")};
+  const bool refused_no_function = !ready(e, s, no_function, &rc, &p, &err);
+  check(refused_no_function && p.invalid && !p.grammar &&
+            err == "tool_choice requires a tool call, but none of the tools is a function",
+        "a call required of tools none of which is a function: refused, the request's fault (" + err + ")");
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.

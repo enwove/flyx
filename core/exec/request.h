@@ -76,14 +76,17 @@ struct PreparedRequest {
   // The grammar did not compile and the request can do without it (tool calls
   // the model may or may not make): why.  Its tool calls are not constrained.
   std::string unconstrained;
-  // prepare_request failed and the fault is the request's: its tools or its schema make no grammar.
+  // prepare_request failed and the fault is the request's: its images, or the grammar its tool_choice, tools or schema
+  // need.
   bool invalid = false;
 };
 
 // The tokens of `rc` for session `s`, the prompt positions worth a checkpoint,
 // the question's checkpoint (kept through the tool calls that follow it), the
-// reply's grammar and its parser.  false with *err when the request needs a
-// grammar that does not compile.
+// reply's grammar and its parser.  false with *err when its images cannot go
+// into the prompt, or when the request needs a grammar it cannot have: a tool
+// call required with no function among its tools, or forced to a function not
+// among them; one that does not compile.
 bool prepare_request(Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
                      std::string* err);
 
