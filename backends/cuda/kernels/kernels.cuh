@@ -227,8 +227,9 @@ struct KernelOptions {
                                 // sm_120a e2m1x2 conversions
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
-  bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
-                                // (moe_down_pairs16): other bits than float32 pairs (numerics.md, moe_pairs_f16)
+  bool moe_pairs_f16 = true;    // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
+                                // (moe_down_pairs16): other bits than float32 pairs, on by default (numerics.md,
+                                // moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
   bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
