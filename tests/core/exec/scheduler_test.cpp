@@ -737,6 +737,53 @@ void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api
         "position, and no host K/V" + at + std::to_string(held) + " of " + std::to_string(full.size.device) + " held");
 }
 
+// --idle-unload with only the GPU memory the load held (the context's session has a host part: at most 1,024 of its
+// 4,096 positions on the GPU), no session made: freed after the idle time, as sessions are (it is in no slot, and the
+// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again.
+void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  flyx_test_delegate(&mock);
+  eo.max_ctx = 4096;
+  eo.kv_gpu = 1024;
+  eo.max_new_tokens = 0;
+  SchedulerOptions so;
+  so.idle_unload_ms = 1000;
+  so.keep_alive_ms = 3500;
+  Scheduler sched(model, eo, so);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+  auto state = [&] {
+    TelemetrySnapshot t;
+    flyx_device_stats device{};
+    bool device_ok = false;
+    sched.telemetry(&t, &device, &device_ok);
+    return t;
+  };
+  constexpr uint64_t kModel = kWeights + kWorkspace;
+  const uint64_t loaded = sched.engine()->ledger().used();
+  const bool sessionless = state().sessions.empty();
+  // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
+  const double t0 = os::now_ms();
+  uint64_t idle = loaded;
+  while (os::now_ms() - t0 < 3000 && (idle = sched.engine()->ledger().used()) > kModel)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  check(sessionless && loaded > kModel && idle == kModel && sched.is_loaded(),
+        "--idle-unload frees the GPU memory held at load, no session made (" + std::to_string(loaded - kModel) +
+            " bytes held, " + std::to_string(idle - kModel) + " left)");
+  while (sched.is_loaded() && os::now_ms() - t0 < 8000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const bool unloaded = !sched.is_loaded();
+  // A request the context cannot take reloads the model and is refused before it asks for a session.
+  Request too_long;
+  too_long.chat = false;
+  too_long.label = "too long";
+  too_long.text = words("overflow", 5000);
+  too_long.gen.max_new_tokens = 1;
+  auto r = send(sched, too_long);
+  r->wait();
+  check(unloaded && !r->done && sched.is_loaded() && sched.engine()->ledger().used() == loaded &&
+            state().sessions.empty(),
+        "a keep-alive reload holds that memory again: " + r->error);
+}
+
 void check_mixed_capacity(const char* model, EngineOptions eo) {
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
@@ -876,6 +923,7 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   check_no_room(model, eo, mock);
   check_first_unbounded(model, eo, mock, kMillion);
   check_first_unbounded(model, eo, mock, 32768);
+  check_idle_hold(model, eo, mock);
 }
 
 void check_interrupted_prewarm(const char* model, EngineOptions eo, const SchedulerOptions& so, const std::string& mode) {

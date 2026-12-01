@@ -568,7 +568,9 @@ void Scheduler::loop() {
       if (queue_.empty()) {
         admit_due_ = false;  // a session freed with nothing queued: nothing to admit
         const double idle = os::now_ms() - last_active_;
-        if (opt_.idle_unload_ms > 0 && prefix_cache_ && prefix_cache_->size() > 0 && idle > opt_.idle_unload_ms) {
+        // The sessions, and the GPU memory the load held for the first request's session (in no slot).
+        if (opt_.idle_unload_ms > 0 && prefix_cache_ && (prefix_cache_->size() > 0 || prefix_cache_->holds()) &&
+            idle > opt_.idle_unload_ms) {
           const uint64_t before = engine_->ledger().used();
           prefix_cache_->clear();
           telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), {});

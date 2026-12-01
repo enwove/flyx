@@ -78,6 +78,7 @@ class PrefixCache {
   // pinning host memory (a long context's K/V past the GPU's part): a session of `plan` that no request runs in, in no
   // slot, given back as acquire begins so that the session it makes has that memory.  Null where it could not be made.
   Session* hold(const plan::SessionPlan& plan, std::string* err);
+  bool holds() const { return held_ != nullptr; }  // hold()'s memory is still held (clear() frees it with the slots)
   int size() const { return static_cast<int>(slots_.size()); }
   // The resident sessions (id, tokens in the state), most recently used first.
   struct SlotInfo {
