@@ -178,8 +178,9 @@ def openai_checks(cl: Client, model: str):
     check(c is not None and a != c, "another seed gives another sample")
 
     # Penalties. A reply that would repeat itself changes under a frequency
-    # penalty; requests without thinking get Qwen3.5's presence penalty of 1.5 unless they say
-    # otherwise (the same seed: as with 1.5 spelled out, not as with 0).
+    # penalty; requests without thinking get the server's resolved non-thinking
+    # presence penalty (Qwen3.5: 1.5, or 2 for 0.8B text; other unmatched models: 0)
+    # unless they say otherwise.
     def with_penalty(prompt, **kw):
         st, r = cl.post("/v1/chat/completions", {
             "model": model, "max_tokens": 96, "chat_template_kwargs": {"enable_thinking": False},
@@ -192,20 +193,35 @@ def openai_checks(cl: Client, model: str):
           pushed.lower().count("echo") < plain.lower().count("echo"),
           "frequency_penalty: fewer repeats of a repeated word",
           f"{plain and plain.lower().count('echo')} then {pushed and pushed.lower().count('echo')}")
+    st_t, tm = cl.get("/v1/telemetry?recent=0")
+    sd = (tm.get("sampling_defaults") or {}) if st_t == 200 and isinstance(tm, dict) else {}
+    profile_model = sd.get("profile_model")
+    pp_info = (sd.get("non_thinking") or {}).get("presence_penalty") or {}
+    expected_pp = pp_info.get("value", 0)
+    pp_origin = pp_info.get("origin")
+    check(st_t == 200 and isinstance(sd, dict) and "value" in pp_info,
+          "telemetry reports non_thinking presence_penalty default", json.dumps(sd)[:240])
+    if pp_origin == "model_profile":
+        profile_pp = 2 if profile_model == "Qwen/Qwen3.5-0.8B" else (
+            1.5 if isinstance(profile_model, str) and profile_model.startswith("Qwen/Qwen3.5-") else 0)
+        check(expected_pp == profile_pp,
+              f"non_thinking presence_penalty profile matches {profile_model} ({profile_pp:g})",
+              json.dumps(pp_info))
+    other_pp = 0 if expected_pp != 0 else 1.5
     # Give the model a choice of words: even a penalized token can win every time if the prompt requires it.  A seed
     # whose list the penalty leaves as it is says nothing either way (Inkling-2-Mini's with seed 7), so the next is
-    # tried; one whose default is not the list with 1.5 spelled out ends the search, and fails, as does a request
-    # that fails or answers nothing (no reply is not a reply that differs).
+    # tried; one whose default is not the list with the expected value spelled out ends the search, and fails, as does
+    # a request that fails or answers nothing (no reply is not a reply that differs).
     names = "List twenty possible names for a pet cat, one per line."
     for seed in (7, 8, 9, 10):
         by_default = with_penalty(names, seed=seed)
-        spelled = with_penalty(names, seed=seed, presence_penalty=1.5)
-        without = with_penalty(names, seed=seed, presence_penalty=0)
-        if not all((by_default, spelled, without)) or by_default != spelled or by_default != without:
+        spelled = with_penalty(names, seed=seed, presence_penalty=expected_pp)
+        contrast = with_penalty(names, seed=seed, presence_penalty=other_pp)
+        if not all((by_default, spelled, contrast)) or by_default != spelled or by_default != contrast:
             break
-    check(all((by_default, spelled, without)) and by_default == spelled and by_default != without,
-          "without thinking the default presence penalty is 1.5",
-          f"seed {seed}: {by_default!r} / {spelled!r} / {without!r}")
+    check(all((by_default, spelled, contrast)) and by_default == spelled and by_default != contrast,
+          f"without thinking the default presence penalty is {expected_pp:g}",
+          f"seed {seed} (profile={profile_model}, origin={pp_origin}): {by_default!r} / {spelled!r} / {contrast!r}")
     st, r = cl.post("/v1/chat/completions", {"model": model, "max_tokens": 4, "presence_penalty": 3,
                                              "messages": [{"role": "user", "content": "hi"}]})
     check(st == 400 and "error" in r, "presence_penalty out of range -> 400", json.dumps(r)[:200])
@@ -1096,9 +1112,19 @@ def anthropic_checks(cl: Client, model: str):
     anthropic_replacement_checks(cl, model)
     anthropic_prewarm_checks(cl, model)
     anthropic_schema_checks(cl, model)
+    st_t, tm = cl.get("/v1/telemetry?recent=0")
+    server_thinking = ((tm.get("server") or {}).get("enable_thinking")) if st_t == 200 and isinstance(tm, dict) else None
+    if server_thinking is not True:
+        st, r = cl.post("/v1/messages", {
+            "model": model, "max_tokens": 32, "temperature": 0,
+            "messages": [{"role": "user", "content": "What is 2 + 2? Answer with the number only."}]})
+        blocks = r.get("content", []) if st == 200 else []
+        check(st == 200 and not any(b["type"] == "thinking" for b in blocks) and
+              any("4" in b.get("text", "") for b in blocks if b["type"] == "text"),
+              "omitted thinking defaults off", json.dumps(r)[:300])
     tools = [{"name": "get_weather", "description": "Get the current weather for a city.",
               "input_schema": WEATHER["function"]["parameters"]}]
-    body = {"model": model, "max_tokens": 1024, "temperature": 0, "tools": tools,
+    body = {"model": model, "max_tokens": 1024, "temperature": 0, "thinking": {"type": "enabled"}, "tools": tools,
             "system": [{"type": "text", "text": "You are a helpful assistant."}],
             "messages": [{"role": "user", "content": "What's the weather in Tokyo? Use the tool."}]}
     st, r = cl.post("/v1/messages", body)
