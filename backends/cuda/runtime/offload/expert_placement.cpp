@@ -223,18 +223,9 @@ int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
   const int n = std::min(n_out, most + 1);
   std::fill(out, out + n, 0.0);
   for (const auto& [_, p] : cold_->placements) {
-    std::vector<uint64_t> scores(p.order.scores.begin(), p.order.scores.end());
-    std::sort(scores.begin(), scores.end(), std::greater<>());
-    const size_t e = scores.size();
-    double total = 0;
-    for (const uint64_t v : scores) total += double(v);
-    std::vector<double> tail(e + 1, 0.0);
-    for (size_t k = e; k-- > 0;) {
-      const double share = total > 0 ? double(scores[k]) / total : 1.0 / double(e);
-      const double taken = std::min(1.0, double(p.top_k) * share);  // a row's chance to route to this expert
-      tail[k] = tail[k + 1] + (rows == 1 ? taken : 1.0 - std::pow(1.0 - taken, double(rows)));
-    }
-    for (int experts = 0; experts < n; ++experts) out[experts] += double(p.visits) * tail[size_t(std::min(experts, int(e)))];
+    const std::vector<double> tail = route_tail(p.order.scores, p.top_k, rows);
+    const int e = int(tail.size()) - 1;
+    for (int experts = 0; experts < n; ++experts) out[experts] += double(p.visits) * tail[size_t(std::min(experts, e))];
   }
   return n;
 }

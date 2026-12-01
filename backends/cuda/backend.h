@@ -1665,6 +1665,9 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
+// loader/bind.cpp: estimate_load's companion (ABI 67).
+int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
+                             int32_t n_out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

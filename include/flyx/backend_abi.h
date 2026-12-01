@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 66u
+#define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1207,6 +1207,11 @@ typedef struct {
   /* ABI 61: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
    * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
   int32_t cpu_experts;
+  /* ABI 67: the cold-expert path these options take (1 mapped, 2 hybrid, 3 the CPU path; 0: none offloaded or not
+   * chosen by the machine's rates) and the rates auto chose it by, bytes/s (0: not measured): pinned host-to-device
+   * copies, and the CPU's cold-expert dots in the options' order. */
+  int32_t cold_path, cold_pad;
+  double link_rate, cold_dot_rate;
 } flyx_load_estimate;
 
 /* ABI 61: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1564,6 +1569,13 @@ typedef struct flyx_backend_api {
    * first time it is asked (some tens of milliseconds) and kept.  0 with *out set; non-zero where it could not be
    * measured.  NULL: not reported. */
   int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
+  /* ABI 67: optional.  estimate_load's companion, before any open: where these options leave cold experts to the CPU
+   * path, the experts off the device that `rows` rows route to at each resident count n = 0 .. n_out - 1, as the load's
+   * placement would rank them (the local decode profile the CPU path places by, every visit of a layer counted: what
+   * expert_cold_routes reports once the model is open).  Returns the entries written; 0 where no profile ranks them
+   * (no CPU path, or no trained profile).  Reads only. */
+  int32_t (*estimate_cold_routes)(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows,
+                                  double* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

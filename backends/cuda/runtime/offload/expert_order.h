@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <numeric>
 #include <span>
 #include <vector>
@@ -27,6 +28,23 @@ inline bool expects_cold_route(int64_t experts, int64_t cold, int64_t top_k) { r
 // The prompt rows from which a pass routes, on average, at least once to each of `experts`: ceil(experts / top_k),
 // the least pass that stages a layer's cold experts unless option expert_prefill_min (or the GPU's table) says.
 inline int rows_per_expert_route(int experts, int top_k) { return 1 + (experts - 1) / top_k; }
+
+// The routes past the first k of a layer's experts ranked by `scores` (most first) that `rows` rows take, for k = 0 ..
+// e (tail[e] = 0): each expert taken by a row as often as top_k times its share of the scores (no score yet: an even
+// share), the rows independent.  ExpertAddressSpace::cold_routes, the CPU path's and the estimate's.
+inline std::vector<double> route_tail(std::vector<uint64_t> scores, int top_k, int rows) {
+  std::sort(scores.begin(), scores.end(), std::greater<>());
+  const size_t e = scores.size();
+  double total = 0;
+  for (const uint64_t v : scores) total += double(v);
+  std::vector<double> tail(e + 1, 0.0);
+  for (size_t k = e; k-- > 0;) {
+    const double share = total > 0 ? double(scores[k]) / total : 1.0 / double(e);
+    const double taken = std::min(1.0, double(top_k) * share);
+    tail[k] = tail[k + 1] + (rows == 1 ? taken : 1.0 - std::pow(1.0 - taken, double(rows)));
+  }
+  return tail;
+}
 
 struct ExpertOrder {
   explicit ExpertOrder(size_t n) : slot(n), id(n), scores(n), counts(n) {

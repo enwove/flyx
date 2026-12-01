@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1745,11 +1746,10 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
   return placement;
 }
 
-int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out) try {
-  if (!desc || !out) return -1;
-  *out = {};
-  BackendOptions bo{};
+// The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
+// the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
+static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out) {
+  BackendOptions& bo = *out;
   if (opts) {
     bo.vision = opts->vision_device;
     bo.vision_quant = opts->vision_quant;
@@ -1770,8 +1770,17 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
     bo.cpu_quota_milli = opts->cpu_quota_milli;
   }
-  resolve_nvfp4_decode(*desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
-  resolve_expert_path(*desc, &bo);
+  resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
+  resolve_expert_path(desc, &bo);
+  return 0;
+}
+
+int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                  uint64_t total_vram, flyx_load_estimate* out) try {
+  if (!desc || !out) return -1;
+  *out = {};
+  BackendOptions bo{};
+  if (estimate_options(*desc, opts, &bo) != 0) return -1;
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
@@ -2109,6 +2118,14 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
+  // ABI 67: the path these options take and, where auto chose it from the machine's rates (kept: no probe here), them.
+  out->cold_path = !bo.expert_direct ? int32_t(ExpertPath::cpu) : bo.expert_hybrid ? int32_t(ExpertPath::hybrid)
+                                                                                   : int32_t(ExpertPath::mapped);
+  if (bo.expert_path_chosen) {
+    const PathRates r = expert_path_rates(bo);
+    out->link_rate = r.link * 1e9;
+    out->cold_dot_rate = (bo.expert_cpu_gpu_order && bo.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml) * 1e9;
+  }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
@@ -2116,6 +2133,44 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 } catch (const std::exception& error) {
   g_error = error.what();
   return -1;
+}
+
+int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
+                             int32_t n_out) try {
+  if (!desc || !out || n_out <= 0 || rows <= 0) return 0;
+  BackendOptions bo{};
+  if (estimate_options(*desc, opts, &bo) != 0 || bo.expert_direct) return 0;  // the CPU path only
+  const OffloadPlan plan = plan_offload(*desc, bo);
+  if (plan.direct || plan.cpu_profile.empty()) return 0;
+  // Each placed layer (its gate|up and down weights) with the routes its profile gives every expert, its MoE visits
+  // a token (a program can visit one layer's weights twice) and its routes a visit.
+  struct Layer {
+    int visits = 0, top_k = 0;
+  };
+  std::map<std::pair<int, int>, Layer> layers;
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    const auto key = std::make_pair(b.moe.gate_up, b.moe.down);
+    if (!plan.cpu_profile.count(key)) continue;
+    Layer& l = layers[key];
+    ++l.visits;
+    l.top_k = b.moe.top_k;
+  }
+  int most = 0;
+  for (const auto& [key, routes] : plan.cpu_profile) most = std::max(most, int(routes.size()));
+  if (!most || layers.empty()) return 0;
+  const int n = std::min(n_out, most + 1);
+  std::fill(out, out + n, 0.0);
+  for (const auto& [key, l] : layers) {
+    const std::vector<double> tail = route_tail(plan.cpu_profile.at(key), l.top_k, rows);
+    const int e = int(tail.size()) - 1;
+    for (int experts = 0; experts < n; ++experts) out[experts] += double(l.visits) * tail[size_t(std::min(experts, e))];
+  }
+  return n;
+} catch (const std::exception& error) {
+  g_error = error.what();
+  return 0;
 }
 
 void make_dv_tables(flyx_bmodel* m, int i) {
