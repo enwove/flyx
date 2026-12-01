@@ -1058,7 +1058,7 @@ void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* 
 // kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
 // misses and the session's spill cells hold that many rows' groups.
 constexpr int kIndexTile = 64;
-constexpr int kIndexTileMax = 128;
+constexpr int kIndexTileMax = 512;
 constexpr int kQsaCacheTile = 8;
 constexpr int kQsaDecodeSplits = 32;
 constexpr int kQsaSelectChunks = 32;

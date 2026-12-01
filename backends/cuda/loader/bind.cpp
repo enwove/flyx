@@ -1352,6 +1352,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm) 
         a.kv = state_of(sm.kv, x.kv, "K/V");
         if (x.has_indexer) {
           a.index_state = state_of(sm.index, x.index_state, "indexer");
+          m->states.index.at(size_t(a.index_state)).group = x.group_size;
           a.index_dim = x.index_dim;
           a.index_heads = x.index_heads;
           a.group = x.group_size;

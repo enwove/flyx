@@ -441,7 +441,7 @@ void test_sparse_index_indirection() {
 // Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).
 void test_sparse_index_prefill_tc() {
   std::printf("sparse index prefill TC & Gate 4\n");
-  constexpr int D = 128, Q = 4, G = 4, keep = 16, rot = 64, base = 512 + 2, R = 48;
+  constexpr int D = 128, Q = 4, G = 4, keep = 16, rot = 64, base = 512 + 2, R = 80;
   const int sec[3] = {11, 11, 10};
   const double theta = 10000000.0;
   auto* ones = up(Vec(D, 1));
@@ -455,6 +455,8 @@ void test_sparse_index_prefill_tc() {
       {16, 2, 256, true},
       {16, 2, 128, false},
       {12, 1, 256, true},
+      {24, 2, 256, false},
+      {24, 2, 256, true},
   };
   for (const Shape& s : shapes) {
     seed("sparse index prefill tc", s.nh, s.nkv, s.hd, s.fp8);
@@ -468,14 +470,14 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, cache, raw_keys, base);
 
     float* out_tc = dev<float>(size_t(R) * s.nh * s.hd);
-    float* scores = dev<float>(size_t(kIndexTile) * max_groups);
-    int* selected = dev<int>(size_t(kIndexTile) * keep);
-    float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
+    float* scores = dev<float>(size_t(R) * max_groups);
+    int* selected = dev<int>(size_t(R) * keep);
+    float* part = dev<float>(size_t(FLYX_MAX_ROWS) * s.nh * kQsaDecodeSplits * (s.hd + 2));
     indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up(gate),
-                      s.nh * s.hd, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+                      s.nh * s.hd, out_tc, R, params(base), nullptr, 0, R, part, kQsaDecodeSplits, true);
     const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
 
-    // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
+    // Contract K: split R=80 into 16 + 64 on a fresh cache -> bit-identical output.
     IndexCache cache_split = make_index_cache(max_groups, 512, D, kIndexFp32);
     upload_index_prefix(ix, cache_split, raw_keys, base);
     float* out_split = dev<float>(size_t(R) * s.nh * s.hd);
@@ -489,9 +491,9 @@ void test_sparse_index_prefill_tc() {
                       kIndexTile, part, kQsaDecodeSplits, true);
     const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) +
                             (s.fp8 ? " FP8" : " FP16");
-    expect("prefill TC chunk split 16+32 (" + tag + ")", down(out_split, size_t(R) * s.nh * s.hd), got_tc, 0);
+    expect("prefill TC chunk split 16+64 (" + tag + ")", down(out_split, size_t(R) * s.nh * s.hd), got_tc, 0);
 
-    // Float64 reference on exact FP32 path for first 4 and last 4 rows (full R=48 checked against FP32 decode path too).
+    // Float64 reference on exact FP32 path for full R=80 rows.
     IndexCache cache_f32 = make_index_cache(max_groups, 512, D, kIndexFp32);
     upload_index_prefix(ix, cache_f32, raw_keys, base);
     float* out_f32 = dev<float>(size_t(R) * s.nh * s.hd);
@@ -518,6 +520,38 @@ void test_sparse_index_prefill_tc() {
     }
     expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
            down(out_1, size_t(RD) * s.nh * s.hd), 0);
+  }
+
+  // Verify k_score_groups_tc across FP32, FP16, and FP8 group_keys against exact k_score_groups_vec at R=80.
+  const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  const double ptols[3] = {1e-5, 2e-3, 2e-3};
+  const int max_groups = (base + R) / G + 2;
+  seed("sparse index score tc precs", R, max_groups);
+  const std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+  const Vec packed = randv(size_t(R) * (Q + 1) * D);
+  for (int prec = 0; prec < 3; ++prec) {
+    IndexCache c = make_index_cache(max_groups, 512, D, prec);
+    upload_index_prefix(ix, c, raw_keys, base);
+    float* d_proj = up(packed);
+    DevParams* p = params(base);
+    qsa_write_index(ix, d_proj, c, R, p, nullptr, 0);
+    float *sc_tc = dev<float>(size_t(R) * max_groups), *sc_vec = dev<float>(size_t(R) * max_groups);
+    CK(cudaMemset(sc_tc, 0, size_t(R) * max_groups * sizeof(float)));
+    CK(cudaMemset(sc_vec, 0, size_t(R) * max_groups * sizeof(float)));
+    int *sel_tc = dev<int>(size_t(R) * keep), *sel_vec = dev<int>(size_t(R) * keep);
+    qsa_score_and_select(ix, d_proj, c, 0, R, sc_tc, max_groups, sel_tc, p, nullptr, 0, true);
+    qsa_score_and_select(ix, d_proj, c, 0, R, sc_vec, max_groups, sel_vec, p, nullptr, 0, false);
+    const Vec a = down(sc_tc, size_t(R) * max_groups), b = down(sc_vec, size_t(R) * max_groups);
+    Vec va, vb;
+    for (int r = 0; r < R; ++r) {
+      const int nr = (base + r + 1) / G;
+      if (nr <= keep) continue;
+      for (int g = 0; g < nr; ++g) {
+        va.push_back(a[size_t(r) * max_groups + g]);
+        vb.push_back(b[size_t(r) * max_groups + g]);
+      }
+    }
+    expect(std::string("k_score_groups_tc vs vec (") + pnames[prec] + ", R=80)", va, vb, ptols[prec]);
   }
 }
 
