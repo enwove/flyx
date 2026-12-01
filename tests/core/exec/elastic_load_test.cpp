@@ -2832,6 +2832,54 @@ void test_host_keep_engine_path(const std::string& model) {
     }
   }
 
+  // 3b. CUDA-realistic GPU-only session with positive host checkpoint bytes (size.host == 4 MiB > 0,
+  // size.host_mapped == 0, device_positions == max_ctx, copy_host == 0): must STILL be treated as GPU-only so it
+  // neither seals host_keep_measured_ nor overwrites cached measured_extra downward; a subsequent host-K/V session
+  // (64 MiB host K/V + 4 MiB checkpoints) on the same Engine must still measure and heal downward.
+  {
+    fake_anon = 96ull << 20;
+    constexpr uint64_t kInflated = 512ull << 20;
+    constexpr uint64_t kCkpBytes = 4ull << 20;
+    plan::HostKeepProfile inflated;
+    inflated.has_measurement = true;
+    inflated.measured_extra = kInflated;
+    check(plan::write_host_keep(tmp_dir.string(), key, inflated), "seed inflated host-keep record (checkpoint test)");
+    auto eo_ckp = make_opts();
+    g_session_host_bytes = kCkpBytes;
+    Engine e_ckp;
+    std::string err;
+    check(e_ckp.load(model, eo_ckp, &err), "host_keep engine load #2b (checkpoint-bearing GPU-only): " + err);
+    check(e_ckp.full_session().size.host == (64ull << 20) + kCkpBytes,
+          "full_session includes host K/V plus checkpoint bytes");
+    {
+      const plan::SessionPlan gpu_ckp = e_ckp.plan_for_capacity(5120);
+      check(gpu_ckp.size.host == kCkpBytes && gpu_ckp.size.host_mapped == 0 &&
+                gpu_ckp.size.device_positions == 5120 && gpu_ckp.layout.max_ctx == 5120 &&
+                gpu_ckp.layout.copy_host == 0,
+            "GPU-only session with checkpoints has size.host > 0 but no host K/V or host copies");
+      Session s_gpu(&e_ckp);
+      check(s_gpu.init(gpu_ckp, &err), "host_keep GPU-only+checkpoints session init: " + err);
+      check(run_one(s_gpu, &err), "host_keep GPU-only+checkpoints session generate: " + err);
+      const auto after_gpu = e_ckp.host_keep_profile();
+      const auto disk_after_gpu = plan::read_host_keep(tmp_dir.string(), key);
+      check(after_gpu.measured_extra == kInflated && disk_after_gpu.has_value() &&
+                disk_after_gpu->measured_extra == kInflated,
+            "GPU-only session with positive checkpoint bytes does not overwrite cached host_keep downward");
+    }
+    {
+      Session s_host(&e_ckp);
+      check(s_host.init(&err), "host_keep engine session init #2b (host K/V + checkpoints): " + err);
+      fake_anon += (64ull << 20) + kCkpBytes + (28ull << 20);
+      check(run_one(s_host, &err), "host_keep engine generate #2b (heal after GPU-only+checkpoints): " + err);
+      const auto healed = e_ckp.host_keep_profile();
+      const auto disk_healed = plan::read_host_keep(tmp_dir.string(), key);
+      check(healed.measured_extra == (28ull << 20) && disk_healed.has_value() &&
+                disk_healed->measured_extra == healed.measured_extra,
+            "host-K/V session after GPU-only+checkpoints session still measures and heals downward (" +
+                std::to_string(healed.measured_extra >> 20) + " MiB == 28 MiB < 512 MiB)");
+    }
+  }
+
   // 4. Corrupt / out-of-range record on disk is rejected on Engine::load() (starts cold without poisoned reserve).
   {
     fake_anon = 96ull << 20;

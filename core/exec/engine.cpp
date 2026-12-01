@@ -3551,18 +3551,33 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   return true;
 }
 
+namespace {
+
+// Real CUDA sessions always include host checkpoint bytes (FLYX_CHECKPOINTS * ckp_slot_bytes) in flyx_seq_size::host
+// even when all K/V positions and copies reside on the GPU. Only sessions with actual host K/V (device-mapped host
+// K/V, host-resident positions past device_positions, or host-resident StrataFlux copies) should drive host_keep
+// observation and sealing.
+bool session_has_host_kv(const plan::SessionPlan& plan) {
+  if (plan.size.host == 0) return false;
+  const int dev_pos = std::min(plan.layout.device_positions, plan.size.device_positions);
+  return plan.size.host_mapped > 0 || (plan.layout.max_ctx > 0 && dev_pos < plan.layout.max_ctx) ||
+         (plan.layout.copy_host > 0 && plan.size.copies > 0);
+}
+
+}  // namespace
+
 std::optional<os::HostMemory> Engine::begin_host_keep_measure(const plan::SessionPlan& plan) {
-  if (plan.size.host == 0 || host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
+  if (!session_has_host_kv(plan) || host_keep_measured_.load(std::memory_order_acquire)) return std::nullopt;
   std::lock_guard<std::mutex> lock(host_keep_mu_);
-  // Measure only when this session actually allocates host memory and is the sole live host allocation; GPU-only
-  // sessions (plan.size.host == 0) have no host K/V or checkpoints to measure and must neither seal
-  // host_keep_measured_ nor overwrite the per-machine cached profile.
+  // Measure only when this session actually places K/V or copies in host memory and is the sole live host allocation;
+  // GPU-only sessions (even with positive host checkpoint bytes) must neither seal host_keep_measured_ nor overwrite
+  // the per-machine cached profile.
   if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return std::nullopt;
   return os::host_memory();
 }
 
 void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before) {
-  if (plan.size.host == 0) return;
+  if (!session_has_host_kv(plan)) return;
   const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
