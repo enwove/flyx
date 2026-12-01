@@ -84,9 +84,10 @@ struct RoundSample {
   double round_ms = 0, cold_ms = 0, other_ms = 0;
 };
 // What the samples give: round_ms = compute_ms + cold x cold_ms + other x other_ms, by least squares beside a ridge
-// towards the prices themselves (cold 1, other 1) of one weight for both, so that a residual goes mostly to the part
-// that dominates the rounds: rounds at a short position teach the cold cost, rounds past the switch with copies hosted
-// the other.  A compute below 0 is refitted at 0, the costs within their bounds.
+// towards the prices themselves (cold 1, other 1) of one weight for both (0.3 of a sample at the larger part's size,
+// and 0.3 toward zero compute), so that a residual goes mostly to the part that dominates the rounds: rounds at a short
+// position teach the cold cost, rounds past the switch with copies hosted the other.  A compute below 0 is refitted at
+// 0, the costs within their bounds.
 struct RoundFit {
   double cold = 1, other = 1, compute_ms = 0;
 };
