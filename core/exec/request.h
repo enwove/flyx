@@ -92,7 +92,8 @@ struct PreparedRequest {
 // reply's grammar and its parser.  false with *err when its images cannot go
 // into the prompt, or when the request needs a grammar it cannot have: a tool
 // call required with no function among its tools, or forced to a function not
-// among them; one that does not compile.
+// among them; a tool call required together with a JSON answer; one that does
+// not compile.
 bool prepare_request(Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
                      std::string* err);
 

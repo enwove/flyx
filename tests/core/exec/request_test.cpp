@@ -405,6 +405,26 @@ int main(int argc, char** argv) {
   check(refused_no_function && p.invalid && !p.grammar &&
             err == "tool_choice requires a tool call, but none of the tools is a function",
         "a call required of tools none of which is a function: refused, the request's fault (" + err + ")");
+  // A call required, or forced, together with a JSON answer: a reply is one or the other, refused, the request's
+  // fault, before the format is asked; tool_choice auto with a JSON answer has the grammar of either.
+  for (const auto choice : {ReplyRules::kRequired, ReplyRules::kForced}) {
+    Request both = must;
+    both.rules.tools = choice;
+    both.rules.forced = "get_weather";
+    both.rules.json = true;
+    both.rules.schema = ojson{{"type", "object"}};
+    std::string why;
+    const bool refused_both = !ready(e, s, both, &rc, &p, &why);
+    check(refused_both && p.invalid && !p.grammar &&
+              why == "a tool call required by tool_choice cannot be combined with a JSON answer",
+          std::string("a call ") + (choice == ReplyRules::kRequired ? "required" : "forced") +
+              " with a JSON answer: refused, the request's fault (" + why + ")");
+  }
+  Request either = must;
+  either.rules.tools = ReplyRules::kAuto;
+  either.rules.json = true;
+  either.rules.schema = ojson{{"type", "object"}};
+  check(ready(e, s, either, &rc, &p, &err) && p.grammar, "tool_choice auto with a JSON answer: a grammar " + err);
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.

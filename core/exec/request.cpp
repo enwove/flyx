@@ -336,6 +336,12 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
                                    : "tool_choice requires a tool call, but none of the tools is a function",
            false;
   }
+  // A call required and a JSON answer: a reply is one or the other (the API readers refuse the two together, in their
+  // names for them), refused here before any format is asked, whether its grammars hold tool calls or not.
+  if (call && rq.rules.json) {
+    out->invalid = true;
+    return *err = "a tool call required by tool_choice cannot be combined with a JSON answer", false;
+  }
   // The grammar the reply must match: tool calls in the format's syntax with
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
