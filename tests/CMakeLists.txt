@@ -864,6 +864,10 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
   flyx_register_test(cuda_expert_probe_retry cuda_loader_test probe-retry)
+  # The regions' fused producers under Launch::parts3 (a model with hyper-connections): the generic ones' every byte.
+  add_executable(cuda_layers_test backends/cuda/regions/layers_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_layers_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_layers cuda_layers_test)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
