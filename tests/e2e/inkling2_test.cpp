@@ -3687,6 +3687,92 @@ int main(int argc, char** argv) {
                     " bytes against draft_head=full)");
         }
       }
+
+      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..4096 rows) ----
+      // Full-residence loads widen prefill passes up to 4096 rows. Prompt length 4300 exceeds 4096 and leaves a 204-row
+      // tail for every tested width (4300 % w == 204 > 16), exercising both full wide passes and remainder passes across
+      // BF16, mixed-quant (NVFP4 + MXFP4 + Q2_0 + Q8_0), F16 KV, and FP8 KV.
+      std::printf("Inkling-2 Class K: prefill width invariance (256, 512, 1024, 2048, 4096 rows)\n");
+      {
+        std::vector<int32_t> k_prompt(4300);
+        for (size_t i = 0; i < k_prompt.size(); ++i)
+          k_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
+
+        struct WidthCase {
+          const char* tag;
+          std::string path;
+          int kv;
+        };
+        const std::vector<WidthCase> cases = {
+            {"bf16 f16", bf16_gguf.string(), FLYX_KV_16},
+            {"mixed f16", mixed_gguf.string(), FLYX_KV_16},
+            {"mixed fp8", mixed_gguf.string(), FLYX_KV_FP8},
+        };
+        constexpr int kWidths[] = {256, 512, 1024, 2048, 4096};
+
+        for (const auto& tc : cases) {
+          std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
+          std::vector<float> ref_decode_logits(spec.vocab_unpadded);
+          std::vector<int32_t> ref_tokens;
+
+          for (const int w : kWidths) {
+            auto eng = load_engine(tc.path, "cuda",
+                                   {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+            check(eng->prefill_chunk() == w,
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
+
+            std::vector<float> prefill_logits(spec.vocab_unpadded);
+            std::vector<float> decode_logits(spec.vocab_unpadded);
+            std::vector<int32_t> tokens;
+            {
+              Session s1(eng.get());
+              std::string err;
+              if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
+              (void)run_gen(s1, k_prompt, 1, false);
+              if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
+                throw std::runtime_error("logits(prefill) failed");
+            }
+            {
+              Session s2(eng.get());
+              std::string err;
+              if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
+              tokens = run_gen(s2, k_prompt, 16, false);
+              if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
+                throw std::runtime_error("logits(decode) failed");
+            }
+
+            if (w == kWidths[0]) {
+              ref_prefill_logits = std::move(prefill_logits);
+              ref_decode_logits = std::move(decode_logits);
+              ref_tokens = std::move(tokens);
+            } else {
+              const std::string label =
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
+              check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
+                                ref_prefill_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical prefill logits");
+              check(same_tokens(tokens, ref_tokens), label + ": identical greedy tokens");
+              check(std::memcmp(decode_logits.data(), ref_decode_logits.data(),
+                                ref_decode_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical post-decode logits");
+            }
+          }
+
+          if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
+            auto eng_ds = load_engine(tc.path, "cuda",
+                                      {.speculative = true,
+                                       .max_ctx = 5120,
+                                       .prefill_chunk = 4096,
+                                       .kv = tc.kv,
+                                       .kv_method = "exact",
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_q8.string()}});
+            check(eng_ds->prefill_chunk() == 4096, "Class K mixed f16 DSpark w=4096: prefill_chunk honored");
+            check(same_tokens(fresh_gen(*eng_ds, k_prompt, 16, false), ref_tokens),
+                  "Class K mixed f16 Gate 4: DSpark w=4096 == plain w=256 (exact)");
+          }
+        }
+      }
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL exception: %s\n", e.what());
