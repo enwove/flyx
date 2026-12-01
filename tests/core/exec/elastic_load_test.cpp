@@ -960,6 +960,28 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "sub-page experts: widened passes produce identical tokens");
   }
+  // Sub-page free-VRAM slack where 512 rows (+16 MiB) already fits beside the 8 resident experts (24 MiB slack < 96 MiB
+  // page), while 1,024 rows (+48 MiB) would drop 3 experts down to 5: price_widths must price 512 rows at all 8
+  // experts rather than clamping to drop_n (5), so the load keeps 8 experts and widens to 512 rows in one open.
+  {
+    EngineOptions eo = setup(4096);
+    g_expert_bytes = 32ull << 20;
+    g_expert_page_bytes = 96ull << 20;
+    g_ws_per_row = 64ull << 10;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + (192ull << 20) +
+                  g_session_bytes + 256 * g_ws_per_row + (24ull << 20);
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    check(loaded && experts == 8 && rows == 512 && g_open_calls == 1,
+          "sub-page slack: wider width that fits without dropping keeps all resident experts (" +
+              std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+              std::to_string(g_open_calls) + "): " + err);
+    if (loaded)
+      check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
+            "sub-page slack: widened passes produce identical tokens");
+  }
 }
 
 // Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): three

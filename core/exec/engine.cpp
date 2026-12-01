@@ -2052,6 +2052,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     std::vector<plan::PassWidth> widths{{resident_experts, least}};
     for (int rows = least * 2; rows <= wide; rows *= 2) {
+      if (fits(est, rows)) {
+        widths.push_back({resident_experts, rows});
+        continue;
+      }
       // From the experts the wider buffers' bytes displace (at least down to drop_n, where pages first free),
       // search to the most experts <= drop_n that fit beside `rows`.
       const uint64_t r_wide = runtime_at(est, rows), r_least = runtime_at(est, least);
@@ -2088,6 +2092,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (pick <= 0) return;
     const plan::PassWidth w = widths[size_t(pick)];
+    // When keeping all resident_experts wins (a wider pass already fits in slack without dropping experts), leave
+    // prefill_cap_ at least and passes_before_cut at wide so widen_prefill widens at resident_experts while pricing
+    // against the actual session's K/V placement and keep_sessions.
+    if (w.experts == resident_experts) return;
     resident_experts = w.experts;
     const auto n = std::to_string(w.experts);
     upsert_adj("gpu_experts", "all", n,
