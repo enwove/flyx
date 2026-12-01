@@ -93,57 +93,53 @@ uint64_t Engine::workspace_at(int rows) const {
 bool Engine::set_pass_rows(int rows, std::string* err) {
   if (rows == prefill_chunk_) return true;
   const int had = prefill_chunk_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
-  flyx_plan* next = nullptr;
-  if (plan::lower_prefill(api_, bm_, *model_, rows, &next) != 0) {
+  auto take = [&](flyx_plan* plan, int plan_rows) {
+    api_->plan_free(plans_.prefill);
+    plans_.prefill = plan;
+    prefill_chunk_ = plan_rows;
+    unmerged_chunk_ = plan_rows > base ? base : 0;
+  };
+  bool changed = false;
+  if (flyx_plan* next = nullptr; plan::lower_prefill(api_, bm_, *model_, rows, &next) == 0) {
+    take(next, rows);
+    changed = true;
+    // Narrower: lowered again now that the wider plan is gone, so the shared buffers follow it down.
+    if (rows < had)
+      if (flyx_plan* again = nullptr; plan::lower_prefill(api_, bm_, *model_, rows, &again) == 0) take(again, rows);
+  } else {
     const char* detail = api_->last_error();
     *err = "prefill passes of " + std::to_string(rows) + " rows: " + (detail && *detail ? detail : "refused");
-    // A refused width can leave the backend without the shared buffers (the old ones go before the new ones are
-    // made, and the device may have less room than before: a request then copied its tokens to a null buffer).  The
-    // passes as they are lowered again, else the load's own, so the next pass has buffers.
-    flyx_memory_info mi{};
-    if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace == 0) {
-      for (const int again_rows : {had, base}) {
-        flyx_plan* again = nullptr;
-        if (plan::lower_prefill(api_, bm_, *model_, again_rows, &again) != 0) continue;
-        api_->plan_free(plans_.prefill);
-        plans_.prefill = again;
-        prefill_chunk_ = again_rows;
-        unmerged_chunk_ = again_rows > base ? base : 0;
-        if (api_->memory(bm_, &mi) == 0) {
-          const uint64_t before = budget_.workspace.bytes();
-          std::string why;
-          if (mi.workspace != before) ledger_.resize(&budget_.workspace, mi.workspace, &why);
-          if (mi.workspace > before) budget_.sessions_room -= std::min(budget_.sessions_room, mi.workspace - before);
-          else budget_.sessions_room += before - mi.workspace;
-        }
-        *err += "; the buffers made again for " + std::to_string(again_rows) + " rows";
-        break;
-      }
-    }
-    return false;
   }
-  api_->plan_free(plans_.prefill);
-  plans_.prefill = next;
-  // Narrower: lowered again now that the wider plan is gone, so the shared buffers follow it down.
-  if (rows < had)
-    if (flyx_plan* again = nullptr; plan::lower_prefill(api_, bm_, *model_, rows, &again) == 0) {
-      api_->plan_free(plans_.prefill);
-      plans_.prefill = again;
-    }
-  prefill_chunk_ = rows;
-  unmerged_chunk_ = rows > base ? base : 0;
-  // The workspace's lease and the sessions' room follow the buffers.
+  // The buffers there for the passes the engine runs.  A lowering refused part way can leave the backend without
+  // them: the old ones go before the new ones are made, and the device may hold less room than before (a slab a
+  // session still maps keeps its pages; pages a move just gave back): a request then copied its tokens to a null
+  // buffer, and a session made meanwhile held passes of the backend's floor.  The passes as they are now lowered
+  // again, else as they were, else the load's own.
   flyx_memory_info mi{};
+  if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace == 0) {
+    bool made = false;
+    for (const int again_rows : {prefill_chunk_, had, base}) {
+      flyx_plan* again = nullptr;
+      if (plan::lower_prefill(api_, bm_, *model_, again_rows, &again) != 0) continue;
+      take(again, again_rows);
+      if (err) *err += "; the buffers made again for " + std::to_string(again_rows) + " rows";
+      made = true;
+      break;
+    }
+    if (!made) log::error("flyx: prefill passes of %d rows left no prefill buffers, and none could be made again", rows);
+    changed = changed && made && prefill_chunk_ == rows;
+  }
+  // The workspace's lease and the sessions' room follow the buffers.
   if (api_->memory && api_->memory(bm_, &mi) == 0) {
     const uint64_t before = budget_.workspace.bytes();
     std::string why;
     if (mi.workspace != before && !ledger_.resize(&budget_.workspace, mi.workspace, &why))
-      log::warn("flyx: the workspace's lease after prefill passes of %d rows: %s", rows, why.c_str());
+      log::warn("flyx: the workspace's lease after prefill passes of %d rows: %s", prefill_chunk_, why.c_str());
     if (mi.workspace > before) budget_.sessions_room -= std::min(budget_.sessions_room, mi.workspace - before);
     else budget_.sessions_room += before - mi.workspace;
-    workspace_at_[rows] = mi.workspace;
+    if (mi.workspace) workspace_at_[prefill_chunk_] = mi.workspace;
   }
-  return true;
+  return changed;
 }
 
 std::string Engine::plan_text(const plan::PlanPoint& p) const { return layout_text(p.experts, p); }
