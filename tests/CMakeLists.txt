@@ -402,6 +402,8 @@ if(MSVC)
 endif()
 flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-host-kv)
 add_dependencies(speed_copies_test flyx-cpu_ref)
+flyx_add_unit_test(batch_timings_test core/exec/batch_timings_test.cpp flyx-test-host-kv)
+add_dependencies(batch_timings_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
 flyx_add_unit_test(scheduler_test core/exec/scheduler_test.cpp flyx-test-host-kv)
 # A model switch in flyx serve's host: the server's model host and model sources over the tiny model.
@@ -746,6 +748,9 @@ add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/
 set_tests_properties(qsa_load_plans PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
+# The rounds of several sessions a load times: once, after its memory plan, on the load it keeps, as many as the plan
+# seats at once.
+flyx_register_test(batch_timings batch_timings_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.
 add_test(NAME capi COMMAND capi_test ${ASSETS}/tiny.flyx cpu_ref)
 flyx_add_py_test(python_binding ${CMAKE_CURRENT_SOURCE_DIR}/python/flyx/binding_test.py
@@ -804,12 +809,12 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
                      scheduler_device_failure scheduler_seq_refused scheduler_newcomer scheduler_newcomer_hold
-                     session_host_budget generation_edges elastic_load speed_copies capi
+                     session_host_budget generation_edges elastic_load speed_copies batch_timings capi
                      prefill_passes
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
-# Its section 14 packs a file from the GGUF assets.
-set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+# elastic_load's section 14 and batch_timings pack a file from the GGUF assets.
+set_tests_properties(elastic_load batch_timings PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
 # The tests that need the GPU (label gpu): the ones below, and those above that take the CUDA backend too.
 get_property(flyx_cpu_tests DIRECTORY PROPERTY TESTS)

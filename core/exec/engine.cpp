@@ -774,6 +774,14 @@ size_t Engine::plain_round() const {
   return SIZE_MAX;
 }
 
+// What a scratch sequence of the load's leaves the device, from its figures `mi`: the memory plan's reserve
+// (effective_device_reserve: the reserve asked for, less the module memory the pass-compute probe's prefills paid,
+// which a warm load pays out of it), never less than the backend's own floor as memory() reports it now.
+uint64_t Engine::scratch_reserve(const flyx_memory_info& mi) const {
+  return plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve, mi.reserve_floor,
+                                        measure_vram_paid_);
+}
+
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
   if (rc == FLYX_ERR_DEVICE) {  // whichever round found it: the backend's message names the first error
@@ -925,10 +933,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   scratch_keep_ = scratch_short_ = 0;
   calib_pass_ms_ = 0;
   calib_pass_rows_ = static_cast<int>(prompt.size());
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor, measure_vram_paid_);
-  }
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
+    scratch_keep_ = scratch_reserve(mi);
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
@@ -1017,29 +1023,49 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
-  time_batches(prompt);
-  // A round of several sessions can find the device's context failed as well: the load fails as above.
-  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   *t_rounds = os::now_ms();
   return true;
 }
 
-// batch_timings(): the engine's sessions (load()'s limit, kDefaultSessions where it is 0; at most FLYX_MAX_ROWS, and no
-// more than a batch's rows, as many as the device makes scratch sequences for) at the end of the calibration prompt,
-// running rounds together (batch_timing_mixes): each drafter's chains whose rows fit a round of several sessions
-// (batch_rows) on every session, and the target's rounds, plain decoding and lookup rounds (one session's chain
-// beside them where they make no such rows), at the first and last row of each tile of FLYX_MAX_ROWS rows the
-// sessions reach.
-void Engine::time_batches(const std::vector<int32_t>& prompt) {
+// The sessions the memory plan seats at once: of the placement the shortest request gets (a prompt of one token, one
+// token to generate: plan_for_capacity of its request_capacity, as Scheduler::start places them, the whole context's
+// beside a drafter), as many as the device's room and the host's left beside the model hold (PrefixCache::acquire's
+// leases; any number where the device reports no budget).
+int Engine::sessions_at_once() const {
+  GenerateRequest shortest;
+  shortest.prompt.assign(1, 0);
+  shortest.max_new_tokens = 1;
+  const plan::SessionPlan p = plan_for_capacity(request_capacity(*this, shortest));
+  uint64_t n = ledger_.budget() && p.size.device ? ledger_.available() / p.size.device : uint64_t(INT32_MAX);
+  if (p.size.host) n = std::min(n, host_ledger_.available() / p.size.host);
+  return static_cast<int>(std::min<uint64_t>(n, INT32_MAX));
+}
+
+// batch_timings(): the sessions the memory plan seats at once (sessions_at_once), at most load()'s limit
+// (kDefaultSessions where it is 0), FLYX_MAX_ROWS and a batch's rows, as many as the device makes scratch sequences
+// for, none where that is under two, at the end of the calibration prompt, running rounds together
+// (batch_timing_mixes): each drafter's chains whose rows fit a round of several sessions (batch_rows) on every session,
+// and the target's rounds, plain decoding and lookup rounds (one session's chain beside them where they make no such
+// rows), at the first and last row of each tile of FLYX_MAX_ROWS rows the sessions reach.  Once, after the load's
+// memory plan: no more scratch sequences than the sessions it seats take the device's room, and a step of what the
+// backend keeps for speed given back, or another drafter tried, times nothing that goes.
+void Engine::time_batches() {
   batch_timings_.clear();
   size_t plain = plans_.widths.size();
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
   const int limit = session_limit_ == 0 ? kDefaultSessions : session_limit_;
-  const int wanted = std::min({limit, int(FLYX_MAX_ROWS), batch_rows()});
+  int wanted = std::min({limit, int(FLYX_MAX_ROWS), batch_rows()});
   if (wanted < 2 || plain == plans_.widths.size()) return;
-  // As many scratch sessions as the device makes room for, the engine's at most.
-  spec::BatchTimer timer(api_, bm_, plans_.prefill, prefill_chunk_, prompt, wanted, scratch_keep_);
+  wanted = std::min(wanted, sessions_at_once());
+  if (wanted < 2) return;
+  // As many scratch sessions as the device makes room for, the engine's at most (each holds the prompt by reference),
+  // each leaving the device the plan's reserve at the backend's floor as memory() reports it now, as plan_memory places
+  // the sessions (that floor may have moved since the calibration's rounds left scratch_keep_).
+  const std::vector<int32_t> prompt = calibration_prompt();
+  uint64_t keep = 0;
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) keep = scratch_reserve(mi);
+  spec::BatchTimer timer(api_, bm_, plans_.prefill, prefill_chunk_, prompt, wanted, keep);
   const int n = timer.size();
   if (n < wanted && opt_.verbose)
     log::warn("flyx: timing rounds of %d sessions: %d scratch sessions made", wanted, n);
@@ -6144,6 +6170,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     *err = "the GPU failed during the load: " + lost;
     return false;
   }
+  // The rounds of several sessions, as many as the plan seats at once: timed once, with the plans and the budget the
+  // engine keeps.
+  const double batches_at = os::now_ms();
+  time_batches();
+  timed_ms_ += os::now_ms() - batches_at;
+  // A round of several sessions can find the device's context failed, as the calibration's can (with its status
+  // or none): the load fails, as there (build_and_calibrate_plans); nothing more runs on such a device.
+  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   t[6] = os::now_ms();
   if (opt_.verbose)
     log::info("flyx: load %.2f s: file %.2f s (%s), tokenizer and chat template %.2f s, backend library "

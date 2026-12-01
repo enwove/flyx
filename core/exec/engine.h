@@ -335,9 +335,9 @@ class Engine {
   // many as the widest of them, lookup rounds or not (Plans::batch_rows).
   int batch_rows() const { return plans_.batch_rows; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
-  // Rounds of several sessions timed at load (time_batches, batch_timing_mixes): the engine's sessions running each
-  // drafter's chains together and the target's rounds at every tile's ends (BatchCostModel::build); empty where the
-  // engine was loaded for one session.
+  // Rounds of several sessions timed at load (time_batches, batch_timing_mixes): the sessions the memory plan seats at
+  // once running each drafter's chains together and the target's rounds at every tile's ends (BatchCostModel::build);
+  // empty where the engine was loaded for one session or the plan seats fewer than two at once.
   const std::vector<BatchCostModel::Timed>& batch_timings() const { return batch_timings_; }
   flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
@@ -863,7 +863,9 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
-  void time_batches(const std::vector<int32_t>& prompt);
+  uint64_t scratch_reserve(const flyx_memory_info& mi) const;  // the plan's reserve from the floors as they stand
+  int sessions_at_once() const;                     // the sessions the memory plan seats at once (time_batches)
+  void time_batches();
   // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
   // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
   // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
