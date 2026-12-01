@@ -75,12 +75,19 @@ constexpr double kCpuPathRatio = 0.7, kHybridPathMargin = 1.25;
 ExpertPath choose_expert_path(const PathRates& r, bool cpu = true);
 // Whether the CPU path's host bytes (its pinned bank planes, and the CPU kernels' own copy of the cold experts in the
 // file's blocks, pageable: twice the mapped path's pages) fit in kCpuPathHostShare of the host room the core gives
-// (BackendOptions::host_room; 0: not given, no limit).  Past it auto takes the faster of the other two paths: on a
-// 31 GB Windows host at 71/128 the CPU path held 25.6 GB private against the mapped path's 13.1 GB, Windows paged the
-// copy out, and it decoded at 8.5 tok/s against the mapped path's 67.6.  The rest of the room is left to the
-// sessions' host K/V and to what a first request allocates past its plan.
+// (BackendOptions::host_room; 0: not given, no limit).  Past it auto takes the faster of the other two paths.  At
+// 71/128 the copy is some 7 GiB (Linux: 6.97 GiB anonymous beside 7.26 GiB of pinned planes; Windows: 7.1 GiB more in
+// RAM than the mapped path).  The rest of the room is left to the sessions' host K/V and to what a first request
+// allocates past its plan.
 constexpr double kCpuPathHostShare = 0.75;
 bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room);
+// Windows also charges the process's device allocations to its commit (WDDM: cudaMalloc and cuMemCreate device
+// memory, some 11 GiB at 71/128 on a 16 GB card), so system commit is host memory and VRAM together: on a 31 GB host
+// with a 59 GiB commit limit it reached the limit, the pagefile grew, and the CPU path's pageable copy was paged out
+// (45-53 tok/s against the mapped path's 87-89).  There the CPU path's host bytes and the device memory the load may
+// take must fit in kCpuPathHostShare of the commit headroom (the commit limit less the commit charge; 0: not
+// measured, no limit).
+bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64_t commit_headroom);
 // The predicted seconds per byte of each path, for the report.
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 

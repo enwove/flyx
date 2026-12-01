@@ -76,6 +76,11 @@ int main() {
                     !cuda::cpu_path_fits_host(18 * gib + 1, 24 * gib) &&
                     !cuda::cpu_path_fits_host(UINT64_MAX, 24 * gib),
                 "expert path: the CPU path's host bytes within kCpuPathHostShare of the room (none given: no limit)");
+    test::check(cuda::cpu_path_fits_commit(13 * gib, 15 * gib, 0) &&
+                    cuda::cpu_path_fits_commit(9 * gib, 15 * gib, 32 * gib) &&
+                    !cuda::cpu_path_fits_commit(9 * gib + 1, 15 * gib, 32 * gib),
+                "expert path: on Windows the CPU path's host bytes and the device's within kCpuPathHostShare of the "
+                "commit headroom (none measured: no limit)");
     PathRates r;
     r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
     r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;

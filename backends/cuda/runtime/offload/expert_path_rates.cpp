@@ -23,6 +23,13 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/row_pool.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace flyx::cuda {
 namespace {
 constexpr size_t kLinkBytes = size_t(64) << 20;    // pinned copies: past any cache on the way
@@ -283,6 +290,19 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
          (o->expert_cpu_order_given ? " (given)" : "");
 }
 
+namespace {
+// The commit this process may still charge (Windows: the commit limit less the commit charge, GlobalMemoryStatusEx's
+// ullAvailPageFile); 0 elsewhere, where device memory is not charged to host commit.
+uint64_t commit_headroom() {
+#ifdef _WIN32
+  MEMORYSTATUSEX s{};
+  s.dwLength = sizeof(s);
+  if (GlobalMemoryStatusEx(&s)) return uint64_t(s.ullAvailPageFile);
+#endif
+  return 0;
+}
+}  // namespace
+
 void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
   auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
   char reason[512] = "the option";
@@ -324,6 +344,11 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
         bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
       } catch (const std::exception&) {
       }
+      // Where device memory is charged to host commit (Windows), the VRAM the load may take: what is free now.
+      const uint64_t commit = commit_headroom();
+      size_t device_free = 0, device_total = 0;
+      if (commit && !gpu_memory(&device_free, &device_total)) device_free = 0;
+      cudaGetLastError();
       if (!cpu_path_fits_host(bytes, o->host_room)) {
         path = choose_expert_path(r, false);
         if (n > 0 && size_t(n) < sizeof(reason))
@@ -331,6 +356,14 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
                         "; not the CPU path: its host memory (%.2f GiB: the cold experts' planes and the CPU's copy "
                         "of them) is past %.0f%% of the host room (%.2f GiB)",
                         double(bytes) / (1 << 30), 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
+      } else if (!cpu_path_fits_commit(bytes, device_free, commit)) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its host memory (%.2f GiB) and the device memory the load may take "
+                        "(%.2f GiB, charged to commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
+                        double(bytes) / (1 << 30), double(device_free) / (1 << 30), 100 * kCpuPathHostShare,
+                        double(commit) / (1 << 30));
       }
     }
   }

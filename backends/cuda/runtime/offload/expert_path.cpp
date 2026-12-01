@@ -87,6 +87,11 @@ bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room) {
   return !host_room || double(cpu_host_bytes) <= kCpuPathHostShare * double(host_room);
 }
 
+bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64_t commit_headroom) {
+  return !commit_headroom ||
+         double(cpu_host_bytes) + double(device_bytes) <= kCpuPathHostShare * double(commit_headroom);
+}
+
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   size_t nvfp4 = 0, all = 0;
   bool cold = false;
