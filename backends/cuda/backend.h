@@ -345,6 +345,8 @@ struct RowBufs {
   float *post_raw = nullptr, *post_out = nullptr;
   int* moe_idx = nullptr;
   int gather_rows = -1;
+  size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
+  size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
   uint8_t* gathered = nullptr;  // gather_bytes(pairs): the selected experts' copies, a projection at a time
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
@@ -1346,6 +1348,9 @@ struct flyx_seq {
   std::vector<int> page_layers;                     // kv[] indices backed by pageable host RAM
   std::vector<int> qsa_layers;                      // kv[] indices of QSA layers whose K/V is in host memory (KvBuf::qsa)
   flyx::cuda::KvRef qsa_spill;                      // their tiles' groups past the slots (QsaCache::spill), shared
+  size_t index_scores_bytes = 0, index_select_scratch_bytes = 0;
+  size_t qsa_spill_kv_bytes = 0, qsa_spill_scale_bytes = 0;
+  size_t transient_pool_bytes = 0;                  // shared transient pool bytes without own.gathered (gather_row_bytes)
   // QSA layers' K/V in host memory (qsa_cache.cu): `committed` the position whose earlier positions are final, `pos`
   // the position the sequence goes on from (a rewind, a restore, a snapshot loaded): what host memory lacks of them
   // copied there, the cached groups from the earlier of the two on forgotten, the ring's window and the positions below
@@ -1649,6 +1654,8 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 // (flyx_seq::capture_only): its device arena takes one piece of physical memory where the driver maps memory.
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
+int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                        size_t* gather_lse);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times

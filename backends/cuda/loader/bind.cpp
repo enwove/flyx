@@ -1495,6 +1495,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm) 
 
 struct RuntimeShape {
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
+  size_t gather_pool = 0, gather_lse = 0;
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
@@ -1522,10 +1523,11 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   const int ctx = opts->max_ctx;
   const flyx_seq_layout least{ctx, 0, opts->lock_auto_from ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
                               FLYX_STRATA_INHERIT};
+  size_t gather_pool = 0, gather_lse = 0;
   auto session_at = [&](int rows) -> std::optional<uint64_t> {
     m.prefill_rows = rows;
     flyx_seq_size size{};
-    if (seq_size(&m, &least, &size) != 0) return std::nullopt;
+    if (seq_size_with_reuse(&m, &least, &size, &gather_pool, &gather_lse) != 0) return std::nullopt;
     return size.device;
   };
   const auto at_narrow = session_at(256), at_wide = session_at(1024);
@@ -1534,6 +1536,8 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   RuntimeShape r;
   r.session = *at_narrow;
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
+  r.gather_pool = gather_pool;
+  r.gather_lse = gather_lse;
   const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
   r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
   r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
@@ -1582,7 +1586,8 @@ bool keeps_f32_copy(const flyx_weight& w) {
 // the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
 // ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
 // row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0).
-uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo) {
+uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo,
+                          size_t gather_pool, size_t gather_lse) {
   if (!plan.direct || !bo.expert_gather) return 0;
   int topk = 0;
   for (int i = 0; i < d.n_blocks; ++i)
@@ -1605,7 +1610,9 @@ uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, con
     }
   }
   if (!most) return 0;
-  const size_t total = checkpoint_align(most) + 2 * checkpoint_align(pairs * sizeof(int));
+  const size_t buf = checkpoint_align(most);
+  const size_t extra = gather_lse >= buf ? 0 : (buf > gather_pool ? buf - gather_pool : 0);
+  const size_t total = extra + 2 * checkpoint_align(pairs * sizeof(int));
   return (total + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
 }
 
@@ -2535,7 +2542,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
     out->prefill_row_bytes = r->prefill_row;
-    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo);
+    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =

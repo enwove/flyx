@@ -1475,6 +1475,49 @@ void test_qsa_host(const std::string& dir, bool fused) {
   };
   check_q4(FLYX_KV_16, true, "bf16");
   check_q4(FLYX_KV_FP8, false, "fp8");
+  // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
+  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
+  // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must
+  // grow by strictly more than 7.50 MiB, while with pooling own.part already covers the first ~4.1 MiB of the pool.
+  {
+    auto est_ctx = [&](int ctx) {
+      flyx_open_options oo{};
+      oo.max_ctx = ctx;
+      oo.kv_fp8 = 1;
+      flyx_load_estimate est{};
+      require(full.api()->estimate_load(&full.model().desc(), &oo, 0, 0, &est) == 0, full.api()->last_error());
+      return est.session_bytes;
+    };
+    const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);
+    const uint64_t idx_score_delta = 128ull * ((65536 - 4096) / 4) * sizeof(float);
+    check(s64 > s4 && (s64 - s4) < idx_score_delta,
+          "transient scratch pool aliases own.part with index_scores on qwen4_moe (64K - 4K = " +
+              std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
+  }
+  {
+    EngineOptions mo = opts(small + ",head_cert=0", "mtp");
+    mo.gpu_experts = 1;
+    Engine aliased;
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + mapped experts + MTP");
+    check(fresh_generate(aliased, greedy) == want && fresh_generate(aliased, sampled) == want_sampled,
+          "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
+    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0");
+    Engine ref_logits;
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, full residency head_cert=0");
+    Session sr(&ref_logits), sa(&aliased);
+    start(ref_logits, sr);
+    start(aliased, sa);
+    require(ref_logits.api()->launch(ref_logits.round_plan(0), sr.seq(), &g) == 0, ref_logits.api()->last_error());
+    require(aliased.api()->launch(aliased.round_plan(0), sa.seq(), &g) == 0, aliased.api()->last_error());
+    read(ref_logits, sr);
+    read(aliased, sa);
+    const size_t V = static_cast<size_t>(ref_logits.model().desc().vocab);
+    std::vector<float> lr(V), la(V);
+    require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
+    require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
+    check(lr == la, "QSA host + mapped cold experts + MTP: post-round logits intact bit for bit");
+  }
 }
 
 // A conversation of one user message.

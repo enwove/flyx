@@ -296,7 +296,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (!prefill && b->gather_rows > 1) {
       const int pairs = b->gather_rows * n.moe_topk;
-      b->gathered = static_cast<uint8_t*>(alloc(m->offload->mapped_experts().gather_bytes(pairs)));
+      b->gather_buf_bytes = m->offload->mapped_experts().gather_bytes(pairs);
       b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
       b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
     }
@@ -391,7 +391,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     float* oq = f(std::max(size_t(R) * n.gdn_o, size_t(R) * n.q));
     b->gdn_o = oq;
     b->qbuf = oq;
-    b->part = f(part);
+    b->part_floats = part;
     if (n.max_rel_nh > 0 && n.max_rel_extent > 0)
       b->rel_btab = f(size_t(std::min(R, FLYX_MAX_ROWS)) * n.max_rel_nh * n.max_rel_extent);
     if (n.feats) {
@@ -1047,7 +1047,8 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
   return new_seq(m, &all, true, out);
 }
 
-int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                        size_t* gather_lse) {
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
@@ -1074,7 +1075,13 @@ int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) 
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
+  if (gather_pool) *gather_pool = s.transient_pool_bytes;
+  if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
   return 0;
+}
+
+int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  return seq_size_with_reuse(m, layout, out, nullptr, nullptr);
 }
 
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
@@ -1420,10 +1427,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     int tile = kIndexTileMax;
     while (tile > 16 && size_t(tile) * size_t(stride) * sizeof(float) > kScoreBudget) tile >>= 1;
     s->index_tile = tile;
-    s->index_scores = s->alloc<float>(size_t(s->index_tile) * stride);
+    s->index_scores_bytes = size_t(s->index_tile) * stride * sizeof(float);
     s->index_selected = s->alloc<int>(size_t(s->index_tile) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)
-      s->index_select_scratch = s->alloc<uint8_t>(qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep));
+      s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
@@ -1619,15 +1626,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.ctl = s->alloc<QsaCtl>(1);
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
       const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
-      if (!s->qsa_spill.k) {
-        s->qsa_spill.k = s->alloc<uint8_t>(spill_cells * c.row);
-        s->qsa_spill.v = s->alloc<uint8_t>(spill_cells * c.row);
-        if (k.fp8) {
-          s->qsa_spill.ks = s->alloc<float>(spill_cells * k.nkv);
-          s->qsa_spill.vs = s->alloc<float>(spill_cells * k.nkv);
-        }
-      }
-      c.spill = s->qsa_spill;
+      s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));
+      if (k.fp8) s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
       if (m->opt.qsa_trace > 0) {
         c.trace_cap = m->opt.qsa_trace;
         c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
@@ -2082,30 +2082,83 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->top_rows = head_rows;
   s->topv = s->alloc<float>(size_t(head_rows) * kTopkParts * 16);
   s->topi = s->alloc<int>(size_t(head_rows) * kTopkParts * 16);
-  // Target strata.lse is only live inside attention_strata(); head logits and sampling sort buffers (cz, ci) are only
-  // live before (drafting) or after (head / choose_rows) all target layers, so carve them from strata.lse when it fits.
-  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  // Disjoint transient session scratch carved from strata.lse (where it fits) and one shared pool:
+  //   1. head / draft head: logits + cz + ci (live in *_draft, head, choose_rows, and post-round read_logits)
+  //   2. QSA indexer: index_scores + index_select_scratch (live only in qsa_score_and_select)
+  //   3. attention: qsa_spill + own.part (live together inside qsa_selected_attention; own.part stays outside the pool
+  //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
+  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
+  auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
   const size_t logits_b = align256(size_t(head_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
+  const size_t head_b = logits_b + cz_b + ci_b;
+
+  const size_t idx_scores_b = align256(s->index_scores_bytes);
+  const size_t idx_scratch_b = align256(s->index_select_scratch_bytes);
+  const size_t idx_b = idx_scores_b + idx_scratch_b;
+
+  const size_t spill_kv_b = align256(s->qsa_spill_kv_bytes);
+  const size_t spill_sc_b = align256(s->qsa_spill_scale_bytes);
+  const size_t spill_b = 2 * spill_kv_b + 2 * spill_sc_b;
+  const size_t part_b = align256(s->own.part_floats * sizeof(float));
+  const size_t gather_b = align256(s->own.gather_buf_bytes);
+
   unsigned char* lse_base = reinterpret_cast<unsigned char*>(s->strata.lse);
-  if (lse_base && s->strata_lse_bytes >= logits_b + cz_b + ci_b) {
+  const size_t lse_b = lse_base ? s->strata_lse_bytes : 0;
+  if (lse_base && s->own.part_floats) s->own.part = s->alloc<float>(s->own.part_floats);
+
+  const bool head_all_lse = lse_base && lse_b >= head_b;
+  const bool head_czci_lse = !head_all_lse && lse_base && lse_b >= cz_b + ci_b;
+  const bool head_logits_lse = !head_all_lse && !head_czci_lse && lse_base && lse_b >= logits_b;
+  const size_t head_pool_b = head_all_lse ? 0 : head_czci_lse ? logits_b : head_logits_lse ? (cz_b + ci_b) : head_b;
+  const bool idx_in_lse = idx_b > 0 && lse_base && lse_b >= idx_b;
+  const bool spill_in_lse = spill_b > 0 && lse_base && lse_b >= spill_b;
+  const bool gather_in_lse = gather_b > 0 && lse_base && lse_b >= gather_b;
+
+  const size_t idx_pool_b = idx_in_lse ? 0 : idx_b;
+  const size_t attn_pool_b = lse_base ? (spill_in_lse ? 0 : spill_b) : (spill_b + part_b);
+  const size_t gather_pool_b = gather_in_lse ? 0 : gather_b;
+
+  const size_t pool_no_gather = std::max({head_pool_b, idx_pool_b, attn_pool_b});
+  const size_t pool_b = std::max(pool_no_gather, gather_pool_b);
+  s->transient_pool_bytes = pool_no_gather;
+  unsigned char* pool = pool_b ? s->alloc<unsigned char>(pool_b) : nullptr;
+
+  if (head_all_lse) {
     s->logits = reinterpret_cast<float*>(lse_base);
     s->cz = reinterpret_cast<float*>(lse_base + logits_b);
     s->ci = reinterpret_cast<int*>(lse_base + logits_b + cz_b);
-  } else if (lse_base && s->strata_lse_bytes >= cz_b + ci_b) {
-    s->logits = s->alloc<float>(size_t(head_rows) * logit_cols);
+  } else if (head_czci_lse) {
+    s->logits = reinterpret_cast<float*>(pool);
     s->cz = reinterpret_cast<float*>(lse_base);
     s->ci = reinterpret_cast<int*>(lse_base + cz_b);
-  } else if (lse_base && s->strata_lse_bytes >= logits_b) {
+  } else if (head_logits_lse) {
     s->logits = reinterpret_cast<float*>(lse_base);
-    s->cz = s->alloc<float>(size_t(head_rows) * V);
-    s->ci = s->alloc<int>(size_t(head_rows) * V);
+    s->cz = reinterpret_cast<float*>(pool);
+    s->ci = reinterpret_cast<int*>(pool + cz_b);
   } else {
-    s->logits = s->alloc<float>(size_t(head_rows) * logit_cols);
-    s->cz = s->alloc<float>(size_t(head_rows) * V);
-    s->ci = s->alloc<int>(size_t(head_rows) * V);
+    s->logits = reinterpret_cast<float*>(pool);
+    s->cz = reinterpret_cast<float*>(pool + logits_b);
+    s->ci = reinterpret_cast<int*>(pool + logits_b + cz_b);
   }
+  if (idx_b > 0) {
+    unsigned char* base = idx_in_lse ? lse_base : pool;
+    if (idx_scores_b) s->index_scores = reinterpret_cast<float*>(base);
+    if (idx_scratch_b) s->index_select_scratch = base + idx_scores_b;
+  }
+  if (spill_b > 0) {
+    unsigned char* base = spill_in_lse ? lse_base : pool;
+    s->qsa_spill.k = base;
+    s->qsa_spill.v = base + spill_kv_b;
+    if (spill_sc_b) {
+      s->qsa_spill.ks = reinterpret_cast<float*>(base + 2 * spill_kv_b);
+      s->qsa_spill.vs = reinterpret_cast<float*>(base + 2 * spill_kv_b + spill_sc_b);
+    }
+    for (int qi : s->qsa_layers) s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+  }
+  if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
+  if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
   if (d) {
     const int B = std::max(d->block, FLYX_MAX_ROWS), DH = d->hidden;  // a wide block's rows
     s->ld_feats = n.feats;
