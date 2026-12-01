@@ -2034,18 +2034,41 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const uint64_t runtime = runtime_at(e, rows);
       return runtime <= room && e.weights_bytes <= room - runtime;
     };
-    const auto fewer = at(resident_experts - 1);
-    if (!fewer || fewer->weights_bytes >= est.weights_bytes) return;
-    const uint64_t expert = est.weights_bytes - fewer->weights_bytes;  // an expert a layer's bytes, near enough
+    // When one expert's plane is smaller than a VMM page (e.g. 819 KiB vs 2 MiB), dropping a single expert can
+    // leave every layer's page count unchanged (weights_bytes == est.weights_bytes). Walk downward until pages
+    // are actually freed, and price wider widths using actual freed bytes instead of returning early.
+    int drop_n = resident_experts - 1;
+    std::optional<flyx_load_estimate> fewer;
+    while (drop_n >= 0) {
+      fewer = at(drop_n);
+      if (!fewer || fewer->weights_bytes < est.weights_bytes) break;
+      --drop_n;
+    }
+    if (!fewer || drop_n < 0 || fewer->weights_bytes >= est.weights_bytes) return;
+    uint64_t freed = est.weights_bytes - fewer->weights_bytes;
+    uint64_t step = uint64_t(resident_experts - drop_n);
+    // Use the average freed bytes across [0, resident_experts] for the initial guess when available so a
+    // partial-layer page boundary at drop_n does not skew the starting split for wider passes.
+    if (drop_n > 0) {
+      if (const auto zero = at(0); zero && zero->weights_bytes < est.weights_bytes) {
+        freed = est.weights_bytes - zero->weights_bytes;
+        step = uint64_t(resident_experts);
+      }
+    }
     std::vector<plan::PassWidth> widths{{resident_experts, least}};
     for (int rows = least * 2; rows <= wide; rows *= 2) {
-      // From the experts the wider buffers' bytes displace, down to the most that fit.
-      const uint64_t more = runtime_at(est, rows) - runtime_at(est, least);
-      int n = resident_experts - int((more + expert - 1) / expert);
+      // From the experts the wider buffers' bytes displace (at least down to drop_n, where pages first free),
+      // search to the most experts <= drop_n that fit beside `rows`.
+      const uint64_t r_wide = runtime_at(est, rows), r_least = runtime_at(est, least);
+      const uint64_t more = r_wide > r_least ? r_wide - r_least : 0;
+      const double per_expert = double(freed) / double(step);
+      const uint64_t drop =
+          per_expert > 0 ? uint64_t(std::ceil(double(more) / per_expert)) : uint64_t(resident_experts);
+      int n = std::min(drop_n, drop < uint64_t(resident_experts) ? resident_experts - int(drop) : 0);
       auto e = at(n);
       while (e && !fits(*e, rows) && n > 0) e = at(--n);
       if (!e || !fits(*e, rows)) break;
-      while (n + 1 < resident_experts)
+      while (n + 1 <= drop_n)
         if (auto up = at(n + 1); up && fits(*up, rows)) ++n;
         else break;
       widths.push_back({n, rows});

@@ -81,6 +81,7 @@ std::vector<int> g_refused_experts;  // splits (resident experts per layer) whos
 // Device memory a refused open leaves held (what the process keeps of a failed attempt), taken off the free memory.
 uint64_t g_oom_residue = 0;
 uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
+uint64_t g_expert_page_bytes = 0;       // when > 0, round offloaded resident expert bytes down to this page size
 uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
@@ -236,8 +237,13 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     const int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
     out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
-    out->weights_bytes = g_target_bytes + draft_b + uint64_t(kept) * g_expert_bytes;
-    out->offload_pageable_bytes = uint64_t(g_model_experts - kept) * g_expert_bytes;
+    const uint64_t total_exp = uint64_t(g_model_experts) * g_expert_bytes;
+    const uint64_t raw_kept = uint64_t(kept) * g_expert_bytes;
+    const uint64_t kept_bytes = (g_expert_page_bytes && kept < g_model_experts)
+                                    ? (raw_kept / g_expert_page_bytes) * g_expert_page_bytes
+                                    : raw_kept;
+    out->weights_bytes = g_target_bytes + draft_b + kept_bytes;
+    out->offload_pageable_bytes = total_exp > kept_bytes ? total_exp - kept_bytes : 0;
     if (g_mapped_experts) out->offload_pinned_bytes = out->offload_pageable_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
   }
@@ -687,6 +693,7 @@ void reset_hooks() {
   g_refused_experts.clear();
   g_oom_residue = 0;
   g_expert_bytes = 64ull << 20;
+  g_expert_page_bytes = 0;
   g_session_host_bytes = 0;
   g_session_bytes = 0;
   g_est_runtime = false;
@@ -918,6 +925,31 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
           "the session larger than the estimate, mapped experts: taken back in place, one open (" +
               std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
               std::to_string(g_open_calls) + ", the adjustment told " + std::to_string(int(told)) + "): " + err);
+  }
+  // Sub-page experts (e.g. qwen4exp NVFP4: 819 KiB plane < 2 MiB VMM page, ~2.5-3 experts per page):
+  // floor(kept * 32 MiB / 96 MiB) * 96 MiB keeps weights_bytes unchanged across kept = 8, 7, and 6 (192 MiB)
+  // before freeing 96 MiB at kept = 5 (96 MiB). With 64 KiB/row workspace (+16 MiB at 512 rows, +48 MiB at 1024),
+  // dropping 1 or 2 experts frees 0 bytes, so price_widths must walk downward until pages actually free at 5 experts
+  // and widen to 1,024 rows instead of returning early and locking passes at 256 rows.
+  {
+    EngineOptions eo = setup(4096);
+    g_expert_bytes = 32ull << 20;
+    g_expert_page_bytes = 96ull << 20;
+    g_ws_per_row = 64ull << 10;
+    // 192 MiB resident experts (kept = 8, 7, 6) + 8 MiB slack: 9 experts (288 MiB) do not fit at 256 rows.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + (192ull << 20) +
+                  g_session_bytes + 256 * g_ws_per_row + (8ull << 20);
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    check(loaded && experts == 5 && rows == 1024 && g_open_calls == 1,
+          "sub-page experts: price_widths walks past 0-byte drops to free pages and widen passes (" +
+              std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+              std::to_string(g_open_calls) + "): " + err);
+    if (loaded)
+      check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
+            "sub-page experts: widened passes produce identical tokens");
   }
 }
 
