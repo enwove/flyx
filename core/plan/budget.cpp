@@ -613,8 +613,16 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   if (out->session_bytes > placer.room) {
     if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out)) {
       out->ctx_limit = CtxLimit::kGpu;
-      // With host RAM, reloading the wanted context tries tiered placement before this GPU-only fallback.
-      if (!tiers_on) out->ctx_need_more = sb - placer.room;
+      // With host memory for K/V, what the GPU lacks for the context asked for placed in tiers: a session with any
+      // position in host memory keeps more on the GPU than its K/V's device part (its fixed state, the positions'
+      // scales and the stagings), so where that is more than the room, no tiered placement holds even the shortest
+      // context, while a short one wholly on the GPU fits.  The load can then trade experts for it (the engine's
+      // context trade needs the quote): Inkling-2-Mini NVFP4's default plain server on an RTX 5070 Ti kept 111
+      // experts and a 2,048-token context, refusing every longer prompt, where 0.1 GB more held the model's 1M.
+      // Where host memory cannot hold more than the GPU's own context, none (need_more_for: nothing to quote).
+      out->ctx_need_more = tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact,
+                                                          *fitted_ctx, &out->ctx_host_cap)
+                                    : sb - placer.room;
       return true;
     }
     out->oom = true;
