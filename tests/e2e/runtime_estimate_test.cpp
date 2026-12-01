@@ -8,7 +8,9 @@
 // sized by the round plans lowered, which the estimate cannot see (elastic loading measures them after the open).  A
 // second implementation of the session's sizing drifts from the session code where they part; this test fails where
 // they part by more than kSlack.
-//   runtime_estimate_test BACKEND MODEL[:DRAFTER]...
+// A split with mapped experts (MODEL@N) adds the sessions' expert gather buffers once a round of FLYX_MAX_ROWS rows is
+// lowered (ABI 64: gather_row_bytes).
+//   runtime_estimate_test BACKEND MODEL[:DRAFTER][@EXPERTS]...
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,14 +55,16 @@ int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows
 }
 
 void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const std::string& name, int ctx, bool fp8,
-              int lock, bool* windowed) {
+              int lock, bool* windowed, int experts = -1, const std::vector<flyx_node>* lookup = nullptr) {
   flyx_open_options oo{};
   oo.max_ctx = ctx;
+  if (experts >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(experts);
   oo.kv_fp8 = fp8;
   oo.lock_auto_from = lock > 0;
   oo.auto_from = lock;
   oo.options = "";
-  const std::string at = name + " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
+  const std::string at = name + (experts >= 0 ? " at " + std::to_string(experts) + " experts" : std::string()) +
+                         " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
                          (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") + ")";
   flyx_load_estimate est{};
   const bool estimated = api->estimate_load(&desc, &oo, 0, 0, &est) == 0;
@@ -91,10 +95,38 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
           passes + ": the session estimated " + mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
               mib(session - int64_t(size.device)) + ")");
   }
+  // Mapped experts: once a round of FLYX_MAX_ROWS rows is lowered (prompt lookup's widest), each session keeps the
+  // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.
+  if (experts >= 0 && lookup) {
+    check(est.gather_row_bytes > 0, at + ": the split maps experts: the estimate sizes the gather buffers (" +
+                                        std::to_string(est.gather_row_bytes) + " bytes a row)");
+    flyx_program round{FLYX_PHASE_ROUND, FLYX_MAX_ROWS - 1, FLYX_MAX_ROWS, int32_t(lookup->size()), lookup->data()};
+    flyx_plan* plan = nullptr;
+    flyx_seq_size size{};
+    if (api->lower(bm, &round, &plan) != 0) {
+      check(false, at + ": lowering a round of " + std::to_string(FLYX_MAX_ROWS) + " rows: " + api->last_error());
+    } else if (api->seq_size(bm, &least, &size) != 0) {
+      check(false, at + ": seq_size beside the round: " + api->last_error());
+    } else {
+      const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes) +
+                              int64_t(FLYX_MAX_ROWS) * int64_t(est.gather_row_bytes);
+      check(abs64(session - int64_t(size.device)) <= kSlack,
+            at + ": beside a round of " + std::to_string(FLYX_MAX_ROWS) + " rows, the session estimated " +
+                mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
+                mib(session - int64_t(size.device)) + ")");
+    }
+    if (plan) api->plan_free(plan);
+  }
   api->close(bm);
 }
 
-void one_model(const flyx_backend_api* api, const flyx_device_info& info, const std::string& arg, bool* windowed) {
+void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::string arg, bool* windowed) {
+  // MODEL@N: N resident experts a layer (the rest mapped, their pages in host memory).
+  int experts = -1;
+  if (const size_t at = arg.rfind('@'); at != std::string::npos) {
+    experts = std::atoi(arg.c_str() + at + 1);
+    arg.resize(at);
+  }
   const size_t colon = arg.rfind(':');
   const bool drafted = colon != std::string::npos && colon > 1;  // not a Windows drive's colon
   const std::string path = drafted ? arg.substr(0, colon) : arg, drafter = drafted ? arg.substr(colon + 1) : "none";
@@ -109,6 +141,11 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
   const auto model = interfaces::open_model(file, mo, &err);
   if (!model) return check(false, path + ": " + err);
   const std::string name = path.substr(path.find_last_of("/\\") + 1) + (drafted ? " with " + drafter : "");
+  if (experts >= 0) {
+    // Prompt lookup's widest round, as the load lowers it (given drafts).
+    const auto lookup = model->round_program(FLYX_MAX_ROWS - 1, -1, true);
+    return one_case(api, model->desc(), name, 4096, true, 0, windowed, experts, &lookup);
+  }
   for (int ctx : {4096, 65536})
     for (bool fp8 : {true, false}) one_case(api, model->desc(), name, ctx, fp8, 0, windowed);
   one_case(api, model->desc(), name, 65536, true, 8192, windowed);
@@ -119,7 +156,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: runtime_estimate_test BACKEND MODEL[:DRAFTER]...\n");
+    std::fprintf(stderr, "usage: runtime_estimate_test BACKEND MODEL[:DRAFTER][@EXPERTS]...\n");
     return 2;
   }
   EngineOptions eo;

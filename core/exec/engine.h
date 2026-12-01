@@ -23,6 +23,7 @@
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
+#include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
 #include "core/tokenizer/tokenizer.h"
@@ -497,6 +498,9 @@ class Engine {
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit);
+  // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
+  // plans' seed of a move's state (setup_request_plans).
+  spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);

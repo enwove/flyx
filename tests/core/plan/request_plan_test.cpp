@@ -190,6 +190,35 @@ int main() {
     check(!g.go, "the TTFT guard: no switch longer than 5% of the request's prefill (" + g.why + ")");
     check(!plan::judge_switch(shape, kElastic, kElastic, span(2884, 256), 0, 0, exact, policy, false).go,
           "the same plan: nothing to gain");
+    // A move's price: its pages at the rate and fixed time scaled by the most a move took against them; its state out
+    // and back at the state's own rate, which the scale leaves alone (a long state's legs are not a page's overrun).
+    {
+      plan::LinkModel m = link;
+      m.switch_bytes_per_ms = 4e6;  // 4 GB/s
+      m.switch_fixed_ms = 50;
+      m.state_bytes_per_ms = 1e6;   // 1 GB/s out and back
+      const uint64_t gb = 1000000000ull;
+      const double plain = plan::switch_ms(gb, m), with_state = plan::switch_ms(gb, m, 2 * gb);
+      m.switch_scale = 4;
+      const double scaled = plan::switch_ms(gb, m), scaled_state = plan::switch_ms(gb, m, 2 * gb);
+      check(std::abs(plain - 300) < 1e-6 && std::abs(with_state - plain - 4000) < 1e-6 &&
+                std::abs(scaled - 1200) < 1e-6 && std::abs(scaled_state - scaled - 4000) < 1e-6,
+            "a move's price: pages scaled by the worst overrun, the state at its own rate (" +
+                std::to_string(plain) + ", " + std::to_string(with_state) + ", " + std::to_string(scaled) + ", " +
+                std::to_string(scaled_state) + " ms)");
+      m.switch_scale = 1;
+      m.relayout_ms = 100;  // the rest of a move, unscaled, beside the pages and the state
+      check(std::abs(plan::switch_ms(gb, m) - 400) < 1e-6 && std::abs(plan::switch_ms(0, m) - 150) < 1e-6,
+            "a move's relayout time added once, unscaled (" + std::to_string(plan::switch_ms(gb, m)) + " ms)");
+      m.relayout_ms = 0;
+      const auto light = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
+                                            policy, false);
+      const auto heavy = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
+                                            policy, false, 20 * gb);
+      check(heavy.cost_ms > light.cost_ms + 39000 && !heavy.go,
+            "the judge prices the state's legs: a 20 GB state's move does not pay for a short request (" + heavy.why +
+                ")");
+    }
     const auto again = plan::judge_switch(shape, kElastic, kJoint, span(524288, 4096), pages, 0, link, policy, false);
     check(again.go == longer.go && again.gain_ms == longer.gain_ms && again.why == longer.why,
           "equal inputs, the same verdict");

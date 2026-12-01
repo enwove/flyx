@@ -85,13 +85,15 @@ public:
   void request_boundary(bool begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
-  // The device keeps `experts` a layer as the load would (mapped_cold_split: each layer's cold experts, and each of
-  // its planes floor(hot x stride) bytes of pages, as the load sizes them), a layer the load gave no host pages
-  // keeping all of them and its share of the cold ones spread evenly over the group's layers that have host pages.
-  // Within each plane the coldest device pages move to host memory, the hottest host pages to the device, addresses
-  // kept; planes giving pages back go first.  The same count again moves no page; a count and back restores every
-  // plane's page count (the bytes exactly).  1, refused, while a request is open; FLYX_ERR_OOM, the device short part
-  // way (the pages moved so far stand); 0 moved, *out what it moved.
+  // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
+  // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each of its planes
+  // floor(hot x stride) bytes of pages, as the load sizes them, a layer the load gave no host pages keeping all of
+  // them and its share of the cold ones spread evenly over the group's layers that have host pages), so a warm
+  // start's placement across layers stays.  Within each plane the coldest device pages move to host memory, the
+  // hottest host pages to the device, addresses kept; planes giving pages back go first.  The same count again moves
+  // no page; a count and back restores every plane's page count (the bytes exactly).  1, refused, while a request is
+  // open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would move);
+  // FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
@@ -138,6 +140,12 @@ private:
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
+  // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
+  // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the
+  // formula's change applies from there.  At the ends of the range a split's device bytes are then not split_at's
+  // exactly; the engine's ledger follows the bytes memory() reports, not the estimate.
+  int count_ = -1;
+  std::vector<int64_t> stopped_pages_, clamped_pages_;
   struct Histogram {
     explicit Histogram(size_t n) : order(n), decode(n), recorded(n), heat(n), unsaved(n) {}
     ExpertOrder order;

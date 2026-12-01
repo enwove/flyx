@@ -49,8 +49,19 @@ struct RequestSpan {
 // The link's rates; 0 where not known (kDefaultLinkBytesPerMs stands in).
 struct LinkModel {
   double bytes_per_ms = 0;         // a round's and a pass's reads over the link
-  double switch_bytes_per_ms = 0;  // a switch's copies (pages moved, snapshots): measured at the last switch
-  double switch_fixed_ms = 0;      // a switch's time beyond its bytes (remaps, sequences created)
+  double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
+  double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
+  // The most a residency change took against that price (the backend's own time for it over the price of the pages
+  // it planned): 1 until one took longer.  Only changes that planned pages count: a move of the session's placement
+  // alone has none to price, its time is relayout_ms's.
+  double switch_scale = 1;
+  // The most a move took beside its residency change and its state's legs: the session's sequences freed and made
+  // again, their graphs captured.  0 until a move was measured.
+  double relayout_ms = 0;
+  // A session's state through host memory and back (the snapshot's bytes each way, both counted, a millisecond): its
+  // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the slowest a
+  // move took.  0: priced as pages.
+  double state_bytes_per_ms = 0;
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
   // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
@@ -120,9 +131,13 @@ struct SwitchVerdict {
 // the policy's dwell.
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
-                           const SwitchPolicy& policy, bool reverses);
+                           const SwitchPolicy& policy, bool reverses, uint64_t state_bytes = 0);
 
 // The switch's predicted time from its bytes.
-double switch_ms(uint64_t bytes, const LinkModel& link);
+// A residency change's price: `bytes` of pages at the switch's rate and fixed time (unscaled).
+double pages_ms(uint64_t bytes, const LinkModel& link);
+// A switch's predicted time: its pages' price scaled by the most a residency change took against it (switch_scale),
+// the session's `state_bytes` out and back at the state's own rate, and the rest of a move (relayout_ms).
+double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes = 0);
 
 }  // namespace flyx::plan

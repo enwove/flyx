@@ -862,21 +862,41 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   bool short_of_room = false;
   std::pair<Plane*, size_t> moving{};  // the page being moved
   std::string refusal;
-  const auto split = split_at(experts);
-  // A plane's pages on the device at the split: floor(hot x stride), as the load sizes it; every page where the layer
-  // keeps every expert (the load's model memory), the last expert's tail among them.
-  auto target_of = [&](const Plane& plane) {
+  // A plane's pages on the device at a split by the load's formula: floor(hot x stride), as the load sizes it; every
+  // page where the layer keeps every expert (the load's model memory), the last expert's tail among them.
+  auto formula = [&](const std::map<int, std::pair<int, int>>& split, int n, const Plane& plane) {
     const auto it = split.find(plane.weight);
-    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{experts, INT_MAX};
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, INT_MAX};
     if (hot >= all) return plane.hot.size();
     return std::min(plane.hot.size(), size_mul(size_t(std::max(hot, 0)), plane.stride) / granule_);
   };
+  // Each plane takes the formula's change between the split its pages were set to (the load's at first) and this one,
+  // from the pages it holds: a warm start's placement across layers (promote) and the exchanges since keep their
+  // difference from the formula, so the same split moves no page and a change and its way back return every plane's
+  // pages (setting each plane to the formula's count undid that placement).  Pages a change stopped part way moved
+  // (stopped_pages_) are no part of that difference, and what a plane's range cut off a target (clamped_pages_: every
+  // page at every expert, none at none) still is: the way back from the most experts restores the placement.
+  if (count_ < 0) count_ = model->opt.gpu_experts;
+  if (stopped_pages_.size() != planes_.size()) stopped_pages_.assign(planes_.size(), 0);
+  if (clamped_pages_.size() != planes_.size()) clamped_pages_.assign(planes_.size(), 0);
+  const auto split = split_at(experts), was = split_at(count_);
+  std::vector<size_t> targets(planes_.size(), 0), had(planes_.size(), 0);
+  std::vector<int64_t> wanted(planes_.size(), 0);
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    const Plane& plane = planes_[i];
+    if (plane.hot.empty()) continue;
+    had[i] = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
+    wanted[i] = int64_t(formula(split, experts, plane)) - int64_t(formula(was, count_, plane)) + int64_t(had[i]) +
+                clamped_pages_[i] - stopped_pages_[i];
+    targets[i] = size_t(std::clamp<int64_t>(wanted[i], 0, int64_t(plane.hot.size())));
+  }
   try {
     // The planes giving pages back first: their room is the device's for the ones taking pages.
     for (const bool giving : {true, false}) {
-      for (auto& plane : planes_) {
+      for (size_t i = 0; i < planes_.size(); ++i) {
+        Plane& plane = planes_[i];
         if (plane.hot.empty()) continue;  // a small plane in model memory: always resident
-        const size_t target = target_of(plane);
+        const size_t target = targets[i];
         const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
         if (target == have || (target < have) != giving) continue;
         // A page's demand: its experts' scores by the bytes of them it holds (promote's).
@@ -948,10 +968,23 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
     failed_ = true;  // a backing half moved: the placement is no longer what the tables say
     throw;
   }
+  if (refusal.empty() && !short_of_room) {
+    count_ = experts;
+    std::fill(stopped_pages_.begin(), stopped_pages_.end(), 0);
+    for (size_t i = 0; i < planes_.size(); ++i) clamped_pages_[i] = wanted[i] - int64_t(targets[i]);
+  } else {
+    for (size_t i = 0; i < planes_.size(); ++i)
+      if (!planes_[i].hot.empty())
+        stopped_pages_[i] +=
+            int64_t(std::count(planes_[i].hot.begin(), planes_[i].hot.end(), uint8_t(1))) - int64_t(had[i]);
+  }
   if (moved) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
-    select_gather();
+    // promote's rule: on a warm start the loader's gather (and hybrid) choice stands until real rows were served;
+    // the request plans' seed at load (one expert a layer down and back) re-chose it from the profile's scores before
+    // any row.
+    if (!warm_start_ || observed_rows_) select_gather();
   }
   out->pages = moved;
   out->bytes = uint64_t(moved) * granule_;

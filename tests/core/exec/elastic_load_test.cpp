@@ -5,13 +5,17 @@
 // error message mentions VRAM), Gate 4 bit-identical greedy outputs across every degraded tier, and a packed file's
 // recommended drafters tried in order for the longest context.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -105,7 +109,7 @@ bool g_residency_refuse = false;
 bool g_open_mapped = false;  // the open kept fewer experts than the model has: some mapped, the residency moves
 // The resident experts of each of four layers, as the CUDA backend places pages per plane: the open's split in each, a
 // warm start's placement (g_warm_open: one expert moved from the first layer to the second, as promote(Load) moves pages
-// across layers by the profile), and a residency change setting every layer to its count (set_resident's formula).
+// across layers by the profile), and a residency change moving every layer by the count's change (set_resident's).
 std::vector<int> g_layer_experts;
 bool g_warm_open = false;
 // The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
@@ -134,6 +138,11 @@ int g_partial_grows = 0;
 int g_remap_refusals = 0;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
+// Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
+int g_shrink_refusals = 0;
+// A residency change's driver work: it takes this much more of the wall clock, its reported time the whole call's
+// (as the CUDA backend's).  And a session's sequence made this much slower (seq_new_in).
+int g_residency_sleep_ms = 0, g_seq_sleep_ms = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
@@ -141,6 +150,10 @@ bool g_est_runtime = false;
 std::vector<int> g_est_ctx;  // with g_est_runtime: the contexts the estimates were asked at
 bool g_est_quiet = false;    // the hooks' own estimate (hook_open's): not recorded
 uint64_t g_est_session_less = 0;  // with g_est_runtime: the estimate's session this much short of the device's
+uint64_t g_est_gather_row = 0;    // with g_est_runtime: the estimate's expert gather buffers a round row (ABI 64)
+// With g_est_runtime and sessions sized by their positions (g_seq_per_ctx_bytes, g_session_bytes 0): the estimate's
+// session, the least one (its K/V in host memory).
+uint64_t g_est_session = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -200,7 +213,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->min_runtime_bytes = 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
-    out->session_bytes = g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    out->session_bytes = g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    out->gather_row_bytes = g_est_gather_row;
     out->prefill_row_bytes = g_ws_per_row;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
@@ -421,6 +435,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
 }
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  if (g_seq_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g_seq_sleep_ms));
   ++g_seq_new_calls;
   if (g_seq_failures > 0) {
     --g_seq_failures;
@@ -459,6 +474,11 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
     g_err = "set_expert_residency: the driver refused a remap (the test's)";
     return -1;
   }
+  if (g_shrink_refusals > 0 && to < now) {
+    --g_shrink_refusals;
+    g_err = "set_expert_residency: no host room for the first page (the test's)";
+    return FLYX_ERR_OOM;
+  }
   if (g_partial_grows > 0 && to > now) {
     --g_partial_grows;
     const int part = now + (to - now) / 2;
@@ -470,9 +490,17 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
-  out->ms = 1;
+  // The call's whole time, measured, as the CUDA backend reports it: a millisecond of copies (spun, so no timer's
+  // resolution stretches it) and the driver's work beside them.
+  const auto started = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1)) {
+  }
+  if (g_residency_sleep_ms > 0 && to != now) std::this_thread::sleep_for(std::chrono::milliseconds(g_residency_sleep_ms));
+  // The device as memory (g_ws_per_row): the open's weights follow the experts moved.
+  if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
+  out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   g_used_experts = uint32_t(to + 1);
-  g_layer_experts.assign(4, to);
+  for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
   g_seq_failures += std::exchange(g_fail_seqs_on_move, 0);
   return 0;
@@ -579,6 +607,8 @@ void reset_hooks() {
   g_est_runtime = false;
   g_est_ctx.clear();
   g_est_session_less = 0;
+  g_est_gather_row = 0;
+  g_est_session = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -612,6 +642,8 @@ void reset_hooks() {
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
+  g_residency_sleep_ms = g_seq_sleep_ms = 0;
+  g_shrink_refusals = 0;
   g_pass_rows.clear();
 }
 
@@ -652,7 +684,7 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
 // halved for an expert; 1,024 rows' two more cost the rounds more than their three passes save), at 4,096 tokens and
 // at 32K alike (a turn's fresh tokens, not the context, make the passes).  One open each, at the split and passes
 // priced, the same tokens as the split at the least passes.  Before: 20 experts at 256 rows both times.
-void pass_widths(const std::string& model) {
+void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   auto setup = [](int ctx) {
     reset_hooks();
     g_expert_caps = g_mapped_experts = true;
@@ -700,6 +732,24 @@ void pass_widths(const std::string& model) {
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "pass widths: the tokens of the split at the least passes (" + std::to_string(ctx) + ")");
   }
+  // Prompt lookup on (its widest round FLYX_MAX_ROWS rows): the device's session of 128 MiB holds 64 MiB of expert
+  // gather buffers, which the estimate gives a round row at a time (4 MiB) beside a session of 64 MiB.  The fit counts
+  // them for lookup's rounds: 19 experts at 512 rows in one open.  Before: the estimate's session alone, a split the
+  // open then found no room beside.
+  {
+    EngineOptions eo = setup(4096);
+    eo.speculative = true;
+    eo.lookup = true;
+    g_est_session_less = 64ull << 20;
+    g_est_gather_row = 4ull << 20;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    check(loaded && experts == 19 && rows == 512 && g_open_calls == 1,
+          "lookup's rounds: the estimate's gather buffers counted, one open (" + std::to_string(experts) +
+              " experts, " + std::to_string(rows) + " rows, opens " + std::to_string(g_open_calls) + "): " + err);
+  }
   // The estimate's session 24 MiB short of the device's (the round graphs' room, which only the plans lowered size)
   // and 16 MiB less free (the estimate's 512-row split then 16 MiB to spare): the priced 19 experts at 512 rows open,
   // the session 8 MiB short of room.  Measured on that
@@ -717,6 +767,63 @@ void pass_widths(const std::string& model) {
           "the session larger than the estimate: the fit again with it measured, the width priced kept (" +
               std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
               std::to_string(g_open_calls) + "): " + err);
+  }
+  // Passes of 64 KiB a row, the automatic 1,024 rows 48 MiB more than 256, less than an expert a layer: beside the 20
+  // experts that fit with the least session and 256-row passes, 52 or 44 MiB past them, the automatic passes fit in
+  // one, not in the other.  The session of 64 MiB fixed state and its K/V, 40 MiB a 1,024 positions, on the GPU as
+  // room allows (the estimate's: the fixed state alone).  Either way the widths are priced (price_widths, then the
+  // restore against the session's positions): both load alike, one open.  Before: in the first, 20 experts and
+  // 1,024-row passes taken unpriced, the session's positions left what they did not take.
+  {
+    int experts[2] = {}, rows[2] = {}, positions[2] = {};
+    for (const uint64_t over : {52ull << 20, 44ull << 20}) {
+      EngineOptions eo = setup(4096);
+      g_ws_per_row = 64ull << 10;
+      g_session_bytes = 0;
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 40ull << 10;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;  // the device's part of the positions reported (every position read exactly: kv_method exact)
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                    20 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row + over;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int i = over == (52ull << 20) ? 0 : 1;
+      experts[i] = int(g_used_experts) - 1;
+      rows[i] = loaded ? e.prefill_chunk() : -1;
+      positions[i] = loaded ? e.kv_layout().device_positions : -1;
+      check(loaded && g_open_calls == 1,
+            "pass widths beside the session's positions (" + std::to_string(over >> 20) + " MiB past the least): one "
+                "open (" + std::to_string(experts[i]) + " experts, " + std::to_string(rows[i]) + " rows, " +
+                std::to_string(positions[i]) + " positions, opens " + std::to_string(g_open_calls) + "): " + err);
+    }
+    check(experts[0] == experts[1] && rows[0] == rows[1] && positions[0] == positions[1],
+          "pass widths priced whether the automatic passes fit beside the split or not (" +
+              std::to_string(experts[0]) + " experts, " + std::to_string(rows[0]) + " rows, " +
+              std::to_string(positions[0]) + " positions; " + std::to_string(experts[1]) + ", " +
+              std::to_string(rows[1]) + ", " + std::to_string(positions[1]) + ")");
+  }
+  // The same where the backend moves mapped experts' residency (set_expert_residency): the 8 MiB taken back in place,
+  // an expert a layer to host memory, the session placed again on the same open: 18 experts at 512 rows, one open.
+  {
+    EngineOptions eo = setup(4096);
+    g_free_vram -= 16ull << 20;
+    g_est_session_less = 24ull << 20;
+    delegated->set_expert_residency = hook_set_residency;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated->set_expert_residency = nullptr;
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    const auto& adj = e.load_adjustments();
+    const bool told = std::any_of(adj.begin(), adj.end(), [](const LoadAdjustment& a) {
+      return a.kind == "gpu_experts" && a.detail.find("1 fewer at load, in place") != std::string::npos;
+    });
+    check(loaded && experts == 18 && rows == 512 && g_open_calls == 1 && told,
+          "the session larger than the estimate, mapped experts: taken back in place, one open (" +
+              std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+              std::to_string(g_open_calls) + ", the adjustment told " + std::to_string(int(told)) + "): " + err);
   }
 }
 
@@ -805,9 +912,10 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     return;
   }
   const flyx_seq_layout at_load = e.kv_layout();
-  const int probed = g_residency_calls;  // the load asked once whether its residency moves
+  // The load asked whether its residency moves, then timed one expert a layer down and back (a move's seed).
+  const int probed = g_residency_calls;
   check(e.plan_dynamic() && e.plan_facts(e.full_session()).experts == 3 && at_load.device_positions < 4096 &&
-            probed == 1,
+            probed == 3 && int(g_used_experts) - 1 == 3,
         "at load three experts of four on the GPU and the session's K/V partly in host memory (" +
             std::to_string(e.plan_facts(e.full_session()).experts) + " experts, " +
             std::to_string(at_load.device_positions) +
@@ -947,10 +1055,39 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
       check(false, "request plans: warm: load: " + err);
       return;
     }
+    auto layers = [] {
+      std::string t;
+      for (int l : g_layer_experts) t += (t.empty() ? "" : " ") + std::to_string(l);
+      return t;
+    };
     check(warm.plan_dynamic() && g_layer_experts == std::vector<int>{2, 4, 3, 3},
-          "a warm start's placement across layers kept through the load (" + std::to_string(g_layer_experts[0]) + " " +
-              std::to_string(g_layer_experts[1]) + " " + std::to_string(g_layer_experts[2]) + " " +
-              std::to_string(g_layer_experts[3]) + " experts in its four layers)");
+          "a warm start's placement across layers kept through the load (" + layers() + " experts in its four layers)");
+    // ... and through a move undone (its way back), and a move and the move back.
+    Session ws(&warm);
+    if (!ws.init(&err)) {
+      check(false, "request plans: warm: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate down = warm.plan_estimate(sq, ws.plan());
+    down.experts = 2;
+    down.request_ms = 1e300;
+    Engine::PlanChange wc;
+    g_fail_seqs_on_move = 1;
+    warm.plan_move(ws, down, {}, "test: warm, undone", &wc);
+    g_seq_failures = 0;
+    const std::string undone = layers();
+    warm.plan_move(ws, down, {}, "test: warm, down", &wc);
+    const std::string moved = layers();
+    Engine::PlanEstimate up = warm.plan_estimate(sq, ws.plan());
+    up.experts = 3;
+    up.request_ms = 1e300;
+    warm.plan_move(ws, up, {}, "test: warm, back", &wc);
+    check(undone == "2 4 3 3" && moved == "1 3 2 2" && layers() == "2 4 3 3",
+          "the warm placement through a move undone (" + undone + "), a move down (" + moved + ") and back (" +
+              layers() + ")");
   }
   {  // a load keeping every expert maps none (the default where the model fits): its residency never moves, so plans
      // are off, asked once at load (each move was refused after its session's state went to host memory and back)
@@ -1150,6 +1287,137 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               !(next.experts == go.experts && next.device_positions == go.device_positions &&
                 next.copies_host == go.copies_host),
           "a failed residency query: the move refused, not the plan from there again (" + qc.why + ")");
+  }
+  {  // A move's price, measured: the load's seed (one expert a layer down and back) gives the pages' rate (here a
+     // relocation's 40 ms of driver work, the call's whole time), and a residency change slower than its price raises
+     // the next ones' (the most it took).  At the copy rate alone a 104 -> 105 move was priced 7 ms and took 1.90 s.
+    setup();
+    g_residency_sleep_ms = 40;
+    Engine m;
+    if (!m.load(model, options(""), &err)) {
+      check(false, "request plans: priced: load: " + err);
+      return;
+    }
+    Session ps(&m);
+    if (!ps.init(&err)) {
+      check(false, "request plans: priced: session: " + err);
+      return;
+    }
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    Engine::PlanEstimate go = m.plan_estimate(lq, ps.plan());
+    const double seeded = go.switch_ms;
+    const int moved_experts = std::abs(go.experts - 3);
+    go.request_ms = 1e300;
+    g_residency_sleep_ms = 1200;  // the move itself ten times slower than its pages' price
+    Engine::PlanChange pc;
+    m.plan_move(ps, go, long_prompt, "test: a slow move", &pc);
+    g_residency_sleep_ms = 40;
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    const Engine::PlanEstimate back = m.plan_estimate(sq, ps.plan());
+    check(go.ok && moved_experts > 0 && seeded >= 35.0 && seeded < 40.0 * moved_experts + 200 && pc.epoch > 0 &&
+              back.switch_ms > 4 * seeded * std::max(1, std::abs(back.experts - go.experts)) / moved_experts,
+          "a move's price from the seed (" + std::to_string(int(seeded)) + " ms for " +
+              std::to_string(moved_experts) + " experts a layer), raised by a slower move (" +
+              std::to_string(int(back.switch_ms)) + " ms for " + std::to_string(std::abs(back.experts - go.experts)) +
+              " after it; " + pc.why + ")");
+  }
+  {  // A grow that stops part way (pages moved), its way back down refused before a page moved (no host room): the
+     // split was the one it left, which the pages are not at; now unknown there, the next count down lands one
+    setup();
+    g_allocator_experts = 2;  // an open finding room for two at most: a grow of two can stop half way
+    Engine pw;
+    if (!pw.load(model, options(""), &err)) {
+      check(false, "request plans: partial grow: load: " + err);
+      return;
+    }
+    Session ps(&pw);
+    if (!ps.init(&err)) {
+      check(false, "request plans: partial grow: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate more = pw.plan_estimate(sq, ps.plan());
+    const int at = pw.plan_facts(ps.plan()).experts;
+    more.experts = at + 2;
+    more.request_ms = 1e300;
+    g_partial_grows = 1;    // the way out stops at at + 1
+    g_shrink_refusals = 1;  // the way back's first call moves nothing
+    Engine::PlanChange pc;
+    pw.plan_move(ps, more, {}, "test: a grow stopped part way", &pc);
+    g_partial_grows = g_shrink_refusals = 0;
+    const int recorded = pw.plan_facts(ps.plan()).experts;
+    check(at >= 1 && at + 2 <= 4 && ps.seq() && recorded == int(g_used_experts) - 1 && recorded != at + 1,
+          "a grow stopped part way, its way back refused: the split recorded is where the pages are (" +
+              std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
+              " on the device; " + pc.why + ")");
+  }
+  {  // A move of the session's placement alone (no expert page) does not price the pages: its time (here its sequence
+     // made 150 ms slower) is a move's relayout time, not the residency's overrun.  It drove the scale to its cap of 8
+     // before (priced against the seed's fixed time, a call's overhead), every later page priced eight times over.
+    setup();
+    g_residency_sleep_ms = 40;
+    Engine lo;
+    if (!lo.load(model, options(""), &err)) {
+      check(false, "request plans: placement alone: load: " + err);
+      return;
+    }
+    Session ls(&lo);
+    if (!ls.init(&err)) {
+      check(false, "request plans: placement alone: session: " + err);
+      return;
+    }
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    const Engine::PlanEstimate pages = lo.plan_estimate(lq, ls.plan());
+    Engine::PlanEstimate placement = pages;
+    placement.experts = lo.plan_facts(ls.plan()).experts;  // the split it is at: the placement alone moves
+    placement.request_ms = 1e300;
+    g_seq_sleep_ms = 150;
+    Engine::PlanChange pc;
+    const bool moved = lo.plan_move(ls, placement, long_prompt, "test: the placement alone", &pc);
+    g_seq_sleep_ms = 0;
+    const Engine::PlanEstimate after = lo.plan_estimate(lq, ls.plan());
+    check(pages.ok && pages.experts != placement.experts && moved && pc.pages == 0 && after.experts == pages.experts &&
+              after.switch_ms < 3 * pages.switch_ms && after.switch_ms >= pages.switch_ms + 100,
+          "a move of the placement alone prices no page: the expert move's " + std::to_string(int(pages.switch_ms)) +
+              " ms before it, " + std::to_string(int(after.switch_ms)) + " ms after (its relayout time added; " +
+              pc.why + ")");
+  }
+  {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
+     // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
+     // expert a layer fewer), as a plan's way back does (it warned and went on, the split recorded one the pages were
+     // not at).
+    setup();
+    uint64_t lease = 0;
+    {
+      Engine plain;
+      if (!plain.load(model, options(""), &err)) return check(false, "request plans: seed: load: " + err);
+      lease = plain.budget().weights.bytes();
+    }
+    setup();
+    g_remap_refusals = 1;
+    Engine once;
+    if (!once.load(model, options(""), &err)) return check(false, "request plans: seed refused once: load: " + err);
+    const int recorded = once.plan_facts(once.full_session()).experts;
+    check(once.plan_dynamic() && recorded == 3 && int(g_used_experts) - 1 == 3 && once.budget().weights.bytes() == lease,
+          "the seed's way back refused once: the same count again, 3 experts recorded and on the device (" +
+              std::to_string(int(g_used_experts) - 1) + ")");
+    setup();
+    g_remap_refusals = 5;
+    Engine never;
+    if (!never.load(model, options(""), &err)) return check(false, "request plans: seed refused: load: " + err);
+    check(!never.plan_dynamic() && never.plan_dynamic_off().find("did not come back") != std::string::npos &&
+              int(g_used_experts) - 1 == 2 && never.budget().weights.bytes() + g_expert_bytes == lease,
+          "the seed's way back refused every time: plans off, the lease following the device (" +
+              std::to_string(never.budget().weights.bytes() >> 20) + " MiB, " + std::to_string(lease >> 20) +
+              " at the load's split; " + never.plan_dynamic_off() + ")");
   }
   {  // the options that give the placement keep it
     setup();
@@ -1376,7 +1644,7 @@ int main(int argc, char** argv) {
     return flyx::test::finish("elastic_load_test --plans");
   }
   if (widths_only) {
-    pass_widths(model);
+    pass_widths(model, &delegated);
     return flyx::test::finish("elastic_load_test --widths");
   }
 
@@ -3018,6 +3286,66 @@ int main(int argc, char** argv) {
                 " rows, " + std::to_string(int(g_used_layers) - 1) + " layers, opens " + std::to_string(g_open_calls) +
                 "): " + err);
     }
+    // Streamed dense layers (eight of 512 MiB), the estimate's session 64 MiB short of the device's 768 MiB (the round
+    // graphs' room) and 32 MiB to spare by it at 6 layers: the first load opens at 6, finds no room for the session,
+    // measures the 64 MiB and loads at 5 (two opens), keeping it in the strata profile cache's directory; the next load
+    // of the configuration takes it from there and opens once at 5.  A record that does not read, or a value too small,
+    // falls back to the measurement: two opens, 5 layers, never a failure.
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-session-room").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      const auto dense = [&] {
+        device(1ull << 20, 768ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) -
+                      (32ull << 20);
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, options(), &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, err};
+      };
+      const auto said = [](const char* what, const std::tuple<bool, int, int, std::string>& r) {
+        return std::string(what) + " (" + std::to_string(std::get<1>(r)) + " layers, opens " +
+               std::to_string(std::get<2>(r)) + "): " + std::get<3>(r);
+      };
+      const auto first = dense();
+      check(std::get<0>(first) && std::get<1>(first) == 5 && std::get<2>(first) == 2,
+            said("the session's room measured on the first open: 5 layers, two opens", first));
+      const auto again = dense();
+      check(std::get<0>(again) && std::get<1>(again) == 5 && std::get<2>(again) == 1,
+            said("the next load takes it from the cache: 5 layers, one open", again));
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) std::ofstream(f.path()) << "not a record";
+      const auto broken = dense();
+      check(std::get<0>(broken) && std::get<1>(broken) == 5 && std::get<2>(broken) == 2,
+            said("a record that does not read: measured again, 5 layers, two opens", broken));
+      // The record the reload wrote, its value replaced by one too small: measured again once.
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        std::ifstream in(f.path());
+        std::string key;
+        std::getline(in, key);
+        in.close();
+        std::ofstream(f.path()) << key << "\n" << (16ull << 20) << "\n";
+      }
+      const auto small = dense();
+      check(std::get<0>(small) && std::get<1>(small) == 5 && std::get<2>(small) == 2,
+            said("a cached value too small: measured again once, 5 layers, two opens", small));
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+      std::filesystem::remove_all(dir, ec);
+    }
     // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
     // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass
     // buffers a row.  The passes halve to 256 rows, the session's fixed state still short, a layer more streams, and
@@ -3071,6 +3399,53 @@ int main(int argc, char** argv) {
                 tokens(same, 300) == restored,
             "the restored passes give the tokens of the same split at its own 256-row passes: " + err);
     }
+    // The estimate sizing the session (640 MiB of fixed state, its K/V in host memory) and the passes: the fit streams a
+    // layer (7 of 8) or maps an expert a layer (7 of 8, mapped), and what the split leaves past the least session is
+    // less than a layer or an expert, here 400 or 380 MiB, the automatic 1,024-row passes 384 MiB more than 256 rows':
+    // they fit beside it in one, not in the other.  Either way the load opens at 256 rows and the restore prices wider
+    // passes against the session's positions on the GPU, so both load alike.  Before: in the first, 1,024-row passes
+    // taken unpriced and the positions the session then found room for (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of 64
+    // layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with every copy and 2,048
+    // positions on the GPU, by a few MB).
+    for (const bool experts : {false, true})
+      for (const int at : {1024, 4096}) {
+        const std::string split = experts ? "mapped experts" : "streamed layers";
+        int rows[2] = {}, positions[2] = {};
+        for (const uint64_t over : {400ull << 20, 380ull << 20}) {
+          device(512ull << 10, 0, 0);
+          g_expert_caps = g_mapped_experts = experts;
+          g_layer_caps = !experts;
+          g_expert_bytes = 512ull << 20;
+          g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;  // positions in steps of 1,024: 160 MiB
+          g_seq_fixed_bytes = 640ull << 20;
+          g_est_runtime = true;
+          g_est_session = g_seq_fixed_bytes;
+          g_strata = true;
+          // 7 layers' (experts') weights and the least session beside 256-row passes, and `over` past them.
+          g_free_vram = g_target_bytes + 7 * g_expert_bytes +
+                        plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                        256 * g_ws_per_row + over;
+          EngineOptions eo = options();
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.backend_options = "strata_from=" + std::to_string(at);
+          Engine e;
+          err.clear();
+          const bool loaded = e.load(model, eo, &err);
+          const int i = over == (400ull << 20) ? 0 : 1, kept = int(experts ? g_used_experts : g_used_layers) - 1;
+          rows[i] = loaded ? e.prefill_chunk() : -1;
+          positions[i] = loaded ? e.kv_layout().device_positions : -1;
+          check(loaded && kept == 7 && g_open_calls == 1,
+                split + ", the estimate's session (switch " + std::to_string(at) + ", " + std::to_string(over >> 20) +
+                    " MiB past the least): 7 kept, one open (" + std::to_string(kept) + ", opens " +
+                    std::to_string(g_open_calls) + ", " + std::to_string(rows[i]) + " rows, " +
+                    std::to_string(positions[i]) + " positions): " + err);
+        }
+        check(rows[0] == rows[1] && rows[0] < 1024 && positions[0] == positions[1],
+              split + ": the passes priced against the session's positions whether the automatic ones fit beside the "
+                      "split or not (switch " + std::to_string(at) + ": " + std::to_string(rows[0]) + " rows beside " +
+                  std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
+                  std::to_string(positions[1]) + ")");
+      }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
     // short, more than every expert holds: the shorter context stays, every expert with it.
