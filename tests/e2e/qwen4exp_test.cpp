@@ -1116,6 +1116,17 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
                               ")");
   check(same_bits(fresh_last, resumed_last), "... nor its last logits");
   if (backend == "cuda") {
+    // An FP8 cache of a shape the causal kernels do not take (attention=head takes none): every row through the
+    // indexed path, in any pass, the same state across the two layouts.
+    EngineOptions head = opt;
+    head.kv = FLYX_KV_FP8;
+    head.backend_options += ",attention=head";
+    Engine any_shape;
+    load_or_throw(any_shape, dir + "/qwen4_wide.gguf", head, "qwen4_wide, FP8 K/V, attention=head");
+    std::vector<float> a_last, b_last;
+    const auto a = state_of(any_shape, {64, 56}, &a_last), b = state_of(any_shape, {32, 64, 24}, &b_last);
+    check(a == b && same_bits(a_last, b_last),
+          "FP8 K/V the causal kernels do not take: a prompt's state does not depend on its passes");
     opt.backend_options += ",qsa_host=1,qsa_window=4";
     load_or_throw(hosted, dir + "/qwen4_wide.gguf", opt, "qwen4_wide, K/V in host memory");
     for (const auto& passes : std::vector<std::vector<int>>{{64, 56}, {32, 64, 24}}) {

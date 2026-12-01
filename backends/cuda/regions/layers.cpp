@@ -1049,7 +1049,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
     // positions), whatever they see.
     const int keep = a.budget / a.group;
-    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
+    // An FP8 cache whose shape the causal kernels do not take (kv_fp8_supported: Flash-Next's 12 query heads a K/V
+    // head) runs every row of its passes as a round's, whatever the pass: still the pass's kernel, never its rows'.
+    const bool causal = !kb.ks || kv_fp8_supported(opts(L), nh, nkv, hd);
+    const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS && causal;
     const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {
       index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
