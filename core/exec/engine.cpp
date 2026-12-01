@@ -2016,6 +2016,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       uint64_t at_least = 0;
       measured_shortfall = passes_kept ? measure_shortfall(attempt_tiers, session_limit)
                                        : (measure_shortfall(attempt_tiers, session_limit, &at_least), at_least);
+      // Where neither the plans nor a session could be measured (the calibration's scratch sequence ran short at the
+      // least passes too), what that sequence lacked (its bytes and the reserve past the free memory, which its
+      // refusal or its room measured): the split goes down by it at once, where the fitter's backoff took one expert,
+      // then two, four, eight (Inkling-2-Mini NVFP4 beside DSpark at --ctx 32768 on an RTX 5070 Ti: 101, 100, 98, 94,
+      // then 86, where 94 was 73 MiB short and an expert is about 110 MiB).
+      if (!measured_shortfall && scratch_short_) measured_shortfall = scratch_short_;
       to_least = !passes_kept && measured_shortfall;
       if (to_least)
         log::info("flyx: %s at %d-row prefill passes beside this split's weights, and at %d rows the load lacks %s of "

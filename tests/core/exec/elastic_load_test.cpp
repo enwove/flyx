@@ -121,6 +121,8 @@ int g_prefill_rc = 0;
 // room), every prefill failing after, as a CUDA context does.
 uint64_t g_scratch_bytes = 0, g_scratch_live = 0;
 bool g_fault_under_reserve = false, g_faulted = false;
+// And a device whose allocator refuses the scratch sequence where the free memory less its floor does not hold it.
+bool g_scratch_refuse = false;
 // A move's failures: seq_new_in refusals after the next residency change, and the bytes a residency change back up
 // leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
@@ -466,6 +468,14 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
 int32_t hook_align(flyx_bmodel* m) { return g_align > 0 ? g_align : g_backend->prefill_align(m); }
 
 int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
+  if (g_scratch_refuse && g_scratch_bytes) {
+    flyx_memory_info mi{};
+    hook_memory(nullptr, &mi);
+    if (mi.free < g_scratch_bytes + g_reserve_floor) {
+      g_err = "seq_new: out of GPU memory: " + std::to_string(g_scratch_bytes >> 20) + " MiB asked";
+      return FLYX_ERR_OOM;
+    }
+  }
   const int rc = g_backend->seq_new(m, capacity, out);
   if (rc) g_err = g_backend->last_error();
   if (!rc) g_scratch_live += g_scratch_bytes;
@@ -578,6 +588,7 @@ void reset_hooks() {
   g_ws_per_row = g_open_weights = 0;
   g_scratch_bytes = g_scratch_live = 0;
   g_fault_under_reserve = g_faulted = false;
+  g_scratch_refuse = false;
   g_ws_rows = 0;
   g_prefill_rc = 0;
   g_fail_seqs_on_move = g_seq_failures = 0;
@@ -2826,6 +2837,29 @@ int main(int argc, char** argv) {
             "once (opens " +
                 std::to_string(g_open_calls) + ", " + std::to_string(e.prefill_chunk()) + " rows, " +
                 std::to_string(int(g_used_experts) - 1) + " experts): " + err);
+    }
+    // Beside a named drafter (MTP, 300 MiB: its passes kept at 1,024 rows), the calibration's scratch sequence of 1,200
+    // MiB (and a session as large) refused at the estimate's 13 experts and again at the least passes: what it lacks
+    // (its bytes and the reserve past the free memory) takes the split down at once, to 11, the most where it leaves
+    // the reserve: two opens.  Before: the fitter's backoff, 12 (short of the reserve by 202 MiB) and then 10, an
+    // expert below the most that fit (three opens; Inkling-2-Mini NVFP4 beside DSpark at --ctx 32768: 101, 100, 98,
+    // 94, then 86 where 92 fit).
+    {
+      device(16ull << 10, 1200ull << 20, 0);
+      g_model_experts = 16;
+      g_free_vram = g_target_bytes + g_mtp_bytes + 13 * g_expert_bytes + 1024 * g_ws_per_row + (1152ull << 20);
+      g_scratch_bytes = 1200ull << 20;
+      g_scratch_refuse = true;
+      EngineOptions eo = options();
+      eo.speculative = true;
+      eo.drafter = "mtp";
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 2 && int(g_used_experts) - 1 == 11 && std::string(e.drafter()) == "mtp",
+            "a refused scratch sequence beside a named drafter: the split down by what it lacks, at once (opens " +
+                std::to_string(g_open_calls) + ", " + std::to_string(int(g_used_experts) - 1) + " experts, drafter " +
+                e.drafter() + "): " + err);
     }
     // Streamed dense layers (eight of 512 MiB, a session of 768 MiB): the ladder halves the passes to 256 rows, the
     // session still short, then streams one layer more; the room that frees widens the passes back toward their
