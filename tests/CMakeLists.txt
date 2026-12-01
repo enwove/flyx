@@ -737,9 +737,14 @@ if(TARGET flyx-cuda)
   # windows) and Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped).
   add_dependencies(runtime_estimate_test flyx-cuda)
   flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
+                     ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
                      ${ASSETS}/tiny_llama_nvfp4.flyx
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
-                     ${qwen4exp_assets}/qwen4exp_coder.gguf ${qwen4exp_assets}/qwen4exp_parent.gguf
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf+${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/dspark-tiny-q8.gguf:dspark
+                     ${qwen4exp_assets}/qwen4_plain.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
+                     ${qwen4exp_assets}/qwen4exp_parent.gguf
                      ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
   set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 

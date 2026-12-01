@@ -120,8 +120,20 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   api->close(bm);
 }
 
+bool supports_fp8_kv(const flyx_model_desc& d) {
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_ATTN) continue;
+    const auto& a = d.blocks[i].attn;
+    if (a.n_kv <= 0) continue;
+    const int gqa = a.n_heads / a.n_kv;
+    if (!(gqa == 1 || gqa == 2 || gqa == 4 || ((gqa == 6 || gqa == 8) && (a.head_dim == 128 || a.head_dim == 256))))
+      return false;
+  }
+  return true;
+}
+
 void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::string arg, bool* windowed) {
-  // MODEL@N: N resident experts a layer (the rest mapped, their pages in host memory).
+  // MODEL[+COMPANION][:DRAFTER][@EXPERTS]: N resident experts a layer (the rest mapped, their pages in host memory).
   int experts = -1;
   if (const size_t at = arg.rfind('@'); at != std::string::npos) {
     experts = std::atoi(arg.c_str() + at + 1);
@@ -129,10 +141,14 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
   }
   const size_t colon = arg.rfind(':');
   const bool drafted = colon != std::string::npos && colon > 1;  // not a Windows drive's colon
-  const std::string path = drafted ? arg.substr(0, colon) : arg, drafter = drafted ? arg.substr(colon + 1) : "none";
+  const std::string files = drafted ? arg.substr(0, colon) : arg, drafter = drafted ? arg.substr(colon + 1) : "none";
+  const size_t plus = files.find('+');
+  const std::string path = plus != std::string::npos ? files.substr(0, plus) : files;
+  const std::string companion = plus != std::string::npos ? files.substr(plus + 1) : std::string();
   ModelFile file;
   std::string err;
   if (!file.open(path, &err)) return check(false, path + ": " + err);
+  if (!companion.empty() && !file.add(companion, &err)) return check(false, companion + ": " + err);
   interfaces::ModelOptions mo;
   mo.drafter = drafter;
   mo.speculative = drafter != "none";
@@ -141,14 +157,17 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
   const auto model = interfaces::open_model(file, mo, &err);
   if (!model) return check(false, path + ": " + err);
   const std::string name = path.substr(path.find_last_of("/\\") + 1) + (drafted ? " with " + drafter : "");
+  const bool fp8_ok = supports_fp8_kv(model->desc());
   if (experts >= 0) {
     // Prompt lookup's widest round, as the load lowers it (given drafts).
     const auto lookup = model->round_program(FLYX_MAX_ROWS - 1, -1, true);
-    return one_case(api, model->desc(), name, 4096, true, 0, windowed, experts, &lookup);
+    return one_case(api, model->desc(), name, 4096, fp8_ok, 0, windowed, experts, &lookup);
   }
-  for (int ctx : {4096, 65536})
-    for (bool fp8 : {true, false}) one_case(api, model->desc(), name, ctx, fp8, 0, windowed);
-  one_case(api, model->desc(), name, 65536, true, 8192, windowed);
+  for (int ctx : {4096, 65536}) {
+    if (fp8_ok) one_case(api, model->desc(), name, ctx, true, 0, windowed);
+    one_case(api, model->desc(), name, ctx, false, 0, windowed);
+  }
+  one_case(api, model->desc(), name, 65536, fp8_ok, 8192, windowed);
 }
 
 }  // namespace
@@ -156,7 +175,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: runtime_estimate_test BACKEND MODEL[:DRAFTER][@EXPERTS]...\n");
+    std::fprintf(stderr, "usage: runtime_estimate_test BACKEND MODEL[+COMPANION][:DRAFTER][@EXPERTS]...\n");
     return 2;
   }
   EngineOptions eo;
