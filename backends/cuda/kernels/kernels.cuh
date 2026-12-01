@@ -1051,6 +1051,9 @@ struct SparseIndex {
 void indexed_attention(SparseIndex index, float* proj, float* keys, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// The raw index keys of `rows` rows of a prompt pass (no tree) and their rotated indexer queries, as indexed_attention
+// writes them, for rows that attend to every position before them.
+void index_keys(SparseIndex index, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st);
 void compact_index(float* rows, int width, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 // Attention input prep for one projection output row block:

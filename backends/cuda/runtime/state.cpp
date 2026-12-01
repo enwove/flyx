@@ -1781,7 +1781,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
-  if (m->wide_rows > FLYX_MAX_ROWS) s->P_shift = s->alloc<DevParams>(1);
+  if (m->wide_rows > FLYX_MAX_ROWS || m->need.index_group) s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;

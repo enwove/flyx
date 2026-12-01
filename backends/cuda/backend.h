@@ -829,7 +829,8 @@ struct flyx_seq {
   // slot is free again by the time the ring comes back to it.
   static constexpr int kDraftSlots = 4;
   int* drafts_host = nullptr;
-  flyx::cuda::DevParams* P_shift = nullptr;  // a wide round's strata attention 16 rows at a time (shift_params)
+  // P shifted (shift_params): a wide round's strata attention 16 rows at a time, a prompt pass's QSA rows
+  flyx::cuda::DevParams* P_shift = nullptr;
   int drafts_slot = 0;
   int test_oracle_len = 0;             // set_oracle's length: restored after a round with gen.drafts
   bool drafts_given = false;           // the last launch set the oracle length for its drafts

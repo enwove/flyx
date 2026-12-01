@@ -116,13 +116,17 @@ __global__ void score_groups(SparseIndex ix, const float* proj, const float* key
                              int stride, const DevParams* p, const TreeRows* tree) {
   extern __shared__ float sh[];
   const int width = ix.heads * ix.dim, base = p->position;
+  int seen = 0;  // the most groups a row of these scores (none where it sees no more than it keeps)
+  for (int rr = 0; rr < rows; ++rr) {
+    const int n = (base + tree_depth(tree, first + rr) + 1) / ix.group;
+    if (n > ix.keep) seen = max(seen, n);
+  }
+  if (!seen) return;  // the same for every thread
   float* qs = sh;                                                       // rows x heads x dim
   float* wb = sh + size_t(rows) * width + size_t(threadIdx.x >> 5) * ix.dim;  // this warp's exchange
   for (int i = threadIdx.x; i < rows * width; i += blockDim.x)
     qs[i] = proj[size_t(first + i / width) * (ix.heads + 1) * ix.dim + i % width];
   __syncthreads();
-  int seen = 0;  // the most groups a row of these sees
-  for (int rr = 0; rr < rows; ++rr) seen = max(seen, (base + tree_depth(tree, first + rr) + 1) / ix.group);
   const int lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   for (int g = blockIdx.x * warps + (threadIdx.x >> 5); g < seen; g += gridDim.x * warps) {
     const bool one_key = !tree_on(tree) || (g + 1) * ix.group <= base;
@@ -329,6 +333,11 @@ void indexed_attention(SparseIndex ix, float* proj, float* keys, float* scores, 
     else if (hd == 128) attend(selected_attention<128>);
     else attend(selected_attention<256>);
   }
+}
+
+void index_keys(SparseIndex ix, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st) {
+  const int threads = (ix.dim + 31) / 32 * 32;
+  write_index<<<dim3(ix.heads + 1, rows), threads, threads * sizeof(float), st>>>(ix, proj, keys, p, nullptr);
 }
 
 void compact_index(float* keys, int width, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
