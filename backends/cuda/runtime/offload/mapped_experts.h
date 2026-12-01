@@ -166,7 +166,18 @@ private:
   void save_profile(std::vector<ProfileLayer> taken);
   void select_gather();
   enum class Placement { ColdPrompt, Load, BetweenRequests };
+  // Throws PageMoveRefused where the driver refused a remap part way: the pairs exchanged by then stand, the rest keep
+  // their backing and bytes, every page mapped as the tables say (another error leaves them as they are).
   void promote(Placement mode);
+  // After a refused move: every touched page (a plane's) mapped as the tables say, with its prompt views and the CPU's
+  // reads of it; false where the driver still refuses.
+  bool remap(const std::vector<std::pair<Plane*, size_t>>& touched);
+  // The page moves of request boundaries (promote's) after the driver refused one: none at the boundaries between
+  // tries, 0, 1, 3, 7 ... of them (the next boundary, then every 2nd, 4th ...), until a move goes through.  Waiting
+  // changes no value: the placement stays as it is.  moves_due: a boundary that would move pages, whether they may.
+  bool moves_due();
+  void move_refused(const PageMoveRefused& e);
+  unsigned refused_moves_ = 0, moves_wait_ = 0;
   void rank_experts(bool all);
   std::array<DevicePieces, 2> prefill_backing_;
   std::deque<Plane> planes_;

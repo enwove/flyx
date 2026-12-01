@@ -554,23 +554,43 @@ void ExpertAddressSpace::promote(Placement mode) {
     copy_expert_pages(a.plane->memory, a.index, b.plane->memory, b.index, scratch_);
   }
   if (i) CK(cudaStreamSynchronize(nullptr));  // scratch copies complete before either backing is unmapped
-  for (size_t j = 0; j < i; ++j) {
-    auto &a = device[j], &b = host[j];
-    exchange_expert_backing(a.plane->memory, a.index, b.plane->memory, b.index);
-    a.plane->hot[a.index] = 0;
-    b.plane->hot[b.index] = 1;
-    if (hybrid_) {
-      // The page now host memory takes the CPU's reads again (a remap drops them); the one now device memory none.
-      if (a.plane->host_reads && !grant_host_reads(a.plane->memory, a.index)) a.plane->host_reads = false;
-      hybrid_->set_readable(a.plane->data, a.index, a.plane->host_reads);
-      hybrid_->set_readable(b.plane->data, b.index, false);
+  size_t exchanged = 0;
+  std::string refusal;
+  try {
+    while (exchanged < i) {
+      auto &a = device[exchanged], &b = host[exchanged];
+      exchange_expert_backing(a.plane->memory, a.index, b.plane->memory, b.index);
+      a.plane->hot[a.index] = 0;
+      b.plane->hot[b.index] = 1;
+      ++exchanged;
+      if (hybrid_) {
+        // The page now host memory takes the CPU's reads again (a remap drops them); the one now device memory none.
+        if (a.plane->host_reads && !grant_host_reads(a.plane->memory, a.index)) a.plane->host_reads = false;
+        hybrid_->set_readable(a.plane->data, a.index, a.plane->host_reads);
+        hybrid_->set_readable(b.plane->data, b.index, false);
+      }
+      // Rounds keep their original VA. Refresh the prompt aliases at the same quiescent boundary.
+      for (auto* view : a.plane->views)
+        replace_expert_view_page(view->view, a.index, view->slot->handles[view->first + a.index]);
+      for (auto* view : b.plane->views)
+        replace_expert_view_page(view->view, b.index, b.plane->memory.handles[b.index]);
     }
-    // Rounds keep their original VA. Refresh the prompt aliases at the same quiescent boundary.
-    for (auto* view : a.plane->views)
-      replace_expert_view_page(view->view, a.index, view->slot->handles[view->first + a.index]);
-    for (auto* view : b.plane->views)
-      replace_expert_view_page(view->view, b.index, b.plane->memory.handles[b.index]);
+  } catch (const PageMoveRefused& e) {
+    // The pair the driver refused and the one before it (its prompt views may be half done) mapped as the tables say;
+    // the pairs not exchanged keep their backing, so the bytes the scratch copies swapped go back too.
+    std::vector<std::pair<Plane*, size_t>> touched;
+    for (size_t k = exchanged ? exchanged - 1 : 0; k < std::min(exchanged + 1, i); ++k) {
+      touched.emplace_back(device[k].plane, device[k].index);
+      touched.emplace_back(host[k].plane, host[k].index);
+    }
+    if (!remap(touched))
+      throw std::runtime_error(std::string("mapped expert pages: ") + e.what() + ", and mapping them back failed");
+    for (size_t k = exchanged; k < i; ++k)
+      copy_expert_pages(device[k].plane->memory, device[k].index, host[k].plane->memory, host[k].index, scratch_);
+    CK(cudaStreamSynchronize(nullptr));
+    refusal = e.what();
   }
+  i = exchanged;
   if (i) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
@@ -582,6 +602,35 @@ void ExpertAddressSpace::promote(Placement mode) {
     std::fprintf(stderr, "flyx-cuda: redistributed %zu expert pages %s in %.1f ms\n", i,
                  mode == Placement::BetweenRequests ? "between requests" : "at quiescence",
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+  if (!refusal.empty()) throw PageMoveRefused(refusal);
+}
+
+bool ExpertAddressSpace::remap(const std::vector<std::pair<Plane*, size_t>>& touched) {
+  for (const auto& [plane, pg] : touched) {
+    if (!remap_expert_page(plane->memory, pg, plane->memory.handles[pg])) return false;
+    for (auto* view : plane->views)  // a host page reads through the prompt slot, a device page itself
+      if (!remap_expert_page(view->view, pg,
+                             plane->hot[pg] ? plane->memory.handles[pg] : view->slot->handles[view->first + pg]))
+        return false;
+    if (hybrid_) {
+      if (!plane->hot[pg] && plane->host_reads && !grant_host_reads(plane->memory, pg)) plane->host_reads = false;
+      hybrid_->set_readable(plane->data, pg, !plane->hot[pg] && plane->host_reads);
+    }
+  }
+  return true;
+}
+
+bool ExpertAddressSpace::moves_due() {
+  if (!moves_wait_) return true;
+  --moves_wait_;
+  return false;
+}
+
+void ExpertAddressSpace::move_refused(const PageMoveRefused& e) {
+  ++refused_moves_;
+  moves_wait_ = (1u << std::min(refused_moves_ - 1, 10u)) - 1;
+  std::fprintf(stderr, "flyx-cuda: expert pages stay where they were (%s); the next try after %u more request "
+               "boundaries\n", e.what(), moves_wait_);
 }
 
 std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
@@ -640,6 +689,8 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   } quiet(this, hybrid_.get());
   uint32_t moved = 0;
   bool short_of_room = false;
+  std::pair<Plane*, size_t> moving{};  // the page being moved
+  std::string refusal;
   const auto split = split_at(experts);
   // A plane's pages on the device at the split: floor(hot x stride), as the load sizes it; every page where the layer
   // keeps every expert (the load's model memory), the last expert's tail among them.
@@ -686,8 +737,10 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         const size_t n = shrink ? have - target : target - have;
         for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
           const size_t pg = pages_by[k].second;
+          moving = {&plane, pg};
           relocate_expert_page(plane.memory, pg, !shrink);
           plane.hot[pg] = shrink ? 0 : 1;
+          ++moved;
           if (shrink) {
             model->bytes -= std::min(model->bytes, granule_);
             model->pinned_bytes = size_add(model->pinned_bytes, granule_);
@@ -705,7 +758,6 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
           for (auto* view : plane.views)
             replace_expert_view_page(view->view, pg,
                                      shrink ? view->slot->handles[view->first + pg] : plane.memory.handles[pg]);
-          ++moved;
         }
       }
     }
@@ -713,6 +765,14 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
     short_of_room = true;  // refused before a page moved (relocate_expert_page's room check): the pages so far stand
   } catch (const OutOfHostMemory&) {
     short_of_room = true;  // a host page refused, before its page moved: the same
+  } catch (const PageMoveRefused& e) {
+    // The page the driver refused mapped as the tables say (its old backing, or the new one with its views half done);
+    // the pages moved before it stand.
+    if (!remap({moving})) {
+      failed_ = true;
+      throw std::runtime_error(std::string("mapped expert pages: ") + e.what() + ", and mapping it back failed");
+    }
+    refusal = e.what();
   } catch (...) {
     failed_ = true;  // a backing half moved: the placement is no longer what the tables say
     throw;
@@ -728,7 +788,11 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: %u expert pages moved for %d resident experts a layer in %.1f ms\n", moved,
                  experts, out->ms);
-  return short_of_room ? FLYX_ERR_OOM : 0;
+  if (!refusal.empty()) return fail("expert residency: " + refusal + "; the pages moved before it stand");
+  if (short_of_room)
+    return fail_oom("expert residency: the device or the host short of room for a page; the " + std::to_string(moved) +
+                    " pages moved before it stand");
+  return 0;
 }
 
 std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
@@ -746,7 +810,7 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream) {
   // with a second session resident against 86.0 placed, the --sessions 1 rate).  The others are idle: what they still
   // have queued drains first, and their later submissions wait on pages_mu_, as a request starting now waits on mutex_.
   const bool sole = sessions_ == 1 || requests_ == 1;
-  if (!scratch_ || !sole || (warm_start_ && !user_started_)) return;
+  if (failed_ || !scratch_ || !sole || (warm_start_ && !user_started_)) return;  // failed_: its tables no longer hold
   if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
   else CK(cudaDeviceSynchronize());
   try {
@@ -758,9 +822,16 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream) {
     if (warm_start_ && sessions_ > 1)
       for (auto& [_, h] : histograms_) held.emplace_back(&h.gather, h.gather.load());
     observe();
-    if (pending_) promote(Placement::ColdPrompt);
+    if (pending_ && moves_due()) {
+      try {
+        promote(Placement::ColdPrompt);
+        pending_ = false;
+        refused_moves_ = 0;
+      } catch (const PageMoveRefused& e) {
+        move_refused(e);  // pending_ stays: a later boundary tries again
+      }
+    }
     for (auto [gather, value] : held) gather->store(value);
-    pending_ = false;
   } catch (...) {
     failed_ = true;
     throw;
@@ -771,14 +842,17 @@ void ExpertAddressSpace::open() {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   if (failed_) throw std::runtime_error("mapped expert placement failed");
-  if (!sessions_ && pending_ && scratch_) {
+  if (!sessions_ && pending_ && scratch_ && moves_due()) {
     try {
       promote(Placement::ColdPrompt);
+      pending_ = false;
+      refused_moves_ = 0;
+    } catch (const PageMoveRefused& e) {
+      move_refused(e);  // pending_ stays: a later boundary tries again
     } catch (...) {
       failed_ = true;
       throw;
     }
-    pending_ = false;
   }
   ++sessions_;
 }
@@ -839,8 +913,13 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
         CK(cudaDeviceSynchronize());
         pending_ = false;
         observe(true);
-        if (pending_) {
-          promote(Placement::BetweenRequests);
+        if (pending_ && moves_due()) {
+          try {
+            promote(Placement::BetweenRequests);
+            refused_moves_ = 0;
+          } catch (const PageMoveRefused& e) {
+            move_refused(e);
+          }
           if (!profile_.empty()) taken = profile_layers();
           if (verbose_)
             std::fprintf(stderr, "flyx-cuda: between-request expert maintenance %.1f ms\n",
@@ -901,7 +980,12 @@ void ExpertAddressSpace::load_profile() {
   }
   warm_start_ = true;
   CK(cudaDeviceSynchronize());
-  promote(Placement::Load);
+  try {
+    promote(Placement::Load);
+  } catch (const PageMoveRefused& e) {
+    move_refused(e);  // the profile's placement in part: the pages that moved stand, request boundaries move more
+    pending_ = true;
+  }
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: loaded %s decode expert profile (%llu local routed slots)\n",
                  has_prior_ ? (local_slots ? "blended" : "default") : "local",

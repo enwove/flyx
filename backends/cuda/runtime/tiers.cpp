@@ -300,30 +300,87 @@ void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePie
   }, /*device_only=*/false);
 }
 
-void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle) {
-  const Vmm& v = vmm();
-  const CUdeviceptr address = view.va + page * v.gran;
-  check(v.unmap(address, v.gran), "unmapping prompt expert page");
-  check(v.map(address, v.gran, 0, handle, 0), "remapping prompt expert page");
+namespace {
+
+// vmm_fault_for_test: page moves' driver calls numbered from 1 once armed; those in [first, first + count) fail.
+std::atomic<int> g_fault_call{0}, g_fault_first{0}, g_fault_count{0}, g_fault_result{0};
+
+CUresult injected() {
+  const int count = g_fault_count.load(std::memory_order_relaxed);
+  if (!count) return CUDA_SUCCESS;
+  const int call = g_fault_call.fetch_add(1, std::memory_order_relaxed) + 1;
+  const int first = g_fault_first.load(std::memory_order_relaxed);
+  return call >= first && call < first + count ? CUresult(g_fault_result.load(std::memory_order_relaxed))
+                                               : CUDA_SUCCESS;
+}
+
+// A page move's driver calls on one granule at `at`, each where no fault is injected.
+CUresult move_unmap(const Vmm& v, CUdeviceptr at) {
+  const CUresult r = injected();
+  return r != CUDA_SUCCESS ? r : v.unmap(at, v.gran);
+}
+
+CUresult move_map(const Vmm& v, CUdeviceptr at, CUmemGenericAllocationHandle h) {
+  const CUresult r = injected();
+  return r != CUDA_SUCCESS ? r : v.map(at, v.gran, 0, h, 0);
+}
+
+CUresult move_access(const Vmm& v, CUdeviceptr at) {
+  if (const CUresult r = injected(); r != CUDA_SUCCESS) return r;
   CUmemAccessDesc access{};
   access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  check(v.set_access(address, v.gran, &access, 1), "granting access to prompt expert page");
+  return v.set_access(at, v.gran, &access, 1);
+}
+
+[[noreturn]] void refused(const char* what, CUresult r) {
+  throw PageMoveRefused(std::string("the driver refused ") + what + " (" + std::to_string(int(r)) + ")");
+}
+
+}  // namespace
+
+void vmm_fault_for_test(int first, int count, int result) {
+  g_fault_count.store(0, std::memory_order_relaxed);
+  g_fault_call.store(0, std::memory_order_relaxed);
+  g_fault_first.store(first, std::memory_order_relaxed);
+  g_fault_result.store(result, std::memory_order_relaxed);
+  g_fault_count.store(std::max(count, 0), std::memory_order_relaxed);
+}
+
+bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long handle) noexcept {
+  const Vmm& v = vmm();
+  const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
+  CUmemAccessDesc access{};
+  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    v.unmap(at, v.gran);  // what is there, if anything (a refused move may have left it mapped, or not)
+    if (v.map(at, v.gran, 0, CUmemGenericAllocationHandle(handle), 0) != CUDA_SUCCESS) continue;
+    if (v.set_access(at, v.gran, &access, 1) == CUDA_SUCCESS) return true;
+  }
+  return false;
+}
+
+void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle) {
+  const Vmm& v = vmm();
+  const CUdeviceptr address = view.va + page * v.gran;
+  if (const CUresult r = move_unmap(v, address)) refused("unmapping a prompt expert page", r);
+  if (const CUresult r = move_map(v, address, CUmemGenericAllocationHandle(handle)))
+    refused("remapping a prompt expert page", r);
+  if (const CUresult r = move_access(v, address)) refused("access to a prompt expert page", r);
 }
 
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi) {
   const Vmm& v = vmm();
   const auto av = CUdeviceptr(a.va + ai * v.gran), bv = CUdeviceptr(b.va + bi * v.gran);
-  check(v.unmap(av, v.gran), "unmapping resident expert page");
-  check(v.unmap(bv, v.gran), "unmapping host expert page");
-  std::swap(a.handles[ai], b.handles[bi]);
-  check(v.map(av, v.gran, 0, a.handles[ai], 0), "remapping host expert page");
-  check(v.map(bv, v.gran, 0, b.handles[bi], 0), "remapping resident expert page");
-  CUmemAccessDesc access{};
-  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  check(v.set_access(av, v.gran, &access, 1), "granting access to host expert page");
-  check(v.set_access(bv, v.gran, &access, 1), "granting access to resident expert page");
+  const auto ah = CUmemGenericAllocationHandle(a.handles[ai]), bh = CUmemGenericAllocationHandle(b.handles[bi]);
+  if (const CUresult r = move_unmap(v, av)) refused("unmapping a resident expert page", r);
+  if (const CUresult r = move_unmap(v, bv)) refused("unmapping a host expert page", r);
+  if (const CUresult r = move_map(v, av, bh)) refused("remapping a host expert page", r);
+  if (const CUresult r = move_map(v, bv, ah)) refused("remapping a resident expert page", r);
+  if (const CUresult r = move_access(v, av)) refused("access to a host expert page", r);
+  if (const CUresult r = move_access(v, bv)) refused("access to a resident expert page", r);
+  std::swap(a.handles[ai], b.handles[bi]);  // the tables follow only a whole exchange
 }
 
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
@@ -336,30 +393,39 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
   if (to_device) device_room(v.gran, floor_of(v));
   CUmemGenericAllocationHandle fresh{};
   expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
-  CUmemAccessDesc access{};
-  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  // The new piece goes back on any refusal below; the old one only once the page's address holds the new.
+  struct Fresh {
+    const Vmm& v;
+    CUmemGenericAllocationHandle h;
+    ~Fresh() {
+      if (h) v.release(h);
+    }
+  } owned{v, fresh};
   // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
   CUdeviceptr tmp = 0;
-  if (v.reserve(&tmp, v.gran, v.gran, 0, 0) != CUDA_SUCCESS || v.map(tmp, v.gran, 0, fresh, 0) != CUDA_SUCCESS) {
-    if (tmp) v.address_free(tmp, v.gran);
-    v.release(fresh);
-    throw std::runtime_error("mapping a relocated expert page");
-  }
-  check(v.set_access(tmp, v.gran, &access, 1), "granting access to a relocated expert page");
+  if (const CUresult r = v.reserve(&tmp, v.gran, v.gran, 0, 0)) refused("an address for a relocated expert page", r);
+  struct Staging {
+    const Vmm& v;
+    CUdeviceptr at;
+    bool mapped = false;
+    ~Staging() {
+      if (mapped) v.unmap(at, v.gran);
+      v.address_free(at, v.gran);
+    }
+  } staging{v, tmp};
+  if (const CUresult r = move_map(v, tmp, fresh)) refused("mapping a relocated expert page", r);
+  staging.mapped = true;
+  if (const CUresult r = move_access(v, tmp)) refused("access to a relocated expert page", r);
   copy_page_bytes(reinterpret_cast<void*>(tmp), reinterpret_cast<const void*>(at), v.gran, nullptr);
   const cudaError_t copied = cudaStreamSynchronize(nullptr);
-  v.unmap(tmp, v.gran);
-  v.address_free(tmp, v.gran);
-  if (copied != cudaSuccess) {
-    v.release(fresh);
+  if (copied != cudaSuccess)
     throw std::runtime_error(std::string("copying a relocated expert page: ") + cudaGetErrorString(copied));
-  }
-  check(v.unmap(at, v.gran), "unmapping an expert page to relocate");
+  if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
+  if (const CUresult r = move_map(v, at, fresh)) refused("remapping a relocated expert page", r);
+  if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
   v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
   pieces.handles[page] = fresh;
-  check(v.map(at, v.gran, 0, fresh, 0), "remapping a relocated expert page");
-  check(v.set_access(at, v.gran, &access, 1), "granting access to a relocated expert page");
+  owned.h = 0;
 }
 
 bool grant_host_reads(const DevicePieces& pieces, size_t page) {

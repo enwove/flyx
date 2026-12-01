@@ -188,6 +188,9 @@ struct BackendOptions {
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   std::string expert_hybrid_cache = "auto";  // the hybrid's measured take tables between loads: auto, 0 or a folder
+  // vmm_faults=FIRST[:COUNT] (testing): after the load, page moves' driver calls FIRST to FIRST + COUNT - 1 refused
+  // (vmm_fault_for_test); 0: none.
+  int vmm_fault_first = 0, vmm_fault_count = 0;
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;
@@ -566,14 +569,27 @@ void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+// The page moves below remap expert pages at quiescence.  Where the driver refuses one of their remaps they throw
+// PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
+// puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
 void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
+// The two pages' backings swapped (their handles, once both are mapped again).
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
 // The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
 // location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
 // at quiescence (no round reads the page).
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
+// first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
+// refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
+bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long handle) noexcept;
+// Testing (the moves above, as WDDM refuses a remap now and then): the driver calls of page moves, and those making the
+// host pages of expert_pages, numbered from 1 once armed, calls `first` to `first + count - 1` fail with `result` (a
+// CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test, or the backend option vmm_faults
+// (after its load, until the model closes), arms it.
+void vmm_fault_for_test(int first, int count, int result);
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.

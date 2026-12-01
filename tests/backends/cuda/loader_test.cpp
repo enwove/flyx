@@ -248,6 +248,77 @@ void pieces_and_alias() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
 }
 
+// A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
+// relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
+// the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
+// unrefused, goes through.
+void page_move_faults() {
+  const size_t gran = vmm_granularity();
+  DevicePieces first, second;  // page 0 device memory, page 1 host memory
+  auto* a = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &first));
+  auto* b = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &second));
+  if (!a || !b) {
+    std::printf("  skip page move faults: the driver maps no expert pages\n");
+    return;
+  }
+  std::vector<uint8_t> bytes(gran);
+  auto fill = [&](uint8_t* p, int v) {
+    CK(cudaMemset(p, v, gran));
+    CK(cudaDeviceSynchronize());
+  };
+  auto reads = [&](const uint8_t* p, int v) {
+    CK(cudaMemcpy(bytes.data(), p, gran, cudaMemcpyDeviceToHost));
+    return std::all_of(bytes.begin(), bytes.end(), [&](uint8_t x) { return x == v; });
+  };
+  auto refused = [](auto&& move) {
+    try {
+      move();
+    } catch (const PageMoveRefused&) {
+      vmm_fault_for_test(0, 0, 0);
+      return true;
+    }
+    vmm_fault_for_test(0, 0, 0);
+    return false;
+  };
+  constexpr int kRefusal = CUDA_ERROR_OUT_OF_MEMORY;
+  fill(a, 0x45);
+  fill(b, 0x11);
+  fill(b + gran, 0x98);
+  for (int call = 1; call <= 6; ++call) {  // two unmaps, two maps, two grants
+    const auto device = first.handles[0], host = second.handles[1];
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { exchange_expert_backing(first, 0, second, 1); }) && first.handles[0] == device &&
+                second.handles[1] == host,
+            "a refused exchange keeps both handles");
+    require(remap_expert_page(first, 0, device) && remap_expert_page(second, 1, host) && reads(a, 0x45) &&
+                reads(b + gran, 0x98),
+            "the pages of a refused exchange mapped back read their bytes");
+  }
+  exchange_expert_backing(first, 0, second, 1);
+  require(reads(a, 0x98) && reads(b + gran, 0x45), "the exchange, unrefused, swaps the backings");
+  fill(a + gran, 0x33);
+  for (int call = 1; call <= 5; ++call) {  // the staging address's map and grant, the page's unmap, map and grant
+    const auto host = first.handles[1];
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { relocate_expert_page(first, 1, true); }) && first.handles[1] == host,
+            "a refused relocation keeps the page's handle");
+    require(remap_expert_page(first, 1, host) && reads(a + gran, 0x33), "a refused relocation's page mapped back");
+  }
+  const auto host = first.handles[1];
+  relocate_expert_page(first, 1, true);
+  require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
+  DevicePieces view;
+  auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
+  require(v != nullptr, "a view of the pages");
+  for (int call = 1; call <= 3; ++call) {  // the view page's unmap, map and grant
+    vmm_fault_for_test(call, 1, kRefusal);
+    require(refused([&] { replace_expert_view_page(view, 0, second.handles[0]); }), "a refused view page");
+    require(remap_expert_page(view, 0, first.handles[0]) && reads(v, 0x98), "a refused view page mapped back");
+  }
+  replace_expert_view_page(view, 0, second.handles[0]);
+  require(reads(v, 0x11) && reads(v + gran, 0x33), "the view page, unrefused, reads its new backing");
+}
+
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
 // for the process, and from then on every call that touches the device answers FLYX_ERR_DEVICE naming the first
 // error, memory() among them; an error the context does not keep (a refused allocation) does neither.  The context
@@ -1434,6 +1505,7 @@ int main(int argc, char** argv) {
     oom_paths();
     memory_figures();
     pieces_and_alias();
+    page_move_faults();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

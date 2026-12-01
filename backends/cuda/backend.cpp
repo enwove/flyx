@@ -327,6 +327,22 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_profile != def.expert_profile ? "expert_profile=" + o.expert_profile : "";
        }},
+      {"vmm_faults",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         const size_t colon = val.find(':');
+         int first = 0, count = 1;
+         if (!parse_whole_val(key, val.substr(0, colon), &first, err) ||
+             (colon != std::string::npos && !parse_whole_val(key, val.substr(colon + 1), &count, err)))
+           return *err = key + " takes FIRST or FIRST:COUNT (whole numbers), not \"" + val + "\"", false;
+         o->vmm_fault_first = first;
+         o->vmm_fault_count = first > 0 ? count : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.vmm_fault_count != def.vmm_fault_count
+                    ? "vmm_faults=" + std::to_string(o.vmm_fault_first) + ":" + std::to_string(o.vmm_fault_count)
+                    : "";
+       }},
       {"expert_hybrid_cache",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -1045,12 +1061,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                  t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);
   }
+  // Testing (vmm_faults): page moves after the load refused, as WDDM refuses a remap now and then.
+  if (m->opt.vmm_fault_count) vmm_fault_for_test(m->opt.vmm_fault_first, m->opt.vmm_fault_count, 2 /* OUT_OF_MEMORY */);
   *out = m.release();
   return 0;
 }
 
 void close_model(flyx_bmodel* m) {
   if (!m) return;
+  if (m->opt.vmm_fault_count) vmm_fault_for_test(0, 0, 0);  // vmm_faults: this model's, not the next load's
   const auto& batch = m->batch;
   if (batch && m->verbose && batch->launched)
     std::fprintf(stderr,
