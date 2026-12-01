@@ -142,7 +142,8 @@ private:
   std::vector<ExpertGroup> split_;
   // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
   // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the
-  // formula's change applies from there.
+  // formula's change applies from there.  At the ends of the range a split's device bytes are then not split_at's
+  // exactly; the engine's ledger follows the bytes memory() reports, not the estimate.
   int count_ = -1;
   std::vector<int64_t> stopped_pages_, clamped_pages_;
   struct Histogram {
