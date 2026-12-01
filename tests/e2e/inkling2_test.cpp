@@ -1720,7 +1720,7 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
-// set_expert_residency (ABI 61): the mapped path's resident experts change at quiescence, pages moving between the
+// set_expert_residency (ABI 62): the mapped path's resident experts change at quiescence, pages moving between the
 // device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
 // resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
 // greedy tokens each time are full residency's, and memory() reports the device bytes moved.  While a request is open

@@ -521,8 +521,10 @@ constexpr ArchEntry kArchitectures[] = {
 // under its own name (GgufMeta's prefix is the file's architecture).  Qwen4 (Qwen/Qwen4-35B-A3B-1118) is
 // Qwen3.8-Flash-Next's network, served as qwen4_exp until transformers names it (sgl-project/sglang#54234).  llama.cpp
 // names a dense release qwen<N> and its sparse MoE qwen<N>moe (qwen3, qwen3moe, qwen35, qwen35moe), but its hybrid MoE
-// families without the suffix (qwen3next, qwen4exp), so the 35B-A3B may come as either.  A file of another network
-// under one of these names (a dense Qwen4) fails as the entry's model does on a key or tensor it lacks (expert_count).
+// families without the suffix (qwen3next, qwen4exp), so the 35B-A3B may come as either.  The dense Qwen4 releases
+// (4B, 27B) are the same network with a dense FFN for the routed experts, which qwen4exp's model reads from a file
+// without expert_count; the names other converters may give them (qwen4dense, and with Transformers' underscore) open
+// as it too.
 struct ArchAlias {
   const char* name;
   const char* canonical;  // an entry's name
@@ -530,6 +532,9 @@ struct ArchAlias {
 constexpr ArchAlias kArchAliases[] = {
     {"qwen4", "qwen4exp"},
     {"qwen4moe", "qwen4exp"},
+    {"qwen4_moe", "qwen4exp"},
+    {"qwen4dense", "qwen4exp"},
+    {"qwen4_dense", "qwen4exp"},
 };
 
 const ArchEntry* find_architecture(std::string_view name) {

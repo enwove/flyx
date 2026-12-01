@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 61u
+#define FLYX_BACKEND_ABI_VERSION 62u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -414,12 +414,15 @@ typedef struct {
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
 } flyx_gdn_block;
 
-/* x += down(silu(gate(h)) * up(h)), h = norm(x). */
+/* x += down(silu(gate(h)) * up(h)), h = norm(x).  ABI 61: with body_only the input is already mixed (a body inside
+ * hyper-connections, as an attention, gated delta net or MoE block's), so h = x, norm is none (w -1) and the block
+ * writes its projection, x = down(silu(gate(x)) * up(x)), with no residual add. */
 typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
   flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's */
+  int32_t body_only;                   /* ABI 61 */
 } flyx_mlp_block;
 
 /* logits = w(norm(x)), optional softcapping (cap * tanh(logit / cap) when softcap > 0, ABI 45),
@@ -1077,7 +1080,7 @@ typedef struct {
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   uint64_t ple_hot_bytes, ple_host_room;
-  /* ABI 61: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
+  /* ABI 62: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
   uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
 } flyx_open_options;
@@ -1097,17 +1100,17 @@ typedef struct {
   uint64_t window_kv_bytes_per_position;
   int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
   int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
-  /* ABI 61: supported placement axes and additional host storage required for the requested split (a PLE table the
+  /* ABI 62: supported placement axes and additional host storage required for the requested split (a PLE table the
    * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
    * cannot offload weights. */
   int32_t experts_per_layer, dense_layers;
   uint64_t offload_pinned_bytes, offload_pageable_bytes;
-  /* ABI 61: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
+  /* ABI 62: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
    * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
   int32_t cpu_experts;
 } flyx_load_estimate;
 
-/* ABI 61: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
+/* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
  * pages whose backing moved, and the milliseconds it took (copies, remaps and the residency's publication). */
 typedef struct {
   uint64_t bytes;
@@ -1435,10 +1438,10 @@ typedef struct flyx_backend_api {
    * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
   int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                                flyx_strata_report* out);
-  /* ABI 61: optional request lifetime notification. A successful begin is paired with an end after the
+  /* ABI 62: optional request lifetime notification. A successful begin is paired with an end after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
-  /* ABI 61: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
+  /* ABI 62: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
    * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with
    * their addresses kept, the coldest leaving and the hottest coming first, and memory() reports the device bytes
    * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary); 2 (refused,
