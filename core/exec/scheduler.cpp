@@ -228,10 +228,35 @@ bool Scheduler::load(std::string* err) {
   ctx_ = engine_->options().max_ctx;
   load_s_ = (os::now_ms() - t0) / 1000;
   last_active_ = os::now_ms();
-  publish_model();
+  publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
+  reserve_session();
   if (opt_.verbose || thread_.joinable())
     log::info("flyx: model loaded in %.2f s", (os::now_ms() - t0) / 1000);
   return true;
+}
+
+// One session made with the load, in the plan's layout (the room the load counted for sessions holds it): a program
+// that takes the GPU's memory after the load would otherwise leave no request any session.  The tier a short request
+// gets (request_capacity: a prompt and a reply of a token), so a long context's host K/V is not pinned until a request
+// needs it; the load's whole session where a session is never anything else (one session; plan_for_capacity with a
+// drafter).  A request that needs more grows it (PrefixCache::acquire).
+void Scheduler::reserve_session() {
+  GenerateRequest shortest;
+  shortest.prompt = {0};
+  shortest.max_new_tokens = 1;
+  const plan::SessionPlan plan = max_sessions_ == 1 ? engine_->full_session()
+                                                    : engine_->plan_for_capacity(request_capacity(*engine_, shortest));
+  const double t0 = os::now_ms();
+  std::string err;
+  const Session* s = prefix_cache_->reserve(plan, &err);
+  if (!s) {
+    log::warn("flyx: no session reserved at load (%s): the first request makes its own", err.c_str());
+    return;
+  }
+  log::info("flyx: a session reserved at load for the first request: %d tokens, %s of GPU memory and %s of host "
+            "memory (%.0f ms); a request needing more grows it",
+            s->capacity(), gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0);
+  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), session_slots(*prefix_cache_));
 }
 
 void Scheduler::publish_model() {

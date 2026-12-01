@@ -203,11 +203,16 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     }
   };
   auto release = [&](auto victim) {
+    if (victim->id == reserved_) reserved_ = 0;
     slots_.erase(victim);
     cache_room(0, restore());
   };
   const std::string& key = choice->key;
   auto give = [&](Slot& slot) {
+    if (slot.id == reserved_) {
+      reserved_ = 0;
+      choice->reason = "session " + std::to_string(slot.id) + " (reserved at load)";
+    }
     if (!key.empty() && choice->keyed == Choice::Keyed::kNone)
       choice->keyed = slot.owner == key ? Choice::Keyed::kOwn : Choice::Keyed::kOther;
     slot.owner = key;
@@ -230,9 +235,16 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   };
   // A session left without a sequence (a request plan's move gave its state up: Session::abandon) holds nothing and
   // serves nothing: its slot goes, and its conversation is placed again as a new one.
-  for (auto it = slots_.begin(); it != slots_.end();)
-    it = !it->s->seq() && !it->s->in_use() ? slots_.erase(it) : std::next(it);
-  const int previous = choice->id;
+  for (auto it = slots_.begin(); it != slots_.end();) {
+    if (!it->s->seq() && !it->s->in_use()) {
+      if (it->id == reserved_) reserved_ = 0;
+      it = slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  // A new conversation (no history of its own) takes the session reserved at load as a conversation takes its own.
+  const int previous = choice->id ? choice->id : reserved_;
   auto preferred = by_id(previous);
   if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
 
@@ -312,6 +324,21 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   }
 }
 
+Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
+  if (!slots_.empty()) return *err = "sessions already made", nullptr;
+  cache_room(plan.size.host);
+  auto session = std::make_unique<Session>(e_);
+  if (!session->init(plan, err)) {
+    cache_room(0);
+    return nullptr;
+  }
+  session->set_store(store_);
+  // Its use is a number no request's resume_assignment holds (history() matches those), the oldest of the slots.
+  slots_.push_back({std::move(session), ++clock_, next_id_++, {}});
+  reserved_ = slots_.back().id;
+  return slots_.back().s.get();
+}
+
 void PrefixCache::clear() {
   for (auto& slot : slots_) {
     if (store_ && store_->keeps() && !slot.s->in_use() && slot.s->resident_tokens()) {
@@ -320,6 +347,7 @@ void PrefixCache::clear() {
     }
   }
   slots_.clear();
+  reserved_ = 0;
   cache_room(0);
 }
 

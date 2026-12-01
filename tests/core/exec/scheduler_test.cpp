@@ -465,8 +465,13 @@ void check_session_budget(const char* model, EngineOptions eo) {
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, err);
     const auto& b = sched.engine()->budget();
+    // The load's own count of full-context sessions (published before the session reserved at load takes its lease).
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
     check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
-              std::min(sched.max_sessions(), sched.engine()->sessions_that_fit()) == sessions &&
+              t.model.full_context_sessions == sessions &&
               std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
               b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
           why);
@@ -658,11 +663,18 @@ void check_no_room(const char* model, EngineOptions eo, flyx_backend_api mock) {
   ResourceLedger& ledger = sched.engine()->ledger();
   std::string why;
   Lease taken = ledger.reserve("test", "the room taken", ledger.available(), &why);
+  // The room taken after the load (another program's, on a desktop): a short request still runs, in the session the
+  // load reserved for the first request (before, every request was refused until the room came back).
+  auto reserved = job(96, 2);
+  reserved->wait();
+  check(taken && reserved->done && finished_as(sched, "96").record.session == 1,
+        "the room taken after the load: the first request runs in the session reserved at load " + reserved->error);
+  // One that needs a larger session than any it could free: refused at once.
   const double asked = os::now_ms();
-  auto none = job(97, 2);
+  auto none = job(97, 32768);
   none->wait();
   const double took = os::now_ms() - asked;
-  check(taken && !none->done && none->unavailable && took < options.queue_timeout_ms / 4.0 &&
+  check(!none->done && none->unavailable && took < options.queue_timeout_ms / 4.0 &&
             none->error.find("no running request would free any") != std::string::npos,
         "no room while nothing runs: refused at once (" + std::to_string(int(took)) + " ms: " + none->error + ")");
   taken.release();
@@ -1569,6 +1581,15 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1300));
       const bool stayed_loaded = sched_idle.is_loaded();
       const bool reloaded_plans = sched_idle.plan_state(&plans);
+      // The unload freed the session reserved at load; the reload reserved one again (the refused request, turned away
+      // before it took a session, left it unused).
+      TelemetrySnapshot reload_state;
+      flyx_device_stats reload_device{};
+      bool reload_ok = false;
+      sched_idle.telemetry(&reload_state, &reload_device, &reload_ok);
+      check(reload_state.sessions.size() == 1 && reload_state.sessions[0].tokens == 0,
+            "a keep-alive reload reserves its session again (" + std::to_string(reload_state.sessions.size()) +
+                " sessions)");
       polling = false;
       poller.join();
       check(unloaded && !r->done && !r->error.empty() && reloaded && stayed_loaded,
@@ -1595,7 +1616,8 @@ int main(int argc, char** argv) {
     flyx_device_stats device{};
     bool device_ok = false;
     second.telemetry(&t, &device, &device_ok);
-    check(t.loaded && t.sessions.empty(), "the scheduler before took its sessions with it");
+    check(t.loaded && t.sessions.size() == 1 && t.sessions[0].tokens == 0,
+          "the scheduler before took its sessions with it: the new one has only the empty session it reserved");
     if (second.ok(&err_second)) send(second, raw(second, "after the switch", "four five six", 3))->wait();
     second.telemetry(&t, &device, &device_ok);
     check(err_first.empty() && err_second.empty() && t.totals.requests == 2 && t.recent.size() == 2 &&
