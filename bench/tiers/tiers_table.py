@@ -148,6 +148,22 @@ def card_label(c):
     return f"{card_size(c)} headless" if str(c).endswith("h") else str(c)
 
 
+def gpu_name(d):
+    """The GPU run_tiers.sh speed timed on (d's speed-header.txt: the nvidia-smi line after the commit's), or None."""
+    try:
+        lines = [x for x in open(os.path.join(d, "speed-header.txt")).read().splitlines() if not x.startswith("#")]
+    except OSError:
+        return None
+    return lines[0].split(", ")[0].removeprefix("NVIDIA ").removeprefix("GeForce ") if lines else None
+
+
+def timed_on(gpus, timing):
+    """The tables' line naming the GPU each card size was timed on (a size no consumer card has was a workstation
+    card's: its speeds are that card's, not a consumer card's)."""
+    named = "; ".join(f"{v} GB: {gpus[v]}" for v in sorted(gpus, key=int))
+    return f"Timed on: {named + '; ' if named else ''}* {timing or 'the timing GPU'}."
+
+
 def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, model="", json_path=None,
         ppl_basis=""):
     mismatched = mismatches(out)
@@ -159,6 +175,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         sub = f"speed.{card_size(c)}G"
         if os.path.isdir(os.path.join(out, sub)):
             card_speed[c] = {(t, d): config(out, t, d, sub) for t in tiers for d in drafters}
+    gpus = {str(card_size(c)): g for c in cards if (g := gpu_name(os.path.join(out, f"speed.{card_size(c)}G")))}
+    timing = gpu_name(out)
 
     def tok_s(c, t, d):
         own = card_speed.get(c, {}).get((t, d))
@@ -252,9 +270,10 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     if json_path:
         with open(json_path, "w") as f:
             json.dump({"model": model, "rams": rams, "rank_ram": rank_ram, "own": own, "min_ctx": min_ctx,
-                       "ppl_basis": ppl_basis, "cards": picked,
+                       "ppl_basis": ppl_basis, "cards": picked, "gpus": gpus, "timing_gpu": timing,
                        "measured": [str(c) for c in cards if any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G"))
                                                             for r in rams)]}, f, indent=1)
+    print("\n" + timed_on(gpus, timing))
     print("\nEvery load: context (on the GPU) at each RAM size; nvfp4: flyx kept the drafter with 4-bit layers; "
           "dropped: flyx ran without it (no candidate)\n")
     print("| card GB | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams) + " |")
@@ -364,7 +383,8 @@ def cards_table(paths):
             speed = f"{p['tok_s']}{'' if p['tok_s_card'] else '*'}"  # *: the timing GPU's, not the card's own
             print(f"| {card_label(c)} | {want} | {m['model']} | {p['tier']} | {p['drafter']} | " + " | ".join(cells)
                   + f" | {speed} | {fmt(p['kl'])} | {fmt(p.get('ppl'))} |")
-    print("\ntok/s: the card's own, or * the timing GPU's (the card did not time that tier and drafter).")
+    print("\ntok/s: the card's own, or * the timing GPU's (the card did not time that tier and drafter). "
+          + timed_on({v: g for m in reversed(models) for v, g in m["gpus"].items()}, models[0]["timing_gpu"]))
     print("\n" + ("Ranked across models by ppl over the same texts with one tokenizer (" + by_ppl + "); KL is "
                   "against each model's own unquantized weights." if by_ppl else
                   "KL is against each model's own unquantized weights: it ranks one model's tiers, not one model "

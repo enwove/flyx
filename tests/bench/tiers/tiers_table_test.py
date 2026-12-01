@@ -161,6 +161,8 @@ with tempfile.TemporaryDirectory() as out:
     # the 12 GB card's own speeds (run_tiers.sh speed on it): B's MTP 150 tok/s there
     for w in WORKLOADS:
         write(os.path.join(out, "speed.12G", "B", f"mtp.{w}.1.err"), report(150.0))
+    write(os.path.join(out, "speed.12G", "speed-header.txt"),
+          "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n")
 
     def picks(*extra):
         code, text, _ = run("--fit", out, "--cards", "8 12 16 20 24 32", "--ram", "16 32", "--rank-ram", "32",
@@ -196,6 +198,8 @@ with tempfile.TemporaryDirectory() as out:
     check([r[1:4] for r in rows.get("12 headless", [])] == [["both", "B", "mtp"]]
           and rows.get(12, [[""] * 9])[0][6] == "150.0" and rows.get(24, [[""] * 9])[0][6] == "340.0*",
           "fit: a headless card's own rows; a real card's own tok/s, else the timing GPU's marked *", text)
+    check("Timed on: 12 GB: RTX 5070; * the timing GPU." in text and cards["gpus"] == {"12": "RTX 5070"},
+          "fit: the GPU each card size was timed on, from its speed-header.txt", text)
     check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
           "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
     check("nothing gets 32K" in rows.get(8, [[""] * 9])[0][7], "fit: a card where nothing loads", rows.get(8))
@@ -254,11 +258,13 @@ with tempfile.TemporaryDirectory() as out:
 
     # --cards: several models' picks in one table, the first model's where it offers one
     big = {"model": "Big", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
+           "gpus": {"12": "RTX 5070"}, "timing_gpu": "RTX 5090",
            "cards": {"12": [{"pick": "quality", "tier": "IQ2", "drafter": "df", "tok_s": 99.0, "tok_s_card": False,
                              "kl": 0.1, "ctx": {"16": 40000, "32": 65536}}],
                      "16": [{"pick": "both", "tier": "IQ3", "drafter": "mtp", "tok_s": 180.0, "tok_s_card": True,
                              "kl": 0.06, "ctx": {"16": 200000, "32": 262144}}]}}
     small = {"model": "Small", "rams": ["16", "32"], "own": 262144, "min_ctx": 32768, "measured": [8, 12, 16],
+             "gpus": {"8": "RTX 5060 Ti"}, "timing_gpu": None,
              "cards": {"8": [{"pick": "both", "tier": "Q4", "drafter": "df", "tok_s": 150.0, "tok_s_card": True,
                               "kl": 0.02, "ctx": {"16": 262144, "32": 262144}}],
                        "12": [{"pick": "both", "tier": "Q8", "drafter": "df", "tok_s": 140.0, "tok_s_card": True,
@@ -268,7 +274,8 @@ with tempfile.TemporaryDirectory() as out:
     code, text, _ = run("--cards", os.path.join(out, "big.json"), os.path.join(out, "small.json"))
     check(code == 0 and "| 8 | both | Small | Q4 | df | 256K | 256K | 150.0 | 0.02 | - |" in text
           and "| 12 | quality | Big | IQ2 | df | 39K | 64K | 99.0* | 0.1 | - |" in text
-          and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text,
+          and "| 12 | long context | Small | Q8 | df |" in text and "| 16 | both | Big | IQ3 | mtp |" in text
+          and "Timed on: 8 GB: RTX 5060 Ti; 12 GB: RTX 5070; * RTX 5090." in text,
           "--cards: the first model's tier, the next model's where the first offers none", text)
     # one ppl basis: ranked across models by ppl (Small's Q8 beats Big's IQ2 on 12 GB)
     for m, ppl in ((big, {"IQ2": 4.4, "IQ3": 4.2}), (small, {"Q4": 4.6, "Q8": 4.3})):

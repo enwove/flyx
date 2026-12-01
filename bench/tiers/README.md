@@ -150,14 +150,15 @@ long-context tier the first model's that gets that model's own context: which mo
 order given and `MAX_KL` (set it in the larger model's configuration where its smallest tiers are too far from it).
 
 The speeds are the timing GPU's unless the card's own were measured: run `speed` on the real card too (`REPS=1` is
-enough: the drafters' order is the timing GPU's), and copy its `speed/` and `mismatches.txt` into the timing machine's
-`$OUT` as `speed.<V>G/`; the table gives that card's tok/s, and marks the timing GPU's with `*`. A smaller card has less
-memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds is a fixed number,
-`VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and the long-context tier
-of one card the quality tier of the next smaller: the files to publish are the distinct tiers of the table. One file
-serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps the one with the
-longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and their context at
-each RAM size, and the cards that need a smaller model.
+enough: the drafters' order is the timing GPU's), and copy its `speed/`, `mismatches.txt` and `speed-header.txt` into
+the timing machine's `$OUT` as `speed.<V>G/`; the table gives that card's tok/s, marks the timing GPU's with `*`, and
+names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
+smaller card has less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds
+is a fixed number, `VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and
+the long-context tier of one card the quality tier of the next smaller: the files to publish are the distinct tiers of
+the table. One file serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps
+the one with the longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and
+their context at each RAM size, and the cards that need a smaller model.
 
 ## 7. Pack the recommended tiers
 
