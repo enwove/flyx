@@ -3333,17 +3333,34 @@ int main(int argc, char** argv) {
       const auto broken = dense();
       check(std::get<0>(broken) && std::get<1>(broken) == 5 && std::get<2>(broken) == 2,
             said("a record that does not read: measured again, 5 layers, two opens", broken));
-      // The record the reload wrote, its value replaced by one too small: measured again once.
+      // The record the reload wrote, its value replaced by one too small: measured again once.  (Written as the
+      // engine writes it, in binary: a text stream's line ends on Windows make a key that is not the record's.)
       for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
         std::ifstream in(f.path());
         std::string key;
         std::getline(in, key);
         in.close();
-        std::ofstream(f.path()) << key << "\n" << (16ull << 20) << "\n";
+        std::ofstream(f.path(), std::ios::binary) << key << "\n" << (16ull << 20) << "\n";
       }
       const auto small = dense();
       check(std::get<0>(small) && std::get<1>(small) == 5 && std::get<2>(small) == 2,
             said("a cached value too small: measured again once, 5 layers, two opens", small));
+      // A cached value too large (1 GiB, as another driver or build might leave): the load fits 4 layers on it in one
+      // open, and its open measures 64 MiB, which the record takes; the next load opens once at the fit's 5 layers.
+      // Before: 4 layers on every load (no refit runs where the load succeeds, and nothing rewrote the record).
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        std::ifstream in(f.path());
+        std::string key;
+        std::getline(in, key);
+        in.close();
+        std::ofstream(f.path(), std::ios::binary) << key << "\n" << (1ull << 30) << "\n";
+      }
+      const auto large = dense();
+      check(std::get<0>(large) && std::get<1>(large) == 4 && std::get<2>(large) == 1,
+            said("a cached value too large: the split it gives, one open, the record rewritten as measured", large));
+      const auto corrected = dense();
+      check(std::get<0>(corrected) && std::get<1>(corrected) == 5 && std::get<2>(corrected) == 1,
+            said("the next load: the fit's 5 layers, one open", corrected));
 #if defined(_WIN32)
       _putenv_s(env::kStrataProfileDir, "");
 #else

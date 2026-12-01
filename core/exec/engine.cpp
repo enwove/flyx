@@ -1506,6 +1506,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   bool extra_measured = false;  // an open of this load measured it (the fit again at most once for it)
   bool refitted = false;        // the fit ran again for it (what the cache keeps for the next load)
   uint64_t room_kept = 0;        // measured on an open whose context was traded: kept for the next load alone
+  std::optional<uint64_t> room_cached;  // what the cache gave this load
+  std::optional<uint64_t> room_final;   // measured on the open the load kept
   std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
   const std::string room_dir = os::strata_profile_dir();
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
@@ -2040,6 +2042,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                  std::to_string(e.gather_row_bytes);
       if (const auto cached = read_session_room(room_dir, room_key)) {
         session_extra = *cached;
+        room_cached = *cached;
         log::info("flyx: a session takes %s more GPU memory than the load's estimate, from the cache of an earlier "
                   "load of this configuration (%s)", gb(session_extra).c_str(), room_dir.c_str());
       }
@@ -2586,6 +2589,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok) {
       loaded_tiers = attempt_tiers;
+      // The room on the open the load keeps, for the cache's record (below).
+      if (!room_key.empty()) {
+        flyx_load_estimate now{};
+        flyx_seq_size open{};
+        if (const auto measured = measure_extra(&now, &open)) room_final = uint64_t(std::max<int64_t>(0, *measured));
+      }
       break;
     }
 
@@ -2710,8 +2719,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // The room a refit measured, for the next load of this configuration (dense loads; mapped experts take theirs back in
   // place on the same open).
-  if ((refitted || room_kept > session_extra) && !room_key.empty())
-    write_session_room(room_dir, room_key, std::max(session_extra, room_kept));
+  // The cache's record: where this load fit again (a refit, a context traded), the most it measured; where it took a
+  // record, what its own open measured, so a value too large (another driver, a build the key does not tell apart)
+  // is corrected by the next load rather than costing every later one a layer: the load succeeds without a refit
+  // whatever it holds back.  The most of this load's measures, so a refit's value from a larger split stays.
+  if (!room_key.empty()) {
+    const bool fitted_again = refitted || room_kept > session_extra;
+    uint64_t keep = fitted_again ? std::max(session_extra, room_kept) : 0;
+    if (room_final && (fitted_again || room_cached)) keep = fitted_again ? std::max(keep, *room_final) : *room_final;
+    if (fitted_again || (room_cached && room_final && keep != *room_cached)) {
+      write_session_room(room_dir, room_key, keep);
+      if (room_cached && !fitted_again)
+        log::info("flyx: the session room kept for this configuration %s to %s, as measured on this open",
+                  keep < *room_cached ? "lowered" : "raised", gb(keep).c_str());
+    }
+  }
 
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
