@@ -230,11 +230,11 @@ struct KernelOptions {
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
-  bool attn_gqa_block = false;     // ... a block takes a key/value head's whole query group (each key tile read once)
-  bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
+  bool attn_gqa_block = true;      // ... a block takes a key/value head's whole query group (each key tile read once)
+  bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
-  bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
-  bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
+  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row

@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
     KernelOptions o;
     o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
     o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
+    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
     o.moe_nvfp4 = 1;
     return o;
   }();
