@@ -1699,6 +1699,28 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
   }
 }
 
+void flyx_seq::qsa_collect() {
+  if (qsa_layers.empty() || dry || capture_only) return;
+  qsa_seen.resize(qsa_layers.size());
+  std::vector<QsaCtl> now(qsa_layers.size());
+  for (size_t i = 0; i < qsa_layers.size(); ++i)
+    CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
+  CK(cudaStreamSynchronize(st));
+  flyx_bmodel::QsaReuse add;
+  for (size_t i = 0; i < qsa_layers.size(); ++i) {
+    const QsaCtl &a = now[i], &b = qsa_seen[i];
+    for (int k = 0; k < kQsaReuseBuckets; ++k) add.hist[k] += a.reuse[k] - b.reuse[k];
+    add.cold += a.reuse_cold - b.reuse_cold;
+    add.n += a.reuse_n - b.reuse_n;
+    add.tiles += a.round_tiles - b.round_tiles;
+    qsa_seen[i] = a;
+  }
+  std::lock_guard<std::mutex> lock(m->qsa_mu);
+  flyx_bmodel::QsaReuse& r = m->qsa_reuse;
+  for (int k = 0; k < kQsaReuseBuckets; ++k) r.hist[k] += add.hist[k];
+  r.cold += add.cold, r.n += add.n, r.tiles += add.tiles;
+}
+
 void flyx_seq::qsa_settle(int pos) {
   qsa_join();
   qsa_round_dirty = false;

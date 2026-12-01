@@ -41,6 +41,9 @@ struct JointShape {
   int qsa_keep = 0;         // groups a QSA row keeps (budget / group)
   int qsa_group = 0;        // positions per QSA group
   uint64_t qsa_kv_bytes = 0;  // one QSA layer's K/V (+ FP8 scales) bytes per position
+  // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
+  // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
+  uint64_t qsa_bytes = 0;
 };
 
 struct JointRequest {

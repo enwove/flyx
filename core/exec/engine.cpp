@@ -250,7 +250,8 @@ void write_session_room(const std::string& dir, const std::string& key, uint64_t
 
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
-// (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position.
+// (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position, of them the QSA
+// layers' (their K/V `kv_fp8` or binary16, and their index keys).
 plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
                              bool kv_fp8 = false) {
   plan::JointShape s;
@@ -288,6 +289,17 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   }
   s.copy_bytes = method == FLYX_KV_READ_ALL ? 0 : plan::copy_position_bytes(d, bits ? bits : 2);
   s.kv_bytes = est.target_kv_bytes_per_position;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
+    const flyx_attn_block& a = d.blocks[i].attn;
+    if (a.kv >= 0 && a.kv < d.n_states) {
+      const flyx_state& st = d.states[a.kv];
+      const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
+      s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
+    }
+    if (a.index_state >= 0 && a.index_state < d.n_states)
+      s.qsa_bytes += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
+  }
   return s;
 }
 
@@ -705,7 +717,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
     const int ctx = layout.max_ctx;
     auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
       const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
-                              std::min(s.strata_from, ctx)};
+                              std::min(s.strata_from, ctx), double(s.qsa_round_bytes)};
       return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes);
     };
     // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
@@ -1351,7 +1363,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         return std::nullopt;
       return est;
     };
-    const plan::JointShape shape = joint_shape(model, whole, method, bits);
+    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8);
     if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
     plan::JointRequest req;
     req.ctx = joint_ctx;
@@ -2503,7 +2515,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (query_estimate(free, total, &now) && now.experts_per_layer > 0 && !now.cpu_experts) {
         flyx_seq_size placed{};
         const int have = resident_experts < 0 ? now.experts_per_layer : resident_experts;
-        const plan::JointShape shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        const plan::JointShape shape =
+            joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
         plan::JointRequest req;
         req.ctx = budget_.layout.max_ctx;
         req.rows = 1;
@@ -2614,7 +2627,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate now{};
       if (query_estimate(free, total, &now) && !now.cpu_experts) {
         PassPrice p;
-        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
         p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         p.rows = passes_before_cut;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
@@ -2922,7 +2935,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (est.cpu_experts) return off("cold experts on the CPU: the split changes the tokens");
   o.gpu_experts_plus_one = flyx_encode_cap(-1);
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
-  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg);
+  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;

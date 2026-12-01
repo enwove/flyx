@@ -230,16 +230,27 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
     if (threadIdx.x == 0) t[0] = base + tree_depth(tree, r);
     for (int k = threadIdx.x; k < c.keep; k += blockDim.x) t[1 + k] = selected[k];
   }
+  __shared__ unsigned reuse[kQsaReuseBuckets + 1];  // the last one: cold
+  for (int b = threadIdx.x; b <= kQsaReuseBuckets; b += blockDim.x) reuse[b] = 0;
+  __syncthreads();
+  const bool round = reach <= c.wide_rows;
   unsigned hits = 0;
   for (int k = threadIdx.x; k < c.keep; k += blockDim.x) {
     const int g = selected[size_t(blockIdx.x) * c.keep + k];
     if ((g + 1) * c.group <= c.sink || g * c.group >= ring_lo) continue;
+    if (const int before = atomicExch(c.last + g, now); round && before != now)  // once a tile
+      atomicAdd(reuse + (before ? min(31 - __clz(now - before), kQsaReuseBuckets - 1) : kQsaReuseBuckets), 1u);
     const int m = c.map[g];
     if (m >= 0) hits += atomicExch(c.stamp + (m - c.sink) / c.group, now) != now;  // a group once a tile
     else if (m == -1 && atomicCAS(c.map + g, -1, -2) == -1) c.misses[atomicAdd(&c.ctl->n_miss, 1)] = g;
   }
-  hits = block_sum(float(hits));
+  hits = block_sum(float(hits));  // its barriers order reuse[]'s adds before the reads below
   if (threadIdx.x == 0 && hits) atomicAdd(&c.ctl->hits, (unsigned long long)hits);
+  for (int b = threadIdx.x; b <= kQsaReuseBuckets; b += blockDim.x)
+    if (reuse[b]) {
+      atomicAdd(b < kQsaReuseBuckets ? c.ctl->reuse + b : &c.ctl->reuse_cold, (unsigned long long)reuse[b]);
+      atomicAdd(&c.ctl->reuse_n, (unsigned long long)reuse[b]);
+    }
 }
 
 constexpr int kPlaceThreads = 1024;
@@ -340,8 +351,10 @@ __global__ void k_qsa_begin(QsaCache c) {
 
 __global__ void k_qsa_init(QsaCache c, int groups) {
   const int stride = gridDim.x * blockDim.x;
-  for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += stride)
+  for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < groups; g += stride) {
     c.map[g] = (g + 1) * c.group <= c.sink ? g * c.group : -1;
+    if (c.last) c.last[g] = 0;
+  }
   for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < c.slots; s += stride) {
     c.owner[s] = -1;
     c.stamp[s] = kStampFree;

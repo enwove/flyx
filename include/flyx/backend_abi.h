@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 64u
+#define FLYX_BACKEND_ABI_VERSION 65u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1200,6 +1200,10 @@ typedef struct {
    * the device's part, ABI 39).  No process memory figure counts it (Linux's resident set, Windows' working set and
    * private bytes); the rest of host is page-locked memory the process maps, which they do. */
   uint64_t host_mapped;
+  /* ABI 65: the bytes a decode round of one row is expected to read from host memory into the device's cache of
+   * the QSA layers whose K/V the layout puts in host memory (the working set of the reuse distances the backend
+   * measured on this model's rounds; before any, as if groups were selected at random); 0: none there. */
+  uint64_t qsa_round_bytes;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a

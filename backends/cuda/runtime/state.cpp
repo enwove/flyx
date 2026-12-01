@@ -1165,6 +1165,55 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
   return new_seq(m, &all, true, out);
 }
 
+namespace {
+
+// The groups a decode round's tile of one row fetches into a QSA layer's cache of `slots` groups, from the reuse
+// distances measured on the model's rounds: the cache holds about the groups selected in the last T tiles, T where
+// their count (n x the sum over t < T of P(distance > t), Denning's working set) reaches the slots, and a tile misses
+// n x P(distance > T) of its n groups.  Before any round was measured, as if a row's `keep` groups were drawn at
+// random from the context's `groups`.
+double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int groups) {
+  if (r.n == 0 || r.tiles == 0) return keep * std::max(0.0, 1.0 - double(slots) / double(std::max(1, groups)));
+  const double n = double(r.n) / double(r.tiles), total = double(r.n);
+  auto survival = [&](double t) {  // P(distance > t): integer distances uniform within a bucket [2^b, 2^(b+1))
+    double above = double(r.cold);
+    for (int b = 0; b < kQsaReuseBuckets; ++b) {
+      const double lo = std::ldexp(1.0, b), hi = std::ldexp(1.0, b + 1);
+      if (t < lo) above += double(r.hist[b]);
+      else if (t < hi - 1) above += double(r.hist[b]) * (hi - 1 - t) / (hi - lo);
+    }
+    return above / total;
+  };
+  const double end = std::ldexp(1.0, kQsaReuseBuckets);
+  double w = 0, t = 0, s = survival(0);
+  while (t < end) {
+    const double next = t < 16 ? t + 1 : t * 1.0905077326652577;  // 2^(1/8)
+    const double s_next = survival(next), add = n * (s + s_next) / 2 * (next - t);
+    if (w + add >= slots) return n * (s + (s_next - s) * (slots - w) / add);
+    w += add, t = next, s = s_next;
+  }
+  return n * s;  // the cache outlasts every distance measured: the cold groups alone
+}
+
+// What a decode round of one row reads into the caches of the QSA layers in host memory (flyx_seq_size::qsa_round_bytes).
+uint64_t qsa_round_bytes(flyx_bmodel* m, const flyx_seq& s) {
+  flyx_bmodel::QsaReuse r;
+  {
+    std::lock_guard<std::mutex> lock(m->qsa_mu);
+    r = m->qsa_reuse;
+  }
+  double bytes = 0;
+  for (const KvBuf& b : s.kv) {
+    if (!b.qsa_host()) continue;
+    const QsaCache& c = b.qsa;
+    const double group = double(c.group) * (2.0 * c.row + (b.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
+    bytes += qsa_fetched(r, c.slots, c.keep, std::max(1, s.max_ctx / c.group)) * group;
+  }
+  return uint64_t(bytes + 0.5);
+}
+
+}  // namespace
+
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse) {
   flyx_seq s;
@@ -1193,6 +1242,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
+  out->qsa_round_bytes = qsa_round_bytes(m, s);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;
   if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
   return 0;
@@ -1743,6 +1793,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.misses = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
       c.placed = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
       c.ctl = s->alloc<QsaCtl>(1);
+      c.last = s->alloc<int>(size_t(groups));
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
       const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
       s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));
@@ -2389,6 +2440,7 @@ void seq_free(flyx_seq* s) {
   // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
   // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
   // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).
+  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) s->qsa_collect();
   if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
     cudaStreamSynchronize(s->st);
     for (int idx : s->qsa_layers) {

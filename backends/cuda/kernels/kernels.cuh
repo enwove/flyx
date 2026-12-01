@@ -1109,6 +1109,10 @@ struct SparseIndex {
 // V as q4_0), nvfp4 (E2M1 codes, an E4M3 scale a 16; K transformed).  The transform and the formats after Basalt's
 // kv_q4 / kv_q8 / kv_fp4 (docs/prior-art.md).
 constexpr int kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3, kQsaStoreNvfp4 = 4;
+// Reuse distances of a round tile's groups that the cache keeps (not below sink, not in the ring's window): how many
+// tiles since the group was last selected, in log2 buckets (bucket b: [2^b, 2^(b+1)) tiles), groups never selected
+// before apart (cold).  The working set they give prices the cache (qsa_round_bytes).
+constexpr int kQsaReuseBuckets = 24;
 struct QsaCtl {
   int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
   int round;                             // the tile is a round's (a pass of at most wide_rows rows)
@@ -1117,6 +1121,7 @@ struct QsaCtl {
   // the rounds' tiles and what they missed.
   unsigned long long hits, missed, overflow, flushed;
   unsigned long long round_tiles, round_missed, round_overflow;
+  unsigned long long reuse[kQsaReuseBuckets], reuse_cold, reuse_n;
 };
 struct QsaCache {
   void *host_k = nullptr, *host_v = nullptr;
@@ -1132,6 +1137,7 @@ struct QsaCache {
   int host_store = 0;    // qsa_host_store: positions >= sink rounded in place as such a store gives them back (qsa_round_rows)
   int* trace = nullptr;
   int trace_cap = 0;
+  int* last = nullptr;  // [cap / group + 1]: the tile that last selected group g (0: none), for the reuse distances
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
   __host__ __device__ int ring_window(int reach) const {
     const int w = tail - (reach > wide_rows ? reach : wide_rows) - group;

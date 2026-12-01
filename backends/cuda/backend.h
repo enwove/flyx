@@ -778,6 +778,13 @@ struct flyx_bmodel : ModelAllocations {
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
   std::mutex prefill_mu;                // lock order: prefill_mu before batch->mu
+  // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
+  // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
+  struct QsaReuse {
+    uint64_t hist[flyx::cuda::kQsaReuseBuckets] = {}, cold = 0, n = 0, tiles = 0;
+  };
+  std::mutex qsa_mu;
+  QsaReuse qsa_reuse;
   bool kv_fp8 = false;   // the target's K/V caches in e4m3 (open option)
   bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
@@ -1373,6 +1380,9 @@ struct flyx_seq {
   size_t index_scores_bytes = 0, index_select_scratch_bytes = 0;
   size_t qsa_spill_kv_bytes = 0, qsa_spill_scale_bytes = 0;
   size_t transient_pool_bytes = 0;                  // shared transient pool bytes without own.gathered (gather_row_bytes)
+  std::vector<flyx::cuda::QsaCtl> qsa_seen;         // their counts as qsa_collect last added them to the model's
+  // The QSA caches' reuse distances since the last call, added to the model's (flyx_bmodel::qsa_reuse).
+  void qsa_collect();
   // QSA layers' K/V in host memory (qsa_cache.cu): `committed` the position whose earlier positions are final, `pos`
   // the position the sequence goes on from (a rewind, a restore, a snapshot loaded): what host memory lacks of them
   // copied there, the cached groups from the earlier of the two on forgotten, the ring's window and the positions below
