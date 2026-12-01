@@ -174,6 +174,8 @@ uint64_t g_est_session = 0;
 // With g_seq_per_ctx_bytes: what a session with any position in host memory keeps on the GPU besides (its stagings),
 // so that a tiered session can take more of the GPU than a short context wholly on it.
 uint64_t g_host_staging_bytes = 0;
+// GPU-only K/V (e.g., QSA): session_bytes grows with max_ctx on GPU and ignores host tiering (0 copies, 0 host K/V).
+bool g_gpu_only_kv = false;
 double g_link_rate_bytes_per_ms = 0;
 int g_link_rate_rc = 0;
 int g_link_rate_calls = 0;
@@ -245,7 +247,12 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   out->min_runtime_bytes = 512ull << 20;
   if (g_est_runtime) {
     if (!g_est_quiet) g_est_ctx.push_back(opts ? opts->max_ctx : 0);
-    out->session_bytes = g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    if (g_gpu_only_kv && g_seq_per_ctx_bytes > 0) {
+      const uint64_t full = g_seq_fixed_bytes + uint64_t(std::max(0, opts ? opts->max_ctx : 0)) * g_seq_per_ctx_bytes;
+      out->session_bytes = full - std::min(full, g_est_session_less);
+    } else {
+      out->session_bytes = g_est_session ? g_est_session : g_session_bytes - std::min(g_session_bytes, g_est_session_less);
+    }
     out->gather_row_bytes = g_est_gather_row;
     out->prefill_row_bytes = g_ws_per_row;
   }
@@ -330,6 +337,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_open_weights = est.weights_bytes;
     g_open_speed = g_speed_bytes && g_open_weights + g_speed_bytes + g_reserve_floor <= g_free_vram ? g_speed_bytes : 0;
     g_ws_rows = 0;
+    if (g_gpu_only_kv && g_open_weights + g_reserve_floor > g_free_vram) {
+      g_err = "Not enough VRAM while loading weights (simulated GPU).";
+      return refused();
+    }
   }
   if (g_external_free_on_open) {
     g_free_vram += g_external_free_on_open;
@@ -377,10 +388,17 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
   if (rc) {
     g_err = g_backend->last_error();
   } else if (g_seq_per_ctx_bytes > 0) {
-    const int dev_pos = std::min(layout->max_ctx, layout->device_positions);
-    out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
-    out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
-    if (out->host) out->device += g_host_staging_bytes;
+    if (g_gpu_only_kv) {
+      out->device = uint64_t(std::max(layout->max_ctx, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
+      out->host = 0;
+      out->device_positions = layout->max_ctx;
+      out->copies = 0;
+    } else {
+      const int dev_pos = std::min(layout->max_ctx, layout->device_positions);
+      out->device = uint64_t(std::max(dev_pos, 0)) * g_seq_per_ctx_bytes + g_seq_fixed_bytes;
+      out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
+      if (out->host) out->device += g_host_staging_bytes;
+    }
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
   if (!rc && g_extra_fn) {
@@ -677,6 +695,7 @@ void reset_hooks() {
   g_est_gather_row = 0;
   g_est_session = 0;
   g_host_staging_bytes = 0;
+  g_gpu_only_kv = false;
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
   g_link_rate_calls = 0;
@@ -4552,6 +4571,144 @@ int main(int argc, char** argv) {
         check(loaded && e.options().max_ctx < 8192 && g_used_experts == 0,
               "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
                   " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
+    }
+    // QSA-style GPU-only K/V (MoE weights exceed VRAM, e.g., Flash-Next 1M on 32 GB): an explicit --ctx that does not
+    // fit even at 0 resident experts fails fast with 0 opens and names the exact 1024-aligned max supported context;
+    // requesting that max loads in 1 open with expert offloading.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      auto setup_qsa_moe = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+        g_target_bytes = 4ull << 30;
+        g_expert_bytes = 1ull << 30;  // 8 experts = 8 GiB, whole weights = 12 GiB > 7 GiB room
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 256ull << 10;  // 16384 tokens = 4 GiB + 64 MiB
+        g_free_vram = (7ull << 30) + reserve;
+      };
+      setup_qsa_moe();
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 16384;
+      eo.kv_ram = int64_t(16ull << 30);
+      Engine e1;
+      err.clear();
+      const bool loaded1 = e1.load(model, eo, &err);
+      const size_t at = err.find("Max supported context: ");
+      const int max_named = at == std::string::npos ? 0 : std::atoi(err.c_str() + at + 23);
+      check(!loaded1 && g_open_calls == 0 && max_named == 11264 &&
+                err.find("with weight offloading") != std::string::npos &&
+                err.find("AUTO attention switch") == std::string::npos,
+            "QSA MoE explicit --ctx exceeding VRAM fails fast with 0 opens naming max context (opens " +
+                std::to_string(g_open_calls) + ", max " + std::to_string(max_named) + "): " + err);
+      setup_qsa_moe();
+      eo.max_ctx = max_named > 0 ? max_named : 11264;
+      Engine e2;
+      err.clear();
+      const bool loaded2 = e2.load(model, eo, &err);
+      check(loaded2 && g_open_calls == 1 && e2.options().max_ctx == 11264 && g_used_experts == 1,
+            "QSA MoE at reported max context loads in 1 open with expert offloading (opens " +
+                std::to_string(g_open_calls) + ", ctx " + std::to_string(e2.options().max_ctx) + ", cap " +
+                std::to_string(g_used_experts) + "): " + err);
+    }
+    // QSA-style dense model whose whole weights fit on GPU (e.g., Qwen4 4B on 32/16 GB): explicit --ctx past what 0
+    // resident layers hold fails fast with 0 opens (never halving prefill across 5-6 opens); --ctx max keeps whole
+    // weights on GPU and picks the longest context beside them in 1 open.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      auto setup_qsa_dense_fits = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+        g_target_bytes = 2ull << 30;
+        g_expert_bytes = 256ull << 20;  // 8 layers = 2 GiB, whole weights = 4 GiB <= 6.5 GiB room
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB (exceeds even 0-layer 4.5 GiB - prefill? wait: 5.5 GiB room)
+        g_free_vram = (5ull << 30) + (512ull << 20) + reserve;  // 5.5 GiB room: whole weights 4 GiB fit 1024 ctx, 0 layers (2 GiB) cannot fit 4096 ctx (4 GiB)
+      };
+      setup_qsa_dense_fits();
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 4096;
+      eo.kv_ram = int64_t(16ull << 30);
+      Engine e1;
+      err.clear();
+      const bool loaded1 = e1.load(model, eo, &err);
+      check(!loaded1 && g_open_calls == 0 && err.find("Max supported context: 3072 tokens") != std::string::npos &&
+                err.find("AUTO attention switch") == std::string::npos,
+            "QSA dense explicit --ctx past VRAM fails fast with 0 opens (opens " + std::to_string(g_open_calls) +
+                "): " + err);
+      setup_qsa_dense_fits();
+      eo.ctx_max = true;
+      Engine e2;
+      err.clear();
+      const bool loaded2 = e2.load(model, eo, &err);
+      check(loaded2 && g_open_calls == 1 && g_used_layers == 0 && e2.options().max_ctx == 1024,
+            "QSA dense --ctx max with fitting weights keeps all layers on GPU in 1 open (opens " +
+                std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
+                std::to_string(e2.options().max_ctx) + "): " + err);
+    }
+    // QSA-style dense model whose whole weights exceed VRAM (e.g., Qwen4 27B on 16/12 GB): explicit --ctx past what
+    // layer offloading holds fails fast with 0 opens; --ctx max offloads layers and picks the longest fitting context
+    // in <=2 opens instead of crashing in backend open.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      auto setup_qsa_dense_big = [&] {
+        device(256ull << 10, 0, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+        g_target_bytes = 4ull << 30;
+        g_expert_bytes = 1ull << 30;  // 8 layers = 8 GiB, whole weights = 12 GiB > 7 GiB room
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 1ull << 20;  // 4096 trained_ctx = 4 GiB > 3 GiB left at 0 layers; max_fit_ctx = 2048
+        g_free_vram = (7ull << 30) + reserve;
+      };
+      setup_qsa_dense_big();
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 4096;
+      eo.kv_ram = int64_t(16ull << 30);
+      Engine e1;
+      err.clear();
+      const bool loaded1 = e1.load(model, eo, &err);
+      check(!loaded1 && g_open_calls == 0 && err.find("Max supported context: 2048 tokens") != std::string::npos,
+            "QSA large dense explicit --ctx fails fast with 0 opens (opens " + std::to_string(g_open_calls) +
+                "): " + err);
+      setup_qsa_dense_big();
+      eo.ctx_max = true;
+      Engine e2;
+      err.clear();
+      const bool loaded2 = e2.load(model, eo, &err);
+      check(loaded2 && g_open_calls <= 2 && g_used_layers > 0 && e2.options().max_ctx == 2048,
+            "QSA large dense --ctx max offloads layers and picks longest fitting context (opens " +
+                std::to_string(g_open_calls) + ", cap " + std::to_string(g_used_layers) + ", ctx " +
+                std::to_string(e2.options().max_ctx) + "): " + err);
+    }
+    // Post-open futile prefill-halving guard: when an open's session shortfall exceeds everything shrinking prefill
+    // down to kElasticMinPrefill can free and no weights can be offloaded, fail immediately instead of halving prefill.
+    {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      device(256ull << 10, 0, 0);
+      g_expert_caps = g_mapped_experts = g_layer_caps = false;
+      g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 2ull << 30;
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = 256ull << 10;
+      g_est_session_less = 3ull << 30;  // pre-open estimate underreports so open #1 happens; real shortfall > 2 GiB
+      g_free_vram = (4ull << 30) + reserve;
+      EngineOptions eo = options();
+      eo.ctx_given = true;
+      eo.ctx_max = false;
+      eo.max_ctx = 16384;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(!loaded && g_open_calls == 1,
+            "post-open shortfall larger than prefill savings fails in 1 open instead of halving prefill (opens " +
+                std::to_string(g_open_calls) + "): " + err);
     }
   }
 

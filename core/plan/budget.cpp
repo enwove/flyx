@@ -452,11 +452,15 @@ std::string format_oom_error(const TierPlacer& placer, const flyx_memory_info& m
     fit_ctx = placer.longest_placed(max_ctx, &l, &placed);
   }
   if (!fit_ctx) {
-    for (int ctx = max_ctx / 2; ctx >= 1024; ctx /= 2) {
+    int lo = 1, hi = (max_ctx - 1) / 1024;
+    while (lo <= hi) {
+      const int mid = lo + (hi - lo) / 2;
       uint64_t b = 0;
-      if (device_bytes(placer.api, placer.bm, ctx, placer.tiers, &b) && b <= left) {
-        fit_ctx = ctx;
-        break;
+      if (device_bytes(placer.api, placer.bm, mid * 1024, placer.tiers, &b) && b <= left) {
+        fit_ctx = mid * 1024;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
       }
     }
   }
@@ -630,8 +634,12 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
         tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact, 0, &out->ctx_host_cap)
                  : sb - placer.room;
     *err = format_oom_error(placer, mi, reserve, max_ctx, has_drafter, mostly_bf16, tiers_on);
-    if (tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact)
-      *err += " The requested context must keep the target model's AUTO attention switch.";
+    if (tiers_on && tiers.method == FLYX_KV_AUTO && !tiers.allow_auto_exact) {
+      const flyx_seq_layout al{max_ctx, 0, FLYX_KV_AUTO, tiers.method_arg, INT32_MAX, tiers.strata_from};
+      flyx_seq_size as{};
+      if (api->seq_size(bm, &al, &as) == 0 && as.copies > 0)
+        *err += " The requested context must keep the target model's AUTO attention switch.";
+    }
     return false;
   }
   return true;

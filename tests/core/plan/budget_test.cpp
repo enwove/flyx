@@ -1238,6 +1238,30 @@ int main() {
               locked.oom && !locked.auto_exact && e1.find("AUTO attention switch") != std::string::npos,
           "a locked target switch refuses an exact-only fallback");
   }
+  {  // GPU-only session with fixed state (no host tiering, 0 Strata copies, e.g., QSA): OOM reports exact 1024-aligned
+     // max context (accounting for fixed state, not naive linear scaling) and does not append the AUTO switch suffix.
+    flyx_backend_api api_gpu = fake();
+    api_gpu.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+      *out = {kGiB + uint64_t(l->max_ctx) * 64 * 1024, 0, l->max_ctx, l->max_ctx, 0, 0};
+      return 0;
+    };
+    plan::KvTiers tiers{-1, int64_t(14 * kGiB)};
+    tiers.method = FLYX_KV_AUTO;
+    tiers.allow_auto_exact = false;
+    ResourceLedger ledger;
+    plan::Budget b;
+    std::string err;
+    int ctx = 262144;
+    const bool ok = plan::account(&api_gpu, nullptr, false, false, &ctx, 0, tiers, &ledger, &b, &err);
+    const size_t at = err.find("Max supported context: ");
+    const int named = at == std::string::npos ? 0 : std::atoi(err.c_str() + at + 23);
+    const uint64_t at_named = kGiB + uint64_t(named) * 64 * 1024;
+    const uint64_t at_next = kGiB + uint64_t(named + 1024) * 64 * 1024;
+    check(!ok && b.oom && named > 0 && named % 1024 == 0 && at_named <= b.sessions_room && at_next > b.sessions_room &&
+              err.find("AUTO attention switch") == std::string::npos,
+          "GPU-only session OOM names exact 1024-aligned max context without AUTO switch suffix (" +
+              std::to_string(named) + "): " + err);
+  }
   {  // the copy: 300,000 positions' copies take 4.6 GiB on the GPU, more than the 4.1 GiB left beside
      // the fixed state; with 4 in host memory the other 12 and two stagings take 4.0 GiB, with 3 4.3 GiB
     flyx_backend_api api_copy = fake();
