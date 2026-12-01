@@ -984,6 +984,13 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   } else {
     norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
+  // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
+  // projected here: h, which the generic producer normalizes into, is a prefill pass's qbuf too (state.cpp's slot B),
+  // free only until the queries are prepared.
+  if (a.index_state >= 0 && !a.body_only) {
+    const int width = (a.index_heads + 1) * a.index_dim;
+    norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
+  }
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
   const TreeRows* tree = tree_of(ps);
@@ -1030,14 +1037,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (a.index_state >= 0) {
     const int width = (a.index_heads + 1) * a.index_dim;
-    // The indexer reads the input the projections read: a body's mixed rows, else the normed residual (h is free here:
-    // the producers staged theirs, and the generic one wrote these same rows there).
-    const float* index_rows = rv.b.x;
-    if (!a.body_only) {
-      rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, st);
-      index_rows = rv.b.h;
-    }
-    gemm(index_rows, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
+    if (a.body_only) gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
     SparseIndex ix{a.index_dim,
                    a.index_heads,
                    a.group,
