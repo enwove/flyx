@@ -520,7 +520,8 @@ class Engine {
 
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).
-  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit);
+  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                 bool warn_deprecated = true);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;

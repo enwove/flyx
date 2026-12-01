@@ -1100,7 +1100,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
 }
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
-  if (load_impl(path, opt, err, session_limit)) return true;
+  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true)) return true;
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
@@ -1109,10 +1109,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
-  return load_impl(path, again, err, session_limit);
+  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false);
 }
 
-bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                       bool warn_deprecated) {
   // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
@@ -1323,7 +1324,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 0)
       return *err = std::string("invalid GPU residency cap: ") + key, false;
-    log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, value.c_str(), flag, value.c_str());
+    if (warn_deprecated)
+      log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, value.c_str(), flag, value.c_str());
     if (*cap < 0) *cap = parsed;
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
   }
@@ -1336,7 +1338,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (const auto legacy = interfaces::backend_opt_get(clean_backend_opts, key); !legacy.empty()) {
       interfaces::EnginePolicyMode legacy_mode = interfaces::EnginePolicyMode::kAuto;
       if (!interfaces::parse_engine_policy(key, legacy, &legacy_mode, nullptr, err)) return false;
-      log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, legacy.c_str(), flag, legacy.c_str());
+      if (warn_deprecated)
+        log::warn("flyx: --backend-opt %s=%s is deprecated; use %s %s", key, legacy.c_str(), flag, legacy.c_str());
       if (field.empty()) mode = legacy_mode;
       clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
     }

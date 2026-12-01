@@ -27,6 +27,7 @@
 #include "core/exec/generation.h"
 #include "core/modelfile/readers.h"
 #include "core/os/env.h"
+#include "core/os/log.h"
 #include "core/os/path.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
@@ -1109,6 +1110,71 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     check(explicit_off.load(model, legacy_eo, &err) &&
               explicit_off.plan_facts(explicit_off.full_session()).experts == 3,
           "--joint-fit off takes precedence over deprecated --backend-opt joint_fit=on");
+    // Joint-fit fallback retry emits legacy --backend-opt deprecation warnings only once per Engine::load(),
+    // whether the legacy keys come from --backend-opt or FLYX_BACKEND_OPTIONS.
+    {
+      static std::vector<std::string> warnings;
+      auto count = [](const std::string& sub) {
+        int n = 0;
+        for (const std::string& w : warnings)
+          if (w.find(sub) != std::string::npos) ++n;
+        return n;
+      };
+      struct SinkGuard {
+        SinkGuard() {
+          warnings.clear();
+          log::set_sink([](log::Level lvl, std::string_view msg) {
+            if (lvl == log::Level::kWarn) warnings.emplace_back(msg);
+          });
+        }
+        ~SinkGuard() { log::set_sink(nullptr); }
+      } guard;
+
+      setup();
+      g_refusal = Refusal::size;  // fails the first open (joint-fit split), succeeds on fallback retry
+      EngineOptions retry_eo = options("joint_fit=on,plan_switch=off");
+      retry_eo.ctx_given = true;
+      Engine retried;
+      std::string retry_err;
+      const bool ok1 = retried.load(model, retry_eo, &retry_err);
+      check(ok1 && count("the joint fit's split did not load") == 1 &&
+                count("--backend-opt joint_fit=on is deprecated") == 1 &&
+                count("--backend-opt plan_switch=off is deprecated") == 1 &&
+                !retried.plan_dynamic() && retried.plan_dynamic_off() == "--plan-switch off",
+            "joint-fit fallback retry warns once per deprecated --backend-opt key (" +
+                std::to_string(count("the joint fit's split did not load")) + " retry, " +
+                std::to_string(count("--backend-opt joint_fit=on is deprecated")) + " joint_fit, " +
+                std::to_string(count("--backend-opt plan_switch=off is deprecated")) + " plan_switch)");
+
+      warnings.clear();
+      setup();
+      g_refusal = Refusal::size;
+      const std::string prev_env = os::getenv_str(env::kBackendOptions);
+      auto set_env = [](const std::string& v) {
+#ifdef _WIN32
+        _putenv_s(env::kBackendOptions, v.c_str());
+#else
+        if (v.empty()) unsetenv(env::kBackendOptions);
+        else setenv(env::kBackendOptions, v.c_str(), 1);
+#endif
+      };
+      set_env("joint_fit=on,plan_switch=off");
+      EngineOptions env_eo = options("");
+      env_eo.ctx_given = true;
+      Engine env_retried;
+      retry_err.clear();
+      const bool ok2 = env_retried.load(model, env_eo, &retry_err);
+      set_env(prev_env);
+      g_refusal = Refusal::none;
+      check(ok2 && count("the joint fit's split did not load") == 1 &&
+                count("--backend-opt joint_fit=on is deprecated") == 1 &&
+                count("--backend-opt plan_switch=off is deprecated") == 1 &&
+                !env_retried.plan_dynamic() && env_retried.plan_dynamic_off() == "--plan-switch off",
+            "joint-fit fallback retry warns once per deprecated FLYX_BACKEND_OPTIONS key (" +
+                std::to_string(count("the joint fit's split did not load")) + " retry, " +
+                std::to_string(count("--backend-opt joint_fit=on is deprecated")) + " joint_fit, " +
+                std::to_string(count("--backend-opt plan_switch=off is deprecated")) + " plan_switch)");
+    }
   }
   // A move that fails after the split moved: every step undone (the split, then the layout the session left, its state
   // loaded there) and the request served on the load's plan, its tokens the load's; the session keeps serving.
