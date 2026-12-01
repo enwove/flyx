@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
@@ -1224,9 +1225,22 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
-      // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer): blocks_stage's
-      // bits of the generic kernel's float32 rows (d_out), with no options and with every attention option
-      if (c.hd % 32 == 0 && c.d_rel <= 64) {
+      // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer, FP8 caches):
+      // blocks_stage's bits of the generic kernel's float32 rows (d_out), with no options and with every attention
+      // option; binary16 caches refuse them (the layer does not ask)
+      if (c.hd % 32 == 0 && c.d_rel <= 64 && !kv.fp8()) {
+        bool refused = false;
+        try {
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, TL, 0, {}, true);
+        } catch (const std::invalid_argument&) {
+          refused = true;
+        }
+        std::printf("  %-4s rel_attn flash 8-bit output rows refused on binary16 caches (%s)\n",
+                    refused ? "ok" : "FAIL", c.name);
+        g_fail += !refused;
+      }
+      if (c.hd % 32 == 0 && c.d_rel <= 64 && kv.fp8()) {
         const size_t n = size_t(c.rows) * q_dim;
         std::vector<int8_t> q_want(n), q_got(n);
         std::vector<float> d_want(n / 32), d_got(n / 32);

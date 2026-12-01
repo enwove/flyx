@@ -1695,7 +1695,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     } else {
       const bool direct_kv = s->reads_direct(kb, R, ps.round);
       q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
-                 a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) && ko.attention != kAttnSplit;
+                 a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) && ko.attention != kAttnSplit &&
+                 ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
       if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
       rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink, nh,
                     rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,

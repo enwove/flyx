@@ -237,7 +237,7 @@ struct KernelOptions {
   bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
-  bool attn_out_q8 = false;        // ... its output: the flash kernel writes the output projection's 8-bit rows
+  bool attn_out_q8 = false;        // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = false;      // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
   bool loop_ctrl_up_fuse = false;  // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel

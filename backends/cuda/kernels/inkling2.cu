@@ -2121,7 +2121,7 @@ __global__ void __launch_bounds__(128 * HG)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (HD % 32 == 0) {
+  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
     if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
       rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
       return;
@@ -2839,7 +2839,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent, int window, int rows,
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
                       const RelWindow& win, bool q8 = false) {
-  if (d_rel > 64 || (q8 && (out || win.state || HD % 32))) return false;
+  if (d_rel > 64 || (q8 && (out || win.state || HD % 32 || !FP8))) return false;
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
   const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
   static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
