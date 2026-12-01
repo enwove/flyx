@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -864,6 +865,80 @@ void test_drafter_reads(const char* model) {
         "position's context, and the same " + std::to_string(tokens[0].size()) + " tokens");
 }
 
+// ---- a read past the state a pass keeps for checkpoint() -------------------------------------------------------
+
+// A pass told of a read past the state it keeps for checkpoint() (prefill_snapshot's multiple of the alignment, or the
+// last one it crosses) takes the EAGLE-4 drafter's context in from what that state's own reads reach: a restore or a
+// snapshot load of the kept state reads from there, its first draft's window before it and the hidden row it starts
+// from.  The tiny Qwen3.5 of GDN heads of 128 (the chunked recurrence: an alignment of 32 where the GPU runs it) with
+// the EAGLE-4 drafter of a window of 24 (tiny_gdn128_eagle4_window.flyx): told of a read half a window past the kept
+// state, of one near the pass's end and of one past the prompt's end, the kept state's snapshot is byte for byte that
+// of a pass told of the read at the kept state itself (what the engine tells such a pass: its checkpoints are among
+// its reads), each session having run another prompt and rewound to the start, so that the context a pass leaves out
+// holds the same bytes in each.  Nothing to check where the alignment is 1: no pass keeps a state inside it.
+void test_reads_past_kept_state(const std::string& model) {
+  EngineOptions eo;
+  eo.backend = "cuda";
+  eo.max_ctx = 512;
+  eo.speculative = true;
+  eo.drafter = "eagle4";
+  eo.width = 7;
+  eo.lookup = false;
+  eo.adaptive = false;
+  eo.prefill_chunk = 256;
+  Engine e;
+  std::string err;
+  if (!e.load(model, eo, &err)) return check(false, "tiny_gdn128_eagle4_window.flyx: " + err);
+  const auto* api = e.api();
+  const int align = e.prefill_align();
+  if (align <= 1 || !api->prefill_snapshot || !api->prefill_reads) {
+    std::printf("  a read past the kept state: no state kept inside a pass (alignment %d), nothing to check\n", align);
+    return;
+  }
+  std::vector<int32_t> p;
+  while (int(p.size()) < 3 * align + 5) {
+    const auto ids = e.tokenizer().encode("In the beginning the engine was fast, and the drafter read its window. ");
+    p.insert(p.end(), ids.begin(), ids.end());
+  }
+  p.resize(size_t(3 * align + 5));
+  const std::vector<int32_t> other(p.rbegin(), p.rend());
+  const int n = int(p.size()), c = align;
+  flyx_plan* plan = e.prefill_plan();
+  int reach = 0;
+  {
+    Session s(&e);
+    if (!s.init(&err)) return check(false, "session: " + err);
+    reach = api->prefill_reads(s.seq(), n);
+  }
+  if (reach <= 0) return check(false, "a read past the kept state: the drafter leaves no context out (" +
+                                          std::to_string(reach) + ")");
+  auto kept = [&](int32_t reads, std::vector<uint8_t>* out) {
+    Session s(&e);
+    if (!s.init(&err)) return false;
+    flyx_seq* seq = s.seq();
+    uint64_t bytes = 0;
+    const bool ok = api->prefill(plan, seq, other.data(), n, nullptr) == 0 && api->rewind(seq, 0, 0) == 1 &&
+                    api->prefill_snapshot(seq, c) == 0 && api->prefill_reads(seq, reads) == reach &&
+                    api->prefill(plan, seq, p.data(), n, nullptr) == 0 && api->checkpoint(seq, 0) == c &&
+                    api->snapshot_bytes(seq, 0, 0, &bytes) == 0;
+    if (!ok) return false;
+    out->resize(size_t(std::max<uint64_t>(4096, bytes)));
+    void* q = out->data();
+    flyx_host_pieces pieces{&q, 1, 0, out->size()};
+    return api->snapshot_save(seq, 0, 0, &pieces, bytes) == c && (out->resize(size_t(bytes)), true);
+  };
+  std::vector<uint8_t> want;
+  const bool ok = kept(c, &want);
+  check(ok, "a read past the kept state: a pass told of the read at " + std::to_string(c) + " keeps the state there (" +
+                api->last_error() + ")");
+  for (const int32_t reads : {c + reach / 2, n - 5, int32_t(1) << 30}) {
+    std::vector<uint8_t> got;
+    check(ok && kept(reads, &got) && got == want,
+          "a read past the kept state at " + std::to_string(c) + " (a window of " + std::to_string(reach) +
+              "): told of a read at " + std::to_string(reads) + " of " + std::to_string(n) + ", every byte of the "
+              "kept state's snapshot that of a pass told of the read there");
+  }
+}
 
 // ---- the GPU's passes of its rows, bit for bit ------------------------------------------------------------------
 
@@ -1149,6 +1224,8 @@ int main(int argc, char** argv) {
       return 1;
     }
     test_drafter_reads(argv[3]);
+    const std::filesystem::path assets = std::filesystem::path(argv[4]).parent_path();
+    test_reads_past_kept_state((assets / "tiny_gdn128_eagle4_window.flyx").string());
     test_cuda_bits(argv[4], "tiny_gdn128.flyx");
     test_cuda_bits(argv[1], "tiny.flyx");
     test_cuda_adapters(argv[1], argv[5]);

@@ -49,6 +49,8 @@ tiny_dflash8.flyx and golden_dflash8.json one of a block of 8 (hf_dflash8/).
 tiny_eagle4.flyx, golden_eagle4.json and tiny_draft_eagle4.flyx (hf_eagle4/) with an EAGLE-4 drafter (EAGLE-Corp's
 LlamaForCausalLMEagle4) in place of DFlash2's, its rounds of 7 drafts; tiny_eagle4_window.flyx,
 golden_eagle4_window.json and tiny_draft_eagle4_window.flyx (hf_eagle4_window/) one with a sliding window of 24;
+tiny_gdn128_eagle4_window.flyx that one beside tiny_gdn128.flyx's target (prefill passes that keep a state inside
+them, the chunked recurrence's alignment, beside a drafter whose context a pass may leave out);
 tiny_eagle4_nvfp4.flyx and golden_eagle4_nvfp4.json the drafter
 beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own, its tokens golden_qwen3.json's,
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
@@ -92,7 +94,8 @@ OUTPUTS = {
              "tiny_dflash.flyx", "golden_dflash.json", "tiny_draft_dflash.flyx", "tiny_qwen3_dflash.flyx",
              "tiny_dflash8.flyx", "golden_dflash8.json", "tiny_eagle4.flyx", "golden_eagle4.json",
              "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
-             "tiny_draft_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx", "golden_eagle4_nvfp4.json",
+             "tiny_draft_eagle4_window.flyx", "tiny_gdn128_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx",
+             "golden_eagle4_nvfp4.json",
              "tiny_qwen3_eagle4.flyx", "golden_qwen3_eagle4.json"),
     "dv": ("dv_cases.json", "tiny_llama_dv.flyx", "tiny_llama_dv_pool.flyx", "tiny_llama_dv32.flyx",
            "tiny_llama_dv31.flyx", "tiny_llama_dv31_pool.flyx", "tiny_llama_dv31_wide.flyx",
@@ -994,6 +997,8 @@ def make_core(out: str):
     goldens.append((write_golden, (ewpath, os.path.join(out, "golden_eagle4_window.json"), prompts + more, vocab, 0.0,
                                    4)))
     convert_draft(ewdir, os.path.join(out, "tiny_draft_eagle4_window.flyx"), log=lambda *_: None)
+    # The same drafter beside the GDN heads of 128 (no golden: prefill_passes_cuda holds its passes to each other).
+    convert(gdir, os.path.join(out, "tiny_gdn128_eagle4_window.flyx"), ewdir, log=lambda *_: None)
     enpath = os.path.join(out, "tiny_eagle4_nvfp4.flyx")
     convert(qdir, enpath, edir, log=lambda *_: None, activations="bf16")  # as tiny_nvfp4.flyx: bf16 inputs
     goldens.append((write_golden, (enpath, os.path.join(out, "golden_eagle4_nvfp4.json"), prompts + more, vocab, 0.05,
@@ -1039,7 +1044,8 @@ def make_core(out: str):
           f"golden_qwen3_dspine.json, tiny_dflash.flyx, golden_dflash.json, tiny_draft_dflash.flyx, "
           f"tiny_qwen3_dflash.flyx, tiny_dflash8.flyx, golden_dflash8.json, tiny_eagle4.flyx, golden_eagle4.json, "
           f"tiny_draft_eagle4.flyx, tiny_eagle4_window.flyx, golden_eagle4_window.json, tiny_draft_eagle4_window.flyx, "
-          f"tiny_eagle4_nvfp4.flyx, golden_eagle4_nvfp4.json, tiny_qwen3_eagle4.flyx, golden_qwen3_eagle4.json")
+          f"tiny_gdn128_eagle4_window.flyx, tiny_eagle4_nvfp4.flyx, golden_eagle4_nvfp4.json, tiny_qwen3_eagle4.flyx, "
+          f"golden_qwen3_eagle4.json")
 
 
 def make_dv(out: str):

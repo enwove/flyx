@@ -564,12 +564,13 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     const bool suppress = want_snap == FLYX_PREFILL_SNAP_NONE;
     const bool wanted = want_snap >= s->position && want_snap < s->position + n && want_snap % align == 0;
     const int boundary = suppress ? -1 : wanted ? want_snap : (s->position + n) / align * align;
-    s->pass_reads = want_reads;
     s->snap_pos = -1;
     s->pass_snap = align > 1 && boundary >= s->position && boundary < s->position + n &&
                            (s->position + n - boundary) <= s->ring_snap_cap
                        ? boundary
                        : -1;
+    // A restore or a snapshot load of the state kept there reads from it: the drafter's window before it, and its h.
+    s->pass_reads = want_reads >= 0 && s->pass_snap > 0 ? std::min(want_reads, s->pass_snap) : want_reads;
     if (s->pass_snap >= 0) {
       s->snap_slot = flyx_round_slot(s->round + 1);
       s->meta[s->snap_slot].valid = false;

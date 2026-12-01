@@ -1877,14 +1877,15 @@ typedef struct flyx_backend_api {
   /* Where a later step first reads what the next prefill call leaves (ABI 88): `pos`, the first position past the
    * pass's start at which the engine takes a checkpoint, or the prompt's end, where drafting starts.  What only the
    * positions before it read may be left out (the CUDA backend: an EAGLE-4 drafter's context of the positions its
-   * sliding window from there does not reach); never the output.  For the next prefill call only, whether it runs or
-   * fails (a state a rewind, a restore or a snapshot load puts in place before it forgets it); without it every
-   * position's.  Returns, where the call may leave something out, how far back a read reaches (a read at r takes in
-   * positions r - reach to r - 1; the CUDA backend: the EAGLE-4 drafter's sliding window), 0 where it leaves nothing
-   * out, negative on an error.  A prefill the engine stops between passes at P, its last pass told of `pos` and
-   * returning w, is continued only by a prompt whose first read past P is at or past min(P + w, pos) (one that ends
-   * at P, its head replayed there, reads at P); another prompt starts from a checkpoint, a snapshot or the start.
-   * NULL: the backend leaves nothing out. */
+   * sliding window from there, or from the state the pass keeps for checkpoint() where that comes first, does not
+   * reach); never the output.  For the next prefill call only, whether it runs or fails (a state a rewind, a restore
+   * or a snapshot load puts in place before it forgets it); without it every position's.  Returns, where the call
+   * may leave something out, how far back a read reaches (a read at r takes in positions r - reach to r - 1; the
+   * CUDA backend: the EAGLE-4 drafter's sliding window), 0 where it leaves nothing out, negative on an error.  A
+   * prefill the engine stops between passes at P, its last pass told of `pos` and returning w, is continued only by
+   * a prompt whose first read past P is at or past min(P + w, pos) (one that ends at P, its head replayed there,
+   * reads at P); another prompt starts from a checkpoint, a snapshot or the start.  NULL: the backend leaves
+   * nothing out. */
   int (*prefill_reads)(flyx_seq* s, int32_t pos);
 } flyx_backend_api;
 

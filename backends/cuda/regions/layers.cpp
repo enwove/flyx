@@ -649,10 +649,11 @@ void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launc
 // After a pass: each row's h = fc([fc_norm_i(tap_i)]) into the ring, and the K/V of the positions base-1 ..
 // base+rows-2 from (h at j, token at j+1), as mtp_context.  In a round the entries past the accepted rows hold
 // rejected rows; they are rewritten (by the next draft steps or context pass) before anything attends to them.  A
-// prefill pass of text whose state a later step first reads at s->pass_reads (prefill_reads) leaves out, with a sliding
-// window, the rows before what the window of a draft from there reaches: their K/V and h, which nothing reads (a draft
-// at q attends to (q - window, q]; the first after the read is at pass_reads - 1).  It keeps more than FLYX_MAX_ROWS
-// rows where it keeps any, so the GEMMs give every row kept a pass's bits.
+// prefill pass of text whose state a later step first reads at s->pass_reads (prefill_reads, or the state the pass
+// keeps for checkpoint() where that comes first: a restore of it reads from there) leaves out, with a sliding window,
+// the rows before what the window of a draft from there reaches: their K/V and h, which nothing reads (a draft at q
+// attends to (q - window, q]; the first after the read is at pass_reads - 1).  It keeps more than FLYX_MAX_ROWS rows
+// where it keeps any, so the GEMMs give every row kept a pass's bits.
 void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const RowView& rv = ps.v;
   auto* s = ps.s;

@@ -1572,7 +1572,7 @@ struct flyx_seq {
   // prefill_snapshot's position for the next prefill call (-1: the last multiple its pass crosses), and prefill_reads's
   // (-1: anywhere): that call takes them whether it runs a pass or fails, and set_params (a reset, a rewind, a restore,
   // a snapshot load) forgets them.  pass_reads: the pass in progress's, where a later step first reads what it leaves
-  // (eagle4_context).
+  // (eagle4_context), at the state it keeps for checkpoint() (pass_snap, past 0) at the latest.
   int want_snap = -1, want_reads = -1, pass_reads = -1;
   struct TimedHybridRound {
     cudaEvent_t begin{};
