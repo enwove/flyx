@@ -1356,14 +1356,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
   const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
+  const os::HostMemory init_host = os::host_memory();
   host_keep_dir_ = os::strata_profile_dir();
   host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
-  host_keep_key_ = plan::host_keep_key(os::os_release(), opt_.backend, device_.name, os::host_memory());
+  host_keep_max_extra_ = init_host.host_total / 2;
+  host_keep_session_pending_ = false;
+  host_keep_cold_ = true;
+  host_keep_alloc_extra_ = host_keep_alloc_ppm_ = 0;
+  host_keep_measured_.store(false, std::memory_order_relaxed);
+  host_keep_key_ = plan::host_keep_key(os::os_release(), os::gpu_driver_version(), opt_.backend, backend_build_,
+                                       device_.name, init_host);
   if (host_keep_cache_on_) {
-    if (const auto cached = plan::read_host_keep(host_keep_dir_, host_keep_key_)) {
+    if (const auto cached = plan::read_host_keep(host_keep_dir_, host_keep_key_, host_keep_max_extra_)) {
       const uint64_t exec_ws = host_keep_profile_.exec_working_set;
       host_keep_profile_ = *cached;
       host_keep_profile_.exec_working_set = exec_ws;
+      host_keep_cold_ = false;
       if (opt_.verbose)
         log::info("flyx: host_keep profile loaded (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
                   gb(host_keep_profile_.measured_extra).c_str(),
@@ -2625,7 +2633,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
-    if (ok) plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable);
+    if (ok && plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable) &&
+        host_keep_cache_on_ && host_keep_profile_.has_measurement)
+      plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
     if (ok && trees_by_switch) {
       const int ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed)
                                    : opt_.max_ctx;
@@ -3554,16 +3564,19 @@ void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::Host
   const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (host_keep_measured_.load(std::memory_order_relaxed) || host_in_use() != plan.size.host) return;
+  plan::SessionObservation obs;
   const bool changed = plan::observe_first_session(&host_keep_profile_, before, after, plan.size.host,
-                                                   plan.size.host_mapped);
-  if (changed && host_keep_cache_on_) plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_);
+                                                   plan.size.host_mapped, /*allow_decrease=*/false, 0, 0, &obs);
+  if (changed && host_keep_cache_on_)
+    plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
   if (changed && opt_.verbose)
     log::info("flyx: host_keep session alloc (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
               gb(host_keep_profile_.measured_extra).c_str(),
               double(host_keep_profile_.pin_overhead_ppm) / 10000.0,
               host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
   host_keep_before_alloc_ = before;
-  host_keep_after_alloc_ = after;
+  host_keep_alloc_extra_ = obs.extra;
+  host_keep_alloc_ppm_ = obs.pin_overhead_ppm;
   host_keep_planned_host_ = plan.size.host;
   host_keep_planned_mapped_ = plan.size.host_mapped;
   host_keep_session_pending_ = true;
@@ -3574,16 +3587,27 @@ void Engine::observe_first_request(uint64_t snapshot_reserved) {
   const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (!host_keep_session_pending_) return;
-  // Stop tracking once another session allocates/frees host K/V or SnapshotStore parks a conversation so those
-  // separately budgeted bytes are never attributed to single-session runtime overhead.
-  if (host_in_use() != host_keep_planned_host_ || snapshot_reserved > 0) {
-    host_keep_session_pending_ = false;
-    host_keep_measured_.store(true, std::memory_order_release);
-    return;
-  }
-  if (plan::observe_first_session(&host_keep_profile_, host_keep_before_alloc_, after, host_keep_planned_host_,
-                                  host_keep_planned_mapped_, &host_keep_after_alloc_)) {
-    if (host_keep_cache_on_) plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_);
+  // Bound observation strictly to the first completed request so a long-lived single-session server never
+  // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
+  // SnapshotStore conversation modified host allocations during the first request.
+  host_keep_session_pending_ = false;
+  host_keep_measured_.store(true, std::memory_order_release);
+  if (host_in_use() != host_keep_planned_host_ || snapshot_reserved > 0) return;
+  const uint64_t prev_extra = host_keep_profile_.measured_extra;
+  const uint64_t prev_ppm = host_keep_profile_.pin_overhead_ppm;
+  const bool prev_cg = host_keep_profile_.cgroup_kernel_accounted;
+  const bool changed = plan::observe_first_session(&host_keep_profile_, host_keep_before_alloc_, after,
+                                                   host_keep_planned_host_, host_keep_planned_mapped_,
+                                                   /*allow_decrease=*/true, host_keep_alloc_extra_,
+                                                   host_keep_alloc_ppm_);
+  const bool cold_updated = host_keep_cold_ && host_keep_profile_.has_measurement &&
+                            (host_keep_profile_.measured_extra != prev_extra ||
+                             host_keep_profile_.pin_overhead_ppm != prev_ppm ||
+                             host_keep_profile_.cgroup_kernel_accounted != prev_cg);
+  host_keep_cold_ = false;
+  if (changed || cold_updated) {
+    if (host_keep_cache_on_)
+      plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
     if (opt_.verbose)
       log::info("flyx: host_keep measured (%s extra, pin overhead %.2f%%, cgroup_kernel=%d)",
                 gb(host_keep_profile_.measured_extra).c_str(),

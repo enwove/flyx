@@ -22,6 +22,8 @@ constexpr uint64_t kOneMillion = 1'000'000ull;
 // gigabytes on a shared host during a single session cannot corrupt pin_overhead_ppm. Real Linux/CUDA pinning
 // overhead (page tables + driver tracking + allocator rounding) is ~1.0-1.8%.
 constexpr uint64_t kMaxPinOverheadPpm = 50'000ull;
+// Absolute sanity ceiling on persisted measured_extra (16 GiB; callers also clamp to host_total / 2).
+constexpr uint64_t kMaxMeasuredExtra = 16ull << 30;
 // Minimum pinned allocation required before inferring cgroup v2 kernel accounting or proportional pin overhead.
 constexpr uint64_t kKernelDetectMinBytes = 16ull << 20;
 constexpr uint64_t kOverheadMinBytes = 256ull << 20;
@@ -34,6 +36,10 @@ uint64_t sat_add(uint64_t a, uint64_t b) {
 }
 
 uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+
+uint64_t effective_extra_cap(uint64_t max_measured_extra) {
+  return max_measured_extra > 0 ? std::min(max_measured_extra, kMaxMeasuredExtra) : kMaxMeasuredExtra;
+}
 
 // Exact floor(value * num / den) without 64-bit overflow.
 uint64_t scale_down(uint64_t value, uint64_t num, uint64_t den) {
@@ -108,10 +114,12 @@ uint64_t sample_exec_working_set(const os::HostMemory& before_model) {
 }
 
 uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& profile) {
-  // 2 * min_free keeps Linux above wmark_high (~1.5 * min_free_kbytes) with headroom for atomic DMA/kernel
-  // allocations; exec_ws protects active file-backed executable/shared-library pages that MemAvailable and
-  // cgroup_available treat as reclaimable.
-  const uint64_t watermark = sat_add(mem.min_free, mem.min_free);
+  // Headroom above Linux's WMARK_LOW (which MemAvailable already deducts via totalreserve_pages) up to WMARK_HIGH:
+  // read directly from /proc/zoneinfo (sum_zones(high - low) * page_size) when available, else the kernel's
+  // minimum watermark step (min_free / 4, since low = min + tmp and high = low + tmp with tmp >= min / 4).
+  // exec_ws protects active file-backed executable/shared-library pages that MemAvailable and cgroup_available treat
+  // as reclaimable.
+  const uint64_t watermark = mem.watermark_headroom > 0 ? mem.watermark_headroom : (mem.min_free / 4);
   const uint64_t exec_ws = profile.exec_working_set > 0 ? profile.exec_working_set : fallback_exec_working_set(mem);
   return sat_add(watermark, exec_ws);
 }
@@ -123,14 +131,18 @@ uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile) {
 
 uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfile& profile) {
   const uint64_t machine_raw = mem.host_available > 0 ? mem.host_available : mem.available;
-  // On Linux kernels with free CMA pages (CmaFree > 0, e.g. Linux 7.0), MemAvailable includes CmaFree even though
-  // unmovable pinned host allocations (cuMemCreate(HOST) / cudaHostAlloc) cannot allocate from MIGRATE_CMA.
+  // On Linux kernels with CMA regions (CmaTotal / CmaFree > 0, e.g. Linux 7.0), unmovable pinned host allocations
+  // (cuMemCreate(HOST) / cudaHostAlloc) cannot allocate from MIGRATE_CMA even when MemAvailable counts those pages.
   const uint64_t machine_pinnable = sat_sub(machine_raw, mem.cma_free);
   if (!mem.cgroup_limited()) return machine_pinnable;
   uint64_t cg_avail = mem.cgroup_available;
   if (mem.cgroup_v2 && (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0)) {
-    const uint64_t cg_held = cgroup_non_file(mem);
-    cg_avail = std::min(cg_avail, sat_sub(mem.cgroup_limit, cg_held));
+    // Use per-level non_file_available when populated by cgroup_memory() so nested hierarchies never mix a child's
+    // limit with a parent's counters; fall back to single-level calculation for synthetic HostMemory snapshots.
+    const uint64_t cg_non_file_avail = mem.cgroup_non_file_available != UINT64_MAX
+                                           ? mem.cgroup_non_file_available
+                                           : sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
+    cg_avail = std::min(cg_avail, cg_non_file_avail);
   }
   return std::min(machine_pinnable, cg_avail);
 }
@@ -166,18 +178,25 @@ bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, c
     }
   }
   // Measure non-weight runtime growth during backend open (CUDA context, host metadata) for cold-start floor.
+  // On Linux, pinned weights appear in RssShmem or cgroup kernel; on Windows, pinned allocations raise
+  // PrivateWorkingSetSize (process_anon) while process_shmem stays near 0. Subtract offloaded_pinned_bytes from
+  // the combined process delta whenever process counters reflect the pinned allocation.
   const uint64_t anon_delta = sat_sub(after_open.process_anon, before_open.process_anon);
   const uint64_t shmem_delta = sat_sub(after_open.process_shmem, before_open.process_shmem);
-  const uint64_t non_weight_anon = sat_sub(anon_delta, offloaded_pageable_bytes);
-  const uint64_t non_weight_shmem = sat_sub(shmem_delta, offloaded_pinned_bytes);
-  const uint64_t open_runtime = sat_add(non_weight_anon, non_weight_shmem);
+  const uint64_t proc_delta = sat_add(anon_delta, shmem_delta);
+  const bool proc_includes_pinned =
+      offloaded_pinned_bytes > 0 && proc_delta >= sat_add(offloaded_pageable_bytes, offloaded_pinned_bytes / 2);
+  const uint64_t planned_open_in_proc =
+      sat_add(offloaded_pageable_bytes, proc_includes_pinned ? offloaded_pinned_bytes : 0);
+  const uint64_t open_runtime = sat_sub(proc_delta, planned_open_in_proc);
+  profile->attempt_open_growth = open_runtime;
+  profile->attempt_lower_growth = 0;
   profile->load_runtime_growth = std::max(profile->load_runtime_growth, open_runtime);
 
   // If open() pinned substantial offloaded weights, we can already measure proportional pinning overhead on Load #1.
   if (offloaded_pinned_bytes >= kOverheadMinBytes && before_open.host_available > 0 && after_open.host_available > 0) {
     const uint64_t avail_drop = sat_sub(before_open.host_available, after_open.host_available);
-    const uint64_t accounted =
-        sat_add(sat_add(offloaded_pinned_bytes, offloaded_pageable_bytes), open_runtime);
+    const uint64_t accounted = sat_add(sat_add(offloaded_pinned_bytes, offloaded_pageable_bytes), open_runtime);
     const uint64_t ppm = measure_pin_ppm(avail_drop, accounted, offloaded_pinned_bytes);
     if (ppm > profile->pin_overhead_ppm) {
       if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta || !profile->has_measurement) persisted_changed = true;
@@ -194,12 +213,15 @@ void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower,
   uint64_t cg_growth = 0;
   if (after_lower.cgroup_v2) cg_growth = sat_sub(cgroup_non_file(after_lower), cgroup_non_file(before_lower));
   const uint64_t growth = std::max(proc_growth, cg_growth);
-  profile->load_runtime_growth = sat_add(profile->load_runtime_growth, growth);
+  profile->attempt_lower_growth = std::max(profile->attempt_lower_growth, growth);
+  profile->load_runtime_growth =
+      std::max(profile->load_runtime_growth, sat_add(profile->attempt_open_growth, profile->attempt_lower_growth));
 }
 
 bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& before_alloc,
                            const os::HostMemory& after_peak, uint64_t planned_host_bytes,
-                           uint64_t planned_mapped_bytes, const os::HostMemory* after_alloc) {
+                           uint64_t planned_mapped_bytes, bool allow_decrease, uint64_t floor_extra,
+                           uint64_t floor_ppm, SessionObservation* obs_out) {
   if (!profile) return false;
   bool changed = false;
 
@@ -218,65 +240,69 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
     const uint64_t dk = sat_sub(after_peak.cgroup_kernel, before_alloc.cgroup_kernel);
     const uint64_t d_unattributed_held = sat_sub(cg_held_delta, cg_anon_shmem_delta);
     const uint64_t threshold = std::min<uint64_t>(mapped / 2, 64ull << 20);
-    if (std::max(dk, d_unattributed_held) >= threshold && !profile->cgroup_kernel_accounted) {
-      profile->cgroup_kernel_accounted = true;
+    if (std::max(dk, d_unattributed_held) >= threshold) {
+      if (!profile->cgroup_kernel_accounted) {
+        profile->cgroup_kernel_accounted = true;
+        changed = true;
+      }
+    } else if (allow_decrease && profile->cgroup_kernel_accounted && before_alloc.cgroup_kernel < mapped / 2) {
+      // Only clear a cached true flag when pre-existing cgroup kernel pages are strictly less than mapped / 2, so
+      // reusing a warm NVIDIA driver pool on Linux >= 7.0 can never falsely clear cgroup_kernel_accounted.
+      profile->cgroup_kernel_accounted = false;
       changed = true;
     }
   }
 
-  // 2. Measure fixed host growth beyond planned_host_bytes (process- and cgroup-scoped so unrelated host processes
-  // cannot inflate measured_extra).
-  // On Linux, cuMemCreate(HOST) + cuMemMap is counted in /proc/self/status RssShmem alongside cudaHostAlloc,
-  // whereas cgroup v2 memory.stat `shmem` only counts cudaHostAlloc (cuMemCreate goes to `kernel` / memory.current).
-  // When process_shmem reflects the mapped allocation, compare proc_delta against full planned_host_bytes so the
-  // planned mapped K/V is never mistaken for extra growth.
+  // 2. Measure fixed host growth beyond planned_host_bytes directly against before_alloc (process- and cgroup-scoped
+  // so unrelated host processes cannot inflate measured_extra, and lazy checkpoints/pageable K/V already budgeted in
+  // planned_host_bytes are never double-counted).
+  // On Linux, cuMemCreate(HOST) + cuMemMap is counted in RssShmem alongside cudaHostAlloc; on Windows, pinned/mapped
+  // allocations raise PrivateWorkingSetSize (process_anon). Detect via combined p_delta whenever process counters
+  // reflect the mapped allocation so planned mapped K/V is never mistaken for extra growth on either OS.
   const uint64_t planned_in_proc = sat_sub(planned_host_bytes, mapped);
-  auto overshoot_against_plan = [&](const os::HostMemory& snap, uint64_t* accounted_out) -> uint64_t {
-    const uint64_t p_anon = sat_sub(snap.process_anon, before_alloc.process_anon);
-    const uint64_t p_shmem = sat_sub(snap.process_shmem, before_alloc.process_shmem);
-    const uint64_t p_delta = sat_add(p_anon, p_shmem);
-    const bool proc_includes_mapped = mapped > 0 && p_shmem >= sat_add(planned_in_proc, mapped / 2);
-    const uint64_t planned_for_proc = proc_includes_mapped ? planned_host_bytes : planned_in_proc;
-    uint64_t ov = sat_sub(p_delta, planned_for_proc);
-    uint64_t acc = sat_add(planned_host_bytes, ov);
-    if (snap.cgroup_v2) {
-      const uint64_t snap_cg_delta = sat_sub(cgroup_non_file(snap), cgroup_non_file(before_alloc));
-      const uint64_t planned_in_cg = profile->cgroup_kernel_accounted ? planned_host_bytes : planned_in_proc;
-      const uint64_t cg_ov = sat_sub(snap_cg_delta, planned_in_cg);
-      if (cg_ov > ov) {
-        ov = cg_ov;
-        acc = profile->cgroup_kernel_accounted ? snap_cg_delta : sat_add(planned_host_bytes, ov);
-      }
+  const uint64_t p_anon = sat_sub(after_peak.process_anon, before_alloc.process_anon);
+  const uint64_t p_shmem = sat_sub(after_peak.process_shmem, before_alloc.process_shmem);
+  const uint64_t p_delta = sat_add(p_anon, p_shmem);
+  const bool proc_includes_mapped = mapped > 0 && p_delta >= sat_add(planned_in_proc, mapped / 2);
+  const uint64_t planned_for_proc = proc_includes_mapped ? planned_host_bytes : planned_in_proc;
+  uint64_t ov = sat_sub(p_delta, planned_for_proc);
+  uint64_t accounted_delta = sat_add(planned_host_bytes, ov);
+  if (after_peak.cgroup_v2) {
+    const uint64_t planned_in_cg = profile->cgroup_kernel_accounted ? planned_host_bytes : planned_in_proc;
+    const uint64_t cg_ov = sat_sub(cg_held_delta, planned_in_cg);
+    if (cg_ov > ov) {
+      ov = cg_ov;
+      accounted_delta = profile->cgroup_kernel_accounted ? cg_held_delta : sat_add(planned_host_bytes, ov);
     }
-    if (accounted_out) *accounted_out = acc;
-    return ov;
-  };
+  }
+  const uint64_t extra = std::max(ov, floor_extra);
 
-  uint64_t accounted_delta = 0;
-  uint64_t extra = overshoot_against_plan(after_peak, &accounted_delta);
+  // Reject implausible spikes past the sanity ceiling (e.g. a cgroup sibling allocating gigabytes during measurement)
+  // so they cannot poison the persisted profile.
+  const uint64_t sane_cap =
+      effective_extra_cap(before_alloc.host_total > 0 ? before_alloc.host_total / 2 : 0);
+  if (extra > sane_cap) return false;
 
-  // When `after_alloc` (immediately after seq_new_in) is provided, any further process or non-file cgroup growth
-  // during request execution (CUDA graphs, prefill staging, tokenizer/runtime buffers) is real runtime overhead
-  // beyond K/V even when seq_new_in did not fault every planned checkpoint/K/V page eagerly.
-  if (after_alloc) {
-    const uint64_t alloc_ov = overshoot_against_plan(*after_alloc, nullptr);
-    const uint64_t post_proc = sat_add(sat_sub(after_peak.process_anon, after_alloc->process_anon),
-                                       sat_sub(after_peak.process_shmem, after_alloc->process_shmem));
-    uint64_t post_cg = 0;
-    if (after_peak.cgroup_v2) {
-      post_cg = sat_sub(cgroup_non_file(after_peak), cgroup_non_file(*after_alloc));
-    }
-    const uint64_t post_extra = std::max(post_proc, post_cg);
-    const uint64_t combined = sat_add(alloc_ov, post_extra);
-    if (combined > extra) extra = combined;
+  if (obs_out) {
+    obs_out->extra = extra;
+    obs_out->pin_overhead_ppm = 0;
+    obs_out->pin_overhead_measured = false;
   }
 
   // 3. Measure proportional pinning overhead (page tables + driver tracking beyond 1:1) when a session pins >= 256 MiB.
   if (planned_host_bytes >= kOverheadMinBytes && before_alloc.host_available > 0 && after_peak.host_available > 0) {
     const uint64_t avail_drop = sat_sub(before_alloc.host_available, after_peak.host_available);
-    const uint64_t ppm = measure_pin_ppm(avail_drop, accounted_delta, planned_host_bytes);
+    const uint64_t ppm = std::min(std::max(measure_pin_ppm(avail_drop, accounted_delta, planned_host_bytes), floor_ppm),
+                                  kMaxPinOverheadPpm);
+    if (obs_out) {
+      obs_out->pin_overhead_ppm = ppm;
+      obs_out->pin_overhead_measured = true;
+    }
     if (ppm > profile->pin_overhead_ppm) {
       if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta) changed = true;
+      profile->pin_overhead_ppm = ppm;
+    } else if (allow_decrease && profile->pin_overhead_ppm > ppm) {
+      if (profile->pin_overhead_ppm - ppm >= kPersistPpmDelta) changed = true;
       profile->pin_overhead_ppm = ppm;
     }
   }
@@ -288,16 +314,20 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
   } else if (extra > profile->measured_extra) {
     if (extra - profile->measured_extra >= kPersistExtraDelta) changed = true;
     profile->measured_extra = extra;
+  } else if (allow_decrease && profile->measured_extra > extra) {
+    if (profile->measured_extra - extra >= kPersistExtraDelta) changed = true;
+    profile->measured_extra = extra;
   }
   return changed;
 }
 
-std::string host_keep_key(const std::string& os_release, const std::string& backend, const std::string& device,
-                          const os::HostMemory& mem) {
+std::string host_keep_key(const std::string& os_release, const std::string& driver_version, const std::string& backend,
+                          const std::string& backend_build, const std::string& device, const os::HostMemory& mem) {
   std::string cg = "nocg";
   if (mem.cgroup_v2) cg = mem.cgroup_limited() ? "cg2:lim" : "cg2:unlim";
   else if (mem.cgroup_limited()) cg = "cg1:lim";
-  return "v1|" + sanitize_field(os_release) + "|" + sanitize_field(backend) + "|" + sanitize_field(device) + "|" + cg;
+  return "v2|" + sanitize_field(os_release) + "|" + sanitize_field(driver_version) + "|" + sanitize_field(backend) +
+         "|" + sanitize_field(backend_build) + "|" + sanitize_field(device) + "|" + cg;
 }
 
 bool host_keep_cache_enabled(const std::string& dir, const std::string& backend_opts) {
@@ -327,40 +357,53 @@ std::string host_keep_path(const std::string& dir, const std::string& key) {
   return dir + "/host-keep-" + hex + ".txt";
 }
 
-std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key) {
+std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key,
+                                              uint64_t max_measured_extra) {
   if (dir.empty() || key.empty()) return std::nullopt;
-  std::ifstream in(os::to_path(host_keep_path(dir, key)));
+  std::ifstream in(os::to_path(host_keep_path(dir, key)), std::ios::binary);
   std::string line;
   if (!std::getline(in, line)) return std::nullopt;
   if (!line.empty() && line.back() == '\r') line.pop_back();
   if (line != key) return std::nullopt;
 
+  const uint64_t extra_cap = effective_extra_cap(max_measured_extra);
   HostKeepProfile p;
-  bool got_extra = false;
+  bool got_extra = false, got_ppm = false, got_cg = false;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
     const size_t eq = line.find('=');
-    if (eq == std::string::npos) continue;
+    if (eq == std::string::npos) return std::nullopt;
     const std::string_view k(line.data(), eq);
     const std::string_view v(line.data() + eq + 1, line.size() - eq - 1);
     uint64_t n = 0;
-    if (!parse_u64(v, &n)) continue;
+    if (!parse_u64(v, &n)) return std::nullopt;
     if (k == "measured_extra") {
+      if (got_extra || n > extra_cap) return std::nullopt;
       p.measured_extra = n;
       got_extra = true;
     } else if (k == "pin_overhead_ppm") {
-      p.pin_overhead_ppm = std::min(n, kMaxPinOverheadPpm);
+      if (got_ppm || n > kMaxPinOverheadPpm) return std::nullopt;
+      p.pin_overhead_ppm = n;
+      got_ppm = true;
     } else if (k == "cgroup_kernel_accounted") {
-      p.cgroup_kernel_accounted = (n != 0);
+      if (got_cg || n > 1) return std::nullopt;
+      p.cgroup_kernel_accounted = (n == 1);
+      got_cg = true;
+    } else {
+      return std::nullopt;
     }
   }
-  if (!got_extra) return std::nullopt;
+  if (!got_extra || !got_ppm || !got_cg) return std::nullopt;
   p.has_measurement = true;
   return p;
 }
 
-bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& profile) {
+bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& profile,
+                     uint64_t max_measured_extra) {
   if (dir.empty() || key.empty() || !profile.has_measurement) return false;
+  const uint64_t extra_cap = effective_extra_cap(max_measured_extra);
+  if (profile.measured_extra > extra_cap || profile.pin_overhead_ppm > kMaxPinOverheadPpm) return false;
   const std::filesystem::path target = os::to_path(host_keep_path(dir, key));
   std::error_code ec;
   std::filesystem::create_directories(target.parent_path(), ec);
@@ -397,15 +440,31 @@ bool write_host_keep(const std::string& dir, const std::string& key, const HostK
   }
   if (!staging.f) return false;
   const std::string text = key + "\nmeasured_extra=" + std::to_string(profile.measured_extra) +
-                           "\npin_overhead_ppm=" + std::to_string(std::min(profile.pin_overhead_ppm, kMaxPinOverheadPpm)) +
+                           "\npin_overhead_ppm=" + std::to_string(profile.pin_overhead_ppm) +
                            "\ncgroup_kernel_accounted=" + (profile.cgroup_kernel_accounted ? "1" : "0") + "\n";
   std::FILE* f = staging.f;
-  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size() && std::fflush(f) == 0;
   staging.f = nullptr;
   const bool closed = std::fclose(f) == 0;
   if (!wrote || !closed) return false;
+#ifdef _WIN32
+  // On Windows, replacing a target another process is concurrently reading or replacing can return a transient
+  // sharing violation / access denied; retry briefly before giving up.
+  bool renamed = false;
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    ec.clear();
+    std::filesystem::rename(staging.path, target, ec);
+    if (!ec) {
+      renamed = true;
+      break;
+    }
+    os::sleep_ms(1 + attempt * 2);
+  }
+  if (!renamed) return false;
+#else
   std::filesystem::rename(staging.path, target, ec);
   if (ec) return false;
+#endif
   staging.placed = true;
   return true;
 }

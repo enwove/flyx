@@ -367,7 +367,11 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
-  const plan::HostKeepProfile& host_keep_profile() const { return host_keep_profile_; }
+  plan::HostKeepProfile host_keep_profile() const {
+    std::lock_guard<std::mutex> lock(host_keep_mu_);
+    return host_keep_profile_;
+  }
+  const std::string& host_keep_key() const { return host_keep_key_; }
   std::optional<os::HostMemory> begin_host_keep_measure(const plan::SessionPlan& plan);
   void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
   void observe_first_request(uint64_t snapshot_reserved = 0);
@@ -625,10 +629,12 @@ class Engine {
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;
   bool host_keep_cache_on_ = false;
+  bool host_keep_cold_ = false;
   bool host_keep_session_pending_ = false;
   os::HostMemory host_keep_before_alloc_;
-  os::HostMemory host_keep_after_alloc_;
+  uint64_t host_keep_alloc_extra_ = 0, host_keep_alloc_ppm_ = 0;
   uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
+  uint64_t host_keep_max_extra_ = 0;
   std::atomic<bool> host_keep_measured_{false};
 };
 

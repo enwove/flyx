@@ -2681,6 +2681,125 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_host_keep_engine_path(const std::string& model) {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / ("flyx_hk_engine_" + std::to_string(os::process_id()));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+  struct Guard {
+    std::string saved;
+    std::filesystem::path dir;
+    ~Guard() {
+      set_profile_dir(saved);
+      std::error_code ignored;
+      std::filesystem::remove_all(dir, ignored);
+    }
+  } guard{saved_dir, tmp_dir};
+  set_profile_dir(tmp_dir.string());
+
+  auto make_opts = [] {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_free_vram = 14ull << 30;
+    g_target_bytes = 256ull << 20;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 512;
+    eo.ctx_given = true;
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.plan_switch = "off";
+    return eo;
+  };
+  auto run_one = [](Session& s, std::string* err) {
+    GenerateRequest rq;
+    rq.prompt = {1, 2, 3, 4};
+    rq.max_new_tokens = 2;
+    rq.sampling.temperature = 0;
+    GenerateResult res;
+    return generate(s, rq, {}, &res, err) == 0;
+  };
+
+  // 1. Cold load -> Session::init() -> 1st generate() measures and persists v2 host-keep-*.txt on disk.
+  std::string key;
+  uint64_t after_first = 0;
+  {
+    Engine e;
+    std::string err;
+    check(e.load(model, make_opts(), &err), "host_keep engine load #1: " + err);
+    key = e.host_keep_key();
+    check(key.rfind("v2|", 0) == 0, "Engine host_keep_key uses v2 format: " + key);
+    check(!e.host_keep_profile().has_measurement, "cold Engine starts without a cached host_keep measurement");
+    Session s(&e);
+    check(s.init(&err), "host_keep engine session init #1: " + err);
+    check(run_one(s, &err), "host_keep engine generate #1: " + err);
+    const auto p1 = e.host_keep_profile();
+    after_first = p1.measured_extra;
+    const auto disk1 = plan::read_host_keep(tmp_dir.string(), key);
+    check(p1.has_measurement && disk1.has_value() && disk1->has_measurement &&
+              disk1->measured_extra == p1.measured_extra,
+          "Engine -> Session::init() -> generate() persists readable host-keep-*.txt");
+
+    // 2. Bounded single-request window: faulting 64 MiB of private memory before/during a 2nd request on the same
+    // session must NOT ratchet measured_extra upward (host_keep_measured_ is sealed after the 1st request).
+    volatile unsigned char sink = 0;
+    std::vector<unsigned char> spike(64ull << 20, 0xA5);
+    for (size_t i = 0; i < spike.size(); i += 4096) sink ^= spike[i];
+    (void)sink;
+    check(run_one(s, &err), "host_keep engine generate #2: " + err);
+    const auto p2 = e.host_keep_profile();
+    const auto disk2 = plan::read_host_keep(tmp_dir.string(), key);
+    check(p2.measured_extra == after_first && disk2.has_value() && disk2->measured_extra == after_first,
+          "2nd request on same single-session Engine does not ratchet measured_extra (" +
+              std::to_string(p2.measured_extra) + " == " + std::to_string(after_first) + ")");
+  }
+
+  // 3. Reload + downward healing: seed an inflated valid cached record (512 MiB), reload Engine, confirm cache hit,
+  // then complete 1st request and confirm measured_extra heals downward both in memory and on disk.
+  {
+    constexpr uint64_t kInflated = 512ull << 20;
+    plan::HostKeepProfile inflated;
+    inflated.has_measurement = true;
+    inflated.measured_extra = kInflated;
+    check(plan::write_host_keep(tmp_dir.string(), key, inflated), "seed inflated host-keep record");
+    Engine e2;
+    std::string err;
+    check(e2.load(model, make_opts(), &err), "host_keep engine load #2: " + err);
+    check(e2.host_keep_profile().has_measurement && e2.host_keep_profile().measured_extra == kInflated,
+          "Engine::load() reads cached host-keep record");
+    Session s2(&e2);
+    check(s2.init(&err), "host_keep engine session init #2: " + err);
+    check(e2.host_keep_profile().measured_extra == kInflated,
+          "Session::init() alone does not decrease cached host_keep before 1st request finishes");
+    check(run_one(s2, &err), "host_keep engine generate #2 (heal): " + err);
+    const auto healed = e2.host_keep_profile();
+    const auto disk_healed = plan::read_host_keep(tmp_dir.string(), key);
+    check(healed.measured_extra < kInflated && disk_healed.has_value() &&
+              disk_healed->measured_extra == healed.measured_extra,
+          "Engine heals inflated host_keep downward after clean 1st request (" +
+              std::to_string(healed.measured_extra >> 20) + " MiB < 512 MiB)");
+  }
+
+  // 4. Corrupt / out-of-range record on disk is rejected on Engine::load() (starts cold without poisoned reserve).
+  {
+    const std::filesystem::path rec_path = os::to_path(plan::host_keep_path(tmp_dir.string(), key));
+    std::ofstream out(rec_path, std::ios::binary | std::ios::trunc);
+    out << key << "\nmeasured_extra=999999999999999\npin_overhead_ppm=0\ncgroup_kernel_accounted=0\n";
+    out.close();
+    Engine e3;
+    std::string err;
+    check(e3.load(model, make_opts(), &err), "host_keep engine load #3 (corrupt cache): " + err);
+    check(!e3.host_keep_profile().has_measurement,
+          "Engine::load() ignores corrupt / out-of-range host-keep record on disk");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
@@ -5326,6 +5445,7 @@ int main(int argc, char** argv) {
     }
     test_qsa_fit(model, delegated);
     test_reclaim_invariants(model, delegated);
+    test_host_keep_engine_path(model);
   }
 
   return flyx::test::finish("elastic_load_test");

@@ -8,9 +8,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "core/os/cgroup_memory.h"
+#include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/residency_fitter.h"
 #include "tests/common/check.h"
@@ -1557,13 +1562,15 @@ int main() {
     g_others = 0, g_split = false;
   }
   // Measured host_keep: zero hardcoded RAM fractions (does not scale as total/16 across 16..256 GiB),
-  // physical cold-start floor (2*min_free + exec_ws + load_runtime_growth), Linux CmaFree exclusion,
-  // cgroup v2 kernel accounting cap, first-session overshoot measurement, and atomic per-machine persistence.
+  // physical cold-start floor (watermark_headroom + exec_ws + load_runtime_growth), Linux CmaFree exclusion,
+  // nested cgroup v2 cap, Windows accounting, lazy K/V non-double-count, retry-safe observe_lower,
+  // downward healing, v2 key validation, corrupt cache rejection, and concurrent atomic persistence.
   {
     os::HostMemory m32, m128, m256;
     m32.total = m32.host_total = 32 * kGiB;
     m32.available = m32.host_available = 24 * kGiB;
-    m32.min_free = 67 * kMiB;
+    m32.min_free = 64 * kMiB;
+    m32.watermark_headroom = 64 * kMiB;
     m32.process_file = 300 * kMiB;
     m128 = m32;
     m128.total = m128.host_total = 128 * kGiB;
@@ -1575,12 +1582,18 @@ int main() {
     plan::HostKeepProfile cold;
     cold.exec_working_set = 300 * kMiB;
     cold.load_runtime_growth = 420 * kMiB;
-    const uint64_t expected_cold = 2 * 67 * kMiB + 300 * kMiB + 420 * kMiB;
-    check(plan::physical_host_floor(m32, cold) == 2 * 67 * kMiB + 300 * kMiB &&
+    const uint64_t expected_cold = 64 * kMiB + 300 * kMiB + 420 * kMiB;
+    check(plan::physical_host_floor(m32, cold) == 64 * kMiB + 300 * kMiB &&
               plan::host_keep(m32, cold) == expected_cold &&
               plan::host_keep(m128, cold) == expected_cold &&
               plan::host_keep(m256, cold) == expected_cold,
-          "cold-start host_keep is physically grounded and does not scale as total/16 across 32..256 GiB");
+          "cold-start host_keep uses watermark_headroom and does not scale as total/16 across 32..256 GiB");
+
+    // When watermark_headroom is absent (0), fallback uses kernel minimum step min_free / 4 (not 2 * min_free).
+    os::HostMemory m_fallback = m32;
+    m_fallback.watermark_headroom = 0;
+    check(plan::physical_host_floor(m_fallback, cold) == (64 * kMiB) / 4 + 300 * kMiB,
+          "physical_host_floor falls back to min_free / 4 when watermark_headroom is 0");
 
     // Roomy host (64/128 GiB) gets MORE host K/V budget than old total/16 (4/8 GiB) reserve.
     plan::KvTiers roomy_tiers{-1, -1};
@@ -1596,6 +1609,39 @@ int main() {
               plan::host_budget(roomy_tiers, m_cma) == m32.host_available - 3 * kGiB - expected_cold,
           "CmaFree is excluded from pinnable host memory");
 
+    // Nested cgroup v2: child 16 GiB (2 GiB used, 1 GiB kernel) under parent 64 GiB (60 GiB used, 12 GiB kernel)
+    // has 4 GiB headroom; host_pinnable_available must return 4 GiB, NEVER 0 from mixing child limit with parent current.
+    {
+      std::map<std::string, std::string> fs;
+      fs["/sys/fs/cgroup/a/b/memory.max"] = std::to_string(16 * kGiB);
+      fs["/sys/fs/cgroup/a/b/memory.current"] = std::to_string(2 * kGiB);
+      fs["/sys/fs/cgroup/a/b/memory.stat"] = "kernel " + std::to_string(1 * kGiB) + "\n";
+      fs["/sys/fs/cgroup/a/memory.max"] = std::to_string(64 * kGiB);
+      fs["/sys/fs/cgroup/a/memory.current"] = std::to_string(60 * kGiB);
+      fs["/sys/fs/cgroup/a/memory.stat"] = "kernel " + std::to_string(12 * kGiB) + "\n";
+      const os::CgroupMemory cg = os::cgroup_memory("0::/a/b\n", [&](const std::string& p) {
+        const auto it = fs.find(p);
+        return it == fs.end() ? std::string() : it->second;
+      });
+      os::HostMemory nested = m128;
+      nested.cgroup_v2 = cg.v2;
+      nested.cgroup_limit = cg.limit;
+      nested.cgroup_available = cg.available;
+      nested.cgroup_non_file_available = cg.non_file_available;
+      nested.cgroup_current = cg.current;
+      nested.cgroup_anon = cg.anon;
+      nested.cgroup_shmem = cg.shmem;
+      nested.cgroup_kernel = cg.kernel;
+      nested.cgroup_active_file = cg.active_file;
+      nested.cgroup_inactive_file = cg.inactive_file;
+      nested.total = std::min(nested.total, cg.limit);
+      nested.available = std::min(nested.available, cg.available);
+      plan::HostKeepProfile p_cg;
+      p_cg.cgroup_kernel_accounted = true;
+      check(plan::host_pinnable_available(nested, p_cg) == 4 * kGiB,
+            "nested cgroup v2 host_pinnable_available preserves 4 GiB parent headroom instead of clamping to 0");
+    }
+
     // Cgroup v2 kernel-accounted pinned memory detection (at open and first session) and cgroup ceiling.
     os::HostMemory cg_before = m128;
     cg_before.cgroup_v2 = true;
@@ -1607,6 +1653,7 @@ int main() {
     cg_before.cgroup_shmem = 512 * kMiB;
     cg_before.cgroup_kernel = 3500 * kMiB;
     cg_before.cgroup_available = 25 * kGiB;
+    cg_before.cgroup_non_file_available = 25 * kGiB;
     cg_before.total = cg_before.cgroup_limit;
     cg_before.available = cg_before.cgroup_available;
 
@@ -1636,13 +1683,13 @@ int main() {
     plan::KvTiers cg_tiers{-1, -1};
     cg_tiers.host_keep_profile = measured;
     const uint64_t cg_budget = plan::host_budget(cg_tiers, cg_before);
-    const uint64_t expected_cg_keep = 2 * 67 * kMiB + 300 * kMiB + real_extra;
+    const uint64_t expected_cg_keep = 64 * kMiB + 300 * kMiB + real_extra;
     const uint64_t raw_cg_spare = cg_before.cgroup_available - expected_cg_keep;
     check(cg_budget < raw_cg_spare && cg_budget > raw_cg_spare - 512 * kMiB && cg_budget < cg_before.cgroup_limit,
           "cgroup v2 kernel-accounted host caps K/V to cgroup pinnable room minus measured keep and pin overhead");
 
     // observe_open detects cgroup v2 kernel accounting and pin overhead on Load #1 from offloaded weights,
-    // and observe_lower accumulates cold-start load_runtime_growth.
+    // and observe_lower tracks per-attempt open + lower without summing across retries!
     {
       os::HostMemory bo = cg_before, ao = cg_before;
       const uint64_t off_pin = 6 * kGiB;
@@ -1662,12 +1709,57 @@ int main() {
       al.cgroup_current += 200 * kMiB;
       plan::observe_lower(&load1, ao, al);
       check(load1.load_runtime_growth == 328 * kMiB,
-            "observe_lower accumulates cold-start runtime growth across lower_and_time()");
+            "observe_lower combines current attempt open + lower growth (328 MiB)");
+      // Same-open re-lower (give_back / widen_prefill) and fresh retry open + lower must NOT sum across retries!
+      plan::observe_lower(&load1, ao, al);
+      check(load1.load_runtime_growth == 328 * kMiB,
+            "repeated observe_lower in same open does not accumulate via +=");
+      plan::observe_open(&load1, bo, ao, off_pin, 0);
+      plan::observe_lower(&load1, ao, al);
+      plan::observe_open(&load1, bo, ao, off_pin, 0);
+      plan::observe_lower(&load1, ao, al);
+      check(load1.load_runtime_growth == 328 * kMiB,
+            "multi-retry open + lower keeps peak single-attempt growth (328 MiB, not 928 MiB)");
+    }
+
+    // Windows-shaped HostMemory: min_free=0, watermark_headroom=0, process_shmem=0, pinned allocations appear in
+    // PrivateWorkingSetSize (process_anon), shared DLL/exe working set in process_file.
+    {
+      os::HostMemory win_before;
+      win_before.total = win_before.host_total = 32 * kGiB;
+      win_before.available = win_before.host_available = 20 * kGiB;
+      win_before.process_anon = 120 * kMiB;
+      win_before.process_file = 180 * kMiB;
+      win_before.process_rss = 300 * kMiB;
+      plan::HostKeepProfile win_prof;
+      win_prof.exec_working_set = plan::sample_exec_working_set(win_before);
+      check(win_prof.exec_working_set == 180 * kMiB && plan::physical_host_floor(win_before, win_prof) == 180 * kMiB,
+            "Windows physical_host_floor preserves executable/DLL working set");
+
+      // observe_open with 6 GiB pinned offloaded weights raising PrivateWorkingSetSize (process_anon, shmem=0):
+      os::HostMemory win_after_open = win_before;
+      win_after_open.process_anon += 6 * kGiB + 140 * kMiB;
+      win_after_open.process_rss += 6 * kGiB + 140 * kMiB;
+      win_after_open.host_available -= 6 * kGiB + 140 * kMiB;
+      win_after_open.available = win_after_open.host_available;
+      plan::observe_open(&win_prof, win_before, win_after_open, 6 * kGiB, 0);
+      check(win_prof.load_runtime_growth == 140 * kMiB,
+            "Windows observe_open subtracts pinned weights from process_anon instead of inflating load_runtime_growth");
+
+      // observe_first_session with 10 GiB mapped K/V raising PrivateWorkingSetSize (process_anon, shmem=0):
+      os::HostMemory win_after_sess = win_after_open;
+      win_after_sess.process_anon += 10 * kGiB + 210 * kMiB;
+      win_after_sess.process_rss += 10 * kGiB + 210 * kMiB;
+      win_after_sess.host_available -= 10 * kGiB + 210 * kMiB;
+      win_after_sess.available = win_after_sess.host_available;
+      check(plan::observe_first_session(&win_prof, win_after_open, win_after_sess, 10 * kGiB, 10 * kGiB) &&
+                win_prof.has_measurement && win_prof.measured_extra == 210 * kMiB,
+            "Windows observe_first_session subtracts mapped K/V from process_anon instead of recording 10.2 GiB extra");
     }
 
     // Linux < 5.18 cgroup v2 (e.g. Linux 5.15) omits `kernel` from memory.stat, yet still charges cuMemCreate(HOST)
     // mapped K/V to memory.current. observe_first_session must detect that via non-file growth beyond anon + shmem
-    // and NOT misattribute the planned mapped K/V as measured_extra.
+    // and NOT misattribute the planned mapped K/V or lazily-faulted checkpoints/pageable K/V as measured_extra.
     {
       os::HostMemory l515_before = cg_before;
       l515_before.cgroup_kernel = 0;
@@ -1702,45 +1794,144 @@ int main() {
                 p_reuse.has_measurement && p_reuse.measured_extra == real_extra,
             "RssShmem covering cuMemCreate(HOST) mapped K/V does not inflate measured_extra under driver pool reuse");
 
-      // Post-allocation request growth (after_alloc -> after_peak: CUDA graphs, prefill staging, runtime buffers)
-      // must be captured even when seq_new_in did not fault every planned non-mapped checkpoint byte eagerly.
-      os::HostMemory lazy_alloc = l515_before;
-      lazy_alloc.process_shmem += planned_mapped;  // mapped K/V allocated, 1 GiB planned checkpoints not faulted yet
-      os::HostMemory req_peak = lazy_alloc;
-      req_peak.process_anon += 70 * kMiB;
-      req_peak.process_shmem += 230 * kMiB;  // +300 MiB total post-alloc request growth (< 1 GiB lazy headroom)
-      plan::HostKeepProfile p_post;
-      const bool post_ok =
-          plan::observe_first_session(&p_post, l515_before, req_peak, planned_total, planned_mapped, &lazy_alloc);
-      check(post_ok && p_post.has_measurement && p_post.measured_extra == 300 * kMiB,
-            "observe_first_session with after_alloc captures post-alloc request growth (" +
-                std::to_string(p_post.measured_extra) + " == " + std::to_string(300 * kMiB) + ")");
+      // Lazy checkpoints / pageable K/V already budgeted in planned_total (6 GiB non-mapped): faulting 4 GiB of them
+      // plus 200 MiB runtime during request execution stays within planned_total (21.2 GiB < 23 GiB) and must NOT
+      // double-count the 4 GiB of planned lazy allocations into measured_extra!
+      os::HostMemory lazy_peak = l515_before;
+      lazy_peak.process_shmem += planned_mapped + 4 * kGiB;
+      lazy_peak.process_anon += 200 * kMiB;
+      lazy_peak.cgroup_shmem += 4 * kGiB;
+      lazy_peak.cgroup_anon += 200 * kMiB;
+      lazy_peak.cgroup_current += planned_mapped + 4 * kGiB + 200 * kMiB;
+      plan::HostKeepProfile p_lazy;
+      check(plan::observe_first_session(&p_lazy, l515_before, lazy_peak, planned_total, planned_mapped) &&
+                p_lazy.has_measurement && p_lazy.measured_extra == 0,
+            "lazy checkpoints and pageable K/V budgeted in planned_host_bytes are not double-counted into measured_extra");
+
+      // Downward healing on clean completed first request: cached 2 GiB extra + 25,000 ppm heals down to 250 MiB +
+      // 10,000 ppm when allow_decrease=true, while allow_decrease=false preserves cached values.
+      plan::HostKeepProfile p_heal;
+      p_heal.has_measurement = true;
+      p_heal.measured_extra = 2 * kGiB;
+      p_heal.pin_overhead_ppm = 25000;
+      p_heal.cgroup_kernel_accounted = true;
+      os::HostMemory heal_after = l515_after;
+      heal_after.host_available = l515_before.host_available - planned_total - real_extra - (planned_total * 10) / 1000;
+      check(!plan::observe_first_session(&p_heal, l515_before, heal_after, planned_total, planned_mapped, false) &&
+                p_heal.measured_extra == 2 * kGiB && p_heal.pin_overhead_ppm == 25000,
+            "allow_decrease=false does not lower cached host_keep before first request completes");
+      check(plan::observe_first_session(&p_heal, l515_before, heal_after, planned_total, planned_mapped, true) &&
+                p_heal.measured_extra == real_extra && p_heal.pin_overhead_ppm >= 9000 &&
+                p_heal.pin_overhead_ppm <= 11000 && p_heal.cgroup_kernel_accounted,
+            "allow_decrease=true heals measured_extra and pin_overhead_ppm downward on clean completed first request");
+
+      // cgroup_kernel_accounted downward healing guard: warm driver pool (before.cgroup_kernel >= mapped / 2) must
+      // NOT clear true when dk==0; cold pool (before.cgroup_kernel < mapped / 2) with dk==0 DOES clear it.
+      os::HostMemory warm_before = cg_before;
+      warm_before.cgroup_kernel = 10 * kGiB;  // >= mapped/2 (8.5 GiB)
+      os::HostMemory warm_after = warm_before;
+      warm_after.process_shmem += planned_total + real_extra;
+      warm_after.cgroup_shmem += planned_shmem + real_extra;
+      warm_after.cgroup_current += planned_shmem + real_extra;  // dk == 0 (driver pool reuse)
+      plan::HostKeepProfile p_warm = p_heal;
+      plan::observe_first_session(&p_warm, warm_before, warm_after, planned_total, planned_mapped, true);
+      check(p_warm.cgroup_kernel_accounted,
+            "warm NVIDIA driver pool (before.cgroup_kernel >= mapped/2) never falsely clears cgroup_kernel_accounted");
+      os::HostMemory cold_before = cg_before;
+      cold_before.cgroup_kernel = 512 * kMiB;  // < mapped/2 (8.5 GiB)
+      os::HostMemory cold_after = cold_before;
+      cold_after.process_shmem += planned_total + real_extra;
+      cold_after.cgroup_shmem += planned_shmem + real_extra;
+      cold_after.cgroup_current += planned_shmem + real_extra;  // dk == 0
+      plan::HostKeepProfile p_cold = p_heal;
+      check(plan::observe_first_session(&p_cold, cold_before, cold_after, planned_total, planned_mapped, true) &&
+                !p_cold.cgroup_kernel_accounted,
+            "cold cgroup with dk==0 heals stale cgroup_kernel_accounted back to false");
     }
 
-    // Atomic per-machine persistence round-trip, staging cleanup, and cache opt-out checks.
+    // Atomic per-machine persistence round-trip, v2 key differentiation (driver + backend build), strict read/write
+    // validation of corrupt/truncated/out-of-range files, concurrent writes, and cache opt-out checks.
     const std::filesystem::path tmp_dir =
         std::filesystem::temp_directory_path() / ("flyx_hk_test_" + std::to_string(os::process_id()));
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
-    const std::string key = plan::host_keep_key("Linux 7.0.0-43-generic", "cuda", "RTX 5060 Ti", cg_before);
+    const std::string key = plan::host_keep_key("Linux 7.0.0-43-generic", "570.124.06", "cuda",
+                                                "libflyx-cuda.so 100 200", "RTX 5060 Ti", cg_before);
+    const std::string key_other_drv = plan::host_keep_key("Linux 7.0.0-43-generic", "580.00.01", "cuda",
+                                                          "libflyx-cuda.so 100 200", "RTX 5060 Ti", cg_before);
+    const std::string key_other_bld = plan::host_keep_key("Linux 7.0.0-43-generic", "570.124.06", "cuda",
+                                                          "libflyx-cuda.so 100 201", "RTX 5060 Ti", cg_before);
+    check(key.rfind("v2|", 0) == 0 && key != key_other_drv && key != key_other_bld,
+          "v2 host_keep_key distinguishes driver version and backend build");
     check(plan::host_keep_cache_enabled(tmp_dir.string(), "") &&
               plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "expert_direct=1,strata_profile=nocache") &&
               !plan::host_keep_cache_enabled("", ""),
           "host_keep_cache_enabled honors empty/off dir and strata_profile=off|nocache");
-    check(plan::write_host_keep(tmp_dir.string(), key, measured), "write_host_keep writes atomically");
+    check(plan::write_host_keep(tmp_dir.string(), key, measured, m128.host_total / 2),
+          "write_host_keep writes atomically");
     int file_count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
       (void)entry;
       ++file_count;
     }
     check(file_count == 1, "write_host_keep leaves no stray temp files beside the record");
-    const auto reloaded = plan::read_host_keep(tmp_dir.string(), key);
+    const auto reloaded = plan::read_host_keep(tmp_dir.string(), key, m128.host_total / 2);
     check(reloaded.has_value() && reloaded->has_measurement && reloaded->measured_extra == measured.measured_extra &&
               reloaded->pin_overhead_ppm == measured.pin_overhead_ppm &&
               reloaded->cgroup_kernel_accounted == measured.cgroup_kernel_accounted,
           "read_host_keep round-trips measured_extra, pin_overhead_ppm, and cgroup_kernel_accounted");
+
+    // Out-of-range write rejected; corrupt/truncated/out-of-range files on disk rejected by read_host_keep.
+    plan::HostKeepProfile insane = measured;
+    insane.measured_extra = 20 * kGiB;
+    check(!plan::write_host_keep(tmp_dir.string(), key, insane, 8 * kGiB),
+          "write_host_keep refuses out-of-range measured_extra");
+    const std::filesystem::path rec_path = os::to_path(plan::host_keep_path(tmp_dir.string(), key));
+    auto write_raw = [&](const std::string& content) {
+      std::ofstream out(rec_path, std::ios::binary | std::ios::trunc);
+      out << content;
+    };
+    write_raw(key + "\nmeasured_extra=12345\n");  // truncated: missing ppm & cg
+    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+          "read_host_keep rejects truncated record missing required fields");
+    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\ngarbage\n");
+    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+          "read_host_keep rejects record containing malformed line");
+    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=999999\ncgroup_kernel_accounted=0\n");
+    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+          "read_host_keep rejects out-of-range pin_overhead_ppm");
+    write_raw(key + "\nmeasured_extra=12345\npin_overhead_ppm=100\ncgroup_kernel_accounted=2\n");
+    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+          "read_host_keep rejects cgroup_kernel_accounted outside {0, 1}");
+    write_raw(key + "\nmeasured_extra=" + std::to_string(10 * kGiB) +
+              "\npin_overhead_ppm=100\ncgroup_kernel_accounted=0\n");
+    check(!plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB).has_value(),
+          "read_host_keep rejects measured_extra above max_measured_extra");
+
+    // Concurrent writers leave a valid record and zero stray staging files.
+    {
+      std::vector<std::thread> writers;
+      for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([&, t]() {
+          for (int iter = 0; iter < 15; ++iter) {
+            plan::HostKeepProfile p = measured;
+            p.measured_extra = uint64_t(t * 100 + iter + 1) * kMiB;
+            plan::write_host_keep(tmp_dir.string(), key, p, 8 * kGiB);
+          }
+        });
+      }
+      for (auto& w : writers) w.join();
+      int after_files = 0;
+      for (const auto& entry : std::filesystem::directory_iterator(tmp_dir, ec)) {
+        (void)entry;
+        ++after_files;
+      }
+      const auto final_rec = plan::read_host_keep(tmp_dir.string(), key, 8 * kGiB);
+      check(after_files == 1 && final_rec.has_value() && final_rec->has_measurement,
+            "concurrent write_host_keep leaves exactly one valid record and no stray staging files");
+    }
     std::filesystem::remove_all(tmp_dir, ec);
   }
 

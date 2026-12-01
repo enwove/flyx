@@ -23,7 +23,8 @@ namespace flyx::plan {
 // Transient per-load fields (not persisted; ground the cold-start floor before a measurement exists):
 // - exec_working_set: file-backed executable/shared-library RSS sampled before mapping model weights, which
 //   MemAvailable and cgroup_available treat as reclaimable even though evicting it thrashes or OOMs the process.
-// - load_runtime_growth: non-weight anonymous + shared runtime growth observed across open() + lower_and_time().
+// - load_runtime_growth: peak non-weight anonymous + shared runtime growth observed across open() + lower_and_time()
+//   for any single load attempt (retries replace the attempt's counters instead of summing across attempts).
 struct HostKeepProfile {
   bool has_measurement = false;
   uint64_t measured_extra = 0;
@@ -32,10 +33,19 @@ struct HostKeepProfile {
 
   uint64_t exec_working_set = 0;
   uint64_t load_runtime_growth = 0;
+  uint64_t attempt_open_growth = 0;
+  uint64_t attempt_lower_growth = 0;
+};
+
+struct SessionObservation {
+  uint64_t extra = 0;
+  uint64_t pin_overhead_ppm = 0;
+  bool pin_overhead_measured = false;
 };
 
 // Physical floor derived solely from OS and process counters (zero hardcoded GiB or RAM fractions):
-//   2 * min_free (kernel wmark_high + atomic DMA reserve) + active executable/shared-library working set.
+//   watermark_headroom (Linux /proc/zoneinfo sum_zones(high - low) above WMARK_LOW already deducted by MemAvailable;
+//   falls back to min_free / 4 when zoneinfo is unavailable) + active executable/shared-library working set.
 uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& profile);
 
 // Host bytes kept free for the kernel, executable working set, and post-plan runtime/first-request growth:
@@ -43,8 +53,8 @@ uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& p
 uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile);
 
 // Host bytes available to pin before subtracting host_keep() and reserved:
-// - Subtracts Linux CmaFree (included in MemAvailable, unclaimable by unmovable pinned allocations).
-// - Bounds by the tightest cgroup v2 headroom (limit - max(held, anon + shmem + kernel)) when cgroup-limited.
+// - Subtracts Linux max(CmaTotal, CmaFree) (unclaimable by unmovable pinned allocations).
+// - Bounds by the tightest per-level cgroup v2 non-file headroom when cgroup-limited.
 uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfile& profile);
 
 // Host bytes available for offloaded weights or pinned K/V after subtracting the reserve (ram_reserve >= 0 overrides
@@ -57,32 +67,39 @@ uint64_t host_room_for(const os::HostMemory& mem, uint64_t reserved, int64_t ram
 uint64_t sample_exec_working_set(const os::HostMemory& before_model);
 
 // Update transient and cgroup-accounting signals across backend open() (with known offloaded weight bytes).
+// Resets per-attempt lower growth so retries never accumulate across attempts.
 // Returns true if persisted fields (cgroup_kernel_accounted or pin_overhead_ppm) changed.
 bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
                   uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes);
 
-// Update cold-start runtime growth across lower_and_time() (CUDA graphs, workspaces, driver init).
+// Update cold-start runtime growth across lower_and_time() (CUDA graphs, workspaces, driver init) for the current
+// attempt without summing across retries.
 void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower, const os::HostMemory& after_lower);
 
-// Measure first-session + request host growth past `planned_host_bytes` (of which `planned_mapped_bytes` is
-// device-mapped). When `after_alloc` (sampled immediately after seq_new_in) is provided, post-allocation runtime
-// growth (after_alloc -> after_peak: CUDA graphs, prefill staging, checkpoints) is also captured directly even when
-// seq_new_in allocates some planned bytes lazily. Detects cgroup v2 kernel accounting, updates measured_extra and
-// pin_overhead_ppm, and returns true if persisted fields changed and should be saved.
+// Measure first-session + first-request host growth past `planned_host_bytes` (of which `planned_mapped_bytes` is
+// device-mapped) by comparing `after_peak` directly against `before_alloc` (so lazy checkpoints and pageable K/V
+// budgeted in `planned_host_bytes` are never double-counted). Detects cgroup v2 kernel accounting, updates
+// measured_extra and pin_overhead_ppm, and when `allow_decrease` is true (a clean completed first request), allows
+// downward correction across loads (keeping `floor_extra` / `floor_ppm` from earlier in the same load and guarding
+// `cgroup_kernel_accounted` against warm driver pool reuse). Returns true if persisted fields changed.
 bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& before_alloc,
                            const os::HostMemory& after_peak, uint64_t planned_host_bytes,
-                           uint64_t planned_mapped_bytes, const os::HostMemory* after_alloc = nullptr);
+                           uint64_t planned_mapped_bytes, bool allow_decrease = false, uint64_t floor_extra = 0,
+                           uint64_t floor_ppm = 0, SessionObservation* obs_out = nullptr);
 
-// Machine cache key for host-keep-<hash>.txt (OS release, backend, device, cgroup v2 mode).
-std::string host_keep_key(const std::string& os_release, const std::string& backend, const std::string& device,
-                          const os::HostMemory& mem);
+// Machine cache key for host-keep-<hash>.txt (OS release, GPU driver version, backend, backend build, device, cgroup).
+std::string host_keep_key(const std::string& os_release, const std::string& driver_version, const std::string& backend,
+                          const std::string& backend_build, const std::string& device, const os::HostMemory& mem);
 
 // True when host-keep disk caching is enabled (dir non-empty and backend_opts does not set strata_profile=off|nocache).
 bool host_keep_cache_enabled(const std::string& dir, const std::string& backend_opts);
 
 // Atomic per-machine persistence in os::strata_profile_dir() (same directory and "wbx" staging as session-room).
+// `max_measured_extra` (0 = default 16 GiB ceiling) bounds sane measured_extra values (callers pass host_total / 2).
 std::string host_keep_path(const std::string& dir, const std::string& key);
-std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key);
-bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& profile);
+std::optional<HostKeepProfile> read_host_keep(const std::string& dir, const std::string& key,
+                                              uint64_t max_measured_extra = 0);
+bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& profile,
+                     uint64_t max_measured_extra = 0);
 
 }  // namespace flyx::plan
