@@ -70,13 +70,15 @@ class BatchTimer {
   int size() const;
   // Milliseconds per round of plans[i] on sequence i together (launch_batch; plans.size() sequences, at most size()):
   // from the prompt's end, three timed after two untimed ones (the batch's graph captured), two in flight.  0 where the
-  // backend refuses the batch.
+  // backend refuses the batch or a read fails, every round it can read read back first; a sequence a failed read
+  // leaves with a round in flight stops the timer: 0 from then on, nothing more run on its sequences.
   double time(const std::vector<flyx_plan*>& plans);
 
  private:
   struct Seqs;
   const flyx_backend_api* api_;
   std::unique_ptr<Seqs> seqs_;
+  bool stopped_ = false;
 };
 
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill

@@ -299,22 +299,34 @@ int BatchTimer::size() const { return static_cast<int>(seqs_->seqs.size()); }
 
 double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
   const int n = static_cast<int>(plans.size());
-  if (n < 1 || n > size()) return 0;
+  if (n < 1 || n > size() || stopped_) return 0;
   flyx_gen_params g{};
   g.limit = 0;
   const std::vector<const flyx_gen_params*> gens(size_t(n), &g);
   flyx_seq* const* seqs = seqs_->seqs.data();
   flyx_round_result r{};
-  int in_flight = 0;
-  // The batches in flight read back: every sequence's round of the oldest.
-  auto read_one = [&] {
+  // Each sequence's rounds launched and not read, counted apart: a read that fails leaves its round in flight (the
+  // CUDA backend's), so after one the sequences hold different numbers of them.
+  std::vector<int> unread(size_t(n), 0);
+  // Every sequence's round of the oldest batch read back.
+  auto read_oldest = [&] {
     bool ok = true;
-    for (int i = 0; i < n; ++i) ok = api_->read(seqs[i], &r) == 0 && ok;
+    for (int i = 0; i < n; ++i)
+      if (api_->read(seqs[i], &r) == 0) --unread[size_t(i)];
+      else ok = false;
     return ok;
   };
+  // Every sequence's rounds read back, each till one of its reads fails; one left with a round in flight stops the
+  // timer (the next timing would restore it with that round unread).
   auto drain = [&] {
     bool ok = true;
-    for (; in_flight > 0; --in_flight) ok = read_one() && ok;
+    for (int i = 0; i < n; ++i)
+      for (; unread[size_t(i)] > 0; --unread[size_t(i)])
+        if (api_->read(seqs[i], &r) != 0) {
+          ok = false;
+          break;
+        }
+    for (const int u : unread) stopped_ = stopped_ || u > 0;
     return ok;
   };
   // As time_rounds' rounds: from the prompt's end, untimed batches (modules loaded, the batch's graph captured), then
@@ -332,13 +344,14 @@ double BatchTimer::time(const std::vector<flyx_plan*>& plans) {
       if (!drain()) return 0;
       t0 = os::now_ms();
     }
-    if (api_->launch_batch(plans.data(), seqs, gens.data(), n) != 0) {
+    if (api_->launch_batch(plans.data(), seqs, gens.data(), n) != 0) {  // a batch refused runs nothing
       drain();  // nothing left in flight on the sequences the next timing restores
       return 0;
     }
-    if (++in_flight == FLYX_MAX_IN_FLIGHT) {
-      if (!read_one()) return 0;
-      --in_flight;
+    for (int& u : unread) ++u;
+    if (unread[0] == FLYX_MAX_IN_FLIGHT && !read_oldest()) {
+      drain();
+      return 0;
     }
   }
   if (!drain()) return 0;

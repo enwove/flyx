@@ -5,12 +5,17 @@
 // tokens, on a quiet machine and while every core ran other work.  And spec::time_rounds against a backend whose read
 // fails at each call in turn (the warm-up's, a timed round's, the last drain of one): a round it says it timed had
 // every read of its launches succeed; the others keep the 1.0 ms stand-in and say so; a round of any kind that finds the
-// device's context failed fails the load.  No model.
+// device's context failed fails the load.  And spec::BatchTimer against a backend of three sequences that keeps a
+// round a read fails on in flight and refuses a restore while one is (the CUDA backend's): a read failing at each call
+// of a timing in turn, or every read from one on, leaves no sequence it restores again with a round in flight; its
+// sequences each leave the device what it is asked to keep free.  No model.
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/speculation/calibrate.h"
@@ -212,6 +217,138 @@ void timed_rounds_had_no_failed_read() {
   check(kept(0, nullptr) == 0, "no reserve asked: unchecked");
 }
 
+// ---- BatchTimer: no restore of a sequence with a round in flight ---------------------------------------------------
+
+// Three sequences as the CUDA backend keeps them: each one's rounds in flight (a sampled prefill's entry among them),
+// a read that fails leaving its round there, a restore, rewind or checkpoint refused while one is.
+struct Fleet {
+  int unread[3] = {};
+  int made = 0, reads = 0;
+  int fail_at = -1, fail_from = -1;  // the read that fails; every read from this one on (-1: none)
+  int refused = 0, calls = 0;        // restores, rewinds and checkpoints refused; calls of any kind
+  int freed = 0;
+} f;
+
+flyx_seq* seq_at(int i) { return reinterpret_cast<flyx_seq*>(uintptr_t(0x1000 + 0x10 * i)); }
+int index_of(flyx_seq* s) { return int((reinterpret_cast<uintptr_t>(s) - 0x1000) / 0x10); }
+int f_seq_new(flyx_bmodel*, int32_t, flyx_seq** out) {
+  if (f.made == 3) return -1;
+  *out = seq_at(f.made++);
+  return 0;
+}
+void f_seq_free(flyx_seq*) { ++f.freed; }
+// A device of 1,000 MiB free before any sequence, each sequence made taking 300 MiB of it.
+int f_memory(flyx_bmodel*, flyx_memory_info* mi) {
+  *mi = {};
+  mi->total = 16ull << 30;
+  mi->free = (1000ull - 300ull * uint64_t(f.made)) << 20;
+  return 0;
+}
+bool f_busy(flyx_seq* s) {
+  ++f.calls;
+  if (f.unread[index_of(s)] == 0) return false;
+  ++f.refused;
+  return true;
+}
+int f_rewind(flyx_seq* s, int32_t, int32_t) { return f_busy(s) ? -1 : 1; }
+int f_restore(flyx_seq* s, int32_t, int32_t) { return f_busy(s) ? -1 : 3; }
+int f_checkpoint(flyx_seq* s, int32_t) { return f_busy(s) ? -1 : 3; }  // the prompt's 3 tokens
+int f_prefill(flyx_plan*, flyx_seq* s, const int32_t*, int32_t, const flyx_gen_params* g) {
+  ++f.calls;
+  if (g) ++f.unread[index_of(s)];
+  return 0;
+}
+int f_launch_batch(flyx_plan* const*, flyx_seq* const* seqs, const flyx_gen_params* const*, int32_t n) {
+  ++f.calls;
+  for (int i = 0; i < n; ++i) ++f.unread[index_of(seqs[i])];
+  std::this_thread::sleep_for(std::chrono::microseconds(200));  // a round takes time: a timing above 0
+  return 0;
+}
+int f_read(flyx_seq* s, flyx_round_result* r) {
+  ++f.calls;
+  int& u = f.unread[index_of(s)];
+  if (u == 0) return -1;  // no round in flight
+  ++f.reads;
+  if (f.reads == f.fail_at || (f.fail_from > 0 && f.reads >= f.fail_from)) return -1;  // its round stays in flight
+  --u;
+  *r = {};
+  r->n_tokens = 1;
+  return 0;
+}
+
+void batch_timer_restores_idle_sequences() {
+  flyx_backend_api api{};
+  api.seq_new = f_seq_new;
+  api.seq_free = f_seq_free;
+  api.rewind = f_rewind;
+  api.prefill = f_prefill;
+  api.checkpoint = f_checkpoint;
+  api.restore = f_restore;
+  api.launch_batch = f_launch_batch;
+  api.read = f_read;
+  api.last_error = last_error;
+  const std::vector<int32_t> prompt = {1, 2, 3};
+  const std::vector<flyx_plan*> plans(3, reinterpret_cast<flyx_plan*>(uintptr_t(0x100)));
+  constexpr int kReads = 15;  // a timing's: five batches of three sequences
+  int recovered = 0, stopped = 0;
+  for (int k = 1; k <= kReads; ++k) {
+    f = Fleet{};
+    flyx::spec::BatchTimer timer(&api, nullptr, nullptr, 16, prompt, 3);
+    const bool first = timer.size() == 3 && timer.time(plans) > 0;  // each sequence's state kept: restored from here
+    f.reads = 0;
+    f.fail_at = k;
+    const double failed = timer.time(plans);
+    f.fail_at = -1;
+    const int calls = f.calls;
+    const double next = timer.time(plans);
+    const bool still = f.calls == calls;  // stopped: nothing run on the sequences
+    const int left = f.unread[0] + f.unread[1] + f.unread[2];
+    recovered += next > 0 && left == 0;
+    stopped += still && next == 0;
+    check(first && failed == 0 && f.refused == 0 && ((next > 0 && left == 0) || (still && next == 0)),
+          "a batch timing whose read " + std::to_string(k) + " of " + std::to_string(kReads) + " fails: 0, and no "
+          "sequence restored with a round in flight after it (" + std::to_string(f.refused) + " refused; the next "
+          "timing " + (still ? "not run" : std::to_string(next) + " ms") + ")");
+  }
+  check(recovered > 0 && stopped > 0, "after a failed read the timer reads every round back and times on (after " +
+                                          std::to_string(recovered) + " of the " + std::to_string(kReads) +
+                                          " reads), or stops where a round is left (after " +
+                                          std::to_string(stopped) + ")");
+  for (int k : {1, 4, 8}) {
+    f = Fleet{};
+    flyx::spec::BatchTimer timer(&api, nullptr, nullptr, 16, prompt, 3);
+    const bool first = timer.size() == 3 && timer.time(plans) > 0;
+    f.reads = 0;
+    f.fail_from = k;
+    const double failed = timer.time(plans);
+    const int calls = f.calls;
+    const double next = timer.time(plans);
+    check(first && failed == 0 && next == 0 && f.calls == calls && f.refused == 0,
+          "every read failing from read " + std::to_string(k) + " on: the timer stops, no sequence restored with a "
+          "round in flight (" + std::to_string(f.refused) + " refused)");
+  }
+}
+
+// BatchTimer's sequences each leave the device keep_free (time_batches': the memory plan's reserve): the one that
+// leaves it less is freed before any round runs on it, and the timer holds those before it.
+void batch_timer_keeps_free() {
+  flyx_backend_api api{};
+  api.seq_new = f_seq_new;
+  api.seq_free = f_seq_free;
+  api.launch_batch = f_launch_batch;
+  api.memory = f_memory;
+  api.last_error = last_error;
+  const std::vector<int32_t> prompt = {1, 2, 3};
+  for (const uint64_t keep : {uint64_t(300) << 20, uint64_t(0)}) {
+    f = Fleet{};
+    flyx::spec::BatchTimer timer(&api, nullptr, nullptr, 16, prompt, 3, keep);
+    const int want = keep ? 2 : 3;  // 700 and 400 MiB left past the first two, 100 past the third
+    check(timer.size() == want && f.made == 3 && f.freed == 3 - want,
+          "BatchTimer leaving " + std::to_string(keep >> 20) + " MiB free: " + std::to_string(timer.size()) +
+              " sequences of 3 made, " + std::to_string(f.freed) + " freed");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -231,5 +368,7 @@ int main() {
         "costs that do not pair up, or no plain decoding's round among them");
   flyx::test::print_passes = false;
   timed_rounds_had_no_failed_read();
+  batch_timer_restores_idle_sequences();
+  batch_timer_keeps_free();
   return flyx::test::finish("calibrate_test");
 }
