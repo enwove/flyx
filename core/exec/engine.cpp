@@ -2173,12 +2173,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
       if ((kept_split_for_drafter && plain_experts) || probe == Probe::plain)  // plain decoding's own load failed too
         *err += split_for_drafter(-1);
-      if (fitter.host_limited())
-        *err += " Host memory limits it too: the weights that would leave the GPU need more than the " +
-                std::to_string(fitter.last_host_room() >> 20) + " MiB the available RAM leaves them (less --ram-reserve" +
+      if (fitter.host_limited()) {
+        // The split the host room stopped, named with its own bytes: the GPU's shortfall above is the load's.
+        const auto& h = fitter.host_short();
+        std::string split;
+        if (h.axes[0]) split = std::to_string(h.split[0]) + " resident experts a layer";
+        if (h.axes[1]) split += (split.empty() ? "" : " and ") + std::to_string(h.split[1]) + " resident layers";
+        if (h.cpu_path) split += ", the CPU computing the other experts";
+        *err += " Host memory limits it too: the split with the most on the GPU that fits it (" + split +
+                ") needs " + std::to_string(h.bytes >> 20) + " MiB of host memory for the weights off the GPU, more " +
+                "than the " + std::to_string(fitter.last_host_room() >> 20) +
+                " MiB the available RAM leaves them (less --ram-reserve" +
                 (session_host_least ? ", the host reservation and the " + std::to_string(session_host_least >> 20) +
                                           " MiB a session keeps there)."
                                     : " and the host reservation).");
+      }
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),

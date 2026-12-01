@@ -27,6 +27,15 @@ class ResidencyFitter {
     return total && available ? host_room(total, available, reserved, ram_reserve) : 0;
   }
 
+  // The split with the most on the GPU among those that fit it but not the host room (fit_weights), and its host bytes
+  // (pinned and pageable); cpu_path: it leaves its cold experts to the CPU's arithmetic; axes: the fit's (limits).
+  struct HostShort {
+    Caps split{-1, -1};
+    uint64_t bytes = 0;
+    bool cpu_path = false;
+    Caps axes{0, 0};
+  };
+
   template <class Probe, class Room, class Reclaim>
   std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {
     host_limited_ = false;
@@ -34,6 +43,7 @@ class ResidencyFitter {
       const uint64_t available = room();
       host_room_ = available;
       bool host_limited = false;
+      HostShort host_short;
       auto cap = fit(before, limits, retry, [&](Caps trial) {
         const auto estimate = probe(trial);
         if (!estimate) return false;
@@ -41,10 +51,14 @@ class ResidencyFitter {
             estimate->offload_pageable_bytes <= available - estimate->offload_pinned_bytes)
           return true;
         host_limited = true;
+        if (trial > host_short.split)
+          host_short = {trial, estimate->offload_pinned_bytes + estimate->offload_pageable_bytes,
+                        estimate->cpu_experts != 0, limits};
         return false;
       });
       if (cap || !host_limited || pass) {
         host_limited_ = !cap && host_limited;
+        host_short_ = host_short;
         return cap;
       }
       reclaim();
@@ -81,9 +95,13 @@ class ResidencyFitter {
   // and that room.
   bool host_limited() const { return host_limited_; }
   uint64_t last_host_room() const { return host_room_; }
+  // Where host_limited(): the split the host room stopped (not the deepest one tried, whose host bytes can be another
+  // path's: the CPU's arithmetic keeps a second copy of the experts).
+  const HostShort& host_short() const { return host_short_; }
 
  private:
   bool host_limited_ = false;
+  HostShort host_short_;
   uint64_t host_room_ = 0;
   Caps backoff_{1, 1};
 };

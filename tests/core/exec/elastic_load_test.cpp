@@ -1395,6 +1395,33 @@ int main(int argc, char** argv) {
           "where host memory stops the fit, the error names it: " + err);
   }
 
+  // The host memory the error names is the split's the host room stopped, the one with the most on the GPU that fits
+  // it (four experts a layer: four of 1 GiB off it), not the deepest one tried (none resident, all eight off it,
+  // which the error named before as if it were the load's).  No room beside --ram-reserve, as above; experts of 1 GiB,
+  // so the machine's available memory growing between the test's read and the load's does not make room.
+  {
+    reset_hooks();
+    g_expert_caps = true;
+    g_expert_bytes = 1ull << 30;
+    g_allocator_experts = 6;
+    g_total_vram = 16ull << 30;
+    g_free_vram = g_target_bytes + (512ull << 20) + 4 * g_expert_bytes +
+                  plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.ram_reserve = int64_t(os::system_memory().available);
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);  // before the check: MSVC builds its message first
+    check(!loaded && err.find("Host memory limits it too: the split with the most on the GPU that fits it (4 resident "
+                              "experts a layer) needs 4096 MiB of host memory") != std::string::npos,
+          "the host memory error names the split it stopped and that split's bytes: " + err);
+  }
+
   // The fit leaves a session's own host memory (its checkpoints) room beside the experts it moves off the GPU, from
   // the first attempt whose weights opened.  512 MiB experts; every one fits the estimate, but a session's 256 MiB do
   // not fit beside them (the first attempt, which opens), and the device then refuses seven and six resident.  Host
