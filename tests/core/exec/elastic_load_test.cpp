@@ -2681,62 +2681,6 @@ void test_reclaim_invariants(const std::string& model, flyx_backend_api& delegat
   }
 }
 
-void test_offload_guards(const std::string& model, flyx_backend_api& delegated) {
-  const auto device = [](uint64_t per_row, uint64_t session, uint64_t over) {
-    reset_hooks();
-    g_expert_caps = g_mapped_experts = true;
-    g_target_bytes = 4ull << 30;
-    g_expert_bytes = 256ull << 20;
-    g_ws_per_row = per_row;
-    g_session_bytes = session;
-    g_total_vram = 16ull << 30;
-    g_free_vram =
-        g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + over;
-  };
-  const auto options = [] {
-    EngineOptions eo;
-    eo.backend = "test-host-kv";
-    eo.max_ctx = 4096;
-    eo.ctx_given = true;
-    eo.kv_ram = 0;
-    eo.speculative = false;
-    eo.drafter = "none";
-    return eo;
-  };
-  std::string err;
-  // When mi.speed (e.g. 64 MiB of optional draft head copies) cannot cover the minimum session's GPU shortfall
-  // (~160 MiB), plan_memory skips the futile give_back() + re-timing pass and lets in-place mapped-expert eviction
-  // reclaim VRAM directly in 1 open while preserving the speed copies.
-  {
-    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
-    device(16ull << 10, 224ull << 20, 0);
-    g_expert_caps = g_mapped_experts = g_est_runtime = true;
-    g_layer_caps = g_gpu_only_kv = false;
-    g_target_bytes = 128ull << 20;
-    g_expert_bytes = 64ull << 20;        // 8 experts = 512 MiB
-    g_est_session_less = 160ull << 20;   // pre-open estimates 64 MiB; actual session needs 224 MiB
-    g_speed_bytes = 64ull << 20;         // optional draft head < shortfall
-    // Pre-open sees 6 experts + 84 MiB (fits 6, not 7). Post-open allocates 64 MiB speed -> avail 16 MiB,
-    // avail + speed (80 MiB) + 16 MiB slack < 224 MiB -> speed_can_fit() skips futile give_back() and
-    // in-place mapped-expert eviction frees experts directly in 1 open while preserving the 64 MiB speed copy.
-    g_free_vram = g_target_bytes + 6 * g_expert_bytes + (84ull << 20) + reserve;
-    delegated.set_expert_residency = hook_set_residency;
-    EngineOptions eo = options();
-    eo.ctx_given = true;
-    eo.max_ctx = 4096;
-    eo.kv_ram = int64_t(1ull << 30);
-    eo.plan_switch = "off";
-    Engine e;
-    err.clear();
-    const bool loaded = e.load(model, eo, &err);
-    delegated.set_expert_residency = nullptr;
-    check(loaded && g_open_calls == 1 && g_residency_calls > 0 && g_open_speed == (64ull << 20),
-          "plan_memory skips futile give_back when mi.speed cannot cover session shortfall (opens " +
-              std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", speed " +
-              std::to_string(g_open_speed >> 20) + " MiB): " + err);
-  }
-}
-
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
@@ -5382,7 +5326,6 @@ int main(int argc, char** argv) {
     }
     test_qsa_fit(model, delegated);
     test_reclaim_invariants(model, delegated);
-    test_offload_guards(model, delegated);
   }
 
   return flyx::test::finish("elastic_load_test");

@@ -339,13 +339,11 @@ size_t graph_keep(const flyx_seq& s, bool count) {
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
     room += round;
-    // Tree and adaptive rounds always run alone (launch_batch rejects them), so only non-tree, non-adaptive rounds
-    // can appear in a batch graph share.
-    if (!plan->tree && !plan->adaptive()) most = std::max(most, round);
+    most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and
   // back keeps both graphs: a batch graph of n sessions' rounds holds fewer nodes than their n rounds alone (each
-  // weight's GEMM is one launch for all their rows), so its share is at most the largest batchable round's.
+  // weight's GEMM is one launch for all their rows), so its share is at most the largest round's.
   return room + (m->batch ? most : 0);
 }
 

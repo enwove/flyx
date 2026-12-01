@@ -2740,20 +2740,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
-  // Minimum non-weight device headroom: CUDA context + kernel modules + streams/events + workspace + KV/graphs.
-  // Neural drafters lower several fixed round plans plus an adaptive conditional graph whose device room grows with
-  // model block count; include that margin in min_runtime_bytes for fallback and joint-fit estimates.
-  bool has_neural_drafter = false;
-  for (int i = 0; i < desc->n_blocks; ++i)
-    if (is_draft_blk[size_t(i)]) {
-      has_neural_drafter = true;
-      break;
-    }
-  const uint64_t stream_headroom = 16ull << 20;
-  const uint64_t draft_graph_headroom =
-      has_neural_drafter ? std::clamp<uint64_t>(uint64_t(desc->n_blocks) * (3ull << 19), 32ull << 20, 256ull << 20)
-                         : 0;
-  out->min_runtime_bytes = size_add(min_runtime(out->weights_bytes), stream_headroom + draft_graph_headroom);
+  out->min_runtime_bytes = min_runtime(out->weights_bytes);
   const uint64_t free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q,
                                    is_mtp_blk, free_after_weights)) {

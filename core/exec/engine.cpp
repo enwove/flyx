@@ -903,21 +903,6 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     const uint64_t f = current_floor();
     if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
   }
-  auto speed_can_fit = [&] {
-    flyx_memory_info mi{};
-    if (!api_->memory || api_->memory(bm_, &mi) != 0 || !mi.total || mi.speed == 0) return true;
-    const int check_ctx = min_ctx > 0 ? std::min(asked, min_ctx) : asked;
-    if (check_ctx <= 0 || !api_->seq_size) return true;
-    const flyx_seq_layout in_host{check_ctx, 0, tiers->method, tiers->method_arg, INT32_MAX, FLYX_STRATA_INHERIT};
-    flyx_seq_size s{};
-    if (api_->seq_size(bm_, &in_host, &s) != 0) return true;
-    const uint64_t reserve = plan::effective_device_reserve(
-        mi.total, tiers->gpu_paged, tiers->vram_reserve, std::max(tiers->min_vram_reserve, mi.reserve_floor));
-    const uint64_t free_after = mi.free + mi.speed;
-    const uint64_t avail_after = free_after > reserve ? free_after - reserve : 0;
-    // Allow 16 MiB slack for small per-session scratch released alongside trim() (e.g. head_certify).
-    return avail_after + (16ull << 20) >= s.device;
-  };
   for (;;) {
     for (;;) {
       tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
@@ -925,7 +910,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
                                         *tiers, &ledger_, &budget_, err, opt_.ctx_max);
       if (placed && !speed_in_the_way()) break;
       const std::string why = *err;
-      if ((!placed && !speed_can_fit()) || !give_back()) {
+      if (!give_back()) {
         if (placed) break;
         *err = why;
         if (given_back_) *err += " (" + gb(given_back_) + " the backend kept for speed already given back)";

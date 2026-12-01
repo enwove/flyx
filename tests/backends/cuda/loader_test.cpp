@@ -16,7 +16,6 @@
 #include <cuda.h>
 
 #include "backends/cuda/loader/loader.h"
-#include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -2295,137 +2294,6 @@ void resource_oom_and_retry() {
   device_lost_for_test(-1);
   reset_resource_faults();
 }
-
-// Estimation margin & memory accounting for drafters and streams:
-// 1) estimate_load reserves stream headroom for every model and extra graph headroom when a neural drafter is present.
-// 2) head_speed_bytes accounts for 1-bit draft/Markov heads alongside W12/certified heads (matching trim()).
-// 3) graph_keep excludes adaptive/tree rounds from the batch-graph share because launch_batch rejects them.
-void drafter_estimate_and_graph_room() {
-  // 1) estimate_load min_runtime_bytes: stream headroom + neural drafter graph headroom.
-  {
-    constexpr int H = 256, V = 64, N = 16;
-    std::vector<uint16_t> w_emb(size_t(V) * H, 0);
-    std::vector<float> w_norm(H, 1.f);
-    std::vector<uint16_t> w_head(size_t(V) * H, 0);
-    std::vector<uint16_t> w_proj(size_t(H) * H, 0);
-    flyx_tensor_view tv_emb{"embed", FLYX_DT_BF16, 2, {V, H}, w_emb.data(), w_emb.size() * 2};
-    flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, w_norm.data(), w_norm.size() * 4};
-    flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, w_head.data(), w_head.size() * 2};
-    flyx_tensor_view tv_proj{"proj", FLYX_DT_BF16, 2, {H, H}, w_proj.data(), w_proj.size() * 2};
-    flyx_weight weights[] = {{&tv_emb}, {&tv_norm}, {&tv_head}, {&tv_proj}};
-
-    std::vector<flyx_block> base_blocks(N);
-    base_blocks[0].kind = FLYX_BLOCK_EMBED;
-    base_blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
-    for (int i = 1; i < N - 1; ++i) {
-      base_blocks[size_t(i)].kind = FLYX_BLOCK_EMBED;
-      base_blocks[size_t(i)].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
-    }
-    base_blocks[N - 1].kind = FLYX_BLOCK_HEAD;
-    base_blocks[N - 1].head = {H, V, {1, 0, 0.0, 1e-6}, 2, V, 0.f, 0};
-
-    flyx_model_desc base_desc{};
-    base_desc.hidden = H;
-    base_desc.vocab = V;
-    base_desc.weights = weights;
-    base_desc.n_weights = 4;
-    base_desc.blocks = base_blocks.data();
-    base_desc.n_blocks = int(base_blocks.size());
-
-    flyx_open_options opts{};
-    opts.options = "head_cert=0";
-    flyx_load_estimate base_est{};
-    require(estimate_load(&base_desc, &opts, 0, 0, &base_est) == 0, "estimate_load base model");
-    require(base_est.min_runtime_bytes == min_runtime(base_est.weights_bytes) + (16ull << 20),
-            "estimate_load includes 16 MiB stream headroom in min_runtime_bytes");
-
-    std::vector<flyx_block> draft_blocks = base_blocks;
-    flyx_block dsp{};
-    dsp.kind = FLYX_BLOCK_DSPARK;
-    dsp.dspark.hidden = H;
-    dsp.dspark.n_heads = 4;
-    dsp.dspark.n_kv = 2;
-    dsp.dspark.head_dim = 64;
-    dsp.dspark.inter = H;
-    dsp.dspark.block = 4;
-    dsp.dspark.n_taps = 1;
-    dsp.dspark.markov_rank = 64;
-    dsp.dspark.vocab_out = V;
-    dsp.dspark.embed = 0;
-    dsp.dspark.head = N - 1;
-    dsp.dspark.first_layer = -1;
-    dsp.dspark.layers = 0;
-    dsp.dspark.tok_norm = {1, 0, 0.0, 1e-6};
-    dsp.dspark.norm = {1, 0, 0.0, 1e-6};
-    dsp.dspark.markov_ctx_norm = {1, 0, 0.0, 1e-6};
-    dsp.dspark.mask_embd = 1;
-    dsp.dspark.markov_ctx_mix = 1;
-    dsp.dspark.markov_w1 = 3;
-    dsp.dspark.markov_w2 = 3;
-    dsp.dspark.markov_w2_b = -1;
-    dsp.dspark.joint_proj = 3;
-    dsp.dspark.joint_proj_b = 1;
-    dsp.dspark.ring = -1;
-    draft_blocks.push_back(dsp);
-
-    flyx_model_desc draft_desc = base_desc;
-    draft_desc.blocks = draft_blocks.data();
-    draft_desc.n_blocks = int(draft_blocks.size());
-
-    flyx_load_estimate draft_est{};
-    require(estimate_load(&draft_desc, &opts, 0, 0, &draft_est) == 0, "estimate_load DSpark model");
-    require(draft_est.min_runtime_bytes >= base_est.min_runtime_bytes + (32ull << 20),
-            "estimate_load adds neural drafter graph headroom to min_runtime_bytes");
-  }
-
-  // 2) head_speed_bytes accounts for 1-bit draft head and DSpark Markov 1-bit head.
-  {
-    BackendOptions opts;
-    opts.kernels.head_cert = false;
-    flyx_bmodel m(opts);
-    HeadBlock h{};
-    h.vocab = 4096;
-    h.hidden = 1024;
-    uint32_t dummy_bits = 0;
-    h.coarse.bits = &dummy_bits;
-    DSparkBlock d{};
-    d.head = 0;
-    d.markov_rank = 512;
-    d.markov_coarse.bits = &dummy_bits;
-    m.blocks = {h, d};
-    m.dspark_block = 1;
-    const uint64_t expected = sign_head_bytes(4096, 1024) + sign_head_bytes(4096, 512);
-    require(head_speed_bytes(&m) == expected && expected > 0,
-            "head_speed_bytes includes 1-bit target draft head and DSpark Markov head");
-  }
-
-  // 3) graph_keep excludes adaptive plans from the batch-graph share.
-  {
-    BackendOptions options;
-    options.graphs = true;
-    flyx_bmodel m(options);
-    m.graph_prices = graph_prices(120);
-    m.batch = std::make_unique<BatchRounds>();
-    flyx_plan fixed{}, adapt{};
-    adapt.checkpoints = {1, 2};
-    plan_lowered(&m, &fixed);
-    plan_lowered(&m, &adapt);
-    constexpr size_t kFixed = size_t(1) << 20;
-    constexpr size_t kAdapt = size_t(40) << 20;
-    plan_counted(&m, &fixed, kFixed);
-    plan_counted(&m, &adapt, kAdapt);
-    flyx_seq s;
-    s.dry = true;
-    s.m = &m;
-    s.kv_method = FLYX_KV_READ_ALL;
-    const size_t bytes = graph_keep(s);
-    const size_t head_extra = kGraphHeadNodes * m.graph_prices.kernel;
-    const size_t want = (kFixed + head_extra) + (kAdapt + 2 * head_extra) + (kFixed + head_extra);
-    forget_graphs(&m, &adapt);
-    forget_graphs(&m, &fixed);
-    require(bytes == want, "graph_keep omits adaptive plans from batch-graph share");
-  }
-}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2484,7 +2352,6 @@ int main(int argc, char** argv) {
     graph_host_copies();
     oom_paths();
     resource_oom_and_retry();
-    drafter_estimate_and_graph_room();
     memory_figures();
     pieces_and_alias();
     arena_packing();
