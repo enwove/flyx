@@ -36,6 +36,7 @@ card's quality tier is the first model's that offers one, its long-context tier 
 model's own context. --verify compares the packed files loaded on a real card (run_tiers.sh verify) with fit's loads
 on the card of that size: the drafter the file's list keeps there, and its context; it exits 1 when one differs.
 """
+import glob
 import json
 import math
 import os
@@ -429,8 +430,17 @@ def manifest(out, mib, others, smaller, files):
     OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them. The
     no-drafter row is the user's choice to make (--drafter none), not flyx's: it is left out."""
     cards = json.load(open(os.path.join(out, "cards.json")))
-    head = open(os.path.join(out, "speed-header.txt")).read().splitlines()
-    stamp = re.match(r"# (\d{4}-\d\d-\d\d)T\S*, flyx (\S+),", head[0]) if head else None
+    # the timing GPU's header, then each real card's (speed.<V>G/): every flyx commit and date measured with
+    stamps = []
+    for d in [out] + sorted(glob.glob(os.path.join(out, "speed.*G"))):
+        try:
+            head = open(os.path.join(d, "speed-header.txt")).readline()
+        except OSError:
+            continue
+        stamp = re.match(r"# (\d{4}-\d\d-\d\d)T\S*, flyx (\S+),", head)
+        if stamp:
+            stamps.append(stamp.groups())
+    commits = list(dict.fromkeys(c for _, c in stamps))
     rams = [int(r) for r in cards["rams"]]
     entries = []
     for c, picks in cards["cards"].items():
@@ -447,7 +457,7 @@ def manifest(out, mib, others, smaller, files):
             entries.append(entry)
     entries.sort(key=lambda e: (e["vram_gb"], e["headless"]))
     doc = {"format": 1, "model": cards["model"],
-           "measured": {"flyx": stamp[2] if stamp else "unknown", "date": stamp[1] if stamp else "unknown",
+           "measured": {"flyx": ", ".join(commits) or "unknown", "date": max((d for d, _ in stamps), default="unknown"),
                         "min_ctx": cards["min_ctx"], "vram_others_gib": others, "gpus": cards["gpus"],
                         "timing_gpu": cards["timing_gpu"]},
            "rams": rams}

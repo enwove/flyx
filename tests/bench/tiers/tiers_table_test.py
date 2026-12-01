@@ -220,6 +220,27 @@ with tempfile.TemporaryDirectory() as out:
     check([r[1:4] for r in rows.get(16, [])] == [["both", "B", "df"]], "fit: --min-ctx raises the floor",
           rows.get(16))
 
+    # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit
+    picks()
+    write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
+    code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--others",
+                          "2.5", "--smaller", "S/small", "--", "A=M-A.flyx", "B=M-B.flyx")
+    doc = json.loads(text) if code == 0 else {}
+    by = {(c["vram_gb"], c["headless"]): c for c in doc.get("cards", [])}
+    check(code == 0 and doc["format"] == 1 and doc["smaller"] == "S/small" and doc["rams"] == [16, 32]
+          and doc["measured"]["flyx"] == "abc1234, abc" and doc["measured"]["date"] == "2026-11-30"
+          and by[(16, False)]["card_mib"] == 16303
+          and by[(16, False)]["quality"]["file"] == "M-A.flyx" and by[(16, False)]["quality"]["drafter"] == "mtp"
+          and by[(16, False)]["long_context"]["ctx"] == {"16": 204800, "32": 262144}
+          and by[(24, False)]["quality"] == by[(24, False)]["long_context"]
+          and "plain" not in [p["drafter"] for c in doc["cards"] for p in (c.get("quality"), c.get("long_context"))
+                              if p]
+          and (12, True) in by and (8, False) not in by and "M-A.flyx M-B.flyx" in err,
+          "--manifest: per card its two picks' files, drafters and context by RAM; no no-drafter row; a card with "
+          "none left out; every commit measured with", (text, err))
+    code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--", "A=M-A.flyx")
+    check(code != 0 and "B: no .flyx file named" in err, "--manifest: a pick with no file named refused", err)
+
 with tempfile.TemporaryDirectory() as out:
     # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
     for d, v, vram in (("plain", 100, 900), ("df", 400, 4000), ("dspine", 390, 4100), ("mtp", 300, 3000),
