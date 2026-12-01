@@ -1899,19 +1899,20 @@ int main(int argc, char** argv) {
           "mapped prefill fits spare workspace or restores the original pass at the same residency");
   }
 
-  // Every weight on the device widens its passes into the same spare room by the same rule: all 8 experts (and a dense
-  // model's every layer) prefill in 4,096-row passes as 7 do, where the automatic size gave 1,024 (Q2_K_XL: 128 experts
-  // a layer prefilled 11% slower than 127).  The bits are the load's passes' (prefill_end keeps their tails), the
-  // sessions the load plans keep their room: with --sessions unset, two.  A pass size given, or a context the passes
+  // Every weight on the device widens its passes into spare room left *after* reserving the default full-context
+  // sessions (kDefaultSessions = 8 when --sessions is unset, or what fits), so non-offloading servers never lose
+  // default full_context_sessions.  Mapped offload reserves kOffloadDefaultSessions (2) when --sessions is unset.
+  // The bits are the load's passes' (prefill_end keeps their tails).  A pass size given, or a context the passes
   // already span, keeps the automatic one.
   for (int trial = 0; trial < 5; ++trial) {
     reset_hooks();
     g_expert_caps = trial != 2;
     g_layer_caps = trial == 2;
     g_mapped_experts = true;
+    const bool resident_widen = trial == 0 || trial == 2;
     g_total_vram = 16ull << 30;
     g_free_vram = 15ull << 30;
-    g_session_bytes = 1ull << 30;
+    g_session_bytes = resident_widen ? (512ull << 20) : (1ull << 30);
     EngineOptions eo;
     eo.backend = "test-host-kv";
     eo.max_ctx = trial == 4 ? 1024 : 4096;
@@ -1924,11 +1925,12 @@ int main(int argc, char** argv) {
     constexpr int rows[] = {4096, 4096, 4096, 1024, 1024};
     const char* what[] = {"every expert resident", "one expert fewer (mapped)", "every dense layer resident",
                           "a pass size given", "a context of one pass"};
-    check(e.prefill_chunk() == rows[trial] && g_open_calls == 1 && e.sessions_that_fit() >= 2,
+    const int min_sessions = resident_widen ? kDefaultSessions : kOffloadDefaultSessions;
+    check(e.prefill_chunk() == rows[trial] && g_open_calls == 1 && e.sessions_that_fit() >= min_sessions,
           std::string(what[trial]) + ": " + std::to_string(e.prefill_chunk()) + "-row passes, " +
               std::to_string(g_open_calls) + " open(s), " + std::to_string(e.sessions_that_fit()) +
               " sessions fit");
-    if (trial == 0 || trial == 2) {
+    if (resident_widen) {
       check(e.prefill_end(0, 2897, 2897) == 2897 && e.prefill_end(0, 2049, 2049) == 2048 &&
                 e.prefill_end(0, 3000, 1032) == 1024,
             std::string(what[trial]) + ": the passes keep the automatic size's tails and cuts");
@@ -1945,9 +1947,15 @@ int main(int argc, char** argv) {
       }
     }
   }
-  // The room the wider passes take is the sessions' past those the load plans: on a device whose prefill buffers grow
-  // 1 MiB a row (5.1 GB for sessions of 1 GB beside 1,024-row passes), --sessions unset keeps two and widens to 4,096
-  // rows (5 sessions fit before, 2 after), --sessions 4 keeps four and widens to 2,048.
+  // Non-offloading vs mapped offload when wider passes would displace sessions:
+  // On a device whose prefill buffers grow 1 MiB a row (5.1 GB for sessions of 1 GB beside 1,024-row passes, so 5
+  // full-context sessions fit):
+  // - Fully resident with --sessions unset (0) keeps all 5 default sessions (does not drop to 2) and stays at 1,024;
+  //   with explicit --sessions 4 it keeps 4 and widens to 2,048.
+  // - Fully resident with room past 8 default sessions (24 GB total, 22 GB free) keeps >= 8 default sessions and
+  //   widens to 4,096 using only the spare room beyond those 8.
+  // - Mapped offload (7 of 8 experts) with --sessions unset (0) reserves 2 and widens to 4,096; with --sessions 4 it
+  //   keeps 4 and widens to 2,048.
   for (int sessions : {0, 4}) {
     reset_hooks();
     g_expert_caps = g_mapped_experts = true;
@@ -1962,9 +1970,49 @@ int main(int argc, char** argv) {
     eo.elastic_load = false;
     Engine e;
     if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
-    const int want_rows = sessions ? 2048 : 4096, want_sessions = sessions ? 4 : 2;
+    const int want_rows = sessions ? 2048 : 1024, want_sessions = sessions ? 4 : 5;
     check(e.prefill_chunk() == want_rows && e.sessions_that_fit() == want_sessions && g_open_calls == 1,
           "every expert resident, --sessions " + std::to_string(sessions) + ": " + std::to_string(e.prefill_chunk()) +
+              "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit (wanted " +
+              std::to_string(want_rows) + ", " + std::to_string(want_sessions) + ")");
+  }
+  {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 24ull << 30;
+    g_free_vram = 22ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    if (!e.load(model, eo, &err, 0)) { check(false, err); return 1; }
+    check(e.prefill_chunk() == 4096 && e.sessions_that_fit() >= kDefaultSessions && g_open_calls == 1,
+          "every expert resident with room past 8 sessions widens to 4,096 while keeping >= 8 sessions (" +
+              std::to_string(e.prefill_chunk()) + "-row passes, " + std::to_string(e.sessions_that_fit()) +
+              " sessions fit)");
+  }
+  for (int sessions : {0, 4}) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = 15ull << 30;
+    g_session_bytes = 1ull << 30;
+    g_ws_per_row = 1ull << 20;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.gpu_experts = 7;
+    eo.speculative = false;
+    eo.elastic_load = false;
+    Engine e;
+    if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
+    const int want_rows = sessions ? 2048 : 4096, want_sessions = sessions ? 4 : 2;
+    check(e.prefill_chunk() == want_rows && e.sessions_that_fit() == want_sessions && g_open_calls == 1,
+          "mapped offload, --sessions " + std::to_string(sessions) + ": " + std::to_string(e.prefill_chunk()) +
               "-row passes, " + std::to_string(e.sessions_that_fit()) + " sessions fit");
   }
 

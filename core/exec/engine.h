@@ -48,6 +48,18 @@ inline constexpr int kElasticMinPrefill = 256;
 // A context memory cut to under this is called short where the load reports it (its log, the server's telemetry): a
 // coding agent's own instructions and tools take half of it or more before the first question.
 inline constexpr int kShortCtx = 32768;
+// Default server session cap when --sessions is unset (also SchedulerOptions::kDefaultSessions).  A fully resident
+// model keeps room for up to this many full-context sessions before spending remaining VRAM on wider prefill passes.
+inline constexpr int kDefaultSessions = 8;
+// Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
+// resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
+inline constexpr int kOffloadDefaultSessions = 2;
+// Upper bound on automatic and widened prefill passes (same ceiling as auto_prefill_rows).
+inline constexpr int kAutoMaxPrefillRows = 4096;
+// Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
+// (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
+// before dropping to half.
+inline constexpr int kWidenBackoffDivisor = 4;
 
 struct EngineOptions {
   int max_ctx = 8192;
@@ -532,7 +544,7 @@ class Engine {
     int rows = 0;
     plan::LinkModel link;
   };
-  bool widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows,
+  bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
   // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
   // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan

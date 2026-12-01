@@ -681,31 +681,29 @@ int Engine::auto_prefill_chunk() const {
 
 int Engine::auto_prefill_rows(uint64_t free_after_weights) {
   const double free_gb = double(free_after_weights) / 1e9;
-  return free_gb >= 16 ? 4096 : free_gb >= 8 ? 2048 : 1024;
+  return free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
 }
 
-// Spend only the room left after placing the experts, K/V and the sessions the load planned, on passes of at most
-// `most_rows`.  `restore`: passes the ladder shortened before the split went down (their rows before the cut,
+// Spend only the room left after placing the experts, K/V and `keep_sessions` full-context sessions, on passes of at
+// most `most_rows`.  `restore`: passes the ladder shortened before the split went down (their rows before the cut,
 // restore->rows) may also take room the sessions' placement holds, priced (below).
-bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& retry_rows, int most_rows,
+bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                            const PassPrice* restore) {
   flyx_seq_size before{};
   if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
   auto host = tiers;
   if (host.ram == 0) host.ram = -1;  // Even an all-device K/V can have compulsory host checkpoints.
   const uint64_t host_room = plan::host_budget(host);
-  uint64_t sessions = std::min<uint64_t>(session_limit > 0 ? session_limit : 2,
-                                         budget_.sessions_room / before.device);
+  uint64_t sessions = std::min<uint64_t>(std::max(1, keep_sessions), budget_.sessions_room / before.device);
   if (before.host) sessions = std::min(sessions, host_room / before.host);
   if (!sessions) return true;
   const uint64_t spare = budget_.sessions_room - sessions * before.device;
-  // Use the same upper bound as the automatic pass size, in whole passes of the load's own size: prefill_end joins
-  // them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K), and the width follows
-  // the spare room a pass at a time rather than by halving (halving made the first token 10-11% slower between
-  // neighbouring splits, NVFP4 at 84 and 86 experts per layer).  The workspace is taken to grow with the rows (its
-  // fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified with the
-  // unchanged layout; a refusal (a reload) retries a quarter narrower, a whole pass at least: halving there left NVFP4
-  // at 85 experts with 2,048-row passes where 3,072 fit (its first token 12% slower than at 84 or 86 experts).
+  // Use the same upper bound as the automatic pass size (kAutoMaxPrefillRows), in whole passes of the load's own size:
+  // prefill_end joins them, so a prompt's passes still end where the load's do (the same bits, numerics.md: K), and
+  // the width follows the spare room a pass at a time rather than by halving.  The workspace is taken to grow with the
+  // rows (its fixed part too, which errs toward narrower), then the actual workspace and sequence bills are verified
+  // with the unchanged layout; a refusal (a reload) retries narrower by 1 / kWidenBackoffDivisor (a whole base pass at
+  // least) so intermediate pass multiples are checked before halving.
   const int base = prefill_chunk_;
   const int most = std::min(opt_.max_ctx, retry_rows ? retry_rows : most_rows) / base;
   const double fits = 1.0 + double(spare) / double(budget_.workspace.bytes());
@@ -775,7 +773,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int session_limit, int& r
                 priced.c_str());
   }
   if (rows <= base) return true;
-  retry_rows = std::max(base, rows - std::max(base, rows / 4 / base * base));
+  retry_rows = std::max(base, rows - std::max(base, rows / kWidenBackoffDivisor / base * base));
   flyx_plan* wide = nullptr;
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   const flyx_seq_layout kept = budget_.layout;
@@ -2242,10 +2240,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool ok = true;
     bool oom = false;
     // Passes widen into the room the load leaves (widen_prefill, below) where the split leaves mapped experts on the
-    // host (a pass reads the cold ones over the link once) and where every weight is on the device: by the same rule,
-    // so a split of all experts does not prefill in narrower passes than one expert fewer (Q2_K_XL on an RTX 5070 Ti:
-    // 127 experts 4,096-row passes, 128 the automatic 1,024, the first token 11% slower).
+    // host (a pass reads the cold ones over the link once) and where every weight is on the device (so a split of all
+    // experts does not prefill narrower than one expert fewer).  A fully resident model with --sessions unset keeps
+    // room for the default session cap (kDefaultSessions) first and widens only into what remains beyond it, so
+    // non-offloading servers keep their original default full_context_sessions.
     bool wide_prefill = false;
+    bool fully_resident = false;
     if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
       // Probe before open: the load estimate tests its host backing against available pinned RAM.
       flyx_load_estimate est{};
@@ -2254,8 +2254,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (query_estimate(free, total, &est)) {
         const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                             est.offload_pinned_bytes && !est.cpu_experts;
-        const bool resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
-        wide_prefill = mapped || resident;
+        fully_resident = !est.offload_pinned_bytes && !est.offload_pageable_bytes;
+        wide_prefill = mapped || fully_resident;
       }
     }
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
@@ -2612,10 +2612,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
     bool retry_prefill = false;
+    const int keep_sessions =
+        session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
     if (ok && (wide_prefill || restore) && asked_ctx == opt_.max_ctx &&
-        prefill_chunk_ < std::min(opt_.max_ctx, 4096) &&
-        !widen_prefill(attempt_tiers, session_limit, retry_wide_rows, wide_prefill ? 4096 : passes_before_cut,
-                       price ? &*price : nullptr)) {
+        prefill_chunk_ < std::min(opt_.max_ctx, kAutoMaxPrefillRows) &&
+        !widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
+                       wide_prefill ? kAutoMaxPrefillRows : passes_before_cut, price ? &*price : nullptr)) {
       // A wider plan can replace the backend's shared scratch even when lowering fails.
       // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
       prefill_cap_ = prefill_chunk_;
@@ -2908,9 +2910,9 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
-  // As many full-context sessions as the load plans (--sessions N, else 2, at most what the sessions' room holds),
-  // each at the load's placement: admission sizes a new or grown session by it (full_session, plan_for_capacity).
-  dyn_.planned = session_limit > 0 ? session_limit : 2;
+  // As many full-context sessions as the load plans (--sessions N, else kOffloadDefaultSessions, at most what the
+  // sessions' room holds), each at the load's placement: admission sizes a new or grown session by it.
+  dyn_.planned = session_limit > 0 ? session_limit : kOffloadDefaultSessions;
   if (const uint64_t one = full_session_.size.device) {
     const uint64_t kept = std::min<uint64_t>(uint64_t(dyn_.planned), budget_.sessions_room / one);
     dyn_.planned = int(kept);
