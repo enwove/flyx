@@ -485,6 +485,8 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
   if (g_residency_sleep_ms > 0 && to != now) std::this_thread::sleep_for(std::chrono::milliseconds(g_residency_sleep_ms));
+  // The device as memory (g_ws_per_row): the open's weights follow the experts moved.
+  if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
   g_used_experts = uint32_t(to + 1);
   for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
@@ -669,7 +671,7 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
 // halved for an expert; 1,024 rows' two more cost the rounds more than their three passes save), at 4,096 tokens and
 // at 32K alike (a turn's fresh tokens, not the context, make the passes).  One open each, at the split and passes
 // priced, the same tokens as the split at the least passes.  Before: 20 experts at 256 rows both times.
-void pass_widths(const std::string& model) {
+void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   auto setup = [](int ctx) {
     reset_hooks();
     g_expert_caps = g_mapped_experts = true;
@@ -752,6 +754,27 @@ void pass_widths(const std::string& model) {
           "the session larger than the estimate: the fit again with it measured, the width priced kept (" +
               std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
               std::to_string(g_open_calls) + "): " + err);
+  }
+  // The same where the backend moves mapped experts' residency (set_expert_residency): the 8 MiB taken back in place,
+  // an expert a layer to host memory, the session placed again on the same open: 18 experts at 512 rows, one open.
+  {
+    EngineOptions eo = setup(4096);
+    g_free_vram -= 16ull << 20;
+    g_est_session_less = 24ull << 20;
+    delegated->set_expert_residency = hook_set_residency;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated->set_expert_residency = nullptr;
+    const int experts = int(g_used_experts) - 1, rows = loaded ? e.prefill_chunk() : 0;
+    const auto& adj = e.load_adjustments();
+    const bool told = std::any_of(adj.begin(), adj.end(), [](const LoadAdjustment& a) {
+      return a.kind == "gpu_experts" && a.detail.find("1 fewer at load, in place") != std::string::npos;
+    });
+    check(loaded && experts == 18 && rows == 512 && g_open_calls == 1 && told,
+          "the session larger than the estimate, mapped experts: taken back in place, one open (" +
+              std::to_string(experts) + " experts, " + std::to_string(rows) + " rows, opens " +
+              std::to_string(g_open_calls) + ", the adjustment told " + std::to_string(int(told)) + "): " + err);
   }
 }
 
@@ -1511,7 +1534,7 @@ int main(int argc, char** argv) {
     return flyx::test::finish("elastic_load_test --plans");
   }
   if (widths_only) {
-    pass_widths(model);
+    pass_widths(model, &delegated);
     return flyx::test::finish("elastic_load_test --widths");
   }
 

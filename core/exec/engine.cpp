@@ -2153,10 +2153,67 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         const int64_t extra = int64_t(open.device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
         if (extra > 0) {
           session_extra = uint64_t(extra);
-          refit = true;
-          log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it (the "
-                    "round graphs' room, sized once the plans are lowered): the fit again with it",
-                    prefill_chunk_, gb(session_extra).c_str());
+          // Where the split maps experts, the room taken back in place: the coldest experts' pages to host memory
+          // (set_expert_residency, as a request plan moves them; the split changes no token), as many a layer as the
+          // session lacks, and the session placed again, with no reopen (Inkling-2-Mini NVFP4 at --ctx 4096 with
+          // prompt lookup: 7.5 s of a 14 s load went to the reopen for 0.11 GB).
+          // Where the split maps experts, the room taken back in place: an expert a layer at a time to host memory
+          // (set_expert_residency, as a request plan moves them: each plane by the split's change, the warm start's
+          // placement kept; the split changes no token), until what the moves freed, as the backend reports it, covers
+          // what the session lacks and it is placed (Inkling-2-Mini NVFP4 at --ctx 4096 with prompt lookup: 7.5 s of a
+          // 14 s load went to the reopen for 0.11 GB).
+          uint64_t lack = open.device > budget_.sessions_room ? open.device - budget_.sessions_room : 0;
+          flyx_memory_info held{};
+          if (fit_experts && resident_experts > 0 && api_->set_expert_residency && !now.cpu_experts && lack &&
+              api_->memory && api_->memory(bm_, &held) == 0) {
+            const int have = resident_experts;
+            const uint64_t before = held.weights;
+            uint64_t moved = 0;
+            const double t0 = os::now_ms();
+            int to = have;
+            while (!ok && to > 0) {
+              flyx_residency_cost cost{};
+              if (api_->set_expert_residency(bm_, to - 1, &cost) != 0 || api_->memory(bm_, &held) != 0) break;
+              --to;
+              moved += cost.bytes;
+              const uint64_t freed = before - std::min(before, held.weights);
+              if (freed < lack) continue;  // not yet what the session lacks
+              std::string why;
+              if ((ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &why))) break;
+              // Still no room: what the session lacks at the room this placement left; none (it is not the GPU's
+              // room that is short): the fit again.
+              flyx_seq_size again{};
+              if (api_->seq_size(bm_, &least, &again) != 0 || again.device <= budget_.sessions_room) break;
+              lack = freed + (again.device - budget_.sessions_room);
+            }
+            if (to < have) {
+              resident_experts = to;
+              const auto n = std::to_string(to);
+              upsert_adj("gpu_experts", "all", n,
+                         n + " resident experts per layer on average, remaining weights in host memory (" +
+                             std::to_string(have - to) + " fewer at load, in place, for a session's room)");
+              log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left "
+                        "it (the round graphs' room, sized once the plans are lowered): %d resident experts a layer "
+                        "instead of %d, moved in place in %.0f ms (%.0f MB, %s freed)%s",
+                        prefill_chunk_, gb(session_extra).c_str(), to, have, os::now_ms() - t0, double(moved) / 1e6,
+                        gb(before - std::min(before, held.weights)).c_str(),
+                        ok ? "" : "; the session still finds no room: the fit again");
+            }
+            if (ok) {
+              oom = false;
+              attempt_err.clear();
+              if (budget_.whole_bytes) {
+                auto [at, fresh] = whole_session_at_.emplace(prefill_chunk_, budget_.whole_bytes);
+                if (!fresh) at->second = std::min(at->second, budget_.whole_bytes);
+              }
+            }
+          }
+          if (!ok) {
+            refit = true;
+            log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it "
+                      "(the round graphs' room, sized once the plans are lowered): the fit again with it",
+                      prefill_chunk_, gb(session_extra).c_str());
+          }
         }
       }
     }
