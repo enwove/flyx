@@ -9,15 +9,25 @@
 // hosted, 1.16 GB a decode round over the link; at the server's default context 12 passes of 256 rows for a 2.9K
 // prompt).
 //
+// A round's attention is priced where the load measured it (AttentionCost: the backend's measure_attention): a row
+// below the candidate's AUTO switch reads every key exactly, one at it or past it through the low-bit copy, whose
+// scan and refinement cost a short conversation more than exact attention does (an RTX 5070 Ti, Inkling-2-Mini, a 4K
+// prompt: 1.7 ms a round of 10) and save a long one some.  A switch that follows the split (cost_switch) puts it where
+// the candidate's exact K/V stops fitting the GPU, the candidate's own.
+//
 // The requests are unknown at load (the per-request plans choose by a request's expected length, which on the CPU
 // path needs residency that moves).  The prior: a chat, a fresh prompt of `chat_prompt` rows growing in turns of
 // `turn_rows` new rows and `outputs` tokens to `chat_end` (the per-request plans' own multi-turn test), and the long
 // request, a fresh prompt filling the context and `outputs` tokens, weighed `long_weight` against the chat's 1 -
-// long_weight.  The chat must not slow down (the owner's bar, against the load's own plan): its decode at most `decode`
-// slower a token, its fresh prompt, its later turns' prompts and its longest round (the gaps' tail) at most `ttft`
-// slower, as the model prices them beside the load's measured round (`round_ms`).  The incumbent stays unless the
-// weighed time gains at least `min_gain`; within kJointTie of the cheapest, the most experts, then the narrower passes.
-// Equal inputs give the same choice.
+// long_weight.  The chat must not slow down (the owner's bar, against the load's own plan, today's): every turn's
+// decode at most `decode` slower a token (its first, its mean and its last: the fresh request's, the conversation's and
+// the longest rounds', the gaps' tail), its fresh prompt and its later turns' prompts at most `ttft` slower, as the
+// model prices them beside the load's measured round (`round_ms`).  Its cold experts are priced for the guard at the
+// most of the placement's routing profile and uniform routing: the profile ranks the experts by text the user's need
+// not resemble (the server's wikitext chat routed 3x the cold pairs a round the town prompt did on the same placement,
+// slightly more than uniform routing), so a guard at the profile alone let decode fall 22%.  The incumbent stays
+// unless the weighed time gains at least `min_gain`; within kJointTie of the cheapest, the most experts, then the
+// narrower passes.  Equal inputs give the same choice.
 #pragma once
 
 #include <vector>
@@ -26,6 +36,21 @@
 #include "core/plan/request_plan.h"
 
 namespace flyx::plan {
+
+// A decode round's attention by depth, measured on the open model (flyx_backend_api::measure_attention): exact and
+// through the copy, piecewise linear between the depths measured and along the last segment past them (attention
+// grows linearly in the keys it reads).  Fewer than two depths: not priced (the link's reads alone, as before).
+struct AttentionCost {
+  std::vector<int> depths;  // ascending
+  std::vector<double> exact_ms, strata_ms;
+  bool priced() const;
+  double at(double depth, bool copy) const;
+  // The rounds at positions [from, to): each exact below `strata_from`, through the copy from it on, summed.
+  double rounds(int from, int to, int strata_from) const;
+  // The first depth measured at which the copy reads faster than exact attention (from there on, as measured;
+  // INT32_MAX: none): a switch past it gives rows exact attention that the copy would serve faster.
+  int copy_pays_from() const;
+};
 
 struct LoadFitGuard {
   double decode = 0.01;    // the chat's ms a token at most this much worse (the owner's bar)
@@ -36,28 +61,34 @@ struct LoadFitGuard {
   int outputs = 512;       // a turn's and the long request's outputs (the per-request plans' guess before any reply)
   double long_weight = 0.1;  // the long request's weight against the chat's (the prior)
   double min_gain = 0.02;  // the weighed time a candidate must save (SwitchPolicy::min_gain)
-  double round_ms = 0;     // the load's measured plain round at a short context (0: the priced one alone)
+  double round_ms = 0;     // the load's measured plain round (0: the priced one alone)
+  int round_at = 0;        // ... at this many positions
 };
 
 struct LoadFitCandidate {
-  PlanPoint point;  // experts, the session's placement (D, hosted copies, the frozen switch), the pass rows
+  PlanPoint point;  // experts, the session's placement (D, hosted copies, its switch), the pass rows
   bool fits = false;
 };
 
 struct LoadFitPriced {
-  RequestCost full;              // the long request
+  RequestCost full;              // the long request (its decode's attention in decode_ms)
   double chat_ms = 0;            // the chat's turns, prompts and decode
   double fresh_prefill_ms = 0;   // its fresh prompt
   double turns_prefill_ms = 0;   // its later turns' prompts
   double chat_ms_per_token = 0;  // its decode, a token on average
+  double first_ms_per_token = 0;  // its first turn's (the fresh request's) decode a token
   double last_ms_per_token = 0;  // its last turn's decode a token (the longest rounds)
-  double weighed_ms = 0;         // (1 - long_weight) chat + long_weight full
-  bool guarded = false;          // the chat's guard holds
+  // The same three with the cold experts at uniform routing's (the guard's most of the two)
+  double chat_uniform = 0, first_uniform = 0, last_uniform = 0;
+  double weighed_ms = 0;  // (1 - long_weight) chat + long_weight full
+  bool guarded = false;   // the chat's guard holds
 };
 
 // The candidate the load takes (index into `cands`; `incumbent` where none gains, -1 where its own does not fit).
-// `ctx` the load's context; *priced (when given) the candidates' prices, one each.
+// `ctx` the load's context; `attention` the measured attention (unpriced where empty); *priced (when given) the
+// candidates' prices, one each.
 int choose_load_fit(const JointShape& shape, const LinkModel& link, const std::vector<LoadFitCandidate>& cands,
-                    int incumbent, int ctx, const LoadFitGuard& guard, std::vector<LoadFitPriced>* priced = nullptr);
+                    int incumbent, int ctx, const LoadFitGuard& guard, std::vector<LoadFitPriced>* priced = nullptr,
+                    const AttentionCost& attention = {});
 
 }  // namespace flyx::plan

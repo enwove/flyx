@@ -522,6 +522,8 @@ class Engine {
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
+  // The prompt the load's rounds are timed on (build_and_calibrate_plans), its last 64 tokens at most.
+  std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
   uint64_t scratch_keep_ = 0, scratch_short_ = 0;
   // The calibration prompt's prefill timed once warm (spec::time_rounds, warm_rounds: its rows in one pass): a prompt

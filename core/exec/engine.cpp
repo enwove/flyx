@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -399,6 +401,14 @@ Grammar& Engine::grammar() {
 // warm-up's): the attempt fails, out of memory (the elastic load makes room) or with the backend's error, rather than
 // load a model whose every request would fail the same way (Inkling-2-Mini NVFP4 in 256-row prefill passes: "unknown
 // error" at load, then a 500 for every request).
+std::vector<int32_t> Engine::calibration_prompt() const {
+  std::vector<int32_t> prompt = tok_.encode("The quick brown fox jumps over the lazy dog. In the beginning was the word, and "
+                                            "the word was with the engine, and the engine was fast. When the evening "
+                                            "came, the travellers");
+  if (prompt.size() > 64) prompt.erase(prompt.begin(), prompt.end() - 64);
+  return prompt;
+}
+
 size_t Engine::plain_round() const {
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) return i;
@@ -467,10 +477,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
   // that makes more than 64 tokens of it keeps its end, and the longer context below ends with it too.
-  std::vector<int32_t> prompt = tok_.encode("The quick brown fox jumps over the lazy dog. In the beginning was the word, and "
-                                            "the word was with the engine, and the engine was fast. When the evening "
-                                            "came, the travellers");
-  if (prompt.size() > 64) prompt.erase(prompt.begin(), prompt.end() - 64);
+  std::vector<int32_t> prompt = calibration_prompt();
   std::vector<std::string> labels, given_labels;
   for (size_t i = 0; i < plans_.widths.size(); ++i) labels.push_back(round_name(i));
   for (int k : plans_.given_widths) given_labels.push_back(std::to_string(k));
@@ -1157,10 +1164,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "cost_fit_long");
   }
   cost_rows_ = 0;
-  // cost_switch=on|off (with cost_fit=on): the AUTO switch follows the split the cost fit chooses for the target
-  // before the first open (from the load estimate: its rates, the CPU path's routing profile, the session placed as the
-  // joint fit places it), pinned (strata_from) for plain decoding and a drafter alike.  off (the default): the switch
-  // the experts-first fit leaves, as without the cost fit (so today's tokens).
+  // cost_switch=on|off (with cost_fit=on): the AUTO switch follows the split the cost fit chooses: each candidate's
+  // where its session's exact K/V stops fitting the GPU (or earlier, where the load's measured attention reads the copy
+  // faster), priced with it (exact attention below it, the copy past it: measure_attention), pinned (strata_from) for
+  // the reopened load.  A drafter's load takes the switch plain decoding's would (the target alone, fitted first: one
+  // switch, the same tokens).  off (the default): the switch the experts-first estimate freezes, as without the cost
+  // fit (today's tokens).
   bool cost_switch_on = false;
   if (const auto mode = interfaces::backend_opt_get(clean_backend_opts, "cost_switch"); !mode.empty()) {
     if (mode == "on") cost_switch_on = true;
@@ -1364,102 +1373,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             room -= std::min(room, held);
           const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
           auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
-          // cost_switch=on: the cost fit's split for the target, before any open, and the switch at its session's exact
-          // positions on the GPU (a whole multiple of 4,096, so plain decoding's and a drafter's loads, estimating from a
-          // few megabytes more or less free memory, freeze the same one); pinned for both (strata_from).  Plain decoding
-          // opens at that split and passes.
-          if (cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts && !joint_estimate &&
-              opt_.prefill_chunk <= 0 && base.cold_path == 3 && base.link_rate > 0 && base.cold_dot_rate > 0 &&
-              base.experts_per_layer > 0 && interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty()) {
-            const int ctx = std::max(1, joint_ctx);
-            const int all_experts = base.experts_per_layer;
-            const int have = resident_experts >= 0 ? resident_experts : [&] {
-              // the experts-first fit's split: the most whose weights and runtime fit
-              for (int n = all_experts; n > 0; --n) {
-                auto opts = make_open_options();
-                opts.gpu_experts_plus_one = flyx_encode_cap(n);
-                flyx_load_estimate e{};
-                if (api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &e) == 0 &&
-                    e.min_runtime_bytes <= device_room && e.weights_bytes <= device_room - e.min_runtime_bytes)
-                  return n;
-              }
-              return 0;
-            }();
-            plan::JointShape shape = joint_shape(target, base, tiers.method, tiers.method_arg);
-            if (api_->estimate_cold_routes && shape.experts > 0) {
-              for (int r = 1; r <= 4096; r *= 2) {
-                std::vector<double> touched(size_t(shape.experts) + 1);
-                const int n = api_->estimate_cold_routes(&target.desc(), &oo, r, touched.data(), int(touched.size()));
-                if (n <= 0) {
-                  shape.cold_rows.clear();
-                  shape.cold_touched.clear();
-                  break;
-                }
-                touched.resize(size_t(n));
-                shape.cold_rows.push_back(r);
-                shape.cold_touched.push_back(std::move(touched));
-              }
-            }
-            plan::LinkModel link;
-            link.bytes_per_ms = base.link_rate / 1e3;
-            link.cold_cost = base.link_rate / base.cold_dot_rate;
-            const uint64_t host_room = joint_host_room(), session_host = uint64_t(ctx) * position;
-            const uint64_t host = host_room - std::min(host_room, session_host);
-            // A split's weights, its runtime at `rows`-row passes (the estimate's, at the automatic 1,024 rows, taken to
-            // grow with the rows: the opened load's own fit measures it), and the one session placed beside them as
-            // the joint fit places it; the incumbent at the experts-first split, today's switch.
-            auto candidate = [&](int n, int rows) {
-              plan::LoadFitCandidate c;
-              auto opts = make_open_options();
-              opts.gpu_experts_plus_one = flyx_encode_cap(n);
-              flyx_load_estimate e{};
-              if (n <= 0 || api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &e) != 0 ||
-                  e.offload_pinned_bytes > host || e.offload_pageable_bytes > host - e.offload_pinned_bytes)
-                return c;
-              plan::JointRequest req;
-              req.ctx = ctx;
-              req.room = device_room;
-              req.min_positions = 1024;
-              req.exact_floor = 4096;
-              const plan::JointCandidate j = plan::joint_candidate(
-                  shape, req, n,
-                  plan::JointWeights{e.weights_bytes, uint64_t(double(e.min_runtime_bytes) * rows / 1024.0)});
-              if (!j.fits) return c;
-              c.point = plan::PlanPoint{n, j.device_positions, j.copies_host,
-                                        std::min(ctx, std::max(j.device_positions, req.exact_floor)), rows};
-              c.fits = true;
-              return c;
-            };
-            std::vector<plan::LoadFitCandidate> cands{candidate(have, 1024)};
-            if (cands[0].fits) cands[0].point.strata_from = std::min(cands[0].point.strata_from, std::max(1, auto_from));
-            for (int rows : {1024, 2048, 4096})
-              for (int n = have; n >= std::max(1, have - 64); --n) {
-                if (n == have && rows == 1024) continue;
-                const plan::LoadFitCandidate c = candidate(n, rows);
-                if (!c.fits) continue;
-                cands.push_back(c);
-                if (c.point.hosted == 0 && c.point.device_positions >= ctx) break;
-              }
-            plan::LoadFitGuard guard;
-            guard.long_weight = cost_long;
-            const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard);
-            if (pick > 0) {
-              const plan::PlanPoint& p = cands[size_t(pick)].point;
-              const int s = std::min(ctx, std::max(4096, p.device_positions / 4096 * 4096));
-              log::info("flyx: cost fit before the open (the target, its estimate): %d experts, %d-row passes, %d "
-                        "positions on the GPU, %d copies hosted: the AUTO switch at %d (the experts-first fit's: %d)",
-                        p.experts, p.rows, p.device_positions, p.hosted, s, auto_from);
-              auto_from = s;
-              clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" +
-                                    std::to_string(s);
-              if (model_->drafters() == 0) {  // plain decoding opens at the target's split and passes
-                resident_experts = p.experts;
-                cost_rows_ = p.rows;
-              }
-            } else if (opt_.verbose) {
-              log::info("flyx: cost fit before the open (the target, its estimate) keeps the experts-first split");
-            }
-          }
         }
       }
     }
@@ -1595,6 +1508,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::vector<LoadAdjustment> adjustments;
   };
   std::optional<ProbeState> before_probe;
+  // cost_switch beside a drafter (below): the model with its drafter while the target fits alone, and the fit's state
+  // the drafter's load starts from.
+  struct CostProbeState {
+    int resident_experts, resident_layers, prefill_cap, ple_placement;
+    interfaces::VisionDeviceMode vdev;
+    std::string vision_device;
+    std::vector<LoadAdjustment> adjustments;
+  };
+  std::unique_ptr<interfaces::Model> cost_drafted;
+  std::optional<CostProbeState> cost_before;
   bool kept_for_drafter = false;
   int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
   auto smaller_prefill = [&] {
@@ -1605,7 +1528,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int cap = std::max(kElasticMinPrefill, prefill_chunk_ / 2);
     const int next = std::max(prefill_align_, cap / prefill_align_ * prefill_align_);
     if (next >= prefill_chunk_) return false;
-    if (drafter_named && probe != Probe::plain) return kept_for_drafter = true, false;  // as plain decoding's load
+    if (drafter_named && probe != Probe::plain && !cost_drafted)  // as plain decoding's load
+      return kept_for_drafter = true, false;
     std::string from = std::to_string(prefill_chunk_);
     for (const LoadAdjustment& a : load_adjustments_)
       if (a.kind == "prefill_chunk") from = a.from;
@@ -1854,14 +1778,29 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   int context_trades = 0;  // reopens at a smaller split for the context asked for (below)
 
-  // The cost fit's pick on the opened model (core/plan/load_fit.h): the split and pass rows of the candidate it
-  // chooses, experts -1 where the load's own stay.  `now` the estimate of the opened split, `at` the tiers its session
-  // was placed with, `cut_from` the automatic pass rows the ladder shortened (0: none).
+  // The cost fit's pick on the opened model (core/plan/load_fit.h): the split, pass rows and (cost_switch) AUTO switch
+  // of the candidate it chooses, experts -1 where the load's own stay.  `now` the estimate of the opened split, `at` the
+  // tiers its session was placed with, `cut_from` the automatic pass rows the ladder shortened (0: none).  *check (when
+  // given): what the plan the reopen places is priced against, the load's own (cost_check below).
   struct CostPick {
-    int experts = -1, rows = 0;
+    int experts = -1, rows = 0, strata_from = -1;  // strata_from -1: the load's switch stays
   };
+  struct CostCheck {
+    plan::JointShape shape;
+    plan::LinkModel link;
+    plan::LoadFitGuard guard;
+    plan::LoadFitCandidate incumbent;
+    int ctx = 0;
+  };
+  // A round's attention by depth, measured once a load (cost_switch, measure_attention), and plain decoding's round
+  // timed where the load timed none (one plan): what the guard's measures are a share of.
+  plan::AttentionCost cost_attention;
+  bool cost_attention_tried = false;
+  double cost_round_ms = 0;
+  int cost_round_at = 0;
   auto cost_fit = [&](const flyx_load_estimate& now, uint64_t free, uint64_t total, const flyx_plan_facts& facts,
-                      const plan::KvTiers& at, int resident, int cut_from) -> CostPick {
+                      const plan::KvTiers& at, int resident, int cut_from, bool switch_follows,
+                      CostCheck* check) -> CostPick {
     const CostPick keep;
     const int ctx = budget_.layout.max_ctx;
     const int have = resident < 0 ? now.experts_per_layer : resident;
@@ -1883,18 +1822,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         shape.cold_touched.push_back(std::move(t));
       }
     }
-    // The profile's routes against this load's own rounds (its calibration's, at this split): the decode profile the
-    // placement ranks by can come from other text than the load's (Inkling-2-Mini NVFP4 at 262,144 on an RTX 5070 Ti:
-    // 10 cold pairs a round measured at 110 experts against 6.8 the profile gave, 21.8 at 91 against 14.7), so its
-    // cold routes are taken at the measured share of routed pairs, within the per-request plans' cold-cost bounds.
+    // The profile's routes against this load's own calibration rounds, logged: the decode profile the placement ranks
+    // by can come from other text than a user's (Inkling-2-Mini NVFP4 at 262,144 on an RTX 5070 Ti: 10 cold pairs a
+    // round measured at 110 experts against 6.8 the profile gave, 21.8 at 91 against 14.7; a wikitext chat three times
+    // the town prompt's).  Not applied: the calibration's rounds are the load's (a drafter's or prompt lookup's add
+    // their own), and the choice must be plain decoding's whatever else the load runs; the guard prices the routes at
+    // uniform routing's too, the more of the two (load_fit.h).
     double route_scale = 1;
     if (facts.decode_pairs >= 1024 && !shape.cold_touched.empty() && shape.moe_visits > 0 && shape.topk > 0) {
       const auto& one = shape.cold_touched.front();  // a decoded token's (one row)
       const double predicted = one[size_t(std::clamp(have, 0, int(one.size()) - 1))] / (double(shape.moe_visits) * shape.topk);
       const double measured = double(facts.decode_cold) / double(facts.decode_pairs);
       if (predicted > 0) route_scale = std::clamp(measured / predicted, plan::kColdLeast, plan::kColdMost);
-      for (auto& t : shape.cold_touched)
-        for (double& v : t) v *= route_scale;
     }
     // The link at its measured copy rate; a decoded token's cold experts at the CPU's dot rate, priced as link bytes
     // (cold_cost: the link's rate over the dots'); a pass's own time from the calibration's warm pass, less its rows'
@@ -1910,6 +1849,104 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (calib_pass_ms_ > 0 && calib_pass_rows_ > 0)
       link.pass_ms = std::max(0.0, calib_pass_ms_ - plan::round_cold_bytes(shape, calib_pass_rows_, have) /
                                                         link.bytes_per_ms);
+    // Plain decoding's round, timed here (the same way whatever else the load times): the guard's measures are its
+    // share.
+    if (cost_round_ms <= 0) {
+      const size_t i = plain_round();
+      if (i < plans_.rounds.size()) {
+        const std::vector<flyx_plan*> one{plans_.rounds[i]};
+        const std::vector<std::string> label{"plain decoding (the cost fit's)"};
+        std::vector<double> ms;
+        std::vector<bool> timed;
+        const std::vector<int32_t> prompt = calibration_prompt();
+        if (spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt,
+                              {{&one, &label, "round", &ms, 2, &timed}}, opt_.verbose, 0, scratch_keep_) == 0 &&
+            !timed.empty() && timed[0] && !ms.empty() && ms[0] > 0) {
+          cost_round_ms = ms[0];
+          cost_round_at = int(prompt.size());
+        }
+      }
+    }
+    // A round's attention by depth, exact and through the copy (the switch's price): from the timed round's depth, a
+    // depth four times the last's, to the context's.
+    if (switch_follows && !cost_attention_tried && api_->measure_attention) {
+      cost_attention_tried = true;
+      std::vector<int32_t> depths;
+      for (int d = std::max(64, cost_round_at); d + FLYX_MAX_ROWS < ctx; d = d < 1024 ? 1024 : d * 4) depths.push_back(d);
+      std::vector<flyx_attention_point> points(depths.size());
+      const int got =
+          depths.empty() ? 0 : api_->measure_attention(bm_, depths.data(), int(depths.size()), 0, points.data());
+      for (int k = 0; k < got; ++k) {
+        cost_attention.depths.push_back(points[size_t(k)].depth);
+        cost_attention.exact_ms.push_back(points[size_t(k)].exact_ms);
+        cost_attention.strata_ms.push_back(points[size_t(k)].strata_ms);
+      }
+      // The probe times one layer of each attention shape eagerly; a whole round through the copy takes more beside
+      // it, as much as the host makes it (an RTX 5070 Ti's 4K request read exactly ran 1.9 ms a round faster on a
+      // Ryzen 9 5900XT, 0.7 on a 9800X3D, 0.3 on a Ryzen 9 7900X, where the probe gives 0.1).  So plain decoding's
+      // whole round is timed at a chat's depth (4,096 positions, the calibration prompt repeated; its own 41 where
+      // that does not run) both ways, every key on the device, and the copy's prices move by the difference the probe
+      // does not see there.
+      const size_t i = plain_round();
+      if (got >= 2 && cost_round_at > 0 && i < plans_.rounds.size() && api_->seq_new_in) {
+        const std::vector<flyx_plan*> one{plans_.rounds[i]};
+        const std::vector<int32_t> base = calibration_prompt();
+        std::vector<int32_t> prompt;
+        const int deep = std::min(4096, ctx / 2);
+        while (!base.empty() && int(prompt.size()) < deep) prompt.insert(prompt.end(), base.begin(), base.end());
+        if (int(prompt.size()) > deep) prompt.erase(prompt.begin(), prompt.end() - deep);
+        double both[2] = {0, 0};
+        for (int copy = 0; copy < 2; ++copy) {
+          const flyx_seq_layout l{0, INT32_MAX, FLYX_KV_AUTO, budget_.layout.method_arg, 0,
+                                  copy ? FLYX_STRATA_AT_ZERO : INT32_MAX};
+          const std::vector<std::string> label{copy ? "plain decoding through the copy (the cost fit's)"
+                                                    : "plain decoding read exactly (the cost fit's)"};
+          std::vector<double> ms;
+          std::vector<bool> timed;
+          if (spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt,
+                                {{&one, &label, "round", &ms, 2, &timed}}, opt_.verbose, 0, scratch_keep_, nullptr,
+                                nullptr, &l) == 0 &&
+              !timed.empty() && timed[0] && !ms.empty())
+            both[copy] = ms[0];
+        }
+        if ((both[0] <= 0 || both[1] <= 0) && prompt.size() > base.size()) {  // no room for the deeper one
+          prompt = base;
+          for (int copy = 0; copy < 2; ++copy) {
+            const flyx_seq_layout l{0, INT32_MAX, FLYX_KV_AUTO, budget_.layout.method_arg, 0,
+                                    copy ? FLYX_STRATA_AT_ZERO : INT32_MAX};
+            const std::vector<std::string> label{"plain decoding (the cost fit's, short)"};
+            std::vector<double> ms;
+            std::vector<bool> timed;
+            both[copy] = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt,
+                                           {{&one, &label, "round", &ms, 2, &timed}}, opt_.verbose, 0, scratch_keep_,
+                                           nullptr, nullptr, &l) == 0 && !timed.empty() && timed[0] && !ms.empty()
+                             ? ms[0]
+                             : 0;
+          }
+        }
+        if (both[0] > 0 && both[1] > 0) {
+          const int timed_at = int(prompt.size());
+          const double unseen =
+              (both[1] - both[0]) - (cost_attention.at(timed_at, true) - cost_attention.at(timed_at, false));
+          for (double& v : cost_attention.strata_ms) v = std::max(0.0, v + unseen);
+          log::info("flyx: cost fit: plain decoding's round at %d positions %.2f ms read exactly, %.2f ms through the "
+                    "copy (%+.2f ms beside the probe's)", timed_at, both[0], both[1], unseen);
+        }
+      }
+      std::string text;
+      for (size_t k = 0; k < cost_attention.depths.size(); ++k) {
+        char s[96];
+        std::snprintf(s, sizeof(s), "%s%d: %.2f / %.2f", k ? ", " : "", cost_attention.depths[k],
+                      cost_attention.exact_ms[k], cost_attention.strata_ms[k]);
+        text += s;
+      }
+      log::info("flyx: cost fit: a round's attention exact / through the copy (ms, by depth): %s",
+                got > 0 ? text.c_str() : "not measured");
+    }
+    const int copy_from = cost_attention.copy_pays_from();
+    // A candidate's switch where it follows the split: where its session's exact K/V stops fitting the GPU, no later
+    // than where the copy reads faster (as measured).
+    auto switch_of = [&](const plan::PlanPoint& p) { return std::min({p.device_positions, copy_from, ctx}); };
     // A split's device and host bytes (the backend's estimate), and the session each candidate leaves room for: the
     // sessions' room the load has, moved by the weights the split gives back or takes and by the passes' buffers
     // (taken to grow with their rows, the fixed part too: it errs toward narrower), placed as account() places it at
@@ -1943,15 +1980,24 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       c.point.experts = n;
       c.point.device_positions = std::min(l.device_positions, l.max_ctx);
       c.point.hosted = l.method == FLYX_KV_READ_ALL ? 0 : std::min(l.copy_host, s.copies);
-      c.point.strata_from = s.strata_from;
+      c.point.strata_from = switch_follows ? switch_of(c.point) : s.strata_from;
       c.point.rows = rows;
       c.fits = true;
       return c;
     };
-    // The load's own first (the incumbent), then each width from the passes the ladder cut (or the load's) to 4,096
-    // rows with the splits from the load's down: past a split whose session hosts no copy and reads every position
-    // below the switch on the GPU, fewer experts only add cold reads.
+    // The load's own first (the incumbent, at the switch it froze: today's plan), then each width from the passes the
+    // ladder cut (or the load's) to 4,096 rows with the splits from the load's down: past a split whose session hosts
+    // no copy and reads every position below the switch on the GPU, fewer experts only add cold reads.  Where the
+    // switch follows the split, the load's own split at its own switch too.
     std::vector<plan::LoadFitCandidate> cands{place(have, prefill_chunk_)};
+    if (!cands[0].fits) return keep;
+    {
+      flyx_seq_size sz{};
+      if (api_->seq_size(bm_, &budget_.layout, &sz) == 0) cands[0].point.strata_from = sz.strata_from;
+    }
+    // Where the switch follows the split, fewer experts move it on (rows below it read exactly) until the device's part
+    // holds the chat the prior prices: past that, they too only add cold reads.
+    const int chat_held = switch_follows ? std::min(ctx, plan::LoadFitGuard{}.chat_end) : 0;
     std::vector<int> widths;
     for (int r : {std::max(cut_from, prefill_chunk_), 1024, 2048, 4096}) {
       const int align = std::max(1, prefill_align_);
@@ -1961,50 +2007,56 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     for (int rows : widths)
       for (int n = have; n >= std::max(1, have - 64); --n) {
-        if (n == have && rows == prefill_chunk_) continue;
+        if (n == have && rows == prefill_chunk_ && !switch_follows) continue;
         const plan::LoadFitCandidate c = place(n, rows);
         if (!c.fits) continue;
         cands.push_back(c);
-        if (c.point.hosted == 0 && c.point.device_positions >= std::min(ctx, c.point.strata_from)) break;
+        if (c.point.hosted == 0 && c.point.device_positions >= std::min(ctx, std::max(c.point.strata_from, chat_held)))
+          break;
       }
     plan::LoadFitGuard guard;
     guard.long_weight = cost_long;
-    if (const size_t i = plain_round(); i < round_ms_.size()) guard.round_ms = round_ms_[i];
+    guard.round_ms = cost_round_ms;
+    guard.round_at = cost_round_at;
     std::vector<plan::LoadFitPriced> priced;
-    const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard, &priced);
-    if (pick < 0 || !cands[0].fits) return keep;
+    const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard, &priced, cost_attention);
+    if (pick < 0) return keep;
+    if (check && pick != 0) *check = CostCheck{shape, link, guard, cands[0], ctx};
     const auto text = [&](int i) {
       const plan::PlanPoint& p = cands[size_t(i)].point;
       const plan::LoadFitPriced& c = priced[size_t(i)];
-      char s[512];
+      char s[640];
       std::snprintf(s, sizeof(s),
-                    "%d experts, %d-row passes, %d of the copies hosted, %d positions on the GPU: a fresh %d-token "
-                    "request %.1f s (prompt %.1f s); a chat to %d tokens %.2f s (fresh prompt %.0f ms, turns' %.0f ms, "
-                    "%.2f ms a token, the last turn's %.2f)",
-                    p.experts, p.rows, p.hosted, p.device_positions, ctx, c.full.total() / 1e3, c.full.prefill_ms / 1e3,
-                    guard.chat_end, c.chat_ms / 1e3, c.fresh_prefill_ms, c.turns_prefill_ms, c.chat_ms_per_token,
-                    c.last_ms_per_token);
+                    "%d experts, %d-row passes, %d of the copies hosted, %d positions on the GPU, the switch at %d: a "
+                    "fresh %d-token request %.1f s (prompt %.1f s); a chat to %d tokens %.2f s (fresh prompt %.0f ms, "
+                    "turns' %.0f ms, %.2f ms a token, the first turn's %.2f, the last's %.2f; at uniform routing "
+                    "%.2f, %.2f, %.2f)",
+                    p.experts, p.rows, p.hosted, p.device_positions, p.strata_from, ctx, c.full.total() / 1e3,
+                    c.full.prefill_ms / 1e3, guard.chat_end, c.chat_ms / 1e3, c.fresh_prefill_ms, c.turns_prefill_ms,
+                    c.chat_ms_per_token, c.first_ms_per_token, c.last_ms_per_token, c.chat_uniform, c.first_uniform,
+                    c.last_uniform);
       return std::string(s);
     };
-    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s; cold routes %.2fx the "
-              "profile's, as this load's rounds measured; the long request weighed %.2f): %s %s", cands.size(),
-              link.bytes_per_ms / 1e6, dot / 1e9, route_scale, guard.long_weight,
-              pick == 0 ? "keeps" : "takes", text(pick).c_str());
+    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s; the calibration's rounds "
+              "route %.2fx the profile's, not applied; a plain round %.2f ms at %d positions; the long request "
+              "weighed %.2f): %s %s", cands.size(), link.bytes_per_ms / 1e6, dot / 1e9, route_scale, cost_round_ms,
+              cost_round_at, guard.long_weight, pick == 0 ? "keeps" : "takes", text(pick).c_str());
     if (pick != 0) log::info("flyx: cost fit: the load's own: %s", text(0).c_str());
     if (opt_.verbose) {  // how the pick moves with the prior
       std::string by;
       for (double w : {0.0, 0.01, 0.1, 0.5, 1.0}) {
         plan::LoadFitGuard g = guard;
         g.long_weight = w;
-        const int k = plan::choose_load_fit(shape, link, cands, 0, ctx, g);
+        const int k = plan::choose_load_fit(shape, link, cands, 0, ctx, g, nullptr, cost_attention);
         if (k >= 0)
           by += " " + std::to_string(w).substr(0, 4) + ": " + std::to_string(cands[size_t(k)].point.experts) + "/" +
-                std::to_string(cands[size_t(k)].point.rows);
+                std::to_string(cands[size_t(k)].point.rows) + "/" + std::to_string(cands[size_t(k)].point.strata_from);
       }
-      log::info("flyx: cost fit by the long request's weight (experts/rows):%s", by.c_str());
+      log::info("flyx: cost fit by the long request's weight (experts/rows/switch):%s", by.c_str());
     }
     if (pick == 0) return keep;
-    return CostPick{cands[size_t(pick)].point.experts, cands[size_t(pick)].point.rows};
+    const plan::PlanPoint& p = cands[size_t(pick)].point;
+    return CostPick{p.experts, p.rows, switch_follows ? p.strata_from : -1};
   };
 
   // The fit before the first open, its drafter's (below); a later drafter of the file's list (#114) fits again from
@@ -2089,11 +2141,37 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
   };
+  // cost_switch beside a drafter or prompt lookup: the target alone first, with plain decoding's plans alone (no
+  // lookup rounds, whose buffers take room), fitted as plain decoding's own load fits it (its cost fit, the reopen at
+  // the split it picks and the check of the plan placed there), whose switch the load then takes, pinned: one switch
+  // for plain decoding, prompt lookup and a drafter, so the same tokens (AGENTS.md rule 4).  The load's own split and
+  // passes are its own fit's, at that switch.
+  bool cost_lookup = false;  // the caller's prompt lookup, off while the target fits alone
+  if (cost_fit_on && cost_switch_on && (model_->drafters() > 0 || (opt_.lookup && opt_.speculative)) &&
+      opt_.elastic_load && fit_experts && opt_.prefill_chunk <= 0 &&
+      interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty() &&
+      auto_from < initial_max_ctx) {  // a switch that matters: a copy
+    interfaces::ModelOptions base = mo;
+    base.drafter = "none";
+    base.speculative = false;
+    std::string why;
+    if (auto plain = interfaces::open_model(file_, base, &why)) {
+      cost_before = CostProbeState{resident_experts, resident_layers, prefill_cap_, ple_placement, vdev,
+                                   opt_.vision_device, load_adjustments_};
+      cost_drafted = std::move(model_);
+      model_ = std::move(plain);
+      cost_lookup = opt_.lookup;
+      opt_.lookup = false;  // plain decoding's own plans alone (their workspace is the room the fit prices)
+      log::info("flyx: cost switch: the target alone first, for the switch plain decoding's load takes");
+    }
+  }
   fit_before_open();
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
   bool joint_placed = false;  // the joint fit has priced this load's real placement once (below)
   bool cost_placed = false;   // the cost fit has priced this load once (below)
+  std::optional<CostCheck> cost_check;  // what the plan the cost fit's reopen places is priced against
+  bool cost_switch_pinned = false;      // the cost fit pinned the switch (strata_from) for its reopen
   plan::KvTiers loaded_tiers = tiers;  // the attempt that loaded
 
   // The file's recommended drafters (the caller naming none), the longest context first: past the first, each in turn
@@ -2287,7 +2365,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // model (measure_shortfall), so the split goes down once by it instead of a reload for one expert, then two, four.
     uint64_t measured_shortfall = 0;
     const bool passes_kept = opt_.prefill_chunk > 0 || cost_rows_ > 0 || prefill_chunk_ <= kElasticMinPrefill ||
-                             (drafter_named && probe != Probe::plain);
+                             (drafter_named && probe != Probe::plain && !cost_drafted);
     if (!ok && oom && opened && opt_.elastic_load && (fit_experts || fit_layers) && passes_kept &&
         (!lowered || !budget_.ctx_need_more)) {
       measured_shortfall = measure_shortfall(attempt_tiers, session_limit);
@@ -2413,9 +2491,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // boundary moves, the split and pass rows a fresh request of the context runs fastest on, a short request's speed
     // kept, priced as the per-request plans price a request: cold experts by the placement's routing profile
     // (expert_cold_routes), the prompt's cold banks and exact host K/V at the measured copy rate, decode's cold experts
-    // at the CPU's dot rate, hosted copies' scans at the link's.  The switch stays the one this load froze (the
-    // target's own estimate: auto_from), so plain decoding and a drafter keep reading the same rows exactly.  It
-    // reopens at the split it picks, with those passes (cost_rows_: the ladder sheds experts, not passes, from there).
+    // at the CPU's dot rate, hosted copies' scans at the link's.  The switch stays the one this load froze (the target's
+    // own estimate: auto_from), or with cost_switch=on follows the split it picks, pinned for the reopen (a drafter's
+    // load takes the target's, fitted alone first: cost_drafted).  It reopens at the split it picks, with those passes
+    // (cost_rows_: the ladder sheds experts, not passes, from there).
     if (ok && cost_fit_on && !joint_on && !cost_placed && probe == Probe::none && opt_.elastic_load && fit_experts &&
         opt_.prefill_chunk <= 0 && api_->plan_facts && api_->estimate_load && budget_.layout.max_ctx > 0) {
       cost_placed = true;
@@ -2425,9 +2504,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       query_vram(&free, &total);
       if (api_->plan_facts(bm_, &facts) == 0 && facts.path == 3 && query_estimate(free, total, &now) &&
           now.experts_per_layer > 0) {
-        const auto pick = cost_fit(now, free, total, facts, attempt_tiers, resident_experts, passes_before_cut);
+        // The switch follows the split where the session keeps a copy at all (its switch before the context).
+        flyx_seq_size held{};
+        const bool switch_follows = cost_switch_on &&
+                                    interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty() &&
+                                    api_->seq_size(bm_, &budget_.layout, &held) == 0 &&
+                                    held.strata_from < budget_.layout.max_ctx;
+        CostCheck check;
+        const auto pick = cost_fit(now, free, total, facts, attempt_tiers, resident_experts, passes_before_cut,
+                                   switch_follows, &check);
         if (pick.experts >= 0) {
           const bool fewer = pick.experts != (resident_experts < 0 ? now.experts_per_layer : resident_experts);
+          cost_check = check;
           resident_experts = pick.experts;
           cost_rows_ = pick.rows;
           prefill_cap_ = 0;
@@ -2442,6 +2530,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (pick.rows != auto_prefill_chunk())
             upsert_adj("prefill_chunk", std::to_string(auto_prefill_chunk()), std::to_string(pick.rows),
                        "Prefill passes of " + std::to_string(pick.rows) + " rows (the cost fit)");
+          if (pick.strata_from >= 0) {
+            const auto pinned = std::to_string(pick.strata_from);
+            clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+            clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + pinned;
+            cost_switch_pinned = true;
+            upsert_adj("strata_from", "auto", pinned,
+                       "K/V read exactly up to " + pinned + " tokens, where the cost fit's split keeps it on the GPU");
+          }
           plans_.free(api_);
           if (bm_) {
             api_->close(bm_);
@@ -2452,6 +2548,107 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           continue;
         }
       }
+    }
+    // The plan the cost fit's reopen placed, priced against the load's own as the fit priced it (the same prior, guard
+    // and measured rates): the reopen's room is not the fit's estimate of it (the passes' buffers at their rows, a
+    // copy the wider prefill workspace pools), so its placement can differ.  Where it no longer holds the guard or the
+    // gain, the load's own plan again (its split, passes and switch).
+    if (ok && cost_check && probe == Probe::none) {
+      const CostCheck c = *cost_check;
+      cost_check.reset();
+      flyx_seq_size sz{};
+      if (api_->seq_size(bm_, &budget_.layout, &sz) == 0) {
+        plan::LoadFitCandidate placed;
+        const int ctx = budget_.layout.max_ctx;
+        placed.point = plan::PlanPoint{resident_experts < 0 ? c.incumbent.point.experts : resident_experts,
+                                       std::min(budget_.layout.device_positions, ctx),
+                                       budget_.layout.method == FLYX_KV_READ_ALL
+                                           ? 0
+                                           : std::min(budget_.layout.copy_host, sz.copies),
+                                       std::min(sz.strata_from, ctx), prefill_chunk_};
+        placed.fits = true;
+        std::vector<plan::LoadFitPriced> priced;
+        const int verdict = plan::choose_load_fit(c.shape, c.link, {c.incumbent, placed}, 0, c.ctx, c.guard,
+                                                  &priced, cost_attention);
+        const plan::PlanPoint& p = placed.point;
+        log::info("flyx: cost fit: the reopened plan: %d experts, %d-row passes, %d of the copies hosted, %d positions "
+                  "on the GPU, the switch at %d: %s", p.experts, p.rows, p.hosted, p.device_positions, p.strata_from,
+                  verdict == 1 ? "kept" : "the guard or the gain does not hold on it: back to the load's own");
+        if (verdict != 1) {
+          const plan::PlanPoint& own = c.incumbent.point;
+          resident_experts = own.experts;
+          cost_rows_ = own.rows;
+          prefill_cap_ = 0;
+          passes_before_cut = 0;
+          if (cost_switch_pinned) {
+            clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+            cost_switch_pinned = false;
+            erase_adj("strata_from");
+          }
+          const auto ns = std::to_string(own.experts);
+          upsert_adj("gpu_experts", "all", ns, ns + " resident experts per layer on average, remaining weights in host "
+                                                    "memory");
+          erase_adj("prefill_chunk");
+          if (own.rows != auto_prefill_chunk())
+            upsert_adj("prefill_chunk", std::to_string(auto_prefill_chunk()), std::to_string(own.rows),
+                       "Prefill passes of " + std::to_string(own.rows) + " rows instead of " +
+                           std::to_string(auto_prefill_chunk()) + " (a slower prompt)");
+          plans_.free(api_);
+          if (bm_) {
+            api_->close(bm_);
+            bm_ = nullptr;
+          }
+          budget_ = plan::Budget{};
+          ledger_.set_budget(0);
+          continue;
+        }
+      }
+    }
+    // The target alone fitted (cost_switch beside a drafter): its switch, plain decoding's, pinned for the drafter's
+    // load, which fits from the caller's caps again.
+    if (ok && cost_drafted && probe == Probe::none) {
+      flyx_seq_size sz{};
+      const int plain_switch =
+          api_->seq_size(bm_, &budget_.layout, &sz) == 0 ? std::min(sz.strata_from, budget_.layout.max_ctx) : -1;
+      plans_.free(api_);
+      if (bm_) {
+        api_->close(bm_);
+        bm_ = nullptr;
+      }
+      budget_ = plan::Budget{};
+      ledger_.set_budget(0);
+      model_ = std::move(cost_drafted);
+      opt_.lookup = cost_lookup;
+      const CostProbeState b = *cost_before;
+      cost_before.reset();
+      resident_experts = b.resident_experts;
+      resident_layers = b.resident_layers;
+      prefill_cap_ = b.prefill_cap;
+      ple_placement = b.ple_placement;
+      vdev = b.vdev;
+      opt_.vision_device = b.vision_device;
+      load_adjustments_ = b.adjustments;
+      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
+      if (plain_switch >= 0) {
+        const auto handed = std::to_string(plain_switch);
+        clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + handed;
+        upsert_adj("strata_from", "auto", handed,
+                   "K/V read exactly up to " + handed + " tokens, plain decoding's switch (the cost fit)");
+      }
+      log::info("flyx: cost switch: plain decoding's switch at %d; the drafter's load takes it", plain_switch);
+      cost_placed = false;
+      cost_switch_pinned = false;
+      cost_round_ms = 0;
+      cost_round_at = 0;
+      cost_rows_ = 0;
+      passes_before_cut = 0;
+      retry_wide_rows = 0;
+      joint_placed = false;
+      context_trades = 0;
+      fitter = plan::ResidencyFitter{};
+      session_host_least = 0;
+      fit_before_open();
+      continue;
     }
     if (ok && probe == Probe::plain) {
       // Plain decoding's split: given back, and the drafter's own fit next, from there.

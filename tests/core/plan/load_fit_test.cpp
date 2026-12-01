@@ -2,9 +2,11 @@
 // The load's cost fit (core/plan/load_fit.h) on Inkling-2-Mini NVFP4's shape (request_plan_test's): 128 experts a
 // layer, eight a token, 48 MoE visits, 4.9 MB an expert a visit, a 2-bit copy of 576 B a position in each of 8 states,
 // 16,896 B of exact K/V a position; a routing profile whose experts take falling shares (the placement keeps the most
-// routed on the device); the link at 27 GB/s, the CPU's dots at 54 GB/s.  The loads are an RTX 5070 Ti's at 262,144
-// tokens: the experts-first fit's (110 experts, 256-row passes, 7 copies in host memory, 2,048 positions on the GPU,
-// the switch at 703) against splits that keep every copy on the GPU.
+// routed on the device); the link at 27 GB/s, the CPU's dots at 54 GB/s; a plain round of 10 ms measured at 64
+// positions.  The loads are an RTX 5070 Ti's at 262,144 tokens: the experts-first fit's (110 experts, 256-row passes,
+// 7 copies in host memory, 2,048 positions on the GPU, the switch at 703) against splits that keep every copy on the
+// GPU; a round's attention as measured there (exact cheaper to 16K, the copy past it).
+#include <climits>
 #include <cmath>
 #include <vector>
 
@@ -63,6 +65,15 @@ plan::LoadFitCandidate at(int experts, int positions, int hosted, int switch_at,
   return c;
 }
 
+// A round's attention as measured: the copy 1.5 ms dearer than exact at a short context, cheaper from 16K on.
+plan::AttentionCost measured() {
+  plan::AttentionCost a;
+  a.depths = {64, 4096, 16384, 65536};
+  a.exact_ms = {0.5, 2.0, 6.0, 22.0};
+  a.strata_ms = {2.0, 3.6, 5.0, 9.0};
+  return a;
+}
+
 }  // namespace
 
 int main() {
@@ -70,28 +81,78 @@ int main() {
   const plan::JointShape shape = nvfp4();
   plan::LoadFitGuard guard;
   guard.round_ms = 10;  // a plain round at a short context, measured at load
+  guard.round_at = 64;
+  plan::LoadFitGuard loose = guard;  // the guard out of the way: the prices and the prior alone choose
+  loose.decode = loose.ttft = 10;
 
-  {  // 262,144 tokens: copies on the GPU and 1,024-row passes beat the experts-first fit, a short request kept
+  {  // the attention's prices: on its lines, past them along the last, a request's rounds summed by the switch
+    const plan::AttentionCost a = measured();
+    check(a.priced() && !plan::AttentionCost{}.priced(), "two depths or more price the attention");
+    check(std::fabs(a.at(4096, false) - 2.0) < 1e-9 && std::fabs(a.at(10240, true) - 4.3) < 1e-9 &&
+              std::fabs(a.at(114688, false) - 38.0) < 1e-9,
+          "measured depths, between them on the line, past them along the last segment");
+    check(std::fabs(a.rounds(4096, 4097, 0) - 3.6) < 1e-9 && std::fabs(a.rounds(4096, 4097, 8192) - 2.0) < 1e-9,
+          "a round at the switch or past it reads the copy, one below it exactly");
+    const double split = a.rounds(2048, 8192, 4096), whole = a.rounds(2048, 4096, 4096) + a.rounds(4096, 8192, 4096);
+    check(std::fabs(split - whole) < 1e-6 && a.rounds(2048, 8192, 4096) < a.rounds(2048, 8192, 0),
+          "the rounds split at the switch, exact below it cheaper at a short context");
+    check(a.copy_pays_from() == 16384, "the copy pays from the first depth it is faster at and stays faster past");
+  }
+  {  // 262,144 tokens: copies on the GPU and 1,024-row passes beat the experts-first fit
     const std::vector<plan::LoadFitCandidate> c{at(110, 2048, 7, 703, 256), at(104, 2048, 2, 703, 256),
                                                 at(102, 4096, 0, 703, 1024), at(100, 12288, 0, 703, 1024),
                                                 at(94, 57344, 0, 703, 2048), at(94, 57344, 0, 703, 4096)};
     std::vector<plan::LoadFitPriced> p;
-    plan::LoadFitGuard chat = guard;
+    plan::LoadFitGuard chat = loose;
     chat.long_weight = 0;  // the chat alone
     const int pick = plan::choose_load_fit(shape, link(), c, 0, 262144, chat, &p);
     check(pick == 2, "a chat alone takes the most experts whose session hosts no copy, in 1,024-row passes");
     check(p[0].full.total() > 2 * p[2].full.total(), "the full request runs much faster there");
-    check(p[2].guarded && p[2].chat_ms_per_token < p[0].chat_ms_per_token,
-          "a chat decodes faster too: no hosted copy to scan");
+    check(p[2].chat_ms_per_token < p[0].chat_ms_per_token, "a chat decodes faster too at the profile's routes");
     check(p[2].fresh_prefill_ms < p[0].fresh_prefill_ms && p[2].turns_prefill_ms < p[0].turns_prefill_ms,
           "a chat's prompts in fewer, wider passes are faster");
     check(p[1].full.total() > p[0].full.total(), "fewer experts at the same narrow passes stage more each pass");
     check(p[5].full.total() < p[2].full.total(), "fewer experts in 4,096-row passes run the full request faster");
+    check(p[2].chat_uniform - p[0].chat_uniform > p[2].chat_ms_per_token - p[0].chat_ms_per_token,
+          "uniform routing prices the experts given up dearer than the profile does");
+    const int weighed = plan::choose_load_fit(shape, link(), c, 0, 262144, loose);
+    check(weighed >= 4 && c[size_t(weighed)].point.rows >= 2048, "the prior's long request takes wider passes");
     std::vector<plan::LoadFitPriced> q;
-    const int weighed = plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &q);
-    check(weighed >= 4 && c[size_t(weighed)].point.rows >= 2048 && q[size_t(weighed)].guarded &&
-              q[size_t(weighed)].weighed_ms < q[2].weighed_ms,
-          "the prior's long request takes wider passes the chat's guard still allows");
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &q) == 0 && !q[2].guarded,
+          "the owner's bar at uniform routing's cold reads: no split eight experts off at the same switch");
+  }
+  {  // the guard's routes: one expert fewer is within 1% at the profile's routes, not at uniform routing's
+    const std::vector<plan::LoadFitCandidate> c{at(110, 4096, 0, 703, 1024), at(109, 4096, 0, 703, 1024)};
+    std::vector<plan::LoadFitPriced> p;
+    plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p);
+    // A round of 10 ms: 1% is 0.1 ms.  The profile's routes: 0.64 pairs more a round (0.06 ms); uniform's: 3 (0.27).
+    check(p[1].first_ms_per_token - p[0].first_ms_per_token < 0.08 &&
+              p[1].first_uniform - p[0].first_uniform > 0.2 && !p[1].guarded,
+          "a split the profile admits, uniform routing does not: the user's text need not route as the profile");
+  }
+  {  // the moved switch (cost_switch): exact attention to the device's part pays for experts a chat would miss
+    const plan::AttentionCost a = measured();
+    const std::vector<plan::LoadFitCandidate> c{at(110, 0, 8, 392, 256), at(104, 16384, 0, 16384, 1024),
+                                                at(104, 16384, 0, 392, 1024), at(96, 32768, 0, 32768, 2048)};
+    std::vector<plan::LoadFitPriced> p;
+    const int pick = plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p, a);
+    check(p[1].first_ms_per_token < p[2].first_ms_per_token, "the same split reads a short request faster exactly");
+    check(p[1].guarded && !p[3].guarded, "six experts off pass the bar with the switch at the device's part, 14 do not");
+    check(pick == 1 && p[1].full.total() < p[0].full.total() / 2,
+          "the load takes them: the long request runs at less than half the time");
+    std::vector<plan::LoadFitPriced> u;
+    plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &u);
+    check(u[1].first_ms_per_token == u[2].first_ms_per_token, "unmeasured attention: the switch moves no price");
+  }
+  {  // the first turn: a fresh request's decode is guarded besides the chat's mean.  Three experts off and no hosted
+     // copy, the switch where it was: the hosted scans a later turn saves pay for the cold reads, the first turn's not.
+    // (The positions below the switch on the GPU in both: a row past it reads no exact position over the bus.)
+    const std::vector<plan::LoadFitCandidate> c{at(110, 2048, 8, 2048, 256), at(107, 2048, 0, 2048, 1024)};
+    std::vector<plan::LoadFitPriced> p;
+    plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p);
+    check(p[1].chat_uniform < p[0].chat_uniform && p[1].last_uniform < p[0].last_uniform &&
+              p[1].first_uniform - p[0].first_uniform > 0.1 && !p[1].guarded,
+          "the chat's mean and last turn are faster, its fresh request more than 1% slower: not taken");
   }
   {  // a short context: nothing hosted, the passes whole: fewer experts only add cold reads
     const std::vector<plan::LoadFitCandidate> c{at(110, 4096, 0, 4096, 1024), at(100, 4096, 0, 4096, 1024),
@@ -103,10 +164,9 @@ int main() {
     std::vector<plan::LoadFitPriced> p;
     check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &p) == 0, "a chat's decode is guarded");
     check(p[1].full.total() < p[0].full.total() && !p[1].guarded, "...though the full request is faster there");
-    plan::LoadFitGuard loose = guard;
-    loose.decode = loose.ttft = 10;
-    loose.long_weight = 1;
-    check(plan::choose_load_fit(shape, link(), c, 0, 262144, loose) == 1, "a looser bar, the long request alone, takes it");
+    plan::LoadFitGuard bare = loose;
+    bare.long_weight = 1;
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, bare) == 1, "a looser bar, the long request alone, takes it");
   }
   {  // the prompt's guard: wider passes are faster, narrower ones are not taken past 5% of a short prompt
     const std::vector<plan::LoadFitCandidate> c{at(110, 2048, 0, 262144, 1024), at(110, 2048, 0, 262144, 256)};
@@ -116,10 +176,10 @@ int main() {
   }
   {  // a gain under 2% of the full request moves nothing; within the tie, the most experts
     const std::vector<plan::LoadFitCandidate> c{at(100, 12288, 0, 703, 1024), at(99, 13312, 0, 703, 1024)};
-    check(plan::choose_load_fit(shape, link(), c, 0, 262144, guard) == 0, "a split one expert off gains too little");
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, loose) == 0, "a split one expert off gains too little");
     const std::vector<plan::LoadFitCandidate> tie{at(110, 2048, 7, 703, 256), at(99, 13312, 0, 703, 1024),
                                                   at(100, 12288, 0, 703, 1024)};
-    check(plan::choose_load_fit(shape, link(), tie, 0, 262144, guard) == 2, "within the tie the most experts win");
+    check(plan::choose_load_fit(shape, link(), tie, 0, 262144, loose) == 2, "within the tie the most experts win");
   }
   {  // nothing to take: no candidate fits, or the load's own does not
     std::vector<plan::LoadFitCandidate> c{at(110, 2048, 7, 703, 256), at(100, 12288, 0, 703, 1024)};
