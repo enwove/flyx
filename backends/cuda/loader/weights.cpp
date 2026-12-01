@@ -1613,9 +1613,9 @@ void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn) {
 LoadStaging::LoadStaging() {
   for (Slot& slot : slots) {
     CK(cudaHostAlloc(&slot.buf, kBytes, cudaHostAllocDefault));
-    CK(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
+    CK(create_event_flags(&slot.done, cudaEventDisableTiming));
   }
-  CK(cudaStreamCreate(&st));  // a blocking stream: work on the legacy stream after waits for its copies
+  CK(create_stream_flags(&st, cudaStreamDefault));  // a blocking stream: work on the legacy stream after waits for its copies
 }
 
 LoadStaging::~LoadStaging() {

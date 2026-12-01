@@ -1011,12 +1011,12 @@ void flyx_seq::create_stage_stream() {
   if (dry || staging.empty() || stage_side.st) return;
   int least = 0, greatest = 0;
   CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-  CK(cudaStreamCreateWithPriority(&stage_side.st, cudaStreamNonBlocking, greatest));
-  CK(cudaEventCreateWithFlags(&stage_side.fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&stage_side.join, cudaEventDisableTiming));
+  CK(create_stream_priority(&stage_side.st, cudaStreamNonBlocking, greatest));
+  CK(create_event_flags(&stage_side.fork, cudaEventDisableTiming));
+  CK(create_event_flags(&stage_side.join, cudaEventDisableTiming));
   for (auto* evs : {&stage_ready, &stage_free}) {  // a staging's, then a ring buffer's
     evs->resize(staging.size() + size_t(copy_ring));
-    for (auto& e : *evs) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    for (auto& e : *evs) CK(create_event_flags(&e, cudaEventDisableTiming));
   }
 }
 

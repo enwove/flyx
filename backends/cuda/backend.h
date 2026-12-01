@@ -58,14 +58,19 @@ void ck(cudaError_t e, const char* what);
 // for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
 void* device_malloc(size_t bytes);
+// Stream and event creation wrappers: call the CUDA runtime directly in production, or the loader test's fault
+// injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
+cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
+cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
-// A call that threw: FLYX_ERR_OOM for device memory, FLYX_ERR_DEVICE where the device's context failed (told by the
-// device, not the message: past the error it still fails to synchronize twice over, the second time with any error
-// the context does not keep cleared first), else -1; `what` before the exception's message.  The probe runs only
-// here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context is latched
-// for the process (device_lost), its first error kept for every later message.
+// A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
+// the error it still fails to synchronize twice over, the second time with any error the context does not keep
+// cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
+// runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
+// is latched for the process (device_lost), its first error kept for every later message.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.
@@ -81,9 +86,9 @@ int no_sequence(const char* call);
 
 // A side stream and its events (Launch::side), made beside the stream it forks from and gone with it.
 inline void create_side(SideStream* s) {
-  CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
-  CK(cudaEventCreateWithFlags(&s->fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&s->join, cudaEventDisableTiming));
+  CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
+  CK(create_event_flags(&s->fork, cudaEventDisableTiming));
+  CK(create_event_flags(&s->join, cudaEventDisableTiming));
 }
 inline void destroy_side(SideStream& s) {
   if (s.fork) cudaEventDestroy(s.fork);
@@ -1169,7 +1174,8 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     release_prefill_pool();
     if (profile) print_profile();
-    for (auto e : prof_ev) cudaEventDestroy(e);
+    for (auto e : prof_ev)
+      if (e) cudaEventDestroy(e);
     for (auto& g : graph)
       if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
     graph.clear();  // release split executions before freeing the buffers they reference
@@ -1181,8 +1187,10 @@ struct flyx_seq {
     for (void* p : host_allocs) cudaFreeHost(p);
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     release_mapped();
-    for (auto e : stage_ready) cudaEventDestroy(e);
-    for (auto e : stage_free) cudaEventDestroy(e);
+    for (auto e : stage_ready)
+      if (e) cudaEventDestroy(e);
+    for (auto e : stage_free)
+      if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(stage_side);
     if (dv.body) cudaStreamDestroy(dv.body);
     flyx::cuda::destroy_side(side);
@@ -1463,9 +1471,8 @@ struct flyx_seq {
       dev_arena_off += aligned;
       return reinterpret_cast<T*>(p);  // zeroed once with the arena on st
     }
-    void* p = nullptr;
     allocs.reserve(allocs.size() + 1);
-    CK(cudaMalloc(&p, bytes));
+    void* p = flyx::cuda::device_malloc(bytes);
     allocs.push_back(p);
     CK(cudaMemsetAsync(p, 0, bytes, st));  // through the session's stream (runner.cpp: set_params)
     return static_cast<T*>(p);
