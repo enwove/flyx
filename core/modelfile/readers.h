@@ -159,4 +159,12 @@ bool peft_config_ok(const std::string& text, PeftConfig* out, std::string* why);
 bool peft_header_ok(const std::string& header, int rank, std::string* why, std::vector<std::string>* linears = nullptr,
                     int* layers = nullptr);
 
+// A Hugging Face .safetensors main-model directory (hf_dir.cpp): config.json, tokenizer.json, and single
+// (model.safetensors) or sharded (model.safetensors.index.json) weights in BF16/F16/F32 or ModelOpt /
+// compressed-tensors NVFP4.  The shards stay mapped in `maps`.
+bool is_hf_dir(const std::string& path, const PathAllowFn& allow_path = {});
+bool read_hf_dir(const std::string& dir, std::vector<std::unique_ptr<os::MappedFile>>* maps,
+                 ModelFile::Contents* out, std::string* err, bool need_tokenizer = true,
+                 const PathAllowFn& allow_path = {});
+
 }  // namespace flyx::modelfile

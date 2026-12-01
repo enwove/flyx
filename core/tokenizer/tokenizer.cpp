@@ -92,13 +92,14 @@ int32_t ascii_lower(int32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 //   Qwen3.5   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
 //             | ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 //   Qwen2     the same with \p{L}+ for the letters (marks are punctuation)
+//   Llama3    Qwen2's with \p{N}{1,3} for the numbers
 //   MiniCPM5  Qwen2's with \p{N}+ for the numbers
 // Alternatives are tried in order at each position, with the same greedy and
 // backtracking outcome a regex engine produces.  One state machine over either
 // direct ASCII bytes or decoded UTF-8 code points.
 struct SplitRules {
   bool marks_in_words;  // [\p{L}\p{M}]+, else \p{L}+
-  bool number_runs;     // \p{N}+, else \p{N}
+  size_t max_numbers;   // 1 for \p{N}, 3 for \p{N}{1,3}, SIZE_MAX for \p{N}+
 };
 
 template <class CpAt, class ClsAt, class OffAt, class Emit>
@@ -134,10 +135,10 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
         while (LM(e)) ++e;
       }
     }
-    // 3. one number, or a run of them
+    // 3. one number, or a run of up to max_numbers
     if (!e && (k(i) & kN)) {
       e = i + 1;
-      while (rules.number_runs && e < n && (k(e) & kN)) ++e;
+      while (e - i < rules.max_numbers && e < n && (k(e) & kN)) ++e;
     }
     // 4. optional space, punctuation run, trailing newlines
     if (!e) {
@@ -273,7 +274,8 @@ void pretokenize_kind(std::string_view s, size_t n, Pretokenizer kind, CpAt&& cp
     return;
   }
   if (kind != Pretokenizer::kMiniCPM5) {
-    pretokenize_impl(s, 0, n, {kind == Pretokenizer::kQwen35, false}, cp, k, off, emit);
+    const size_t max_numbers = kind == Pretokenizer::kLlama3 ? 3 : 1;
+    pretokenize_impl(s, 0, n, {kind == Pretokenizer::kQwen35, max_numbers}, cp, k, off, emit);
     return;
   }
   size_t i = 0;
@@ -284,7 +286,7 @@ void pretokenize_kind(std::string_view s, size_t n, Pretokenizer kind, CpAt&& cp
     } else {
       while (e < n && !(k(e) & kN)) ++e;
     }
-    pretokenize_impl(s, i, e, {false, true}, cp, k, off, emit);
+    pretokenize_impl(s, i, e, {false, SIZE_MAX}, cp, k, off, emit);
     i = e;
   }
 }
@@ -345,15 +347,17 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   const auto& t = h["tokenizer"];
   const std::string pre = t.contains("pretokenizer") && t["pretokenizer"].is_string() ? t["pretokenizer"].get<std::string>() : "";
   const std::string normalizer = t.contains("normalizer") && t["normalizer"].is_string() ? t["normalizer"].get<std::string>() : "";
-  if ((pre != "qwen35" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" && pre != "gpt-4o") ||
+  if ((pre != "qwen35" && pre != "qwen2" && pre != "llama3" && pre != "minicpm5" && pre != "inkling2" &&
+       pre != "gpt-4o") ||
       (normalizer != "nfc" && normalizer != "none")) {
     // A pre-tokenizer splits text by its own expression: one read as another's would give other ids without a word.
     *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer +
-           "'; this build splits text as qwen35, qwen2, minicpm5, inkling2 or gpt-4o, with nfc or none)";
+           "'; this build splits text as qwen35, qwen2, llama3, minicpm5, inkling2 or gpt-4o, with nfc or none)";
     return false;
   }
   ignore_merges_ = t.contains("ignore_merges") && t["ignore_merges"].is_boolean() && t["ignore_merges"].get<bool>();
   pretokenizer_ = pre == "qwen2"                           ? Pretokenizer::kQwen2
+                  : pre == "llama3"                        ? Pretokenizer::kLlama3
                   : pre == "minicpm5"                      ? Pretokenizer::kMiniCPM5
                   : (pre == "inkling2" || pre == "gpt-4o") ? Pretokenizer::kInkling2
                                                            : Pretokenizer::kQwen35;

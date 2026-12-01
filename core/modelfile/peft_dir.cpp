@@ -21,6 +21,7 @@
 
 #include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
+#include "core/modelfile/safetensors.h"
 #include "core/os/path.h"
 
 namespace flyx::modelfile {
@@ -36,19 +37,11 @@ using os::to_path;
 constexpr const char* kConfig = "adapter_config.json";
 constexpr const char* kWeights = "adapter_model.safetensors";
 
-// A string of a file as an error message or a listing shows it: at most its first 117 bytes and "...", cut between
-// two UTF-8 characters (JSON's strings are UTF-8: a character cut in two would not dump).
-std::string shown(const std::string& s) {
-  if (s.size() <= 120) return s;
-  size_t n = 117;
-  while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
-  return s.substr(0, n) + "...";
-}
+std::string shown(const std::string& s) { return shown_name(s); }
 
 int dtype_of(const std::string& s) {
-  static const std::map<std::string, int> m = {{"BF16", FLYX_DT_BF16}, {"F16", FLYX_DT_F16}, {"F32", FLYX_DT_F32}};
-  auto it = m.find(s);
-  return it == m.end() ? -1 : it->second;
+  const int dt = safetensors_dtype(s);
+  return (dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32) ? dt : -1;
 }
 
 json read_json(const fs::path& p, const std::string& what) {
@@ -57,11 +50,11 @@ json read_json(const fs::path& p, const std::string& what) {
   if (!f || size < 0) throw std::runtime_error("cannot read " + what);
   if (uint64_t(size) > kPeftConfigMaxBytes)
     throw std::runtime_error(what + ": " + std::to_string(size) + " bytes, more than an adapter's config holds (16 MiB)");
-  f.seekg(0);
-  std::string text(size_t(size), '\0');
-  if (size > 0 && !f.read(text.data(), size)) throw std::runtime_error("cannot read " + what);
-  if (!interfaces::json_depth_within(text)) throw std::runtime_error(what + " nested too deeply");
-  return json::parse(text);
+  f.close();
+  json out;
+  std::string err;
+  if (!read_bounded_json_file(p, what, kPeftConfigMaxBytes, &out, &err)) throw std::runtime_error(err);
+  return out;
 }
 
 bool given(const json& c, const char* key) {
@@ -277,6 +270,8 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
   }
   if (allow_path && !allow_path(from_path(cfg_path)))
     return *err = from_path(cfg_path) + ": path is not allowed by remote path policy", false;
+  if (!verify_path_contained(root, cfg_path, dir + ": " + kConfig, err)) return false;
+  if (!verify_path_contained(root, weights, dir + ": " + kWeights, err)) return false;
   try {
     const json cfg = read_json(cfg_path, kConfig);
     json lora = lora_config(cfg);
@@ -285,23 +280,14 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
     auto map = std::make_unique<os::MappedFile>();
     const std::string file = from_path(weights);
     if (!map->open(file, err)) return false;
-    const uint8_t* p = map->data();
-    const size_t size = map->size();
-    uint64_t hlen = 0;
-    if (size < 8) return *err = file + ": not a safetensors file", false;
-    std::memcpy(&hlen, p, 8);
-    // Bounded before it is parsed, as the Hub's read of it is (hub::safetensors_header).
-    if (hlen > kSafetensorsHeaderMaxBytes)
-      return *err = file + ": a header of " + std::to_string(hlen) + " bytes, more than a safetensors header holds (16 MiB)",
-             false;
-    if (hlen > size - 8) return *err = file + ": truncated header", false;
-    const std::string_view hdr(reinterpret_cast<const char*>(p + 8), size_t(hlen));
-    if (!interfaces::json_depth_within(hdr)) return *err = file + ": header JSON nested too deeply", false;
-    const json h = json::parse(hdr);
+    SafetensorsHeader hdr;
+    if (!parse_safetensors_header(map->data(), map->size(), file, &hdr, err)) return false;
+    const json& h = hdr.entries;
     Paired paired;
     std::string why;
     if (!pair_tensors(h, rank, &paired, &why)) return *err = dir + ": " + why, false;
-    const size_t data_start = 8 + size_t(hlen), data_size = size - data_start;
+    const uint8_t* p = map->data();
+    const size_t data_start = hdr.data_start, data_size = hdr.data_size;
 
     *out = {};
     for (const auto& [key, t] : paired.tensors) {

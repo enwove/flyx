@@ -32,11 +32,12 @@ using interfaces::TextSpan;
 // A tokenizer's pre-tokenizer split, as python/convert/flyx_convert/tokenizer_export.py names it:
 //   kQwen35    letters with their combining marks, one number at a time
 //   kQwen2     Qwen2's and Qwen3's: letters without marks, one number at a time
+//   kLlama3    Llama 3's: Qwen2's letters and punctuation, numbers in groups of 1..3
 //   kMiniCPM5  numbers cut into groups of up to three from the left first, then Qwen2's split on each piece, a run
 //              of numbers as one
 //   kInkling2  GPT-4o / o200k case-aware letter runs with optional contractions, numbers in groups of 1..3,
 //              punctuation with trailing newlines or slashes
-enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2 };
+enum class Pretokenizer { kQwen35, kQwen2, kLlama3, kMiniCPM5, kInkling2 };
 
 class Tokenizer {
  public:

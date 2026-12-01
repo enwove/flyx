@@ -213,6 +213,8 @@ flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
+flyx_add_unit_test(hf_dir_test core/modelfile/hf_dir_test.cpp)
+add_dependencies(hf_dir_test flyx-cpu_ref)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
 flyx_add_unit_test(document_test core/document/document_test.cpp)
@@ -452,6 +454,8 @@ flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concu
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
 add_test(NAME peft_dir COMMAND peft_dir_test)
+add_test(NAME hf_dir COMMAND hf_dir_test)
+set_tests_properties(hf_dir PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:hf_dir_test>")
 
 # Numbers on the command line: all of the text a number, inside what the option takes.
 add_test(NAME flag_numbers COMMAND numbers_test)

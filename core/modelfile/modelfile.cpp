@@ -16,6 +16,10 @@ bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string&
   if (allow_path && !allow_path(path))
     return *err = path + ": path is not allowed by remote path policy", false;
   maps->clear();
+  if (modelfile::is_hf_dir(path, allow_path)) {
+    if (!shards.empty()) return *err = path + ": files beside a model (--shard) go with a GGUF model", false;
+    return modelfile::read_hf_dir(path, maps, c, err, need_tokenizer, allow_path);
+  }
   maps->push_back(std::make_unique<os::MappedFile>());
   os::MappedFile* first = maps->back().get();
   if (!first->open(path, err)) return false;
@@ -26,7 +30,7 @@ bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string&
   }
   if (modelfile::is_gguf(first->data(), first->size()))
     return modelfile::read_gguf(maps, path, c, err, need_tokenizer, allow_path, shards);
-  *err = path + ": not a model file this build reads (.flyx or .gguf)";
+  *err = path + ": not a model file this build reads (.flyx, .gguf, or Hugging Face .safetensors directory)";
   return false;
 }
 
@@ -40,7 +44,8 @@ std::string drafter_source_kind(const std::string& path, const PathAllowFn& allo
 
 bool holds_drafter_alone(const std::string& path, const PathAllowFn& allow_path) {
   if (allow_path && !allow_path(path)) return false;
-  if (modelfile::is_drafter_dir(path, allow_path)) return true;
+  if (modelfile::is_drafter_dir(path, allow_path) && !modelfile::drafter_dir_kind(path, allow_path).empty())
+    return true;
   // The header is the file's word: a key of another type than expected is read as absent, never thrown on.
   nlohmann::json h;
   if (modelfile::peek_flyx_header(path, &h)) {
@@ -58,6 +63,8 @@ bool ModelFile::open(const std::string& path, std::string* err, const PathAllowF
   bundled_ = 0;
   if (allow_path && !allow_path(path))
     return *err = path + ": path is not allowed by remote path policy", false;
+  if (modelfile::is_peft_dir(path, allow_path))
+    return *err = path + " holds a LoRA adapter, not a model: give it beside the model (--lora)", false;
   if (holds_drafter_alone(path, allow_path))
     return *err = path + " holds a drafter alone, not a model: give it beside the model (--drafter-file)", false;
   std::vector<modelfile::Bundled> bundled;
