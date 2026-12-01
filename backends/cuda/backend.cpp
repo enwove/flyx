@@ -427,6 +427,17 @@ const std::vector<OptionSpec>& option_specs() {
                     ? (o.kernels.attention == kAttnSplit ? "attention=split" : "attention=head")
                     : "";
        }},
+      {"index_prec",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"fp32", "fp16", "fp8"}, err)) return false;
+         o->kernels.index_prec = val == "fp16" ? kIndexFp16 : val == "fp8" ? kIndexFp8 : kIndexFp32;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.index_prec == def.kernels.index_prec) return "";
+         return std::string("index_prec=") +
+                (o.kernels.index_prec == kIndexFp16 ? "fp16" : o.kernels.index_prec == kIndexFp8 ? "fp8" : "fp32");
+       }},
       kernel_bool_choice_opt("gemm", &KernelOptions::row_gemms, "rows", "auto"),
       kernel_bool_choice_opt("rows_attention", &KernelOptions::rows_mma, "mma", "cores"),
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),

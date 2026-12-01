@@ -247,9 +247,14 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       const bool flash = m->opt.kernels.attention != kAttnSplit;
+      // A QSA layer's split-K selected attention (qsa_selected_attention) takes FLYX_MAX_ROWS rows a launch in a
+      // prompt pass, a round's rows at once within a round's splits.
+      static_assert(kQsaDecodeSplits <= kRoundSplits, "a round's partials hold the QSA layers' splits");
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
                                     : attention_partial_floats(R, a->nh, a->hd, kRoundSplits));
+      if (prefill && a->index_state >= 0)
+        part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, prefill ? kPrefillSplits : kRoundSplits));
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !prefill) {
@@ -1195,6 +1200,10 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   }
   for (const ShortConvSpec& sc : m->states.sconv)
     add(size_mul(size_mul(sc.conv - 1, sc.channels), sizeof(float)));
+  for (const IndexSpec& ix : m->states.index) {
+    const int g = std::max(1, ix.group);
+    add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
+  }
   for (size_t i = 0; i < m->states.kv.size(); ++i)
     if (const int ring = swa_ring_slots(m, s, i)) {
       const KvSpec& k = m->states.kv[i];
@@ -1382,10 +1391,39 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       for (int n = 1; n <= kPleStage; ++n)
         slot.calls[n] = {p->store.get(), slot.ids, slot.host, size_t(n) * p->heads(), &s->ple_failed};
     }
-  for (int width : m->states.index_width) s->index_keys.push_back(s->alloc<float>(size_t(s->cap) * width));
+  const int index_prec = m->opt.kernels.index_prec;
+  for (const IndexSpec& ix : m->states.index) {
+    IndexBuf ib;
+    ib.dim = ix.dim;
+    ib.group = std::max(1, ix.group);
+    ib.prec = index_prec;
+    ib.max_groups = s->cap / ib.group + 1;
+    // The raw ring: the rows of the rounds a rewind reaches back across, a pass's rows, and the incomplete group
+    // before them (rewind_floor: no rewind past what it holds).
+    const int round_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
+    const int need_raw = FLYX_ROUND_SLOTS * round_rows + std::max(s->rows_cap, round_rows) + 2 * ib.group;
+    ib.raw_ring = ((need_raw + ib.group - 1) / ib.group) * ib.group;
+    if (ib.prec == kIndexFp8) {
+      ib.groups = s->alloc<uint8_t>(size_t(ib.max_groups) * ib.dim);
+      ib.group_scales = s->alloc<float>(size_t(ib.max_groups));
+    } else if (ib.prec == kIndexFp16) {
+      ib.groups = s->alloc<kv16>(size_t(ib.max_groups) * ib.dim);
+    } else {
+      ib.groups = s->alloc<float>(size_t(ib.max_groups) * ib.dim);
+    }
+    ib.raw = s->alloc<float>(size_t(ib.raw_ring) * (ib.dim + 3));
+    s->index_bufs.push_back(ib);
+  }
   if (m->need.index_group) {
-    s->index_scores = s->alloc<float>(size_t(kIndexTile) * (s->cap / m->need.index_group + 1));
-    s->index_selected = s->alloc<int>(size_t(kIndexTile) * m->need.index_keep);
+    const int stride = s->cap / m->need.index_group + 1;
+    constexpr size_t kScoreBudget = 32ull << 20;
+    int tile = kIndexTileMax;
+    while (tile > 16 && size_t(tile) * size_t(stride) * sizeof(float) > kScoreBudget) tile >>= 1;
+    s->index_tile = tile;
+    s->index_scores = s->alloc<float>(size_t(s->index_tile) * stride);
+    s->index_selected = s->alloc<int>(size_t(s->index_tile) * m->need.index_keep);
+    if (stride > kQsaSelectSplitMin)
+      s->index_select_scratch = s->alloc<uint8_t>(qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep));
   }
   int copy_i = 0, copy_streamed = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
@@ -1576,11 +1614,11 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.map = s->alloc<int>(size_t(groups));
       c.owner = s->alloc<int>(size_t(c.slots));
       c.stamp = s->alloc<int>(size_t(c.slots));
-      c.misses = s->alloc<int>(size_t(kIndexTile) * c.keep);
-      c.placed = s->alloc<int>(size_t(kIndexTile) * c.keep);
+      c.misses = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
+      c.placed = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
       c.ctl = s->alloc<QsaCtl>(1);
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
-      const size_t spill_cells = size_t(kIndexTile) * m->need.index_keep * c.group;
+      const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
       if (!s->qsa_spill.k) {
         s->qsa_spill.k = s->alloc<uint8_t>(spill_cells * c.row);
         s->qsa_spill.v = s->alloc<uint8_t>(spill_cells * c.row);

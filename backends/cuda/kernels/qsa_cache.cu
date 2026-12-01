@@ -366,7 +366,7 @@ void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, 
 
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st) {
-  k_qsa_begin<<<ceil_div(kIndexTile * c.keep, kThreads), kThreads, 0, st>>>(c);
+  k_qsa_begin<<<ceil_div(kQsaCacheTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
   k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
   k_qsa_fetch<<<blocks_for(size_t(n) * c.keep * c.group * (c.row / 16)), kThreads, 0, st>>>(c, kv);

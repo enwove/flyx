@@ -14,7 +14,166 @@ static T* upload_values(const T* values, size_t n) {
   return result;
 }
 
+static IndexCache make_index_cache(int max_groups, int raw_ring, int dim, int prec = kIndexFp32) {
+  IndexCache c{};
+  c.max_groups = max_groups;
+  c.raw_ring = raw_ring;
+  c.prec = prec;
+  const size_t n = size_t(max_groups) * dim;
+  if (prec == kIndexFp32) c.groups = dev<float>(n);
+  else if (prec == kIndexFp16) c.groups = dev<uint16_t>(n);
+  else {
+    c.groups = dev<uint8_t>(n);
+    c.group_scales = dev<float>(max_groups);
+  }
+  c.raw = dev<float>(size_t(raw_ring) * (dim + 3));
+  return c;
+}
+
+static void upload_index_prefix(const SparseIndex& ix, const IndexCache& cache, const std::vector<float>& raw_keys,
+                                int base) {
+  const int chunk = std::max(ix.group, std::min(2048, cache.raw_ring / 2));
+  std::vector<float> packed(size_t(chunk) * (ix.heads + 1) * ix.dim, 0.f);
+  float* d_packed = dev<float>(packed.size());
+  for (int off = 0; off < base; off += chunk) {
+    const int take = std::min(chunk, base - off);
+    for (int r = 0; r < take; ++r) {
+      std::copy_n(&raw_keys[size_t(off + r) * ix.dim], ix.dim,
+                  &packed[(size_t(r) * (ix.heads + 1) + ix.heads) * ix.dim]);
+    }
+    CK(cudaMemcpy(d_packed, packed.data(), size_t(take) * (ix.heads + 1) * ix.dim * sizeof(float),
+                  cudaMemcpyHostToDevice));
+    index_keys(ix, d_packed, cache, take, params(off), 0);
+  }
+  CK(cudaDeviceSynchronize());
+}
+
+struct TestKv {
+  KvRef ref{};
+  Vec kvals, vvals;
+  std::vector<uint8_t> kc, vc;
+  std::vector<float> ks, vs;
+  std::vector<uint16_t> kh, vh;
+  bool fp8 = false;
+};
+
+static TestKv make_test_kv(int positions, int nkv, int hd, bool fp8) {
+  TestKv out;
+  out.fp8 = fp8;
+  const size_t n = size_t(positions) * nkv * hd;
+  out.kvals = randv(n);
+  out.vvals = randv(n);
+  if (fp8) {
+    out.kc.resize(n);
+    out.vc.resize(n);
+    out.ks.resize(size_t(positions) * nkv);
+    out.vs.resize(size_t(positions) * nkv);
+    std::uniform_int_distribution<int> code(0, 0x7e);
+    std::uniform_real_distribution<double> scale(0.01, 0.02);
+    for (size_t i = 0; i < out.ks.size(); ++i) out.ks[i] = float(scale(rng)), out.vs[i] = float(scale(rng));
+    for (size_t i = 0; i < n; ++i) {
+      out.kc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+      out.vc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+      out.kvals[i] = ops::e4m3_to_double(out.kc[i]) * out.ks[i / hd];
+      out.vvals[i] = ops::e4m3_to_double(out.vc[i]) * out.vs[i / hd];
+    }
+    out.ref.k = upload_values(out.kc.data(), n);
+    out.ref.v = upload_values(out.vc.data(), n);
+    out.ref.ks = upload_values(out.ks.data(), out.ks.size());
+    out.ref.vs = upload_values(out.vs.data(), out.vs.size());
+  } else {
+    round_f16(out.kvals);
+    round_f16(out.vvals);
+    out.kh.resize(n);
+    out.vh.resize(n);
+    for (size_t i = 0; i < n; ++i) out.kh[i] = to_f16(out.kvals[i]), out.vh[i] = to_f16(out.vvals[i]);
+    out.ref.k = upload_values(out.kh.data(), n);
+    out.ref.v = upload_values(out.vh.data(), n);
+  }
+  return out;
+}
+
+// A QSA cache's device cells as qsa_cache.cu lays them out (QsaCache, KvRef::slot_of), holding the positions of `tkv`
+// that rows [base, base + rows) read with the groups `selected` names: the positions below `sink` in place
+// (group_to_slot g * group); the selected groups past sink and before the ring's window in turn in shuffled slots
+// (group_to_slot >= 0) and in shuffled spill cells (`far`, group_to_slot <= -2); the `window` positions before base
+// and the rows' own in the ring (group_to_slot -1, KvRef::slot_of); every other cell NaN (FP8 scales too), so that a
+// read of a wrong cell shows.
+struct QsaCells {
+  KvRef kv, far;
+  int* map = nullptr;
+  int slotted = 0, spilled = 0, ringed = 0;  // the selected groups past sink: in slots, in spill, in the ring
+};
+
+static QsaCells qsa_cells(const TestKv& tkv, int nkv, int hd, int group, int sink, int window, int base, int rows,
+                          const std::vector<int>& selected) {
+  const int positions = base + rows, ring_lo = std::max(sink, base - window);
+  std::vector<int> map(size_t(positions / group + 1), -1), slotted, spilled;
+  std::vector<char> seen(map.size(), 0);
+  for (int g = 0; (g + 1) * group <= sink; ++g) map[size_t(g)] = g * group;
+  QsaCells out;
+  for (int g : selected) {
+    if ((g + 1) * group <= sink || seen[size_t(g)]) continue;
+    seen[size_t(g)] = 1;
+    if (g * group >= ring_lo) ++out.ringed;
+    else (slotted.size() <= spilled.size() ? slotted : spilled).push_back(g);
+  }
+  out.slotted = int(slotted.size());
+  out.spilled = int(spilled.size());
+  // Two slots no group holds; the ring as the cache sizes its tail: the window, the rows and two groups.
+  const int slots = out.slotted + 2, tail = window + rows + 2 * group;
+  const int cells = sink + slots * group + tail, far_cells = std::max(out.spilled, 1) * group;
+  std::vector<int> slot_order(static_cast<size_t>(slots)), spill_order(static_cast<size_t>(std::max(out.spilled, 1)));
+  for (size_t i = 0; i < slot_order.size(); ++i) slot_order[i] = int(i);
+  for (size_t i = 0; i < spill_order.size(); ++i) spill_order[i] = int(i);
+  std::shuffle(slot_order.begin(), slot_order.end(), rng);
+  std::shuffle(spill_order.begin(), spill_order.end(), rng);
+  for (size_t i = 0; i < slotted.size(); ++i) map[size_t(slotted[i])] = sink + slot_order[i] * group;
+  for (size_t i = 0; i < spilled.size(); ++i) map[size_t(spilled[i])] = -2 - spill_order[i] * group;
+  out.kv.ring = cells;
+  out.kv.sink = sink;
+  out.kv.ring_pad = slots * group;
+  const size_t bytes = size_t(nkv) * hd * (tkv.fp8 ? 1 : 2);
+  auto nan_cells = [&](int n) {  // e4m3 0x7f, binary16 0x7e00
+    std::vector<uint8_t> b(size_t(n) * bytes);
+    for (size_t i = 0; i < b.size(); ++i) b[i] = tkv.fp8 ? 0x7f : (i % 2 ? 0x7e : 0x00);
+    return b;
+  };
+  std::vector<uint8_t> k = nan_cells(cells), v = k, fk = nan_cells(far_cells), fv = fk;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  std::vector<float> ks(size_t(cells) * nkv, nan), vs = ks, fks(size_t(far_cells) * nkv, nan), fvs = fks;
+  const uint8_t* kp = tkv.fp8 ? tkv.kc.data() : reinterpret_cast<const uint8_t*>(tkv.kh.data());
+  const uint8_t* vp = tkv.fp8 ? tkv.vc.data() : reinterpret_cast<const uint8_t*>(tkv.vh.data());
+  auto put = [&](int p, int cell, bool in_far) {
+    std::memcpy((in_far ? fk : k).data() + size_t(cell) * bytes, kp + size_t(p) * bytes, bytes);
+    std::memcpy((in_far ? fv : v).data() + size_t(cell) * bytes, vp + size_t(p) * bytes, bytes);
+    if (tkv.fp8) {
+      std::copy_n(&tkv.ks[size_t(p) * nkv], nkv, &(in_far ? fks : ks)[size_t(cell) * nkv]);
+      std::copy_n(&tkv.vs[size_t(p) * nkv], nkv, &(in_far ? fvs : vs)[size_t(cell) * nkv]);
+    }
+  };
+  for (int p = 0; p < sink; ++p) put(p, p, false);
+  for (int g : slotted)
+    for (int j = 0; j < group; ++j) put(g * group + j, map[size_t(g)] + j, false);
+  for (int g : spilled)
+    for (int j = 0; j < group; ++j) put(g * group + j, -2 - map[size_t(g)] + j, true);
+  for (int p = ring_lo; p < positions; ++p) put(p, out.kv.slot_of(p), false);
+  out.kv.k = upload_values(k.data(), k.size());
+  out.kv.v = upload_values(v.data(), v.size());
+  out.far.k = upload_values(fk.data(), fk.size());
+  out.far.v = upload_values(fv.data(), fv.size());
+  if (tkv.fp8) {
+    out.kv.ks = upload_values(ks.data(), ks.size());
+    out.kv.vs = upload_values(vs.data(), vs.size());
+    out.far.ks = upload_values(fks.data(), fks.size());
+    out.far.vs = upload_values(fvs.data(), fvs.size());
+  }
+  out.map = upload_values(map.data(), map.size());
+  return out;
+}
+
 void test_sparse_index() {
+  std::printf("sparse index\n");
   constexpr int R = 13, D = 32, G = 4, Q = 2;
   seed("sparse index", R, D);
   Vec packed = randv(R * (Q + 1) * D), q(R * D, 0), values = randv(R * D), expected(R * D);
@@ -24,9 +183,10 @@ void test_sparse_index() {
   KvRef kv{};
   kv.k = up_f16(q);
   kv.v = up_f16(values);
-  float *out = dev<float>(R * D), *raw = dev<float>(R * (D + 3));
+  float* out = dev<float>(R * D);
+  IndexCache cache = make_index_cache(8, 16, D, kIndexFp32);
   auto* p = params(0);
-  indexed_attention(ix, up(packed), raw, dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), up(q), kv, 1, 1, D,
+  indexed_attention(ix, up(packed), cache, dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), up(q), kv, 1, 1, D,
                     nullptr, 0, out, R, p, nullptr, 0);
   for (int r = 0; r < R; ++r) {
     const int groups = (r + 1) / G;
@@ -45,32 +205,59 @@ void test_sparse_index() {
       for (int d = 0; d < D; ++d) expected[r * D + d] += values[t * D + d] / pos.size();
   }
   expect("sparse selected values", down(out, R * D), expected, 2e-6);
+
+  // compact_index across a group boundary: base = 2 (positions 0, 1 already in raw), tree writes rows 2..5 and accepts
+  // taken = {0, 2, 3} -> committed positions become 2, 3, 4, completing group 0 (0, 1, 2, 3) and materializing it.
+  IndexCache c2 = make_index_cache(8, 16, D, kIndexFp32);
+  Vec pre = randv(2 * (Q + 1) * D), trows = randv(4 * (Q + 1) * D);
+  index_keys(ix, up(pre), c2, 2, params(0), 0);
   TreeRows tree{};
   tree.n = 4;
   tree.n_taken = 2;
+  tree.depth[0] = 0;
+  tree.depth[1] = 1;
+  tree.depth[2] = 1;
+  tree.depth[3] = 2;
+  tree.taken[0] = 0;
   tree.taken[1] = 2;
   tree.taken[2] = 3;
-  const auto before = down(raw, R * (D + 3));
-  compact_index(raw, D + 3, p, upload_values(&tree, 1), 0);
-  const auto after = down(raw, R * (D + 3));
+  TreeRows* dtree = upload_values(&tree, 1);
+  DevParams hp2{};
+  hp2.position = 2;
+  hp2.start = 2;
+  DevParams* p2 = upload_values(&hp2, 1);
+  qsa_write_index(ix, up(trows), c2, 4, p2, dtree, 0);
+  const auto before = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
+  compact_index(ix, c2, p2, dtree, 0);
+  const auto after = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
+  bool compact_ok = true;
   for (int r = 0; r < 3; ++r)
     for (int d = 0; d < D; ++d)
-      if (before[tree.taken[r] * (D + 3) + d] != after[r * (D + 3) + d]) {
-        ++g_fail;
-        return;
-      }
+      if (before[size_t((2 + tree.taken[r]) % c2.raw_ring) * (D + 3) + d] !=
+          after[size_t((2 + r) % c2.raw_ring) * (D + 3) + d])
+        compact_ok = false;
+  std::printf("  %-4s compact_index raw ring rows\n", compact_ok ? "ok" : "FAIL");
+  if (!compact_ok) ++g_fail;
+  Vec want_g0(D, 0.0), w1(D, 1.0);
+  for (int d = 0; d < D; ++d) {
+    want_g0[d] = (pre[(0 * (Q + 1) + Q) * D + d] + pre[(1 * (Q + 1) + Q) * D + d] +
+                  trows[(tree.taken[0] * (Q + 1) + Q) * D + d] + trows[(tree.taken[1] * (Q + 1) + Q) * D + d]) /
+                 G;
+  }
+  ops::rmsnorm(want_g0.data(), w1.data(), D, 1e-6, 0, want_g0.data());
+  expect("compact_index materialized group 0", down(static_cast<const float*>(c2.groups), D), want_g0, 2e-6);
 }
 
-// Qwen4's widths (indexer heads 4 x 128, attention heads of 256 over 2 K/V heads, groups of 4), 16 groups kept, at
-// 20000 positions (5000 groups), or, rotary, with the indexer's rotary at Qwen4's (64 of the 128 dims, interleaved
-// sections [11, 11, 10]) at 40000 (10000 groups: more than the scoring grid's warps, which take groups in turn).  Ten
-// groups' keys point along the queries and three nearly so (scores above zero), the rest against them (ReLU: exactly
-// zero), where the dims the rotary leaves are concerned (the rotary's carry small values), so the kept set is the
-// thirteen and the three earliest of the zeros, tied: the groups each row keeps (in order), its scores and its outputs
-// against float64.  Binary16 or FP8 K/V.
+// Full Qwen4 shape (indexer heads 4 x 128, attention 16 x 256 over 2 K/V heads, groups of 4), 16 groups kept, at
+// 20000 positions (5000 groups, 1-stage select) or, rotary, with Qwen4's rotary (64 of the 128 dims, interleaved
+// sections [11, 11, 10]) at 66000 positions (16500 groups > 8192 and > kQsaSelectSplitMin = 16384, exercising both
+// multi-pass scoring and 2-stage chunked select). Ten groups' keys point along the queries and three nearly so (scores
+// above zero), the rest against them (ReLU: exactly zero), so the kept set is the thirteen and the three earliest of
+// the zeros, tied: the groups each row keeps (in order), its scores, its outputs against float64 ops/qsa/ref.h, and
+// bit-exact group_to_slot indirection. Binary16 or FP8 KV.
 void test_sparse_index_wide(bool fp8, bool rotary) {
-  constexpr int R = 3, D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256;
-  const int base = rotary ? 40000 : 20000, positions = base + R, groups = positions / G;
+  constexpr int R = 3, D = 128, G = 4, Q = 4, keep = 16, nh = 16, nkv = 2, hd = 256;
+  const int base = rotary ? 66000 : 20000, positions = base + R, groups = positions / G;
   const int rot = rotary ? 64 : 0, sec[3] = {11, 11, 10};
   const double theta = 10000000.0;
   seed("sparse index wide", fp8, rotary);
@@ -80,7 +267,10 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
   for (int h = 0; h < Q; ++h) ops::rmsnorm(&query[h * D], weights.data(), D, 1e-6, 0, nq.data() + h * D);
   for (int h = 0; h < Q; ++h)
     for (int d = rot; d < D; ++d) toward[d] += nq[h * D + d];
-  const std::vector<int> high = {3, 777, 1234, 2500, 2501, 3999, 4000, 4500, 4998, 4999}, near = {10, 2222, 4444};
+  const std::vector<int> high =
+      rotary ? std::vector<int>{3, 777, 2500, 4999, 8192, 9001, 12345, 16383, 16384, 16499}
+             : std::vector<int>{3, 777, 1234, 2500, 2501, 3999, 4000, 4500, 4998, 4999};
+  const std::vector<int> near = rotary ? std::vector<int>{10, 8500, 16400} : std::vector<int>{10, 2222, 4444};
   std::vector<Vec> raw(groups);
   for (int g = 0; g < groups; ++g) {
     raw[g] = toward;
@@ -91,58 +281,35 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
       for (double& x : raw[g]) x = -x;
     }
   }
-  Vec keys(size_t(base) * (D + 3), 0.0), packed(size_t(R) * (Q + 1) * D);
-  const Vec small = randv(size_t(base) * rot, 0.05);  // the rotary's dims: a little of everything
-  for (int t = 0; t < base; ++t) {
+  std::vector<float> raw_keys(size_t(base) * D, 0.f);
+  Vec packed(size_t(R) * (Q + 1) * D);
+  const Vec small = randv(size_t(base) * rot, 0.05);
+  for (int t = 0; t < base; ++t)
     for (int d = 0; d < D; ++d)
-      keys[size_t(t) * (D + 3) + d] = float(d < rot ? small[size_t(t) * rot + d] : raw[t / G][d]);
-    for (int a = 0; a < 3; ++a) keys[size_t(t) * (D + 3) + D + a] = 0;
-  }
+      raw_keys[size_t(t) * D + d] = float(d < rot ? small[size_t(t) * rot + d] : raw[t / G][d]);
   for (int r = 0; r < R; ++r) {
     for (int i = 0; i < Q * D; ++i) packed[size_t(r) * (Q + 1) * D + i] = query[i];
-    for (int d = 0; d < D; ++d) packed[(size_t(r) * (Q + 1) + Q) * D + d] = toward[d];  // the rows' own keys
+    for (int d = 0; d < D; ++d) packed[(size_t(r) * (Q + 1) + Q) * D + d] = toward[d];
   }
   const Vec q = randv(R * nh * hd, 1.0), gate = randv(R * nh * hd);
-  Vec kvals = randv(size_t(positions) * nkv * hd), vvals = randv(size_t(positions) * nkv * hd);
-  KvRef kv{};
-  if (fp8) {
-    std::vector<uint8_t> kc(kvals.size()), vc(vvals.size());
-    Vec ks(size_t(positions) * nkv), vs(ks.size());
-    std::uniform_int_distribution<int> code(0, 0x7e);
-    std::uniform_real_distribution<double> scale(0.01, 0.02);
-    for (size_t i = 0; i < ks.size(); ++i) ks[i] = float(scale(rng)), vs[i] = float(scale(rng));
-    for (size_t i = 0; i < kc.size(); ++i) {
-      kc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
-      vc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
-      kvals[i] = ops::e4m3_to_double(kc[i]) * ks[i / hd];
-      vvals[i] = ops::e4m3_to_double(vc[i]) * vs[i / hd];
-    }
-    kv.k = upload_values(kc.data(), kc.size());
-    kv.v = upload_values(vc.data(), vc.size());
-    kv.ks = up(ks);
-    kv.vs = up(vs);
-  } else {
-    round_f16(kvals);
-    round_f16(vvals);
-    kv.k = up_f16(kvals);
-    kv.v = up_f16(vvals);
-  }
-  // Keys hold their coordinates as float bits (write_index's layout): every axis the position, as text's.
-  std::vector<float> key_floats = as_f32(keys);
-  for (int t = 0; t < base; ++t)
-    for (int a = 0; a < 3; ++a) std::memcpy(&key_floats[size_t(t) * (D + 3) + D + a], &t, sizeof(float));
+  const TestKv tkv = make_test_kv(positions, nkv, hd, fp8);
   auto* ones = up(Vec(D, 1));
   MRoPE mrope{};
   if (rotary) mrope = MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr};
   SparseIndex ix{D, Q, G, keep, rot, theta, mrope, ones, ones, 1e-6f, 0.f};
-  float *out = dev<float>(R * nh * hd), *key_rows = dev<float>(size_t(positions) * (D + 3));
-  CK(cudaMemcpy(key_rows, key_floats.data(), key_floats.size() * 4, cudaMemcpyHostToDevice));
+  IndexCache cache = make_index_cache(groups + 2, 4096, D, kIndexFp32);
+  upload_index_prefix(ix, cache, raw_keys, base);
+  float* out = dev<float>(R * nh * hd);
   int* selected = dev<int>(kIndexTile * keep);
   float* scores = dev<float>(size_t(kIndexTile) * (groups + 1));
-  indexed_attention(ix, up(packed), key_rows, scores, groups + 1, selected, up(q), kv, nh, nkv, hd, up(gate), nh * hd,
-                    out, R, params(base), nullptr, 0);
+  float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
+  void* sel_scratch = dev<uint8_t>(qsa_select_scratch_bytes(kIndexTile, keep));
+  float *dq = up(q), *dg = up(gate);
+  indexed_attention(ix, up(packed), cache, scores, groups + 1, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out, R,
+                    params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false, sel_scratch);
   const auto got_groups = down_i(selected, R * keep);
   const auto got_scores = down(scores, size_t(R) * (groups + 1));
+  const auto got_out = down(out, R * nh * hd);
   Vec expected(R * nh * hd, 0.0), want_scores, kernel_scores;
   bool same_groups = true;
   for (int r = 0; r < R; ++r) {
@@ -154,7 +321,7 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
     for (int g = 0; g < seen; ++g) {
       std::fill(pooled.begin(), pooled.end(), 0.0);
       for (int j = 0; j < G; ++j)
-        for (int d = 0; d < D; ++d) pooled[d] += double(key_floats[size_t(g * G + j) * (D + 3) + d]) / G;
+        for (int d = 0; d < D; ++d) pooled[d] += double(raw_keys[size_t(g * G + j) * D + d]) / G;
       ops::prep_head_3d(pooled.data(), weights.data(), D, 1e-6, 0, g * G, g * G, g * G, theta, rot, sec, true,
                         pooled.data());
       scores_r[g] = ops::qsa_score(rq.data(), pooled.data(), Q, D);
@@ -170,39 +337,287 @@ void test_sparse_index_wide(bool fp8, bool rotary) {
       for (size_t i = 0; i < pos.size(); ++i) {
         double dot = 0;
         for (int d = 0; d < hd; ++d)
-          dot += double(float(q[(r * nh + h) * hd + d])) * kvals[(size_t(pos[i]) * nkv + c) * hd + d];
+          dot += double(float(q[(r * nh + h) * hd + d])) * tkv.kvals[(size_t(pos[i]) * nkv + c) * hd + d];
         z[i] = dot / std::sqrt(double(hd));
         top = std::max(top, z[i]);
       }
       for (size_t i = 0; i < pos.size(); ++i) total += std::exp(z[i] - top);
       for (int d = 0; d < hd; ++d) {
         double o = 0;
-        for (size_t i = 0; i < pos.size(); ++i) o += std::exp(z[i] - top) * vvals[(size_t(pos[i]) * nkv + c) * hd + d];
+        for (size_t i = 0; i < pos.size(); ++i)
+          o += std::exp(z[i] - top) * tkv.vvals[(size_t(pos[i]) * nkv + c) * hd + d];
         const double g = double(float(gate[(r * nh + h) * hd + d]));
         expected[(r * nh + h) * hd + d] = o / total / (1 + std::exp(-g));
       }
     }
   }
   const std::string what =
-      std::string(rotary ? "rotary, 10000 groups, " : "5000 groups, ") + (fp8 ? "FP8" : "binary16");
+      std::string(rotary ? "Qwen4 16/2x256 rotary, 16500 groups, " : "Qwen4 16/2x256, 5000 groups, ") +
+      (fp8 ? "FP8" : "binary16");
   std::printf("  %-4s sparse index, %s: the groups kept, ties to the earliest\n", same_groups ? "ok" : "FAIL",
               what.c_str());
   if (!same_groups) ++g_fail;
   expect("sparse index scores, " + what, kernel_scores, want_scores, 1e-5);
-  expect("sparse selected attention, " + what, down(out, R * nh * hd), expected, 2e-6);
+  expect("sparse selected attention, " + what, got_out, expected, 2e-6);
+
+  // The same selection read through a QSA cache's cells (qsa_cells: group_to_slot's slots and spill cells, the ring)
+  // at 16500 groups: bit for bit, the decode kernel's and the wide pass's tensor cores'.
+  if (rotary) {
+    const QsaCells cells = qsa_cells(tkv, nkv, hd, G, (keep + 1) * G, 2 * G, base, R, got_groups);
+    const size_t n = size_t(R) * nh * hd;
+    float *out_cells = dev<float>(n), *out_tc = dev<float>(n), *out_tc_cells = dev<float>(n);
+    DevParams* p = params(base);
+    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_cells, 0, R, p, nullptr, 0, part,
+                           kQsaDecodeSplits, false, cells.map, cells.far);
+    qsa_selected_attention(ix, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tc, 0, R, p, nullptr, 0, nullptr, 0,
+                           true);
+    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_tc_cells, 0, R, p, nullptr, 0,
+                           nullptr, 0, true, cells.map, cells.far);
+    const std::string f = std::string(fp8 ? "FP8" : "binary16") + ", " + std::to_string(cells.slotted) + " slots " +
+                          std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring";
+    expect("QSA cache cells, 16500 groups, split-K (" + f + ")", down(out_cells, n), got_out, 0);
+    expect("QSA cache cells, 16500 groups, tensor cores (" + f + ")", down(out_tc_cells, n), down(out_tc, n), 0);
+  }
+}
+
+// A QSA layer's K/V in host memory as its attention reads it (qsa_cells: group_to_slot >= 0 in the cache's slots,
+// <= -2 in the session's spill cells `far`, -1 and the rows' own positions in the ring, below sink in place): bit for
+// bit as every position in place (no group_to_slot), cached and spilled groups in the same rows, binary16 and FP8 K/V,
+// the split-K kernel (R = 1, 3; 20 in two launches) and the wide pass's tensor cores (R = 3, 20), G = 8 (16 / 2 x 256)
+// and G = 12 (12 / 1 x 256).
+void test_sparse_index_indirection() {
+  std::printf("sparse index indirection (group_to_slot: slots, spill cells, ring)\n");
+  constexpr int D = 128, Q = 4, G = 4, keep = 8, sink = (keep + 1) * G, window = 2 * G;
+  auto* ones = up(Vec(D, 1));
+  SparseIndex ix{D, Q, G, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  struct Case {
+    int nh, nkv, hd, base, R;
+    bool prefill_tc;
+  };
+  const Case cases[] = {
+      {16, 2, 256, 130, 1, false}, {16, 2, 256, 128, 3, false}, {16, 2, 256, 128, 20, false},
+      {16, 2, 256, 130, 3, true},  {16, 2, 256, 128, 20, true}, {12, 1, 256, 130, 1, false},
+      {12, 1, 256, 128, 3, false}, {12, 1, 256, 130, 3, true},  {12, 1, 256, 128, 20, true},
+  };
+  for (const Case& c : cases)
+    for (bool fp8 : {false, true}) {
+      seed("sparse index indirection", c.nh, c.nkv, c.hd, c.base, c.R, c.prefill_tc, fp8);
+      const int positions = c.base + c.R, max_groups = positions / G + 2;
+      const std::vector<float> raw_keys = as_f32(randv(size_t(c.base) * D));
+      const Vec packed = randv(size_t(c.R) * (Q + 1) * D);
+      IndexCache cache = make_index_cache(max_groups, 256, D, kIndexFp32);
+      upload_index_prefix(ix, cache, raw_keys, c.base);
+      float* d_proj = up(packed);
+      DevParams* p = params(c.base);
+      qsa_write_index(ix, d_proj, cache, c.R, p, nullptr, 0);
+      float* scores = dev<float>(size_t(c.R) * max_groups);
+      int* selected = dev<int>(size_t(c.R) * keep);
+      qsa_score_and_select(ix, d_proj, cache, 0, c.R, scores, max_groups, selected, p, nullptr, 0, c.prefill_tc);
+      const TestKv tkv = make_test_kv(positions, c.nkv, c.hd, fp8);
+      const QsaCells cells =
+          qsa_cells(tkv, c.nkv, c.hd, G, sink, window, c.base, c.R, down_i(selected, size_t(c.R) * keep));
+      const size_t n = size_t(c.R) * c.nh * c.hd;
+      float *dq = up(randv(n)), *dgate = up(randv(n)), *out_id = dev<float>(n), *out_cells = dev<float>(n);
+      float* part = dev<float>(size_t(FLYX_MAX_ROWS) * c.nh * kQsaDecodeSplits * (c.hd + 2));
+      const int splits = c.prefill_tc ? 1 : kQsaDecodeSplits;
+      qsa_selected_attention(ix, selected, dq, tkv.ref, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_id, 0, c.R, p,
+                             nullptr, 0, part, splits, c.prefill_tc);
+      qsa_selected_attention(ix, selected, dq, cells.kv, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_cells, 0, c.R, p,
+                             nullptr, 0, part, splits, c.prefill_tc, cells.map, cells.far);
+      const std::string tag = std::to_string(c.nh) + "/" + std::to_string(c.nkv) + " R=" + std::to_string(c.R) +
+                              (fp8 ? " FP8" : " FP16") + (c.prefill_tc ? " TC" : " split-K") + ": " +
+                              std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
+                              std::to_string(cells.ringed) + " ring";
+      expect("QSA cache cells (" + tag + ")", down(out_cells, n), down(out_id, n), 0);
+      // Cached and spilled groups together (two or more selected between sink and the ring's window: both).
+      if (cells.slotted + cells.spilled >= 2 && (!cells.slotted || !cells.spilled)) {
+        std::printf("  FAIL QSA cache cells (%s): no group in slots or in spill\n", tag.c_str());
+        ++g_fail;
+      }
+    }
+}
+
+// Wide prefill TC (k_score_groups_tc + k_qsa_attend_prefill_tc) against float64 ref, Contract K chunk invariance, and
+// Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).
+void test_sparse_index_prefill_tc() {
+  std::printf("sparse index prefill TC & Gate 4\n");
+  constexpr int D = 128, Q = 4, G = 4, keep = 16, rot = 64, base = 512 + 2, R = 48;
+  const int sec[3] = {11, 11, 10};
+  const double theta = 10000000.0;
+  auto* ones = up(Vec(D, 1));
+  SparseIndex ix{D, Q, G, keep, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  struct Shape {
+    int nh, nkv, hd;
+    bool fp8;
+  };
+  const Shape shapes[] = {
+      {16, 2, 256, false},
+      {16, 2, 256, true},
+      {16, 2, 128, false},
+      {12, 1, 256, true},
+  };
+  for (const Shape& s : shapes) {
+    seed("sparse index prefill tc", s.nh, s.nkv, s.hd, s.fp8);
+    const int positions = base + R, max_groups = positions / G + 2;
+    std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+    Vec packed = randv(size_t(R) * (Q + 1) * D);
+    for (double& x : packed) x = double(float(x));
+    const Vec q = randv(size_t(R) * s.nh * s.hd), gate = randv(size_t(R) * s.nh * s.hd);
+    const TestKv tkv = make_test_kv(positions, s.nkv, s.hd, s.fp8);
+    IndexCache cache = make_index_cache(max_groups, 512, D, kIndexFp32);
+    upload_index_prefix(ix, cache, raw_keys, base);
+
+    float* out_tc = dev<float>(size_t(R) * s.nh * s.hd);
+    float* scores = dev<float>(size_t(kIndexTile) * max_groups);
+    int* selected = dev<int>(size_t(kIndexTile) * keep);
+    float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
+    indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up(gate),
+                      s.nh * s.hd, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+    const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
+
+    // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
+    IndexCache cache_split = make_index_cache(max_groups, 512, D, kIndexFp32);
+    upload_index_prefix(ix, cache_split, raw_keys, base);
+    float* out_split = dev<float>(size_t(R) * s.nh * s.hd);
+    float* d_packed2 = up(packed);
+    float *dq2 = up(q), *dg2 = up(gate);
+    indexed_attention(ix, d_packed2, cache_split, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
+                      s.nh * s.hd, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+    indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split, scores, max_groups, selected,
+                      dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, dg2 + size_t(16) * s.nh * s.hd,
+                      s.nh * s.hd, out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0,
+                      kIndexTile, part, kQsaDecodeSplits, true);
+    const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) +
+                            (s.fp8 ? " FP8" : " FP16");
+    expect("prefill TC chunk split 16+32 (" + tag + ")", down(out_split, size_t(R) * s.nh * s.hd), got_tc, 0);
+
+    // Float64 reference on exact FP32 path for first 4 and last 4 rows (full R=48 checked against FP32 decode path too).
+    IndexCache cache_f32 = make_index_cache(max_groups, 512, D, kIndexFp32);
+    upload_index_prefix(ix, cache_f32, raw_keys, base);
+    float* out_f32 = dev<float>(size_t(R) * s.nh * s.hd);
+    indexed_attention(ix, up(packed), cache_f32, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd,
+                      up(gate), s.nh * s.hd, out_f32, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits,
+                      false);
+    expect("prefill TC vs exact FP32 (" + tag + ")", got_tc, down(out_f32, size_t(R) * s.nh * s.hd), 3e-3);
+
+    // Gate 4: decode path (prefill_tc=false) R=8 at once vs R=1 one by one -> bit-identical.
+    constexpr int RD = 8;
+    IndexCache c_batch = make_index_cache(max_groups, 512, D, kIndexFp32);
+    IndexCache c_one = make_index_cache(max_groups, 512, D, kIndexFp32);
+    upload_index_prefix(ix, c_batch, raw_keys, base);
+    upload_index_prefix(ix, c_one, raw_keys, base);
+    float *out_b = dev<float>(size_t(RD) * s.nh * s.hd), *out_1 = dev<float>(size_t(RD) * s.nh * s.hd);
+    indexed_attention(ix, up(packed), c_batch, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
+                      s.nh * s.hd, out_b, RD, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    float* dp1 = up(packed);
+    for (int r = 0; r < RD; ++r) {
+      indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, scores, max_groups, selected,
+                        dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, dg2 + size_t(r) * s.nh * s.hd,
+                        s.nh * s.hd, out_1 + size_t(r) * s.nh * s.hd, 1, params(base + r), nullptr, 0, kIndexTile, part,
+                        kQsaDecodeSplits, false);
+    }
+    expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
+           down(out_1, size_t(RD) * s.nh * s.hd), 0);
+  }
+}
+
+// Partial-group rollback/re-materialization across FP32, FP16, and FP8 group_keys + 2-stage chunked select (n > 16384
+// with cutoff ties) bit-identical to 1-stage select.
+void test_sparse_index_rollback_and_prec() {
+  std::printf("sparse index rollback, precision & 2-stage select\n");
+  constexpr int D = 128, Q = 4, G = 4, keep = 6, rot = 64, total = 51, ckp = 34, nh = 8, nkv = 2, hd = 128;
+  seed("sparse index rollback", total, ckp);
+  auto* ones = up(Vec(D, 1));
+  SparseIndex ix{D, Q, G, keep, rot, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  Vec packed = randv(size_t(total) * (Q + 1) * D);
+  Vec junk = randv(size_t(total - ckp) * (Q + 1) * D, 5.0);
+  Vec q = randv(size_t(total) * nh * hd), gate = randv(size_t(total) * nh * hd);
+  const TestKv tkv = make_test_kv(total, nkv, hd, false);
+  const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  for (int prec = 0; prec < 3; ++prec) {
+    const int max_groups = total / G + 2, raw_ring = 32;
+    IndexCache c_clean = make_index_cache(max_groups, raw_ring, D, prec);
+    IndexCache c_rb = make_index_cache(max_groups, raw_ring, D, prec);
+    float* scores = dev<float>(size_t(kIndexTile) * max_groups);
+    int* sel_clean = dev<int>(size_t(kIndexTile) * keep);
+    int* sel_rb = dev<int>(size_t(kIndexTile) * keep);
+    float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
+    float *out_clean = dev<float>(size_t(total) * nh * hd), *out_rb = dev<float>(size_t(total) * nh * hd);
+    float *dq = up(q), *dg = up(gate);
+
+    // Clean run: 0..total
+    indexed_attention(ix, up(packed), c_clean, scores, max_groups, sel_clean, dq, tkv.ref, nh, nkv, hd, dg, nh * hd,
+                      out_clean, total, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+
+    // Rollback run: 0..ckp (34 = 8 full groups + 2 tail tokens), save tail raw rows [32, 33], overwrite 34..51 with
+    // junk (corrupting materialized groups 8..12), restore tail raw rows [32, 33], replay 34..51.
+    indexed_attention(ix, up(packed), c_rb, scores, max_groups, sel_rb, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_rb,
+                      ckp, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    const int rem = ckp % G, gstart = ckp - rem;
+    std::vector<float> saved_tail(size_t(rem) * (D + 3));
+    CK(cudaDeviceSynchronize());
+    for (int t = 0; t < rem; ++t) {
+      const int slot = (gstart + t) % raw_ring;
+      CK(cudaMemcpy(&saved_tail[size_t(t) * (D + 3)], c_rb.raw + size_t(slot) * (D + 3), (D + 3) * sizeof(float),
+                    cudaMemcpyDeviceToHost));
+    }
+    index_keys(ix, up(junk), c_rb, total - ckp, params(ckp), 0);
+    CK(cudaDeviceSynchronize());
+    for (int t = 0; t < rem; ++t) {
+      const int slot = (gstart + t) % raw_ring;
+      CK(cudaMemcpy(c_rb.raw + size_t(slot) * (D + 3), &saved_tail[size_t(t) * (D + 3)], (D + 3) * sizeof(float),
+                    cudaMemcpyHostToDevice));
+    }
+    float* d_replay = up(Vec(packed.begin() + size_t(ckp) * (Q + 1) * D, packed.end()));
+    indexed_attention(ix, d_replay, c_rb, scores, max_groups, sel_rb, dq + size_t(ckp) * nh * hd, tkv.ref, nh, nkv, hd,
+                      dg + size_t(ckp) * nh * hd, nh * hd, out_rb + size_t(ckp) * nh * hd, total - ckp, params(ckp),
+                      nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    expect(std::string("rollback exact (") + pnames[prec] + ")", down(out_rb, size_t(total) * nh * hd),
+           down(out_clean, size_t(total) * nh * hd), 0);
+  }
+
+  // 2-stage chunked select (20000 groups > kQsaSelectSplitMin = 16384) vs 1-stage select with intentional cutoff ties.
+  {
+    constexpr int ng = 20000, k2 = 64, R2 = 3;
+    SparseIndex ix2{D, Q, G, k2, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
+    IndexCache c2 = make_index_cache(ng + 2, 64, D, kIndexFp32);
+    // Materialize group keys directly: 40 high groups (>0), 100 tied groups (== 1.0), rest negative (ReLU -> 0.0).
+    std::vector<float> gkeys(size_t(ng) * D, -1.f);
+    for (int i = 0; i < 40; ++i) {
+      const int g = (i * 499 + 17) % ng;
+      std::fill_n(&gkeys[size_t(g) * D], D, 2.f + 0.01f * i);
+    }
+    for (int i = 0; i < 100; ++i) {
+      const int g = (i * 197 + 5) % ng;
+      if (gkeys[size_t(g) * D] < 0.f) std::fill_n(&gkeys[size_t(g) * D], D, 1.f);
+    }
+    CK(cudaMemcpy(c2.groups, gkeys.data(), gkeys.size() * sizeof(float), cudaMemcpyHostToDevice));
+    Vec p2(size_t(R2) * (Q + 1) * D, 1.f);
+    float* dp2 = up(p2);
+    qsa_write_index(ix2, dp2, c2, R2, params(ng * G), nullptr, 0);
+    float* scores = dev<float>(size_t(R2) * (ng + 1));
+    int *sel1 = dev<int>(size_t(R2) * k2), *sel2 = dev<int>(size_t(R2) * k2);
+    void* scratch = dev<uint8_t>(qsa_select_scratch_bytes(R2, k2));
+    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel1, params(ng * G), nullptr, 0, false, nullptr);
+    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel2, params(ng * G), nullptr, 0, false, scratch);
+    const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
+    std::printf("  %-4s 2-stage chunked select == 1-stage (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
+    if (!exact) ++g_fail;
+  }
 }
 
 // A QSA layer's K/V in host memory, read through the device's cache (qsa_cache.cu): at Qwen4's widths (16 groups of 4
-// kept), 24 steps of 3 rows from position 3000, each step's queries random so that its rows keep other groups.  The
-// outputs with the cache (positions below sink in place, 128 slots taken and given back across the steps, the ring's
-// window a group) bit for bit as with every position in place, the same groups kept, the groups the cache found and
-// fetched counted; and qsa_flush copying a pass's rows from the ring to host memory.  Binary16 or FP8.  `overflow`:
-// steps of a whole tile's rows (8) and as many slots as a row keeps, so that most tiles' groups outnumber the slots
+// kept), 24 steps of 3 rows from position 3000, each step's queries random so that its rows keep other groups, every
+// other step a wide pass's tensor cores.  The outputs with the cache (positions below sink in place, 128 slots taken
+// and given back across the steps, the ring's window a group) bit for bit as with every position in place, the same
+// groups kept, the groups the cache found and fetched counted; and qsa_flush copying a pass's rows from the ring to
+// host memory.  Binary16 or FP8.  `overflow`: steps of 20 rows (a tile the cache prepares in kQsaCacheTile rows at a
+// time: 8, 8 and 4) and as many slots as a row keeps, so that most of the cache's tiles' groups outnumber the slots
 // and the rest come into the spill cells, the same bits.
 void test_qsa_cache(bool fp8, bool overflow) {
   constexpr int D = 128, G = 4, Q = 4, keep = 16, nh = 4, nkv = 2, hd = 256, steps = 24, base0 = 3000;
-  const int R = overflow ? kIndexTile : 3;
-  const int positions = base0 + steps * R + 16, groups = positions / G;
+  const int R = overflow ? 2 * kQsaCacheTile + 4 : 3;
+  const int positions = base0 + (steps + 1) * R + 16, groups = positions / G;  // the steps, then a pass flushed
   const size_t elem = fp8 ? 1 : 2, row = size_t(nkv) * hd * elem;
   seed("qsa cache", fp8, overflow);
   // Every position's K and V (and FP8 scales), in place on the device and in host memory.
@@ -230,9 +645,9 @@ void test_qsa_cache(bool fp8, bool overflow) {
   c.group = G;
   c.keep = keep;
   c.sink = (keep + 1) * G;
-  c.slots = overflow ? keep : kIndexTile * keep;
+  c.slots = overflow ? keep : kQsaCacheTile * keep;
   c.window = G;
-  c.tail = c.window + FLYX_MAX_ROWS + 2 * G;
+  c.tail = c.window + std::max(R, FLYX_MAX_ROWS) + 2 * G;
   c.nkv = nkv;
   c.row = int(row);
   auto pinned = [](const void* from, size_t bytes) {
@@ -258,10 +673,10 @@ void test_qsa_cache(bool fp8, bool overflow) {
   c.map = dev<int>(size_t(groups) + 1);
   c.owner = dev<int>(size_t(c.slots));
   c.stamp = dev<int>(size_t(c.slots));
-  c.misses = dev<int>(size_t(kIndexTile) * keep);
-  c.placed = dev<int>(size_t(kIndexTile) * keep);
+  c.misses = dev<int>(size_t(kQsaCacheTile) * keep);
+  c.placed = dev<int>(size_t(kQsaCacheTile) * keep);
   c.ctl = dev<QsaCtl>(1);
-  const size_t spill = size_t(kIndexTile) * keep * G;
+  const size_t spill = size_t(kQsaCacheTile) * keep * G;
   c.spill.k = dev<uint8_t>(spill * row);
   c.spill.v = dev<uint8_t>(spill * row);
   if (fp8) c.spill.ks = dev<float>(spill * nkv), c.spill.vs = dev<float>(spill * nkv);
@@ -279,23 +694,21 @@ void test_qsa_cache(bool fp8, bool overflow) {
     }
   };
   for (int p = 0; p < c.sink; ++p) place(p);
-  // Raw index keys (their coordinates every axis the position), the same for both.
-  const Vec raw = randv(size_t(positions) * D);
-  std::vector<float> key_floats(size_t(positions) * (D + 3));
-  for (int t = 0; t < positions; ++t) {
-    for (int d = 0; d < D; ++d) key_floats[size_t(t) * (D + 3) + d] = float(raw[size_t(t) * D + d]);
-    for (int a = 0; a < 3; ++a) std::memcpy(&key_floats[size_t(t) * (D + 3) + D + a], &t, sizeof(float));
-  }
-  float* keys[2] = {upload_values(key_floats.data(), key_floats.size()),
-                    upload_values(key_floats.data(), key_floats.size())};
+  // Raw index keys before the first step (their coordinates every axis the position), the same for both, materialized
+  // into each one's group keys; the steps' rows write their own.
   auto* ones = up(Vec(D, 1));
   SparseIndex ix{D, Q, G, keep, 0, 10000.0, MRoPE{}, ones, ones, 1e-6f, 0.f};
+  const std::vector<float> raw_keys = as_f32(randv(size_t(base0) * D));
+  IndexCache keys[2] = {make_index_cache(groups + 2, 256, D), make_index_cache(groups + 2, 256, D)};
+  for (const IndexCache& k : keys) upload_index_prefix(ix, k, raw_keys, base0);
   float* scores = dev<float>(size_t(kIndexTile) * (groups + 1));
   int* selected[2] = {dev<int>(kIndexTile * keep), dev<int>(kIndexTile * keep)};
   float* out[2] = {dev<float>(R * nh * hd), dev<float>(R * nh * hd)};
+  float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
   bool same = true, same_groups = true;
   for (int i = 0; i < steps; ++i) {
     const int base = base0 + i * R;
+    const bool tc = i % 2 == 1;
     for (int p = base - c.window; p < base + R; ++p) place(p);
     const Vec packed = randv(size_t(R) * (Q + 1) * D), q = randv(size_t(R) * nh * hd), gate = randv(R * nh * hd);
     float *packed_up = up(packed), *q_up = up(q), *gate_up = up(gate);
@@ -304,7 +717,8 @@ void test_qsa_cache(bool fp8, bool overflow) {
       float* proj = dev<float>(packed.size());
       CK(cudaMemcpy(proj, packed_up, packed.size() * 4, cudaMemcpyDeviceToDevice));
       indexed_attention(ix, proj, keys[k], scores, groups + 1, selected[k], q_up, k ? cached : full, nh, nkv, hd,
-                        gate_up, nh * hd, out[k], R, P, nullptr, 0, k ? &c : nullptr);
+                        gate_up, nh * hd, out[k], R, P, nullptr, 0, kIndexTile, part, tc ? 1 : kQsaDecodeSplits, tc,
+                        nullptr, k ? &c : nullptr);
     }
     const auto a = down(out[0], R * nh * hd), b = down(out[1], R * nh * hd);
     same = same && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
@@ -312,7 +726,8 @@ void test_qsa_cache(bool fp8, bool overflow) {
   }
   QsaCtl ctl{};
   CK(cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
-  const bool counted = ctl.hits > 0 && ctl.missed > uint64_t(c.slots) && ctl.now == steps &&
+  const int prepared = steps * ((R + kQsaCacheTile - 1) / kQsaCacheTile);
+  const bool counted = ctl.hits > 0 && ctl.missed > uint64_t(c.slots) && ctl.now == prepared &&
                        (overflow ? ctl.overflow > 0 : ctl.overflow == 0);
   // A pass's rows from the ring to host memory: from host_hi (set) to the pass's end.
   const int at = base0 + steps * R;
@@ -392,8 +807,12 @@ void test_qsa_cache(bool fp8, bool overflow) {
               for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
               const double q = amax / 7;
               for (int j = 0; j < 32; ++j) {
+                // and the cache format's own rounding of the multiple of the step it keeps (binary16: up to half an
+                // ulp, 6.5 q to 7 q is 3.4e-3 q, past the 1e-3 q margin for about one block in 300 of random rows)
                 const double d = std::fabs(x[b * 32 + j] - y[b * 32 + j]);
-                rounded = rounded && d <= q * 0.501 + (fp8 ? std::fabs(y[b * 32 + j]) / 16 + scale / 512 : 1e-12);
+                const double own = fp8 ? std::fabs(y[b * 32 + j]) / 16 + scale / 512
+                                       : std::fabs(y[b * 32 + j]) * std::ldexp(1.0, -10);
+                rounded = rounded && d <= q * 0.501 + own;
               }
             }
             continue;

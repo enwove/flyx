@@ -194,6 +194,7 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  int index_prec = 0;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
 };
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
 // GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
@@ -1052,9 +1053,37 @@ void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const flo
                   int snap, int snap_rows, cudaStream_t st);
 void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
-constexpr int kIndexTile = 8;
-// Whether indexed_attention's kernels take an indexer of `heads` heads of `dim` dims (a key in a warp, 8 values a
-// lane: dims at most 256; a tile's queries in 48 KB of shared memory).
+// QSA (qsa_*, indexed_attention): rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
+// scores' buffer takes them), the splits of the decode attention, and the chunks of the 2-stage select (past
+// kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
+// misses and the session's spill cells hold that many rows' groups.
+constexpr int kIndexTile = 64;
+constexpr int kIndexTileMax = 128;
+constexpr int kQsaCacheTile = 8;
+constexpr int kQsaDecodeSplits = 32;
+constexpr int kQsaSelectChunks = 32;
+constexpr int kQsaSelectSplitMin = 16384;
+
+enum IndexPrec : int { kIndexFp32 = 0, kIndexFp16 = 1, kIndexFp8 = 2 };
+
+// Materialized QSA indexer state: completed groups [0..max_groups) hold pooled, normalized, rotated keys in `groups`
+// (fp32, fp16, or e4m3 with per-group float32 `group_scales`); `raw` is a fixed-size ring (multiple of ix.group)
+// holding raw unpooled keys + 3 rotary coords for the current incomplete group, active pass rows, tree drafts, and
+// rollback window.
+struct IndexCache {
+  void* groups = nullptr;
+  float* group_scales = nullptr;
+  float* raw = nullptr;
+  int raw_ring = 0;
+  int max_groups = 0;
+  int prec = kIndexFp32;
+};
+
+constexpr size_t qsa_select_scratch_bytes(int max_rows, int keep) {
+  return size_t(max_rows) * kQsaSelectChunks * (size_t(keep) * (sizeof(float) + sizeof(int)) + sizeof(int));
+}
+
+// Whether QSA kernels take an indexer of `heads` heads of `dim` dims (dims at most 256).
 bool index_fits(int heads, int dim);
 struct SparseIndex {
   int dim, heads, group, keep, rot;
@@ -1069,7 +1098,7 @@ struct SparseIndex {
 // group's positions each, then a ring of `tail` cells (KvRef::slot_of: ring = sink + slots * group + tail, ring_pad
 // = slots * group).  map (group_to_slot, [cap / group + 1]): the cell of group g's first position where g is cached
 // or below sink, -2 - its first cell in `spill` where the tile reads it there (no slot left: spill, the session's,
-// holds a tile's groups past the slots, kIndexTile * keep at most), else -1; owner and stamp a slot's group (-1:
+// holds a tile's groups past the slots, kQsaCacheTile * keep at most), else -1; owner and stamp a slot's group (-1:
 // none) and the tile that last read it.  The ring holds a
 // pass's rows, what qsa_flush has not yet copied to host memory, and before P->position as many positions as the rows
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
@@ -1093,9 +1122,9 @@ struct QsaCache {
   void *host_k = nullptr, *host_v = nullptr;
   float *host_ks = nullptr, *host_vs = nullptr;
   int *map = nullptr, *owner = nullptr, *stamp = nullptr;
-  int* misses = nullptr;  // [kIndexTile * keep]: a tile's missed groups, then their slots (placed)
+  int* misses = nullptr;  // [kQsaCacheTile * keep]: a tile's missed groups, then their slots (placed)
   int* placed = nullptr;   // a miss's slot, or -2 - its group's place in spill
-  KvRef spill;             // device cells, kIndexTile * keep groups (null k: none)
+  KvRef spill;             // device cells, kQsaCacheTile * keep groups (null k: none)
   QsaCtl* ctl = nullptr;
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
@@ -1116,8 +1145,8 @@ struct QsaCache {
 // reads them there.
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st);
 // Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
-// into slots (from host memory), map updated (rows first .. first + n of a pass of `reach` rows past P->position;
-// `selected` the tile's).
+// into slots (from host memory), map updated (rows first .. first + n, n at most kQsaCacheTile, of a pass of `reach`
+// rows past P->position; `selected` those rows').
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st);
 // Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
@@ -1125,15 +1154,40 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
 void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st);
 // The map and the slots as allocated: no group cached, host_hi 0.
 void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
-// indexed_attention with `cache`: its K/V cells are the cache's, its selected groups found through cache->map.
-void indexed_attention(SparseIndex index, float* proj, float* keys, float* scores, int score_stride,
+
+// Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
+// newly completed groups into `cache.groups`.
+void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
+                     const TreeRows* tree, cudaStream_t st);
+// Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
+// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order.
+void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
+                          int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                          bool prefill_tc = false, void* select_scratch = nullptr);
+// Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
+// K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
+// `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
+// -2 - group_to_slot[g] + pos % group in `far` (QsaCache::spill) where it is <= -2; every other position (a group
+// mapped -1, the rows' own, the trailing partial group, every position without a map) at kv.slot_of(tree_slot(pos)).
+// Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
+// takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
+// kernel (no tree).
+void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
+                            const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
+                            const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
+                            bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {});
+// Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
+// each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
+// and cache->spill.
+void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                       const QsaCache* cache = nullptr);
-// The raw index keys of `rows` rows of a prompt pass (no tree) and their rotated indexer queries, as indexed_attention
-// writes them, for rows that attend to every position before them.
-void index_keys(SparseIndex index, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st);
-void compact_index(float* rows, int width, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+                       int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr);
+// Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
+void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
+// Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
+void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 // Attention input prep for one projection output row block:
 //   qkv rows: [q heads (nh*hd) | other (skip) | k (nkv*hd) | v (nkv*hd)] at the given column offsets.
