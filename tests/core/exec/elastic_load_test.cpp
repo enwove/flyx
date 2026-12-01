@@ -10,8 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -3243,6 +3245,66 @@ int main(int argc, char** argv) {
             "passes the ladder shortened widen back after the split went down (" + std::to_string(e.prefill_chunk()) +
                 " rows, " + std::to_string(int(g_used_layers) - 1) + " layers, opens " + std::to_string(g_open_calls) +
                 "): " + err);
+    }
+    // Streamed dense layers (eight of 512 MiB), the estimate's session 64 MiB short of the device's 768 MiB (the round
+    // graphs' room) and 32 MiB to spare by it at 6 layers: the first load opens at 6, finds no room for the session,
+    // measures the 64 MiB and loads at 5 (two opens), keeping it in the strata profile cache's directory; the next load
+    // of the configuration takes it from there and opens once at 5.  A record that does not read, or a value too small,
+    // falls back to the measurement: two opens, 5 layers, never a failure.
+    {
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-session-room").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      const auto dense = [&] {
+        device(1ull << 20, 768ull << 20, 0);
+        g_expert_caps = g_mapped_experts = false;
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) -
+                      (32ull << 20);
+        g_est_runtime = true;
+        g_est_session_less = 64ull << 20;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, options(), &err);
+        return std::tuple{loaded, int(g_used_layers) - 1, g_open_calls, err};
+      };
+      const auto said = [](const char* what, const std::tuple<bool, int, int, std::string>& r) {
+        return std::string(what) + " (" + std::to_string(std::get<1>(r)) + " layers, opens " +
+               std::to_string(std::get<2>(r)) + "): " + std::get<3>(r);
+      };
+      const auto first = dense();
+      check(std::get<0>(first) && std::get<1>(first) == 5 && std::get<2>(first) == 2,
+            said("the session's room measured on the first open: 5 layers, two opens", first));
+      const auto again = dense();
+      check(std::get<0>(again) && std::get<1>(again) == 5 && std::get<2>(again) == 1,
+            said("the next load takes it from the cache: 5 layers, one open", again));
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) std::ofstream(f.path()) << "not a record";
+      const auto broken = dense();
+      check(std::get<0>(broken) && std::get<1>(broken) == 5 && std::get<2>(broken) == 2,
+            said("a record that does not read: measured again, 5 layers, two opens", broken));
+      // The record the reload wrote, its value replaced by one too small: measured again once.
+      for (const auto& f : std::filesystem::directory_iterator(dir, ec)) {
+        std::ifstream in(f.path());
+        std::string key;
+        std::getline(in, key);
+        in.close();
+        std::ofstream(f.path()) << key << "\n" << (16ull << 20) << "\n";
+      }
+      const auto small = dense();
+      check(std::get<0>(small) && std::get<1>(small) == 5 && std::get<2>(small) == 2,
+            said("a cached value too small: measured again once, 5 layers, two opens", small));
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "");
+#else
+      unsetenv(env::kStrataProfileDir);
+#endif
+      std::filesystem::remove_all(dir, ec);
     }
     // The same streamed layers beside a session the placer gives the room the split freed: 640 MiB of fixed state (a
     // gated delta net's) and 128 MiB a 1,024 positions of K/V on the GPU, the rest in host memory; 512 KiB of pass

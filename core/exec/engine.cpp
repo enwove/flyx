@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -211,6 +214,39 @@ void apply_environment(EngineOptions* o) {
 }
 
 namespace {
+
+// A session's room past the load estimate's (the round graphs' room, which only the plans lowered size), as a load that
+// reopened for it measured it, kept between loads of a configuration in the strata profile cache's directory: a file a
+// configuration, named by its key's hash, holding the key and the bytes.  A key that is not the file's, or a file that
+// does not read, is none.
+std::string session_room_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/session-room-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+std::optional<uint64_t> read_session_room(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  std::ifstream in(os::to_path(session_room_path(dir, key)), std::ios::binary);
+  std::string stored;
+  uint64_t bytes = 0;
+  if (!in || !std::getline(in, stored) || stored != key || !(in >> bytes)) return std::nullopt;
+  return bytes;
+}
+
+void write_session_room(const std::string& dir, const std::string& key, uint64_t bytes) {
+  if (dir.empty() || key.empty()) return;
+  std::error_code ec;
+  std::filesystem::create_directories(os::to_path(dir), ec);
+  const std::string path = session_room_path(dir, key), part = path + ".part";
+  {
+    std::ofstream out(os::to_path(part), std::ios::binary | std::ios::trunc);
+    if (!(out << key << '\n' << bytes << '\n')) return;
+  }
+  std::filesystem::rename(os::to_path(part), os::to_path(path), ec);
+}
 
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
@@ -1441,6 +1477,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // What a session takes past the estimate's, measured on an open of this load (the round graphs' room, which only
   // the plans lowered size: 17-29 MB on an RTX 5070 Ti, Inkling-2-Mini NVFP4 to Qwen3.8-27B), once measured.
   uint64_t session_extra = 0;
+  bool extra_measured = false;  // an open of this load measured it (the fit again at most once for it)
+  bool refitted = false;        // the fit ran again for it (what the cache keeps for the next load)
+  std::string room_key;          // the cache's key for this load's session room (dense loads only), "" without one
+  const std::string room_dir = os::strata_profile_dir();
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
   // buffers for the widest round this load lowers (ABI 64: prompt lookup's widest and a drafter's verify FLYX_MAX_ROWS
   // rows; plain decoding's rounds one), and what an open measured past it.
@@ -1945,6 +1985,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
   };
+  // A dense load (no expert to move in place) takes the session's room past the estimate from the cache, where an
+  // earlier load of this configuration reopened for it; a key that does not match, or a file that does not read, leaves
+  // it to be measured as before.
+  if (opt_.elastic_load && fit_layers && api_->estimate_load && !room_dir.empty()) {
+    flyx_load_estimate e{};
+    if (query_estimate(device_.mem_free, device_.mem_total, &e) && e.session_bytes && e.experts_per_layer == 0) {
+      room_key = "flyx session room 1|files " + std::to_string(files_id_) + "|device " + device_.name + " " +
+                 std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
+                 std::to_string(device_.sm_minor) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|ctx " +
+                 std::to_string(joint_ctx) + "|kv " + std::to_string(opt_.kv) + " " + std::to_string(tiers.method) +
+                 ":" + std::to_string(tiers.method_arg) + "|rounds " +
+                 (opt_.speculative && opt_.lookup ? "lookup " : "") + opt_.drafter + "|options " + clean_backend_opts +
+                 "|estimate " + std::to_string(e.session_bytes) + " " + std::to_string(e.session_row_bytes) + " " +
+                 std::to_string(e.gather_row_bytes);
+      if (const auto cached = read_session_room(room_dir, room_key)) {
+        session_extra = *cached;
+        log::info("flyx: a session takes %s more GPU memory than the load's estimate, from the cache of an earlier "
+                  "load of this configuration (%s)", gb(session_extra).c_str(), room_dir.c_str());
+      }
+    }
+  }
   fit_before_open();
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
@@ -2136,7 +2197,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
     // at 256 rows, its prompt 5.2 s instead of 2.9).
     bool refit = false;
-    if (!ok && oom && opened && lowered && !session_extra && opt_.elastic_load && (fit_experts || fit_layers) &&
+    if (!ok && oom && opened && lowered && !extra_measured && opt_.elastic_load && (fit_experts || fit_layers) &&
         probe == Probe::none) {
       flyx_load_estimate now{};
       const flyx_seq_layout least{joint_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
@@ -2151,7 +2212,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                              int64_t(now.weights_bytes) - int64_t(now.prefill_fixed_bytes) -
                              int64_t(prefill_chunk_) * int64_t(now.prefill_row_bytes);
         const int64_t extra = int64_t(open.device) - estimated + std::max<int64_t>(0, room - int64_t(budget_.sessions_room));
-        if (extra > 0) {
+        extra_measured = true;
+        if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
           session_extra = uint64_t(extra);
           // Where the split maps experts, the room taken back in place: the coldest experts' pages to host memory
           // (set_expert_residency, as a request plan moves them; the split changes no token), as many a layer as the
@@ -2209,10 +2271,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
           }
           if (!ok) {
-            refit = true;
-            log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it "
-                      "(the round graphs' room, sized once the plans are lowered): the fit again with it",
-                      prefill_chunk_, gb(session_extra).c_str());
+            refit = refitted = true;
+            log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it, "
+                      "measured on this open (the round graphs' room, sized once the plans are lowered): the fit again "
+                      "with it%s",
+                      prefill_chunk_, gb(session_extra).c_str(),
+                      room_key.empty() ? "" : ", kept for the next load of this configuration");
           }
         }
       }
@@ -2587,6 +2651,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ledger_.set_budget(0);
     return false;
   }
+
+  // The room a refit measured, for the next load of this configuration (dense loads; mapped experts take theirs back in
+  // place on the same open).
+  if (refitted && !room_key.empty()) write_session_room(room_dir, room_key, session_extra);
 
   // Record effective active drafter weight precision directly from the backend (ABI 48).
   if (drafter_ != "none" && api_->draft_weights) {
