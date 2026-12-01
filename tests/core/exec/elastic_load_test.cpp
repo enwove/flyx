@@ -105,7 +105,7 @@ bool g_residency_refuse = false;
 bool g_open_mapped = false;  // the open kept fewer experts than the model has: some mapped, the residency moves
 // The resident experts of each of four layers, as the CUDA backend places pages per plane: the open's split in each, a
 // warm start's placement (g_warm_open: one expert moved from the first layer to the second, as promote(Load) moves pages
-// across layers by the profile), and a residency change setting every layer to its count (set_resident's formula).
+// across layers by the profile), and a residency change moving every layer by the count's change (set_resident's).
 std::vector<int> g_layer_experts;
 bool g_warm_open = false;
 // The device as memory, for the load's retry ladder: the weights the open's split holds (g_open_weights, the estimate's
@@ -472,7 +472,7 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->pages = uint32_t(out->bytes >> 21);
   out->ms = 1;
   g_used_experts = uint32_t(to + 1);
-  g_layer_experts.assign(4, to);
+  for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
   g_seq_failures += std::exchange(g_fail_seqs_on_move, 0);
   return 0;
@@ -947,10 +947,39 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
       check(false, "request plans: warm: load: " + err);
       return;
     }
+    auto layers = [] {
+      std::string t;
+      for (int l : g_layer_experts) t += (t.empty() ? "" : " ") + std::to_string(l);
+      return t;
+    };
     check(warm.plan_dynamic() && g_layer_experts == std::vector<int>{2, 4, 3, 3},
-          "a warm start's placement across layers kept through the load (" + std::to_string(g_layer_experts[0]) + " " +
-              std::to_string(g_layer_experts[1]) + " " + std::to_string(g_layer_experts[2]) + " " +
-              std::to_string(g_layer_experts[3]) + " experts in its four layers)");
+          "a warm start's placement across layers kept through the load (" + layers() + " experts in its four layers)");
+    // ... and through a move undone (its way back), and a move and the move back.
+    Session ws(&warm);
+    if (!ws.init(&err)) {
+      check(false, "request plans: warm: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate down = warm.plan_estimate(sq, ws.plan());
+    down.experts = 2;
+    down.request_ms = 1e300;
+    Engine::PlanChange wc;
+    g_fail_seqs_on_move = 1;
+    warm.plan_move(ws, down, {}, "test: warm, undone", &wc);
+    g_seq_failures = 0;
+    const std::string undone = layers();
+    warm.plan_move(ws, down, {}, "test: warm, down", &wc);
+    const std::string moved = layers();
+    Engine::PlanEstimate up = warm.plan_estimate(sq, ws.plan());
+    up.experts = 3;
+    up.request_ms = 1e300;
+    warm.plan_move(ws, up, {}, "test: warm, back", &wc);
+    check(undone == "2 4 3 3" && moved == "1 3 2 2" && layers() == "2 4 3 3",
+          "the warm placement through a move undone (" + undone + "), a move down (" + moved + ") and back (" +
+              layers() + ")");
   }
   {  // a load keeping every expert maps none (the default where the model fits): its residency never moves, so plans
      // are off, asked once at load (each move was refused after its session's state went to host memory and back)

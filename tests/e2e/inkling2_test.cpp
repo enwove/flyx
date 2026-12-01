@@ -1779,15 +1779,17 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->memory(e->bmodel(), &after);
     check(rc == 0 && cost.pages == 0 && after.weights == before.weights, "asked only: 0, no page moved");
   }
-  for (int n : {2, 8, 4}) {
+  // Each plane moves by the load formula's change between the counts: every expert takes every page, four gives them
+  // back, and two (where the formula keeps these small planes' paged layers at none either way) may move none.
+  for (int n : {8, 4, 2}) {
     flyx_memory_info before{}, after{};
     api->memory(e->bmodel(), &before);
     flyx_residency_cost cost{};
     const int rc = api->set_expert_residency(e->bmodel(), n, &cost);
     api->memory(e->bmodel(), &after);
     const int64_t moved = int64_t(after.weights) - int64_t(before.weights);
-    check(rc == 0 && cost.pages > 0 && cost.bytes > 0 && uint64_t(std::llabs(moved)) == cost.bytes &&
-              (n > 4 ? moved > 0 : n < 4 ? moved < 0 : true),
+    check(rc == 0 && uint64_t(std::llabs(moved)) == cost.bytes &&
+              (n == 8 ? moved > 0 && cost.pages > 0 : n == 4 ? moved < 0 && cost.pages > 0 : moved <= 0),
           "to " + std::to_string(n) + " resident: rc " + std::to_string(rc) + ", " + std::to_string(cost.pages) +
               " pages, " + std::to_string(cost.bytes) + " bytes, the model's device bytes moved by " +
               std::to_string(moved));
@@ -1845,6 +1847,7 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
   std::error_code ec;
   std::filesystem::remove_all(profile, ec);
   const std::string split = ",gpu_experts=4", cached = ",expert_profile=" + profile.generic_string();
+  int cached_loads = 0;
   std::vector<int32_t> want_tokens, want_pair;
   std::vector<float> want_logits;
   for (const std::string place :
@@ -1860,6 +1863,22 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
       check(api->estimate_load && api->estimate_load(&e->model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0 &&
                 est.experts_per_layer == 8 && est.cpu_experts == 0,
             "the wide tiny model's split takes mapped expert pages, not the CPU (" + place + ")");
+    }
+    if (place == cached + split && ++cached_loads == 2) {
+      // The profile's load places pages across layers (warm): the split it is at moves none, and a split and back
+      // returns them (each plane was set to the formula's count, undoing that placement).
+      flyx_memory_info held{}, now{};
+      api->memory(e->bmodel(), &held);
+      flyx_residency_cost same{}, all{}, back{};
+      const int rc = api->set_expert_residency(e->bmodel(), 4, &same);
+      const int ra = api->set_expert_residency(e->bmodel(), 8, &all);
+      const int rb = api->set_expert_residency(e->bmodel(), 4, &back);
+      api->memory(e->bmodel(), &now);
+      check(rc == 0 && same.pages == 0 && ra == 0 && rb == 0 && all.pages > 0 && all.pages == back.pages &&
+                now.weights == held.weights,
+            "warm placement: its split moves no page (" + std::to_string(same.pages) +
+                "), every expert and back returns the same pages (" + std::to_string(all.pages) + " and " +
+                std::to_string(back.pages) + ")");
     }
     const auto tokens = fresh_gen(*e, prompt, 12);
     // Two sessions interleaved, a round each in turn.
