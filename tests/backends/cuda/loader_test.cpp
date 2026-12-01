@@ -1352,6 +1352,129 @@ int sticky_main() {
   return 0;
 }
 
+// plane_gap: room for 16 rows of K values, never less for a wider K, and 16 rows of each of the three planes in a
+// round set's first 2 MiB page up to K = 16384; the spacings measured (launch.cu) at the K of the shapes they were
+// measured on.  lay_out: a round set's 1..16-row GEMMs' planes first, planes_at into it (0, or an NVFP4 stack's on
+// its GPU: gemm_tuning_nvfp4_planes_at, a table's nvfp4_planes_kib, which the RTX PRO 6000's sets), each
+// plane_gap(K) past the last for rows of K values, before anything else of the scratch; another scratch's one after
+// the other, min(rows, 16) rows of k_max values apart, between its 8-bit staging and its pairs (in the union with its
+// prefill rows); every plane of up to 16 rows of up to k_max values in the room sized for them, as carved from any
+// 256-byte boundary.
+void scratch_planes() {
+  constexpr size_t kPage = size_t(2) << 20;
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  size_t most_at = 0;  // the farthest offset any table gives
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const int tuning = gemm_tuning_named(names.substr(at, end - at).c_str());
+    most_at = std::max(most_at, gemm_tuning_nvfp4_planes_at(tuning));
+    at = end + 2;
+  }
+  require(most_at == gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000")), "the tables' offsets listed");
+  size_t last = 0;
+  for (int K = 32; K <= 32768; K += 32) {
+    const size_t gap = plane_gap(K);
+    require(gap >= size_t(16) * K && gap >= last, "plane_gap: room for 16 rows, no less for a wider K");
+    require(K > 16384 || most_at + (2 * gap + size_t(16) * K) * sizeof(bf16) <= kPage,
+            "plane_gap: 16 rows of each plane in a round set's first page");
+    last = gap;
+  }
+  const std::pair<int, int> measured[] = {{1536, 512},  {2880, 512},  {4096, 512},   {5120, 512},
+                                          {6144, 512},  {12288, 512}, {15360, 512},  {17408, 768},
+                                          {20480, 768}, {25600, 1024}, {28672, 1024}};  // K, KiB
+  for (const auto& [K, kib] : measured)
+    require(plane_gap(K) * sizeof(bf16) == size_t(kib) << 10, "plane_gap: the spacings measured");
+  // an NVFP4 stack's planes 192 KiB into its round set on the RTX PRO 6000 (its table and the Workstation Edition's,
+  // which inherits it), none on the L40S, H100 and A100 (measured: the RTX PRO 6000's table) or without a table
+  require(gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000")) == size_t(192) << 10 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("rtxpro6000ws")) == size_t(192) << 10 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("l40s")) == 0 &&
+              gemm_tuning_nvfp4_planes_at(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_nvfp4_planes_at(-1) == 0,
+          "the tables' NVFP4 planes offsets");
+  for (int k_max : {64, 1536, 2880, 5760, 12288, 16384, 17408, 20480, 24576, 25600, 28672})
+    for (int rows : {1, 8, 16, 64, 1024})
+      for (bool q8 : {false, true})
+        for (size_t where : {kPlanesStaged, size_t(0), size_t(192) << 10})
+          for (size_t at : {size_t(0), size_t(256), size_t(77) * 256}) {
+            const bool first = where != kPlanesStaged;
+            const size_t bytes = scratch_bytes(rows, k_max, q8, false, true, true, where);
+            unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40) + at;
+            // aborts where the sizing falls short
+            const Scratch s = scratch_carve(base, bytes, rows, k_max, q8, false, true, true, where);
+            const int r16 = std::min(rows, 16);
+            const size_t fixed = size_t(r16) * k_max;
+            const uintptr_t end = addr(s.planes) + (2 * (first ? plane_gap(k_max) : fixed) + fixed) * sizeof(bf16);
+            require(s.planes_rows == r16 && s.planes_k == k_max && s.planes_gap == (first ? 0 : fixed),
+                    "the planes' rows, K and spacing");
+            for (int K : {32, std::max(32, k_max / 64 * 32), k_max})
+              for (int r : {1, r16}) {
+                const size_t gap = first ? plane_gap(K) : fixed;
+                for (int i = 0; i < 3; ++i)
+                  require(addr(s.plane(i, r, K, "the test")) == addr(s.planes) + i * gap * sizeof(bf16) &&
+                              addr(s.plane(i, r, K, "the test")) + size_t(r) * K * sizeof(bf16) <= end,
+                          "plane(): each the spacing past the last, in the planes' room");
+              }
+            if (first)
+              require(addr(s.planes) == addr(base) + where &&
+                          end <= addr(s.row_scale) && end <= addr(s.q8) && (!s.abuf || end <= addr(s.abuf)),
+                      "a round set's planes first, nothing else among them");
+            else
+              require(addr(s.planes) >= addr(s.q8_scale) + size_t(std::max(rows, 16)) * k_max / 32 * sizeof(float) &&
+                          end <= addr(s.pairs),
+                      "another scratch's planes between its 8-bit staging and its pairs");
+          }
+}
+
+// A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
+// planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
+// prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
+// rows); the arena from a boundary of the mapping's granularity where the driver maps memory in pieces; what the
+// arena holds the dry run's count.
+void round_planes_placement() {
+  CK(cudaSetDevice(0));
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  for (int k_max : {5760, 17408, 25600})
+    for (bool q8 : {false, true})
+      for (int wide : {FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS})
+        for (int ctx : {64, 8205, 32768})
+          for (int pass : {0, 8192})
+            for (bool fp4 : {false, true}) {  // an NVFP4 stack on the RTX PRO 6000's table, or not
+              BackendOptions options;
+              if (fp4) options.kernels.tuning = gemm_tuning_named("rtxpro6000");
+              flyx_bmodel m(options);
+              m.hidden = 64;
+              m.vocab = 4096;
+              m.need.k_max = k_max;
+              m.need.q8 = q8;
+              m.need.fp4 = fp4;
+              m.wide_rows = wide;
+              m.prefill_rows = pass;
+              m.states.kv = {KvSpec{1, 2, 64}};
+              const flyx_seq_layout layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0};
+              flyx_seq* seq = nullptr;
+              require(seq_new_in(&m, &layout, &seq) == 0 && seq, "a session");
+              const Scratch& sc = seq->own.scratch;
+              const uintptr_t planes =
+                  addr(seq->dev_arena) + (fp4 ? gemm_tuning_nvfp4_planes_at(m.opt.kernels.tuning) : 0);
+              for (int K : {64, 5120, k_max})
+                for (int i = 0; i < 3; ++i)
+                  require(addr(sc.plane(i, 16, K, "the test")) == planes + i * plane_gap(K) * sizeof(bf16),
+                          "the round set's planes from the start of the session's arena, or the table's offset on");
+              const uintptr_t end = planes + (2 * plane_gap(k_max) + size_t(16) * k_max) * sizeof(bf16);
+              require(end <= addr(sc.row_scale) && end <= addr(sc.q8) &&
+                          (wide > FLYX_MAX_ROWS) == (sc.abuf != nullptr) && (!sc.abuf || end <= addr(sc.abuf)) &&
+                          end <= addr(seq->kv.at(0).k) && end <= addr(seq->kv.at(0).v),
+                      "nothing else among the planes");
+              require(!seq->arena_pieces.va || addr(seq->dev_arena) % vmm_granularity() == 0,
+                      "the arena from a boundary of the granularity");
+              require(seq->dev_arena_off == seq->dev_arena_cap &&
+                          seq->allocs.size() == (seq->arena_pieces.va ? 0u : 1u),
+                      "the arena as the dry run sized it");
+              seq_free(seq);
+            }
+}
+
 void residual_query_extent() {
   RelAttnBlock a;
   a.hidden = 2304;
@@ -3301,6 +3424,7 @@ int main(int argc, char** argv) {
     layer_estimates();
     staging_rollover();
     residual_query_extent();
+    scratch_planes();
     drafter_dimensions();
     staging_width();
     certified_head_capability();
@@ -3323,6 +3447,7 @@ int main(int argc, char** argv) {
     generic_expert_prior();
     page_move_faults();
     refused_page_moves();
+    round_planes_placement();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

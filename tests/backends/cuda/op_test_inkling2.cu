@@ -4944,8 +4944,8 @@ void test_inkling2_sublayer_fusion() {
         }
         if (tc.norm == Norm::AttnQ8Split)
           for (int i = 0; i < 3; ++i)
-            check("BF16 part " + std::to_string(i), scratch.split + i * scratch.split_cap,
-                  TL.scratch->split + i * TL.scratch->split_cap, count);
+            check("BF16 part " + std::to_string(i), scratch.plane(i, rows, H, "the test"),
+                  TL.scratch->plane(i, rows, H, "the test"), count);
       }
       if (ok) std::printf("  ok   %-48s bit-identical (clusters of 8, 4, 1)\n", tag.c_str());
       g_fail += !ok;

@@ -5,14 +5,32 @@
 namespace flyx::optest {
 
 namespace {
-// Raw bits of the three planes that k_split or the RMS producer left in the skinny GEMM scratch.
-std::vector<uint16_t> split_bits(size_t count) {
+// Raw bits of the three planes that k_split or the RMS producer left in the skinny GEMM scratch for rows x n.
+std::vector<uint16_t> split_bits(int rows, int n) {
   const Scratch& sc = *TL.scratch;
+  const size_t count = size_t(rows) * n;
   std::vector<uint16_t> parts(3 * count);
-  for (size_t p = 0; p < 3; ++p)
-    CK(cudaMemcpy(parts.data() + p * count, sc.split + p * sc.split_cap, count * sizeof(uint16_t),
+  for (int p = 0; p < 3; ++p)
+    CK(cudaMemcpy(parts.data() + p * count, sc.plane(p, rows, n, "the test"), count * sizeof(uint16_t),
                   cudaMemcpyDeviceToHost));
   return parts;
+}
+
+// f(layout) on the test scratch, whose 1..16-row GEMMs' planes lie as a session's round set holds them (first,
+// plane_gap(K) apart: a writer and a reader that disagree on K take other addresses), then on a scratch of rows x
+// k_max whose planes lie one after the other among its round staging (kPlanesStaged: a prefill pass's, as a pass of
+// 16 rows or fewer reads them), layout naming it in the checks.
+template <class F>
+void both_layouts(int rows, int k_max, F&& f) {
+  const Scratch* session = TL.scratch;
+  const size_t bytes = scratch_bytes(rows, k_max);
+  unsigned char* mem = dev<unsigned char>(bytes);
+  const Scratch staged = scratch_in(mem, bytes, rows, k_max);
+  f(std::string());
+  TL.scratch = &staged;
+  f(std::string(", planes staged"));
+  TL.scratch = session;
+  CK(cudaFree(mem));
 }
 
 // What rmsnorm_q8_split wrote of rows x n, and the float32 rows of the generic layer.
@@ -34,9 +52,9 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   CK(cudaMemset(sc.q8, 0x80, count));
   CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
   CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
-  for (size_t p = 0; p < 3; ++p) CK(cudaMemset(sc.split + p * sc.split_cap, 0xff, count * sizeof(bf16)));
+  for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, rows, n, "the test"), 0xff, count * sizeof(bf16)));
   rmsnorm_q8_split(dx, ldx, dw, offset, eps, rows, n, TL);
-  DualRows got{q8_rows(rows, n), split_bits(count), {}};
+  DualRows got{q8_rows(rows, n), split_bits(rows, n), {}};
 
   for (int r = 0; r < rows; ++r)
     rmsnorm(dx + size_t(r) * ldx, ldx, dw, offset, eps, h + size_t(r) * n, n, 1, n, TL.st);
@@ -44,7 +62,7 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   blocks_stage(h, n, n, rows, TL, true);
   const bool same_q8 = got.q8 == q8_rows(rows, n);
   gemm_skinny(h, n, weight, cols, n, y, cols, rows, false, TL);
-  const bool same_parts = got.parts == split_bits(count);
+  const bool same_parts = got.parts == split_bits(rows, n);
   std::printf("  %-4s dual-layout RMSNorm: Q8 codes, scales and half sums vs blocks_stage%s\n",
               same_q8 ? "ok" : "FAIL", tag.c_str());
   std::printf("  %-4s dual-layout RMSNorm: all three BF16 planes vs k_split%s\n", same_parts ? "ok" : "FAIL",
@@ -54,13 +72,13 @@ DualRows dual_rows_as_staged(const Vec& x, int ldx, const Vec& w, float offset, 
   return got;
 }
 
-void test_rmsnorm_q8_split() {
+void test_rmsnorm_q8_split(const std::string& layout) {
   for (const int rows : {1, 5, 16}) {
     // 2304 ends in a short span of Q8 groups.  The larger width also exercises rms_inv_spread's uncached tail.
     const int n = rows == 5 ? 5408 : 2304, ldx = n + 7;
     const float offset = rows == 5 ? 1.f : 0.f, eps = rows == 1 ? 3.f : 1e-6f;
     const size_t count = size_t(rows) * n;
-    const std::string tag = " (" + std::to_string(rows) + " rows of " + std::to_string(n) + ")";
+    const std::string tag = " (" + std::to_string(rows) + " rows of " + std::to_string(n) + layout + ")";
     seed("rmsnorm_q8_split", rows, n);
     Vec x = randv(size_t(rows) * ldx), w = randv(n, 0.3), want(count);
     for (double& v : x) v = float(v);
@@ -106,7 +124,7 @@ void test_rmsnorm_q8_split() {
     w[64 + 5] = std::numeric_limits<double>::infinity();       // an infinite scale: no integers
     w[96 + 7] = nan;                                           // one NaN among finite values
     std::fill_n(w.begin() + 128, 32, nan);                     // nothing but NaN
-    dual_rows_as_staged(x, n, w, 0.f, 3.f, rows, n, " (subnormal, infinite and NaN groups)");
+    dual_rows_as_staged(x, n, w, 0.f, 3.f, rows, n, " (subnormal, infinite and NaN groups" + layout + ")");
   }
 
   // The product x inv (offset + w) is rounded to float32 before its three parts are taken, as the generic layer
@@ -120,7 +138,8 @@ void test_rmsnorm_q8_split() {
     for (double& v : w) v = float(v);
     x[0] = 1.0 + std::ldexp(1.0, -23);
     w[0] = 1.0 + std::ldexp(1.0, -22);
-    const DualRows got = dual_rows_as_staged(x, n, w, 0.f, 31.f / 32.f, 1, n, " (a product float32 rounds)");
+    const DualRows got =
+        dual_rows_as_staged(x, n, w, 0.f, 31.f / 32.f, 1, n, " (a product float32 rounds" + layout + ")");
     const double three = 3 * std::ldexp(1.0, -23);
     if (got.generic[0] == 1.0 + three) {
       const bool rounded = from_bf16(got.parts[0]) == 1.0 && from_bf16(got.parts[n]) == three && got.parts[2 * n] == 0;
@@ -157,7 +176,7 @@ void test_rmsnorm() {
              down(y1, size_t(r) * n), 0);
     }
   }
-  test_rmsnorm_q8_split();
+  both_layouts(16, 5408, test_rmsnorm_q8_split);
 }
 
 // round_rows_bf16: each value of the rows, in place, ops::round_bf16's (nearest even, ties and signed zeros
@@ -204,9 +223,9 @@ void test_round_rows_bf16() {
 // Rule 2 at the kernel level: a fused producer (writing the next GEMM's input
 // already rounded) followed by the GEMM that reads it gives the bits of the
 // generic producer and GEMM, for decode rows (split input) and prefill rows
-// (bf16 input), with bf16 and NVFP4 weights.
-void test_fused_producers() {
-  std::printf("fused producers\n");
+// (bf16 input), with bf16 and NVFP4 weights; both layouts of the planes.
+namespace {
+void fused_producers(const std::string& layout) {
   seed("fused producers");
   const int H = 256, I = 512, N = 192;
   const GdnDims gd{2, 4, 32, 64, 4};
@@ -237,7 +256,7 @@ void test_fused_producers() {
   };
   const BlockMat qg = q8_of(H), qi = q8_of(I), qv = q8_of(vd);
   for (int rows : {1, 5, 16, 40}) {
-    const std::string tag = " (" + std::to_string(rows) + " rows)";
+    const std::string tag = " (" + std::to_string(rows) + " rows" + layout + ")";
     float *y1 = dev<float>(size_t(rows) * N), *y2 = dev<float>(size_t(rows) * N);
     auto same = [&](const std::string& what) {
       expect(what + tag, down(y2, size_t(rows) * N), down(y1, size_t(rows) * N), 0);
@@ -308,6 +327,13 @@ void test_fused_producers() {
       same("gated norm in 8 bits, Q4_K GEMM");
     }
   }
+}
+
+}  // namespace
+
+void test_fused_producers() {
+  std::printf("fused producers\n");
+  both_layouts(40, 512, fused_producers);
 }
 
 // A linear with a low-rank adapter (ABI 43, a V-LoRA: lora_down, then gemm on its product, accumulating): against

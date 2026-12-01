@@ -67,13 +67,15 @@ int main(int argc, char** argv) {
     std::printf("no CUDA device\n");
     return 2;
   }
-  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
+  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
+     // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
+     // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
                        filtered_test != test_inkling2_loop_ctrl;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !small);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small);
+    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
     TL.scratch = &sc;
   }
   // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic

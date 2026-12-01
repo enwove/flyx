@@ -2409,6 +2409,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
+  // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
+  std::string err;
+  if (!resolve_tuning(&bo, &err)) return fail(err);
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))

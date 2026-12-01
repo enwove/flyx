@@ -38,11 +38,19 @@
 //   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers, DV's adapters and head: the prefill
 //                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
 //                          configuration (bf16_mt), us and GB/s of weights
+//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
+//                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
+//                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
+//                          against planes 16 rows of K_MAX values apart from random 256-byte offsets of the pages
+//   cuda_bench planes4 N K ROWS K_MAX [PAGES [KIB,...]]  the same for the NVFP4 GEMM, which reads the high plane
+//                          alone: that plane where an NVFP4 stack's round set has it (lay_out: the GPU's table's
+//                          nvfp4_planes_kib into a page) and at each offset listed from each page's start
 //
 // Weights rotate through enough copies to exceed the L2 cache, as in a real
 // forward pass where every weight is read once per round.  Kernels launch as
 // programmatic dependents where the GPU's table says so (FLYX_BENCH_PDL=0|1
-// otherwise), as the engine launches them.
+// otherwise), as the engine launches them; the configurations are the GPU's
+// table's, or FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -52,6 +60,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -2731,6 +2741,153 @@ void bench_mt(int argc, char** argv) {
   }
 }
 
+// The planes' place (lay_out: a session's round set's 1..16-row GEMMs' planes first in its arena, plane_gap(K) apart):
+// the GEMM on inputs a producer left (gemm_presplit) with its planes from the start of each of PAGES 2 MiB pages
+// (physical pages of their own), plane_gap(K) apart and every spacing of the list apart (KiB), against the same planes
+// 16 rows of K_MAX values apart from 24 random 256-byte offsets of each page (a scratch anywhere in a page, its planes
+// one after the other); every placement in a shuffled order, three times, the median of each.  fp4 (planes4): the
+// NVFP4 GEMM (gemm_fp4_presplit), which reads the high plane alone: that plane where an NVFP4 stack's round set has it
+// in a scratch at each page's start (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each
+// page's start.
+void bench_planes(int argc, char** argv, bool fp4) {
+  const int N = argc > 2 ? std::atoi(argv[2]) : 0, K = argc > 3 ? std::atoi(argv[3]) : 0;
+  const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
+  const int pages = argc > 6 ? std::atoi(argv[6]) : 8;
+  std::vector<size_t> list{0};  // bytes: a spacing (bf16) or an offset (fp4), after the engine's placement
+  for (const char* at = argc > 7 ? argv[7] : ""; *at;) {
+    char* stop = nullptr;
+    const long kib = std::strtol(at, &stop, 10);
+    if (stop == at || kib < 0) break;
+    list.push_back(size_t(kib) * 1024);
+    at = *stop == ',' ? stop + 1 : stop;
+  }
+  bool fit = true;
+  for (size_t i = 1; i < list.size(); ++i)
+    fit = fit && (fp4 ? list[i] % 256 == 0 : list[i] >= size_t(rows) * K * sizeof(bf16));
+  if (N < 1 || rows < 1 || rows > 16 || K < 64 || K % 64 || k_max % 64 || K > k_max || pages < 1 || !fit) {
+    std::printf("usage: cuda_bench planes|planes4 N K ROWS K_MAX [PAGES [KIB,...]]  (ROWS 1..16, K %% 64 == 0, K <= "
+                "K_MAX, K_MAX %% 64 == 0; planes: each spacing ROWS x K values or more; planes4: offsets)\n");
+    return;
+  }
+  header();
+  constexpr size_t kPage = size_t(2) << 20;
+  constexpr int kRandom = 24;
+  // where an NVFP4 stack's round set, or another's, has them on this GPU
+  const size_t where = fp4 ? gemm_tuning_nvfp4_planes_at(g_bench_opts.tuning) : 0;
+  const size_t bytes = scratch_bytes(16, k_max, false, false, true, true, where);
+  const size_t most = *std::max_element(list.begin(), list.end()) + 2 * plane_gap(k_max) * sizeof(bf16);
+  const size_t span = size_t(pages + 1) * kPage + 2 * most + size_t(96) * k_max + bytes;
+  unsigned char* raw = nullptr;
+  CK(cudaMalloc(&raw, span + kPage));
+  unsigned char* region = raw + (kPage - reinterpret_cast<uintptr_t>(raw) % kPage) % kPage;
+  k_fill_bf16<<<1024, 256>>>(reinterpret_cast<bf16*>(region), span / sizeof(bf16), 7u, -1.f, 2.f);
+  // bf16 weights, or NVFP4 codes, block scales and row factors, in copies past the L2
+  std::optional<Weights> W;
+  if (!fp4) W.emplace(Shape{"", N, K}, true);
+  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
+  const size_t copies = fp4 ? std::max<size_t>(1, (512ull << 20) / (qb + sb) + 1) : 0;
+  std::vector<uint8_t*> Q(copies), S(copies);
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaMalloc(&Q[i], qb));
+    CK(cudaMemset(Q[i], 0x11, qb));
+    CK(cudaMalloc(&S[i], sb));
+    CK(cudaMemset(S[i], 0x38, sb));
+  }
+  float *rs = nullptr, *y = nullptr;
+  CK(cudaMalloc(&rs, size_t(N) * sizeof(float)));
+  CK(cudaMemset(rs, 0, size_t(N) * sizeof(float)));
+  CK(cudaMalloc(&y, size_t(16) * N * sizeof(float)));
+  std::vector<Scratch> at;  // a page's: its list's, then its random offsets'
+  uint32_t h = 12345u;
+  for (int p = 0; p < pages; ++p) {
+    unsigned char* page = region + size_t(p) * kPage;
+    const Scratch sc = scratch_carve(page, bytes, 16, k_max, false, false, true, true, where);
+    for (size_t j = 0; j < list.size(); ++j) {  // the first the engine's placement, the rest the list's
+      Scratch s = sc;
+      if (j && fp4) {  // the high plane at page + list[j]
+        s.planes = reinterpret_cast<bf16*>(page + list[j]);
+      } else if (j) {
+        s.planes_gap = list[j] / sizeof(bf16);
+      }
+      at.push_back(s);
+    }
+    for (int i = 0; i < kRandom; ++i) {
+      h = h * 1664525u + 1013904223u;
+      Scratch r = sc;
+      r.planes = reinterpret_cast<bf16*>(page + size_t(h >> 8) % (kPage / 256) * 256);
+      r.planes_gap = size_t(16) * k_max;
+      at.push_back(r);
+    }
+  }
+  std::vector<std::vector<double>> us(at.size());
+  std::vector<size_t> order(at.size());
+  std::iota(order.begin(), order.end(), size_t(0));
+  size_t next = 0;
+  for (int rep = 0; rep < 3; ++rep) {
+    for (size_t i = order.size(); i > 1; --i) {  // a shuffle of its own: the same order on every run
+      h = h * 1664525u + 1013904223u;
+      std::swap(order[i - 1], order[size_t(h >> 8) % i]);
+    }
+    for (size_t i : order) {
+      const Launch L{nullptr, &at[i], &g_bench_opts};
+      us[i].push_back(1e3 * time_ms([&] {
+        if (fp4) {
+          const size_t c = next++ % copies;
+          gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
+        } else {
+          gemm_presplit(W->next(), N, K, y, N, rows, false, L);
+        }
+      }, 48));
+    }
+  }
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  const size_t per_page = list.size() + kRandom;
+  std::vector<double> random;
+  for (size_t i = 0; i < at.size(); ++i)
+    if (i % per_page >= list.size()) random.push_back(median(us[i]));
+  std::sort(random.begin(), random.end());
+  const double mean = std::accumulate(random.begin(), random.end(), 0.0) / double(random.size());
+  auto pct = [&](double t) { return 100.0 * (t / mean - 1.0); };
+  const char* table = gemm_tuning_name(g_bench_opts.tuning);
+  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 0, N, K, rows);
+  if (fp4)
+    std::printf("%d x %d, %d rows, NVFP4 (table %s: configuration %d): us a launch, the median of 3, on %d pages\n", N,
+                K, rows, table ? table : "defaults", c, pages);
+  else
+    std::printf("%d x %d, %d rows (table %s: nt %d, %d warps, unroll %d): us a launch, the median of 3, on %d pages\n",
+                N, K, rows, table ? table : "defaults", kBf16Configs[c].nt, kBf16Configs[c].warps,
+                kBf16Configs[c].unroll, pages);
+  for (size_t v = 0; v < list.size(); ++v) {
+    std::vector<double> t;
+    for (int p = 0; p < pages; ++p) t.push_back(median(us[size_t(p) * per_page + v]));
+    const double m = std::accumulate(t.begin(), t.end(), 0.0) / double(t.size());
+    const double worst = *std::max_element(t.begin(), t.end());
+    const unsigned char* page0 = region;
+    if (fp4)
+      std::printf("  high plane at %4zu KiB%s from each page's start:",
+                  size_t(reinterpret_cast<const unsigned char*>(at[v].plane(0, rows, K, "planes4")) - page0) / 1024,
+                  v ? "" : " (lay_out)");
+    else
+      std::printf("  %4zu KiB apart%s from each page's start:", (v ? list[v] : plane_gap(K) * sizeof(bf16)) / 1024,
+                  v ? "" : " (plane_gap)");
+    for (double x : t) std::printf(" %.2f", x);
+    std::printf("  mean %.2f (%+.1f%%) worst %.2f (%+.1f%%)\n", m, pct(m), worst, pct(worst));
+  }
+  std::printf("  %zu random offsets, planes %zu KiB apart: min %.2f (%+.1f%%) mean %.2f p90 %.2f (%+.1f%%) max %.2f "
+              "(%+.1f%%)\n", random.size(), size_t(32) * k_max / 1024, random.front(), pct(random.front()), mean,
+              random[random.size() * 9 / 10], pct(random[random.size() * 9 / 10]), random.back(), pct(random.back()));
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaFree(Q[i]));
+    CK(cudaFree(S[i]));
+  }
+  CK(cudaFree(rs));
+  CK(cudaFree(y));
+  CK(cudaFree(raw));
+}
+
 }  // namespace
 
 namespace flyx::bench {
@@ -2753,8 +2910,15 @@ int main(int argc, char** argv) {
   {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
-    // The table the engine takes for this device (backend.cpp, option tuning=table).
+    // The table the engine takes for this device (backend.cpp, option tuning=table), or the one named.
     g_bench_opts.tuning = gemm_tuning_auto(prop.name, prop.major * 10 + prop.minor, compiled_arch());
+    if (const char* e = std::getenv("FLYX_BENCH_TUNING"); e && *e) {
+      g_bench_opts.tuning = gemm_tuning_named(e);
+      if (g_bench_opts.tuning < 0) {
+        std::fprintf(stderr, "FLYX_BENCH_TUNING: no tuning table named \"%s\" (%s)\n", e, gemm_tuning_names().c_str());
+        return 2;
+      }
+    }
     // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 says otherwise.
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
@@ -2811,11 +2975,12 @@ int main(int argc, char** argv) {
   else if (what == "stream") bench_stream();
   else if (what == "graphs") bench_graphs(argc, argv);
   else if (what == "mt") bench_mt(argc, argv);
+  else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
                 "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa\n");
+                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

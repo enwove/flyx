@@ -1034,6 +1034,29 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
+bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+    cudaGetLastError();
+    return *why = "cannot query device 0", false;
+  }
+  const int dev_cc = prop.major * 10 + prop.minor, code_cc = compiled_arch();
+  if (r->tuning_defaults) {
+    r->kernels.tuning = -1;
+  } else if (!r->tuning_table.empty()) {
+    r->kernels.tuning = gemm_tuning_named(r->tuning_table.c_str());
+    if (r->kernels.tuning < 0)
+      return *why = "options: no tuning table named \"" + r->tuning_table + "\" (" + gemm_tuning_names() + ")", false;
+    if (!gemm_tuning_compiled_for(r->kernels.tuning, code_cc))
+      return *why = "options: tuning table \"" + r->tuning_table + "\" is not compiled for loaded sm_" +
+                    std::to_string(code_cc) + " code in this release build",
+             false;
+  } else {
+    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, arch_cc);
+  }
+  return true;
+}
+
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
@@ -1049,26 +1072,11 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
   // free for the sequences' wider round buffers.
   if (m->opt.wide != 1) {
-    bool nvfp4 = true;
-    std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-    for (const Block& b : m->blocks)
-      if (const auto* t = std::get_if<MtpBlock>(&b)) {
-        if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-        if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-      }
-    for (size_t i = 0; i < m->blocks.size(); ++i) {
-      if (mtp_parts[i]) continue;
-      const Block& b = m->blocks[i];
-      if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-      else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-      else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-    }
     size_t free_b = 0, total_b = 0;
     const bool have_free =
         free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
     const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
-    if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+    if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
   // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
@@ -1171,18 +1179,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // The GPU's own table, else its architecture's, unless the options name one or none.
     int arch_cc = 0;
-    if (resolved.tuning_defaults) {
-      resolved.kernels.tuning = -1;
-    } else if (!resolved.tuning_table.empty()) {
-      resolved.kernels.tuning = gemm_tuning_named(resolved.tuning_table.c_str());
-      if (resolved.kernels.tuning < 0)
-        return fail("options: no tuning table named \"" + resolved.tuning_table + "\" (" + gemm_tuning_names() + ")");
-      if (!gemm_tuning_compiled_for(resolved.kernels.tuning, code_cc))
-        return fail("options: tuning table \"" + resolved.tuning_table + "\" is not compiled for loaded sm_" +
-                    std::to_string(code_cc) + " code in this release build");
-    } else {
-      resolved.kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &arch_cc);
-    }
+    if (!resolve_tuning(&resolved, &err, &arch_cc)) return fail(err);
     if (resolved.prefill_layer_major != 0 && resolved.prefill_layer_major != kLayerMajorAuto &&
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
