@@ -144,6 +144,17 @@ int main() {
     plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &u);
     check(u[1].first_ms_per_token == u[2].first_ms_per_token, "unmeasured attention: the switch moves no price");
   }
+  {  // a drafter's verify rounds: eight rows a round touch more cold experts, the same split no longer passes
+    const plan::AttentionCost a = measured();
+    const std::vector<plan::LoadFitCandidate> c{at(110, 0, 8, 392, 256), at(104, 16384, 0, 16384, 1024)};
+    plan::LoadFitGuard wide = guard;
+    wide.round_rows = 8;
+    std::vector<plan::LoadFitPriced> one, eight;
+    plan::choose_load_fit(shape, link(), c, 0, 262144, guard, &one, a);
+    check(plan::choose_load_fit(shape, link(), c, 0, 262144, wide, &eight, a) == 0 && one[1].guarded &&
+              !eight[1].guarded,
+          "six experts off pass at plain decoding's rows, not at a drafter's eight");
+  }
   {  // the first turn: a fresh request's decode is guarded besides the chat's mean.  Three experts off and no hosted
      // copy, the switch where it was: the hosted scans a later turn saves pay for the cold reads, the first turn's not.
     // (The positions below the switch on the GPU in both: a row past it reads no exact position over the bus.)

@@ -2069,6 +2069,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     guard.long_weight = cost_long;
     guard.round_ms = cost_round_ms;
     guard.round_at = cost_round_at;
+    // A drafter's and prompt lookup's verify rounds: their rows (load_fit.h).
+    for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i)
+      if (plans_.drafters[i] >= 0 && plans_.widths[i] > 0)
+        guard.round_rows = std::max(guard.round_rows, std::min(FLYX_MAX_ROWS, plans_.widths[i] + 1));
+    for (int k : plans_.given_widths) guard.round_rows = std::max(guard.round_rows, std::min(FLYX_MAX_ROWS, k + 1));
     std::vector<plan::LoadFitPriced> priced;
     const int pick = plan::choose_load_fit(shape, link, cands, 0, ctx, guard, &priced, cost_attention);
     if (pick < 0) return keep;

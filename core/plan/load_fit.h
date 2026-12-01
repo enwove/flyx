@@ -63,6 +63,10 @@ struct LoadFitGuard {
   double min_gain = 0.02;  // the weighed time a candidate must save (SwitchPolicy::min_gain)
   double round_ms = 0;     // the load's measured plain round (0: the priced one alone)
   int round_at = 0;        // ... at this many positions
+  // A decode round's rows: plain decoding's 1; a drafter's or prompt lookup's verify rounds more, each touching cold
+  // experts of its own (a DSpark load at --ctx max on an RTX 5070 Ti took one expert fewer priced at one row, and its
+  // fresh requests decoded 14% slower): priced at the widest round the load runs, a token a round (the stricter).
+  int round_rows = 1;
 };
 
 struct LoadFitCandidate {

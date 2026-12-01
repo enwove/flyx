@@ -9,17 +9,19 @@ namespace flyx::plan {
 
 namespace {
 
-RequestSpan span(int reused, int prompt_end, int outputs, int rows) {
+RequestSpan span(int reused, int prompt_end, int outputs, int rows, int round_rows = 1) {
   RequestSpan s;
   s.reused = std::max(0, reused);
   s.begin = std::max(s.reused + 1, prompt_end);
   s.end = s.begin + std::max(0, outputs);
   s.chunk = std::max(1, rows);
+  s.rows = std::max(1, round_rows);
   return s;
 }
 
 // The span's decode rounds' attention (positions [begin, end), the candidate's switch).
 double attention_ms(const AttentionCost& a, const RequestSpan& s, const PlanPoint& p) {
+  // A round's rows (16 at most) read the keys once: its attention is a round's, whatever its rows.
   return a.priced() ? a.rounds(s.begin, s.end, p.strata_from) : 0.0;
 }
 
@@ -32,7 +34,7 @@ Chat price_chat(const JointShape& shape, const LinkModel& link, const PlanPoint&
   Chat c;
   int reused = 0, prompt_end = std::min(guard.chat_prompt, chat_end), turns = 0;
   while (prompt_end < chat_end || turns == 0) {
-    const RequestSpan s = span(reused, prompt_end, outputs, pt.rows);
+    const RequestSpan s = span(reused, prompt_end, outputs, pt.rows, guard.round_rows);
     const RequestCost t = request_cost(shape, pt, s, link);
     const double decode = t.decode_ms + attention_ms(attention, s, pt);
     (turns == 0 ? c.fresh_prefill : c.turns_prefill) += t.prefill_ms;
@@ -107,7 +109,7 @@ int choose_load_fit(const JointShape& shape, const LinkModel& link, const std::v
     if (!cands[size_t(i)].fits) continue;
     const PlanPoint& pt = cands[size_t(i)].point;
     LoadFitPriced& c = p[size_t(i)];
-    const RequestSpan full = span(0, full_prompt, outputs, pt.rows);
+    const RequestSpan full = span(0, full_prompt, outputs, pt.rows, guard.round_rows);
     c.full = request_cost(shape, pt, full, link);
     c.full.decode_ms += attention_ms(attention, full, pt);
     const Chat chat = price_chat(shape, link, pt, guard, outputs, chat_end, attention);
