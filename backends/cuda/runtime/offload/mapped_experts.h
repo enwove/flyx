@@ -173,7 +173,7 @@ private:
   bool record_decode(Histogram& h);
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
-  void save_profile(std::vector<ProfileLayer> taken);
+  void save_profile();
   void select_gather();
   enum class Placement { ColdPrompt, Load, BetweenRequests };
   // Load moves every page the scores ask for; the others the moves that `rows` decode rows are expected to repay
@@ -224,6 +224,7 @@ private:
   bool profiles_enabled_ = false, has_prior_ = false, warm_start_ = false, user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
+  std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   // The online take's shares (kHybridSlots bytes of mapped host memory, HybridPool::tune): freed after the pool's workers.
   struct HostShare {

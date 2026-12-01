@@ -1146,9 +1146,9 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
     ++requests_;
     return;
   }
-  // The counts this boundary takes for the profile file, merged once both locks are released: its I/O and another
-  // engine's lock on it must never hold up the sessions' submissions.
-  std::vector<ProfileLayer> taken;
+  // Whether this boundary recorded counts for the profile file, merged once both locks are released: its I/O and
+  // another engine's lock on it must never hold up the sessions' submissions.
+  bool save = false;
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
@@ -1171,7 +1171,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
           if (!profile_.empty()) changed |= record_decode(h);
         }
         fit_prompt_mixture();
-        if (changed) taken = profile_layers();
+        save = changed;
         if (verbose_)
           std::fprintf(stderr, "flyx-cuda: expert profile recording %.1f ms\n",
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -1187,7 +1187,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
           } catch (const PageMoveRefused& e) {
             move_refused(e);
           }
-          if (!profile_.empty()) taken = profile_layers();
+          save = !profile_.empty();
           if (verbose_)
             std::fprintf(stderr, "flyx-cuda: between-request expert maintenance %.1f ms\n",
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
@@ -1199,7 +1199,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
       throw;
     }
   }
-  if (!taken.empty()) save_profile(std::move(taken));
+  if (save) save_profile();
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
@@ -1208,10 +1208,17 @@ std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
   return layers;
 }
 
-// Merges the unsaved counts a request boundary took (profile_layers) into the profile file, then takes them off the
-// counts still unsaved: the file's totals plus what other boundaries recorded since are the lifetime counts.  On
-// contention or an I/O failure they stay unsaved for the next boundary.
-void ExpertAddressSpace::save_profile(std::vector<ProfileLayer> taken) {
+// Merges the unsaved counts (profile_layers) into the profile file, then takes them off the counts still unsaved: the
+// file's totals plus what other boundaries recorded since are the lifetime counts.  One merge at a time, its snapshot
+// taken inside (save_mu_): two request ends that each took the counts before either had taken them off would merge
+// them twice.  On contention or an I/O failure they stay unsaved for the next boundary.
+void ExpertAddressSpace::save_profile() {
+  std::lock_guard saving(save_mu_);
+  std::vector<ProfileLayer> taken;
+  {
+    std::lock_guard lock(mutex_);
+    taken = profile_layers();
+  }
   auto totals = taken;
   if (!merge_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &totals)) return;
   std::lock_guard lock(mutex_);
