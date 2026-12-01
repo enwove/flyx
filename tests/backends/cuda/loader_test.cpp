@@ -1549,7 +1549,7 @@ void env_aliases() {
 }
 
 void cold_planes_drop_copy() {
-  constexpr int e = 2, k = 256;
+  constexpr int layers = 3, e = 2, k = 256;
   struct Case {
     int dtype;
     size_t file_row;
@@ -1559,26 +1559,41 @@ void cold_planes_drop_copy() {
     std::vector<uint8_t> data(e * 2 * k * c.file_row);
     for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
     float scales[e] = {1.f, 2.f};
-    flyx_tensor_view gu{"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()};
-    flyx_tensor_view down{"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2};
-    flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
     flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
-    flyx_weight weights[] = {
-        {&gu, nullptr, c.scale ? &s : nullptr}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
-    if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    b.moe.hidden = b.moe.inter = k;
-    b.moe.n_experts = e;
-    b.moe.top_k = 2;
-    b.moe.router = 2;
-    b.moe.router_bias = -1;
-    b.moe.down = 1;
+    std::vector<flyx_tensor_view> views;
+    views.reserve(layers * 3);
+    for (int l = 0; l < layers; ++l) {
+      views.push_back({"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()});
+      views.push_back({"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2});
+      views.push_back({"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2});
+    }
+    std::vector<flyx_weight> weights;
+    weights.reserve(views.size());
+    for (int l = 0; l < layers; ++l) {
+      flyx_weight gu{&views[3 * l], nullptr, c.scale ? &s : nullptr};
+      flyx_weight dn{&views[3 * l + 1], nullptr, c.scale ? &s : nullptr};
+      if (c.dtype == FLYX_DT_GGML_Q8_0) gu.activations = dn.activations = FLYX_ACT_Q8;
+      weights.push_back(gu);
+      weights.push_back(dn);
+      weights.push_back({&views[3 * l + 2]});
+    }
+    std::vector<flyx_block> blocks(layers);
+    for (int l = 0; l < layers; ++l) {
+      auto& b = blocks[l];
+      b.kind = FLYX_BLOCK_MOE;
+      b.moe.hidden = b.moe.inter = k;
+      b.moe.n_experts = e;
+      b.moe.top_k = 2;
+      b.moe.gate_up = 3 * l;
+      b.moe.down = 3 * l + 1;
+      b.moe.router = 3 * l + 2;
+      b.moe.router_bias = -1;
+    }
     flyx_model_desc d{};
-    d.weights = weights;
-    d.n_weights = 3;
-    d.blocks = &b;
-    d.n_blocks = 1;
+    d.weights = weights.data();
+    d.n_weights = int(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int(blocks.size());
 
     auto run = [&](const char* opt_str, bool want_planes, bool want_pinned, bool force_bounce = false)
         -> flyx_load_estimate {
@@ -1598,19 +1613,21 @@ void cold_planes_drop_copy() {
       auto plan = plan_offload(d, m.opt);
       require(!plan.direct, "CPU path must not be direct");
       if (force_bounce) {
-        plan.fit_pinned(0);
-        require(plan.cold.bounce, "zero pinned budget switches cold archive to bounce");
+        plan.fit_pinned(plan.pinned_bytes - 1);
+        require(plan.cold.bounce, "tight pinned budget switches cold archive to bounce");
       }
       WeightLoader loader(&m, d);
-      MoeBlock f{};
-      f.hidden = f.inter = k;
-      f.n_experts = e;
-      f.top_k = 2;
-      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu, !plan.cold.bounce);
-      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down, !plan.cold.bounce);
-      loader.lin(2);
+      for (int l = 0; l < layers; ++l) {
+        MoeBlock f{};
+        f.hidden = f.inter = k;
+        f.n_experts = e;
+        f.top_k = 2;
+        f.gate_up = loader.expert_mat(3 * l, plan.hot[3 * l], plan.direct, f.cold_gu, !plan.cold.bounce);
+        f.down = loader.expert_mat(3 * l + 1, plan.hot[3 * l + 1], plan.direct, f.cold_down, !plan.cold.bounce);
+        loader.lin(3 * l + 2);
+        m.blocks.emplace_back(f);
+      }
       loader.finish();
-      m.blocks.emplace_back(f);
       if (plan.cold.pairs) {
         m.offload = std::make_unique<OffloadRuntime>();
         m.offload->init_experts(&m, plan);
@@ -1623,7 +1640,8 @@ void cold_planes_drop_copy() {
         require(m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
                 "plane-reading CPU path bounce host/pinned bytes match plan");
       }
-      for (const auto& mat : {f.cold_gu, f.cold_down}) {
+      const auto& f0 = std::get<MoeBlock>(m.blocks.front());
+      for (const auto& mat : {f0.cold_gu, f0.cold_down}) {
         require(mat->uses_planes == want_planes, "uses_planes matches expected mode");
         require(mat->data.empty() == want_planes && mat->scales.empty() == (want_planes || !c.scale),
                 "ColdMatrix::data and scales dropped iff uses_planes");
@@ -1647,7 +1665,7 @@ void cold_planes_drop_copy() {
         run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=0,expert_path_cache=0", false, true);
     const auto with_planes =
         run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, true);
-    const size_t dropped = (gu.nbytes + down.nbytes) / e + (c.scale ? 2 * sizeof(float) : 0);
+    const size_t dropped = size_t(layers) * ((views[0].nbytes + views[1].nbytes) / e + (c.scale ? 2 * sizeof(float) : 0));
     require(with_copy.offload_pageable_bytes - with_planes.offload_pageable_bytes == dropped &&
                 with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
             "expert_cpu_planes=1 drops exact ColdMatrix::data + scales from pageable estimate");
