@@ -26,7 +26,7 @@ namespace {
 // next head's writes.
 // CANVAS: a DV canvas pass's rows (CanvasKeys): row r at P->start + 1 + pos_add + r, its K/V at slot
 // canvas_s0 + pos_add + r.
-template <bool Compact, bool CANVAS, bool MROPE = false>
+template <bool Compact, bool CANVAS, bool MROPE = false, bool BIAS = false>
 __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm,
                             const float* k_norm, float norm_offset, float eps, double theta, int rot_dim, int nh,
                             int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop, float* q_out, KvRef kv,
@@ -72,7 +72,8 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     const int head = is_q ? hidx : hidx - nh;
     const float* src = qkv + size_t(r) * ld + (is_q ? q_off : k_off) + head * hd;
     const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
-    float nv = src[d] + (bias ? bias[(is_q ? q_off : k_off) + head * hd + d] : 0.f);  // the row's q or k bias
+    float nv = src[d];
+    if constexpr (BIAS) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
     if (norm_w) {
       const float v = nv, nw = norm_w[d];  // the weight loads with v, not after the sum
       const float inv = rsqrtf(block_sum(v * v) / hd + eps);
@@ -95,7 +96,8 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     } else if (slot >= 0) {  // block-uniform, like is_q
       const int cell = kv.slot_of(slot);  // a ring's slot
       const size_t at = (size_t(cell) * nkv + head) * hd + d;
-      const float vv = qkv[size_t(r) * ld + v_off + head * hd + d] + (bias ? bias[v_off + head * hd + d] : 0.f);
+      float vv = qkv[size_t(r) * ld + v_off + head * hd + d];
+      if constexpr (BIAS) vv += bias[v_off + head * hd + d];
       if (kv.fp8()) {  // e4m3 with the row's scale amax / 448
         float amax[2] = {fabsf(out), fabsf(vv)};
         block_max_n(amax);
@@ -825,7 +827,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
 // The slots [0, used) a row's kernel filled: from >= 0: the grouped kernels (attention_rows_mma for rows of `from` keys
 // or more, up to every slot; the float32 one up to kAttnCoresSplits), as their keys fill them; from < 0: the per-head
 // kernel, every one of its grid's.  The slots past are not read (they may hold an earlier round's).
-template <bool TREE>
+template <bool TREE, bool SINKS>
 __global__ void k_attention_combine(const float* part, int nh, int hd, int splits, const float* gate, int ld_gate,
                                     Out out, int ld_out, const DevParams* P, int causal, int extra, int pos_add,
                                     int from, const TreeRows* tree, const float* sinks) {
@@ -836,7 +838,7 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
   const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
   const float* pr = part + (size_t(r) * nh + h) * splits * (hd + 2);
   const float g = gate ? gate[size_t(r) * ld_gate + h * hd + d] : 0.f;  // loads with the partials
-  const float sink = sinks ? sinks[h] : -INFINITY;  // the head's sink: in the denominator, nowhere else
+  const float sink = SINKS ? sinks[h] : -INFINITY;  // the head's sink: in the denominator, nowhere else
   const int cores = min(splits, kAttnCoresSplits);
   int used = cores;
   if (from >= 0) {
@@ -857,13 +859,14 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
       for (int s = d; s < used; s += 32) M = fmaxf(M, s_m[s]);
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
-      M = fmaxf(M, sink);
+      if constexpr (SINKS) M = fmaxf(M, sink);
       if (d == 0) s_M = M;
       if (M != -INFINITY) {
         for (int s = d; s < used; s += 32) s_f[s] = s_m[s] == -INFINITY ? 0.f : __expf(s_m[s] - M);
         __syncwarp();
         if (d == 0) {
-          float ls = sink == -INFINITY ? 0.f : __expf(sink - M);
+          float ls = 0.f;
+          if constexpr (SINKS) ls = sink == -INFINITY ? 0.f : __expf(sink - M);
           for (int s = 0; s < used; ++s)
             if (s_m[s] != -INFINITY) ls += s_l[s] * s_f[s];
           s_L = ls;
@@ -880,9 +883,10 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
       }
     }
   } else {
-    float M = sink;
+    float M = SINKS ? sink : -INFINITY;
     for (int s = 0; s < used; ++s) M = fmaxf(M, pr[s * (hd + 2)]);
-    if (sink != -INFINITY) L = __expf(sink - M);
+    if constexpr (SINKS)
+      if (sink != -INFINITY) L = __expf(sink - M);
     if (M != -INFINITY)
       for (int s = 0; s < used; ++s) {
         if (pr[s * (hd + 2)] == -INFINITY) continue;  // an empty split adds zeros: not read
@@ -938,9 +942,14 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
     return rope_cs != nullptr;
   }
   auto run = [&](auto compact_tag, auto mrope_tag) {
-    k_attn_prep<decltype(compact_tag)::value, false, decltype(mrope_tag)::value><<<grid, hd, shared, st>>>(
-        qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, P, pos_sel,
-        skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base, -1, mrope, bias);
+    auto go = [&](auto bias_tag) {
+      k_attn_prep<decltype(compact_tag)::value, false, decltype(mrope_tag)::value, decltype(bias_tag)::value>
+          <<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim,
+                                     nh, nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab,
+                                     strata_base, -1, mrope, bias);
+    };
+    if (bias) go(std::true_type{});
+    else go(std::false_type{});
   };
   const bool compact = hd == 256 && kv.bits == 3 && kv.words == 24;
   if (compact && use_mrope) run(std::true_type{}, std::true_type{});
@@ -1230,12 +1239,14 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   if (sw.state && !sw.last) return;
   const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
   const int used_from = from == INT_MAX ? -1 : from;
-  if (tree)
-    k_attention_combine<true><<<dim3(nh, rows), hd, 0, st>>>(partial, nh, hd, splits, gate, ld_gate, o, ld_out, P,
-                                                             causal, extra, pos_add, used_from, tree, sinks);
-  else
-    k_attention_combine<false><<<dim3(nh, rows), hd, 0, st>>>(partial, nh, hd, splits, gate, ld_gate, o, ld_out, P,
-                                                              causal, extra, pos_add, used_from, nullptr, sinks);
+  auto combine = [&](auto tree_tag, auto sinks_tag) {
+    k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value><<<dim3(nh, rows), hd, 0, st>>>(
+        partial, nh, hd, splits, gate, ld_gate, o, ld_out, P, causal, extra, pos_add, used_from, tree, sinks);
+  };
+  if (tree && sinks) combine(std::true_type{}, std::true_type{});
+  else if (tree) combine(std::true_type{}, std::false_type{});
+  else if (sinks) combine(std::false_type{}, std::true_type{});
+  else combine(std::false_type{}, std::false_type{});
 }
 
 }  // namespace flyx::cuda
