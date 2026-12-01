@@ -391,6 +391,124 @@ void test_hc() {
     expect("hc mtp_gather", down(d_cat, cat_ref.size()), cat_ref, 1e-5);
     CK(cudaFree(d_cat));
   }
+
+  // Fused HC decode kernels: hc_down_silu_split, hc_rmsnorm, hc_scatter_rmsnorm, hc_up_mix, wide_copy, shared_expert_add(base).
+  {
+    constexpr int rank = 32;
+    const int ld_di = rank + C;
+    Vec di = randv(size_t(R) * ld_di);
+    auto* d_di = up(di);
+    auto* d_down = dev<float>(size_t(R) * rank);
+    auto* d_inj = dev<float>(size_t(R) * C);
+    hc_down_silu_split(d_di, ld_di, d_down, d_inj, R, rank, C, 0);
+    Vec down_ref(size_t(R) * rank), inj_ref(size_t(R) * C);
+    for (int r = 0; r < R; ++r) {
+      for (int i = 0; i < rank; ++i) down_ref[size_t(r) * rank + i] = ops::silu(di[size_t(r) * ld_di + i] / C);
+      for (int c = 0; c < C; ++c) inj_ref[size_t(r) * C + c] = di[size_t(r) * ld_di + rank + c];
+    }
+    expect("hc_down_silu_split down", down(d_down, down_ref.size()), down_ref, 1e-6);
+    for (double& v : inj_ref) v = double(float(v));
+    expect("hc_down_silu_split inject", down(d_inj, inj_ref.size()), inj_ref, 0);
+
+    Vec rms_w = randv(W), w_in = randv(size_t(R) * W), body = randv(size_t(R) * H), inj = randv(size_t(R) * C);
+    auto* d_rmsw = up(rms_w);
+    auto* d_win = up(w_in);
+    auto* d_rms = dev<float>(size_t(R) * W);
+    hc_rmsnorm(d_win, W, d_rmsw, float(offset), float(eps), d_rms, W, R, C, H, 0);
+    Vec rms_ref(size_t(R) * W);
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c)
+        ops::rmsnorm(&w_in[(size_t(r) * C + c) * H], &rms_w[size_t(c) * H], H, eps, offset,
+                     &rms_ref[(size_t(r) * C + c) * H]);
+    expect("hc_rmsnorm", down(d_rms, rms_ref.size()), rms_ref, 1e-5);
+
+    auto* d_wstate = up(w_in);
+    auto* d_wcopy = dev<float>(size_t(R) * W);
+    auto* d_srms = dev<float>(size_t(R) * W);
+    hc_scatter_rmsnorm(up(body), up(inj), d_wstate, d_wcopy, d_rmsw, float(offset), float(eps), d_srms, R, C, H, TL,
+                       true, true);
+    const Q8Rows got_srms_q8 = q8_rows(R, W);
+    Vec scat_ref = w_in, srms_ref(size_t(R) * W);
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) {
+        const double g = 2.0 * ops::sigmoid(inj[size_t(r) * C + c] / C);
+        for (int i = 0; i < H; ++i) scat_ref[(size_t(r) * C + c) * H + i] += g * body[size_t(r) * H + i];
+        ops::rmsnorm(&scat_ref[(size_t(r) * C + c) * H], &rms_w[size_t(c) * H], H, eps, offset,
+                     &srms_ref[(size_t(r) * C + c) * H]);
+      }
+    expect("hc_scatter_rmsnorm state", down(d_wstate, scat_ref.size()), scat_ref, 1e-6);
+    expect("hc_scatter_rmsnorm wide_copy", down(d_wcopy, scat_ref.size()), scat_ref, 1e-6);
+    expect("hc_scatter_rmsnorm norm", down(d_srms, srms_ref.size()), srms_ref, 1e-5);
+    blocks_stage(d_srms, W, W, R, TL, true);
+    const bool srms_q8_ok = got_srms_q8 == q8_rows(R, W);
+    std::printf("  %-4s %-48s\n", srms_q8_ok ? "ok" : "FAIL", "hc_scatter_rmsnorm q8 staging == blocks_stage");
+    g_fail += !srms_q8_ok;
+
+    // hc_rows scatter with wide_copy.
+    auto* d_wstate2 = up(w_in);
+    auto* d_wcopy2 = dev<float>(size_t(R) * W);
+    hc_rows(FLYX_HC_SCATTER, up(body), d_wstate2, nullptr, up(inj), nullptr, R, C, H, 0, d_wcopy2);
+    expect("hc_rows scatter wide_copy", down(d_wcopy2, scat_ref.size()), scat_ref, 1e-6);
+
+    // hc_up_mix: BF16 up-projection fused with sigmoid stream mix + Q8 and MoE Q8 staging.
+    Vec s_act = randv(size_t(R) * rank), up_w = randv(size_t(W) * rank, 0.25);
+    round_bf16(up_w);
+    auto* d_sact = up(s_act);
+    auto* d_upw = up_bf16(up_w);
+    auto* d_mix = dev<float>(size_t(R) * H);
+    MoeScratch msc{};
+    msc.stage_elems = size_t(R) * H;
+    msc.q8_a = dev<int8_t>(msc.stage_elems);
+    msc.q8_d = dev<float>(msc.stage_elems / 32);
+    msc.q8_s = dev<float>(msc.stage_elems / 16);
+    hc_up_mix(d_sact, d_upw, d_srms, d_mix, R, C, H, rank, TL, true, true, &msc, false);
+    const Q8Rows got_mix_q8 = q8_rows(R, H);
+    std::vector<int8_t> got_mq8_a(msc.stage_elems);
+    std::vector<float> got_mq8_d(msc.stage_elems / 32), got_mq8_s(msc.stage_elems / 16);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(got_mq8_a.data(), msc.q8_a, got_mq8_a.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_mq8_d.data(), msc.q8_d, got_mq8_d.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_mq8_s.data(), msc.q8_s, got_mq8_s.size() * 4, cudaMemcpyDeviceToHost));
+    Vec mix_ref(size_t(R) * H, 0.0);
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c)
+        for (int i = 0; i < H; ++i) {
+          double dot = 0.0;
+          const int row = c * H + i;
+          for (int k = 0; k < rank; ++k) dot += up_w[size_t(row) * rank + k] * s_act[size_t(r) * rank + k];
+          mix_ref[size_t(r) * H + i] += srms_ref[size_t(r) * W + row] * ops::sigmoid(dot) / C;
+        }
+    expect("hc_up_mix bf16", down(d_mix, mix_ref.size()), mix_ref, 1e-5);
+    blocks_stage(d_mix, H, H, R, TL, true);
+    const bool mix_q8_ok = got_mix_q8 == q8_rows(R, H);
+    std::printf("  %-4s %-48s\n", mix_q8_ok ? "ok" : "FAIL", "hc_up_mix q8 staging == blocks_stage");
+    g_fail += !mix_q8_ok;
+    moe_stage_q8(d_mix, H, H, R, msc, false, 0);
+    std::vector<int8_t> ref_mq8_a(msc.stage_elems);
+    std::vector<float> ref_mq8_d(msc.stage_elems / 32), ref_mq8_s(msc.stage_elems / 16);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(ref_mq8_a.data(), msc.q8_a, ref_mq8_a.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ref_mq8_d.data(), msc.q8_d, ref_mq8_d.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ref_mq8_s.data(), msc.q8_s, ref_mq8_s.size() * 4, cudaMemcpyDeviceToHost));
+    const bool mix_mq8_ok = got_mq8_a == ref_mq8_a &&
+                            std::memcmp(got_mq8_d.data(), ref_mq8_d.data(), ref_mq8_d.size() * 4) == 0 &&
+                            std::memcmp(got_mq8_s.data(), ref_mq8_s.data(), ref_mq8_s.size() * 4) == 0;
+    std::printf("  %-4s %-48s\n", mix_mq8_ok ? "ok" : "FAIL", "hc_up_mix moe_q8 staging == moe_stage_q8");
+    g_fail += !mix_mq8_ok;
+
+    // shared_expert_add with separate base and dst == input (MoE body_only zero-copy path).
+    Vec base_v = randv(size_t(R) * H), se_v = randv(size_t(R) * H);
+    auto* d_inout = up(x);
+    shared_expert_add(d_inout, d_inout, up(router), up(se_v), R, H, 0, up(base_v));
+    Vec base_ref(size_t(R) * H);
+    for (int r = 0; r < R; ++r) {
+      double g = 0.0;
+      for (int i = 0; i < H; ++i) g += x[size_t(r) * H + i] * router[i];
+      const double sg = ops::sigmoid(g);
+      for (int i = 0; i < H; ++i) base_ref[size_t(r) * H + i] = base_v[size_t(r) * H + i] + sg * se_v[size_t(r) * H + i];
+    }
+    expect("shared_expert_add in-place with base", down(d_inout, base_ref.size()), base_ref, 1e-6);
+  }
 }
 
 void test_gdn(const GdnDims d, const int rows, const double tol) {

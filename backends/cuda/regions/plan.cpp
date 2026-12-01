@@ -25,6 +25,8 @@ std::string node_name(const flyx_node& n, const Block* b) {
       if (std::holds_alternative<VitMlpBlock>(*b)) return "vit mlp";
       if (std::holds_alternative<VisionMergeBlock>(*b)) return "vision merge";
       if (std::holds_alternative<MoeBlock>(*b)) return "moe";
+      if (std::holds_alternative<HcBlock>(*b)) return "hc";
+      if (std::holds_alternative<PleBlock>(*b)) return "ple";
       return "head + choose";
     case FLYX_NODE_TAP: return "tap";
     case FLYX_NODE_DRAFT:
@@ -273,6 +275,7 @@ bool fused_rel_attn(const flyx_bmodel*, const Block& blk) {
   return r && (r->nh * r->hd) % 64 == 0;
 }
 bool fused_moe(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<MoeBlock>(blk); }
+bool fused_hc(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<HcBlock>(blk); }
 bool fused_eagle4_draft(const flyx_bmodel*, const Block& blk) {
   const auto* e = std::get_if<Eagle4Block>(&blk);
   return e && e->hidden % 64 == 0 && e->mlp.inter % 64 == 0;
@@ -297,6 +300,8 @@ const RegionImpl kOverrides[] = {
      [](const Pass& ps, const flyx_node&, const Block* b) { mlp_layer(ps, std::get<MlpBlock>(*b), true); }},
     {FLYX_NODE_RUN, "fused SiTU", 1 << 30, fused_moe,
      [](const Pass& ps, const flyx_node&, const Block* b) { moe_layer(ps, std::get<MoeBlock>(*b), true); }},
+    {FLYX_NODE_RUN, "fused hc", 1 << 30, fused_hc,
+     [](const Pass& ps, const flyx_node&, const Block* b) { hc_layer(ps, std::get<HcBlock>(*b), true); }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_mtp_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
        mtp_draft(ps.s, std::get<MtpBlock>(*b), n.arg0, ps.v.L, true);
@@ -406,12 +411,26 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
     if (!takes_pending) flush_pending_post_conv(cur, true);
-    cur.next_moe = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
-                    std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
+    const bool takes_hc_scatter =
+        nd.kind == FLYX_NODE_RUN && blk && ps.p->impl[i] != &kGeneric &&
+        std::holds_alternative<HcBlock>(*blk) &&
+        (std::get<HcBlock>(*blk).phase == FLYX_HC_MIX || std::get<HcBlock>(*blk).phase == FLYX_HC_COLLAPSE);
+    if (!takes_hc_scatter) flush_pending_hc_scatter(cur);
+    const bool takes_staged_x =
+        nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
+         std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+    if (!takes_staged_x) {
+      res_state.x_staged = false;
+      res_state.x_staged_moe_q8 = false;
+    }
+    const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] != nullptr;
+    cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
+    cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
+    cur.next_moe = (next_is_run && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
                        ? &std::get<MoeBlock>(*ps.p->block[i + 1])
                        : nullptr;
-    cur.next_attn = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
-                     std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
+    cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
@@ -432,6 +451,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   if (res_state.ple_prefetched) ple_prefetch_discard(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
   if (!prof) return;
@@ -529,7 +549,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         const auto& hb = std::get<HeadBlock>(*b);
         if (ps.sample_last) {
           head(ps, hb, true);
-          CK(cudaMemcpyAsync(s->head_h, rv.b.h, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+          const float* head_src = (!hb.norm.w && !residual16(ps)) ? (rv.b.x + size_t(ps.rows - 1) * hb.hidden) : rv.b.h;
+          CK(cudaMemcpyAsync(s->head_h, head_src, size_t(hb.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, st));
         } else {
           head_norm(hb, rv, ps.rows - 1, 1, s->head_h, residual16(ps));
         }

@@ -74,6 +74,58 @@ void separate_case(int dtype, int R, int I) {
   std::printf("  %-4s %s writes nothing past its rows\n", untouched ? "ok" : "FAIL", label.c_str());
   if (!same) ++g_fail;
   if (!untouched) ++g_fail;
+
+  // Fused single-launch separate gate+up with SwiGLU for round rows (R <= 16): bit-identical to stacked gate|up.
+  if (R <= 16) {
+    float* want_act = dev<float>(size_t(M) * I);
+    float* got_act = dev<float>(size_t(M) * I);
+    moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, 0.f, 0.f, true, want_act, I, &sc, TL);
+    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, 0.f, 0.f, true, got_act, I, &sc, TL, false, nullptr, &upm);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> wa(size_t(M) * I), ga(size_t(M) * I);
+    CK(cudaMemcpy(wa.data(), want_act, wa.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ga.data(), got_act, ga.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool same_fused = std::memcmp(wa.data(), ga.data(), wa.size() * sizeof(float)) == 0;
+    std::printf("  %-4s %s fused SwiGLU == stacked, bit for bit\n", same_fused ? "ok" : "FAIL", label.c_str());
+    if (!same_fused) ++g_fail;
+    if (I % 32 == 0) {
+      // swiglu_moe_q8 produces exact same Q8 buffer as swiglu + moe_stage_q8.
+      const size_t act_elems = size_t(M) * I;
+      MoeScratch sc_ref = sc;
+      sc_ref.stage_elems = act_elems;
+      sc_ref.q8_a = dev<int8_t>(act_elems);
+      sc_ref.q8_d = dev<float>(act_elems / 32);
+      sc_ref.q8_s = dev<float>(act_elems / 16);
+      MoeScratch sc_got = sc_ref;
+      sc_got.q8_a = dev<int8_t>(act_elems);
+      sc_got.q8_d = dev<float>(act_elems / 32);
+      sc_got.q8_s = dev<float>(act_elems / 16);
+      float* sw_out = dev<float>(act_elems);
+      swiglu(want_d, N, I, sw_out, I, M, 0);
+      moe_stage_q8(sw_out, I, I, M, sc_ref, false, 0);
+      swiglu_moe_q8(want_d, N, I, M, sc_got, false, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> qa_r(act_elems), qa_g(act_elems);
+      std::vector<float> qd_r(act_elems / 32), qd_g(act_elems / 32), qs_r(act_elems / 16), qs_g(act_elems / 16);
+      CK(cudaMemcpy(qa_r.data(), sc_ref.q8_a, act_elems, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qa_g.data(), sc_got.q8_a, act_elems, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qd_r.data(), sc_ref.q8_d, qd_r.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qd_g.data(), sc_got.q8_d, qd_g.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qs_r.data(), sc_ref.q8_s, qs_r.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qs_g.data(), sc_got.q8_s, qs_g.size() * 4, cudaMemcpyDeviceToHost));
+      const bool same_q8 = qa_r == qa_g &&
+                           std::memcmp(qd_r.data(), qd_g.data(), qd_r.size() * 4) == 0 &&
+                           std::memcmp(qs_r.data(), qs_g.data(), qs_r.size() * 4) == 0;
+      std::printf("  %-4s %s swiglu_moe_q8 == swiglu + moe_stage_q8\n", same_q8 ? "ok" : "FAIL", label.c_str());
+      if (!same_q8) ++g_fail;
+      for (void* p : std::initializer_list<void*>{sc_ref.q8_a, sc_ref.q8_d, sc_ref.q8_s, sc_got.q8_a, sc_got.q8_d,
+                                                  sc_got.q8_s, sw_out})
+        CK(cudaFree(p));
+    }
+    CK(cudaFree(want_act));
+    CK(cudaFree(got_act));
+  }
+
   for (void* p : std::initializer_list<void*>{eidx, x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                               want_d, got_d})
     CK(cudaFree(p));

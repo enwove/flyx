@@ -850,12 +850,14 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
     const float inv = rsqrtf(warp_sum(t) / d.dv + eps);
     if (y.q8) {  // 8-bit rows (dv % 32 == 0, so jn == 32): the warp's 32 values, one group
       const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + j0 + lane];
-      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, so[r][lane] * inv * gate_w * silu(z));
+      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
+      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, so[r][lane] * inv * gate_w * sz);
     } else if (lane < jn) {
       const int j = j0 + lane;
       const size_t at = size_t(r) * vd + size_t(h) * d.dv + j;
       const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + j];
-      put<true>(y, at, at, so[r][lane] * inv * gate_w * silu(z));
+      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
+      put<true>(y, at, at, so[r][lane] * inv * gate_w * sz);
     }
   }
   cluster.sync();  // the other blocks have read spart
@@ -892,7 +894,7 @@ void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win,
 namespace {
 bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S, size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
-  return !d.sigmoid_output && opt.gdn_round && sm90_or_newer() && aligned && rows >= 1 && rows <= kGdnRoundRows && d.nk > 0 && d.nv % d.nk == 0 &&
+  return opt.gdn_round && sm90_or_newer() && aligned && rows >= 1 && rows <= kGdnRoundRows && d.nk > 0 && d.nv % d.nk == 0 &&
          (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= 8 * kGdnJB && d.ck >= 1 && d.ck <= 8;
 }
 }  // namespace
