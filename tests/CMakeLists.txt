@@ -719,7 +719,10 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
+  # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
+  set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
   # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
