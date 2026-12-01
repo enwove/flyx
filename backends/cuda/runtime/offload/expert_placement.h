@@ -11,9 +11,10 @@
 namespace flyx::cuda {
 // Own the mutable planes as a projection pair. A MoeBlock's kernel-facing ExpertMat views stay read-only.
 struct ExpertResidency {
-  explicit ExpertResidency(const MoeBlock& f) : gate_up(f.cold_gu), down(f.cold_down), order(f.n_experts) {}
+  explicit ExpertResidency(const MoeBlock& f);
   std::shared_ptr<ColdMatrix> gate_up, down;
   ExpertOrder order;
+  int top_k = 0, visits = 1;  // a token's visits of the layer: a program can visit one layer's weights twice
   int* slots = nullptr;
   uint32_t* counts = nullptr;
 };

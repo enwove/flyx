@@ -34,6 +34,7 @@
 #include "core/exec/request.h"
 #include "core/grammar/grammar.h"
 #include "core/os/os.h"
+#include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
 #include "models/inkling2/inkling2.h"
@@ -1921,6 +1922,55 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     const int rc = api->set_expert_residency(e->bmodel(), -1, &cost);
     api->memory(e->bmodel(), &after);
     check(rc == 0 && cost.pages == 0 && after.weights == before.weights, "asked only: 0, no page moved");
+  }
+  {  // ABI 71: a decoded token's routes off the device at every split, as the placement ranks the experts: all of them
+     // at none resident, none at all 8, never more at more experts; reading them moves nothing
+    double routes[9] = {};
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    const int n = api->expert_cold_routes ? api->expert_cold_routes(e->bmodel(), 1, routes, 9) : 0;
+    api->memory(e->bmodel(), &after);
+    bool falls = n == 9 && routes[0] > 0 && routes[8] == 0 && after.weights == before.weights;
+    std::string text;
+    for (int k = 0; k < n; ++k) {
+      falls = falls && (k == 0 || routes[k] <= routes[k - 1] + 1e-9);
+      text += " " + std::to_string(routes[k]);
+    }
+    check(falls, "expert_cold_routes: " + std::to_string(n) + " entries," + text);
+    // A prompt pass's rows route to more of them, each counted once, fewer at more experts resident.
+    double wide[9] = {};
+    bool more = api->expert_cold_routes && api->expert_cold_routes(e->bmodel(), 256, wide, 9) == 9 && wide[8] == 0;
+    for (int k = 0; k < 9; ++k) more = more && wide[k] + 1e-9 >= routes[k] && wide[k] <= wide[0] + 1e-9;
+    check(more, "expert_cold_routes, 256 rows: at least a token's at every split, none at all 8 (" +
+                    std::to_string(wide[0]) + " at none)");
+    // ABI 71: the link's measured copy rate, once a process (a second ask the same number): 1 to 1,000 GB/s.
+    double rate = 0, again = 0;
+    check(api->host_copy_rate && api->host_copy_rate(e->bmodel(), &rate) == 0 && rate > 1e6 && rate < 1e9 &&
+              api->host_copy_rate(e->bmodel(), &again) == 0 && again == rate,
+          "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s");
+  }
+  {  // The shared prefill buffers resize at their own addresses (VMM): a wider plan widens them, and once it is gone a
+     // narrower plan's lowering gives the device its memory back (a new narrower slab beside an old one a session's
+     // pool kept took new room); no session's pool maps them here, so nothing is kept; the tokens stay the same.
+    const int rows = e->prefill_chunk(), wider = std::min(4096, rows * 4);
+    flyx_memory_info at{}, wide{}, back{};
+    api->memory(e->bmodel(), &at);
+    flyx_plan* w = nullptr;
+    const bool widened = plan::lower_prefill(api, e->bmodel(), e->model(), wider, &w) == 0;
+    api->memory(e->bmodel(), &wide);
+    if (w) api->plan_free(w);
+    flyx_plan* n = nullptr;
+    const bool narrowed = plan::lower_prefill(api, e->bmodel(), e->model(), rows, &n) == 0;
+    api->memory(e->bmodel(), &back);
+    if (n) api->plan_free(n);
+    const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
+    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
+              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+          "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
+              " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
+              " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
+              " -> " + std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
+    check(fresh_gen(*e, prompt, 12) == want, "after the buffers widened and narrowed again: full residency's tokens");
   }
   // Each plane moves by the load formula's change between the counts: every expert takes every page, four gives them
   // back, and two (where the formula keeps these small planes' paged layers at none either way) may move none.

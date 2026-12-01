@@ -2,7 +2,9 @@
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <set>
 
 namespace flyx::cuda {
@@ -87,7 +89,10 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
     for (int i : plan.placement_blocks) {
       auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(i)));
       auto [it, added] = w->placements.try_emplace(f->cold_gu.get(), *f);
-      if (!added) continue;
+      if (!added) {
+        ++it->second.visits;
+        continue;
+      }
       auto& placement = it->second;
       const size_t n = f->n_experts;
       placement.slots = m->alloc<int>(n);
@@ -207,6 +212,30 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
 void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
 }
+
+int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
+  if (mapped_) return mapped_->cold_routes(rows, out, n_out);
+  if (!cold_ || n_out <= 0 || rows <= 0) return 0;
+  // The CPU path's: each placed layer's experts in its placement's order (its scores, most first: the experts it keeps
+  // on the device at a count are the first ones), the routes past the first n that `rows` rows take, every visit of a
+  // layer counted, as ExpertAddressSpace::cold_routes counts the mapped path's.  A layer the placement does not track
+  // (expert_adapt off, no staging bank) is not counted: 0 where none is.
+  std::lock_guard lock(cold_->mutex);
+  int most = 0;
+  for (const auto& [_, p] : cold_->placements) most = std::max(most, int(p.order.scores.size()));
+  if (!most) return 0;
+  const int n = std::min(n_out, most + 1);
+  std::fill(out, out + n, 0.0);
+  for (const auto& [_, p] : cold_->placements) {
+    const std::vector<double> tail = route_tail(p.order.scores, p.top_k, rows);
+    const int e = int(tail.size()) - 1;
+    for (int experts = 0; experts < n; ++experts) out[experts] += double(p.visits) * tail[size_t(std::min(experts, e))];
+  }
+  return n;
+}
+
+ExpertResidency::ExpertResidency(const MoeBlock& f)
+    : gate_up(f.cold_gu), down(f.cold_down), order(f.n_experts), top_k(f.top_k) {}
 
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();

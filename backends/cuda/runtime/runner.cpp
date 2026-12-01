@@ -14,6 +14,7 @@
 #include "backends/common/snapshot_format.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -653,6 +654,22 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
   *out = {};
   if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
+}
+
+int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
+  if (!m || !bytes_per_ms) return fail("host_copy_rate: a null model or result");
+  *bytes_per_ms = host_copy_bytes_per_ms();
+  return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured (no device room)");
+}
+
+int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out) {
+  if (!m || !out || n_out <= 0 || rows <= 0 || !m->offload) return 0;
+  int32_t n = 0;
+  guarded([&] {
+    n = m->offload->expert_cold_routes(rows, out, n_out);
+    return 0;
+  });
+  return n;
 }
 
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample) {

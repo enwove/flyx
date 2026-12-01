@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -632,15 +633,29 @@ inline double load_clock() {
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
 // Physical VMM pieces backing the model's prefill workspace, shared with sessions' strata copy pools.
-// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab.
+// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab past its addresses.  At one range
+// of addresses reserved for wider ones (prefill_vmm_resize): handles back [0, bytes) of it; kept, the pieces after
+// them a narrowing unmapped that a pool still maps (the device keeps them while it does), mapped again first when it
+// widens; holders, the pieces each pool maps from the start (hold, unhold).
 struct VmmSlab {
-  std::vector<unsigned long long> handles;
+  std::vector<unsigned long long> handles, kept;
   size_t gran = 0, bytes = 0;
+  std::mutex mu;
+  std::multiset<size_t> holders;
+  void hold(size_t pieces);
+  void unhold(size_t pieces);
+  size_t held();  // the most pieces a pool maps
   ~VmmSlab();  // runtime/tiers.cpp
 };
 
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes);
+// reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
 void prefill_vmm_free(flyx_bmodel* m);
+// The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
+// but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
+// cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
+// pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
+bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
@@ -828,7 +843,10 @@ struct flyx_bmodel : ModelAllocations {
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
 
-  int prefill_rows = 0;  // rows of the widest prefill plan lowered: the shared prefill buffers hold them
+  // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
+  // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  int prefill_rows = 0;
+  std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
@@ -847,7 +865,8 @@ struct flyx_bmodel : ModelAllocations {
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
-  size_t prefill_va_bytes = 0;
+  size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
+  size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
   void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
   size_t prefill_zero_bytes = 0;
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
@@ -1791,6 +1810,10 @@ void run_batch(const BatchPass& bp);
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
+// The shared prefill buffers for a plan of `rows` rows about to be lowered: the widest plan alive's, `rows` or wider.
+// Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
+// beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
+// runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 // Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
 // a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
@@ -1820,6 +1843,14 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 64).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
+int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
+int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
+// loader/bind.cpp: estimate_load's companion (ABI 67).
+int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
+                             int32_t n_out);
+// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 68).
+int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
+                          flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);

@@ -40,14 +40,14 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
 // visits three times keeps more.
 constexpr uint64_t kPriorWeight = 2;  // ExpertAddressSpace's (mapped_experts.cpp)
 
-static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, const std::vector<char>& separate,
+static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
                              std::map<int, int>& partner, OffloadPlan& plan) {
   if (o.expert_profile == "0") return;
   const auto folder = expert_profile_folder(o.expert_profile);
   uint64_t print = kFingerprintSeed;
   std::map<std::pair<int, int>, const flyx_moe_block*> layers;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || separate[size_t(i)]) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || d.blocks[i].moe.separate_gate_up) continue;
     const auto& f = d.blocks[i].moe;
     if (f.gate_up == f.down || partner[f.gate_up] != f.down || partner[f.down] != f.gate_up ||
         plan.hot[f.gate_up] >= f.n_experts || !layers.try_emplace({f.gate_up, f.down}, &f).second)
@@ -62,11 +62,11 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o, 
   std::vector<std::span<const uint16_t>> priors;
   for (const auto& [weights, f] : layers) {
     profile.push_back({weights, std::vector<uint64_t>(size_t(f->n_experts))});
-    const uint64_t router =
-        fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, d.weights[f->router].t, true),
-                           f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr, true);
-    priors.push_back(default_expert_scores(router, size_t(f->n_experts)));
-    has_prior &= !priors.back().empty();
+    const bool ok_prior =
+        f->expert_prior && std::any_of(f->expert_prior, f->expert_prior + f->n_experts, [](uint16_t v) { return v != 0; });
+    priors.push_back(ok_prior ? std::span<const uint16_t>(f->expert_prior, size_t(f->n_experts))
+                              : std::span<const uint16_t>{});
+    has_prior &= ok_prior;
   }
   bool local = !folder.empty() && load_expert_profile(expert_profile_file(folder, print), print, &profile) &&
                std::any_of(profile.begin(), profile.end(), [](const ProfileLayer& l) {
@@ -250,7 +250,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   }
   if (!(o.expert_direct && expert_pages_supported()) && o.expert_cpu_profile > 0 && o.keep_expert_archive &&
       o.expert_adapt)
-    read_cpu_profile(d, o, separate, partner, plan);
+    read_cpu_profile(d, o, partner, plan);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;

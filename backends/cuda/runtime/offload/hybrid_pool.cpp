@@ -30,7 +30,8 @@ void relax() {
 }  // namespace
 
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
-  const int n = threads > 0 ? std::min(threads, 64) : pool_threads(cpu_budget(), kDefaultMaxThreads);
+  const int n =
+      threads > 0 ? std::min(threads, 64) : std::clamp(cpu_pool_threads(nullptr) - 1, 1, kDefaultMaxThreads);
   workers_.reserve(size_t(n));
   try {
     for (int i = 0; i < n; ++i) {
