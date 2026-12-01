@@ -2,6 +2,7 @@
 // CUDA kernel tests for Inkling-2 target ops (softcap, AttnRes, loop control, ShortConv,
 // relative-position-bias attention, sparse MoE) and DSpark drafter kernels against float64 refs.
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include "backends/cuda/kernels/block_layout.h"
@@ -1168,6 +1169,31 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
+      // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer): blocks_stage's
+      // bits of the generic kernel's float32 rows (d_out), with no options and with every attention option
+      if (c.hd % 32 == 0 && c.d_rel <= 64) {
+        const size_t n = size_t(c.rows) * q_dim;
+        std::vector<int8_t> q_want(n), q_got(n);
+        std::vector<float> d_want(n / 32), d_got(n / 32);
+        blocks_stage(d_out, q_dim, q_dim, c.rows, TL, true);
+        CK(cudaMemcpy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+        staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
+        for (const Launch* lq : {&TL, &Ls}) {
+          CK(cudaMemset(TL.scratch->q8, 0x55, n));
+          CK(cudaMemset(TL.scratch->q8_scale, 0xFF, n / 32 * 4));
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, *lq, 0, {}, true);
+          CK(cudaGetLastError());
+          CK(cudaMemcpy(q_got.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(d_got.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
+          const bool same = q_got == q_want &&
+                            std::memcmp(d_got.data(), d_want.data(), d_got.size() * sizeof(float)) == 0;
+          std::printf("  %-4s rel_attn flash 8-bit output rows == blocks_stage of the float32 rows (%s, %s)\n",
+                      same ? "ok" : "FAIL", c.name, lq == &TL ? "no options" : "every attention option");
+          g_fail += !same;
+        }
+      }
       cudaFree(d_os);
     }
 

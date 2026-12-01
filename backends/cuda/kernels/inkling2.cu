@@ -1604,6 +1604,53 @@ __device__ __forceinline__ float rel_bias_dot16(float4 rq0, float4 rq1, float4 r
   return __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
 }
 
+// The flash kernel's output rows in 8 bits (option attn_out_q8): blocks_stage's groups of 32 columns of a row, its
+// scale the group's largest |value| / 127 and each value rint(v / scale), here from the same float32 values the
+// float32 epilogue writes (v = o / l, times the gate's sigmoid).  A head's group G is the warp's n-tiles 4G .. 4G + 3:
+// eight values in each of the four lanes of a row, whose maximum two shuffles finish.
+template <int NT>
+__device__ __forceinline__ void rel_flash_q8_out(const Out& out, const float (&o)[NT][4], const float (&l)[2],
+                                                 int wrow0, int rows, int col0, int g, int t,
+                                                 const float* __restrict__ gate, int ld_gate) {
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    const int row = wrow0 + g + 8 * half;
+    const bool live = row < rows;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+#pragma unroll
+    for (int G = 0; G < NT / 4; ++G) {
+      float v[4][2];
+#pragma unroll
+      for (int j = 0; j < 4; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          const int d = (4 * G + j) * 8 + 2 * t + e;
+          float x = o[4 * G + j][2 * half + e] * inv;
+          if (gate && live) x *= sigm(gate[size_t(row) * ld_gate + col0 + d]);
+          v[j][e] = x;
+        }
+      float mx = fabsf(v[0][0]);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fmaxf(fabsf(v[j][0]), fabsf(v[j][1])));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float dg = mx / 127.f;
+      if (!live) continue;
+      int8_t* q = out.q8 + size_t(row) * out.q8_k + col0 + 32 * G;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int p0 = q8_of(v[j][0], dg), p1 = q8_of(v[j][1], dg);
+        *reinterpret_cast<uint16_t*>(q + 8 * j + 2 * t) =
+            uint16_t(uint8_t(int8_t(p0))) | uint16_t(uint16_t(uint8_t(int8_t(p1))) << 8);
+      }
+      if (t == 0) out.q8_d[size_t(row) * (out.q8_k / 32) + (col0 >> 5) + G] = dg;
+    }
+  }
+}
+
 template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
@@ -1944,6 +1991,12 @@ __global__ void __launch_bounds__(128 * HG)
   if (state && !last_win) {
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
+  }
+  if constexpr (HD % 32 == 0) {
+    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
+      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
+      return;
+    }
   }
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
@@ -2656,8 +2709,8 @@ template <int HD, bool FP8>
 bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                       const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent, int window, int rows,
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
-                      const RelWindow& win) {
-  if (d_rel > 64) return false;
+                      const RelWindow& win, bool q8 = false) {
+  if (d_rel > 64 || (q8 && (out || win.state || HD % 32))) return false;
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
   const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
   static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
@@ -2666,7 +2719,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const int first_win = win.state ? int(win.first) : 1;
   const int last_win = win.state ? int(win.last) : 1;
-  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, false))
+  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
     kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
@@ -2736,10 +2789,13 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   if (rows > FLYX_MAX_ROWS && !L.round_rows && opts(L).attention != kAttnSplit) {
     const bool ok = kv.fp8()
                         ? launch_rel_flash<HD, true>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                                     rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win)
+                                                     rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win,
+                                                     q8)
                         : launch_rel_flash<HD, false>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                                      rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win);
+                                                      rel_extent, window, rows, scale, P, out, ld_out, L, pos_add, win,
+                                                      q8);
     if (ok) return;
+    if (q8) throw std::invalid_argument("rel_attention: 8-bit output rows of a prompt pass need the flash kernel");
   }
   const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
   const int k_lo = win.state ? win.k_lo : 0;
@@ -3173,8 +3229,8 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add, const RelWindow& win, bool q8) {
-  if (q8 && (out || win.state || rows < 1 || rows > FLYX_MAX_ROWS))
-    throw std::invalid_argument("rel_attention: Q8 output needs 1..16 rows, null out and no prefill window state");
+  if (q8 && (out || win.state || rows < 1))
+    throw std::invalid_argument("rel_attention: Q8 output needs null out and no prefill window state");
   const float scale = 1.f / std::sqrt(float(hd));
   switch (hd) {
     case 32:

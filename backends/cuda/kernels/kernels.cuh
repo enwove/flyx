@@ -233,6 +233,9 @@ struct KernelOptions {
   bool attn_full_tiles = false;    // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_prep_warp = false;     // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool attn_out_q8 = false;        // ... its output: the flash kernel writes the output projection's 8-bit rows
+  bool proj_norm_q8 = false;       // ... its q (and global k, v) projections and their companions: the norm writes the
+                                   // 8-bit rows both GEMMs read, staged once
   bool q8_tma = false;             // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };

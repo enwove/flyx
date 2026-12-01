@@ -1503,6 +1503,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         gemm_presplit(w, cols, H, out, ld_out, R, false, L);
         gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
       }
+    } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
+               companion.q8_inputs()) {
+      // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs): the norm writes the 8-bit rows
+      // both GEMMs read (blocks_stage's work, the same bits), instead of float32 rows each GEMM staged again.
+      rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true);
+      gemm_presplit(w, cols, H, out, ld_out, R, false, L);
+      gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
+      return true;
     } else {
       rmsnorm(x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, st);
       gemm(rv.b.h, H, w, cols, H, out, ld_out, R, false, L);
@@ -1652,16 +1660,20 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
   const bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 && !ps.reads_copy(kb);
+  // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows).
+  bool q8_flash = false;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       rel_attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, q_dim);
     } else {
       const bool direct_kv = s->reads_direct(kb, R, ps.round);
+      q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
+                 a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) && ko.attention != kAttnSplit;
       if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
       rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink, nh,
                     rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,
-                    split || q8_out ? nullptr : rv.b.act, q_dim, rv.b.part, ps.round ? kRoundSplits : kPrefillSplits,
-                    L, 0, {}, q8_out);
+                    split || q8_out || q8_flash ? nullptr : rv.b.act, q_dim, rv.b.part,
+                    ps.round ? kRoundSplits : kPrefillSplits, L, 0, {}, q8_out || q8_flash);
       if (kb.vk && !direct_kv) s->stage_after(kb, st);
     }
   }
@@ -1698,7 +1710,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
-  if (split || q8_out) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
+  if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
 
   finish_residual_read();
