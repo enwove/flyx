@@ -187,15 +187,16 @@ flyx: 16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tok
 {
   "format": 1,
   "model": "Qwen3.8-27B",
-  "measured": {"flyx": "<commit>", "date": "2026-11-30", "min_ctx": 32768, "vram_others_gib": 2.5},
+  "measured": {"flyx": "<commits>", "date": "2026-11-30", "min_ctx": 32768, "vram_others_gib": 2.5,
+               "gpus": {"16": "RTX 5070 Ti"}, "timing_gpu": "RTX 5090"},
   "rams": [16, 32, 48, 64],
   "smaller": "Enwove/Qwen3.5-9B-flyx",
   "cards": [
     {"vram_gb": 16, "card_mib": 16303, "headless": false,
-     "quality":      {"file": "Qwen3.8-27B-UD-IQ3_S.flyx",   "drafter": "mtp", "tok_s": 226.0,
-                      "ctx": {"16": 54272, "32": 54272, "48": 54272, "64": 54272}},
-     "long_context": {"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", "drafter": "mtp", "tok_s": 210.0,
-                      "ctx": {"16": 201728, "32": 262144, "48": 262144, "64": 262144}}}
+     "quality":      {"file": "Qwen3.8-27B-UD-IQ3_S.flyx",   "drafter": "mtp", "tok_s": 193.2,
+                      "tok_s_card": true, "ctx": {"16": 54272, "32": 54272, "48": 54272, "64": 54272}},
+     "long_context": {"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", "drafter": "mtp", "tok_s": 185.2,
+                      "tok_s_card": true, "ctx": {"16": 201728, "32": 262144, "48": 262144, "64": 262144}}}
   ]
 }
 ```
@@ -203,11 +204,11 @@ flyx: 16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tok
 | Field | Meaning |
 |---|---|
 | `format` | `1`. Any other number is refused: a newer manifest needs a newer flyx. |
-| `model`, `measured` | What was measured, with which flyx commit, when, and how (the context asked for at least, the GPU memory other programs held). For the reader; not used to choose. |
+| `model`, `measured` | What was measured, with which flyx commits (the timing GPU's and every real card's), when, and how (the context asked for at least, the GPU memory other programs held, the GPU each card size was timed on and the timing GPU). For the reader; not used to choose. |
 | `rams` | The host RAM sizes measured, in GB (whole numbers). |
 | `smaller` | Optional: a repository of a smaller model, named when no entry suits this card (it is smaller than every card measured, has a display where only headless cards were, or loads none with its RAM). |
 | `cards[]` | One entry a card measured: `vram_gb` (its size class), `card_mib` (its whole memory as `nvidia-smi` reports `memory.total`), `headless` (no display was active on it), and up to two picks, `quality` and `long_context`. |
-| pick | `file` (a `.flyx` tier at the repository's top), `drafter` (the one it ran with), `tok_s` (its speed there), `ctx` (the context it loads, by each of `rams` as a string key; `0`: it does not load with that RAM). |
+| pick | `file` (a `.flyx` tier at the repository's top), `drafter` (the `--drafter` word it ran with), `tok_s` (its speed there; `tok_s_card` false: the timing GPU's, the card did not time it), `ctx` (the context it loads, by each of `rams` as a string key; `0`: it does not load with that RAM). `bench/tiers/` writes it (`run_tiers.sh manifest`). |
 
 The choice: of the entries whose `card_mib` is at most the GPU's memory, the largest card (`vram_gb`). A card with a display, or one whose display flyx cannot read, takes only entries measured with a display; a headless card takes the headless ones first, else those with a display. The RAM column is the largest of `rams` the machine has (a machine reporting at least 90% of it has it: the firmware and the kernel keep a few percent), else the smallest. The pick is the entry's `long_context` one, or `quality` with `--prefer quality`; where that one is missing or does not load at that RAM, the other one; where neither does, the next smaller entry. The GPU is the one the backend would run on (CUDA reads its memory and display from NVML, backend ABI 67); without NVML the runtime's total memory stands in, a little under `nvidia-smi`'s.
 

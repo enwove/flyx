@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
       const flyx::apps::TierChoice tier{prefer_quality, [gpu_mib] {
                                           return flyx::apps::Machine{gpu_mib, true, 32ull << 30};
                                         }};
-      return flyx::apps::fetch_model(name, {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, tier);
+      return flyx::apps::fetch_model(name, {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, {}, tier);
     };
     const auto file_of = [&] { return from_path(fs::path(to_path(f.model)).filename()); };
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
