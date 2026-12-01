@@ -401,9 +401,9 @@ class Engine {
   // Whether a request plan of `experts` a layer fits the device for `session` (holding its lease) beside the
   // full-context sessions the load planned: the test a plan_estimate candidate takes.
   bool plan_fits(const plan::SessionPlan& session, int experts) const;
-  // Whether a request plan of `experts` a layer is one a move was undone for, with the engine and `session` where
-  // they were then (plan_estimate passes it over).
-  bool plan_refused(const plan::SessionPlan& session, int experts) const;
+  // Whether a request plan of `to` (a split and the session's placement there) is one a move was undone for, with the
+  // engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at any other).
+  bool plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const;
   // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
   // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
   // again); *note says what was decided.
@@ -456,11 +456,12 @@ class Engine {
     int since_switch = 1 << 20;  // requests since the last switch
     uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
     int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
-    // Moves undone (plan_move): the split they went for, and where the engine and the session were then (their
-    // split and placement, the device memory free).  A plan does not choose one again while those are the same
-    // (plan_estimate): it would cost the move both ways again for nothing.
+    // Moves undone (plan_move): the split and placement they went for (the estimate's), and where the engine and the
+    // session were then (their split and placement, the device memory free).  A plan does not choose one again while
+    // those are the same (plan_estimate): it would cost the move both ways again for nothing.
     struct Refused {
-      int experts = -1, from_experts = -1, positions = 0, hosted = 0;
+      int experts = -1, to_positions = 0, to_hosted = 0;
+      int from_experts = -1, positions = 0, hosted = 0;
       uint64_t available = 0;
     };
     std::deque<Refused> refused;  // newest first, a few

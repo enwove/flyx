@@ -149,15 +149,16 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   return true;
 }
 
-bool Engine::plan_refused(const plan::SessionPlan& session, int experts) const {
+bool Engine::plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const {
   const plan::PlanPoint now = plan_point(session, dyn_.experts);
   const uint64_t available = ledger_.available();
   std::lock_guard<std::mutex> lock(plan_mu_);
   for (const DynamicPlans::Refused& r : dyn_.refused) {
     // The device's free memory within 64 MiB: a session's lease grown by a few positions is the same room.
     const uint64_t apart = r.available > available ? r.available - available : available - r.available;
-    if (r.experts == experts && r.from_experts == dyn_.experts && r.positions == now.device_positions &&
-        r.hosted == now.hosted && apart < (64ull << 20))
+    if (r.experts == to.experts && r.to_positions == to.device_positions && r.to_hosted == to.hosted &&
+        r.from_experts == dyn_.experts && r.positions == now.device_positions && r.hosted == now.hosted &&
+        apart < (64ull << 20))
       return true;
   }
   return false;
@@ -212,12 +213,15 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     plan::PlanPoint p;
     plan::SessionPlan placed;
     uint64_t room_left = 0;
-    if (n != experts && plan_refused(session, n)) {
-      if (opt_.verbose) log::info("flyx: request plan candidate %d experts: undone from here before", n);
-      return true;
-    }
     if (!plan_candidate(session, true, n, &p, &placed, &room_left)) {
       if (opt_.verbose) log::info("flyx: request plan candidate %d experts: does not fit", n);
+      return true;
+    }
+    // A move undone from here before (its split and placement: at the split it is at too, a placement whose new
+    // sequence took no snapshot of the state, say) is not chosen again.
+    const bool moves = n != experts || p.device_positions != now.device_positions || p.hosted != now.hosted;
+    if (moves && plan_refused(session, p)) {
+      if (opt_.verbose) log::info("flyx: request plan candidate %s: undone from here before", plan_text(p).c_str());
       return true;
     }
     const double ms = plan::request_cost(dyn_.shape, p, span, link).total();
@@ -522,6 +526,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     const plan::PlanPoint at = plan_point(s.plan(), moved_to);
     DynamicPlans::Refused f;
     f.experts = target.experts;
+    f.to_positions = target.device_positions;
+    f.to_hosted = target.copies_host;
     f.from_experts = moved_to;
     f.positions = at.device_positions;
     f.hosted = at.hosted;

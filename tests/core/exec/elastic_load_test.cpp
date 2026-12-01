@@ -818,6 +818,44 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(two.full_session().size.device >> 20) + " MiB, the moved one " +
               std::to_string(a.bytes().device >> 20) + " MiB; " + r.plan_note + ")");
   }
+  {  // A long request's move undone (its layout takes no snapshot of the state): not the plan plan_estimate gives from
+     // there again.  The record holds the split and the placement the move went for, checked for every candidate that
+     // moves after it is placed: a placement at the same split is another move, not refused.
+    setup();
+    Engine u;
+    if (!u.load(model, options(""), &err)) {
+      check(false, "request plans: undone: load: " + err);
+      return;
+    }
+    Session us(&u);
+    if (!us.init(&err)) {
+      check(false, "request plans: undone: session: " + err);
+      return;
+    }
+    request(us, short_prompt, 8, &r);  // a state to move
+    Engine::PlanQuery lq;
+    lq.prompt = 3500;
+    lq.expected_length = 3532;
+    Engine::PlanEstimate go = u.plan_estimate(lq, us.plan());
+    go.request_ms = 1e300;
+    const int state = int(us.resident_tokens());
+    g_refuse_snapshots = 1;
+    Engine::PlanChange uc;
+    const bool tried = u.plan_move(us, go, long_prompt, "test: no snapshot", &uc);
+    g_refuse_snapshots = 0;
+    const Engine::PlanEstimate next = u.plan_estimate(lq, us.plan());
+    const plan::PlanPoint went{go.experts, go.device_positions, go.copies_host, go.strata_from};
+    plan::PlanPoint beside = went;
+    beside.device_positions -= 256;
+    const bool chosen = next.experts == go.experts && next.device_positions == go.device_positions &&
+                        next.copies_host == go.copies_host;
+    check(go.ok && tried && uc.epoch == 0 && us.seq() && int(us.resident_tokens()) == state && state > 0 && !chosen &&
+              u.plan_refused(us.plan(), went) && !u.plan_refused(us.plan(), beside),
+          "a long request's move undone: not the estimate again (" + std::to_string(go.experts) + " experts and " +
+              std::to_string(go.device_positions) + " positions refused, " + std::to_string(next.experts) + " and " +
+              std::to_string(next.device_positions) + " now), another placement at its split not refused (" +
+              uc.why + ")");
+  }
   {  // the options that give the placement keep it
     setup();
     Engine pinned;
@@ -917,7 +955,8 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   const bool tried = e.plan_move(*again, other, prompt, "test: no snapshot", &c);
   g_refuse_snapshots = 0;
   check(tried && c.epoch == 0 && again->seq() && int(again->resident_tokens()) == state && state > 0 &&
-            e.plan_refused(again->plan(), other.experts),
+            e.plan_refused(again->plan(), {other.experts, other.device_positions, other.copies_host,
+                                           other.strata_from}),
         "a layout taking no snapshot of the state: the move undone, the state of " + std::to_string(state) +
             " tokens back where it was, the move not chosen again from there (" + c.why + ")");
   std::vector<int32_t> follow = again->tokens();  // the conversation so far, its reply among it, and a new turn
