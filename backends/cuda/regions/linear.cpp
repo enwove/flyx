@@ -48,29 +48,20 @@ void gemm_on_glu(const Lin& W, int N, int K, float* y, int ldy, int rows, bool a
   flyx::cuda::gemm_on_glu(W.w, W.q, W.s, W.rs, N, K, y, ldy, rows, accumulate, L);
 }
 
-// Control projections read exact weights and float32 inputs in rounds of any width and in prefill passes of 16 rows
-// or fewer (linear_f32), and where they have 64 outputs or fewer in passes of any length too (linear_f32_pass: its own
-// order of sums, the same at every pass length).  The tensor-core GEMM's tiles of 64 rows leave the GPU all but idle on
-// so few outputs (gpt-oss-20b's router of 32 experts at 145 rows, RTX PRO 6000: 15 us a layer against 48 on the tensor
-// cores, its routing after it 8 us against 50).  Longer passes of the others use the usual bf16 GEMM (gemm below).
-bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L) {
-  return (W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows || N <= 64);
-}
-
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L, const float* bias) {
   // the bias onto y after the GEMM (packed blocks: in their GEMMs, gemm_blocks_staged; the same adds)
   auto add_b = [&] {
     if (bias) add_bias(y, ldy, bias, rows, N, L.st);
   };
+  // Control projections read exact weights and float32 inputs in rounds of any width and in prefill passes of 16
+  // rows or fewer (linear_f32).  Longer passes use the usual bf16 GEMM below (a router's too where moe_route_pass does
+  // not take it, moe_layer), which on few outputs and many rows beats a float32 pass (Inkling-2-Mini's loop
+  // controllers, 64 x 4608, 4096 rows on an A100: 177 us staged to bf16 and on the tensor cores against 664 us on
+  // linear_f32_pass).
   if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
     log_shape(L.opt, "f32", N, K, rows);
     linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
-    return add_b();
-  }
-  if (gemm_takes_f32(W, N, rows, L)) {
-    log_shape(L.opt, "f32 pass", N, K, rows);
-    linear_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
     return add_b();
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);

@@ -684,10 +684,10 @@ void test_inkling2_loop_control() {
   test_compact_loop_control();
 }
 
-// linear_f32_pass (prefill passes of a matrix of 64 outputs or fewer) against ops::linear: gpt-oss-20b's router, a
-// sink's shape, sizes off its 8-element chunks; a row the same bits in passes of any length and start (numerics.md K:
-// its 2-, 8- and 32-row blocks and either side of where one gives way to the next), the matrix in 16 or 32 bits,
-// accumulation.
+// linear_f32_pass (prefill passes of a router moe_route_pass takes) against ops::linear: gpt-oss-20b's router, 24
+// outputs of Inkling-2's width, sizes off its 8-element chunks; a row the same bits in passes of any length and start
+// (numerics.md K: its 2-, 8- and 32-row blocks and either side of where one gives way to the next), the matrix in 16 or
+// 32 bits, accumulation.
 void test_linear_f32_pass() {
   std::printf("linear_f32_pass\n");
   struct Shape {

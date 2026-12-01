@@ -1492,14 +1492,11 @@ bool can_bf16_presplit(const Lin& w, int rows, int K, const Launch& L) {
          L.scratch && !L.scratch->af32 && L.scratch->abuf && size_t(rows) * size_t(K) <= L.scratch->abuf_cap;
 }
 
-// The controller's down half: its normed concat and the down projection into ctrl_gate [rows][rank].  The concat in
-// bf16 where gemm would stage it: not where gemm takes the projection's exact weights (gemm_takes_f32), which read
-// float32 rows.
+// The controller's down half: its normed concat and the down projection into ctrl_gate [rows][rank].
 void apply_loop_ctrl_down(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           float* ctrl_cat, float* ctrl_gate, bool fused, const Launch& L) {
   cudaStream_t st = L.st;
-  if (fused && opts(L).prefill_proj_fuse && !gemm_takes_f32(w.down, rank, rows, L) &&
-      can_bf16_presplit(w.down, rows, 2 * H, L)) {
+  if (fused && opts(L).prefill_proj_fuse && can_bf16_presplit(w.down, rows, 2 * H, L)) {
     loop_ctrl_prep_bf16(cur, msg, rows, H, L.scratch->abuf, st);
     gemm_presplit(w.down, rank, 2 * H, ctrl_gate, rank, rows, false, L);
   } else {
@@ -2843,11 +2840,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     warm_side(ps, ctrl);
     warm_side(ps, small);
   }
-  // The router's bf16 rows written by the norm where gemm would stage them: not where the router's exact weights take
-  // it, which read float32 rows (moe_route_pass: up to 128 experts, as gpt-oss's and Inkling-2's, in passes of any
-  // length; gemm_takes_f32: 64 experts or fewer).  Not a body_only block's, so its rows are rv.b.h (moe_in below).
+  // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass takes the
+  // router's exact weights, which read float32 rows (up to 128 experts, as gpt-oss's and Inkling-2's, in passes of any
+  // length).  Not a body_only block's, so its rows are rv.b.h (moe_in below).
   const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only &&
-                               !gemm_takes_f32(f.router, E, R, L) &&
                                !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
                                can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {

@@ -479,9 +479,6 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
-// Whether gemm takes the exact float32 weights of a control projection (Lin::round) for these rows (linear_f32,
-// linear_f32_pass), which read float32 rows: no producer writes bf16 rows for it.
-bool gemm_takes_f32(const Lin& W, int N, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);

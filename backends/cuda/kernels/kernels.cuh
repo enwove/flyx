@@ -2239,9 +2239,9 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
 // row has the same bits whatever rows run with it.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                 cudaStream_t st);
-// A prefill pass's float32 linear of any N (gemm's matrices of 64 outputs or fewer: sinks, dynamic taps; routers of up
-// to 128 experts): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md
-// K), not linear_f32's.
+// A prefill pass's float32 linear of any N (the routers of up to 128 experts moe_route_pass takes, and theirs with
+// fusion=0): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md K), not
+// linear_f32's.
 void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                      cudaStream_t st);
 

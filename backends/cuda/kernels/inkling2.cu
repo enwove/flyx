@@ -857,9 +857,9 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
-// S warps: one output for NR rows, warp p of them taking K's 8-element chunks p, p + S, ... (a lane every 32 S-th, in
-// order), then the S warps' trees in order (S = 1: a warp an output); vectorized 8-element chunks when K % 8 == 0 and
-// aligned (identical order for bf16/f32).
+// S warps: one output for NR rows, warp p of them taking K's runs of 32 8-element chunks p, p + S, ... (lane l: chunks
+// 32 p + l, 32 (p + S) + l, ..., in order), then the S warps' trees in order (S = 1: a warp an output); vectorized
+// 8-element chunks when K % 8 == 0 and aligned, else single values in their place (identical order for bf16/f32).
 template <int NR, int S, typename Weight>
 __global__ void __launch_bounds__(kLoopLinearBlock)
     k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
