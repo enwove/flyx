@@ -1348,6 +1348,35 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               " ms before it, " + std::to_string(int(after.switch_ms)) + " ms after (its relayout time added; " +
               pc.why + ")");
   }
+  {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
+     // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
+     // expert a layer fewer), as a plan's way back does (it warned and went on, the split recorded one the pages were
+     // not at).
+    setup();
+    uint64_t lease = 0;
+    {
+      Engine plain;
+      if (!plain.load(model, options(""), &err)) return check(false, "request plans: seed: load: " + err);
+      lease = plain.budget().weights.bytes();
+    }
+    setup();
+    g_remap_refusals = 1;
+    Engine once;
+    if (!once.load(model, options(""), &err)) return check(false, "request plans: seed refused once: load: " + err);
+    const int recorded = once.plan_facts(once.full_session()).experts;
+    check(once.plan_dynamic() && recorded == 3 && int(g_used_experts) - 1 == 3 && once.budget().weights.bytes() == lease,
+          "the seed's way back refused once: the same count again, 3 experts recorded and on the device (" +
+              std::to_string(int(g_used_experts) - 1) + ")");
+    setup();
+    g_remap_refusals = 5;
+    Engine never;
+    if (!never.load(model, options(""), &err)) return check(false, "request plans: seed refused: load: " + err);
+    check(!never.plan_dynamic() && never.plan_dynamic_off().find("did not come back") != std::string::npos &&
+              int(g_used_experts) - 1 == 2 && never.budget().weights.bytes() + g_expert_bytes == lease,
+          "the seed's way back refused every time: plans off, the lease following the device (" +
+              std::to_string(never.budget().weights.bytes() >> 20) + " MiB, " + std::to_string(lease >> 20) +
+              " at the load's split; " + never.plan_dynamic_off() + ")");
+  }
   {  // the options that give the placement keep it
     setup();
     Engine pinned;

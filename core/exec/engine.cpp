@@ -2714,33 +2714,45 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   // changes).  A page's relocation is driver work beside its copy, and a split's pages move beyond the estimates'
   // difference: at the copy rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and
   // took 1.90 s (766 pages).
-  if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
-    flyx_residency_cost down{}, up{};
-    const double t0 = os::now_ms();
-    if (api_->set_expert_residency(bm_, other, &down) == 0) {
-      const int back = api_->set_expert_residency(bm_, e, &up);
-      const double wall = os::now_ms() - t0, copies = down.ms + up.ms;
-      if (back == 0 && down.bytes + up.bytes > 0 && copies > 0) {
-        dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
-        dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
-      } else if (back != 0) {
-        log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
-                  api_->last_error() ? api_->last_error() : "refused");
-      }
-      if (opt_.verbose)
-        log::info("flyx: request plans' seed: one expert a layer and back in %.0f ms (%u pages, %.2f GB in "
-                  "%.0f ms of copies)",
-                  wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
-    }
-  }
-  // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
-  if (calib_times_.state_bytes && calib_times_.state_ms > 0)
-    dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
+  // The load's figures the residency changes are set from (plan_follow_weights), taken before the seed moves anything.
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
   dyn_.lease_at_load = budget_.weights.bytes();
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
+  if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
+    flyx_residency_cost down{}, up{};
+    const double t0 = os::now_ms();
+    const int rd = api_->set_expert_residency(bm_, other, &down);
+    // Back at the load's split, as a plan's way back is (plan_move): after a change out that landed, or one that
+    // stopped with pages moved; a refusal for a moment (a remap, WDDM) tries the same count again, three times.
+    int rb = 0;
+    if (rd == 0 || down.pages)
+      for (int tries = 0; tries < 3 && (rb = api_->set_expert_residency(bm_, e, &up)) < 0; ++tries) {
+      }
+    const double wall = os::now_ms() - t0, copies = down.ms + up.ms;
+    if (rb != 0) {
+      // The pages at no split a count names: the weights' lease, the sessions' room and the host budget follow what
+      // the device holds (a lease short of it counted device pages as free), and plans stop.
+      flyx_memory_info now{};
+      api_->memory(bm_, &now);
+      plan_follow_weights(now.weights, nullptr);
+      log::warn("flyx: the request plans' residency seed did not come back to %d experts a layer: %s", e,
+                api_->last_error() ? api_->last_error() : "refused");
+      return off("the residency seed did not come back to the load's split");
+    }
+    if (rd == 0 && down.bytes + up.bytes > 0 && copies > 0) {
+      dyn_.link.switch_bytes_per_ms = double(down.bytes + up.bytes) / copies;
+      dyn_.link.switch_fixed_ms = std::max(0.0, wall - copies) / 2;
+    }
+    if (opt_.verbose)
+      log::info("flyx: request plans' seed: one expert a layer and back in %.0f ms (%u pages, %.2f GB in "
+                "%.0f ms of copies)",
+                wall, down.pages + up.pages, (down.bytes + up.bytes) / 1e9, copies);
+  }
+  // A session's state through host memory and back: the calibration's scratch state, timed as a move takes it.
+  if (calib_times_.state_bytes && calib_times_.state_ms > 0)
+    dyn_.link.state_bytes_per_ms = 2.0 * double(calib_times_.state_bytes) / calib_times_.state_ms;
   dyn_.on = true;
   if (opt_.verbose)
     log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d (policy: %.0f%% of a request "
