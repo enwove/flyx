@@ -645,7 +645,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
     }
     const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
-    const int cap = ps.round ? m->wide_rows : ps.plan->max_rows;
+    const int cap = ps.round ? m->wide_rows : ps.p->max_rows;
     const int chunk = std::max(1, cap / C);
     for (int r0 = 0; r0 < R; r0 += chunk) {
       const int cnt = std::min(chunk, R - r0);
@@ -1696,7 +1696,6 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
-  const bool split = fused && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
   const bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 && !ps.reads_copy(kb);
@@ -1704,7 +1703,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                           rep_stride, kSlotCur, sc.channels, a.conv};
   const int swa_span = kb.swa_ring ? std::max(1, kb.ring - a.window) : R;
   const bool chunk_swa = !ps.round && kb.swa_ring && R > swa_span && !fuse_kv_sc && !use_stage && !kb.vk &&
-                         !ps.reads_copy(kb) && !split && !q8_out;
+                         !ps.reads_copy(kb) && !q8_out;
+  const bool split = !chunk_swa && fused && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   if (chunk_swa) {
     // Sub-chunk prep + attention within the SWA ring's headroom so parallel writes never overwrite live window keys;
     // keep every sub-chunk > FLYX_MAX_ROWS when R > FLYX_MAX_ROWS so launch_rel_flash stays bit-identical (Class K).
