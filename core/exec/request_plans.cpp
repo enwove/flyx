@@ -444,8 +444,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   };
   std::string residency_note;
   bool residency_ok = true;
+  int forward_rc = 0;  // the change towards the target: one stopped part way leaves the pages at no split
   if (target.experts != before_experts) {
-    const int rc = set_residency(target.experts, &cost);
+    const int rc = forward_rc = set_residency(target.experts, &cost);
     residency_ok = rc == 0 && !lease_short;
     if (rc == 0 && lease_short) {
       moved_to = target.experts;  // moved, so undone from there
@@ -523,7 +524,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       // recorded is the last one that landed; none known, plans stop.
       constexpr int kSameCountTries = 3;
       int landed = moved_to;
-      bool known = true;
+      bool known = !(forward_rc < 0 && cost.pages > 0);  // a change stopped part way: at no split a count names
       for (int e = before_experts, tries = 0; e >= 0;) {
         flyx_residency_cost back{};
         const int rc = set_residency(e, &back);

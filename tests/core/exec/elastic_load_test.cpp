@@ -136,6 +136,8 @@ int g_partial_grows = 0;
 int g_remap_refusals = 0;
 // Queries (set_expert_residency's -1) that fail with an error: the next this many.
 int g_query_errors = 0;
+// Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
+int g_shrink_refusals = 0;
 // A residency change's driver work beside its copies (which report 1 ms): it takes this much more of the wall clock.
 int g_residency_sleep_ms = 0;
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
@@ -463,6 +465,11 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
     g_err = "set_expert_residency: the driver refused a remap (the test's)";
     return -1;
   }
+  if (g_shrink_refusals > 0 && to < now) {
+    --g_shrink_refusals;
+    g_err = "set_expert_residency: no host room for the first page (the test's)";
+    return FLYX_ERR_OOM;
+  }
   if (g_partial_grows > 0 && to > now) {
     --g_partial_grows;
     const int part = now + (to - now) / 2;
@@ -618,6 +625,7 @@ void reset_hooks() {
   g_remap_refusals = 0;
   g_query_errors = 0;
   g_residency_sleep_ms = 0;
+  g_shrink_refusals = 0;
   g_pass_rows.clear();
 }
 
@@ -1224,6 +1232,38 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(moved_experts) + " experts a layer), raised by a slower move (" +
               std::to_string(int(back.switch_ms)) + " ms for " + std::to_string(std::abs(back.experts - go.experts)) +
               " after it; " + pc.why + ")");
+  }
+  {  // A grow that stops part way (pages moved), its way back down refused before a page moved (no host room): the
+     // split was the one it left, which the pages are not at; now unknown there, the next count down lands one
+    setup();
+    g_allocator_experts = 2;  // an open finding room for two at most: a grow of two can stop half way
+    Engine pw;
+    if (!pw.load(model, options(""), &err)) {
+      check(false, "request plans: partial grow: load: " + err);
+      return;
+    }
+    Session ps(&pw);
+    if (!ps.init(&err)) {
+      check(false, "request plans: partial grow: session: " + err);
+      return;
+    }
+    Engine::PlanQuery sq;
+    sq.prompt = 24;
+    sq.expected_length = 32;
+    Engine::PlanEstimate more = pw.plan_estimate(sq, ps.plan());
+    const int at = pw.plan_facts(ps.plan()).experts;
+    more.experts = at + 2;
+    more.request_ms = 1e300;
+    g_partial_grows = 1;    // the way out stops at at + 1
+    g_shrink_refusals = 1;  // the way back's first call moves nothing
+    Engine::PlanChange pc;
+    pw.plan_move(ps, more, {}, "test: a grow stopped part way", &pc);
+    g_partial_grows = g_shrink_refusals = 0;
+    const int recorded = pw.plan_facts(ps.plan()).experts;
+    check(at >= 1 && at + 2 <= 4 && ps.seq() && recorded == int(g_used_experts) - 1 && recorded != at + 1,
+          "a grow stopped part way, its way back refused: the split recorded is where the pages are (" +
+              std::to_string(recorded) + " recorded, " + std::to_string(int(g_used_experts) - 1) +
+              " on the device; " + pc.why + ")");
   }
   {  // the options that give the placement keep it
     setup();
