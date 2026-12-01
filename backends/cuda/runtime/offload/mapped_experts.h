@@ -119,6 +119,7 @@ public:
   // After the load's placement: what decode's in-place reads of host expert pages cost on this machine, timed with
   // the GEMM a round runs (a one-row gate|up visit with and without host experts), for pricing moves.
   void measure_reads(flyx_bmodel* model);
+  double read_ms_per_byte() const { return read_ms_per_byte_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }

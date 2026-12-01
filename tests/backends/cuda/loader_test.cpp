@@ -1217,6 +1217,184 @@ void graph_host_copies() {
   CK(cudaFree(device));
 }
 
+// Pre-open round-graph room (estimate_graph_room) scales with graph_prices(cc), drafter rounds, looped KV visits, and
+// batch share, populates estimate_load::graph_room_bytes without mutating session_bytes or min_runtime_bytes, and
+// graph_keep omits adaptive/tree plans from the batch-graph share (regions/batch.cpp never runs them in batches).
+void graph_room_estimate_and_keep() {
+  std::vector<flyx_block> blocks;
+  flyx_block emb{};
+  emb.kind = FLYX_BLOCK_EMBED;
+  blocks.push_back(emb);
+  for (int i = 0; i < 4; ++i) {
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    blocks.push_back(a);
+    flyx_block moe{};
+    moe.kind = FLYX_BLOCK_MOE;
+    blocks.push_back(moe);
+  }
+  flyx_block head{};
+  head.kind = FLYX_BLOCK_HEAD;
+  blocks.push_back(head);
+  flyx_state kv{};
+  kv.kind = FLYX_STATE_KV;
+  kv.layers = 4;
+  kv.n_kv = 4;
+  kv.head_dim = 64;
+
+  flyx_model_desc desc{};
+  desc.n_blocks = int32_t(blocks.size());
+  desc.blocks = blocks.data();
+  desc.n_states = 1;
+  desc.states = &kv;
+
+  BackendOptions bo;
+  bo.graphs = false;
+  require(estimate_graph_room(desc, bo, 120, false, true) == 0, "graphs=0 estimates zero graph room");
+  bo.graphs = true;
+  bo.profile = true;
+  require(estimate_graph_room(desc, bo, 120, false, true) == 0, "profile=1 estimates zero graph room");
+  bo.profile = false;
+
+  const uint64_t plain_120 = estimate_graph_room(desc, bo, 120, false, true);
+  const uint64_t plain_86 = estimate_graph_room(desc, bo, 86, false, true);
+  const uint64_t plain_nobatch = estimate_graph_room(desc, bo, 120, false, false);
+  const uint64_t plain_mapped = estimate_graph_room(desc, bo, 120, true, true);
+  require(plain_120 > 0 && plain_86 > 2 * plain_120, "sm_86 graph room scales above 2x sm_120 via graph_prices(cc)");
+  require(plain_nobatch < plain_120, "disabling batching reduces estimated graph room");
+  require(plain_mapped > plain_120, "mapped experts add kernel/fork nodes to estimated graph room");
+
+  // Looped architecture: 2x KV visits over the same physical attention blocks increases estimated graph room.
+  kv.layers = 8;
+  const uint64_t looped_120 = estimate_graph_room(desc, bo, 120, false, true);
+  require(looped_120 > plain_120, "looped KV visits scale estimated graph room");
+  kv.layers = 4;
+
+  // Adding a DSpark drafter increases estimated graph room materially over plain decoding.
+  flyx_block ds{};
+  ds.kind = FLYX_BLOCK_DSPARK;
+  ds.dspark.layers = 4;
+  ds.dspark.block = 8;
+  blocks.push_back(ds);
+  desc.n_blocks = int32_t(blocks.size());
+  desc.blocks = blocks.data();
+  const uint64_t dspark_120 = estimate_graph_room(desc, bo, 120, false, true);
+  require(dspark_120 > 2 * plain_120, "DSpark planned rounds materially increase estimated graph room");
+
+  // estimate_load populates graph_room_bytes independently of session_bytes and min_runtime_bytes.
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options oo_on{}, oo_off{};
+  oo_on.max_ctx = oo_off.max_ctx = 512;
+  oo_on.options = "graphs=1";
+  oo_off.options = "graphs=0";
+  flyx_load_estimate est_on{}, est_off{};
+  flyx_model_desc min_desc{};
+  flyx_block min_blocks[2]{};
+  min_blocks[0].kind = FLYX_BLOCK_ATTN;
+  min_blocks[1].kind = FLYX_BLOCK_HEAD;
+  min_desc.n_blocks = 2;
+  min_desc.blocks = min_blocks;
+  min_desc.n_states = 1;
+  min_desc.states = &kv;
+  require(api->estimate_load(&min_desc, &oo_on, 8ull << 30, 8ull << 30, &est_on) == 0 &&
+              api->estimate_load(&min_desc, &oo_off, 8ull << 30, 8ull << 30, &est_off) == 0,
+          "estimate_load succeeds with graphs=1 and graphs=0");
+  require(est_on.graph_room_bytes > 0 && est_off.graph_room_bytes == 0,
+          "estimate_load sets graph_room_bytes when graphs are enabled and 0 when disabled");
+  require(est_on.session_bytes == est_off.session_bytes && est_on.min_runtime_bytes == est_off.min_runtime_bytes,
+          "graph_room_bytes does not mutate session_bytes or min_runtime_bytes");
+
+  // graph_keep: adaptive and tree plans contribute to room, but never inflate the batch-graph share (most).
+  BackendOptions bg;
+  bg.graphs = true;
+  flyx_bmodel m(bg);
+  m.graph_prices = graph_prices(120);
+  m.batch = std::make_unique<BatchRounds>();
+  flyx_plan regular{}, adaptive{}, tree{};
+  adaptive.checkpoints = {2, 4};
+  tree.tree = true;
+  plan_lowered(&m, &regular);
+  plan_counted(&m, &regular, size_t(1) << 20);
+  flyx_seq s;
+  s.dry = true;
+  s.m = &m;
+  const size_t base_keep = graph_keep(s);
+  const size_t one_round = (size_t(1) << 20) + kGraphHeadNodes * graph_prices(120).kernel;
+  require(base_keep == 2 * one_round, "one regular plan contributes itself plus equal batch share");
+  plan_lowered(&m, &adaptive);
+  plan_counted(&m, &adaptive, size_t(8) << 20);
+  const size_t with_adaptive = graph_keep(s);
+  const size_t ad_round = (size_t(8) << 20) + 2 * kGraphHeadNodes * graph_prices(120).kernel;
+  require(with_adaptive == base_keep + ad_round, "adaptive plan does not inflate batch-graph share");
+  plan_lowered(&m, &tree);
+  plan_counted(&m, &tree, size_t(12) << 20);
+  const size_t with_tree = graph_keep(s);
+  const size_t tree_round = (size_t(12) << 20) + kGraphHeadNodes * graph_prices(120).kernel;
+  require(with_tree == with_adaptive + tree_round, "tree plan does not inflate batch-graph share");
+  forget_graphs(&m, &tree);
+  forget_graphs(&m, &adaptive);
+  forget_graphs(&m, &regular);
+  m.batch.reset();
+}
+
+// Optional 1-bit draft head copies (make_draft_weights) honor opts->device_reserve and graph_room so tight VRAM
+// budgets (including Windows WDDM reserve and --vram-reserve) skip them cleanly without allocating or throwing.
+void draft_weights_respects_reserve() {
+  size_t free_vram = 0, total_vram = 0;
+  if (!gpu_memory(&free_vram, &total_vram) || total_vram == 0) return;
+
+  auto make_model = []() {
+    auto m = std::make_unique<flyx_bmodel>();
+    HeadBlock h{};
+    h.vocab = std::max(4096, kDraftPickFloats);
+    h.hidden = 128;
+    h.w = m->alloc<bf16>(size_t(h.vocab) * size_t(h.hidden));
+    CK(cudaMemset(h.w, 0, size_t(h.vocab) * size_t(h.hidden) * sizeof(bf16)));
+    MtpBlock mtp{};
+    mtp.head = 0;
+    m->blocks.emplace_back(h);
+    m->blocks.emplace_back(mtp);
+    m->mtp_block = 1;
+    return m;
+  };
+
+  {  // Tight device_reserve leaves no room for optional 1-bit draft head: skipped cleanly.
+    auto m = make_model();
+    const size_t before = m->bytes;
+    flyx_open_options opts{};
+    opts.device_reserve = free_vram > (1ull << 20) ? free_vram - (1ull << 20) : free_vram;
+    opts.prefill_rows = 256;
+    make_draft_weights(m.get(), &opts, 2ull << 20);
+    const auto& h = std::get<HeadBlock>(m->blocks[0]);
+    require(h.coarse.bits == nullptr && m->bytes == before,
+            "tight device_reserve skips optional 1-bit draft head without allocating");
+  }
+  {  // Tight graph_room alone also skips optional 1-bit draft head.
+    auto m = make_model();
+    const size_t before = m->bytes;
+    flyx_open_options opts{};
+    opts.device_reserve = 1ull << 20;
+    opts.prefill_rows = 64;
+    make_draft_weights(m.get(), &opts, free_vram);
+    const auto& h = std::get<HeadBlock>(m->blocks[0]);
+    require(h.coarse.bits == nullptr && m->bytes == before,
+            "tight graph_room skips optional 1-bit draft head without allocating");
+  }
+  {  // Generous room allocates optional 1-bit draft head normally.
+    auto m = make_model();
+    flyx_open_options opts{};
+    opts.device_reserve = 1ull << 20;
+    opts.prefill_rows = 64;
+    const size_t need = sign_head_bytes(std::max(4096, kDraftPickFloats), 128);
+    if (free_vram > device_reserve_floor() + need + (16ull << 20)) {
+      make_draft_weights(m.get(), &opts, 0);
+      const auto& h = std::get<HeadBlock>(m->blocks[0]);
+      require(h.coarse.bits != nullptr, "generous VRAM allocates optional 1-bit draft head");
+    }
+  }
+}
+
+
 template <class T>
 bool on_device(const T* ptr, const std::vector<T>& expected) {
   std::vector<T> actual(expected.size());
@@ -2417,6 +2595,8 @@ int main(int argc, char** argv) {
     copy_ring_auto();
     graph_room_hosted();
     graph_host_copies();
+    graph_room_estimate_and_keep();
+    draft_weights_respects_reserve();
     oom_paths();
     resource_oom_and_retry();
     memory_figures();

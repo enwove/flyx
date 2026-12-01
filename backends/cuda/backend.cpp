@@ -922,6 +922,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
   std::unique_ptr<flyx_bmodel> m;
+  int dev_cc = 0;
   {
     BackendOptions resolved;
     cudaDeviceProp prop{};
@@ -987,7 +988,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // attention with q in e4m3 came out about 50 times past the op test's tolerance (relative error up to 1.5e-3
     // against 2e-5), where H100 and B200 held it.  Without them rows_attention_q=fp8 sums the same e4m3 query
     // vector on the binary16 tensor cores (attention_rows.cu). And the loaded code must have them.
-    const int dev_cc = prop.major * 10 + prop.minor;
+    dev_cc = prop.major * 10 + prop.minor;
     const int code_cc = compiled_arch();
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // The GPU's own table, else its architecture's, unless the options name one or none.
@@ -1045,13 +1046,18 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     std::string why;
     for (const Block& b : m->blocks)
       if (!supported(m.get(), b, &why)) return fail(why);
-    make_draft_weights(m.get());
-    t[3] = load_clock();
     settle_rows(m.get(), *desc);
-    // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
-    // (device_malloc) and go without where none is.
+    // Mandatory round buffers and events before optional drafting/head copies so speed-only copies never steal VRAM
+    // from required streams, events, or batch buffers.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
+    t[3] = load_clock();
+    const bool allows_graphs = !m->offload || m->offload->allows_graphs();
+    const uint64_t graph_room =
+        allows_graphs ? estimate_graph_room(*desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(),
+                                            m->batch != nullptr)
+                      : 0;
+    make_draft_weights(m.get(), opts, graph_room);
     t[4] = load_clock();
     make_head_fp8(m.get());
     make_head_w12(m.get());
@@ -1118,7 +1124,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const auto& L = load_times;
     std::fprintf(stderr,
                  "flyx-cuda: load %.2f s: the GPU's context %.2f s; weights %.2f s (GGML blocks: %.2f GB read and laid "
-                 "out in %.2f s, waits for their copies %.2f s); drafting copies %.2f s; round buffers %.2f s; "
+                 "out in %.2f s, waits for their copies %.2f s); round buffers %.2f s; drafting copies %.2f s; "
                  "head copies %.2f s\n",
                  t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, t[3] - t[2],
                  t[4] - t[3], t[5] - t[4]);

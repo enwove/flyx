@@ -1560,6 +1560,9 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
+// Pre-open estimate of a session's round CUDA graph room from graph_prices(cc) and model blocks/drafters.
+uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
+                             bool allows_batch);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
 void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the
@@ -1568,7 +1571,7 @@ void forget_f32_copies();
 void make_dv_tables(flyx_bmodel* m, int i);
 
 // loader/weights.cpp
-void make_draft_weights(flyx_bmodel* m);
+void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts = nullptr, uint64_t graph_room = 0);
 void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head

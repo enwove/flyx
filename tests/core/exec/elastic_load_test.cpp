@@ -208,6 +208,10 @@ uint64_t g_unestimated_fixed_bytes = 0;
 uint64_t g_est_session_capped_delta = 0;
 // Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
 int32_t g_max_prefill_rows = 0;
+// Optional pre-open round-graph room reported by hook_estimate_load (ABI 67) and open options observed in hook_open.
+uint64_t g_est_graph_room = 0;
+uint64_t g_seen_device_reserve = 0;
+int32_t g_seen_prefill_rows = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -299,6 +303,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->gather_row_bytes = g_est_gather_row;
     out->prefill_row_bytes = g_ws_per_row;
   }
+  out->graph_room_bytes = g_est_graph_room;
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   return 0;
 }
@@ -314,6 +319,8 @@ int refused() {
 int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   ++g_open_calls;
   g_prefill_rows = 0;
+  g_seen_device_reserve = opts ? opts->device_reserve : 0;
+  g_seen_prefill_rows = opts ? opts->prefill_rows : 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
@@ -784,6 +791,9 @@ void reset_hooks() {
   g_unestimated_fixed_bytes = 0;
   g_est_session_capped_delta = 0;
   g_max_prefill_rows = 0;
+  g_est_graph_room = 0;
+  g_seen_device_reserve = 0;
+  g_seen_prefill_rows = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -2950,6 +2960,71 @@ void test_host_keep_engine_path(const std::string& model) {
     check(e4.host_room() == expected_room,
           "8 GiB tight-host Engine::load() computes exact host_room (" + std::to_string(e4.host_room() >> 20) +
               " MiB == " + std::to_string(expected_room >> 20) + " MiB)");
+  }
+}
+
+void test_graph_room_and_open_options(const std::string& model) {
+  auto setup = [](uint64_t graph_room) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;  // 256 rows = 32 MiB
+    g_est_runtime = true;
+    g_est_graph_room = graph_room;
+    // All 8 experts + session + 256-row prefill + 64 MiB slack fit without graph_room,
+    // while graph_room = 160 MiB exceeds slack and forces 1 fewer resident expert on the first open.
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+  };
+  auto opts = []() {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  std::string err;
+  {  // Without graph_room_bytes: all 8 experts stay resident in 1 open.
+    setup(0);
+    Engine e;
+    const bool loaded = e.load(model, opts(), &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && kept == 8 && g_open_calls == 1,
+          "graph_room_bytes=0 keeps all 8 experts in one open (kept " + std::to_string(kept) + ", opens " +
+              std::to_string(g_open_calls) + "): " + err);
+  }
+  {  // With graph_room_bytes=160 MiB on primary shape_runtime() path: offloads 1 expert on open #1.
+    setup(160ull << 20);
+    Engine e;
+    const bool loaded = e.load(model, opts(), &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && kept == 7 && g_open_calls == 1,
+          "graph_room_bytes=160 MiB reduces resident experts to 7 on first open (kept " + std::to_string(kept) +
+              ", opens " + std::to_string(g_open_calls) + "): " + err);
+  }
+  {  // api_->open() receives effective device_reserve (honoring --vram-reserve) and prefill_rows (honoring --prefill-chunk).
+    setup(0);
+    g_free_vram += 1ull << 30;
+    EngineOptions eo = opts();
+    eo.vram_reserve = int64_t(1024ull << 20);
+    eo.prefill_chunk = 128;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    const uint64_t want_reserve =
+        plan::effective_device_reserve(g_total_vram, os::gpu_memory_paged(), eo.vram_reserve, g_reserve_floor);
+    check(loaded && g_seen_device_reserve == want_reserve && g_seen_prefill_rows == 128,
+          "api_->open() receives effective device_reserve (" + std::to_string(g_seen_device_reserve >> 20) +
+              " MiB vs " + std::to_string(want_reserve >> 20) + " MiB) and prefill_rows (" +
+              std::to_string(g_seen_prefill_rows) + "): " + err);
   }
 }
 
@@ -5792,6 +5867,7 @@ int main(int argc, char** argv) {
     test_qsa_fit(model, delegated);
     test_reclaim_invariants(model, delegated);
     test_host_keep_engine_path(model);
+    test_graph_room_and_open_options(model);
   }
 
   return flyx::test::finish("elastic_load_test");

@@ -339,7 +339,8 @@ size_t graph_keep(const flyx_seq& s, bool count) {
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
     room += round;
-    most = std::max(most, round);
+    // Batch rounds never run tree or adaptive conditional plans (regions/batch.cpp), so omit them from the batch share.
+    if (!plan->adaptive() && !plan->tree) most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and
   // back keeps both graphs: a batch graph of n sessions' rounds holds fewer nodes than their n rounds alone (each

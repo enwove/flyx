@@ -33,8 +33,11 @@ extern "C" {
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
  * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
  *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
- *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity). */
-#define FLYX_BACKEND_ABI_VERSION 66u
+ *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
+ * ABI 67: flyx_open_options::device_reserve and prefill_rows (0 = unset); flyx_load_estimate::graph_room_bytes
+ *         (estimated round-graph headroom from graph_prices(cc) and model blocks/drafters);
+ *         flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none). */
+#define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1095,6 +1098,11 @@ typedef struct {
   /* ABI 62: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
    * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
   uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
+  /* ABI 67: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
+   * --vram-reserve, and backend floor) and planned prefill pass width, so optional open-time allocations (such as
+   * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  0 = unset. */
+  uint64_t device_reserve;
+  int32_t prefill_rows;
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
@@ -1132,6 +1140,11 @@ typedef struct {
    * the load lowers (its verification rounds gather the cold experts their rows route to): a session whose rounds
    * reach R rows (R > 1) takes R * gather_row_bytes more.  Zero where no expert is mapped. */
   uint64_t gather_row_bytes;
+  /* ABI 67: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
+   * (graph_prices(cc)) and the model's blocks and active drafters, separate from session_bytes (which sizes only the
+   * session's own buffers) and min_runtime_bytes (which AUTO's switch keeps reading).  0 where graphs are off or not
+   * sized. */
+  uint64_t graph_room_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1163,6 +1176,9 @@ typedef struct {
   /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
    * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
   uint64_t granularity;
+  /* ABI 67: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
+   * millisecond (0 when unmeasured or no mapped experts). */
+  double mapped_read_bytes_per_ms;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

@@ -337,11 +337,33 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
 
 // Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
 // left here are the head copies drafts pick candidates from, for every drafter that reads the target's head (MTP,
-// DFlash2, DSpark).
-void make_draft_weights(flyx_bmodel* m) {
+// DFlash2, DSpark).  These copies are optional speedups: skip them when free VRAM after weights would fall below the
+// caller's effective reserve (WDDM/Windows reserve, --vram-reserve, backend floor) plus prefill buffers and round
+// graphs, so they never crowd out the session or trigger a trim + re-timing pass.
+void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts, uint64_t graph_room) {
   if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact ||
       (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
     return;
+
+  const int pf_rows = (opts && opts->prefill_rows > 0) ? opts->prefill_rows : 256;
+  const uint64_t pf_need = prefill_rows_bytes(m, pf_rows);
+  auto has_headroom = [&](uint64_t need_bytes, const char* what) -> bool {
+    size_t free_vram = 0, total_vram = 0;
+    if (!gpu_memory(&free_vram, &total_vram) || total_vram == 0) return true;
+    const uint64_t reserve = std::max<uint64_t>(
+        device_reserve_floor(), (opts && opts->device_reserve > 0)
+                                    ? opts->device_reserve
+                                    : std::max<uint64_t>(384ull << 20, uint64_t(total_vram) / 40));
+    const uint64_t keep = size_add(size_add(reserve, pf_need), graph_room);
+    if (free_vram > keep && free_vram - keep >= need_bytes) return true;
+    if (m->verbose)
+      std::fprintf(stderr,
+                   "flyx-cuda: skipping optional %s (%.1f MiB): %.0f MiB free, keeping %.0f MiB for reserve, "
+                   "%d-row prefill, and round graphs\n",
+                   what, double(need_bytes) / 1048576.0, double(free_vram) / 1048576.0, double(keep) / 1048576.0,
+                   pf_rows);
+    return false;
+  };
 
   std::vector<int> head_ids;
   auto add_head = [&](int hid) {
@@ -356,10 +378,24 @@ void make_draft_weights(flyx_bmodel* m) {
     const bool want_sign =
         !m->opt.full_draft_head && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats && (h.wb.data || h.hidden <= 4096);
     if (want_sign && (h.wb.data || h.w)) {
+      uint64_t need = sign_head_bytes(h.vocab, h.hidden);
+      // When DSpark is the sole user of this head, both the target and Markov 1-bit copies must fit together.
+      if (m->dspark_block >= 0) {
+        const auto& d = block<DSparkBlock>(m, m->dspark_block);
+        const bool other_uses_h =
+            (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == hid) ||
+            (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == hid);
+        if (d.head == hid && !other_uses_h && (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab &&
+            d.markov_rank % 128 == 0)
+          need = size_add(need, sign_head_bytes(h.vocab, d.markov_rank));
+      }
+      if (!has_headroom(need, "1-bit draft head")) continue;
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "draft head");
     } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
       const size_t VH = size_t(h.vocab) * size_t(h.hidden);
+      const uint64_t need = VH / 2 + VH / 16 + size_t(h.vocab) * sizeof(float);
+      if (!has_headroom(need, "NVFP4 draft head")) continue;
       try {
         h.draft.q = m->alloc<uint8_t>(VH / 2);
         h.draft.s = m->alloc<uint8_t>(VH / 16);
@@ -384,9 +420,10 @@ void make_draft_weights(flyx_bmodel* m) {
     auto& h = block<HeadBlock>(m, d.head);
     const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
     const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
-    const bool made = h.coarse.bits && same_rows &&
-                      make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
-                                         "DSpark Markov head");
+    const bool fit_markov =
+        h.coarse.bits && same_rows && has_headroom(sign_head_bytes(h.vocab, d.markov_rank), "1-bit DSpark Markov head");
+    const bool made = fit_markov && make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank,
+                                                       &d.markov_coarse, "DSpark Markov head");
     const bool other_uses_h =
         (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
         (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);

@@ -1365,6 +1365,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.vision_device = to_abi_vision_device(vdev);
     oo.vision_quant = to_abi_vision_quant(vquant);
     oo.draft_weights = to_abi_draft_weights(cur_dw);
+    oo.device_reserve = device_reserve(device_.mem_total);
     return oo;
   };
 
@@ -1603,7 +1604,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   auto runtime_at = [&](const flyx_load_estimate& e, int rows) -> uint64_t {
     if (!e.session_bytes) return e.min_runtime_bytes;
-    return uint64_t(session_at(e, rows)) + session_extra + e.prefill_fixed_bytes +
+    return uint64_t(session_at(e, rows)) + std::max(session_extra, e.graph_room_bytes) + e.prefill_fixed_bytes +
            uint64_t(std::max(rows, 0)) * e.prefill_row_bytes;
   };
   // The cache record value to persist for the current room_key, if any.  A refit or context trade keeps the largest
@@ -2266,9 +2267,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 const int min_rows = (opt_.prefill_chunk > 0 || (drafter_named && probe != Probe::plain))
                                          ? fit_rows(*e_min_full, free_vram)
                                          : std::min(kElasticMinPrefill, max_auto_prefill_rows());
-                const uint64_t cached_slack = extra_measured ? 0 : session_extra;
+                const uint64_t cached_slack =
+                    (!extra_measured && session_extra > e_min_full->graph_room_bytes)
+                        ? session_extra - e_min_full->graph_room_bytes
+                        : 0;
                 auto format_fast_fail = [&](bool host_reason) {
-                  const uint64_t sess_need = uint64_t(session_at(*e_min_full, min_rows)) + session_extra;
+                  const uint64_t sess_need =
+                      uint64_t(session_at(*e_min_full, min_rows)) + std::max(session_extra, e_min_full->graph_room_bytes);
                   const uint64_t prefill_min =
                       e_min_full->prefill_fixed_bytes + uint64_t(min_rows) * e_min_full->prefill_row_bytes;
                   const uint64_t after_weights =
@@ -2564,7 +2569,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // non-offloading servers keep their original default full_context_sessions.
     bool wide_prefill = false;
     bool fully_resident = false;
-    uint64_t open_pinned = 0, open_pageable = 0;
+    uint64_t open_pinned = 0, open_pageable = 0, open_est_weights = 0;
     {
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
@@ -2572,6 +2577,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (query_estimate(free, total, &est)) {
         open_pinned = est.offload_pinned_bytes;
         open_pageable = est.offload_pageable_bytes;
+        open_est_weights = est.weights_bytes;
         if (!opt_.prefill_chunk && (!prefill_cap_ || retry_wide_rows > prefill_cap_) && probe != Probe::plain) {
           const bool mapped = resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                               est.offload_pinned_bytes && !est.cpu_experts;
@@ -2596,6 +2602,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
+    oo.device_reserve = device_reserve(attempt_total);
+    int open_rows = opt_.prefill_chunk > 0
+                        ? opt_.prefill_chunk
+                        : auto_prefill_rows(attempt_free - std::min(attempt_free, open_est_weights),
+                                            max_auto_prefill_rows());
+    if (prefill_cap_ > 0) open_rows = std::min(open_rows, prefill_cap_);
+    oo.prefill_rows = open_rows;
     const os::HostMemory before_open = os::host_memory();
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {

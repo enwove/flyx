@@ -1071,6 +1071,10 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
+  if (m->offload && m->offload->maps_experts()) {
+    const double r = m->offload->mapped_experts().read_ms_per_byte();
+    if (r > 0.0) out->mapped_read_bytes_per_ms = 1.0 / r;
+  }
   return 0;
 }
 

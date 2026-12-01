@@ -2750,6 +2750,16 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo);
   }
+  const bool allows_graphs = streamed.host_bytes == 0 && offload.cold.pairs == 0;
+  if (allows_graphs) {
+    cudaDeviceProp prop{};
+    int cc = 90;
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess)
+      cc = prop.major * 10 + prop.minor;
+    else
+      (void)cudaGetLastError();
+    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.mapped_expert_bytes > 0, allows_graphs);
+  }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
@@ -2757,6 +2767,155 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 } catch (const std::exception& error) {
   g_error = error.what();
   return -1;
+}
+
+uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
+                             bool allows_batch) {
+  if (!bo.graphs || bo.profile) return 0;
+  const GraphPrices price = graph_prices(cc);
+  auto graph_bytes = [&](size_t kernels, size_t forks) -> uint64_t {
+    const uint64_t fork_b = forks ? kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes : 0;
+    return uint64_t(kGraphBytes) + uint64_t(kernels) * uint64_t(price.kernel) + fork_b;
+  };
+
+  // Mark drafter-owned blocks (MTP's referenced attn/mlp/hc blocks and dedicated drafter blocks) so target pass
+  // kernel counts reflect only target layers.
+  std::vector<char> is_draft(size_t(std::max(0, desc.n_blocks)), 0);
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      is_draft[size_t(i)] = 1;
+      for (int ref : {b.mtp.attn, b.mtp.mlp, b.mtp.has_hc ? b.mtp.hc_attn : -1, b.mtp.has_hc ? b.mtp.hc_ffn : -1,
+                      b.mtp.has_hc ? b.mtp.hc_head : -1})
+        if (ref >= 0 && ref < desc.n_blocks) is_draft[size_t(ref)] = 1;
+    } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
+               b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
+               b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV || b.kind == FLYX_BLOCK_DV_LAYER) {
+      is_draft[size_t(i)] = 1;
+    }
+  }
+
+  // Looped architectures (e.g. Inkling-2) reuse physical blocks across multiple KV visits: infer the loop count
+  // purely from target KV states vs target attention blocks without architecture-specific logic.
+  int target_kv_visits = 0;
+  for (int i = 0; i < desc.n_states; ++i)
+    if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft)
+      target_kv_visits += std::max(1, desc.states[i].layers);
+  int target_attn_blocks = 0;
+  size_t layer_kernels = 0, layer_forks = 0;
+  bool has_mtp = false, has_dflash = false, has_dspark = false, has_eagle4 = false, has_dv = false;
+  int dspark_layers = 0, dspark_block = 0, dflash_layers = 0, dv_layers = 0;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (is_draft[size_t(i)]) {
+      if (b.kind == FLYX_BLOCK_MTP) has_mtp = true;
+      else if (b.kind == FLYX_BLOCK_DSPARK) {
+        has_dspark = true;
+        dspark_layers = std::max(1, b.dspark.layers);
+        dspark_block = std::max(2, b.dspark.block);
+      } else if (b.kind == FLYX_BLOCK_DFLASH2) {
+        has_dflash = true;
+        dflash_layers = std::max(1, b.dflash2.layers);
+      } else if (b.kind == FLYX_BLOCK_DSPINE) {
+        has_dflash = true;
+        dflash_layers = std::max(1, b.dspine.layers);
+      } else if (b.kind == FLYX_BLOCK_EAGLE4) {
+        has_eagle4 = true;
+      } else if (b.kind == FLYX_BLOCK_DV) {
+        has_dv = true;
+        dv_layers = std::max(1, b.dv.layers);
+      }
+      continue;
+    }
+    switch (b.kind) {
+      case FLYX_BLOCK_ATTN:
+        ++target_attn_blocks;
+        layer_kernels += 12;
+        layer_forks += 2;
+        break;
+      case FLYX_BLOCK_REL_ATTN:
+        ++target_attn_blocks;
+        layer_kernels += 14;
+        layer_forks += 3;
+        break;
+      case FLYX_BLOCK_GDN:
+        layer_kernels += 8;
+        layer_forks += 1;
+        break;
+      case FLYX_BLOCK_MLP:
+        layer_kernels += 5;
+        layer_forks += 1;
+        break;
+      case FLYX_BLOCK_MOE:
+        layer_kernels += mapped_experts ? 14 : 10;
+        layer_forks += mapped_experts ? 4 : 2;
+        break;
+      case FLYX_BLOCK_HC:
+        layer_kernels += 3;
+        break;
+      case FLYX_BLOCK_PLE:
+        layer_kernels += 4;
+        break;
+      default:
+        break;
+    }
+  }
+  const int loop_factor =
+      (target_attn_blocks > 0 && target_kv_visits > target_attn_blocks) ? (target_kv_visits / target_attn_blocks) : 1;
+  // Base per-pass kernels (embed, head, sampling/accept/commit, plus kGraphHeadNodes margin as in graph_keep).
+  const size_t target_kernels = 24 + kGraphHeadNodes + layer_kernels * size_t(loop_factor);
+  const size_t target_forks = layer_forks * size_t(loop_factor);
+  const uint64_t plain_graph = graph_bytes(target_kernels, target_forks);
+
+  // Sum the round plans lowered by the engine: 1 plain plan plus drafter fixed/adaptive plans (or lookup plans when
+  // no neural drafter is active), and 1 batch-graph share of the largest fixed non-tree plan (graph_keep).
+  uint64_t keep = plain_graph;
+  uint64_t largest_fixed = plain_graph;
+  const bool has_drafter = has_mtp || has_dflash || has_dspark || has_eagle4 || has_dv;
+  if (!has_drafter) {
+    // Plain + prompt lookup fixed plans (typically 2-3 lookup widths; each reuses target pass without draft steps).
+    keep += 2 * plain_graph;
+  } else {
+    auto add_sequential = [&](int draft_layers, int max_steps, int n_fixed, int adaptive_bodies) {
+      const size_t step_k = size_t(draft_layers) * 18 + 20;
+      const size_t step_f = size_t(draft_layers) * 4 + 4;
+      const size_t avg_steps = size_t(std::max(1, (max_steps + 1) / 2));
+      const uint64_t avg_fixed = graph_bytes(target_kernels + avg_steps * step_k, target_forks + avg_steps * step_f);
+      const uint64_t max_fixed =
+          graph_bytes(target_kernels + size_t(max_steps) * step_k, target_forks + size_t(max_steps) * step_f);
+      keep += uint64_t(n_fixed) * avg_fixed;
+      largest_fixed = std::max(largest_fixed, max_fixed);
+      if (adaptive_bodies > 1) {
+        // Adaptive conditional round graph: outer draft steps plus one conditional verify body per checkpoint.
+        const uint64_t draft_outer = graph_bytes(size_t(max_steps) * step_k + size_t(adaptive_bodies) * 4,
+                                                 size_t(max_steps) * step_f);
+        keep += draft_outer + uint64_t(adaptive_bodies) * plain_graph;
+      }
+    };
+    if (has_dspark) {
+      const int max_steps = std::min(FLYX_MAX_ROWS - 1, std::max(1, dspark_block - 1));
+      const int n_fixed = std::min(max_steps, 6);
+      const int bodies = std::min(5, std::max(2, (max_steps + 1) / 2 + 1));
+      add_sequential(dspark_layers, max_steps, n_fixed, bodies);
+    }
+    if (has_mtp) add_sequential(1, 5, 4, 4);
+    if (has_eagle4) add_sequential(1, 5, 4, 4);
+    if (has_dflash) {
+      const size_t block_k = size_t(dflash_layers) * 16 + 24;
+      const size_t block_f = size_t(dflash_layers) * 3 + 4;
+      const uint64_t df_graph = graph_bytes(target_kernels + block_k, target_forks + block_f);
+      keep += 3 * df_graph;
+      largest_fixed = std::max(largest_fixed, df_graph);
+    }
+    if (has_dv) {
+      const size_t dv_k = size_t(dv_layers) * 16 + 32;
+      const uint64_t dv_graph = graph_bytes(target_kernels + dv_k, target_forks + size_t(dv_layers) * 2);
+      keep += 6 * dv_graph;
+      largest_fixed = std::max(largest_fixed, dv_graph);
+    }
+  }
+  if (allows_batch) keep += largest_fixed;
+  return keep + keep / kGraphPoolPart;
 }
 
 void make_dv_tables(flyx_bmodel* m, int i) {
