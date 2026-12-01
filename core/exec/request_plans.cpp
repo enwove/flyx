@@ -115,8 +115,12 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
   // session still maps keeps its pages; pages a move just gave back): a request then copied its tokens to a null
   // buffer, and a session made meanwhile held passes of the backend's floor.  The passes as they are now lowered
   // again, else as they were, else the load's own.
+  // Gone: the workspace under the load's own at its passes (the narrowest any plan takes; the workspace counts the
+  // multimodal staging too, so it is not 0 without the buffers).
   flyx_memory_info mi{};
-  if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace == 0) {
+  const auto at_load = workspace_at_.find(base);
+  const uint64_t least = at_load != workspace_at_.end() ? at_load->second : 1;
+  if (api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace < least) {
     bool made = false;
     for (const int again_rows : {prefill_chunk_, had, base}) {
       flyx_plan* again = nullptr;
@@ -137,7 +141,7 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
       log::warn("flyx: the workspace's lease after prefill passes of %d rows: %s", prefill_chunk_, why.c_str());
     if (mi.workspace > before) budget_.sessions_room -= std::min(budget_.sessions_room, mi.workspace - before);
     else budget_.sessions_room += before - mi.workspace;
-    if (mi.workspace) workspace_at_[prefill_chunk_] = mi.workspace;
+    if (mi.workspace >= least) workspace_at_[prefill_chunk_] = mi.workspace;
   }
   return changed;
 }
