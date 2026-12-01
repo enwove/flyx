@@ -1280,6 +1280,14 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   WeightLoader L(m, d);
   const StateMap sm = bind_states(m, d);
   m->blocks.resize(size_t(d.n_blocks));
+  // The weights the blocks keep for the model's life are carved from one arena (ModelAllocations::packing): each takes
+  // what it asks, not cudaMalloc's whole pages.  Not a streamed layer's (its planes go to host memory and are released
+  // after), nor what the load makes after bind.
+  struct Packing {
+    flyx_bmodel* m;
+    ~Packing() { m->packing = false; }
+  } packing{m};
+  m->packing = true;
 
   // Identify drafter blocks up front so Pass 1 binds all target, vision, and DV blocks first.
   // That establishes target precision and remaining GPU VRAM before Pass 2 stream-quantizes drafter weights.
@@ -1345,6 +1353,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     const flyx_block& b = d.blocks[i];
     const bool archive = streaming && streamed[size_t(i)];
     WeightLoader& layers = archive ? *streaming : L;
+    m->packing = !archive;
     switch (b.kind) {
       case FLYX_BLOCK_EMBED: {
         EmbedBlock e;
@@ -1486,6 +1495,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
       m->offload->layers()->archive(m, i);
     }
   }
+  m->packing = true;
   if (streaming) {
     streaming->finish();
     m->offload->layers()->allocate(m);
@@ -1660,6 +1670,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
       m->vec_weights[w] = L.vec(w);
   }
   m->vision_disk.flush_clean();
+  m->packing = false;
   L.finish();
   if (offload.cold.pairs) m->offload->init_experts(m, offload);
   if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);

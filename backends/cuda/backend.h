@@ -572,6 +572,21 @@ void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+// Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
+// addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
+// each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
+// pages: Qwen3.8-27B Q4_K_M at 58 of 64 layers took 0.47 GB past its 14.37 GB of weights that way (394 such
+// allocations; RTX 5070 Ti, driver 595.112.07), NVFP4 Inkling-2-Mini at 104 experts 0.16 GB, which neither the load's
+// estimate nor memory() counted.  Nothing carved is given back before the model closes: what a load releases or moves
+// later (streamed layers' planes, mapped expert pages, the head's copies kept for speed) is allocated apart.
+struct DeviceArena {
+  DevicePieces pieces;  // the range reserved; mapped so far: pieces.mapped
+  size_t used = 0;      // carved so far
+  bool off = false;     // no pieces here (no VMM, or the driver refused them): every weight allocated alone
+  // The next `bytes` of the range, mapping pieces as needed; null where the arena is off or the range is full (the
+  // caller allocates the weight alone).  Throws OutOfDeviceMemory where a piece finds no room (device_room).
+  void* carve(size_t bytes);  // runtime/tiers.cpp
+};
 // The page moves below remap expert pages at quiescence.  Where the driver refuses one of their remaps they throw
 // PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
 // puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
@@ -643,7 +658,12 @@ namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
 struct ModelAllocations {
-  std::unordered_map<void*, size_t> allocs;
+  std::unordered_map<void*, size_t> allocs;  // each its own cudaMalloc
+  // While `packing` (bind, for the weights it keeps for the model's life), alloc() carves from `arena`; the pieces
+  // carved, by address, are freed with the arena when the model closes, never alone (release refuses them).
+  bool packing = false;
+  flyx::cuda::DeviceArena arena;
+  std::unordered_map<void*, size_t> carved;
   std::vector<void*> host_allocs;
   size_t bytes = 0, host_bytes = 0, pinned_bytes = 0;
   ~ModelAllocations() {
@@ -745,6 +765,11 @@ struct flyx_bmodel : ModelAllocations {
   T* alloc(size_t n) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
     const size_t total = flyx::cuda::size_add(bytes, amount);
+    if (void* p = packing && amount ? arena.carve(amount) : nullptr) {
+      carved.emplace(p, amount);
+      bytes = total;
+      return static_cast<T*>(p);
+    }
     void* p = flyx::cuda::device_malloc(amount);
     try {
       allocs.emplace(p, amount);
@@ -792,8 +817,10 @@ struct flyx_bmodel : ModelAllocations {
     }
     return static_cast<T*>(p);
   }
-  // Gives back an allocation of n bytes made by alloc().
+  // Gives back an allocation of n bytes made by alloc() outside packing.  A weight carved from the arena stays until
+  // the model closes: giving one back alone would free nothing, so it is a caller's error.
   void release(void* p, size_t n) {
+    if (carved.count(p)) throw std::logic_error("a weight carved from the arena released alone");
     auto it = allocs.find(p);
     if (it == allocs.end() || it->second != n) throw std::logic_error("invalid model allocation release");
     CK(cudaFree(p));

@@ -264,6 +264,52 @@ void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = t
 
 }  // namespace
 
+void* DeviceArena::carve(size_t bytes) {
+  if (off || !bytes) return nullptr;
+  const Vmm& v = vmm();
+  if (!vmm_supported()) {
+    off = true;
+    return nullptr;
+  }
+  try {
+    if (!pieces.va) {
+      size_t free = 0, total = 0;
+      CK(cudaMemGetInfo(&free, &total));
+      const size_t range = round_up(total, v.gran);
+      CUdeviceptr va = 0;
+      piece_check(v.reserve(&va, range, v.gran, 0, 0), "reserving the weights' device addresses", range);
+      pieces.va = va;
+      pieces.bytes = range;
+    }
+    const size_t at = round_up(used, 256);
+    if (at > pieces.bytes || bytes > pieces.bytes - at) return nullptr;
+    CUmemAllocationProp dp{};
+    dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    CUmemAccessDesc access{};
+    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // A piece at a time (the pieces DevicePieces::release unmaps), each where device_pieces' would find room.
+    const size_t piece = piece_of(v);
+    while (pieces.mapped < at + bytes) {
+      const size_t n = std::min(piece, pieces.bytes - pieces.mapped);
+      device_room(n, floor_of(v));
+      CUmemGenericAllocationHandle h = 0;
+      piece_check(v.create(&h, n, &dp, 0), "allocating the weights' device memory", n);
+      pieces.handles.push_back(h);
+      const CUdeviceptr to = CUdeviceptr(pieces.va) + pieces.mapped;
+      piece_check(v.map(to, n, 0, h, 0), "mapping the weights' device memory", n);
+      pieces.mapped += n;
+      piece_check(v.set_access(to, n, &access, 1), "granting the device access to the weights", n);
+    }
+    used = at + bytes;
+    return reinterpret_cast<void*>(pieces.va + at);
+  } catch (const VmmUnsupported&) {
+    off = true;  // the weights carved so far stay; the rest are allocated alone
+    return nullptr;
+  }
+}
+
 void* device_pieces(size_t bytes, DevicePieces* out) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;

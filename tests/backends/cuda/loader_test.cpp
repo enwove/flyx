@@ -248,6 +248,76 @@ void pieces_and_alias() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
 }
 
+// The weights' arena (ModelAllocations::packing): while packing, alloc() carves each request from one range at 256-byte
+// steps, mapped in pieces as the carving reaches them, and counts what was asked; a carved weight is never given back
+// alone; past packing, alloc() and release() are cudaMalloc's again; a piece the room check refuses is the device's
+// shortage; the arena's memory goes back when the model closes.
+void arena_packing() {
+  constexpr size_t kMiB = 1ull << 20;
+  CK(cudaSetDevice(0));
+  remember_device(0);
+  const size_t gran = vmm_granularity(), piece = std::max(gran, kPieceBytes / gran * gran);
+  const int64_t before = held_now();
+  const bool counted = before > 0;
+  {
+    flyx_bmodel m;
+    m.packing = true;
+    const std::array<size_t, 5> asks{3 * kMiB, 300, 5 * kMiB + 1, 1, 2 * kMiB};
+    std::vector<unsigned char*> got;
+    for (size_t n : asks) got.push_back(m.alloc<unsigned char>(n));
+    if (m.arena.off) {
+      std::printf("  skip arena: the driver maps no memory\n");
+      return;
+    }
+    size_t at = 0, asked = 0;
+    for (size_t i = 0; i < asks.size(); ++i) {
+      at = (at + 255) / 256 * 256;
+      require(got[i] == reinterpret_cast<unsigned char*>(m.arena.pieces.va) + at && m.carved.count(got[i]) == 1,
+              "arena: each weight carved after the last, 256-byte aligned");
+      at += asks[i];
+      asked += asks[i];
+    }
+    require(m.allocs.empty() && m.bytes == asked && m.arena.used == at, "arena: the bytes asked, none allocated alone");
+    require(m.arena.pieces.mapped >= at && m.arena.pieces.mapped < at + piece &&
+                m.arena.pieces.handles.size() == (m.arena.pieces.mapped + piece - 1) / piece,
+            "arena: mapped in pieces as far as the carving reached");
+    for (size_t i = 0; i < asks.size(); ++i) CK(cudaMemset(got[i], int(i + 1), asks[i]));
+    for (size_t i = 0; i < asks.size(); ++i) {
+      unsigned char ends[2] = {};
+      CK(cudaMemcpy(&ends[0], got[i], 1, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(&ends[1], got[i] + asks[i] - 1, 1, cudaMemcpyDeviceToHost));
+      require(ends[0] == i + 1 && ends[1] == i + 1, "arena: each weight its own bytes");
+    }
+    bool refused = false;
+    try {
+      m.release(got[1], asks[1]);
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    require(refused && m.bytes == asked && m.carved.size() == asks.size(), "arena: a carved weight not given back alone");
+    // Past the mapped pieces, a piece the room check refuses: the device's shortage, nothing carved.
+    refuse_room = true;
+    bool short_of_room = false;
+    try {
+      m.alloc<unsigned char>(m.arena.pieces.mapped - m.arena.used + 1);
+    } catch (const OutOfDeviceMemory&) {
+      short_of_room = true;
+    }
+    refuse_room = false;
+    require(short_of_room && m.arena.used == at && m.bytes == asked, "arena: a refused piece throws, carving nothing");
+    m.packing = false;
+    void* alone = m.alloc<unsigned char>(kMiB);
+    require(m.allocs.count(alone) == 1 && !m.carved.count(alone) && m.bytes == asked + kMiB,
+            "arena: past packing, alloc is cudaMalloc's");
+    m.release(alone, kMiB);
+    require(m.allocs.empty() && m.bytes == asked, "arena: past packing, release gives back");
+    const int64_t took = held_now() - before;
+    require(!counted || (took >= int64_t(10 * kMiB) && took <= int64_t(m.arena.pieces.mapped + 4 * kMiB)),
+            "arena: what it maps");
+  }
+  require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
+}
+
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
 // relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
 // the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
@@ -1606,6 +1676,7 @@ int main(int argc, char** argv) {
     oom_paths();
     memory_figures();
     pieces_and_alias();
+    arena_packing();
     page_move_faults();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
