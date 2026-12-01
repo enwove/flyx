@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 60u
+#define FLYX_BACKEND_ABI_VERSION 61u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -410,12 +410,15 @@ typedef struct {
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
 } flyx_gdn_block;
 
-/* x += down(silu(gate(h)) * up(h)), h = norm(x). */
+/* x += down(silu(gate(h)) * up(h)), h = norm(x).  ABI 61: with body_only the input is already mixed (a body inside
+ * hyper-connections, as an attention, gated delta net or MoE block's), so h = x, norm is none (w -1) and the block
+ * writes its projection, x = down(silu(gate(x)) * up(x)), with no residual add. */
 typedef struct {
   int32_t hidden, inter;
   flyx_norm norm;
   int32_t gate, up, down;
   flyx_lora lora[3];                   /* ABI 43: on gate, up and down, as an attention block's */
+  int32_t body_only;                   /* ABI 61 */
 } flyx_mlp_block;
 
 /* logits = w(norm(x)), optional softcapping (cap * tanh(logit / cap) when softcap > 0, ABI 45),

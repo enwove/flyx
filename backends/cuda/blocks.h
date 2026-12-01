@@ -148,12 +148,13 @@ struct GdnBlock {
   int n_in() const { return gd.C() + v_width() + 2 * gd.nv; }
 };
 
-// norm -> gate | up -> silu(gate) * up -> down, added to the residual.
+// norm -> gate | up -> silu(gate) * up -> down, added to the residual; a body (ABI 61): no norm, written, not added.
 struct MlpBlock {
   int hidden = 0, inter = 0;
-  Norm norm;
+  Norm norm;                   // none for a body
   Lin w_gu, w_down;
   Adapters lora;               // its own adapters on gate, up and down
+  bool body_only = false;      // a hyper-connection's body: its input mixed already, its projection the block's output
 };
 
 // Final norm -> logits -> the token choice per row.

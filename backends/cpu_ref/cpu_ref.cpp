@@ -613,7 +613,8 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R) {
   Vec h(H), g(I), u(I), y(H);
   for (int r = 0; r < R; ++r) {
     double* xr = &x[size_t(r) * H];
-    norm(M, B.norm, xr, H, h.data());
+    if (B.body_only) std::copy_n(xr, H, h.data());  // a hyper-connection's body: its input is mixed already
+    else norm(M, B.norm, xr, H, h.data());
     lin(M, B.gate, h.data(), 1, H, I, g.data(), R);
     lin(M, B.up, h.data(), 1, H, I, u.data(), R);
     lora(M, B.lora[0], h.data(), 1, H, I, g.data());
@@ -624,7 +625,7 @@ void mlp(const RefModel* M, const flyx_mlp_block& B, double* x, int R) {
       for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
     lin(M, B.down, g.data(), 1, I, H, y.data(), R);
     lora(M, B.lora[2], g.data(), 1, I, H, y.data());
-    for (int c = 0; c < H; ++c) xr[c] = residual_add(M, R, xr[c], y[c]);
+    for (int c = 0; c < H; ++c) xr[c] = B.body_only ? y[c] : residual_add(M, R, xr[c], y[c]);
   }
 }
 
@@ -1405,7 +1406,8 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
     } else {
       const auto& F = fblk.mlp;
       const int I = F.inter;
-      norm(M, F.norm, x.data(), H, tn.data());
+      if (F.body_only) tn = x;
+      else norm(M, F.norm, x.data(), H, tn.data());
       lin(M, F.gate, tn.data(), 1, H, I, g.data(), 1);
       lin(M, F.up, tn.data(), 1, H, I, u.data(), 1);
       for (int k = 0; k < I; ++k) g[k] = silu(g[k]) * u[k];
@@ -2250,9 +2252,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (t.ring < 0 || t.ring >= desc->n_states || desc->states[t.ring].kind != FLYX_STATE_RING ||
             desc->states[t.ring].width != ha.streams * desc->hidden)
           throw std::runtime_error("HC MTP ring width must equal streams * hidden");
+        // Its MLP is a body between hyper-connections (the CUDA backend runs it without a norm), an MoE block's too.
+        const flyx_block& f = desc->blocks[t.mlp];
+        if ((f.kind == FLYX_BLOCK_MLP && !f.mlp.body_only) || (f.kind == FLYX_BLOCK_MOE && !f.moe.body_only))
+          throw std::runtime_error("an HC MTP layer's MLP or MoE block must be body_only");
       } else {
-        if (t.norm.w < 0 || t.mlp < 0 || t.mlp >= desc->n_blocks || desc->blocks[t.mlp].kind != FLYX_BLOCK_MLP)
-          throw std::runtime_error("non-HC MTP block requires an MLP block and output norm");
+        if (t.norm.w < 0 || t.mlp < 0 || t.mlp >= desc->n_blocks || desc->blocks[t.mlp].kind != FLYX_BLOCK_MLP ||
+            desc->blocks[t.mlp].mlp.body_only)
+          throw std::runtime_error("non-HC MTP block requires an MLP block (not body_only) and output norm");
       }
     }
     {
@@ -2282,9 +2289,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           ok = !b.embed.has_norm && desc->weights[b.embed.table].t &&
                desc->weights[b.embed.table].t->dtype == FLYX_DT_BF16;
         else if (b.kind == FLYX_BLOCK_GDN) ok = m->a4.count(m->w(b.gdn.out)) > 0 && !adapters(b.gdn.lora, FLYX_GDN_LINS);
-        else if (b.kind == FLYX_BLOCK_ATTN) ok = m->a4.count(m->w(b.attn.o)) > 0 && !adapters(b.attn.lora, 4);
-        else if (b.kind == FLYX_BLOCK_MLP) ok = m->a4.count(m->w(b.mlp.down)) > 0 && !adapters(b.mlp.lora, 3);
-        else if (b.kind == FLYX_BLOCK_REL_ATTN || b.kind == FLYX_BLOCK_MOE) ok = false;
+        else if (b.kind == FLYX_BLOCK_ATTN)  // a QSA indexer reads the float32 rows (CUDA's attn_layer)
+          ok = m->a4.count(m->w(b.attn.o)) > 0 && !adapters(b.attn.lora, 4) && !b.attn.has_indexer;
+        else if (b.kind == FLYX_BLOCK_MLP)
+          ok = m->a4.count(m->w(b.mlp.down)) > 0 && !adapters(b.mlp.lora, 3) && !b.mlp.body_only;
+        else if (b.kind == FLYX_BLOCK_REL_ATTN || b.kind == FLYX_BLOCK_MOE || b.kind == FLYX_BLOCK_HC ||
+                 b.kind == FLYX_BLOCK_PLE)  // hyper-connections keep their float32 wide residual
+          ok = false;
       }
       m->res16 = ok;
       if (opts && opts->verbose)

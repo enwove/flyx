@@ -88,11 +88,13 @@ bool residual16_model(flyx_bmodel* m) {
       else if (const auto* g = std::get_if<GdnBlock>(&b))
         ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
-        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora;
+        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
+             a->index_state < 0;  // a QSA indexer reads the float32 rows (attn_layer)
       else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora;
-      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b))
-        ok = false;
+        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only;
+      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
+               std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
+        ok = false;  // hyper-connections keep their wide residual and their bodies' rows in float32
     }
     m->res16 = ok ? 1 : 0;
   }
@@ -110,6 +112,14 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
+  if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
+    gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+    swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
+    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
+      round_rows_bf16(act, ld_act, I, R, L.st);  // as the generic producer below: the rows cpu_ref rounds
+    gemm(act, ld_act, f.w_down, H, I, x, H, R, false, L);
+    return;
+  }
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
     // SwiGLU in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
@@ -1020,7 +1030,14 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (a.index_state >= 0) {
     const int width = (a.index_heads + 1) * a.index_dim;
-    gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
+    // The indexer reads the input the projections read: a body's mixed rows, else the normed residual (h is free here:
+    // the producers staged theirs, and the generic one wrote these same rows there).
+    const float* index_rows = rv.b.x;
+    if (!a.body_only) {
+      rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, st);
+      index_rows = rv.b.h;
+    }
+    gemm(index_rows, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
     SparseIndex ix{a.index_dim,
                    a.index_heads,
                    a.group,

@@ -406,7 +406,9 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   MlpBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
-  f.norm = norm(L, b.norm);
+  f.body_only = b.body_only != 0;
+  expect(!f.body_only || !block_rank(b.lora, 3), "an MLP body (body_only) with adapters");
+  f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
   f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
   expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
@@ -1478,6 +1480,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         }
         expect(t.has_hc || (b.mtp.norm.w >= 0 && d.blocks[t.mlp].kind == FLYX_BLOCK_MLP),
                "non-HC MTP block requires an MLP block and output norm");
+        // mtp_draft runs an HC layer's MLP as a body (no norm) and a plain layer's with its norm and residual add.
+        if (d.blocks[t.mlp].kind == FLYX_BLOCK_MLP)
+          expect(bool(d.blocks[t.mlp].mlp.body_only) == t.has_hc,
+                 "an MTP layer's MLP is a body (body_only) exactly when the layer has hyper-connections");
+        else
+          expect(d.blocks[t.mlp].moe.body_only != 0, "an HC MTP layer's MoE block must be body_only");
         t.norm_emb = norm(L, b.mtp.norm_emb);
         t.norm_hidden = norm(L, b.mtp.norm_hidden);
         t.norm = b.mtp.norm.w >= 0 ? norm(L, b.mtp.norm) : Norm{nullptr, 0.f, float(b.mtp.norm.eps)};

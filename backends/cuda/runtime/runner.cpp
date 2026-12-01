@@ -1822,7 +1822,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  if (m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0)
+  // run_batch's row-by-row blocks have no QSA indexer, MoE or PLE: such models' rounds run one after the other.
+  if (m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+      m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
