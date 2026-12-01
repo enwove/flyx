@@ -981,7 +981,10 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   if (moved) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
-    select_gather();
+    // promote's rule: on a warm start the loader's gather (and hybrid) choice stands until real rows were served;
+    // the request plans' seed at load (one expert a layer down and back) re-chose it from the profile's scores before
+    // any row.
+    if (!warm_start_ || observed_rows_) select_gather();
   }
   out->pages = moved;
   out->bytes = uint64_t(moved) * granule_;
