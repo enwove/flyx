@@ -496,6 +496,76 @@ void test_hc() {
     std::printf("  %-4s %-48s\n", mix_mq8_ok ? "ok" : "FAIL", "hc_up_mix moe_q8 staging == moe_stage_q8");
     g_fail += !mix_mq8_ok;
 
+    // hc_up_mix_q8: Q8_0 up-projection fused with sigmoid stream mix + Q8 and MoE Q8 staging.
+    {
+      auto* d_up_pay = dev<uint8_t>(size_t(W) * rank);
+      auto* d_up_sc = dev<uint16_t>(size_t(W) * (rank / 32));
+      quantize_q8_0(d_upw, W, rank, d_up_pay, d_up_sc, 0);
+      const BlockMat up_q8{d_up_pay, d_up_sc, FLYX_DT_GGML_Q8_0, W, true};
+      auto* d_mix_q8 = dev<float>(size_t(R) * H);
+      hc_up_mix_q8(d_sact, up_q8, d_srms, d_mix_q8, R, C, H, rank, TL, true, true, &msc, false);
+      const Q8Rows got_q8_staged = q8_rows(R, H);
+      std::vector<int8_t> got_q8_ma(msc.stage_elems);
+      std::vector<float> got_q8_md(msc.stage_elems / 32), got_q8_ms(msc.stage_elems / 16);
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(got_q8_ma.data(), msc.q8_a, got_q8_ma.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_q8_md.data(), msc.q8_d, got_q8_md.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_q8_ms.data(), msc.q8_s, got_q8_ms.size() * 4, cudaMemcpyDeviceToHost));
+
+      // Gate 1: float64 reference over Q8-rounded inputs and Q8_0 quantized weights.
+      std::vector<int8_t> h_pay(size_t(W) * rank);
+      std::vector<uint16_t> h_sc(size_t(W) * (rank / 32));
+      CK(cudaMemcpy(h_pay.data(), d_up_pay, h_pay.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(h_sc.data(), d_up_sc, h_sc.size() * 2, cudaMemcpyDeviceToHost));
+      Vec act_q8(size_t(R) * rank, 0.0);
+      for (int r = 0; r < R; ++r) {
+        std::vector<int8_t> aq(rank);
+        std::vector<float> ad(rank / 32);
+        ops::round_q8(&s_act[size_t(r) * rank], rank, aq.data(), ad.data());
+        for (int k = 0; k < rank; ++k) act_q8[size_t(r) * rank + k] = double(aq[k]) * double(ad[k / 32]);
+      }
+      Vec mix_q8_ref(size_t(R) * H, 0.0);
+      for (int r = 0; r < R; ++r)
+        for (int c = 0; c < C; ++c)
+          for (int i = 0; i < H; ++i) {
+            double dot = 0.0;
+            const int row = c * H + i;
+            for (int k = 0; k < rank; ++k) {
+              const double w = double(h_pay[size_t(row) * rank + k]) * ops::ggml::half(h_sc[size_t(row) * (rank / 32) + k / 32]);
+              dot += w * act_q8[size_t(r) * rank + k];
+            }
+            mix_q8_ref[size_t(r) * H + i] += srms_ref[size_t(r) * W + row] * ops::sigmoid(dot) / C;
+          }
+      const Vec got_q8_out = down(d_mix_q8, mix_q8_ref.size());
+      expect("hc_up_mix_q8 vs float64", got_q8_out, mix_q8_ref, 1e-5);
+
+      // Gate 2: unfused blocks_stage + gemm_blocks_staged + hc_rows(FLYX_HC_MIX).
+      auto* d_alpha_u = dev<float>(size_t(R) * W);
+      auto* d_mix_u = dev<float>(size_t(R) * H);
+      blocks_stage(d_sact, rank, rank, R, TL, true);
+      gemm_blocks_staged(up_q8, rank, d_alpha_u, W, R, false, TL);
+      hc_rows(FLYX_HC_MIX, d_mix_u, nullptr, d_srms, nullptr, d_alpha_u, R, C, H, 0);
+      expect("hc_up_mix_q8 vs unfused", got_q8_out, down(d_mix_u, mix_q8_ref.size()), 1e-5);
+
+      // Exact Q8 and MoE Q8 staging parity.
+      blocks_stage(d_mix_q8, H, H, R, TL, true);
+      const bool q8_stage_ok = got_q8_staged == q8_rows(R, H);
+      std::printf("  %-4s %-48s\n", q8_stage_ok ? "ok" : "FAIL", "hc_up_mix_q8 q8 staging == blocks_stage");
+      g_fail += !q8_stage_ok;
+      moe_stage_q8(d_mix_q8, H, H, R, msc, false, 0);
+      std::vector<int8_t> ref_q8_ma(msc.stage_elems);
+      std::vector<float> ref_q8_md(msc.stage_elems / 32), ref_q8_ms(msc.stage_elems / 16);
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(ref_q8_ma.data(), msc.q8_a, ref_q8_ma.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_q8_md.data(), msc.q8_d, ref_q8_md.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_q8_ms.data(), msc.q8_s, ref_q8_ms.size() * 4, cudaMemcpyDeviceToHost));
+      const bool q8_mstage_ok = got_q8_ma == ref_q8_ma &&
+                                std::memcmp(got_q8_md.data(), ref_q8_md.data(), ref_q8_md.size() * 4) == 0 &&
+                                std::memcmp(got_q8_ms.data(), ref_q8_ms.data(), ref_q8_ms.size() * 4) == 0;
+      std::printf("  %-4s %-48s\n", q8_mstage_ok ? "ok" : "FAIL", "hc_up_mix_q8 moe_q8 staging == moe_stage_q8");
+      g_fail += !q8_mstage_ok;
+    }
+
     // shared_expert_add with separate base and dst == input (MoE body_only zero-copy path).
     Vec base_v = randv(size_t(R) * H), se_v = randv(size_t(R) * H);
     auto* d_inout = up(x);

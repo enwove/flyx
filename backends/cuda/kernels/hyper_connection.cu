@@ -211,6 +211,77 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// Q8_0 up-projection fused with sigmoid stream mix + optional next-layer staging (rank % 32 == 0, rank <= 1024).
+// Warps quantize act[r, 0..rank-1] into shared memory in exact blocks_stage Q8_0 format, then evaluate Q8_0 dp4a
+// dots across all `streams`, matching unfused gemm_blocks_round_q8 + hc_rows to float32 accumulation order.
+__global__ void __launch_bounds__(256)
+    k_hc_up_mix_q8(const float* act, const uint8_t* up_data, const uint16_t* up_scales, const float* hc_norm, float* x,
+                   int streams, int hidden, int rank, Out o, Out moe_o) {
+  pdl_trigger();
+  extern __shared__ uint32_t smem_u32[];
+  const int nblk = rank >> 5;
+  int32_t* s_q4 = reinterpret_cast<int32_t*>(smem_u32);
+  int8_t* s_q = reinterpret_cast<int8_t*>(s_q4);
+  float* s_d = reinterpret_cast<float*>(smem_u32 + (rank >> 2));
+  float* sx = s_d + nblk;
+  const int r = blockIdx.y;
+  const int i0 = int(blockIdx.x) * 32;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* ar = act + size_t(r) * rank;
+  for (int g = warp; g < nblk; g += 8) {
+    const float v = ar[32 * g + lane];
+    float m = fabsf(v);
+#pragma unroll
+    for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    const float dg = m / 127.f;
+    s_q[32 * g + lane] = int8_t(q8_of(v, dg));
+    if (lane == 0) s_d[g] = dg;
+  }
+  __syncthreads();
+
+  const int W = streams * hidden;
+  const float* nr = hc_norm + size_t(r) * W;
+  const int n4 = rank >> 2;
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int col = warp * 4 + t;
+    const int i = i0 + col;
+    if (i >= hidden) continue;
+    float sum = 0.f;
+    for (int c = 0; c < streams; ++c) {
+      const size_t row = size_t(c) * hidden + i;
+      const int32_t* w4 = reinterpret_cast<const int32_t*>(up_data + row * rank);
+      const uint16_t* sc = up_scales + row * nblk;
+      float acc = 0.f;
+      for (int k4 = lane; k4 < n4; k4 += 32) {
+        const int g = k4 >> 3;
+        const int dp = __dp4a(w4[k4], s_q4[k4], 0);
+        const float d = __half2float(__ushort_as_half(sc[g])) * s_d[g];
+        acc = __fmaf_rn(float(dp), d, acc);
+      }
+      const float gain = warp_sum(acc);
+      if (lane == 0) sum += nr[row] / (1.f + expf(-gain));
+    }
+    if (lane == 0) sx[col] = sum / float(streams);
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int i = i0 + lane;
+    if (i < hidden) {
+      const float v = sx[lane];
+      const size_t at = size_t(r) * hidden + i;
+      x[at] = v;
+      if (o.q8) {
+        put_q8<false, false>(o, r, i0 >> 5, v);
+      } else if (o.hi || o.f32) {
+        put<false>(o, at, at, v);
+      }
+      if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+    }
+  }
+}
+
 __global__ void k_shared_add(float* x, const float* input, const float* router, const float* expert, const float* base,
                              int hidden) {
   pdl_trigger();
@@ -273,6 +344,23 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
   const size_t smem = size_t(rank + 32) * sizeof(float);
   k_hc_up_mix_bf16<<<dim3((hidden + 31) / 32, rows), 256, smem, L.st>>>(act, up_w, hc_norm, x, streams, hidden, rank, o,
                                                                         moe_o);
+}
+
+void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
+                  int hidden, int rank, const Launch& L, bool stage_lin, bool stage_q8, const MoeScratch* moe_sc,
+                  bool moe_mins) {
+  Out o{};
+  if (stage_lin) o = split_out(L, rows, hidden, stage_q8);
+  Out moe_o{};
+  if (moe_sc && moe_sc->q8_a && hidden % 32 == 0) {
+    moe_o.q8 = moe_sc->q8_a;
+    moe_o.q8_d = moe_sc->q8_d;
+    moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
+    moe_o.q8_k = hidden;
+  }
+  const size_t smem = size_t(rank) + (size_t(rank / 32) + 32) * sizeof(float);
+  k_hc_up_mix_q8<<<dim3((hidden + 31) / 32, rows), 256, smem, L.st>>>(act, up_q8.data, up_q8.scales, hc_norm, x,
+                                                                      streams, hidden, rank, o, moe_o);
 }
 
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
