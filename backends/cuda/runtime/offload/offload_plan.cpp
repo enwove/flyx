@@ -248,8 +248,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       remaining -= n;
     }
   }
-  if (!(o.expert_direct && expert_pages_supported()) && o.expert_cpu_profile > 0 && o.keep_expert_archive &&
-      o.expert_adapt)
+  if (any_cold && !mapped && o.expert_cpu_profile > 0 && o.keep_expert_archive && o.expert_adapt)
     read_cpu_profile(d, o, partner, plan);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
