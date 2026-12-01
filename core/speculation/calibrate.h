@@ -114,18 +114,26 @@ struct OffloadDrafterEval {
   bool dropped_any = false;            // true if any drafted round was pruned by keep_round
 };
 
+// Number of independent calibration repetitions used for offload drafter/lookup timing (df = reps - 1 = 4).
+inline constexpr int kOffloadTimingReps = 5;
+
+// One-sided 95% Student-t critical multiplier for df = max(1, timing_reps - 1), used to guard offload decisions
+// against load-to-load flips at ties even with small sample counts.
+double offload_t_crit(int timing_reps);
+
 // Evaluates each drafter independently against plain decoding:
 // - Chain rounds use geometric expected tokens sum_{k=0..w} p^k with delta-method SE from per-drafter (A, N).
 // - Tree rounds use directly measured empirical tokens/round and SE when sampled, else geometric sum over the
 //   tree's trunk length (`round_trunks[i]`) or observed `tree_depth[i]` (never linear sum over node count `w`).
-// - A round is marked slower only when ms_per_tok exceeds the reference plain ms/tok by more than the combined
-//   1-sigma standard error propagated from round timing SE, plain timing SE, and acceptance SE.
+// - A round is marked slower only when ms_per_tok exceeds the reference plain ms/tok by more than
+//   offload_t_crit(timing_reps) times the combined standard error propagated from round timing SE, plain timing SE,
+//   and acceptance SE.
 OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
                                             const std::vector<bool>& drafter_trees,
                                             const std::vector<int>& round_trunks, const std::vector<double>& round_ms,
                                             const std::vector<double>& round_se, const std::vector<bool>& round_timed,
                                             size_t plain_idx, double plain_ms_est, int n_drafters,
-                                            const OffloadAcceptStats& stats);
+                                            const OffloadAcceptStats& stats, int timing_reps = kOffloadTimingReps);
 
 // Result of evaluating prompt lookup rounds against plain decoding while offloading weights.
 struct OffloadLookupEval {
@@ -148,13 +156,13 @@ struct OffloadLookupEval {
 // - plain_ms_no_lookup is the estimated plain latency when lookup is disabled and its gather buffers are reclaimed;
 //   plain_ms_at_cap[k] is the estimated plain latency when lookup is capped to given_widths[k].
 // - Blended ms/tok prices the permanent gather-buffer displacement penalty on non-lookup rounds (1 - hit_rate)
-//   against the gain on lookup hits (hit_rate), with propagated 1-sigma SE from lookup_se and plain_se.  When
+//   against the gain on lookup hits (hit_rate), with propagated SE scaled by offload_t_crit(timing_reps).  When
 //   plain_ms_at_cap[k] == plain_ms_no_lookup (no displaced weights), hit_rate cancels identically and the decision
-//   reduces to per-hit ms/tok vs plain_ms with 1-sigma SE.
+//   reduces to per-hit ms/tok vs plain_ms with the same Student-t margin.
 OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, const std::vector<double>& lookup_ms,
                                           const std::vector<double>& lookup_se, const std::vector<bool>& lookup_timed,
                                           double plain_ms, double plain_se, bool plain_timed,
                                           double plain_ms_no_lookup, const std::vector<double>& plain_ms_at_cap,
-                                          double hit_rate = 0.10);
+                                          double hit_rate = 0.10, int timing_reps = kOffloadTimingReps);
 
 }  // namespace flyx::spec

@@ -431,12 +431,20 @@ bool measure_drafter_acceptance(const flyx_backend_api* api, flyx_bmodel* bm, fl
   return prompts_run > 0;
 }
 
+double offload_t_crit(int timing_reps) {
+  // One-sided 95% Student-t critical values for df = max(1, timing_reps - 1).
+  static constexpr double kTable[] = {6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833};
+  const int df = std::max(1, timing_reps - 1);
+  if (df <= 9) return kTable[df - 1];
+  return 1.645 + 1.67 / double(df);
+}
+
 OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
                                             const std::vector<bool>& drafter_trees,
                                             const std::vector<int>& round_trunks, const std::vector<double>& round_ms,
                                             const std::vector<double>& round_se, const std::vector<bool>& round_timed,
                                             size_t plain_idx, double plain_ms_est, int n_drafters,
-                                            const OffloadAcceptStats& stats) {
+                                            const OffloadAcceptStats& stats, int timing_reps) {
   OffloadDrafterEval ev;
   const size_t n = widths.size();
   ev.keep_round.assign(n, true);
@@ -464,6 +472,7 @@ OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, cons
 
   const double plain_ms = round_ms[plain_idx];
   const double se_plain = (plain_idx < round_se.size() && round_se[plain_idx] > 0.0) ? round_se[plain_idx] : 0.0;
+  const double t_crit = offload_t_crit(timing_reps);
   std::vector<bool> drafter_beats_reclaimed(static_cast<size_t>(nd), false);
 
   auto geom_tokens = [](int depth, int64_t accepted, int64_t trials, double* out_e, double* out_se) {
@@ -542,9 +551,9 @@ OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, cons
       ev.best_se_per_drafter[static_cast<size_t>(d)] = sigma_delta;
     }
 
-    const bool slower_than_reclaimed =
-        ms_per_tok > plain_ms_est + sigma_delta && (ms_per_tok - plain_ms_est) > 1e-6;
-    const bool slower_than_current = ms_per_tok > plain_ms + sigma_delta && (ms_per_tok - plain_ms) > 1e-6;
+    const double margin = t_crit * sigma_delta;
+    const bool slower_than_reclaimed = ms_per_tok > plain_ms_est + margin && (ms_per_tok - plain_ms_est) > 1e-6;
+    const bool slower_than_current = ms_per_tok > plain_ms + margin && (ms_per_tok - plain_ms) > 1e-6;
 
     if (!slower_than_reclaimed) {
       ev.beats_reclaimed[i] = true;
@@ -579,7 +588,7 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
                                           const std::vector<double>& lookup_se, const std::vector<bool>& lookup_timed,
                                           double plain_ms, double plain_se, bool plain_timed,
                                           double plain_ms_no_lookup, const std::vector<double>& plain_ms_at_cap,
-                                          double hit_rate) {
+                                          double hit_rate, int timing_reps) {
   OffloadLookupEval ev;
   const size_t n = given_widths.size();
   ev.keep_width.assign(n, false);
@@ -606,6 +615,7 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
   constexpr double kWidePrior = 1.0 - 0.25 / 16;  // matches RoundChooser::kLookPriorMisses / kLookPriorDrafts
   const double h = std::clamp(hit_rate, 1e-3, 1.0);
   const double se_plain = plain_se > 0.0 ? plain_se : 0.0;
+  const double t_crit = offload_t_crit(timing_reps);
   const double t_plain_0 = std::clamp(plain_ms_no_lookup, 0.0, plain_ms);
 
   // First pass: evaluate narrow widths (<= FLYX_MAX_ROWS - 1) to find the widest narrow cap that beats disabling
@@ -631,14 +641,15 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
     const double exp_tok = geom_expected(w, kNarrowPrior);
     const double hit_ms_tok = l_est / exp_tok;
     const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
-    const bool slower_on_hit = hit_ms_tok > t_plain_cap + sigma_delta_hit && (hit_ms_tok - t_plain_cap) > 1e-6;
+    const bool slower_on_hit =
+        hit_ms_tok > t_plain_cap + t_crit * sigma_delta_hit && (hit_ms_tok - t_plain_cap) > 1e-6;
 
     const double e_blend = h * exp_tok + (1.0 - h);
     const double blend_ms_tok = (h * l_est + (1.0 - h) * t_plain_cap) / e_blend;
     const double penalty = std::max(0.0, t_plain_cap - t_plain_0);
     const double delta = (h * exp_tok / e_blend) * (hit_ms_tok - t_plain_cap) + penalty;
     const double sigma_delta = (h * exp_tok / e_blend) * sigma_delta_hit;
-    const bool slower_than_disabled = delta > sigma_delta && delta > 1e-6;
+    const bool slower_than_disabled = delta > t_crit * sigma_delta && delta > 1e-6;
 
     if (ev.best_hit_ms_per_tok == 0.0 || hit_ms_tok < ev.best_hit_ms_per_tok) ev.best_hit_ms_per_tok = hit_ms_tok;
     if (ev.best_blended_ms_per_tok == 0.0 || blend_ms_tok < ev.best_blended_ms_per_tok)
@@ -684,7 +695,8 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
       const double exp_tok = geom_expected(w, kNarrowPrior);
       const double hit_ms_tok = l_est / exp_tok;
       const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
-      const bool slower_on_hit = hit_ms_tok > t_plain_kept + sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
+      const bool slower_on_hit =
+          hit_ms_tok > t_plain_kept + t_crit * sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
       if (!slower_on_hit) {
         ev.keep_width[i] = true;
         ev.keep_any = true;
@@ -708,7 +720,8 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
       const double exp_tok = geom_expected(w, kWidePrior);
       const double hit_ms_tok = l_est / exp_tok;
       const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
-      const bool slower_on_hit = hit_ms_tok > t_plain_kept + sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
+      const bool slower_on_hit =
+          hit_ms_tok > t_plain_kept + t_crit * sigma_delta_hit && (hit_ms_tok - t_plain_kept) > 1e-6;
       if (!slower_on_hit) {
         ev.keep_width[i] = true;
         ev.keep_any = true;

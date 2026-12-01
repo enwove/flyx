@@ -546,6 +546,17 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                              : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
   *t_plans = os::now_ms();
+  if (!calibrate_round_timings(err)) return false;
+  *t_rounds = os::now_ms();
+  return true;
+}
+
+bool Engine::calibrate_round_timings(std::string* err) {
+  round_ms_.assign(plans_.widths.size(), 1.0);
+  round_ms_se_.assign(plans_.widths.size(), 0.0);
+  round_timed_.assign(plans_.widths.size(), false);
+  round_ms_per_token_.assign(plans_.widths.size(), 0.0);
+  round_ms_at_ = round_ms_again_at_ = 0;
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -578,11 +589,11 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     bool restarting = false;
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    // When offloading weights with a drafter or prompt lookup under elastic loading, time 3 independent repetitions
-    // and keep the median + sample SE so offload policy uses a noise-derived hysteresis margin.
+    // When offloading weights with a drafter or prompt lookup under elastic loading, time kOffloadTimingReps (5)
+    // independent repetitions and keep the median + sample SE so offload policy uses a Student-t hysteresis margin.
     const bool offload_multi = offloading_weights_ && (model_->drafters() > 0 || !plans_.given.empty()) &&
                                opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty();
-    const int reps = offload_multi ? std::max(restarting ? 2 : 1, 3) : (restarting ? 2 : 1);
+    const int reps = offload_multi ? std::max(restarting ? 2 : 1, spec::kOffloadTimingReps) : (restarting ? 2 : 1);
     std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, reps, &round_timed_,
                                              offload_multi ? &round_ms_se_ : nullptr, 3}};
     std::vector<int32_t> lookup_drafts;
@@ -594,7 +605,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
         for (int i = 0; i < FLYX_MAX_WIDE_ROWS; ++i)
           lookup_drafts.push_back(prompt[size_t(i) % prompt.size()]);
       }
-      const int lookup_reps = offload_multi ? 3 : 1;
+      const int lookup_reps = offload_multi ? spec::kOffloadTimingReps : 1;
       groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_, lookup_reps, &lookup_timed_,
                         offload_multi ? &lookup_ms_se_ : nullptr, 3, &plans_.given_widths,
                         lookup_drafts.empty() ? nullptr : &lookup_drafts});
@@ -668,7 +679,6 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
-  *t_rounds = os::now_ms();
   return true;
 }
 
@@ -2783,6 +2793,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // the passes (Inkling-2-Mini NVFP4 at --ctx 32768 on an RTX 5070 Ti: 105 experts at 512 rows 20 MB short, then 105
     // at 256 rows, its prompt 5.2 s instead of 2.9).
     bool refit = false;
+    bool timings_stale = false;
     const flyx_seq_layout least{fit_ctx, 0, attempt_tiers.method, attempt_tiers.method_arg, INT32_MAX,
                                 FLYX_STRATA_INHERIT};
     // The session's bytes on this open past the estimate's (the least session at the load's context beside these
@@ -2810,8 +2821,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_seq_size open{};
       if (const auto measured = measure_extra(&now, &open)) {
         const int64_t extra = *measured;
+        const uint64_t counted_extra = std::max(session_extra, now.graph_room_bytes);
         extra_measured = true;
-        if (extra > int64_t(session_extra)) {  // past what the fit counted (a cached value too small: once more)
+        if (extra > int64_t(session_extra)) {
           session_extra = uint64_t(extra);
           // Where the split maps experts, the room taken back in place: an expert a layer at a time to host memory
           // (set_expert_residency, as a request plan moves them: each plane by the split's change, the warm start's
@@ -2844,6 +2856,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             if (to < have) {
               resident_experts = to;
+              timings_stale = true;
+              offloading_weights_ = true;
               const auto n = std::to_string(to);
               upsert_adj("gpu_experts", "all", n,
                          n + " resident experts per layer on average, remaining weights in host memory (" +
@@ -2864,7 +2878,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
             }
           }
-          if (!ok) {
+          // Only re-run fit_before_open() when the measured extra actually exceeds what runtime_at() already counted
+          // (max(session_extra, graph_room_bytes)); otherwise fall through to measure_shortfall without a futile reopen.
+          if (!ok && extra > int64_t(counted_extra)) {
             refit = refitted = true;
             log::info("flyx: a session beside %d-row passes takes %s more GPU memory than the load's estimate left it, "
                       "measured on this open (the round graphs' room, sized once the plans are lowered): the fit again "
@@ -3007,6 +3023,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (!in_place && last_plan_ok && opt_.max_ctx >= had && plans_.prefill) in_place = true;
           if (in_place) {
             resident_experts = to;
+            if (to < had_experts) {
+              timings_stale = true;
+              offloading_weights_ = true;
+            }
             const auto n = std::to_string(to);
             upsert_adj("gpu_experts", "all", n,
                        n + " resident experts per layer on average, remaining weights in host memory (" +
@@ -3221,6 +3241,37 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 opt_.drafter.c_str());
       if (advance()) continue;
     }
+    // If in-place set_expert_residency reduced resident experts after initial calibration, refresh round and lookup
+    // timings at the post-move residency before offload evaluation and runtime adaptive scheduling use them.
+    if (ok && timings_stale && !probe_split && (plans_.widths.size() > 1 || !plans_.given.empty())) {
+      const auto prev_round_ms = round_ms_;
+      const auto prev_round_se = round_ms_se_;
+      const auto prev_round_timed = round_timed_;
+      const auto prev_round_mpt = round_ms_per_token_;
+      const int prev_at = round_ms_at_;
+      const int prev_again_at = round_ms_again_at_;
+      const auto prev_lookup_ms = lookup_ms_;
+      const auto prev_lookup_se = lookup_ms_se_;
+      const auto prev_lookup_timed = lookup_timed_;
+      const bool prev_chosen = costs_chosen_;
+      const double t_re = os::now_ms();
+      std::string re_err;
+      if (calibrate_round_timings(&re_err)) {
+        timed_ms_ += os::now_ms() - t_re;
+      } else {
+        round_ms_ = prev_round_ms;
+        round_ms_se_ = prev_round_se;
+        round_timed_ = prev_round_timed;
+        round_ms_per_token_ = prev_round_mpt;
+        round_ms_at_ = prev_at;
+        round_ms_again_at_ = prev_again_at;
+        lookup_ms_ = prev_lookup_ms;
+        lookup_ms_se_ = prev_lookup_se;
+        lookup_timed_ = prev_lookup_timed;
+        costs_chosen_ = prev_chosen;
+      }
+      timings_stale = false;
+    }
     // Evaluate whether the active drafter and/or prompt lookup actually beat plain decoding while offloading weights.
     // On tight VRAM where experts or dense layers are offloaded, speculative verification reads more cold weights per
     // round, and both neural drafters and wide-round gather buffers displace resident target weights.
@@ -3323,6 +3374,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (mapped_rate <= 0.0 || cand_lay > resident_layers) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             if (mapped_rate <= 0.0) mapped_rate = dma_rate;
+            constexpr double kMaxReclaimShare = 0.9;
+            const double max_reclaim_ms = kMaxReclaimShare * plain_ms;
             double saved_ms = 0.0;
             if (cand_exp > resident_experts) {
               const plan::JointShape shape =
@@ -3340,17 +3393,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 exp_saved_ms = exp_saved_bytes / mapped_rate;
                 exp_cold_frac = exp_saved_bytes / double(base_cur.offload_pinned_bytes);
               }
-              // Warm expert placement hits far better than uniform routing; current cold-expert read time cannot
-              // exceed plain_ms, so eliminating exp_cold_frac of cold experts saves at most exp_cold_frac * plain_ms.
-              saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * plain_ms);
+              // Warm expert placement hits far better than uniform routing, and non-offload GPU work (attention,
+              // embeddings, resident weights) remains even when every cold expert becomes resident, so cap cold-expert
+              // savings to exp_cold_frac * kMaxReclaimShare * plain_ms.
+              saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * max_reclaim_ms);
             }
             if (cand_lay > resident_layers && after_exp.offload_pageable_bytes > best_e.offload_pageable_bytes) {
               const double lay_saved_bytes = double(after_exp.offload_pageable_bytes - best_e.offload_pageable_bytes);
               const double lay_saved_ms = lay_saved_bytes / dma_rate;
               const double lay_frac = lay_saved_bytes / double(after_exp.offload_pageable_bytes);
-              saved_ms += std::min(lay_saved_ms, std::clamp(lay_frac, 0.0, 1.0) * plain_ms);
+              saved_ms += std::min(lay_saved_ms, std::clamp(lay_frac, 0.0, 1.0) * max_reclaim_ms);
             }
-            return std::max(0.0, plain_ms - saved_ms);
+            saved_ms = std::min(saved_ms, max_reclaim_ms);
+            return plain_ms - saved_ms;
           };
 
           const int cur_gather_rows = needed_gather_rows(*model_, opt_.lookup, lookup_max_width_);
@@ -3406,7 +3461,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   (!recommended && drafter_named) || (!opt_.drafter_files.empty() && !opt_.drafter_files_auto);
               double best_ms_tok = std::numeric_limits<double>::infinity();
               for (double v : ev.best_ms_per_tok_per_drafter)
-                if (std::isfinite(v) && v < best_ms_tok) best_ms_tok = v;
+                if (v > 0.0 && std::isfinite(v) && v < best_ms_tok) best_ms_tok = v;
+              if (!std::isfinite(best_ms_tok)) best_ms_tok = 0.0;
               if (ev.drafters_beating_reclaimed == 0) {
                 char rate_buf[160];
                 if (plain_ms_est + 1e-6 < plain_ms) {
@@ -3461,7 +3517,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     restarted_from_drafter = true;
                   }
                 }
-              } else if (ev.dropped_any) {
+              } else if (!user_named_drafter && ev.dropped_any) {
                 // Keep only rounds not proven slower than plain decoding at the current split; free dropped plans
                 // and update adaptive plans and drafter_ to match the surviving rounds.
                 std::vector<int> kept_widths, kept_drafters, kept_trunks;
@@ -3566,6 +3622,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   log::info("flyx: capped offloaded draft widths to rounds faster than plain decoding (%s)",
                             caps.c_str());
                 }
+              } else if (user_named_drafter && ev.dropped_any) {
+                std::string caps;
+                for (int d = 0; d < model_->drafters(); ++d) {
+                  if (ev.widest_kept_per_drafter[size_t(d)] > 0)
+                    caps += (caps.empty() ? "" : ", ") + std::string(model_->drafter_name(d)) + " <= " +
+                            std::to_string(ev.widest_kept_per_drafter[size_t(d)]);
+                }
+                log::warn("flyx: some draft rounds of %s are slower than plain decoding while offloading weights "
+                          "(fastest surviving: %s); keeping all requested widths as requested",
+                          drafter_.c_str(), caps.empty() ? "none" : caps.c_str());
               }
             }
           }
@@ -3700,6 +3766,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
               log::info("flyx: capped offloaded prompt lookup width to <= %d",
                         plans_.given_widths.empty() ? 0 : plans_.given_widths.back());
+            } else if (lev.dropped_any && user_requested_lookup) {
+              log::warn("flyx: wide prompt lookup rounds (> %d) are slower than plain decoding while offloading "
+                        "weights; keeping all lookup widths as requested (pass --no-lookup for faster decoding)",
+                        lev.max_narrow_width);
             }
           }
         }
