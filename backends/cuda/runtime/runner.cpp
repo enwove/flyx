@@ -577,11 +577,12 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       check_ple_io(s);
     }
     CK(cudaGetLastError());
-    // The prompt's end may move expert pages, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
+    // The prompt's end ranks the experts, which takes the page lock alone (ExpertAddressSpace::finish_prompt).
     if (sample_last && m->offload) {
       lock.unlock();
       if (reads.owns_lock()) reads.unlock();
-      m->offload->finish_prompt(s->st);
+      // The tokens the request may still decode after this one: an upper bound on what a page moved now serves.
+      m->offload->finish_prompt(s->st, std::max(0, sample->limit - s->position));
     }
     return 0;
   });
@@ -596,7 +597,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
 }
 
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out) {
-  if (!m || !out || experts_per_layer < 0) return fail("set_expert_residency: a null model or result, or a negative count");
+  if (!m || !out || experts_per_layer < -1)
+    return fail("set_expert_residency: a null model or result, or a count below -1 (the query)");
   *out = {};
   if (!m->offload) return 2;  // every expert resident: nothing mapped to move
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
@@ -1712,6 +1714,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
+    // held yet: they take it alone).
+    if (s->m->offload) s->m->offload->start_rounds(s->st);
     auto reads = s->m->offload ? s->m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
     // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).
@@ -1905,9 +1910,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies; a batch's
-  // attention has no indexed (QSA) path.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_group)
+  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
+  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
+  // models' rounds run one after the other.
+  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {

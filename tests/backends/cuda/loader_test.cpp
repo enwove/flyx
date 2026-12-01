@@ -248,6 +248,76 @@ void pieces_and_alias() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
 }
 
+// The weights' arena (ModelAllocations::packing): while packing, alloc() carves each request from one range at 256-byte
+// steps, mapped in pieces as the carving reaches them, and counts what was asked; a carved weight is never given back
+// alone; past packing, alloc() and release() are cudaMalloc's again; a piece the room check refuses is the device's
+// shortage; the arena's memory goes back when the model closes.
+void arena_packing() {
+  constexpr size_t kMiB = 1ull << 20;
+  CK(cudaSetDevice(0));
+  remember_device(0);
+  const size_t gran = vmm_granularity(), piece = std::max(gran, kPieceBytes / gran * gran);
+  const int64_t before = held_now();
+  const bool counted = before > 0;
+  {
+    flyx_bmodel m;
+    m.packing = true;
+    const std::array<size_t, 5> asks{3 * kMiB, 300, 5 * kMiB + 1, 1, 2 * kMiB};
+    std::vector<unsigned char*> got;
+    for (size_t n : asks) got.push_back(m.alloc<unsigned char>(n));
+    if (m.arena.off) {
+      std::printf("  skip arena: the driver maps no memory\n");
+      return;
+    }
+    size_t at = 0, asked = 0;
+    for (size_t i = 0; i < asks.size(); ++i) {
+      at = (at + 255) / 256 * 256;
+      require(got[i] == reinterpret_cast<unsigned char*>(m.arena.pieces.va) + at && m.carved.count(got[i]) == 1,
+              "arena: each weight carved after the last, 256-byte aligned");
+      at += asks[i];
+      asked += asks[i];
+    }
+    require(m.allocs.empty() && m.bytes == asked && m.arena.used == at, "arena: the bytes asked, none allocated alone");
+    require(m.arena.pieces.mapped >= at && m.arena.pieces.mapped < at + piece &&
+                m.arena.pieces.handles.size() == (m.arena.pieces.mapped + piece - 1) / piece,
+            "arena: mapped in pieces as far as the carving reached");
+    for (size_t i = 0; i < asks.size(); ++i) CK(cudaMemset(got[i], int(i + 1), asks[i]));
+    for (size_t i = 0; i < asks.size(); ++i) {
+      unsigned char ends[2] = {};
+      CK(cudaMemcpy(&ends[0], got[i], 1, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(&ends[1], got[i] + asks[i] - 1, 1, cudaMemcpyDeviceToHost));
+      require(ends[0] == i + 1 && ends[1] == i + 1, "arena: each weight its own bytes");
+    }
+    bool refused = false;
+    try {
+      m.release(got[1], asks[1]);
+    } catch (const std::logic_error&) {
+      refused = true;
+    }
+    require(refused && m.bytes == asked && m.carved.size() == asks.size(), "arena: a carved weight not given back alone");
+    // Past the mapped pieces, a piece the room check refuses: the device's shortage, nothing carved.
+    refuse_room = true;
+    bool short_of_room = false;
+    try {
+      m.alloc<unsigned char>(m.arena.pieces.mapped - m.arena.used + 1);
+    } catch (const OutOfDeviceMemory&) {
+      short_of_room = true;
+    }
+    refuse_room = false;
+    require(short_of_room && m.arena.used == at && m.bytes == asked, "arena: a refused piece throws, carving nothing");
+    m.packing = false;
+    void* alone = m.alloc<unsigned char>(kMiB);
+    require(m.allocs.count(alone) == 1 && !m.carved.count(alone) && m.bytes == asked + kMiB,
+            "arena: past packing, alloc is cudaMalloc's");
+    m.release(alone, kMiB);
+    require(m.allocs.empty() && m.bytes == asked, "arena: past packing, release gives back");
+    const int64_t took = held_now() - before;
+    require(!counted || (took >= int64_t(10 * kMiB) && took <= int64_t(m.arena.pieces.mapped + 4 * kMiB)),
+            "arena: what it maps");
+  }
+  require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
+}
+
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
 // relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
 // the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
@@ -322,7 +392,8 @@ void page_move_faults() {
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  The probe is the process's once: a run of its own (cuda_loader_test probe-refused).
+// the probe ran again at each.  A refusal for want of host memory is probed again at later calls, three refusals in all,
+// then kept.  The probe's answer is the process's: a run of its own (cuda_loader_test probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
   constexpr int e = 2, k = 256;
@@ -350,16 +421,65 @@ int probe_refused_main() {
   vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
   opts.gpu_experts_plus_one = flyx_encode_cap(e);
   flyx_load_estimate resident{};
-  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0,
-          "every expert on the device: no probe, the estimate as ever");
+  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 &&
+              vmm_fault_calls_for_test() == 0,
+          "every expert on the device: no probe (its first host page would be the first driver call counted), the "
+          "estimate as ever");
+  // Gate and up stored apart (Qwen4Exp's), every expert on the device: no probe either; the experts still an axis the
+  // fit may take.
+  flyx_tensor_view gate{"gate", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_tensor_view up{"up", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
+  flyx_weight apart[] = {{&gate}, {&up}, {&down}, {&router}};
+  apart[0].activations = apart[1].activations = apart[2].activations = FLYX_ACT_Q8;
+  flyx_block sb = b;
+  sb.moe.separate_gate_up = 1;
+  sb.moe.gate = 0;
+  sb.moe.up = 1;
+  sb.moe.gate_up = -1;
+  sb.moe.down = 2;
+  sb.moe.router = 3;
+  flyx_model_desc sd = d;
+  sd.weights = apart;
+  sd.n_weights = 4;
+  sd.blocks = &sb;
+  flyx_load_estimate separate{};
+  require(estimate_load(&sd, &opts, 0, 0, &separate) == 0 && separate.experts_per_layer == e &&
+              vmm_fault_calls_for_test() == 0,
+          "gate and up apart, every expert on the device: no probe, the experts an axis");
   opts.gpu_experts_plus_one = flyx_encode_cap(1);
   flyx_load_estimate cold{};
   require(estimate_load(&d, &opts, 0, 0, &cold) == 0, "cold experts, the probe refused: the estimate, no error");
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
+  // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
+  // experts once the host has room again either.  (The reason asked does not probe again.)
+  require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 3,
+          "three probes: the cold estimate's and these two (none for the resident estimates or the reasons)");
   vmm_fault_for_test(0, 0, 0);
+  require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
   std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
+  return 0;
+}
+
+// The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
+// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
+int probe_retry_main() {
+  CK(cudaSetDevice(0));
+  if (!vmm_supported()) {
+    std::printf("  skip probe retry: the driver maps no memory\n");
+    return 0;
+  }
+  vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // the first host page of experts refused, once
+  const bool first = expert_pages_supported();
+  const std::string why = expert_pages_refusal();
+  vmm_fault_for_test(0, 0, 0);
+  const bool second = expert_pages_supported();
+  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
+           ")").c_str());
   return 0;
 }
 
@@ -1532,6 +1652,7 @@ int main(int argc, char** argv) {
   try {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
+    if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
     expert_page_refusals();
     vision_estimates();
     companion_estimates();
@@ -1555,6 +1676,7 @@ int main(int argc, char** argv) {
     oom_paths();
     memory_figures();
     pieces_and_alias();
+    arena_packing();
     page_move_faults();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);

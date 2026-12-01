@@ -200,6 +200,10 @@ struct BackendOptions {
   // vmm_faults=FIRST[:COUNT] (testing): after the load, page moves' driver calls FIRST to FIRST + COUNT - 1 refused
   // (vmm_fault_for_test); 0: none.
   int vmm_fault_first = 0, vmm_fault_count = 0;
+  // expert_move_pairs=N (testing): every request boundary that moves pages exchanges at least N page pairs, the best
+  // by what they save even where they save nothing, so that a test can count on a page move (vmm_faults' refusals among
+  // them) whatever the moves would repay; 0: none forced.
+  int expert_move_pairs = 0;
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;
@@ -588,6 +592,21 @@ void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
+// Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
+// addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
+// each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
+// pages: Qwen3.8-27B Q4_K_M at 58 of 64 layers took 0.47 GB past its 14.37 GB of weights that way (394 such
+// allocations; RTX 5070 Ti, driver 595.112.07), NVFP4 Inkling-2-Mini at 104 experts 0.16 GB, which neither the load's
+// estimate nor memory() counted.  Nothing carved is given back before the model closes: what a load releases or moves
+// later (streamed layers' planes, mapped expert pages, the head's copies kept for speed) is allocated apart.
+struct DeviceArena {
+  DevicePieces pieces;  // the range reserved; mapped so far: pieces.mapped
+  size_t used = 0;      // carved so far
+  bool off = false;     // no pieces here (no VMM, or the driver refused them): every weight allocated alone
+  // The next `bytes` of the range, mapping pieces as needed; null where the arena is off or the range is full (the
+  // caller allocates the weight alone).  Throws OutOfDeviceMemory where a piece finds no room (device_room).
+  void* carve(size_t bytes);  // runtime/tiers.cpp
+};
 // The page moves below remap expert pages at quiescence.  Where the driver refuses one of their remaps they throw
 // PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
 // puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
@@ -609,6 +628,8 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
 // CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test, or the backend option vmm_faults
 // (after its load, until the model closes), arms it.
 void vmm_fault_for_test(int first, int count, int result);
+// Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
+int vmm_fault_calls_for_test();
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.
@@ -657,7 +678,12 @@ namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
 struct ModelAllocations {
-  std::unordered_map<void*, size_t> allocs;
+  std::unordered_map<void*, size_t> allocs;  // each its own cudaMalloc
+  // While `packing` (bind, for the weights it keeps for the model's life), alloc() carves from `arena`; the pieces
+  // carved, by address, are freed with the arena when the model closes, never alone (release refuses them).
+  bool packing = false;
+  flyx::cuda::DeviceArena arena;
+  std::unordered_map<void*, size_t> carved;
   std::vector<void*> host_allocs;
   size_t bytes = 0, host_bytes = 0, pinned_bytes = 0;
   ~ModelAllocations() {
@@ -759,6 +785,11 @@ struct flyx_bmodel : ModelAllocations {
   T* alloc(size_t n) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
     const size_t total = flyx::cuda::size_add(bytes, amount);
+    if (void* p = packing && amount ? arena.carve(amount) : nullptr) {
+      carved.emplace(p, amount);
+      bytes = total;
+      return static_cast<T*>(p);
+    }
     void* p = flyx::cuda::device_malloc(amount);
     try {
       allocs.emplace(p, amount);
@@ -806,8 +837,10 @@ struct flyx_bmodel : ModelAllocations {
     }
     return static_cast<T*>(p);
   }
-  // Gives back an allocation of n bytes made by alloc().
+  // Gives back an allocation of n bytes made by alloc() outside packing.  A weight carved from the arena stays until
+  // the model closes: giving one back alone would free nothing, so it is a caller's error.
   void release(void* p, size_t n) {
+    if (carved.count(p)) throw std::logic_error("a weight carved from the arena released alone");
     auto it = allocs.find(p);
     if (it == allocs.end() || it->second != n) throw std::logic_error("invalid model allocation release");
     CK(cudaFree(p));
@@ -1592,6 +1625,13 @@ void run_batch(const BatchPass& bp);
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
+// The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
+// granularity's pieces), allocating nothing.
+size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
+// Whether NVFP4 weights take FP4 inputs in prefill passes (*on), as the open sets the kernels' prefill_fp4.
+bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);

@@ -82,6 +82,11 @@ with tempfile.TemporaryDirectory() as tmp:
     # device (the float64 backend has no device memory to fit: nothing).
     check(rec.get("load_adjustments") == [], "the load's adjustments in the record: none here",
           rec.get("load_adjustments"))
+    # and whether the per-request plans run, the moves they made during each prompt (a prompt after a move runs on
+    # another split): off here, no experts to move, so none.
+    check(isinstance(rec.get("plans_off"), str) and rec["plans_off"] and all(p.get("plan_changes") == [] for p in ps),
+          "the per-request plans in the record: off, and why; no prompt's moves", (rec.get("plans_off"),
+                                                                                  [p.get("plan_changes") for p in ps]))
     accepted = 0
     for p in ps:
         stopped = p["finish"] == "stop"
@@ -161,6 +166,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check(builtin is not None and builtin.get("load_adjustments") == [] and builtin.get("ctx", 0) > 0,
           "the built-in prompts' record: the load's adjustments (none) and the context it ran at",
           None if builtin is None else (builtin.get("load_adjustments"), builtin.get("ctx")))
+    check(builtin is not None and isinstance(builtin.get("plans_off"), str) and
+          all(p.get("plan_changes") == [] for p in builtin["prompts"]),
+          "the built-in prompts' record: the per-request plans off, no prompt's moves",
+          None if builtin is None else (builtin.get("plans_off"), [p.get("plan_changes") for p in builtin["prompts"]]))
     out = os.path.join(tmp, "builtin.json")
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,

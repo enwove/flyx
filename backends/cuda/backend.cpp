@@ -378,6 +378,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
+      whole_opt("expert_move_pairs", &BackendOptions::expert_move_pairs),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),
@@ -869,6 +870,48 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
+// The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
+// estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
+// passes' alignment and the rounds' widest rows.
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
+  const flyx_model_desc* desc = &d;
+  m->need = row_needs(m);
+  for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
+  // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
+  bool chunked = !m->states.gdn.empty();
+  for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
+  m->prefill_align = chunked ? gdn_chunk_align() : 1;
+  // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
+  // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
+  // free for the sequences' wider round buffers.
+  if (m->opt.wide != 1) {
+    bool nvfp4 = true;
+    std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
+    for (const Block& b : m->blocks)
+      if (const auto* t = std::get_if<MtpBlock>(&b)) {
+        if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+        if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+      }
+    for (size_t i = 0; i < m->blocks.size(); ++i) {
+      if (mtp_parts[i]) continue;
+      const Block& b = m->blocks[i];
+      if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
+      else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
+      else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
+      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
+    }
+    size_t free_b = 0, total_b = 0;
+    const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
+    if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+  }
+  // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
+  // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
+  // more drafts are refused (said at load).
+  if (m->opt.wide == 0 && m->dv_block >= 0)
+    m->wide_rows = std::max(m->wide_rows,
+                            std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
+}
+
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   if (!out) return fail("missing model output");
   *out = nullptr;
@@ -1002,41 +1045,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (!supported(m.get(), b, &why)) return fail(why);
     make_draft_weights(m.get());
     t[3] = load_clock();
-    m->need = row_needs(m.get());
-    for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
-    // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
-    bool chunked = !m->states.gdn.empty();
-    for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
-    m->prefill_align = chunked ? gdn_chunk_align() : 1;
-    // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
-    // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
-    // free for the sequences' wider round buffers.
-    if (m->opt.wide != 1) {
-      bool nvfp4 = true;
-      std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-      for (const Block& b : m->blocks)
-        if (const auto* t = std::get_if<MtpBlock>(&b)) {
-          if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-          if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-        }
-      for (size_t i = 0; i < m->blocks.size(); ++i) {
-        if (mtp_parts[i]) continue;
-        const Block& b = m->blocks[i];
-        if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-        else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-        else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-        else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-      }
-      size_t free_b = 0, total_b = 0;
-      const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
-      if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
-    }
-    // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
-    // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
-    // more drafts are refused (said at load).
-    if (m->opt.wide == 0 && m->dv_block >= 0)
-      m->wide_rows = std::max(m->wide_rows,
-                              std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m.get(), m->dv_block).tree_width + 1));
+    settle_rows(m.get(), *desc);
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences

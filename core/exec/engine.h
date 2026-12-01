@@ -311,6 +311,7 @@ class Engine {
   int prefill_end(int pos, int tokens, int next_cut) const;
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
+  static int auto_prefill_rows(uint64_t free_after_weights);  // the same rule, by a given figure
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.

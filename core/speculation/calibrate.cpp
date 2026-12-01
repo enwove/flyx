@@ -21,8 +21,17 @@ class Scratch {
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
           const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    if ((rc_ = api_->seq_new(bm, static_cast<int32_t>(prompt.size()) + kRoom, &seq_)) != 0) {
+    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
+    if ((rc_ = api_->seq_new(bm, ctx, &seq_)) != 0) {
       seq_ = nullptr;
+      // Refused for want of memory: what it asked (seq_new's layout: every position on the device, read exactly) and
+      // the reserve, past the device's free memory, is what it lacks.
+      const flyx_seq_layout all{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      flyx_memory_info mi{};
+      if (rc_ == FLYX_ERR_OOM && short_by && api_->seq_size && api_->memory && api_->seq_size(bm, &all, &size) == 0 &&
+          api_->memory(bm, &mi) == 0 && mi.total && size.device + keep_free > mi.free)
+        *short_by = size.device + keep_free - mi.free;
       return;
     }
     // A sequence that leaves the device less than `keep_free` is refused as out of memory before any kernel runs:

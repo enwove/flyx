@@ -264,6 +264,52 @@ void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = t
 
 }  // namespace
 
+void* DeviceArena::carve(size_t bytes) {
+  if (off || !bytes) return nullptr;
+  const Vmm& v = vmm();
+  if (!vmm_supported()) {
+    off = true;
+    return nullptr;
+  }
+  try {
+    if (!pieces.va) {
+      size_t free = 0, total = 0;
+      CK(cudaMemGetInfo(&free, &total));
+      const size_t range = round_up(total, v.gran);
+      CUdeviceptr va = 0;
+      piece_check(v.reserve(&va, range, v.gran, 0, 0), "reserving the weights' device addresses", range);
+      pieces.va = va;
+      pieces.bytes = range;
+    }
+    const size_t at = round_up(used, 256);
+    if (at > pieces.bytes || bytes > pieces.bytes - at) return nullptr;
+    CUmemAllocationProp dp{};
+    dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    CUmemAccessDesc access{};
+    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // A piece at a time (the pieces DevicePieces::release unmaps), each where device_pieces' would find room.
+    const size_t piece = piece_of(v);
+    while (pieces.mapped < at + bytes) {
+      const size_t n = std::min(piece, pieces.bytes - pieces.mapped);
+      device_room(n, floor_of(v));
+      CUmemGenericAllocationHandle h = 0;
+      piece_check(v.create(&h, n, &dp, 0), "allocating the weights' device memory", n);
+      pieces.handles.push_back(h);
+      const CUdeviceptr to = CUdeviceptr(pieces.va) + pieces.mapped;
+      piece_check(v.map(to, n, 0, h, 0), "mapping the weights' device memory", n);
+      pieces.mapped += n;
+      piece_check(v.set_access(to, n, &access, 1), "granting the device access to the weights", n);
+    }
+    used = at + bytes;
+    return reinterpret_cast<void*>(pieces.va + at);
+  } catch (const VmmUnsupported&) {
+    off = true;  // the weights carved so far stay; the rest are allocated alone
+    return nullptr;
+  }
+}
+
 void* device_pieces(size_t bytes, DevicePieces* out) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
@@ -338,6 +384,8 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 }
 
 }  // namespace
+
+int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
 
 void vmm_fault_for_test(int first, int count, int result) {
   g_fault_count.store(0, std::memory_order_relaxed);
@@ -470,34 +518,52 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
 }
 
 namespace {
-std::string g_expert_pages_refusal;  // why the probe refused, where it threw (set once, by the probe's initializer)
+std::mutex g_probe_mu;
+int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
+int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
+std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
 }  // namespace
 
-// The driver's answer is probed once; a later refusal of device pieces turns VMM off for the process (map_range sets
-// g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes the CPU path rather than fail to load.
-// A probe the driver refuses otherwise (its host page short of memory, another error) is the same: no mapped experts,
-// its reason kept for expert_pages_refusal, never an error of the load.
+// The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
+// VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
+// the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
+// for expert_pages_refusal, never an error of the load; but a refusal for want of host memory may be a moment's (another
+// program's), so a later call probes again, up to kProbeShortTries refusals in all, then that answer is kept too.
 bool expert_pages_supported() {
-  static const bool supported = [] {
-    if (!vmm_supported()) return false;
+  if (!vmm_supported()) return false;
+  constexpr int kProbeShortTries = 3;
+  std::lock_guard<std::mutex> lock(g_probe_mu);
+  if (g_probe < 0) {
     try {
       DevicePieces probe;
-      return expert_pages(vmm_granularity(), 0, &probe) != nullptr;
+      g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
+      if (g_probe) g_expert_pages_refusal.clear();
+    } catch (const OutOfHostMemory& e) {
+      g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
+      if (++g_probe_short >= kProbeShortTries) g_probe = 0;
+      return false;
     } catch (const std::exception& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
-      return false;
+      g_probe = 0;
     }
-  }();
-  return supported && vmm_supported();
+  }
+  return g_probe == 1 && vmm_supported();
 }
 
 void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }
 
 std::string expert_pages_refusal() {
+  {
+    // A refusal for want of host memory not kept yet is the reason of the plan just made without mapped experts: asked
+    // for it, the driver is not probed again (the next plan's probe is), so the reason and the plan agree.
+    std::lock_guard<std::mutex> lock(g_probe_mu);
+    if (g_probe < 0 && g_probe_short > 0) return g_expert_pages_refusal;
+  }
   if (expert_pages_supported()) return {};
   if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
   if (g_vmm_fallback.load(std::memory_order_relaxed))
     return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
+  std::lock_guard<std::mutex> lock(g_probe_mu);
   return g_expert_pages_refusal.empty() ? "the driver refused a host-backed page of experts" : g_expert_pages_refusal;
 }
 

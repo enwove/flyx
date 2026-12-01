@@ -204,6 +204,7 @@ class Scheduler {
   struct Running;
   enum class Start { kRunning, kWaits, kPressure, kOver };
   void loop();
+  void reserve_session();  // load(): the first request's session, or its GPU memory, taken with the model
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
   // Gives a job its session and makes it ready.  kWaits: that session is

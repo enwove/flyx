@@ -75,8 +75,12 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   cold_ = std::move(w);
 }
 
-void OffloadRuntime::finish_prompt(cudaStream_t stream) {
-  if (mapped_) mapped_->finish_prompt(stream);
+void OffloadRuntime::finish_prompt(cudaStream_t stream, int decode_limit) {
+  if (mapped_) mapped_->finish_prompt(stream, decode_limit);
+}
+
+void OffloadRuntime::start_rounds(cudaStream_t stream) {
+  if (mapped_) mapped_->start_rounds(stream);
 }
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }

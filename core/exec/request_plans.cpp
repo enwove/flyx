@@ -375,12 +375,13 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   if (generations() > 1) return out->why = "other generations run", false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
   const int before_experts = dyn_.experts;
-  // A residency change asked first where it is (no page moves): one the backend refuses now is refused before the
-  // session's state goes to host memory and back for nothing.
+  // A residency change asked first (-1: nothing moves): one the backend refuses now is refused before the session's
+  // state goes to host memory and back for nothing.
   if (target.experts != before_experts) {
     flyx_residency_cost probe{};
-    if (const int rc = api_->set_expert_residency(bm_, before_experts, &probe); rc != 0) {
+    if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) {
       if (rc == 2) plans_off("the backend's residency stopped moving");
+      if (rc < 0) plan_remember_refused(target, before_experts, s.plan());  // not asked again from here
       return out->why = rc == 1   ? "the backend refused the residency (a request open)"
                         : rc == 2 ? "the backend's residency stopped moving: per-request plans off"
                                   : std::string("residency: ") + (api_->last_error() ? api_->last_error() : "failed"),
@@ -507,35 +508,48 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     undone = true;
     const std::string refused = err;
     if (moved_to != before_experts || cost.pages) {
-      // The split it left, else fewer experts, until a change lands whole with the weights within their bytes (a
-      // backend whose way back leaves more on the device).  A change short of room part way leaves its pages at no
-      // split a count names: the next count down gives back what it took.  The split recorded is the last one that
-      // landed; none landing, the pages' split is unknown and plans stop.
-      flyx_residency_cost back{};
+      // The split it left, until a change lands whole with the weights within their bytes (a backend whose way back
+      // is not exact leaves more: then fewer experts).  Short of room part way (FLYX_ERR_OOM, a way back up), the
+      // pages stand where it stopped: none moved, the split stays the last that landed; some, at no split a count
+      // names, and the next count down lands one (it gives back what the call took).  Another failure (a remap the
+      // driver refused for a moment, WDDM) tries the same count again, a few times, then plans stop.  The split
+      // recorded is the last one that landed; none known, plans stop.
+      constexpr int kSameCountTries = 3;
       int landed = moved_to;
       bool known = true;
-      for (int e = before_experts; e >= 0; --e) {
+      for (int e = before_experts, tries = 0; e >= 0;) {
+        flyx_residency_cost back{};
         const int rc = set_residency(e, &back);
         if (rc > 0) {  // refused, nothing moved
           if (rc == 2) plans_off("the backend's residency stopped moving");
           break;
         }
-        if (rc < 0) {
-          known = false;
-          log::warn("flyx: a request plan's way back to %d experts a layer stopped part way: %s", e,
-                    api_->last_error() ? api_->last_error() : "failed");
+        if (rc == 0) {
+          landed = e;
+          known = true;
+          flyx_memory_info m{};
+          api_->memory(bm_, &m);
+          if (m.weights <= weights_before) break;
+          --e;
+          tries = 0;
           continue;
         }
-        landed = e;
-        known = true;
-        flyx_memory_info m{};
-        api_->memory(bm_, &m);
-        if (m.weights <= weights_before) break;
+        if (back.pages) known = false;
+        log::warn("flyx: a request plan's way back to %d experts a layer stopped (%u pages moved): %s", e, back.pages,
+                  api_->last_error() ? api_->last_error() : "failed");
+        if (rc == FLYX_ERR_OOM) {
+          if (known) break;
+          --e;
+          tries = 0;
+        } else if (++tries >= kSameCountTries) {
+          known = false;
+          break;
+        }
       }
       moved_to = landed;
       set_experts(moved_to);
-      if (!known) plans_off("a residency change stopped part way: the pages' split is unknown");
-      residency_note += !known                       ? "; the way back stopped part way: per-request plans off"
+      if (!known) plans_off("a residency change's way back landed on no split: the pages' split is unknown");
+      residency_note += !known                       ? "; the way back landed on no split: per-request plans off"
                         : moved_to == before_experts ? "; the split undone"
                                                      : "; the split undone to " + std::to_string(moved_to);
     }

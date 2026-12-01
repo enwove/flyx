@@ -613,8 +613,16 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
   if (out->session_bytes > placer.room) {
     if (min_ctx > 0 && fit_gpu_only(api, bm, tiers, placer.room, max_ctx, min_ctx, fitted_ctx, out)) {
       out->ctx_limit = CtxLimit::kGpu;
-      // With host RAM, reloading the wanted context tries tiered placement before this GPU-only fallback.
-      if (!tiers_on) out->ctx_need_more = sb - placer.room;
+      // With host memory for K/V, what the GPU lacks for the context asked for placed in tiers: a session with any
+      // position in host memory keeps more on the GPU than its K/V's device part (its fixed state, the positions'
+      // scales and the stagings), so where that is more than the room, no tiered placement holds even the shortest
+      // context, while a short one wholly on the GPU fits.  The load can then trade experts for it (the engine's
+      // context trade needs the quote): Inkling-2-Mini NVFP4's default plain server on an RTX 5070 Ti kept 111
+      // experts and a 2,048-token context, refusing every longer prompt, where 0.1 GB more held the model's 1M.
+      // Where host memory cannot hold more than the GPU's own context, none (need_more_for: nothing to quote).
+      out->ctx_need_more = tiers_on ? placer.need_more_for(max_ctx, CtxLimit::kGpu, tiers.allow_auto_exact,
+                                                          *fitted_ctx, &out->ctx_host_cap)
+                                    : sb - placer.room;
       return true;
     }
     out->oom = true;
@@ -781,9 +789,18 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   // layout's, or the backend keeps no copy for this model (every position exact whatever the switch).
   flyx_seq_layout one = kept;
   one.strata_from = 1;
-  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
+  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1) {
+    // A switch an option sets is priced against nothing, but rounds past it read the copy: the backend is asked once
+    // all the same, so it loads what reads it (CUDA launches the probe's kernels, their modules loaded here and not in
+    // a request's first rounds: a 2.9K request on a load that pinned its switch ran 22% slower without).
+    if (measure && api->prepare_strata_advice && pinned && at_one.strata_from < ctx) {
+      budget->switch_measured = api->prepare_strata_advice(bm, &kept, measure, &budget->switch_report) == 0;
+      budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
+      if (!budget->switch_measured) budget->switch_report = flyx_strata_report{};
+    }
     return freeze(kept, now,
                   at_one.strata_from < ctx || pinned ? "a backend option" : "the backend keeps no copy for this model");
+  }
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
   // A backend that measures (prepare_strata_advice) may find the copy faster even with every position on the GPU: a

@@ -719,7 +719,10 @@ void check_measured_switch() {
     g_m.answer = 3000;
     Loaded opt;
     load_m(10000000, kCtx, &opt);
-    check(opt.ok && g_m.calls == 0 && opt.budget.layout.strata_from == 5000, "a backend option's switch: not measured");
+    // Asked once all the same (the backend loads what reads past the switch: CUDA's probe kernels), the switch the
+    // option's whatever it answers.
+    check(opt.ok && g_m.calls == 1 && opt.budget.layout.strata_from == 5000,
+          "a backend option's switch: the backend asked once, the option's switch kept");
     reset_m();
     g_b.lock = 3072;
     g_m.answer = 3000;
@@ -1129,6 +1132,31 @@ int main() {
           "too little host memory for the rest: it shrinks as before (" + std::to_string(ctx) + ")");
     check(b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more == 0,
           "1 GiB of host RAM can cover K/V on reload: the GPU-only shortfall is unknown");
+  }
+  {
+    // A session with any position in host memory keeps a staging on the GPU besides its device part (4.5 GiB here,
+    // more than the room): no tiered placement holds even the shortest context, a short one wholly on the GPU does.
+    // --ctx max takes that one and quotes what the GPU lacks for the context asked for in tiers, so the load can trade
+    // experts for it (Inkling-2-Mini NVFP4's default plain server, an RTX 5070 Ti: 2,048 tokens, every longer prompt
+    // refused, where 0.1 GB more held the model's 1M).
+    auto staged = fake();
+    staged.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+      const int dev = l->device_positions < l->max_ctx ? l->device_positions : l->max_ctx;
+      const uint64_t staging = dev < l->max_ctx ? 9 * kGiB / 2 : 0;
+      *out = {kGiB + staging + uint64_t(dev) * 64 * 1024, uint64_t(l->max_ctx - dev) * 64 * 1024, dev, 0, 0};
+      return 0;
+    };
+    ResourceLedger ledger;
+    plan::Budget b;
+    std::string err;
+    int ctx = 262144;
+    const plan::KvTiers tiers{-1, int64_t(64 * kGiB)};
+    const bool ok = plan::account(&staged, nullptr, false, false, &ctx, 1024, tiers, &ledger, &b, &err, true);
+    check(ok && ctx < 262144 && b.layout.device_positions >= ctx && !b.session_host_bytes &&
+              b.ctx_limit == plan::CtxLimit::kGpu && b.ctx_need_more > 0 && !b.ctx_host_cap,
+          "a host part whose staging outgrows the room: the context wholly on the GPU (" + std::to_string(ctx) +
+              "), the GPU's shortfall for the context asked for quoted (" + std::to_string(b.ctx_need_more) + ")");
+    check_shortfall_replay(staged, tiers, b, 262144, 1024, true);
   }
   {
     ResourceLedger ledger;

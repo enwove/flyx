@@ -494,6 +494,23 @@ nlohmann::json load_adjustments(const Engine& e) {
   return out;
 }
 
+// The per-request plans' changes since `epoch` (expert residency and the session's placement moved at a request's
+// boundary), for benchmark records: a prompt after a move runs on another split, which its timings carry.  bench
+// loads as run and serve do, with the plans on where they apply, so its record says where they moved.
+nlohmann::json plan_changes_since(const Engine& e, uint64_t epoch) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const Engine::PlanChange& c : e.plan_changes())
+    if (c.epoch > epoch)
+      out.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
+                     {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
+  return out;
+}
+
+// Whether the per-request plans run (null), else why not.
+nlohmann::json plan_switch_off(const Engine& e) {
+  return e.plan_dynamic() ? nlohmann::json(nullptr) : nlohmann::json(e.plan_dynamic_off());
+}
+
 // --json FILE, opened (emptied) before anything runs: a path that cannot be written fails at once, not after the
 // whole run.
 bool open_record(const Args& a, std::ofstream* f) {
@@ -662,6 +679,7 @@ int cmd_bench_prompts(const Args& a) {
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
                            {"load_adjustments", load_adjustments(*e)},
+                           {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")}};
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
@@ -699,6 +717,7 @@ int cmd_bench_prompts(const Args& a) {
     const GenerateRequest& gen = ran.gen;
     std::string err;
     Session s(e.get());
+    const uint64_t epoch = e->plan_epoch();
     // The reply's tokens as they are shown (no stop strings here: all of them), then the end token that ended it.
     std::vector<int32_t> ids;
     TextSink sink = [&ids](std::string_view, const int32_t* t, int n) {
@@ -759,6 +778,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
+                                   {"plan_changes", plan_changes_since(*e, epoch)},
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -786,6 +806,7 @@ int cmd_bench(const Args& a) {
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
                            {"load_adjustments", load_adjustments(*e)},
+                           {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
   const char* prompts[] = {
@@ -811,6 +832,7 @@ int cmd_bench(const Args& a) {
     rq.gen.ignore_eos = true;
     rq.gen.sampling = a.sampling;
     PreparedRequest pr = prepare(*e, s, rq, false);
+    const uint64_t epoch = e->plan_epoch();
     GenerateResult res;
     if (generate(s, pr.gen, TextSink(), &res, &err) != 0)
       return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
@@ -834,7 +856,8 @@ int cmd_bench(const Args& a) {
                                  {"drafter_rounds", res.drafter_rounds},
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds}});
+                                 {"lookup_rounds", res.lookup_rounds},
+                                 {"plan_changes", plan_changes_since(*e, epoch)}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.

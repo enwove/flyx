@@ -1720,7 +1720,7 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
-// set_expert_residency (ABI 61): the mapped path's resident experts change at quiescence, pages moving between the
+// set_expert_residency (ABI 62): the mapped path's resident experts change at quiescence, pages moving between the
 // device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
 // resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
 // greedy tokens each time are full residency's, and memory() reports the device bytes moved.  While a request is open
@@ -1771,6 +1771,14 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     return;
   }
   check(fresh_gen(*e, prompt, 12) == want, "4 of 8 experts resident: full residency's tokens");
+  {  // asked only (-1): it would move, and nothing moves
+    flyx_memory_info before{}, after{};
+    api->memory(e->bmodel(), &before);
+    flyx_residency_cost cost{};
+    const int rc = api->set_expert_residency(e->bmodel(), -1, &cost);
+    api->memory(e->bmodel(), &after);
+    check(rc == 0 && cost.pages == 0 && after.weights == before.weights, "asked only: 0, no page moved");
+  }
   for (int n : {2, 8, 4}) {
     flyx_memory_info before{}, after{};
     api->memory(e->bmodel(), &before);
@@ -1810,8 +1818,9 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->request_boundary(s.seq(), 1);
     flyx_residency_cost cost{};
     const int rc = api->set_expert_residency(e->bmodel(), 2, &cost);
+    const int asked = api->set_expert_residency(e->bmodel(), -1, &cost);
     api->request_boundary(s.seq(), 0);
-    check(rc == 1 && cost.pages == 0, "refused while a request is open, nothing moved");
+    check(rc == 1 && asked == 1 && cost.pages == 0, "refused while a request is open (asked only too), nothing moved");
   }
   check(fresh_gen(*e, prompt, 12) == want, "after the refusal: full residency's tokens");
 }
@@ -1963,8 +1972,9 @@ class StderrCapture {
 };
 
 // A server keeps a session for each conversation it has served and runs one request at a time.  With one request
-// active among resident sessions, its prompt's end places the experts, as with one session: session a decodes a short
-// reply and stays open, and session b's prompt then ends with a redistribution in the backend's report.  Before,
+// active among resident sessions, its prompt's end places the experts, as with one session (ranked there, moved at its
+// first round): session a decodes a short reply and stays open, and session b's request then redistributes in the
+// backend's report.  Before,
 // with a second session open nothing moved, and the placement a's reply left served every later request.  Placement
 // changes no bit: b's tokens are a fresh engine's, and two sessions decoding at once, on two threads, give each the
 // tokens it gives alone.
@@ -2036,6 +2046,9 @@ void test_sole_request_placement(const std::filesystem::path& dir, const TinySpe
 // the pages where they were, mapped again from the backend's tables, and the request goes on with them; later request
 // boundaries move pages again (the next one, then after 1, 3 ... more).  Before, the first refusal latched the
 // placement as failed and every later request threw.  Every request's tokens are a load's whose moves went through.
+// Every boundary exchanges a page pair (expert_move_pairs=1): priced, a tiny model's 12-token replies repay none (once
+// each layer's experts are sorted, no host page is hotter than any device page), so no page would move and nothing be
+// refused; the test is of the refusal, whatever the moves would repay.
 void test_refused_page_moves(const std::filesystem::path& dir, const TinySpec& base,
                              const std::vector<int32_t>& prompt) {
   TinySpec wide = base;
@@ -2054,7 +2067,8 @@ void test_refused_page_moves(const std::filesystem::path& dir, const TinySpec& b
     want_other = fresh_gen(*reference, other, 12);
   }
   // The first two page moves' first remaps refused: the first boundary that moves pages, and the next.
-  auto e = load_engine(path.string(), "cuda", {.backend_opts = options + ",vmm_faults=1:2", .verbose = 1});
+  auto e = load_engine(path.string(), "cuda",
+                       {.backend_opts = options + ",expert_move_pairs=1,vmm_faults=1:2", .verbose = 1});
   bool same = true;
   std::string report;
   {
@@ -2071,12 +2085,15 @@ void test_refused_page_moves(const std::filesystem::path& dir, const TinySpec& b
   for (size_t at = report.find("expert pages stay where they were"); at != std::string::npos;
        at = report.find("expert pages stay where they were", at + 1))
     ++refusals, last = at;
-  // The tiny model's placement settles after one exchange: the first refused, later boundaries place again (where
-  // nothing pays, they move nothing; a placement marked failed would have thrown instead).
-  const size_t later = last == std::string::npos ? last : report.find("redistributed", last);
-  check(refusals >= 1 && later != std::string::npos,
-        "the refused move reported, and later request boundaries place experts again (" + std::to_string(refusals) +
-            " refusals)");
+  // After the last refusal a later boundary's move goes through: the pages the refused ones left where they were
+  // move then (a placement marked failed would have thrown instead).
+  size_t moved_after = 0;
+  for (size_t at = last == std::string::npos ? last : report.find("redistributed ", last); at != std::string::npos;
+       at = report.find("redistributed ", at + 1))
+    moved_after += std::strtoull(report.c_str() + at + std::string("redistributed ").size(), nullptr, 10);
+  check(refusals >= 1 && moved_after > 0,
+        "the refused move reported, and a later request boundary moves the pages (" + std::to_string(refusals) +
+            " refusals, " + std::to_string(moved_after) + " pages moved after the last)");
 }
 
 // A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended
