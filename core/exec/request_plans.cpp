@@ -14,6 +14,7 @@
 // session never takes a long conversation's copies (a short device is a keep).  Every plan gives the same tokens:
 // expert pages and K/V positions read the same bits wherever they are on the mapped path.
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <cstdio>
 
@@ -378,8 +379,25 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   if (moves) {
     std::vector<plan::RequestSpan> past{span};  // requests like this one and the recent ones
     past.insert(past.end(), recent.begin(), recent.end());
+    // A later request loses at most a move back where it can come back from the plan: one continuing this request's
+    // state only in place where the plan widens the passes (its sequence holds the wider rows), the narrower passes
+    // giving back the room the experts take again, less what a session's pool keeps of them (what it keeps now where
+    // its copies take less than the buffers, else as much of the wider ones as they take: all of them, priced so).
+    // Where it cannot, its loss counts whole: a document's plan that took the experts away for good cost each of its
+    // conversation's turns 15-25% of their decode.
+    double back_ms = e.switch_ms;
+    if (best_rows > prefill_chunk_) {
+      const uint64_t ws_now = budget_.workspace.bytes(), ws_best = workspace_at(best_rows);
+      const uint64_t kept_after = ws_kept_ < ws_now ? ws_kept_ : ws_best;
+      const uint64_t returned = ws_best - std::min(ws_best, std::max(ws_now, kept_after));
+      const auto w_now = plan_weights_at(experts), w_best = plan_weights_at(best);
+      const uint64_t need = w_now && w_best && w_now->first > w_best->first
+                                ? w_now->first - w_best->first + dyn_.overshoot
+                                : 0;
+      if (need > returned + best_room) back_ms = std::numeric_limits<double>::infinity();
+    }
     const double later = plan::expected_gain(shape, now, best_point, past.data(), int(past.size()), link,
-                                             dyn_.policy.ewma, e.switch_ms);
+                                             dyn_.policy.ewma, back_ms);
     e.switch_pays = plan::judge_switch(shape, now, best_point, span, e.link_bytes, later, link, dyn_.policy,
                                        false)
                         .go;
