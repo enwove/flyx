@@ -30,8 +30,9 @@ void require(bool ok, const std::string& message) {
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }
+// trees: given-draft trees too (cpu_ref verifies them on a hyper-connected trunk only).
 void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampled,
-                  std::vector<float>* decode_trace) {
+                  std::vector<float>* decode_trace, bool trees = true) {
   const auto* api = engine.api();
   const int at = int(prompt.size());
   std::string error;
@@ -94,6 +95,7 @@ void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampl
     return std::make_pair(*it, tree ? engine.tree_plan(i) : engine.lookup_plan(i));
   };
   for (bool tree : {false, true}) {
+    if (tree && !trees) continue;
     const auto [width, plan] = plan_for(tree);
     for (bool reject : {false, true}) {
       require(api->restore(spec.seq(), 0, anchor) == at, "restore prefix");
@@ -146,9 +148,10 @@ std::vector<float> reference_trace(const std::string& stem, const std::vector<in
 }
 
 // `file`: the model file run (stem.gguf when empty), stem.json the logits it gives; `shards` beside it (--shard).
+// parent: the model has PLE (and, unless index_states says otherwise, one QSA layer); trees: check_rounds'.
 void fixture(const std::string& stem, bool parent, const std::string& backend, bool fused,
              const std::string& file = "", const std::vector<std::string>& shards = {},
-             const std::string& drafter = "") {
+             const std::string& drafter = "", int index_states = -1, bool trees = true) {
   const auto golden = nlohmann::json::parse(std::ifstream(stem + ".json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
   const auto wanted = golden.at("logits").get<std::vector<std::vector<float>>>();
@@ -176,13 +179,14 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
       return std::count_if(desc.states, desc.states + desc.n_states, [kind](const flyx_state& s) { return s.kind == kind; });
     };
     check(states_of(FLYX_STATE_PLE) == int(parent), "PLE state exists exactly when a table is present");
-    check(states_of(FLYX_STATE_INDEXER) == int(parent), "dense attention reserves no indexer state");
+    check(states_of(FLYX_STATE_INDEXER) == (index_states < 0 ? int(parent) : index_states),
+          "dense attention reserves no indexer state");
     check(engine.tokenizer().prefix().empty(), "a GGUF BOS ID alone adds no prefix");
     const int text_end = desc.vocab - 1;
     check(engine.model_file().eos_ids() == std::vector<int32_t>{text_end - 1, text_end}, "both named stop tokens");
     std::vector<float> decoded;
-    check_rounds(engine, prompt, false, backend == "cuda" ? &decoded : nullptr);
-    check_rounds(engine, prompt, true, backend == "cuda" ? &decoded : nullptr);
+    check_rounds(engine, prompt, false, backend == "cuda" ? &decoded : nullptr, trees);
+    check_rounds(engine, prompt, true, backend == "cuda" ? &decoded : nullptr, trees);
     if (decode_baseline.empty()) decode_baseline = decoded;
     else check(same_bits(decoded, decode_baseline), "graph-replayed logits match across every placement");
     const auto* api = engine.api();
@@ -933,6 +937,94 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 }
 
+// The Qwen4 sizes' networks (make_qwen4exp.py write_qwen4_family), each under a name a converter gives it, against
+// Transformers (its dense FFN a Qwen4ExpTextMLP) or, without hyper-connections, the float64 reference: Qwen4-4B's
+// (dense FFN as hyper-connections' body, tied embeddings, QSA, gated delta nets, PLE), Qwen4-27B's (dense, untied,
+// an MTP layer of a dense FFN), Qwen4-35B-A3B's (256 routed experts, 8 kept, a shared one, PLE, an MTP layer), a
+// dense model of one residual stream (QSA, gated delta nets, a plain MTP layer, tied) and one of attention alone; the
+// description each reads as; gate and up as one matrix giving the same bits; every MTP layer drafting what plain
+// decoding gives (Gate 4); routing without normalized weights (expert_weights_norm); and the files a load refuses.
+void test_qwen4_family(const std::string& dir, const std::string& backend, bool fused) {
+  struct Size {
+    const char* stem;
+    const char* arch;
+    bool hc, ple, tied, mtp;
+    int experts;  // 0: a dense FFN
+    int index_states;
+    const char* variant;
+  };
+  const Size sizes[] = {
+      {"qwen4_4b", "qwen4", true, true, true, false, 0, 1, nullptr},
+      {"qwen4_27b", "qwen4dense", true, false, false, true, 0, 1, "gate_up"},
+      {"qwen4_35b", "qwen4_moe", true, true, false, true, 256, 1, "gate_up_exps"},
+      {"qwen4_plain", "qwen4_dense", false, false, true, true, 0, 1, nullptr},
+      {"qwen4_attn", "qwen4", false, false, false, false, 0, 0, nullptr},
+      {"qwen4_unnormed", "qwen4moe", true, false, false, false, 16, 1, nullptr},
+  };
+  for (const Size& z : sizes) {
+    const std::string stem = dir + "/" + z.stem, tag = std::string(z.stem) + " (" + backend + ")";
+    {
+      ModelFile f;
+      std::string err;
+      require(f.open(stem + ".gguf", &err), err);
+      check(f.arch() == z.arch && bool(f.tensor("output.weight")) == !z.tied &&
+                bool(f.tensor("blk.0.ffn_gate_inp.weight")) == (z.experts > 0) &&
+                bool(f.tensor("blk.0.ffn_gate.weight")) == (z.experts == 0) &&
+                bool(f.tensor("output_hc_down.weight")) == z.hc,
+            tag + ": the fixture's architecture name and layout");
+    }
+    fixture(stem, z.ple, backend, fused, "", {}, "none", z.index_states, z.hc || backend == "cuda");
+
+    EngineOptions opt = base_opts(backend, fused);
+    Engine plain;
+    load_or_throw(plain, stem + ".gguf", opt, tag);
+    const flyx_model_desc& d = plain.model().desc();
+    int hc = 0, mlp = 0, bodies = 0, moe = 0, head = -1, embed = -1;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      const flyx_block& b = d.blocks[i];
+      hc += b.kind == FLYX_BLOCK_HC;
+      mlp += b.kind == FLYX_BLOCK_MLP;
+      bodies += b.kind == FLYX_BLOCK_MLP && b.mlp.body_only && b.mlp.norm.w < 0;
+      moe += b.kind == FLYX_BLOCK_MOE && b.moe.body_only == int(z.hc) && b.moe.n_experts == z.experts &&
+             b.moe.top_k == 8 && b.moe.norm_weights == int(std::string(z.stem) != "qwen4_unnormed");
+      if (b.kind == FLYX_BLOCK_HEAD && head < 0) head = i;
+      if (b.kind == FLYX_BLOCK_EMBED && embed < 0) embed = i;
+    }
+    const int layers = 4;
+    check(hc == (z.hc ? 2 + 4 * layers : 0), tag + ": hyper-connections exactly when the file has them");
+    check(z.experts ? moe == layers && mlp == 0 : mlp == layers && bodies == (z.hc ? layers : 0),
+          tag + ": routed experts or a dense MLP, a body inside hyper-connections (MLP body_only, ABI 61)");
+    check(head >= 0 && embed >= 0 &&
+              (d.blocks[head].head.w == d.blocks[embed].embed.table) == z.tied &&
+              (d.blocks[head].head.norm.w >= 0) == !z.hc,
+          tag + ": the head reads the embedding's table exactly when tied, its norm output_norm without HC");
+
+    const auto prompt = nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
+    if (z.variant)
+      check(same_bits(trace_of(stem + "_" + z.variant + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
+                      trace_of(stem + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
+            tag + ": gate and up as one matrix (" + z.variant + ") == apart, bit for bit");
+    if (z.mtp) {  // Gate 4: the file's MTP layer drafts what plain decoding gives
+      const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
+      const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
+      opt.drafter = "mtp";
+      Engine mtp;
+      load_or_throw(mtp, stem + ".gguf", opt, tag + " mtp");
+      check(mtp.model().drafters() == 1, tag + ": the file's MTP layer drafts");
+      check(fresh_generate(mtp, make_text_req(prompt, 12, false)) == want_greedy, tag + ": MTP greedy == plain");
+      check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, tag + ": MTP sampled == plain");
+    }
+  }
+  if (backend == "cpu_ref")
+    for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
+             {"qwen4_bad_ple", "without hyper-connections"},
+             {"qwen4_bad_norms", "which norms the FFN's input"},
+             {"qwen4_bad_experts", "routed experts in a file without expert_count"}}) {
+      const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
+      check(err.find(why) != std::string::npos, file + " is refused: " + err);
+    }
+}
+
 // A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
 // kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
 // rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
@@ -1122,6 +1214,7 @@ int main(int argc, char** argv) {
     fixture(dir + "/qwen4exp_mixed", true, backend, fused);
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
+    test_qwen4_family(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <limits>
 #include <set>
 #include <vector>
@@ -68,19 +69,24 @@ class Decoder final : public Model {
     int mixer = -1;
     int hc_attn_scatter = -1;
     int hc_ffn_mix = -1;
-    int moe = -1;
+    int ffn = -1;
     int hc_ffn_scatter = -1;
   };
   int hc_block(int phase, const std::string& prefix, int rank, double eps);
+  flyx_norm input_norm(const std::string& name, double eps);
+  std::string ffn_norm_name(const std::string& prefix) const;
   int gdn_block(const std::string& prefix);
   void split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
                     const char* second, int64_t second_rows);
   int attn_block(const std::string& prefix, int ratio, bool draft, const GgufMeta& m, double eps);
-  int moe_block(const std::string& prefix, const GgufMeta& m);
+  int ffn_block(const std::string& prefix, const GgufMeta& m, double eps);
+  int mlp_block(const std::string& prefix, const GgufMeta& m, double eps);
+  int moe_block(const std::string& prefix, const GgufMeta& m, double eps);
   int ple_block(const std::string& prefix);
   GgufMeta meta_;
   int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
   int embed_ = -1, head_ = -1;
+  bool hc_ = false;  // hyper-connections: streams_ residual streams; else one, a plain pre-norm residual
   bool dense_only_ = false;
   int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
   double eps_ = 0;
@@ -139,13 +145,28 @@ int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps
   return tables_.block(b);
 }
 
+// A mixer's or FFN's input.  Inside hyper-connections it is the MIX phase's mixed rows and the block a body: no norm
+// of its own, its projection written for SCATTER.  In a plain residual it is the residual normed by the layer's
+// weight (llama.cpp's names, as Qwen3.5's), and the block adds its projection.
+flyx_norm Decoder::input_norm(const std::string& name, double eps) {
+  return hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm(name, h_, 0, eps);
+}
+
+// A plain layer's FFN norm: post_attention_norm, as llama.cpp names Qwen3.5's (Transformers' post_attention_layernorm,
+// the FFN's input norm), or ffn_norm, as its other families name it.  A file with both does not say which it is.
+std::string Decoder::ffn_norm_name(const std::string& p) const {
+  const bool post = tables_.has(p + "post_attention_norm.weight"), ffn = tables_.has(p + "ffn_norm.weight");
+  require(!(post && ffn), p + "post_attention_norm.weight beside " + p + "ffn_norm.weight: which norms the FFN's input");
+  return p + (ffn ? "ffn_norm.weight" : "post_attention_norm.weight");
+}
+
 int Decoder::gdn_block(const std::string& p) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;
-  g.body_only = 1;
+  g.body_only = hc_ ? 1 : 0;
   g.out_gate_act = out_gate_act_;
-  g.norm.w = -1;
+  g.norm = input_norm(p + "attn_norm.weight", eps_);
   g.hidden = h_;
   g.nk = meta_.count("ssm.group_count");
   g.nv = meta_.count("ssm.time_step_rank");
@@ -183,8 +204,8 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   flyx_block b{};
   b.kind = FLYX_BLOCK_ATTN;
   auto& a = b.attn;
-  a.body_only = 1;
-  a.norm.w = -1;
+  a.body_only = hc_ ? 1 : 0;
+  a.norm = input_norm(p + "attn_norm.weight", eps);
   a.hidden = h_;
   a.n_heads = m.count("attention.head_count");
   a.n_kv = m.count("attention.head_count_kv");
@@ -223,7 +244,9 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   st.head_dim = a.head_dim;
   a.kv = tables_.state(st);
   a.index_q = a.index_k = a.index_q_norm.w = a.index_k_norm.w = a.index_state = -1;
-  if (!draft) {
+  // A QSA layer's indexer (ratio > 0).  A dense layer's is read where the file holds one, as a QSA model's dense layers
+  // do; a file without QSA (no attention.compress_ratios) has none.
+  if (!draft && (ratio > 0 || tables_.has(p + "indexer.q_proj.weight"))) {
     a.index_heads = m.count("attention.indexer.head_count");
     a.index_kv_heads = 1;
     a.index_dim = m.count("attention.indexer.key_length");
@@ -246,18 +269,61 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   return tables_.block(b);
 }
 
-int Decoder::moe_block(const std::string& p, const GgufMeta& m) {
+// The FFN: routed experts where the file has them (expert_count > 0: Qwen4-35B-A3B), else a dense SwiGLU MLP
+// (feed_forward_length: Qwen4-4B and -27B).  Inside hyper-connections either is a body.
+int Decoder::ffn_block(const std::string& p, const GgufMeta& m, double eps) {
+  return m.count_or("expert_count", 0, 0) > 0 ? moe_block(p, m, eps) : mlp_block(p, m, eps);
+}
+
+int Decoder::mlp_block(const std::string& p, const GgufMeta& m, double eps) {
+  for (const char* name : {"ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_gate_up_exps.weight",
+                           "ffn_down_exps.weight"})
+    require(!tables_.has(p + name), p + name + ": routed experts in a file without expert_count");
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MLP;
+  auto& f = b.mlp;
+  f.hidden = h_;
+  f.inter = m.count("feed_forward_length");
+  f.body_only = hc_ ? 1 : 0;
+  f.norm = hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm(ffn_norm_name(p), h_, 0, eps);
+  // gate and up as one matrix of their rows, as llama.cpp's converters write some families' (ffn_gate_up)
+  split_merged(p, "ffn_gate_up.weight", "ffn_gate.weight", f.inter, "ffn_up.weight", f.inter);
+  f.gate = tables_.weight(p + "ffn_gate.weight", {f.inter, h_});
+  f.up = tables_.weight(p + "ffn_up.weight", {f.inter, h_});
+  f.down = tables_.weight(p + "ffn_down.weight", {h_, f.inter});
+  return tables_.block(b);
+}
+
+int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
   flyx_block b{};
   b.kind = FLYX_BLOCK_MOE;
   auto& f = b.moe;
   f.hidden = h_;
-  f.body_only = f.norm_weights = 1;
+  f.body_only = hc_ ? 1 : 0;
   f.norm.w = f.router_bias = f.res_query = f.post_conv = f.sconv = -1;
-  f.route_scale = 1;
+  if (!hc_) f.norm = tables_.norm(ffn_norm_name(p), h_, 0, eps);
   f.n_experts = m.count("expert_count");
   f.top_k = m.count("expert_used_count");
   f.inter = m.count("expert_feed_forward_length");
   require(f.top_k <= f.n_experts, "invalid routed expert count");
+  // Routing as Transformers' Qwen4Exp: a softmax over every expert, the top_k kept and their weights normalized
+  // (norm_topk_prob).  llama.cpp's keys where a file has them: expert_weights_norm (norm_topk_prob), the gate's
+  // function (1 softmax, 2 sigmoid) and a scale on the kept weights (0: none).
+  f.norm_weights = 1;
+  if (m.has("expert_weights_norm")) {
+    require(m.at("expert_weights_norm").is_boolean(), "expert_weights_norm: not a boolean");
+    f.norm_weights = m.at("expert_weights_norm").get<bool>() ? 1 : 0;
+  }
+  const int gating = m.count_or("expert_gating_func", 1);
+  require(gating == 1 || gating == 2, "expert_gating_func " + std::to_string(gating) + " (1 softmax or 2 sigmoid)");
+  f.gating = gating == 2 ? 1 : 0;
+  f.route_scale = 1;
+  if (m.has("expert_weights_scale")) {
+    const auto& v = m.at("expert_weights_scale");
+    require(v.is_number() && std::isfinite(v.get<double>()) && v.get<double>() >= 0,
+            "expert_weights_scale: not a finite number at least 0");
+    if (v.get<double>() > 0) f.route_scale = float(v.get<double>());
+  }
   f.router = tables_.weight(p + "ffn_gate_inp.weight", {f.n_experts, h_});
   f.separate_gate_up = !tables_.has(p + "ffn_gate_up_exps.weight");
   require(f.separate_gate_up || (!tables_.has(p + "ffn_gate_exps.weight") &&
@@ -271,10 +337,16 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m) {
     f.gate_up = tables_.weight(p + "ffn_gate_up_exps.weight", {f.n_experts, product(2, f.inter), h_});
   }
   f.down = tables_.weight(p + "ffn_down_exps.weight", {f.n_experts, h_, f.inter});
-  f.shared_inter = m.has("expert_shared_feed_forward_length")
-                       ? m.count("expert_shared_feed_forward_length", 0)
-                       : 0;
+  // The shared expert: its width as the file says, else (a file without the key) as its gate matrix has it.
+  f.shared_inter = m.count_or("expert_shared_feed_forward_length", 0, 0);
+  if (!m.has("expert_shared_feed_forward_length"))
+    if (const flyx_tensor_view* t = tables_.tensor(p + "ffn_gate_shexp.weight"); t && t->ndim == 2) {
+      require(t->shape[0] > 0 && t->shape[0] <= INT_MAX, p + "ffn_gate_shexp.weight: invalid shape");
+      f.shared_inter = int(t->shape[0]);
+    }
   if (f.shared_inter) {
+    // The backends weigh the shared expert by sigmoid(ffn_gate_inp_shexp . x): an ungated one is another model.
+    require(tables_.has(p + "ffn_gate_inp_shexp.weight"), p + "ffn_gate_inp_shexp.weight: a shared expert without its gate");
     f.has_shared = 1;
     f.shared_gate =
         tables_.weight(p + "ffn_gate_shexp.weight", {f.shared_inter, h_});
@@ -345,8 +417,12 @@ int Decoder::ple_block(const std::string& prefix) {
 void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   const auto& m = meta_;
   h_ = m.count("embedding_length");
-  streams_ = m.count("hyper_connection.count", 2);
-  rank_ = m.count("hyper_connection.low_rank");
+  // Hyper-connections (Qwen4's, every released size: 4 streams of a low rank) where the file has more than one
+  // stream; else one residual stream, each mixer and FFN normed and added.
+  streams_ = m.count_or("hyper_connection.count", 1, 1);
+  hc_ = streams_ >= 2;
+  if (!hc_) streams_ = 1;
+  rank_ = hc_ ? m.count("hyper_connection.low_rank") : 0;
   wide_ = product(h_, streams_);
   const auto* token = tables_.tensor("token_embd.weight");
   require(h_ <= kMaxWidth && token && token->ndim == 2 && token->shape[0] <= kMaxVocab, "invalid embedding dimensions");
@@ -361,16 +437,25 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   out_gate_act_ = gate == "sigmoid" ? 1 : 0;
   trained_ctx_ = m.count("context_length");
   kv_fp8_by_default_ = false;
-  verify_scales_with_width_ = true;
+  // A sparse MoE's verify cost climbs with the rows a round verifies (each reads its own experts); a dense FFN's not.
+  const bool routed = m.count_or("expert_count", 0, 0) > 0;
+  verify_scales_with_width_ = routed;
 
   const int blocks = m.count("block_count");
   const int nextn = m.count_or("nextn_predict_layers", 0, 0);
   require(nextn <= 1 && nextn < blocks, "invalid nextn_predict_layers");
   const int n = blocks - nextn;
   require(n <= kMaxLayers, "too many decoder layers");
-  const int interval = m.count("full_attention_interval");
-  const auto ratios = integers(m, "attention.compress_ratios", blocks);
-  dense_only_ = std::all_of(ratios.begin(), ratios.begin() + n, [](uint64_t r) { return r == 0; });
+  // Every interval-th layer attends, the others are gated delta nets.  A file without the key has attention alone,
+  // and then no gated delta net's keys.
+  require(m.has("full_attention_interval") || !m.has("ssm.state_size"),
+          "ssm.* keys (gated delta nets) without full_attention_interval");
+  const int interval = m.count_or("full_attention_interval", 1);
+  // QSA's compression ratio of each block (0: dense attention); a file without the key has none.
+  const auto ratios = m.has("attention.compress_ratios") ? integers(m, "attention.compress_ratios", blocks)
+                                                         : std::vector<uint64_t>(size_t(blocks), 0);
+  dense_only_ = m.has("attention.compress_ratios") &&
+                std::all_of(ratios.begin(), ratios.begin() + n, [](uint64_t r) { return r == 0; });
 
   int ple_layer = -1;
   if (m.has("ple.layers") && !m.at("ple.layers").empty()) {
@@ -382,6 +467,8 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
           std::string("PLE metadata without its table (") + kPleTable +
               "): give the model's PLE-only GGUF beside it with --shard");
   require(ple_layer >= 0 || !tables_.has(kPleTable), "a PLE table without its metadata (ple.layers)");
+  // PLE adds to each hyper-connection stream (the wide residual): a file of one stream has none to add to.
+  require(ple_layer < 0 || hc_, "PLE (ple.layers) without hyper-connections (hyper_connection.count of 2 or more)");
 
   drafters::TargetSpec target{};
   target.arch = file.arch();
@@ -391,17 +478,20 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   target.gguf = true;
   target.has_post_norm_tap = true;
   target.dspark_taps = true;
-  target.hc_taps = true;
+  target.hc_taps = hc_;
 
   auto mtp_blk_prefix = [n](int comp) {
     const std::string blk = "blk." + std::to_string(n) + ".";
     return comp >= 0 ? ModelFile::companion_name(comp, blk) : blk;
   };
+  // The MTP layer: between hyper-connections as the target's layers (its head's input their collapse), or a plain
+  // pre-norm layer with its own final norm (shared_head_norm, as Qwen3.5's).  The backends run a plain MTP layer's
+  // FFN only as a dense MLP, so a plain MoE model's MTP layer is not offered.
   drafters::MtpHooks mtp_hooks{};
-  mtp_hooks.embedded = nextn == 1;
-  mtp_hooks.has_hc = true;
+  mtp_hooks.embedded = nextn == 1 && (hc_ || !routed);
+  mtp_hooks.has_hc = hc_;
   mtp_hooks.streams = streams_;
-  mtp_hooks.has_norm = false;
+  mtp_hooks.has_norm = !hc_;
   mtp_hooks.norm_offset = 0.0;
   mtp_hooks.eps = eps_;
   mtp_hooks.tensor_name = [mtp_blk_prefix](const std::string& canonical, int comp) -> std::string {
@@ -409,15 +499,18 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     if (canonical == "mtp.fc") return p + "nextn.eh_proj.weight";
     if (canonical == "mtp.norm_emb") return p + "nextn.enorm.weight";
     if (canonical == "mtp.norm_hidden") return p + "nextn.hnorm.weight";
+    if (canonical == "mtp.norm") return p + "nextn.shared_head_norm.weight";
     throw std::runtime_error("qwen4exp: unknown MTP tensor: " + canonical);
   };
   mtp_hooks.build_blocks = [this, &file, mtp_blk_prefix](int comp) -> drafters::MtpLayerBlocks {
     const GgufMeta cm = comp >= 0 ? GgufMeta(file.header().at("companions").at(size_t(comp))) : meta_;
     if (comp >= 0) {
-      require(cm.count("hyper_connection.count", 2) == streams_,
-              "MTP companion hyper_connection.count does not match target");
+      const int cs = cm.count_or("hyper_connection.count", 1, 1);
+      require((cs >= 2 ? cs : 1) == streams_, "MTP companion hyper_connection.count does not match target");
     }
-    const int mtp_rank = cm.count("hyper_connection.low_rank");
+    require(hc_ || cm.count_or("expert_count", 0, 0) == 0,
+            "an MTP layer without hyper-connections whose FFN is routed experts (the backends run a dense one)");
+    const int mtp_rank = hc_ ? cm.count("hyper_connection.low_rank") : 0;
     const double mtp_eps = cm.real_or("attention.layer_norm_rms_epsilon", eps_);
     const std::string p = mtp_blk_prefix(comp);
     drafters::MtpLayerBlocks lb{};
@@ -448,11 +541,11 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
         }
       }
     }
-    lb.hc_attn = hc_block(FLYX_HC_MIX, p + "hc_attn_", mtp_rank, mtp_eps);
+    if (hc_) lb.hc_attn = hc_block(FLYX_HC_MIX, p + "hc_attn_", mtp_rank, mtp_eps);
     lb.attn = attn_block(p, /*ratio=*/0, /*draft=*/true, cm, mtp_eps);
-    lb.hc_ffn = hc_block(FLYX_HC_MIX, p + "hc_ffn_", mtp_rank, mtp_eps);
-    lb.mlp = moe_block(p, cm);
-    lb.hc_head = hc_block(FLYX_HC_COLLAPSE, p + "nextn.hc_head_", mtp_rank, mtp_eps);
+    if (hc_) lb.hc_ffn = hc_block(FLYX_HC_MIX, p + "hc_ffn_", mtp_rank, mtp_eps);
+    lb.mlp = ffn_block(p, cm, mtp_eps);
+    if (hc_) lb.hc_head = hc_block(FLYX_HC_COLLAPSE, p + "nextn.hc_head_", mtp_rank, mtp_eps);
     return lb;
   };
 
@@ -486,13 +579,13 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   emb.embed = {h_, vocab_, tables_.weight("token_embd.weight", {vocab_, h_})};
   embed_ = tables_.block(emb);
 
-  const int hc_expand = hc_block(FLYX_HC_EXPAND, "", rank_, eps_);
+  const int hc_expand = hc_ ? hc_block(FLYX_HC_EXPAND, "", rank_, eps_) : -1;
   std::vector<LayerBlocks> layers(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) {
     const auto p = "blk." + std::to_string(i) + ".";
     LayerBlocks& L = layers[size_t(i)];
     if (i == ple_layer) L.ple = ple_block(p);
-    L.hc_attn_mix = hc_block(FLYX_HC_MIX, p + "hc_attn_", rank_, eps_);
+    if (hc_) L.hc_attn_mix = hc_block(FLYX_HC_MIX, p + "hc_attn_", rank_, eps_);
     if ((i + 1) % interval == 0) {
       require(ratios[size_t(i)] <= INT_MAX, "invalid QSA ratio");
       L.mixer = attn_block(p, int(ratios[size_t(i)]), /*draft=*/false, meta_, eps_);
@@ -500,19 +593,24 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
       require(ratios[size_t(i)] == 0, "QSA ratio on recurrent layer");
       L.mixer = gdn_block(p);
     }
-    L.hc_attn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
-    L.hc_ffn_mix = hc_block(FLYX_HC_MIX, p + "hc_ffn_", rank_, eps_);
-    L.moe = moe_block(p, meta_);
-    L.hc_ffn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
+    if (hc_) {
+      L.hc_attn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
+      L.hc_ffn_mix = hc_block(FLYX_HC_MIX, p + "hc_ffn_", rank_, eps_);
+    }
+    L.ffn = ffn_block(p, meta_, eps_);
+    if (hc_) L.hc_ffn_scatter = hc_block(FLYX_HC_SCATTER, "", rank_, eps_);
   }
-  const int output_hc = hc_block(FLYX_HC_COLLAPSE, "output_hc_", rank_, eps_);
+  // The head's input: the streams' collapse (its norm the collapse's), or the residual normed by output_norm.
+  const int output_hc = hc_ ? hc_block(FLYX_HC_COLLAPSE, "output_hc_", rank_, eps_) : -1;
 
   flyx_block head{};
   head.kind = FLYX_BLOCK_HEAD;
   head.head.hidden = h_;
   head.head.vocab = vocab_;
-  head.head.norm.w = -1;
-  head.head.w = tables_.weight("output.weight", {vocab_, h_});
+  head.head.norm = hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm("output_norm.weight", h_, 0, eps_);
+  // Tied embeddings (Qwen4-4B's tie_word_embeddings): a file without output.weight reads the embedding's table.
+  head.head.w = tables_.has("output.weight") ? tables_.weight("output.weight", {vocab_, h_})
+                                             : tables_.at(embed_).embed.table;
   head_ = tables_.block(head);
 
   target.embed = embed_;
@@ -524,21 +622,19 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   }
 
   trunk_.clear();
-  trunk_.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  trunk_.push_back({FLYX_NODE_RUN, hc_expand, 0, 0});
+  auto run = [this](int block) {
+    if (block >= 0) trunk_.push_back({FLYX_NODE_RUN, block, 0, 0});
+  };
+  run(embed_);
+  run(hc_expand);
   for (int i = 0; i < n; ++i) {
     drafters_reg_.emit_pre_visit_taps(&trunk_, i);
     const LayerBlocks& L = layers[size_t(i)];
-    if (L.ple >= 0) trunk_.push_back({FLYX_NODE_RUN, L.ple, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.hc_attn_mix, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.mixer, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.hc_attn_scatter, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.hc_ffn_mix, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.moe, 0, 0});
-    trunk_.push_back({FLYX_NODE_RUN, L.hc_ffn_scatter, 0, 0});
+    for (int block : {L.ple, L.hc_attn_mix, L.mixer, L.hc_attn_scatter, L.hc_ffn_mix, L.ffn, L.hc_ffn_scatter})
+      run(block);
     drafters_reg_.emit_taps(&trunk_, i + 1);
   }
-  trunk_.push_back({FLYX_NODE_RUN, output_hc, 0, 0});
+  run(output_hc);
   drafters_reg_.emit_post_norm_taps(&trunk_, n);
 
   if (vision_cfg.enabled) {

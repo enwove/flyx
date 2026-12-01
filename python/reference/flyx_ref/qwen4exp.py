@@ -102,17 +102,26 @@ def q8_inputs(x):
 
 
 def _experts(x, m, q8):
-    vals, ids = _linear(x, m.gate).topk(m.gate.top_k)
-    weights = vals.softmax(-1)
+    scores = _linear(x, m.gate)
+    vals, ids = scores.topk(m.gate.top_k)
+    # The kept experts' share of the softmax over all of them, renormalized among them unless norm_topk_prob is false
+    weights = vals.softmax(-1) if m.gate.norm_topk_prob else scores.softmax(-1).gather(-1, ids)
     routed = q8_inputs(x) if q8 else x
     out = x.new_zeros(x.shape)
     for r in range(len(x)):
         for expert, weight in zip(ids[r], weights[r]):
             g, u = (m.experts.gate_up_proj[expert].double() @ routed[r]).chunk(2)
             out[r] += weight * (m.experts.down_proj[expert].double() @ (F.silu(g) * u))
-    s = m.shared_expert
-    shared = _linear(F.silu(_linear(x, s.gate_proj)) * _linear(x, s.up_proj), s.down_proj)
-    return out + _linear(x, m.shared_expert_gate).sigmoid() * shared
+    return out + _linear(x, m.shared_expert_gate).sigmoid() * _dense(x, m.shared_expert)
+
+
+def _dense(x, mlp):
+    """A SwiGLU MLP: the shared expert, and the dense Qwen4 sizes' (4B, 27B) FFN in place of the routed experts."""
+    return _linear(F.silu(_linear(x, mlp.gate_proj)) * _linear(x, mlp.up_proj), mlp.down_proj)
+
+
+def _ffn(x, mlp, q8):
+    return _experts(x, mlp, q8) if hasattr(mlp, "experts") else _dense(x, mlp)
 
 
 def _ple(wide, tokens, b):
@@ -151,6 +160,21 @@ def logits(model, tokens, q8_expert_layers=()):
              else _attention(body, layer.self_attn, cfg))
         x = x + inject * y[:, None, :]
         body, inject = _mix(x, layer.mlp_hyper_connection)
-        x = x + inject * _experts(body, layer.mlp, index in q8_expert_layers)[:, None, :]
+        x = x + inject * _ffn(body, layer.mlp, index in q8_expert_layers)[:, None, :]
     out, _ = _mix(x, trunk.hyper_connection_mixer)
     return _linear(out, model.lm_head)
+
+
+@torch.inference_mode()
+def plain_logits(model, tokens, layer_norms, final_norm):
+    """The same layers on one residual stream, without hyper-connections: x += mixer(norm(x)), x += ffn(norm(x)), the
+    logits of norm(x).  layer_norms: each layer's (mixer's, FFN's) norm; norms are modules with a zero-centered weight
+    (Qwen's) and eps, as Qwen4ExpTextRMSNorm."""
+    cfg, trunk = model.config, model.model
+    x = trunk.embed_tokens.weight[tokens].double()
+    for layer, (mixer_norm, ffn_norm) in zip(trunk.layers, layer_norms):
+        h = _norm(x, mixer_norm)
+        x = x + (_gdn(h, layer.linear_attn) if layer.layer_type == "linear_attention"
+                 else _attention(h, layer.self_attn, cfg))
+        x = x + _ffn(_norm(x, ffn_norm), layer.mlp, False)
+    return _linear(_norm(x, final_norm), model.lm_head)
