@@ -117,7 +117,7 @@ Offload and load-time measurements share two per-user cache directories (`%LOCAL
 
 **`learned-<fnv1a64>.txt` format (`flyx-expert-learned 1`).** Plain ASCII text (`backends/cuda/runtime/offload/expert_order.h`, `encode_learned` / `decode_learned`), bounded to 4 KiB:
 - Header line: `flyx-expert-learned 1`
-- `rows <R>`: exponentially decaying decode rows per reply (`-1` when none has been observed yet; otherwise finite `0 <= R <= max_ctx * FLYX_MAX_WIDE_ROWS`).
+- `rows <R>`: exponentially decaying decode rows per reply (`-1` when none has been observed yet; otherwise finite `0 <= R <= INT_MAX * FLYX_MAX_WIDE_ROWS`). Because `learned-<fnv1a64>.txt` is keyed by model fingerprint and shared across `--ctx` loads, `load_learned_file` validates against the `int32_t` ABI ceiling rather than the current load's `--ctx` (so a shorter-context load keeps learned `octave` lambdas from a longer-context load), while `expected_decode_rows` caps `R` to each request's remaining `max_ctx - position` at runtime.
 - Zero or more `octave <O> <lambda>` lines: fitted prompt-mixture weight `0 <= lambda <= 1` for prompt-length octave `0 <= O < 40` (`round(log2(prompt_rows))`).
 - Concurrency: serialized per process under `save_mu_`; concurrent processes publish complete replacements via `write_file_atomic` (last writer wins, no torn reads).
 

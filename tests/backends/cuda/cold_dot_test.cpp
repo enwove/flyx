@@ -171,6 +171,32 @@ int main() {
       loaded.rows = 77;
       test::check(!cuda::load_learned_file(big_file, &loaded) && loaded.rows == 77,
                   "load_learned_file rejects file exceeding 4 KiB cap without touching output");
+      // Cross-context sharing: a learned file written by a longer-context load (rows > 4096 * FLYX_MAX_WIDE_ROWS,
+      // still within INT_MAX * FLYX_MAX_WIDE_ROWS) loads intact under the default ABI ceiling (keeping its octave
+      // lambdas), rejects values above max_learned_rows(INT_MAX), and is capped at runtime by a shorter request's
+      // remaining context_room.
+      const fs::path long_ctx_file = cap_dir / "long_ctx.txt";
+      const fs::path over_abi_file = cap_dir / "over_abi.txt";
+      {
+        cuda::LearnedPlacement long_ctx;
+        long_ctx.rows = cuda::max_learned_rows(4096) + 128.0;
+        long_ctx.mixture.learn(1024, 0.75);
+        std::ofstream out(long_ctx_file, std::ios::binary);
+        out << cuda::encode_learned(long_ctx);
+      }
+      {
+        std::ofstream out(over_abi_file, std::ios::binary);
+        out << "flyx-expert-learned 1\nrows " << std::to_string(cuda::max_learned_rows() * 2.0) << "\n";
+      }
+      cuda::LearnedPlacement cross_ctx;
+      test::check(cuda::load_learned_file(long_ctx_file, &cross_ctx) &&
+                      cross_ctx.rows == cuda::max_learned_rows(4096) + 128.0 &&
+                      std::abs(cross_ctx.mixture.at(1024, -1.0) - 0.75) < 1e-6 &&
+                      cuda::expected_decode_rows(cross_ctx.rows, 2000.0, -1, 128, 4) == 512.0,
+                  "load_learned_file preserves cross-ctx file within INT_MAX * FLYX_MAX_WIDE_ROWS and runtime caps by context_room");
+      const double saved_rows = cross_ctx.rows;
+      test::check(!cuda::load_learned_file(over_abi_file, &cross_ctx) && cross_ctx.rows == saved_rows,
+                  "load_learned_file rejects rows above INT_MAX * FLYX_MAX_WIDE_ROWS without touching output");
       fs::remove_all(cap_dir, ec);
     }
 
@@ -217,6 +243,39 @@ int main() {
                   "write_file_atomic non-ASCII path reads back identical bytes via read_small_file");
       test::check(!interfaces::read_small_file(target, payload_a.size() - 1).has_value(),
                   "read_small_file rejects files exceeding max_bytes");
+      // Mid-read I/O failure (`in.bad()`) after partial bytes must return nullopt instead of truncated data.
+      struct BadAfterPartialBuf : std::streambuf {
+        std::string prefix;
+        std::istream* owner = nullptr;
+        std::streamsize xsgetn(char* dst, std::streamsize n) override {
+          const std::streamsize k = std::min<std::streamsize>(n, std::streamsize(prefix.size()));
+          std::copy_n(prefix.data(), size_t(k), dst);
+          if (owner) owner->setstate(std::ios::badbit);
+          return k;
+        }
+      };
+      BadAfterPartialBuf bad_buf;
+      bad_buf.prefix = payload_a;
+      std::istream bad_stream(&bad_buf);
+      bad_buf.owner = &bad_stream;
+      test::check(!interfaces::read_small_stream(bad_stream, 4096).has_value() && bad_stream.bad() &&
+                      bad_stream.gcount() == std::streamsize(payload_a.size()),
+                  "read_small_stream rejects stream with badbit set even when gcount > 0");
+      struct ThrowingUnderflowBuf : std::streambuf {
+        int calls = 0;
+        char chunk[4] = {'a', 'b', 'c', 'd'};
+        int_type underflow() override {
+          if (calls++ == 0) {
+            setg(chunk, chunk, chunk + sizeof(chunk));
+            return traits_type::to_int_type(chunk[0]);
+          }
+          throw std::runtime_error("simulated I/O failure");
+        }
+      };
+      ThrowingUnderflowBuf throw_buf;
+      std::istream throw_stream(&throw_buf);
+      test::check(!interfaces::read_small_stream(throw_stream, 4096).has_value() && throw_stream.bad(),
+                  "read_small_stream returns nullopt and sets badbit on throwing underflow");
     }
     // Pre-existing read-only .part beside target must not block replacement or be modified.
     fs::path fixed_part = target;
@@ -242,6 +301,8 @@ int main() {
     // Failure path: target is an existing directory -> returns false, never throws, removes staging temp file.
     const fs::path dir_target = target.parent_path() / std::u8string(u8"existing_dir_测试");
     fs::create_directories(dir_target, ec);
+    test::check(!interfaces::read_small_file(dir_target, 4096).has_value(),
+                "read_small_file returns nullopt when path is an existing directory");
     test::check(!interfaces::write_file_atomic(dir_target, payload_a),
                 "write_file_atomic returns false when target is an existing directory");
     {

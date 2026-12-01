@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <optional>
 #include <random>
 #include <string>
@@ -21,19 +22,30 @@
 
 namespace flyx::interfaces {
 
-// Reads a small binary/text cache file, rejecting empty files or files larger than `max_bytes`
-// without buffering past `max_bytes + 1`. Never throws.
-inline std::optional<std::string> read_small_file(const std::filesystem::path& path, size_t max_bytes) noexcept {
-  if (path.empty() || max_bytes == 0) return std::nullopt;
+// Reads a small binary/text payload from `in`, rejecting empty streams, streams larger than
+// `max_bytes` (without buffering past `max_bytes + 1`), or stream I/O errors (`in.bad()`). Never throws.
+inline std::optional<std::string> read_small_stream(std::istream& in, size_t max_bytes) noexcept {
+  if (!in || max_bytes == 0) return std::nullopt;
   try {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return std::nullopt;
     std::string text(max_bytes + 1, '\0');
     in.read(text.data(), std::streamsize(max_bytes + 1));
+    if (in.bad()) return std::nullopt;
     const std::streamsize got = in.gcount();
     if (got <= 0 || size_t(got) > max_bytes) return std::nullopt;
     text.resize(size_t(got));
     return text;
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+// Reads a small binary/text cache file, rejecting empty files, files larger than `max_bytes`
+// without buffering past `max_bytes + 1`, or I/O errors (`in.bad()`). Never throws.
+inline std::optional<std::string> read_small_file(const std::filesystem::path& path, size_t max_bytes) noexcept {
+  if (path.empty() || max_bytes == 0) return std::nullopt;
+  try {
+    std::ifstream in(path, std::ios::binary);
+    return read_small_stream(in, max_bytes);
   } catch (...) {
     return std::nullopt;
   }
