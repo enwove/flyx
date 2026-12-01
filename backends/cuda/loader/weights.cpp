@@ -136,6 +136,9 @@ void make_head_fp8(flyx_bmodel* m) {
       }
     }
   }
+  // No head certified (softcapped, no room for its copy, or none it takes): neither a session nor a wide batch takes
+  // head_certify's scratch, and the batch's (alloc_batch, before this) goes.
+  if (!m->has_certified_head) release_batch_cert(m);
   CK(cudaDeviceSynchronize());
 }
 

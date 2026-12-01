@@ -243,6 +243,54 @@ void trimmable_and_granularity() {
           "after full trim, mi.speed == 0, mi.trimmable == 0, and weights return to base");
 }
 
+// A wide batch's head_certify scratch (alloc_batch's, made where the options ask for a certified head, before
+// make_head_fp8 says whether one is): given back where no head is certified, at open (make_head_fp8, a softcapped
+// head) and at trim (the step that gives back the certified head), and counted with the certified head's copies while
+// both are held (head_speed_bytes, flyx_memory_info::speed).
+void batch_cert_scratch() {
+  auto model = [](flyx_bmodel& m, float softcap) {
+    HeadBlock h{};
+    h.hidden = 32;
+    h.vocab = 64;
+    auto* w = m.alloc<bf16>(size_t(h.hidden) * h.vocab);
+    CK(cudaMemset(w, 0, size_t(h.hidden) * h.vocab * sizeof(bf16)));
+    h.w = w;
+    h.softcap = softcap;
+    m.blocks.emplace_back(h);
+    m.vocab = h.vocab;
+    m.wide_rows = FLYX_MAX_WIDE_ROWS;
+  };
+  {
+    flyx_bmodel m;
+    model(m, 1.f);
+    const size_t before = m.bytes;
+    alloc_batch(&m);
+    const uint64_t scratch = batch_cert_bytes(&m);
+    require(m.batch && m.batch->logits && scratch > 0, "a wide batch's head_certify scratch made at open");
+    make_head_fp8(&m);
+    require(!m.has_certified_head && batch_cert_bytes(&m) == 0 && m.bytes == before + batch_logits_bytes(&m) &&
+                head_speed_bytes(&m) == 0,
+            "a softcapped head: no certified head, and the batch's scratch given back at open");
+  }
+  {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t batched = m.bytes;
+    const uint64_t scratch = batch_cert_bytes(&m);
+    make_head_fp8(&m);
+    const size_t certified = m.bytes;
+    flyx_memory_info mi{};
+    require(m.has_certified_head && scratch > 0 && batch_cert_bytes(&m) == scratch &&
+                head_speed_bytes(&m) == certified - batched + scratch && memory(&m, &mi) == 0 &&
+                mi.speed == head_speed_bytes(&m),
+            "a certified head: its copies and the batch's scratch counted for speed");
+    require(trim(&m, UINT64_MAX) == certified - batched + scratch && !m.has_certified_head &&
+                batch_cert_bytes(&m) == 0 && head_speed_bytes(&m) == 0 && m.bytes == batched - scratch,
+            "trim gives back the certified head and the batch's scratch with it");
+  }
+}
+
 void oom_paths() {
   flyx_seq dry;
   dry.dry = true;
@@ -7738,6 +7786,7 @@ int main(int argc, char** argv) {
     staging_file_ranges();
     certified_head_capability();
     trimmable_and_granularity();
+    batch_cert_scratch();
     strata_scratch_rows();
     copy_chunk_plans();
     copy_ring_shapes();

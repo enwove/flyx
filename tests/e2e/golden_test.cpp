@@ -5902,6 +5902,28 @@ int device_memory(const std::string& model, const std::string& backend, const st
   const int64_t e1 = device_held(plain.get());
   check(e1 <= e0 + slack,
         "an engine loaded and unloaded: device memory back (" + std::to_string((e1 - e0) >> 20) + " MB apart)");
+  {
+    // What the backend keeps for speed given back whole (trim): the certified head's copy and, with rounds of several
+    // sessions of up to 64 rows (wide=1), the batch's head_certify scratch with it; the weights then those of an
+    // engine that certifies no head.
+    auto cert = make(model, backend, false, "none", false, "wide=1");
+    auto whole = make(model, backend, false, "none", false, "wide=1,head_cert=0");
+    flyx_memory_info a{}, b{};
+    const auto* api = cert->api();
+    // Before the trim: the two hold the same weights past what they keep for speed (flyx_memory_info::speed).
+    flyx_memory_info held{}, held_whole{};
+    const bool queried = api->memory(cert->bmodel(), &held) == 0 && api->memory(whole->bmodel(), &held_whole) == 0;
+    check(queried && held.weights - held.speed == held_whole.weights - held_whole.speed,
+          "what is kept for speed counts the certified head and a wide batch's scratch for it: " +
+              std::to_string(held.weights - held.speed) + " bytes of weights past it against " +
+              std::to_string(held_whole.weights - held_whole.speed) + " without a certified head");
+    const bool measured = api->trim && api->trim(cert->bmodel(), UINT64_MAX) > 0 &&
+                          (api->trim(whole->bmodel(), UINT64_MAX), true) && api->memory(cert->bmodel(), &a) == 0 &&
+                          api->memory(whole->bmodel(), &b) == 0;
+    check(measured && a.weights == b.weights && a.speed == 0,
+          "trim gives back the certified head and a wide batch's scratch for it: " + std::to_string(a.weights) +
+              " bytes of weights against " + std::to_string(b.weights) + " without a certified head");
+  }
   graph_memory(model, backend, prompt, "all", 0);
   graph_after_batch(model, backend, prompt);
   graph_switching(model, backend, prompt);

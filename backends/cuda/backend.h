@@ -2309,7 +2309,7 @@ uint64_t batch_dflash_bytes(const DFlashBlock& d);
 // load estimate's (its shape model).  The certified head's scratch beside them is the certified head's, a copy kept for
 // speed (head_speed_bytes) that the estimate leaves out.
 uint64_t batch_logits_bytes(const flyx_bmodel* m);
-// The batch rounds' head_certify scratch given back (where the certified head goes: trim), and its bytes.
+// The batch rounds' head_certify scratch given back (where no head is certified: make_head_fp8, trim), and its bytes.
 void release_batch_cert(flyx_bmodel* m);
 uint64_t batch_cert_bytes(const flyx_bmodel* m);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
