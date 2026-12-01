@@ -67,8 +67,9 @@ int main(int argc, char** argv) {
     return 2;
   }
   {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
-    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits
-    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention;
+    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
+    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
+                       filtered_test != test_inkling2_loop_ctrl;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small);
