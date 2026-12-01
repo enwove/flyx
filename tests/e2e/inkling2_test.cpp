@@ -1832,10 +1832,10 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     // Prefill quiescence barrier (begin = 2): sole open request may change residency; a second open request blocks it.
     api->request_boundary(s.seq(), 2);
     const int barrier_asked = api->set_expert_residency(e->bmodel(), -1, &cost);
-    flyx_residency_cost down{}, up{};
-    const int barrier_down = api->set_expert_residency(e->bmodel(), 2, &down);
-    const int barrier_up = api->set_expert_residency(e->bmodel(), 4, &up);
-    check(barrier_asked == 0 && barrier_down == 0 && barrier_up == 0 && down.pages > 0 && up.pages > 0,
+    flyx_residency_cost up{}, down{};
+    const int barrier_up = api->set_expert_residency(e->bmodel(), 8, &up);
+    const int barrier_down = api->set_expert_residency(e->bmodel(), 4, &down);
+    check(barrier_asked == 0 && barrier_up == 0 && barrier_down == 0 && up.pages > 0 && down.pages == up.pages,
           "request_boundary(2) permits set_expert_residency for sole open request");
     Session s2(e.get());
     if (!s2.init(&error)) throw std::runtime_error(error);
@@ -4511,9 +4511,9 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Real CUDA mapped-expert prefill loan round-trip: lend experts 4 -> 2, lower temporary 4096-row prefill plan,
-        // run 4300-token prefill, free wide plan, cross request_boundary(2), return experts 2 -> 4, decode 16 tokens;
-        // verify bit-identical prefill/decode logits, tokens, and exact weight+workspace byte restoration.
+        // Real CUDA mapped-expert prefill loan round-trip: move to 8 resident experts, lend 8 -> 4, lower temporary
+        // 4096-row prefill plan, run 4300-token prefill, free wide plan, cross request_boundary(2), return 4 -> 8,
+        // decode 16 tokens; verify bit-identical prefill/decode logits, tokens, and exact weight+workspace restoration.
         {
           const auto mapped_path = dir / "tiny_inkling2_mapped.gguf";
           const std::string mapped_opts = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4,expert_adapt=1";
@@ -4534,18 +4534,44 @@ int main(int argc, char** argv) {
             std::string err;
             if (!sr.init(&err)) throw std::runtime_error("mapped loan ref decode init: " + err);
             ref_tok = run_gen(sr, k_prompt, 16, false);
-            check(eng_ref->api()->logits(sr.seq(), 0, ref_d_logits.data()) == 0, "mapped loan ref: decode logits");
+          }
+          {
+            Session sr(eng_ref.get());
+            std::string err;
+            if (!sr.init(&err)) throw std::runtime_error("mapped loan ref logits init: " + err);
+            const auto* api_r = eng_ref->api();
+            api_r->request_boundary(sr.seq(), 1);
+            const int n_tok = int(k_prompt.size());
+            flyx_gen_params gp{};
+            gp.top_p = 1.0f;
+            for (int pos = 0; pos < n_tok;) {
+              const int cnt = std::min(256, n_tok - pos);
+              const bool last = pos + cnt == n_tok;
+              check(api_r->prefill(eng_ref->prefill_plan(), sr.seq(), k_prompt.data() + pos, cnt,
+                                   last ? &gp : nullptr) == 0,
+                    "mapped loan ref: w=256 prefill pass");
+              pos += cnt;
+            }
+            flyx_round_result rr{};
+            check(api_r->read(sr.seq(), &rr) == 0, "mapped loan ref: read first token");
+            for (int i = 1; i < 16; ++i)
+              check(api_r->launch(eng_ref->round_plan(0), sr.seq(), &gp) == 0 && api_r->read(sr.seq(), &rr) == 0,
+                    "mapped loan ref: decode round");
+            check(api_r->logits(sr.seq(), 0, ref_d_logits.data()) == 0, "mapped loan ref: decode logits");
+            api_r->request_boundary(sr.seq(), 0);
           }
 
           const auto* api = eng_ref->api();
+          flyx_residency_cost c_seed{}, c_lend{}, c_ret{};
+          check(api->set_expert_residency(eng_ref->bmodel(), 8, &c_seed) == 0 && c_seed.pages > 0,
+                "mapped loan: seed 8 resident experts");
           Session sl(eng_ref.get());
           std::string err;
           check(sl.init(&err), "mapped loan: init session: " + err);
           flyx_memory_info m0{}, m_lent{}, m_wide{}, m_end{};
           check(api->memory(eng_ref->bmodel(), &m0) == 0, "mapped loan: initial memory()");
-          flyx_residency_cost c_lend{}, c_ret{};
-          check(api->set_expert_residency(eng_ref->bmodel(), 2, &c_lend) == 0 && c_lend.pages > 0,
-                "mapped loan: lend experts 4 -> 2");
+          check(api->set_expert_residency(eng_ref->bmodel(), 4, &c_lend) == 0 && c_lend.pages > 0,
+                "mapped loan: lend experts 8 -> 4");
           check(api->memory(eng_ref->bmodel(), &m_lent) == 0 && m_lent.weights < m0.weights,
                 "mapped loan: weight bytes decreased after lend");
           flyx_plan* wide_plan = nullptr;
@@ -4571,8 +4597,8 @@ int main(int argc, char** argv) {
           check(api->logits(sl.seq(), 0, loan_p_logits.data()) == 0, "mapped loan: prefill logits");
           api->plan_free(wide_plan);
           api->request_boundary(sl.seq(), 2);
-          check(api->set_expert_residency(eng_ref->bmodel(), 4, &c_ret) == 0 && c_ret.pages > 0,
-                "mapped loan: return experts 2 -> 4 at request_boundary(2)");
+          check(api->set_expert_residency(eng_ref->bmodel(), 8, &c_ret) == 0 && c_ret.pages == c_lend.pages,
+                "mapped loan: return experts 4 -> 8 at request_boundary(2)");
           std::vector<int32_t> loan_tok{rr.tokens[0]};
           flyx_gen_params gp{};
           gp.top_p = 1.0f;

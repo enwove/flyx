@@ -532,7 +532,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       if (n > 1) std::memcpy(mtp_p + 3, in->pos_3d, size_t(n - 1) * 3 * sizeof(int32_t));
       CK(cudaMemcpyAsync(m->prefill_pos3d, pos3d_host.data(), need_p * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
       ps.pos_3d = m->prefill_pos3d;
-      ps.mtp_pos3d = m->prefill_pos3d + size_t(n) * 3;
+      ps.mtp_pos_3d = m->prefill_pos3d + size_t(n) * 3;
     }
     // A prefill reads the caches through the stagings: the copy at home in host memory.
     s->copy_home(false);
