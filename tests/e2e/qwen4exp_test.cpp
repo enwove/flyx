@@ -887,10 +887,10 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       so.max_sessions = 1;
       std::string err;
       eo.shards = {table};
-      Scheduler with(partial, eo, so, nullptr);
+      Scheduler with(partial, eo, so);
       check(with.ok(&err), "a scheduler opens the split without its table's file, the table given: " + err);
       eo.shards.clear();
-      Scheduler without(partial, eo, so, nullptr);
+      Scheduler without(partial, eo, so);
       check(!without.ok(&err) && err.find("missing split GGUF shard 3 of 3") != std::string::npos,
             "... and without it is refused: " + err);
     }
@@ -985,6 +985,14 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
 }
 
+// A conversation of one user message.
+std::vector<ChatMessage> user_says(const std::string& text) {
+  ChatMessage m;
+  m.role = "user";
+  m.content = text;
+  return {m};
+}
+
 // A small ChatML template of Qwen's tagged replies (thinking, XML tool calls), standing in for the one a Qwen4 GGUF
 // lacks (--chat-template): Qwen4Tokenizer renders in code and is not public.
 constexpr const char* kTaggedTemplate = R"({%- if tools %}<|im_start|>system
@@ -1022,7 +1030,7 @@ void test_qwen4_chat(const std::string& dir) {
     load_or_throw(bare, file, opt, "qwen4 without a template");
     RenderedChat rc;
     std::string err;
-    check(!bare.chat().ok() && !bare.chat().render({{"user", "hi"}}, {}, ChatOptions{}, &rc, &err) &&
+    check(!bare.chat().ok() && !bare.chat().render(user_says("hi"), {}, ChatOptions{}, &rc, &err) &&
               err.find("--chat-template") != std::string::npos,
           "a file without a chat template says to give one: " + err);
   }
@@ -1040,7 +1048,7 @@ void test_qwen4_chat(const std::string& dir) {
   // A user's markers stay text; the template's are its tokens.
   RenderedChat rc;
   std::string err;
-  require(engine.chat().render({{"user", "say <think> or </tool_call>"}}, {}, ChatOptions{}, &rc, &err), err);
+  require(engine.chat().render(user_says("say <think> or </tool_call>"), {}, ChatOptions{}, &rc, &err), err);
   const auto ids = tok.encode(rc.text, &rc.literal);
   check(std::count(ids.begin(), ids.end(), think) == 1 && std::count(ids.begin(), ids.end(), call_end) == 0,
         "the user's <think> and </tool_call> are text, the generation prompt's <think> its token");
@@ -1064,7 +1072,7 @@ void test_qwen4_chat(const std::string& dir) {
     "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}, "required": ["tz"]}}})")};
   ChatOptions off;
   off.enable_thinking = false;
-  require(engine.chat().render({{"user", "time?"}}, tools, off, &rc, &err), err);
+  require(engine.chat().render(user_says("time?"), tools, off, &rc, &err), err);
   ReplyRules rules;
   rules.tools = ReplyRules::kForced;
   rules.forced = "get_time";
