@@ -1076,8 +1076,11 @@ struct SparseIndex {
 // first row's position and selected groups, trace_cap tiles round.
 struct QsaCtl {
   int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
-  // Groups found and missed (fetched, or read in host memory: overflow); positions copied to host memory.
+  int round;                             // the tile is a round's (a pass of at most wide_rows rows)
+  // Groups found and missed (fetched, or read in host memory: overflow); positions copied to host memory; of those,
+  // the rounds' tiles and what they missed.
   unsigned long long hits, missed, overflow, flushed;
+  unsigned long long round_tiles, round_missed, round_overflow;
 };
 struct QsaCache {
   void *host_k = nullptr, *host_v = nullptr;

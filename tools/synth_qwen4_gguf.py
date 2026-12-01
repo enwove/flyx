@@ -70,8 +70,8 @@ def quant_chunk(rng, ggml_type, blocks):
 def float_chunk(rng, ggml_type, n, fill):
     if fill == "ones":
         v = np.ones(n, np.float32)
-    elif fill == "decay":  # ssm_a: values a GDN's decay takes from either sign convention
-        v = rng.uniform(-1.0, 0.5, n).astype(np.float32)
+    elif fill == "decay":  # ssm_a: -exp(A_log), as llama.cpp's converter writes it (A_log in [-1, 1])
+        v = (-np.exp(rng.uniform(-1.0, 1.0, n))).astype(np.float32)
     else:
         v = (rng.standard_normal(n) * float(fill)).astype(np.float32)
     if ggml_type == F32:

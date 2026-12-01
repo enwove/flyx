@@ -2132,13 +2132,16 @@ void seq_free(flyx_seq* s) {
       const QsaCache& c = s->kv[size_t(idx)].qsa;
       QsaCtl ctl{};
       if (cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+      const double group_mib = double(c.group) * c.row * 2 / 1048576.0;  // a group's K and V
       if (s->m->opt.qsa_stats)
-        std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %llu groups "
-                             "found, %llu missed (%llu of them read in host memory; %.1f MiB), %llu positions to host "
-                             "memory (%.1f MiB), %d tiles\n",
-                     idx, c.slots, c.group, c.ring_window(1), c.tail, ctl.hits, ctl.missed, ctl.overflow,
-                     double(ctl.missed) * c.group * c.row * 2 / 1048576.0, ctl.flushed,
-                     double(ctl.flushed) * c.row * 2 / 1048576.0, ctl.now);
+        std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %d tiles: %llu "
+                             "groups found, %llu missed (%llu of them read in host memory; %.1f MiB), %llu positions "
+                             "to host memory (%.1f MiB); rounds: %llu tiles, %llu missed (%llu in host memory), %.3f "
+                             "MiB a round\n",
+                     idx, c.slots, c.group, c.ring_window(1), c.tail, ctl.now, ctl.hits, ctl.missed, ctl.overflow,
+                     double(ctl.missed) * group_mib, ctl.flushed, double(ctl.flushed) * c.row * 2 / 1048576.0,
+                     ctl.round_tiles, ctl.round_missed, ctl.round_overflow,
+                     ctl.round_tiles ? double(ctl.round_missed) * group_mib / double(ctl.round_tiles) : 0.0);
       if (!c.trace) continue;
       const int tiles = ctl.now, kept = std::min(tiles, c.trace_cap), first = tiles - kept;
       std::vector<int> rows(size_t(c.trace_cap) * (c.keep + 1));

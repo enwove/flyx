@@ -98,6 +98,10 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   const int r = first + blockIdx.x, base = P->position;
   if ((base + tree_depth(tree, r) + 1) / c.group <= c.keep) return;  // it reads every position: none selected
   const int ring_lo = max(c.sink, base - c.ring_window(reach)), now = c.ctl->now;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    c.ctl->round = reach <= c.wide_rows;
+    if (reach <= c.wide_rows) ++c.ctl->round_tiles;
+  }
   if (c.trace && blockIdx.x == 0) {  // qsa_trace: the tile's first row
     int* t = c.trace + size_t((now - 1) % c.trace_cap) * (c.keep + 1);
     if (threadIdx.x == 0) t[0] = base + tree_depth(tree, r);
@@ -121,8 +125,9 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
 __global__ void k_qsa_place(QsaCache c) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= c.ctl->n_miss) return;
-  const int g = c.misses[i], now = c.ctl->now;
+  const int g = c.misses[i], now = c.ctl->now, round = c.ctl->round;
   atomicAdd(&c.ctl->missed, 1ull);
+  if (round) atomicAdd(&c.ctl->round_missed, 1ull);
   for (int tries = 0; tries < 2 * c.slots; ++tries) {
     const int h = int(unsigned(atomicAdd(&c.ctl->hand, 1)) % unsigned(c.slots));
     const int s = *static_cast<volatile int*>(c.stamp + h);
@@ -138,6 +143,7 @@ __global__ void k_qsa_place(QsaCache c) {
   c.placed[i] = -1;
   c.map[g] = -2 - g * c.group;
   atomicAdd(&c.ctl->overflow, 1ull);
+  if (round) atomicAdd(&c.ctl->round_overflow, 1ull);
 }
 
 __global__ void k_qsa_fetch(QsaCache c, KvRef kv) {
