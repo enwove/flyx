@@ -280,6 +280,10 @@ struct BackendOptions {
   PageableKvMode pageable_kv = PageableKvMode::automatic;
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
+  // Where the load's strata advice has nothing to measure (the switch at its floor, or no depth worth measuring) but
+  // rounds past the switch read the copy: 1 launches the probe's kernels once at load all the same (the unpriced
+  // warm-up), so their modules load there and not in a request's first round past the switch.
+  int strata_warm = 0;
 };
 // The core's placement trial is authoritative over a backend default.
 inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* out) {

@@ -1027,9 +1027,14 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     int rows = 1;
     for (const auto& w : widths) rows = std::max(rows, w.rows);
     const std::vector<int> depths = strata_profile::schedule(at, fallback, rows, req->round_at);
-    if (depths.size() < 2)
-      return finish(FLYX_STRATA_DEFAULT, fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
-                                                                      : "no depth worth measuring before the switch");
+    if (depths.size() < 2) {
+      const char* why = fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
+                                                    : "no depth worth measuring before the switch";
+      // Option strata_warm: the rounds past the switch read the copy all the same, so the probe's kernels load here
+      // (unpriced's warm-up) and not in a request's first round past it (DSpark at the server's defaults, Inkling-2-Mini
+      // NVFP4 on an RTX 5070 Ti: 129 ms of the first round after a fresh 2.9K-token prompt, 1.4 s on a cold file cache).
+      return m->opt.strata_warm ? unpriced(why) : finish(FLYX_STRATA_DEFAULT, why);
+    }
     const strata_profile::Key key = strata_key(m, *layout, *req, widths, placed, depths);
     const std::string dir = req->cache_dir ? req->cache_dir : "";
     // The load's probe time: what the engine says its earlier calls took (reserve-floor retries and reopens of the

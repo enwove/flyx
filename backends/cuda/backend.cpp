@@ -284,6 +284,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("ddr_probe", &BackendOptions::ddr_probe),
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
+      whole_opt("strata_warm", &BackendOptions::strata_warm),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
