@@ -197,9 +197,11 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   flyx_seq_size sz{};
   if (keep) {
     // Where it is, its bill as it is: its sequence kept, so no wider passes than it holds, and narrower ones only
-    // where their buffers go (a session with copies in host memory keeps the slab it overlays).
+    // where their buffers go.  A session with copies, on the GPU or in host memory, can map the prefill slab under
+    // them and keep its pages: narrower buffers then need new room, and where the device had none the backend was
+    // left without any (NVFP4 at --ctx 1048576, 4,096-row passes to 2,048 with the copies on the GPU).
     if (room < session.size.device || host < session.size.host) return false;
-    if (rows < prefill_chunk_ && std::min(session.layout.copy_host, session.size.copies) > 0) return false;
+    if (rows < prefill_chunk_ && session.size.copies > 0) return false;
     l = session.layout;
     sz = session.size;
   } else if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
