@@ -708,4 +708,342 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   dyn_.link.other_cost = fit.other;
 }
 
+uint64_t Engine::loan_workspace_at(int rows) const {
+  if (rows <= 0) return 0;
+  if (dyn_.prefill_row_bytes > 0)
+    return dyn_.prefill_fixed_bytes + uint64_t(rows) * dyn_.prefill_row_bytes;
+  if (const auto it = workspace_at_.find(rows); it != workspace_at_.end()) return it->second;
+  const uint64_t ws = budget_.workspace.bytes();
+  const int base = std::max(1, prefill_chunk_);
+  if (!workspace_at_.empty()) {
+    const auto widest = std::prev(workspace_at_.end());
+    if (widest->first > base && widest->second > ws)
+      return ws + (widest->second - ws) / uint64_t(widest->first - base) * uint64_t(std::max(0, rows - base));
+  }
+  return ws > 0 ? ws / uint64_t(base) * uint64_t(rows) : 0;
+}
+
+flyx_plan* Engine::active_prefill_plan() const {
+  if (loan_.active.load(std::memory_order_acquire) && loan_.wide_plan) return loan_.wide_plan;
+  return plans_.prefill;
+}
+
+int Engine::active_prefill_chunk() const {
+  if (loan_.active.load(std::memory_order_acquire) && loan_.wide_chunk > prefill_chunk_) return loan_.wide_chunk;
+  return prefill_chunk_;
+}
+
+int Engine::active_prefill_end(int pos, int tokens, int next_cut) const {
+  if (!loan_.active.load(std::memory_order_acquire) || loan_.wide_chunk <= prefill_chunk_)
+    return prefill_end(pos, tokens, next_cut);
+  const int base = prefill_base();
+  const int start = pos / prefill_align_ * prefill_align_;
+  const int limit = start + std::min(loan_.wide_chunk, tokens - start);
+  int end = start + std::min(base, tokens - start);
+  // Class K: preserve any original <= FLYX_MAX_ROWS short tail on the base grid, matching widen_prefill/prefill_end.
+  while (end - pos > FLYX_MAX_ROWS && end < limit && end < next_cut) {
+    const int next = end + std::min(base, tokens - end);
+    if (next > limit || std::min(next, next_cut) - end <= FLYX_MAX_ROWS) break;
+    end = next;
+  }
+  return end;
+}
+
+bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note) {
+  if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return false;
+  if (opt_.prefill_chunk > 0) return false;        // honor explicit --prefill-chunk
+  if (prefill_base() <= FLYX_MAX_ROWS) return false;  // Class K: never merge <= FLYX_MAX_ROWS passes into > FLYX_MAX_ROWS
+  if (generations() != 1) return false;            // sole active generation only
+  if (loan_.active.load(std::memory_order_acquire) || loan_.yield_requested.load(std::memory_order_acquire))
+    return false;
+  if (to - from <= prefill_chunk_) return false;
+
+  const int max_rows = std::min(opt_.max_ctx, backend_max_prefill_rows());
+  if (max_rows <= prefill_chunk_) return false;
+
+  // Probe residency availability before planning.
+  flyx_residency_cost probe{};
+  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0) {
+    if (rc == 2) plans_off("the backend's residency stopped moving");
+    return false;
+  }
+
+  plan::LoanRequest req;
+  int base_experts = -1;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    base_experts = dyn_.experts;
+    req.shape = dyn_.shape;
+    req.rates = dyn_.loan_rates;
+    if (dyn_.link.bytes_per_ms > 0) req.rates.link_bytes_per_ms = dyn_.link.bytes_per_ms;
+  }
+  if (base_experts < 0) return false;
+
+  req.base_point = plan_point(s.plan(), base_experts);
+  req.from = from;
+  req.to = to;
+  req.base_chunk = prefill_chunk_;
+  req.align = prefill_align_;
+  req.max_rows = max_rows;
+  req.free_vram = ledger_.available();
+  const auto ram = os::system_memory();
+  const uint64_t os_host_room =
+      plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+  req.host_free = std::min(host_ledger_.available(), os_host_room);
+  req.weights_at = [this](int e) { return plan_weights_at(e); };
+  req.workspace_at = [this](int r) { return loan_workspace_at(r); };
+
+  const plan::LoanChoice choice = plan::plan_prefill_loan(req);
+  if (!choice.go || choice.candidates.empty()) return false;
+
+  auto record_sample = [](std::deque<double>& q, double v) {
+    q.push_back(v);
+    while (q.size() > kRecentMoves) q.pop_back();
+    return lower_median(q);
+  };
+
+  flyx_memory_info base_mi{};
+  api_->memory(bm_, &base_mi);
+  const uint64_t weights_before = base_mi.weights;
+
+  int cur_experts = base_experts;
+  bool any_pages_moved = false;
+  bool residency_stopped = false;
+  for (const auto& cand : choice.candidates) {
+    if (cand.experts != cur_experts) {
+      flyx_memory_info before{}, after{};
+      api_->memory(bm_, &before);
+      flyx_residency_cost cost{};
+      const double t0 = os::now_ms();
+      const int rc = api_->set_expert_residency(bm_, cand.experts, &cost);
+      const double wall = os::now_ms() - t0;
+      api_->memory(bm_, &after);
+      if (cost.pages) any_pages_moved = true;
+      if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+      if (rc == 0) {
+        const bool shrunk = cand.experts < cur_experts;
+        const uint64_t moved_bytes =
+            cost.bytes ? cost.bytes
+                       : (before.weights > after.weights ? before.weights - after.weights
+                                                         : after.weights - before.weights);
+        if (shrunk && moved_bytes > 0 && wall > 0) {
+          std::lock_guard<std::mutex> lock(plan_mu_);
+          dyn_.loan_rates.lend_bytes_per_ms = record_sample(dyn_.lend_rate_samples, double(moved_bytes) / wall);
+          dyn_.loan_rates.lend_fixed_ms = 0.0;
+        }
+        cur_experts = cand.experts;
+      } else {
+        if (rc == 2) {
+          plans_off("the backend's residency stopped moving");
+          residency_stopped = true;
+          break;
+        }
+        if (rc == FLYX_ERR_OOM) continue;  // try narrower candidate
+        break;
+      }
+    }
+
+    flyx_memory_info ws_before{}, ws_after{};
+    api_->memory(bm_, &ws_before);
+    flyx_plan* wide = nullptr;
+    const double ta0 = os::now_ms();
+    const int rc = plan::lower_prefill(api_, bm_, *model_, cand.rows, &wide);
+    const double wall_alloc = os::now_ms() - ta0;
+    api_->memory(bm_, &ws_after);
+    if (rc == 0 && wide) {
+      const uint64_t actual_ws =
+          ws_after.workspace > ws_before.workspace ? ws_after.workspace - ws_before.workspace : cand.ws_bytes;
+      if (actual_ws > 0 && wall_alloc > 0) {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.loan_rates.alloc_bytes_per_ms = record_sample(dyn_.alloc_rate_samples, double(actual_ws) / wall_alloc);
+        dyn_.loan_rates.alloc_fixed_ms = 0.0;
+      }
+      Lease ws_lease;
+      if (actual_ws > 0) {
+        std::string lease_err;
+        ws_lease = ledger_.reserve("workspace", "prefill_loan", actual_ws, &lease_err);
+        if (!ws_lease) {
+          ws_lease = ledger_.reserve("workspace", "prefill_loan", 0, nullptr);
+          if (ws_lease) ledger_.resize(&ws_lease, actual_ws, nullptr, /*past_budget=*/true);
+        }
+      }
+      loan_.wide_plan = wide;
+      loan_.wide_chunk = cand.rows;
+      loan_.base_experts = base_experts;
+      loan_.current_experts = cur_experts;
+      loan_.lend_bytes = weights_before > ws_after.weights ? weights_before - ws_after.weights : 0;
+      loan_.ws_bytes = actual_ws;
+      loan_.ws_lease = std::move(ws_lease);
+      loan_.yield_requested.store(false, std::memory_order_release);
+      loan_.active.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.experts = cur_experts;
+      }
+      if (opt_.verbose)
+        log::info("flyx: prefill loan: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB lent; est %.0f -> %.0f ms)",
+                  prefill_chunk_, cand.rows, base_experts, cur_experts, double(actual_ws) / 1e9,
+                  double(loan_.lend_bytes) / 1e9, choice.base_ms, cand.total_ms);
+      if (note) {
+        char buf[192];
+        std::snprintf(buf, sizeof buf, "prefill loan: %d -> %d rows, %d -> %d experts (%.2f GB ws, %.2f GB lent)",
+                      prefill_chunk_, cand.rows, base_experts, cur_experts, double(actual_ws) / 1e9,
+                      double(loan_.lend_bytes) / 1e9);
+        *note = buf;
+      }
+      return true;
+    }
+    if (wide) api_->plan_free(wide);
+    if (rc == FLYX_ERR_OOM) {
+      if (opt_.verbose) log::info("flyx: prefill loan %d rows OOM, trying narrower candidate", cand.rows);
+      continue;
+    }
+    break;
+  }
+
+  // No candidate succeeded: restore base expert residency unconditionally.
+  if (!residency_stopped && (cur_experts != base_experts || any_pages_moved)) {
+    constexpr int kSameCountTries = 3;
+    int landed = cur_experts;
+    bool known = !any_pages_moved || cur_experts == base_experts;
+    for (int e = base_experts, tries = 0; e >= 0;) {
+      flyx_memory_info before{}, after{};
+      api_->memory(bm_, &before);
+      flyx_residency_cost back{};
+      const int rc = api_->set_expert_residency(bm_, e, &back);
+      api_->memory(bm_, &after);
+      if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+      if (rc == 0) {
+        landed = e;
+        known = true;
+        break;
+      }
+      if (rc > 0) {
+        if (rc == 2) plans_off("the backend's residency stopped moving");
+        break;
+      }
+      if (back.pages) known = false;
+      if (rc == FLYX_ERR_OOM) {
+        if (known && landed == e) break;
+        --e;
+        tries = 0;
+      } else if (++tries >= kSameCountTries) {
+        known = false;
+        break;
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      dyn_.experts = landed;
+    }
+    if (!known) plans_off("a prefill loan rollback landed on no split: the pages' split is unknown");
+  }
+  return false;
+}
+
+void Engine::end_prefill_loan(Session& s, bool inside_request) {
+  if (!loan_.active.load(std::memory_order_acquire)) return;
+
+  // Ensure any submitted prefill work on this sequence has finished before freeing the wide workspace and restoring
+  // expert residency.
+  if (s.seq() && api_->ready) {
+    while (api_->ready(s.seq()) == 0) os::sleep_us(50);
+  }
+
+  auto record_sample = [](std::deque<double>& q, double v) {
+    q.push_back(v);
+    while (q.size() > kRecentMoves) q.pop_back();
+    return lower_median(q);
+  };
+
+  double wall_free = 0;
+  if (loan_.wide_plan) {
+    const double tf0 = os::now_ms();
+    api_->plan_free(loan_.wide_plan);
+    wall_free = os::now_ms() - tf0;
+    loan_.wide_plan = nullptr;
+    if (wall_free > 0) {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      dyn_.loan_rates.free_ms = record_sample(dyn_.free_ms_samples, wall_free);
+    }
+  }
+  loan_.ws_lease.release();
+
+  const int base_experts = loan_.base_experts;
+  const int from_experts = loan_.current_experts;
+  double wall_ret = 0;
+  int landed = from_experts;
+  if (base_experts >= 0 && from_experts != base_experts && api_->set_expert_residency) {
+    bool quiesced = !inside_request;
+    if (inside_request && api_->request_boundary && s.seq()) {
+      const int rb = api_->request_boundary(s.seq(), 2);
+      if (rb == 0) {
+        quiesced = true;
+      } else {
+        log::warn("flyx: prefill loan return barrier refused (%d): %s", rb,
+                  api_->last_error() ? api_->last_error() : "failed");
+      }
+    }
+    if (quiesced) {
+      constexpr int kSameCountTries = 3;
+      bool known = true;
+      for (int e = base_experts, tries = 0; e >= 0;) {
+        flyx_memory_info before{}, after{};
+        api_->memory(bm_, &before);
+        flyx_residency_cost back{};
+        const double tr0 = os::now_ms();
+        const int rc = api_->set_expert_residency(bm_, e, &back);
+        const double tr = os::now_ms() - tr0;
+        api_->memory(bm_, &after);
+        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+        if (rc == 0) {
+          landed = e;
+          known = true;
+          wall_ret = tr;
+          const uint64_t moved_bytes =
+              back.bytes ? back.bytes : (after.weights > before.weights ? after.weights - before.weights : 0);
+          if (e == base_experts && moved_bytes > 0 && tr > 0) {
+            std::lock_guard<std::mutex> lock(plan_mu_);
+            dyn_.loan_rates.return_bytes_per_ms = record_sample(dyn_.return_rate_samples, double(moved_bytes) / tr);
+            dyn_.loan_rates.return_fixed_ms = 0.0;
+          }
+          break;
+        }
+        if (rc > 0) {
+          if (rc == 2) plans_off("the backend's residency stopped moving");
+          log::warn("flyx: prefill loan return refused (%d) for %d experts", rc, e);
+          break;
+        }
+        if (back.pages) known = false;
+        log::warn("flyx: prefill loan return to %d experts failed (%u pages moved): %s", e, back.pages,
+                  api_->last_error() ? api_->last_error() : "failed");
+        if (rc == FLYX_ERR_OOM) {
+          --e;
+          tries = 0;
+        } else if (++tries >= kSameCountTries) {
+          known = false;
+          break;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.experts = landed;
+      }
+      if (!known) plans_off("a prefill loan return landed on no split: the pages' split is unknown");
+    }
+  }
+
+  if (opt_.verbose)
+    log::info("flyx: prefill loan ended: freed %d-row workspace (%.1f ms), restored %d -> %d experts (%.1f ms)",
+              loan_.wide_chunk, wall_free, from_experts, landed, wall_ret);
+
+  loan_.wide_chunk = 0;
+  loan_.base_experts = -1;
+  loan_.current_experts = -1;
+  loan_.lend_bytes = 0;
+  loan_.ws_bytes = 0;
+  loan_.yield_requested.store(false, std::memory_order_release);
+  loan_.active.store(false, std::memory_order_release);
+}
+
 }  // namespace flyx

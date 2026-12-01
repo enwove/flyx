@@ -11,6 +11,7 @@
 //   * SWA ring wraparound: checkpoint/restore and snapshot_save/snapshot_load past ring capacity.
 //   * Multi-sequence concurrent batch (`launch_batch` fallback) and Inkling-2 chat template / format / grammar.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -18,10 +19,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -32,6 +36,7 @@
 #endif
 
 #include "core/exec/request.h"
+#include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
 #include "core/os/os.h"
 #include "core/plan/plans.h"
@@ -2560,6 +2565,611 @@ void test_chat_and_format(const std::string& model_path) {
   check(!ids.empty() && ids.front() == 264 && ids.back() == 269, "inkling2/o200k tokenizer encodes control tokens");
 }
 
+// ---- Prefill loan execution & multi-session between-pass yield tests (mock GPU over cpu_ref) ----
+
+struct LoanMockState {
+  const flyx_backend_api* cpu = nullptr;
+  std::mutex mu;
+  uint64_t total_vram = 16ull << 30;
+  uint64_t free_vram = 0;
+  uint64_t base_weights = 2ull << 30;
+  uint64_t expert_bytes = 512ull << 20;
+  uint64_t ws_fixed = 32ull << 20;
+  uint64_t ws_per_row = 1ull << 20;
+  uint64_t session_bytes = 64ull << 20;
+  int total_experts = 4;
+  int current_experts = 2;
+  int max_prefill_rows = 2048;
+  int base_prefill_rows = 0;
+  uint64_t base_ws = 0;
+  uint64_t loan_ws = 0;
+  uint64_t live_session_bytes = 0;
+  std::unordered_map<flyx_seq*, uint64_t> seq_bytes_map;
+  int live_sessions = 0;
+  int loan_plans_live = 0;
+  int requests = 0;
+  bool prefill_quiesced = false;
+  int oom_above_rows = 0;
+  int boundary2_calls = 0;
+  int refused_residency_calls = 0;
+  std::unordered_map<flyx_plan*, std::pair<int, bool>> plans;  // plan -> {max_rows, is_loan}
+  std::vector<int> residency_history;
+  struct PrefillCall {
+    int rows = 0;
+    int experts = 0;
+    bool is_loan = false;
+  };
+  std::vector<PrefillCall> prefill_calls;
+  std::vector<int> decode_experts;
+  std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
+  std::string last_err;
+
+  uint64_t ws_for(int rows) const { return ws_fixed + uint64_t(std::max(0, rows)) * ws_per_row; }
+  uint64_t seq_bytes_for(int ctx) const {
+    return std::max<uint64_t>(8ull << 20, session_bytes * uint64_t(std::max(1, ctx)) / 2048);
+  }
+
+  void reset(int max_rows = 2048) {
+    std::lock_guard<std::mutex> lock(mu);
+    const uint64_t reserve = plan::device_reserve(total_vram, os::gpu_memory_paged());
+    // Fit 2 of 4 experts + 256-row workspace (288 MiB) + 2 full-context sessions (128 MiB) + 32 MiB slack
+    // (160 MiB < 256 MiB delta to 512-row workspace, so base prefill settles at 256 rows while 2 sessions fit).
+    free_vram = reserve + base_weights + 2 * expert_bytes + ws_for(256) + 2 * session_bytes + (32ull << 20);
+    current_experts = 2;
+    max_prefill_rows = max_rows;
+    base_prefill_rows = 0;
+    base_ws = 0;
+    loan_ws = 0;
+    live_session_bytes = 0;
+    seq_bytes_map.clear();
+    live_sessions = 0;
+    loan_plans_live = 0;
+    requests = 0;
+    prefill_quiesced = false;
+    oom_above_rows = 0;
+    boundary2_calls = 0;
+    refused_residency_calls = 0;
+    plans.clear();
+    residency_history.clear();
+    prefill_calls.clear();
+    decode_experts.clear();
+    on_prefill = nullptr;
+    last_err.clear();
+  }
+};
+
+LoanMockState g_loan_mock;
+flyx_backend_api g_loan_mock_api{};
+
+const char* loan_mock_last_error() {
+  if (!g_loan_mock.last_err.empty()) return g_loan_mock.last_err.c_str();
+  return g_loan_mock.cpu->last_error();
+}
+
+int loan_mock_probe(flyx_device_info* out) {
+  std::memset(out, 0, sizeof(*out));
+  std::snprintf(out->name, sizeof(out->name), "mock-loan-gpu-4e");
+  out->mem_total = g_loan_mock.total_vram;
+  out->mem_free = g_loan_mock.free_vram;
+  out->max_prefill_rows = g_loan_mock.max_prefill_rows;
+  return 0;
+}
+
+int loan_mock_device_stats(flyx_device_stats* out) {
+  std::memset(out, 0, sizeof(*out));
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  out->mem_total = g_loan_mock.total_vram;
+  const uint64_t used = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes +
+                        g_loan_mock.base_ws + g_loan_mock.loan_ws + g_loan_mock.live_session_bytes;
+  out->mem_used = used;
+  return 0;
+}
+
+int loan_mock_link_rate(double* out) {
+  // Tiny test model experts are a few KiB; scale link rate proportionally so cold expert transfer dominates lend/return.
+  *out = 100.0;
+  return 0;
+}
+
+int loan_mock_estimate_load(const flyx_model_desc*, const flyx_open_options* opts, uint64_t, uint64_t,
+                            flyx_load_estimate* out) {
+  std::memset(out, 0, sizeof(*out));
+  const int cap = opts ? flyx_decode_cap(opts->gpu_experts_plus_one) : -1;
+  const int e = cap >= 0 ? std::min(cap, g_loan_mock.total_experts) : 2;
+  out->experts_per_layer = e;
+  out->dense_layers = 0;
+  out->weights_bytes = g_loan_mock.base_weights + uint64_t(e) * g_loan_mock.expert_bytes;
+  out->offload_pinned_bytes = uint64_t(g_loan_mock.total_experts - e) * g_loan_mock.expert_bytes;
+  out->min_runtime_bytes = 0;
+  out->session_bytes = g_loan_mock.session_bytes;
+  out->prefill_fixed_bytes = g_loan_mock.ws_fixed;
+  out->prefill_row_bytes = g_loan_mock.ws_per_row;
+  out->cpu_experts = 0;
+  return 0;
+}
+
+int loan_mock_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  flyx_open_options cpu_opts = opts ? *opts : flyx_open_options{};
+  cpu_opts.options = nullptr;
+  const int rc = g_loan_mock.cpu->open(desc, &cpu_opts, out);
+  if (rc != 0) return rc;
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  const int cap = opts ? flyx_decode_cap(opts->gpu_experts_plus_one) : -1;
+  g_loan_mock.current_experts = cap >= 0 ? std::min(cap, g_loan_mock.total_experts) : 2;
+  g_loan_mock.base_prefill_rows = 0;
+  g_loan_mock.base_ws = 0;
+  g_loan_mock.loan_ws = 0;
+  g_loan_mock.live_session_bytes = 0;
+  g_loan_mock.seq_bytes_map.clear();
+  g_loan_mock.live_sessions = 0;
+  g_loan_mock.loan_plans_live = 0;
+  g_loan_mock.requests = 0;
+  g_loan_mock.prefill_quiesced = false;
+  g_loan_mock.plans.clear();
+  return 0;
+}
+
+int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
+  std::memset(out, 0, sizeof(*out));
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  out->total = g_loan_mock.total_vram;
+  out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
+  out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
+  const uint64_t used = out->weights + out->workspace + g_loan_mock.live_session_bytes;
+  out->free = g_loan_mock.free_vram > used ? g_loan_mock.free_vram - used : 0;
+  return 0;
+}
+
+int loan_mock_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
+  std::memset(out, 0, sizeof(*out));
+  const int ctx = l && l->max_ctx > 0 ? l->max_ctx : 2048;
+  out->device = g_loan_mock.seq_bytes_for(ctx);
+  out->device_positions = ctx;
+  out->host = 0;
+  out->strata_from = INT32_MAX;
+  return 0;
+}
+
+int loan_mock_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  const int rc = g_loan_mock.cpu->seq_new(m, max_ctx, out);
+  if (rc == 0) {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    const uint64_t b = g_loan_mock.seq_bytes_for(max_ctx);
+    g_loan_mock.seq_bytes_map[*out] = b;
+    g_loan_mock.live_session_bytes += b;
+    ++g_loan_mock.live_sessions;
+  }
+  return rc;
+}
+
+int loan_mock_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq** out) {
+  const int ctx = l && l->max_ctx > 0 ? l->max_ctx : 2048;
+  const int rc = g_loan_mock.cpu->seq_new(m, ctx, out);
+  if (rc == 0) {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    const uint64_t b = g_loan_mock.seq_bytes_for(ctx);
+    g_loan_mock.seq_bytes_map[*out] = b;
+    g_loan_mock.live_session_bytes += b;
+    ++g_loan_mock.live_sessions;
+  }
+  return rc;
+}
+
+void loan_mock_seq_free(flyx_seq* s) {
+  if (s) {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    if (const auto it = g_loan_mock.seq_bytes_map.find(s); it != g_loan_mock.seq_bytes_map.end()) {
+      g_loan_mock.live_session_bytes -= std::min(g_loan_mock.live_session_bytes, it->second);
+      g_loan_mock.seq_bytes_map.erase(it);
+    }
+    if (g_loan_mock.live_sessions > 0) --g_loan_mock.live_sessions;
+  }
+  g_loan_mock.cpu->seq_free(s);
+}
+
+int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
+  {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    if (prog->phase == FLYX_PHASE_PREFILL) {
+      if (prog->max_rows > g_loan_mock.max_prefill_rows) {
+        g_loan_mock.last_err = "mock: prefill rows exceed max_prefill_rows";
+        return -1;
+      }
+      if (g_loan_mock.oom_above_rows > 0 && prog->max_rows > g_loan_mock.oom_above_rows) {
+        g_loan_mock.last_err = "mock: injected OOM for wide loan plan";
+        return FLYX_ERR_OOM;
+      }
+      const bool is_loan = g_loan_mock.live_sessions > 0 && prog->max_rows > g_loan_mock.base_prefill_rows;
+      const uint64_t ws = g_loan_mock.ws_for(prog->max_rows);
+      const uint64_t weights =
+          g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
+      const uint64_t sess = g_loan_mock.live_session_bytes;
+      const uint64_t reserve = plan::device_reserve(g_loan_mock.total_vram, os::gpu_memory_paged());
+      const uint64_t next_ws = is_loan ? g_loan_mock.base_ws + g_loan_mock.loan_ws + ws : ws;
+      if (weights + next_ws + sess + reserve > g_loan_mock.free_vram) {
+        g_loan_mock.last_err = "mock: OOM lowering prefill plan";
+        return FLYX_ERR_OOM;
+      }
+    }
+  }
+  const int rc = g_loan_mock.cpu->lower(m, prog, out);
+  if (rc != 0) return rc;
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  if (prog->phase == FLYX_PHASE_PREFILL) {
+    const bool is_loan = g_loan_mock.live_sessions > 0 && prog->max_rows > g_loan_mock.base_prefill_rows;
+    if (is_loan) {
+      g_loan_mock.loan_ws += g_loan_mock.ws_for(prog->max_rows);
+      ++g_loan_mock.loan_plans_live;
+    } else if (prog->max_rows > g_loan_mock.base_prefill_rows) {
+      g_loan_mock.base_prefill_rows = prog->max_rows;
+      g_loan_mock.base_ws = g_loan_mock.ws_for(prog->max_rows);
+    }
+    g_loan_mock.plans[*out] = {prog->max_rows, is_loan};
+  }
+  return 0;
+}
+
+void loan_mock_plan_free(flyx_plan* p) {
+  {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    if (const auto it = g_loan_mock.plans.find(p); it != g_loan_mock.plans.end()) {
+      if (it->second.second) {
+        const uint64_t ws = g_loan_mock.ws_for(it->second.first);
+        g_loan_mock.loan_ws -= std::min(g_loan_mock.loan_ws, ws);
+        if (g_loan_mock.loan_plans_live > 0) --g_loan_mock.loan_plans_live;
+      }
+      g_loan_mock.plans.erase(it);
+    }
+  }
+  g_loan_mock.cpu->plan_free(p);
+}
+
+int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  if (begin == 1) {
+    ++g_loan_mock.requests;
+    g_loan_mock.prefill_quiesced = false;
+  } else if (begin == 2) {
+    if (g_loan_mock.requests != 1) {
+      g_loan_mock.last_err = "mock: request_boundary(2) requires sole active request";
+      return -1;
+    }
+    g_loan_mock.prefill_quiesced = true;
+    ++g_loan_mock.boundary2_calls;
+  } else {
+    if (g_loan_mock.requests > 0) --g_loan_mock.requests;
+    g_loan_mock.prefill_quiesced = false;
+  }
+  return 0;
+}
+
+int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
+  if (out) std::memset(out, 0, sizeof(*out));
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  // Enforce the exact CUDA ABI contract: residency moves only at quiescence or request_boundary(2) sole barrier.
+  if (g_loan_mock.requests > 0 && !(g_loan_mock.requests == 1 && g_loan_mock.prefill_quiesced)) {
+    ++g_loan_mock.refused_residency_calls;
+    return 1;
+  }
+  if (experts == -1) return 0;
+  if (experts < 0 || experts > g_loan_mock.total_experts) return -1;
+  const int diff = std::abs(experts - g_loan_mock.current_experts);
+  const uint64_t bytes = uint64_t(diff) * g_loan_mock.expert_bytes;
+  const bool shrink = experts < g_loan_mock.current_experts;
+  g_loan_mock.current_experts = experts;
+  g_loan_mock.residency_history.push_back(experts);
+  if (out) {
+    out->pages = uint32_t(bytes / (2ull << 20));
+    out->bytes = bytes;
+    // Asymmetric: shrink (lend) faster than grow (return).
+    out->ms = diff > 0 ? (shrink ? 2.0 * diff : 8.0 * diff) : 0.0;
+  }
+  return 0;
+}
+
+int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t n, const flyx_gen_params* gen) {
+  bool is_loan = false;
+  int call_idx = 0;
+  std::function<void(int, bool, int)> cb;
+  {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    g_loan_mock.prefill_quiesced = false;
+    if (const auto it = g_loan_mock.plans.find(plan); it != g_loan_mock.plans.end()) is_loan = it->second.second;
+    call_idx = int(g_loan_mock.prefill_calls.size());
+    g_loan_mock.prefill_calls.push_back({n, g_loan_mock.current_experts, is_loan});
+    cb = g_loan_mock.on_prefill;
+  }
+  if (cb) cb(n, is_loan, call_idx);
+  return g_loan_mock.cpu->prefill(plan, seq, tokens, n, gen);
+}
+
+int loan_mock_launch(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
+  {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    g_loan_mock.prefill_quiesced = false;
+    g_loan_mock.decode_experts.push_back(g_loan_mock.current_experts);
+  }
+  return g_loan_mock.cpu->launch(plan, seq, gen);
+}
+
+int loan_mock_launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
+                           int32_t n) {
+  {
+    std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    g_loan_mock.prefill_quiesced = false;
+    g_loan_mock.decode_experts.push_back(g_loan_mock.current_experts);
+  }
+  if (g_loan_mock.cpu->launch_batch) return g_loan_mock.cpu->launch_batch(plans, seqs, gens, n);
+  for (int32_t i = 0; i < n; ++i)
+    if (const int rc = g_loan_mock.cpu->launch(plans[i], seqs[i], gens[i]); rc != 0) return rc;
+  return 0;
+}
+
+const flyx_backend_api* loan_mock_entry() { return &g_loan_mock_api; }
+
+void test_prefill_loans_exec(const std::string& model_path) {
+  std::printf("\n-- Prefill loans execution & multi-session yield tests --\n");
+  // Keep cpu_ref backend alive while mock delegates to it.
+  auto cpu_eng = load_engine(model_path, "cpu_ref", {.max_ctx = 2048, .prefill_chunk = 256});
+  g_loan_mock.cpu = cpu_eng->api();
+  g_loan_mock_api = *g_loan_mock.cpu;
+  g_loan_mock_api.name = "test-prefill-loan";
+  g_loan_mock_api.last_error = loan_mock_last_error;
+  g_loan_mock_api.probe = loan_mock_probe;
+  g_loan_mock_api.device_stats = loan_mock_device_stats;
+  g_loan_mock_api.link_rate = loan_mock_link_rate;
+  g_loan_mock_api.estimate_load = loan_mock_estimate_load;
+  g_loan_mock_api.open = loan_mock_open;
+  g_loan_mock_api.memory = loan_mock_memory;
+  g_loan_mock_api.seq_size = loan_mock_seq_size;
+  g_loan_mock_api.seq_new = loan_mock_seq_new;
+  g_loan_mock_api.seq_new_in = loan_mock_seq_new_in;
+  g_loan_mock_api.seq_free = loan_mock_seq_free;
+  g_loan_mock_api.lower = loan_mock_lower;
+  g_loan_mock_api.plan_free = loan_mock_plan_free;
+  g_loan_mock_api.request_boundary = loan_mock_request_boundary;
+  g_loan_mock_api.set_expert_residency = loan_mock_set_expert_residency;
+  g_loan_mock_api.prefill = loan_mock_prefill;
+  g_loan_mock_api.launch = loan_mock_launch;
+  g_loan_mock_api.launch_batch = loan_mock_launch_batch;
+  register_builtin_backend("test-prefill-loan", loan_mock_entry);
+
+  auto make_opts = [](const std::string& plan_switch) {
+    EngineOptions eo;
+    eo.backend = "test-prefill-loan";
+    eo.max_ctx = 2048;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 0;  // auto -> elastic fit settles at 256
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(32ull << 30);
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.plan_switch = plan_switch;
+    return eo;
+  };
+
+  std::vector<int32_t> prompt_1024(1024);
+  for (size_t i = 0; i < prompt_1024.size(); ++i) prompt_1024[i] = 10 + int32_t((i * 13 + 7) % 230);
+  std::vector<int32_t> prompt_1536(1536);
+  for (size_t i = 0; i < prompt_1536.size(); ++i) prompt_1536[i] = 10 + int32_t((i * 17 + 3) % 230);
+  std::vector<int32_t> prompt_64(64);
+  for (size_t i = 0; i < prompt_64.size(); ++i) prompt_64[i] = 20 + int32_t((i * 11 + 5) % 220);
+
+  auto run_gen = [](Engine& eng, const std::vector<int32_t>& prompt, int n_new, GenerateResult* out_res,
+                    bool prefill_only = false, std::function<void(int, int)> on_prefill = nullptr,
+                    std::atomic<bool>* cancel = nullptr, std::string* out_text = nullptr) {
+    Session s(&eng);
+    std::string err;
+    check(s.init(&err), "loan exec: Session::init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = n_new;
+    rq.ignore_eos = true;
+    rq.prefill_only = prefill_only;
+    rq.on_prefill = std::move(on_prefill);
+    rq.cancel = cancel;
+    std::vector<int32_t> out;
+    if (out_text) out_text->clear();
+    TextSink sink = [&](std::string_view piece, const int32_t* t, int k) {
+      out.insert(out.end(), t, t + k);
+      if (out_text) out_text->append(piece.data(), piece.size());
+      return true;
+    };
+    *out_res = {};
+    const int rc = generate(s, rq, sink, out_res, &err);
+    check(rc == 0 || cancel != nullptr, "loan exec: generate: " + err);
+    return out;
+  };
+
+  // Baseline: --plan-switch off (no prefill loan, 256-row passes throughout).
+  std::vector<int32_t> want_1024, want_1536, want_64;
+  std::string want_text_1536, want_text_64;
+  {
+    g_loan_mock.reset(2048);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("off"), &err), "loan baseline load: " + err);
+    check(e.prefill_chunk() == 256 && !e.plan_dynamic(),
+          "loan baseline: prefill_chunk=256, dynamic off (chunk=" + std::to_string(e.prefill_chunk()) +
+              " dyn=" + std::to_string(e.plan_dynamic()) + ")");
+    GenerateResult r{};
+    want_1024 = run_gen(e, prompt_1024, 12, &r);
+    want_1536 = run_gen(e, prompt_1536, 8, &r, false, nullptr, nullptr, &want_text_1536);
+    want_64 = run_gen(e, prompt_64, 8, &r, false, nullptr, nullptr, &want_text_64);
+    check(want_1024.size() == 12 && want_1536.size() == 8 && want_64.size() == 8, "loan baseline produced tokens");
+  }
+
+  // Subtest A: Full prefill loan lifecycle + request_boundary(2) + Gate 4 bit-identity.
+  {
+    g_loan_mock.reset(2048);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest A load: " + err);
+    check(e.plan_dynamic() && e.prefill_chunk() == 256,
+          "loan subtest A: dynamic on, base prefill_chunk=256 (chunk=" + std::to_string(e.prefill_chunk()) +
+              " dyn=" + std::to_string(e.plan_dynamic()) + ")");
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.decode_experts.clear();
+    g_loan_mock.residency_history.clear();
+    g_loan_mock.boundary2_calls = 0;
+
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    check(same_tokens(got, want_1024), "loan subtest A: Gate 4 bit-identical tokens vs no-loan");
+    check(r.plan_note.find("prefill loan:") != std::string::npos, "loan subtest A: plan_note records prefill loan");
+    check(g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].rows == 1024 &&
+              g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].experts < 2,
+          "loan subtest A: ran single 1024-row loaned pass with lent experts");
+    check(g_loan_mock.boundary2_calls == 1, "loan subtest A: used request_boundary(2) before returning experts");
+    check(g_loan_mock.refused_residency_calls == 0, "loan subtest A: zero refused residency calls");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && g_loan_mock.loan_ws == 0,
+          "loan subtest A: restored 2 experts and freed temporary loan workspace");
+    check(!g_loan_mock.decode_experts.empty(), "loan subtest A: ran decode rounds");
+    bool all_decode_at_base = true;
+    for (int ex : g_loan_mock.decode_experts)
+      if (ex != 2) all_decode_at_base = false;
+    check(all_decode_at_base, "loan subtest A: every decode round ran at full base residency (2 experts)");
+  }
+
+  // Subtest B: OOM backoff when widest candidate fails lower_prefill with FLYX_ERR_OOM.
+  {
+    g_loan_mock.reset(2048);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest B load: " + err);
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.oom_above_rows = 512;  // 1024 fails OOM -> must back off to 512!
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    check(same_tokens(got, want_1024), "loan subtest B (OOM backoff): bit-identical tokens");
+    check(g_loan_mock.prefill_calls.size() == 2 && g_loan_mock.prefill_calls[0].rows == 512 &&
+              g_loan_mock.prefill_calls[0].is_loan,
+          "loan subtest B: backed off cleanly to 512-row loaned passes");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0,
+          "loan subtest B: restored base experts and freed loan plan");
+  }
+
+  // Subtest C: Unconditional return on prefill_only and mid-prefill cancel.
+  {
+    g_loan_mock.reset(512);  // max_prefill_rows=512 -> 1024 prompt runs 2 passes of 512
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest C load: " + err);
+    g_loan_mock.prefill_calls.clear();
+    GenerateResult r{};
+    (void)run_gen(e, prompt_1024, 0, &r, /*prefill_only=*/true);
+    check(!g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan,
+          "loan subtest C (prefill_only): used wide loan pass");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
+          "loan subtest C (prefill_only): unconditionally returned experts and freed wide plan");
+
+    // Cancel after pass 1 of a 2-pass loaned prefill.
+    g_loan_mock.prefill_calls.clear();
+    std::atomic<bool> cancel{false};
+    (void)run_gen(
+        e, prompt_1024, 12, &r, /*prefill_only=*/false,
+        [&](int done, int total) {
+          if (done > 0 && done < total) cancel.store(true);
+        },
+        &cancel);
+    check(r.usage.finish_reason == FLYX_FINISH_CANCEL, "loan subtest C (cancel): cancelled mid-prefill");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
+          "loan subtest C (cancel): unconditionally returned experts and freed wide plan on cancel");
+  }
+
+  // Subtest D: Multi-session Scheduler between-pass preemption yield ("between-pass return").
+  {
+    g_loan_mock.reset(512);  // 1536-token prompt -> 3 wide passes of 512 rows; base is 6 passes of 256 rows
+    SchedulerOptions so;
+    so.max_sessions = 2;
+    so.batch_rounds = false;
+    Scheduler sched(model_path, make_opts("auto"), so);
+    std::string err;
+    check(sched.ok(&err), "loan subtest D Scheduler init: " + err);
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.refused_residency_calls = 0;
+
+    std::shared_ptr<Job> job_b;
+    std::atomic<bool> b_submitted{false};
+    // During Request A's first wide pass (call_idx == 0), submit Request B from another thread so Scheduler sees B
+    // waiting right after pass 1 finishes and triggers between-pass yield before pass 2!
+    g_loan_mock.on_prefill = [&](int rows, bool is_loan, int call_idx) {
+      if (call_idx == 0 && is_loan && rows == 512 && !b_submitted.exchange(true)) {
+        Request rb;
+        rb.chat = false;
+        rb.tokens = prompt_64;
+        rb.gen.max_new_tokens = 8;
+        rb.gen.ignore_eos = true;
+        rb.label = "req-B";
+        std::string serr;
+        int status = 0;
+        job_b = sched.submit(std::move(rb), &serr, &status);
+        check(job_b != nullptr, "loan subtest D: submit Request B mid-loan: " + serr);
+      }
+    };
+
+    Request ra;
+    ra.chat = false;
+    ra.tokens = prompt_1536;
+    ra.gen.max_new_tokens = 8;
+    ra.gen.ignore_eos = true;
+    ra.label = "req-A";
+    int status_a = 0;
+    auto job_a = sched.submit(std::move(ra), &err, &status_a);
+    check(job_a != nullptr, "loan subtest D: submit Request A: " + err);
+
+    auto collect = [](const std::shared_ptr<Job>& j, GenerateResult* out_res, std::string* out_text) {
+      JobEvent ev{};
+      out_text->clear();
+      while (j->next(&ev, 30000)) {
+        if (ev.kind == JobEvent::kContent || ev.kind == JobEvent::kReasoning) {
+          *out_text += ev.text;
+        } else if (ev.kind == JobEvent::kDone) {
+          *out_res = std::move(ev.result);
+          return true;
+        } else if (ev.kind == JobEvent::kError) {
+          check(false, "loan subtest D job error: " + ev.text);
+          return false;
+        }
+      }
+      check(false, "loan subtest D job timed out");
+      return false;
+    };
+
+    GenerateResult res_a{}, res_b{};
+    std::string text_a, text_b;
+    check(collect(job_a, &res_a, &text_a), "loan subtest D: Request A finished");
+    check(job_b != nullptr && collect(job_b, &res_b, &text_b), "loan subtest D: Request B finished");
+
+    check(text_a == want_text_1536 && res_a.usage.new_tokens == 8,
+          "loan subtest D: Request A output bit-identical after between-pass yield");
+    check(text_b == want_text_64 && res_b.usage.new_tokens == 8,
+          "loan subtest D: Request B output bit-identical");
+
+    // Verify true between-pass yield: pass 1 ran wide (512, loaned), then remaining passes of A dropped to 256 (base)
+    // and Request B's 64-row prefill interleaved BEFORE Request A finished all its passes!
+    bool saw_wide_a = false, saw_base_a_after = false, saw_b_interleaved = false;
+    int a_base_passes = 0;
+    for (size_t i = 0; i < g_loan_mock.prefill_calls.size(); ++i) {
+      const auto& c = g_loan_mock.prefill_calls[i];
+      if (i == 0 && c.is_loan && c.rows == 512 && c.experts < 2) saw_wide_a = true;
+      if (i > 0 && !c.is_loan && c.rows == 256 && c.experts == 2) {
+        saw_base_a_after = true;
+        ++a_base_passes;
+      }
+      if (i > 0 && c.rows == 64 && c.experts == 2 && a_base_passes < 4) saw_b_interleaved = true;
+    }
+    check(saw_wide_a, "loan subtest D: Request A pass 1 ran wide under loan (512 rows)");
+    check(saw_base_a_after && a_base_passes == 4,
+          "loan subtest D: Request A returned loan after pass 1 and finished remaining 1024 tokens in 4x256 base passes");
+    check(saw_b_interleaved,
+          "loan subtest D: Request B was admitted immediately after pass 1 yield (interleaved with A's base passes)");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
+              g_loan_mock.refused_residency_calls == 0,
+          "loan subtest D: clean final residency and zero refused residency calls");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2609,6 +3219,7 @@ int main(int argc, char** argv) {
     }
     test_chat_and_format(bf16_gguf.string());
     test_images(dir, spec, backend);
+    if (backend == "cpu_ref") test_prefill_loans_exec(mixed_gguf.string());
 
     std::vector<int32_t> prompt;
     for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
@@ -3912,6 +4523,89 @@ int main(int argc, char** argv) {
               check(rr.tokens[0] == ref_tokens[0], "loan workspace: identical first token vs w=256");
             }
           }
+        }
+
+        // Real CUDA mapped-expert prefill loan round-trip: lend experts 4 -> 2, lower temporary 4096-row prefill plan,
+        // run 4300-token prefill, free wide plan, cross request_boundary(2), return experts 2 -> 4, decode 16 tokens;
+        // verify bit-identical prefill/decode logits, tokens, and exact weight+workspace byte restoration.
+        {
+          const auto mapped_path = dir / "tiny_inkling2_mapped.gguf";
+          const std::string mapped_opts = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4,expert_adapt=1";
+          auto eng_ref = load_engine(mapped_path.string(), "cuda",
+                                     {.max_ctx = 5120, .prefill_chunk = 256, .kv = FLYX_KV_16,
+                                      .kv_method = "exact", .backend_opts = mapped_opts});
+          std::vector<float> ref_p_logits(spec.vocab_unpadded), ref_d_logits(spec.vocab_unpadded);
+          std::vector<int32_t> ref_tok;
+          {
+            Session sr(eng_ref.get());
+            std::string err;
+            if (!sr.init(&err)) throw std::runtime_error("mapped loan ref init: " + err);
+            (void)run_gen(sr, k_prompt, 1, false);
+            check(eng_ref->api()->logits(sr.seq(), 0, ref_p_logits.data()) == 0, "mapped loan ref: prefill logits");
+          }
+          {
+            Session sr(eng_ref.get());
+            std::string err;
+            if (!sr.init(&err)) throw std::runtime_error("mapped loan ref decode init: " + err);
+            ref_tok = run_gen(sr, k_prompt, 16, false);
+            check(eng_ref->api()->logits(sr.seq(), 0, ref_d_logits.data()) == 0, "mapped loan ref: decode logits");
+          }
+
+          const auto* api = eng_ref->api();
+          Session sl(eng_ref.get());
+          std::string err;
+          check(sl.init(&err), "mapped loan: init session: " + err);
+          flyx_memory_info m0{}, m_lent{}, m_wide{}, m_end{};
+          check(api->memory(eng_ref->bmodel(), &m0) == 0, "mapped loan: initial memory()");
+          flyx_residency_cost c_lend{}, c_ret{};
+          check(api->set_expert_residency(eng_ref->bmodel(), 2, &c_lend) == 0 && c_lend.pages > 0,
+                "mapped loan: lend experts 4 -> 2");
+          check(api->memory(eng_ref->bmodel(), &m_lent) == 0 && m_lent.weights < m0.weights,
+                "mapped loan: weight bytes decreased after lend");
+          flyx_plan* wide_plan = nullptr;
+          check(flyx::plan::lower_prefill(api, eng_ref->bmodel(), eng_ref->model(), 4096, &wide_plan) == 0 &&
+                    wide_plan != nullptr,
+                "mapped loan: lower 4096-row temporary prefill plan");
+          check(api->memory(eng_ref->bmodel(), &m_wide) == 0 && m_wide.workspace > m0.workspace,
+                "mapped loan: workspace grew for wide plan");
+          api->request_boundary(sl.seq(), 1);
+          const int n_tok = int(k_prompt.size());
+          for (int pos = 0; pos < n_tok;) {
+            const int cnt = std::min(4096, n_tok - pos);
+            const bool last = pos + cnt == n_tok;
+            flyx_gen_params gp{};
+            gp.top_p = 1.0f;
+            check(api->prefill(wide_plan, sl.seq(), k_prompt.data() + pos, cnt, last ? &gp : nullptr) == 0,
+                  "mapped loan: wide prefill pass");
+            pos += cnt;
+          }
+          flyx_round_result rr{};
+          check(api->read(sl.seq(), &rr) == 0, "mapped loan: read first token");
+          std::vector<float> loan_p_logits(spec.vocab_unpadded);
+          check(api->logits(sl.seq(), 0, loan_p_logits.data()) == 0, "mapped loan: prefill logits");
+          api->plan_free(wide_plan);
+          api->request_boundary(sl.seq(), 2);
+          check(api->set_expert_residency(eng_ref->bmodel(), 4, &c_ret) == 0 && c_ret.pages > 0,
+                "mapped loan: return experts 2 -> 4 at request_boundary(2)");
+          std::vector<int32_t> loan_tok{rr.tokens[0]};
+          flyx_gen_params gp{};
+          gp.top_p = 1.0f;
+          for (int i = 1; i < 16; ++i) {
+            check(api->launch(eng_ref->round_plan(0), sl.seq(), &gp) == 0 && api->read(sl.seq(), &rr) == 0,
+                  "mapped loan: decode round after return");
+            loan_tok.push_back(rr.tokens[0]);
+          }
+          std::vector<float> loan_d_logits(spec.vocab_unpadded);
+          check(api->logits(sl.seq(), 0, loan_d_logits.data()) == 0, "mapped loan: decode logits");
+          api->request_boundary(sl.seq(), 0);
+          check(api->memory(eng_ref->bmodel(), &m_end) == 0 && m_end.weights == m0.weights &&
+                    m_end.workspace == m0.workspace,
+                "mapped loan: exact weight and workspace bytes restored");
+          check(std::memcmp(loan_p_logits.data(), ref_p_logits.data(), ref_p_logits.size() * sizeof(float)) == 0,
+                "mapped loan: bit-identical prefill logits vs w=256");
+          check(same_tokens(loan_tok, ref_tok), "mapped loan: identical 16 greedy tokens vs w=256");
+          check(std::memcmp(loan_d_logits.data(), ref_d_logits.data(), ref_d_logits.size() * sizeof(float)) == 0,
+                "mapped loan: bit-identical post-decode logits vs w=256");
         }
       }
     }

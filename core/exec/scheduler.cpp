@@ -593,9 +593,11 @@ void Scheduler::loop() {
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
 
+    const bool loan_was_active = engine_ && engine_->prefill_loan_active();
     lock.unlock();
     advance_all();
     lock.lock();
+    if (loan_was_active && engine_ && !engine_->prefill_loan_active() && !queue_.empty()) admit_due_ = true;
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
       if (running_[i]->gen->done()) {
@@ -664,6 +666,14 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     }
     if (waiting_for_bytes || static_cast<int>(running_.size()) >= max_sessions_) {
       ++i;  // no slot to start this job, but later cancellations do not need one
+      continue;
+    }
+    if (engine_ && engine_->prefill_loan_active()) {
+      // A sole generation temporarily lent resident experts for wide prefill passes: signal it to finish its current
+      // pass, free the temporary workspace, and return the lent experts before admitting waiting requests.
+      engine_->request_loan_yield();
+      job->waits_for_ = "prefill loan returning expert pages";
+      ++i;
       continue;
     }
     lock.unlock();
