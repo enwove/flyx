@@ -1044,6 +1044,11 @@ if(TARGET flyx-cuda)
   # Batch graphs captured behind batches still running (two batches in flight, as the scheduler keeps them) and
   # dropped, the batches' rows those of each round alone, the graphs inside the rooms: a process of its own too.
   flyx_add_golden_test(cuda_device_memory_behind ARGS cuda --device-memory=behind SERIAL)
+  # Batch graphs dropped on one thread while another thread drives one of their sessions (a session freed, a graph
+  # giving way to another pair's): every session's rounds those it runs alone, its graphs inside its room.  Built with
+  # ThreadSanitizer (the tsan presets), a data race it reports ends the run, which fails the test.
+  flyx_add_golden_test(cuda_graphs_threads ARGS cuda --device-memory=threads
+                       ENV "TSAN_OPTIONS=halt_on_error=1:exitcode=66")
   # tree_bench times every width and shape from the same context, the prompt prefilled again before each timing: it
   # exits 1 when a timing's first round starts elsewhere (every one after the first did, each where the last ended).
   add_test(NAME tree_bench_context COMMAND tree_bench ${ASSETS}/tiny_llama.flyx --ctx-at 40 --widths 1,3,7 --rounds 4)

@@ -382,7 +382,9 @@ namespace {
 // its lock held.  False: no room.
 bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   const size_t room = graph_keep(*s);
-  auto idle = [&](unsigned long long ran) { return ran <= s->read_no && ran + kGraphRecent <= s->seq_no; };
+  auto idle = [&](unsigned long long ran) {
+    return ran <= s->read_no.load(std::memory_order_relaxed) && ran + kGraphRecent <= s->seq_no;
+  };
   bool synced = false;
   while (s->graph_held + bytes > room) {
     unsigned long long oldest = ~0ull;
@@ -427,10 +429,12 @@ BatchGraphs::iterator drop_batch_graph(BatchRounds& B, BatchGraphs::iterator it,
     if (!quiet) ck(e, what);
   };
   // No launch of it in flight: its last launch has ended where one of its sequences has read the round it gave that
-  // sequence (the batch's rounds end together, on the batch stream); else the stream is waited for, once.
+  // sequence (the batch's rounds end together, on the batch stream); else the stream is waited for, once.  Another
+  // thread may drive that sequence: its read_no is stored after the wait for the round (release).
   bool ended = false;
   for (int i = 0; i < it->first.n && !ended; ++i)
-    ended = it->second.ran[i] <= reinterpret_cast<const flyx_seq*>(it->first.seqs[i].seq)->read_no;
+    ended = it->second.ran[i] <=
+            reinterpret_cast<const flyx_seq*>(it->first.seqs[i].seq)->read_no.load(std::memory_order_acquire);
   if (!ended && !*synced) {
     check(cudaStreamSynchronize(B.st), "cudaStreamSynchronize(B.st)");
     *synced = true;

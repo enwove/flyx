@@ -11,7 +11,7 @@
 // --device-memory: only that sessions and engines give their device memory
 // back, and that sessions' round graphs stay inside what they lease
 // (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers,
-// =dvgraphs: the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
+// =dvgraphs, =behind, =threads: the round graphs' checks alone, on any model (golden_test ASSET_DIR cuda VARIANT
 // MODEL --device-memory=graphs).  --copy-ring: strata's copies in host memory
 // read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
@@ -5443,6 +5443,140 @@ void graph_behind(const std::string& model, const std::string& backend, const st
             std::to_string(on.room >> 10) + " KiB of rooms they leased");
 }
 
+// A batch graph dropped on one thread while another thread drives one of its sessions (each session may be driven by a
+// thread of its own; drop_batch_graph reads how far each of the graph's sessions has read its rounds, read_no, and
+// gives their shares back, graph_held).  Plain decoding, each session at the end of a prompt of its own.  Two pairs,
+// each captured its kGraphWarmHits-th (8th) time onto an idle stream; then, two threads at once:
+//   * the first pair's session the graph lists first (its sequences by address, launch_batch's key: the one a drop
+//     reads first) runs rounds alone while the other thread frees its partner, whose seq_free drops the pair's graph;
+//   * the second pair's first-listed session runs rounds alone while the other thread runs its partner's rounds with
+//     kPartners new partners in turn, each captured at its eighth batch, the second pair's graph giving way (make_room:
+//     what its partner ran least lately), so that its next batch goes out without a graph;
+//   * every session's ring entries those its rounds alone give it, round after round (numerics.md: R), every call
+//     succeeding, and each session's graphs within its room.
+// A process of its own (--device-memory=threads; cuda_graphs_threads), as graph_behind.  With the host code built with
+// -fsanitize=thread, ThreadSanitizer reports no data race in it.
+void graph_threads(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  constexpr int kWarm = 8;       // BatchRounds::kGraphWarmHits
+  constexpr int kPartners = 4;   // the second pair's other session's new partners: their shares past its room
+  constexpr int kAtLeast = 64;   // rounds alone on the driving thread, and on while the other works
+  constexpr int kAtMost = 320;   // within make's context of 512
+  auto e = make(model, backend, false, "", false, "", false, 512, 0);
+  const auto* api = e->api();
+  if (!api->graph_stats || !api->launch_batch) return;
+  flyx_plan* plan = e->round_plan(0);
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  const std::string at = "graphs on two threads: ";
+  auto prompt_of = [&](size_t i) {
+    std::vector<int32_t> p = prompt;
+    std::rotate(p.begin(), p.begin() + ptrdiff_t(i % p.size()), p.end());
+    return p;
+  };
+  // Sessions 0 to 3 the two pairs, 4 on their partners; each its ring entries' tokens past its prompt's first.
+  std::vector<std::unique_ptr<Session>> s(4 + kPartners);
+  std::vector<std::vector<int32_t>> got(s.size());
+  for (size_t i = 0; i < s.size(); ++i) {
+    s[i] = std::make_unique<Session>(e.get());
+    if (!init_checked(*s[i])) return;
+    gen(*s[i], prompt_of(i), 1);  // at the end of its prompt
+  }
+  // A round of each of `who` together (launch_batch), each read after; "" or what failed.
+  auto batch = [&](const std::vector<size_t>& who) -> std::string {
+    const std::vector<flyx_plan*> plans(who.size(), plan);
+    std::vector<flyx_seq*> seqs;
+    for (size_t i : who) seqs.push_back(s[i]->seq());
+    const std::vector<const flyx_gen_params*> gens(who.size(), &g);
+    if (api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0)
+      return std::string("launch_batch: ") + api->last_error();
+    for (size_t i : who) {
+      flyx_round_result r{};
+      if (api->read(s[i]->seq(), &r) != 0) return std::string("read: ") + api->last_error();
+      got[i].insert(got[i].end(), r.tokens, r.tokens + r.n_tokens);
+    }
+    return "";
+  };
+  auto alone_one = [&](size_t i) -> std::string {
+    flyx_round_result r{};
+    if (api->launch(plan, s[i]->seq(), &g) != 0 || api->read(s[i]->seq(), &r) != 0)
+      return std::string("a round alone: ") + api->last_error();
+    got[i].insert(got[i].end(), r.tokens, r.tokens + r.n_tokens);
+    return "";
+  };
+  // The pair's session a drop reads first (the lower address), and its partner.
+  auto first_of = [&](size_t a, size_t b) {
+    return uintptr_t(s[a]->seq()) < uintptr_t(s[b]->seq()) ? std::make_pair(a, b) : std::make_pair(b, a);
+  };
+  const size_t lead0 = first_of(0, 1).first, other0 = first_of(0, 1).second;
+  const size_t lead1 = first_of(2, 3).first, other1 = first_of(2, 3).second;
+  std::string why;
+  bool captured = true;
+  for (const auto& pair : {std::vector<size_t>{lead0, other0}, std::vector<size_t>{lead1, other1}})
+    for (int k = 1; k <= kWarm && why.empty(); ++k) {
+      const flyx_graph_stats b = graph_stats(e.get(), *s[pair[0]]);
+      why = batch(pair);
+      const flyx_graph_stats a = graph_stats(e.get(), *s[pair[0]]);
+      captured = captured && a.captured - b.captured == (k == kWarm ? 1u : 0u);
+    }
+  check(why.empty() && captured, at + "two pairs launched and read in turn, each captured its 8th time (" + why + ")");
+  if (!why.empty()) return;
+  // Rounds alone on session i (kAtLeast, and on while `other` works, kAtMost at most) while `other` runs on a thread of
+  // its own; "" or what failed.
+  auto two_threads = [&](size_t i, const std::function<std::string()>& other) {
+    std::atomic<int> started{0};
+    std::atomic<bool> done{false};
+    std::string mine, theirs;
+    std::thread t([&] {
+      started.fetch_add(1);
+      while (started.load() < 2) {
+      }
+      theirs = other();
+      done = true;
+    });
+    started.fetch_add(1);
+    while (started.load() < 2) {
+    }
+    for (int k = 0; mine.empty() && k < kAtMost && (k < kAtLeast || !done.load()); ++k) mine = alone_one(i);
+    t.join();
+    return mine.empty() ? theirs : mine;
+  };
+  // The first pair's partner freed while its lead runs rounds alone.
+  why = two_threads(lead0, [&] {
+    s[other0].reset();
+    return std::string();
+  });
+  check(why.empty(), at + "a pair's session freed on one thread while the other runs rounds alone (" + why + ")");
+  // The second pair's graph giving way to its other session's batches with new partners, its lead running alone.
+  why = two_threads(lead1, [&] {
+    std::string err;
+    for (size_t x = 4; x < s.size() && err.empty(); ++x)
+      for (int k = 0; k < kWarm && err.empty(); ++k) err = batch({other1, x});
+    return err;
+  });
+  const flyx_graph_stats before = graph_stats(e.get(), *s[lead1]);
+  if (why.empty()) why = batch({lead1, other1});
+  const flyx_graph_stats after = graph_stats(e.get(), *s[lead1]);
+  check(why.empty() && after.without_graph == before.without_graph + 1,
+        at + "a pair's graph giving way on one thread to its other session's new pairs while the first runs rounds "
+             "alone, its next batch without a graph (" + std::to_string(after.without_graph - before.without_graph) +
+             why + ")");
+  // Each session's tokens those of its rounds alone; its graphs within its room.
+  for (size_t i : {lead0, lead1, other1}) {
+    Session ref(e.get());
+    if (!init_checked(ref)) return;
+    gen(ref, prompt_of(i), 1);
+    std::vector<int32_t> want;
+    flyx_round_result r{};
+    while (want.size() < got[i].size() && api->launch(plan, ref.seq(), &g) == 0 && api->read(ref.seq(), &r) == 0)
+      want.insert(want.end(), r.tokens, r.tokens + r.n_tokens);
+    const flyx_graph_stats st = graph_stats(e.get(), *s[i]);
+    check(!got[i].empty() && got[i] == want && st.held <= st.room,
+          at + "session " + std::to_string(i) + "'s " + std::to_string(got[i].size()) + " tokens those of its rounds "
+               "alone (" + first_difference(got[i], want) + "), " + std::to_string(st.held >> 10) + " KiB of graphs "
+               "held of its room's " + std::to_string(st.room >> 10));
+  }
+}
+
 // DV's round graphs: n sessions each having run DV's rounds only (its trees and its warm-up, a graph each) on three
 // engines: graphs off, the canvas pass inline in each round's graph (backend option dv_conditional=0), and the pass the
 // body of a conditional node (the default: regions/layers.cpp dv_context_unless_noop).  Every engine's sessions are
@@ -5746,11 +5880,12 @@ int main(int argc, char** argv) {
   }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
                            memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs" ||
-                           memory_checks == "behind";
+                           memory_checks == "behind" || memory_checks == "threads";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs|behind]] [--copy-ring]  (--device-memory: the "
-                         "device memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
+                         "[--device-memory[=graphs|rooms|tiers|dvgraphs|behind|threads]] [--copy-ring]  "
+                         "(--device-memory: the device memory checks alone; --copy-ring: the copy ring's at long "
+                         "contexts alone)\n");
     return 2;
   }
   const std::string& dir = args[1];
@@ -5786,9 +5921,11 @@ int main(int argc, char** argv) {
     // The round graphs alone, on any model given, every drafter it has: the K/V on the GPU (graphs; rooms: without
     // the rooms' bound from above, for a model of smaller graphs), or the K/V and the copies in host memory across
     // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline; behind: batch
-    // graphs captured behind batches still running, and dropped.
+    // graphs captured behind batches still running, and dropped; threads: batch graphs dropped on one thread while
+    // another drives one of their sessions.
     if (memory_checks == "dvgraphs") graph_dv_rounds(model, backend, prompt);
     else if (memory_checks == "behind") graph_behind(model, backend, prompt);
+    else if (memory_checks == "threads") graph_threads(model, backend, prompt);
     else graph_memory(model, backend, prompt, "all", memory_checks == "tiers" ? 1 : 0, memory_checks != "rooms");
     return flyx::test::finish("golden_test");
   }

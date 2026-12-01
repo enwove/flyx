@@ -482,7 +482,7 @@ void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && !s->pending.empty()) {
     sync_stream(s);
     s->pending.clear();
-    s->read_no = s->seq_no;
+    s->read_no.store(s->seq_no, std::memory_order_release);  // the rounds dropped count as read (a batch graph drop)
     s->unread_dropped = true;
   }
   // A round that failed after marking its hybrid timing slot but before it was queued in pending leaves the slot
@@ -2179,7 +2179,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
          it->second.gather_gen != ggen)) {
-      if (it->second.used > s->read_no) sync_stream(s);
+      if (it->second.used > s->read_no.load(std::memory_order_relaxed)) sync_stream(s);
       if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
       s->graph_held -= it->second.bytes;
       s->graph.erase(it);
@@ -2595,7 +2595,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     check_ple_io(s);
     if (s->pending.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
     if (s->pending.empty()) return fail("no round in flight");
-    const unsigned long long seq = s->read_no + 1;
+    const unsigned long long seq = s->read_no.load(std::memory_order_relaxed) + 1;
     if (s->pending.front().kind == 'R')
       wait_round(s, s->ev[seq % kRing]);
     else if (s->m->opt.wait == WaitMode::spin)
@@ -2608,7 +2608,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     if (s->m->offload) s->m->offload->take_cold_error(s);
     *out = s->ring_host[seq % kRing];
     if (out->seq_no != seq) return fail("ring entry out of order (" + std::to_string(out->seq_no) + ")");
-    s->read_no = seq;
+    s->read_no.store(seq, std::memory_order_release);  // after the wait: a batch graph's drop reads it (acquire)
     const char kind = s->pending.front().kind;
     const int rows = s->pending.front().rows;
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
@@ -2665,7 +2665,7 @@ int ready(flyx_seq* s) {
   return guarded([&] {
     cudaError_t r;
     if (!s->pending.empty()) {
-      r = cudaEventQuery(s->ev[(s->read_no + 1) % kRing]);
+      r = cudaEventQuery(s->ev[(s->read_no.load(std::memory_order_relaxed) + 1) % kRing]);
     } else {
       CK(cudaEventRecord(s->idle_ev, s->st));
       r = cudaEventQuery(s->idle_ev);

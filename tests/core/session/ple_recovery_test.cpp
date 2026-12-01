@@ -57,7 +57,8 @@ void queued_failure() {
   struct Sequence {
     std::atomic<bool> ple_failed{true};
     std::deque<int> pending{41, 42};
-    unsigned read_no = 40, seq_no = 42;
+    std::atomic<unsigned long long> read_no{40};  // flyx_seq's: a batch graph's drop reads it on another thread
+    unsigned long long seq_no = 42;
   } seq;
   int waits = 0;
   auto finish_callbacks = [&](Sequence* s) {

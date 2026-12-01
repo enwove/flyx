@@ -12,7 +12,7 @@ bool drain_failed_ple(Sequence* s, Sync sync) {
   if (!s->ple_failed.load(std::memory_order_acquire)) return false;
   sync(s);
   s->pending.clear();
-  s->read_no = s->seq_no;
+  s->read_no.store(s->seq_no, std::memory_order_release);  // after the wait, as read_result's
   return true;
 }
 

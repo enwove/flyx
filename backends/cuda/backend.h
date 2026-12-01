@@ -1584,7 +1584,10 @@ struct flyx_seq {
   // prefill_reads's position for the next pass, and the pass in progress's: where a later step first reads what it
   // leaves (-1: anywhere; eagle4_context).
   int want_reads = -1, pass_reads = -1;
-  unsigned long long seq_no = 0, read_no = 0;
+  unsigned long long seq_no = 0;
+  // The last round read: stored once its event is waited for (read_result, drain_failed_ple: release), read by
+  // drop_batch_graph for a batch graph's other sequences (acquire) under BatchRounds::mu, which a read does not take.
+  std::atomic<unsigned long long> read_no{0};
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
@@ -1628,8 +1631,9 @@ struct flyx_seq {
     uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
-  // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
-  // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
+  // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped by another
+  // batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held (and reads
+  // how far each has read its rounds: read_no).
   std::atomic<size_t> graph_held{0};
   unsigned long long graph_retry = 0;  // no capture before this seq_no: the last one found no room
   bool graph_short = false;            // a round ran without its graph for want of room (said once, verbose)
