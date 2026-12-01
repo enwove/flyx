@@ -672,6 +672,10 @@ void hook_seq_free(flyx_seq* s) {
   g_scratch_live -= std::min(g_scratch_live, g_scratch_bytes);
 }
 
+std::vector<std::pair<int, int>> g_pass_ms;  // (rows, sleep ms) for pass-compute timing tests
+bool g_pass_ms_mock = false;                 // skip cpu_ref work during mocked timing passes
+flyx_seq* g_mock_read_seq = nullptr;
+
 int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
   if (g_fault_under_reserve && !g_faulted) {
     flyx_memory_info mi{};
@@ -683,9 +687,32 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
     return g_prefill_rc ? g_prefill_rc : -1;
   }
   g_pass_rows.push_back(n);
+  for (const auto& [rows, ms] : g_pass_ms) {
+    if (rows == n) {
+      if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+      if (g_pass_ms_mock) {
+        g_mock_read_seq = s;
+        return 0;
+      }
+      break;
+    }
+  }
   const int rc = g_backend->prefill(p, s, tokens, n, g);
   if (rc) g_err = g_backend->last_error();
   return rc;
+}
+
+int hook_read(flyx_seq* s, flyx_round_result* out) {
+  if (g_mock_read_seq && s == g_mock_read_seq) {
+    g_mock_read_seq = nullptr;
+    if (out) {
+      *out = {};
+      out->n_tokens = 1;
+      out->tokens[0] = 0;
+    }
+    return 0;
+  }
+  return g_backend->read(s, out);
 }
 
 const char* hook_last_error() { return g_err.c_str(); }
@@ -726,6 +753,9 @@ int hook_link_rate(double* bytes_per_ms) {
 
 void reset_hooks() {
   g_err.clear();
+  g_pass_ms.clear();
+  g_pass_ms_mock = false;
+  g_mock_read_seq = nullptr;
   g_size_max_rows = g_prefill_rows = g_align = 0;
   g_custom_memory = false;
   g_mem_weights = 0;
@@ -1046,6 +1076,93 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     if (loaded)
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "sub-page slack: widened passes produce identical tokens");
+  }
+  // Measured pass compute time C(rows) + disk cache + Load 1 == Load 2 + backend-option separation:
+  // On the same 32-expert mapped model (link-only winner: 19 experts @ 512 rows), a non-linear compute curve where
+  // narrower passes carry high per-row overhead (simulating W4A4 moe_nvfp4=2) must shift the pick to 17 experts @
+  // 1,024 rows on BOTH the cold first load (measures + refits) and the warm second load (reads cache, 1 open, 0
+  // timing passes).  A different backend option (moe_nvfp4=1) with a linear compute curve must use a distinct cache
+  // entry and keep 19 experts @ 512 rows on both loads, with byte-identical tokens.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+    setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+    delegated->link_rate = hook_link_rate;
+    delegated->set_expert_residency = hook_set_residency;
+    auto run_mode = [&](const std::string& bopt, const std::vector<std::pair<int, int>>& curve) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;  // 16 GB/s (link-only baseline picks 19 experts @ 512 rows)
+      g_pass_ms = curve;
+      g_pass_ms_mock = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      const int experts = int(g_used_experts) - 1;
+      const int rows = loaded ? e.prefill_chunk() : 0;
+      const int opens = g_open_calls;
+      int timed_passes = 0;
+      for (const int n : g_pass_rows)
+        if (n >= 256) ++timed_passes;
+      const std::vector<int32_t> toks = loaded ? tokens(e, 300) : std::vector<int32_t>{};
+      return std::tuple{loaded, experts, rows, opens, timed_passes, toks, err};
+    };
+    // Mode 2 (non-linear W4A4-like): high per-row overhead at narrower widths shifts pick to 17 experts @ 1,024 rows.
+    const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
+    const auto m2_cold = run_mode("moe_nvfp4=2", nonlinear);
+    check(std::get<0>(m2_cold) && std::get<1>(m2_cold) == 17 && std::get<2>(m2_cold) == 1024 &&
+              std::get<3>(m2_cold) == 2 && std::get<4>(m2_cold) >= 9,
+          "pass compute cold load (moe_nvfp4=2): non-linear curve shifts pick to 17 experts @ 1024 rows via refit (" +
+              std::to_string(std::get<1>(m2_cold)) + " experts, " + std::to_string(std::get<2>(m2_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(m2_cold)) + ", timed passes " +
+              std::to_string(std::get<4>(m2_cold)) + "): " + std::get<6>(m2_cold));
+    check(!least_tokens.empty() && std::get<5>(m2_cold) == least_tokens,
+          "pass compute cold load (moe_nvfp4=2): tokens identical to baseline");
+
+    const auto m2_warm = run_mode("moe_nvfp4=2", nonlinear);
+    check(std::get<0>(m2_warm) && std::get<1>(m2_warm) == std::get<1>(m2_cold) &&
+              std::get<2>(m2_warm) == std::get<2>(m2_cold) && std::get<3>(m2_warm) == 1 && std::get<4>(m2_warm) == 0,
+          "pass compute warm load (moe_nvfp4=2): matches cold load in 1 open with 0 timing passes (" +
+              std::to_string(std::get<1>(m2_warm)) + " experts, " + std::to_string(std::get<2>(m2_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(m2_warm)) + ", timed passes " +
+              std::to_string(std::get<4>(m2_warm)) + "): " + std::get<6>(m2_warm));
+
+    // Mode 1 (linear compute in rows): distinct cache key, leaves link-only 19 experts @ 512 rows on both loads.
+    const std::vector<std::pair<int, int>> linear = {{256, 20}, {512, 40}, {1024, 80}};
+    const auto m1_cold = run_mode("moe_nvfp4=1", linear);
+    check(std::get<0>(m1_cold) && std::get<1>(m1_cold) == 19 && std::get<2>(m1_cold) == 512 &&
+              std::get<3>(m1_cold) == 2 && std::get<4>(m1_cold) >= 9,
+          "pass compute cold load (moe_nvfp4=1): separate cache key keeps 19 experts @ 512 rows (" +
+              std::to_string(std::get<1>(m1_cold)) + " experts, " + std::to_string(std::get<2>(m1_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(m1_cold)) + ", timed passes " +
+              std::to_string(std::get<4>(m1_cold)) + "): " + std::get<6>(m1_cold));
+    check(!least_tokens.empty() && std::get<5>(m1_cold) == least_tokens,
+          "pass compute cold load (moe_nvfp4=1): tokens identical to baseline");
+    const auto m1_warm = run_mode("moe_nvfp4=1", linear);
+    check(std::get<0>(m1_warm) && std::get<1>(m1_warm) == 19 && std::get<2>(m1_warm) == 512 &&
+              std::get<3>(m1_warm) == 1 && std::get<4>(m1_warm) == 0,
+          "pass compute warm load (moe_nvfp4=1): matches cold load in 1 open with 0 timing passes (" +
+              std::to_string(std::get<1>(m1_warm)) + " experts, " + std::to_string(std::get<2>(m1_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(m1_warm)) + ", timed passes " +
+              std::to_string(std::get<4>(m1_warm)) + "): " + std::get<6>(m1_warm));
+
+    delegated->link_rate = nullptr;
+    delegated->set_expert_residency = nullptr;
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, saved_dir.c_str());
+#else
+    if (saved_dir.empty()) unsetenv(env::kStrataProfileDir);
+    else setenv(env::kStrataProfileDir, saved_dir.c_str(), 1);
+#endif
+    std::filesystem::remove_all(dir, ec);
   }
 }
 
@@ -3019,6 +3136,7 @@ int main(int argc, char** argv) {
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
+  delegated.read = hook_read;
   delegated.seq_new = hook_seq_new;
   delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;

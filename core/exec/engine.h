@@ -19,6 +19,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/plans.h"
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
@@ -561,6 +562,7 @@ class Engine {
     double streamed_bytes = 0;
     int rows = 0;
     plan::LinkModel link;
+    plan::PassCompute compute;
   };
   bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
