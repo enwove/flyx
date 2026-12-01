@@ -675,6 +675,8 @@ void hook_seq_free(flyx_seq* s) {
 std::vector<std::pair<int, int>> g_pass_ms;  // (rows, sleep ms) for pass-compute timing tests
 bool g_pass_ms_mock = false;                 // skip cpu_ref work during mocked timing passes
 flyx_seq* g_mock_read_seq = nullptr;
+uint64_t g_prefill_module_bytes = 0;         // persistent driver/module VRAM consumed on first >=256-row prefill
+bool g_prefill_module_charged = false;
 
 int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
   if (g_fault_under_reserve && !g_faulted) {
@@ -685,6 +687,10 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
   if (g_prefill_rc || g_faulted) {
     g_err = "prefill: cudaGetLastError(): unknown error";
     return g_prefill_rc ? g_prefill_rc : -1;
+  }
+  if (n >= 256 && g_prefill_module_bytes && !g_prefill_module_charged) {
+    g_prefill_module_charged = true;
+    g_free_vram = g_free_vram > g_prefill_module_bytes ? g_free_vram - g_prefill_module_bytes : 0;
   }
   g_pass_rows.push_back(n);
   for (const auto& [rows, ms] : g_pass_ms) {
@@ -756,6 +762,8 @@ void reset_hooks() {
   g_pass_ms.clear();
   g_pass_ms_mock = false;
   g_mock_read_seq = nullptr;
+  g_prefill_module_bytes = 0;
+  g_prefill_module_charged = false;
   g_size_max_rows = g_prefill_rows = g_align = 0;
   g_custom_memory = false;
   g_mem_weights = 0;
@@ -1153,6 +1161,36 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(std::get<1>(m1_warm)) + " experts, " + std::to_string(std::get<2>(m1_warm)) +
               " rows, opens " + std::to_string(std::get<3>(m1_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m1_warm)) + "): " + std::get<6>(m1_warm));
+
+    // Tight VRAM boundary (8 MiB slack) with 40 MiB of persistent driver/module VRAM consumed on the first prefill
+    // pass (simulating lazy CUDA kernel module loading persisting across close()): cold Load 1's refit must still
+    // pick the exact same split and width as warm Load 2 (19 experts @ 512 rows, not 18).
+    auto run_module_drop = [&](const std::string& bopt) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = linear;
+      g_pass_ms_mock = true;
+      g_prefill_module_bytes = 40ull << 20;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, err};
+    };
+    const auto mod_cold = run_module_drop("moe_nvfp4=1,mod_drop=1");
+    const auto mod_warm = run_module_drop("moe_nvfp4=1,mod_drop=1");
+    check(std::get<0>(mod_cold) && std::get<1>(mod_cold) == 19 && std::get<2>(mod_cold) == 512 &&
+              std::get<3>(mod_cold) == 2,
+          "pass compute cold load with 40 MiB lazy module drop: keeps 19 experts @ 512 rows (" +
+              std::to_string(std::get<1>(mod_cold)) + " experts, " + std::to_string(std::get<2>(mod_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(mod_cold)) + "): " + std::get<4>(mod_cold));
+    check(std::get<0>(mod_warm) && std::get<1>(mod_warm) == std::get<1>(mod_cold) &&
+              std::get<2>(mod_warm) == std::get<2>(mod_cold) && std::get<3>(mod_warm) == 1,
+          "pass compute warm load after 40 MiB lazy module drop: matches cold load (" +
+              std::to_string(std::get<1>(mod_warm)) + " experts, " + std::to_string(std::get<2>(mod_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(mod_warm)) + "): " + std::get<4>(mod_warm));
 
     delegated->link_rate = nullptr;
     delegated->set_expert_residency = nullptr;

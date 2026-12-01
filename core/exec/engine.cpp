@@ -566,10 +566,12 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
   // modules and the driver's other allocations need room.
   scratch_keep_ = scratch_short_ = 0;
-  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total)
-    scratch_keep_ = std::max<uint64_t>(plan::effective_device_reserve(mi.total, os::gpu_memory_paged(),
-                                                                      opt_.vram_reserve, device_.reserve_floor),
-                                       mi.reserve_floor);
+  if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
+    const uint64_t base =
+        plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+    const uint64_t adj = base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
+    scratch_keep_ = std::max<uint64_t>(adj, mi.reserve_floor);
+  }
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
     // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
@@ -872,8 +874,16 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   tiers->ram = opt_.kv_ram;
   tiers->copy_gpu = opt_.kv_copy_gpu;
   tiers->reserved = opt_.host_reserved;
-  tiers->vram_reserve = opt_.vram_reserve;
-  tiers->min_vram_reserve = device_.reserve_floor;
+  if (measure_vram_paid_ > 0 && device_.mem_total > 0) {
+    const uint64_t base = plan::effective_device_reserve(device_.mem_total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                         device_.reserve_floor);
+    const uint64_t adj = base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
+    tiers->vram_reserve = int64_t(adj);
+    tiers->min_vram_reserve = std::min(device_.reserve_floor, adj);
+  } else {
+    tiers->vram_reserve = opt_.vram_reserve;
+    tiers->min_vram_reserve = device_.reserve_floor;
+  }
   tiers->ram_reserve = opt_.ram_reserve;
   tiers->gpu_paged = os::gpu_memory_paged();
   // --ctx max: the longest the GPU and host memory hold, or with no host memory for K/V the longest the GPU holds.
@@ -1290,8 +1300,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     log::info("flyx: --vram-reserve %s clamped to backend floor %s",
               gb(uint64_t(opt_.vram_reserve)).c_str(), gb(vram_floor).c_str());
   }
+  measure_vram_paid_ = 0;
   auto device_reserve = [&](uint64_t total_vram) {
-    return plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+    const uint64_t base = plan::effective_device_reserve(total_vram, gpu_paged, opt_.vram_reserve, vram_floor);
+    return base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
   };
 
   auto upsert_adj = [&](const std::string& kind, const std::string& from, const std::string& to,
@@ -2718,6 +2730,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool lowered = ok;
     bool host_ctx_oom = false;
     bool refit = false;
+    bool compute_refit = false;
     // Measure each candidate pass width's compute time C(rows) once per model/device/options when not yet cached,
     // subtracting the link model's transfer time at the measured pinned rate.  If measuring grew the shared workspace,
     // temporarily moved mapped experts, or price_widths ran before the open without compute timings, tear down and
@@ -2859,6 +2872,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             workspace_at_.clear();
             whole_session_at_.clear();
             refit = true;
+            compute_refit = true;
             ok = false;
             attempt_err = "repricing pass widths with measured compute";
           }
@@ -3410,6 +3424,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
     if (retry_prefill || reopen) continue;
     if (refit) {
+      // A cold pass-compute probe runs prefill kernels before the refit, lazily loading CUDA modules into the process
+      // context (~30-40 MiB that persist across api_->close()).  A warm cached load pays that same module memory out
+      // of device_reserve() on its first prompt instead of before plan_memory(); crediting the observed delta against
+      // device_reserve() (capped to half the reserve and 128 MiB) keeps the cold refit's available room identical to
+      // a warm load without weakening post-prefill headroom.
+      if (compute_refit && !measure_vram_paid_) {
+        uint64_t after_free = 0, after_total = 0;
+        query_vram(&after_free, &after_total);
+        if (attempt_free > after_free && after_total > 0) {
+          const uint64_t base = plan::effective_device_reserve(after_total, gpu_paged, opt_.vram_reserve, vram_floor);
+          const uint64_t cap = std::min<uint64_t>(base / 2, 128ull << 20);
+          measure_vram_paid_ = std::min(attempt_free - after_free, cap);
+        }
+      }
       prefill_cap_ = 0;
       passes_before_cut = 0;
       erase_adj("prefill_chunk");
