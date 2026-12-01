@@ -1654,7 +1654,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
     return split.capture(r.ps, r.prefix) ? split.size() : GraphSize{};
   }
 #if CUDART_VERSION >= 12040
-  if (p->adaptive()) {
+  if (p->adaptive() && s->page_layers.empty() && s->ple_stages.empty()) {
     Captured c;
     GraphSize size{};
     if (!capture_adaptive_graph(p, s, r, &c.graph, &size)) return {};
@@ -1775,9 +1775,9 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         Captured c;
         GraphSize size{};
         bool captured = false;
-        // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
-        // bodies, so adaptive plans on pageable sessions capture the flat full-width round into a regular CUDA graph.
-        const bool use_cond = p->adaptive() && s->page_layers.empty();
+        // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V and disk PLE gathers) inside conditional
+        // IF graph bodies, so adaptive plans capture the flat full-width round into a regular CUDA graph.
+        const bool use_cond = p->adaptive() && s->page_layers.empty() && s->ple_stages.empty();
 #if CUDART_VERSION >= 12040
         if (use_cond) {
           captured = capture_adaptive_graph(p, s, r, &c.graph, &size);

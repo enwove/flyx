@@ -7,11 +7,67 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace flyx::os {
+
+// Read-only unbuffered direct file reader bypassing the OS page cache
+// (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED on Windows).
+// Falls back to buffered positioned reads only when the filesystem rejects unbuffered I/O.
+class DirectFile {
+ public:
+  static constexpr size_t kDefaultAlignment = 4096;
+  struct PageRead {
+    uint64_t offset = 0;  // aligned to alignment()
+    void* dst = nullptr;  // aligned to alignment()
+    size_t bytes = 0;     // multiple of alignment()
+  };
+
+  DirectFile() = default;
+  ~DirectFile();
+  DirectFile(const DirectFile&) = delete;
+  DirectFile& operator=(const DirectFile&) = delete;
+
+  bool open(const std::string& path, std::string* err = nullptr);
+  void close();
+  bool is_open() const;
+  bool is_direct() const { return direct_; }
+  uint64_t size() const { return size_; }
+  size_t alignment() const { return alignment_; }
+  const std::string& path() const { return path_; }
+
+  // Reads page/sector-aligned pages into an aligned buffer. Tail reads where
+  // aligned_offset + aligned_bytes exceeds size() succeed with the valid bytes
+  // [0, min(aligned_bytes, size_ - aligned_offset)) and zero-filled trailing bytes.
+  bool read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
+                  size_t* bytes_read = nullptr, std::string* err = nullptr) const;
+
+  // Issues a batch of aligned page reads concurrently (overlapped ReadFile on Windows;
+  // positioned O_DIRECT reads on POSIX).
+  bool read_pages_batch(const PageRead* reqs, size_t count, std::string* err = nullptr) const;
+
+  // Reads an arbitrary [offset, offset + bytes) byte range without polluting the OS page cache.
+  // Uses zero-copy direct I/O when offset, dst, and bytes are aligned; otherwise stages through
+  // a thread-local aligned bounce buffer.
+  bool read_at(uint64_t offset, void* dst, size_t bytes, std::string* err = nullptr) const;
+
+  static void* alloc_aligned(size_t bytes, size_t alignment = kDefaultAlignment);
+  static void free_aligned(void* ptr);
+
+ private:
+  std::string path_;
+  uint64_t size_ = 0;
+  size_t alignment_ = kDefaultAlignment;
+  bool direct_ = false;
+#ifdef _WIN32
+  intptr_t handle_ = -1;
+#else
+  int fd_ = -1;
+#endif
+};
 
 // Read-only memory map of a whole file.
 class MappedFile {
@@ -30,11 +86,19 @@ class MappedFile {
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
   // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
   void release_pages() const;
+  // Unbuffered positioned read via a lazily opened DirectFile; falls back to buffered read_at only if open fails.
+  bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
+  bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
+  bool direct_active() const;
 
  private:
+  const DirectFile* ensure_direct() const;
+
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
   std::string path_;
+  mutable std::once_flag direct_once_;
+  mutable std::unique_ptr<DirectFile> direct_;
 #ifdef _WIN32
   intptr_t handle_ = -1;
 #else

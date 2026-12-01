@@ -1039,7 +1039,7 @@ struct MRoPE {
   __host__ __device__ bool active() const { return sec[0] > 0 || sec[1] > 0 || sec[2] > 0; }
 };
 
-constexpr int kPleStage = 16;
+constexpr int kPleStage = 64;
 struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;
