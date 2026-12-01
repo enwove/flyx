@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -31,6 +32,7 @@
 #include "core/os/path.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
+#include "core/speculation/calibrate.h"
 #include "tests/common/check.h"
 
 #if defined(_WIN32)
@@ -198,6 +200,9 @@ uint64_t g_widen_extra_ws = 0;
 uint64_t g_external_free_on_open = 0;
 // Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
 int32_t g_max_prefill_rows = 0;
+// Optional deterministic per-width calibration delay (ms, keyed by draft width; -1 = fallback for any width >= 1).
+std::map<const flyx_plan*, int> g_plan_width;
+std::map<int, int> g_round_delay_ms;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -415,6 +420,34 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
     return FLYX_ERR_OOM;
   }
   const int rc = g_backend->lower(m, p, out);
+  if (rc) g_err = g_backend->last_error();
+  else if (out && *out && p->phase == FLYX_PHASE_ROUND && !g_round_delay_ms.empty())
+    g_plan_width[*out] = std::max(0, int(p->max_rows) - 1);
+  return rc;
+}
+
+void hook_plan_free(flyx_plan* p) {
+  g_plan_width.erase(p);
+  g_backend->plan_free(p);
+}
+
+int hook_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (!g_round_delay_ms.empty()) {
+    if (auto it = g_plan_width.find(p); it != g_plan_width.end()) {
+      const int w = it->second;
+      int delay = 0;
+      if (auto d = g_round_delay_ms.find(w); d != g_round_delay_ms.end()) delay = d->second;
+      else if (w > 0) {
+        if (auto d = g_round_delay_ms.find(-1); d != g_round_delay_ms.end()) delay = d->second * (w + 1);
+      }
+      if (delay > 0) {
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(delay)) {
+        }
+      }
+    }
+  }
+  const int rc = g_backend->launch(p, s, g);
   if (rc) g_err = g_backend->last_error();
   return rc;
 }
@@ -750,6 +783,8 @@ void reset_hooks() {
   g_widen_extra_ws = 0;
   g_external_free_on_open = 0;
   g_max_prefill_rows = 0;
+  g_plan_width.clear();
+  g_round_delay_ms.clear();
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -2734,6 +2769,184 @@ void test_offload_guards(const std::string& model, flyx_backend_api& delegated) 
           "plan_memory skips futile give_back when mi.speed cannot cover session shortfall (opens " +
               std::to_string(g_open_calls) + ", moves " + std::to_string(g_residency_calls) + ", speed " +
               std::to_string(g_open_speed >> 20) + " MiB): " + err);
+  }
+  // Unit tests for spec::cold_expert_bytes_delta and spec::evaluate_offload_drafter.
+  {
+    flyx_tensor_view w0{}, w1{};
+    w0.nbytes = 8000;  // 8 experts * 1000 B
+    w1.nbytes = 4000;  // 8 experts * 500 B -> 1500 B/expert
+    flyx_weight weights[2] = {};
+    weights[0].t = &w0;
+    weights[1].t = &w1;
+    uint16_t prior[8] = {10, 40, 20, 5, 5, 10, 5, 5};  // sorted desc: 40, 20, 10, 10, 5, 5, 5, 5 (sum=100)
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_MOE;
+    blk.moe.n_experts = 8;
+    blk.moe.top_k = 2;
+    blk.moe.gate_up = 0;
+    blk.moe.down = 1;
+    blk.moe.separate_gate_up = 0;
+    flyx_model_desc desc{};
+    desc.n_weights = 2;
+    desc.weights = weights;
+    desc.n_blocks = 1;
+    desc.blocks = &blk;
+    std::vector<flyx_node> nodes(2);
+    nodes[0].block = 0;
+    nodes[1].block = 0;  // looped model visits block 0 twice
+    // Uniform: 2 visits * top_k=2 * 1500 B * (2/8) = 1500 B.
+    const double u_delta = spec::cold_expert_bytes_delta(desc, nodes, 2, 4);
+    check(std::abs(u_delta - 1500.0) < 1e-6,
+          "cold_expert_bytes_delta uniform + looped visits (" + std::to_string(u_delta) + ")");
+    // Skewed prior: experts [2,4) in descending order have weights 10+10 = 20/100 = 0.20 -> 2*2*1500*0.20 = 1200 B.
+    blk.moe.expert_prior = prior;
+    const double p_delta = spec::cold_expert_bytes_delta(desc, nodes, 2, 4);
+    check(std::abs(p_delta - 1200.0) < 1e-6,
+          "cold_expert_bytes_delta sorted expert_prior + looped visits (" + std::to_string(p_delta) + ")");
+
+    // evaluate_offload_drafter: all drafted slower than plain -> widest_beneficial == 0.
+    const std::vector<int> widths = {0, 1, 2, 3, 5};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0};
+    const std::vector<bool> trees = {false, false, false, false, false};
+    const std::vector<bool> timed = {true, true, true, true, true};
+    const std::vector<spec::CalibAccept> acc = {{0, 0}, {1, 2}, {2, 4}, {2, 4}, {3, 6}};  // pooled p = 0.5
+    const std::vector<double> slow_ms = {20.0, 35.0, 45.0, 55.0, 70.0};
+    const auto ev_slow = spec::evaluate_offload_drafter(widths, drafters, trees, slow_ms, timed, acc, 0, 18.0);
+    check(ev_slow.valid && ev_slow.widest_beneficial == 0 && std::abs(ev_slow.accept_rate - 0.5) < 1e-9 &&
+              std::abs(ev_slow.plain_ms - 18.0) < 1e-9,
+          "evaluate_offload_drafter flags all-slower drafter (widest=" + std::to_string(ev_slow.widest_beneficial) +
+              ", p=" + std::to_string(ev_slow.accept_rate) + ")");
+
+    // Widths 1 & 2 beat plain (p=0.5 -> E[tok]=1.5, 1.75 -> 14.0, 16.0 < 18.0); widths 3 & 5 lose (18.67, 25.4 > 18.0).
+    // Also verify a tree round with 0% acceptance does not dilute chain acceptance rate (stays 0.5).
+    const std::vector<int> w_t = {0, 1, 2, 3, 5, 9};
+    const std::vector<int> d_t = {-1, 0, 0, 0, 0, 0};
+    const std::vector<bool> tr_t = {false, false, false, false, false, true};
+    const std::vector<bool> tm_t = {true, true, true, true, true, true};
+    const std::vector<spec::CalibAccept> ac_t = {{0, 0}, {1, 2}, {2, 4}, {2, 4}, {3, 6}, {0, 9}};
+    const std::vector<double> cap_ms = {20.0, 21.0, 28.0, 35.0, 50.0, 90.0};
+    const auto ev_cap = spec::evaluate_offload_drafter(w_t, d_t, tr_t, cap_ms, tm_t, ac_t, 0, 18.0);
+    check(ev_cap.valid && ev_cap.widest_beneficial == 2 && std::abs(ev_cap.accept_rate - 0.5) < 1e-9 &&
+              ev_cap.keep.size() == 6 && ev_cap.keep[0] && ev_cap.keep[1] && ev_cap.keep[2] && !ev_cap.keep[3] &&
+              !ev_cap.keep[4] && !ev_cap.keep[5],
+          "evaluate_offload_drafter caps slow wide rounds and isolates tree acceptance (widest=" +
+              std::to_string(ev_cap.widest_beneficial) + ", p=" + std::to_string(ev_cap.accept_rate) + ")");
+  }
+  // End-to-end offload drafter guard: recommended drafter disabled (reclaiming experts) or width-capped when
+  // measured slower than plain; explicit --drafter honored with identical Gate 4 tokens.
+  {
+    const std::string packed_mtp =
+        (std::filesystem::temp_directory_path() /
+         ("elastic_load_offload_drafter-" + std::to_string(os::process_id()) + ".flyx"))
+            .string();
+    const auto assets = std::filesystem::path(model).parent_path();
+    ModelFile one;
+    std::string werr;
+    const bool written = one.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                         one.add((assets / "tiny_draft_q8.gguf").string(), &werr, {},
+                                 ModelFile::CompanionRole::Drafter) &&
+                         modelfile::write_packed(one, {{"recommended", {{"drafter", {"mtp"}}}}}, packed_mtp, &werr);
+    check(written, "write packed model for offload drafter guard tests: " + werr);
+    if (written) {
+      const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+      auto setup_offload = [&] {
+        device(16ull << 10, 64ull << 20, 0);
+        g_expert_caps = g_mapped_experts = g_est_runtime = true;
+        g_layer_caps = g_gpu_only_kv = false;
+        g_target_bytes = 128ull << 20;
+        g_expert_bytes = 64ull << 20;  // 8 experts = 512 MiB
+        g_mtp_bytes = 128ull << 20;    // displaces 2 experts (4 resident with MTP vs 6 plain)
+        g_link_rate_bytes_per_ms = 1e12;
+        g_free_vram = g_target_bytes + 6 * g_expert_bytes + (96ull << 20) + reserve;
+        EngineOptions eo = options();
+        eo.speculative = true;
+        eo.lookup = false;
+        eo.kv_ram = int64_t(1ull << 30);
+        eo.plan_switch = "off";
+        return eo;
+      };
+      delegated.launch = hook_launch;
+      delegated.plan_free = hook_plan_free;
+      delegated.link_rate = hook_link_rate;
+
+      // Plain baseline tokens for Gate 4 verification.
+      std::vector<int32_t> plain_toks;
+      {
+        EngineOptions eo = setup_offload();
+        eo.speculative = false;
+        eo.drafter = "none";
+        Engine plain;
+        err.clear();
+        const bool ok = plain.load(packed_mtp, eo, &err);
+        if (ok) plain_toks = tokens(plain);
+        check(ok && !plain_toks.empty() && int(g_used_experts) - 1 == 6,
+              "offload drafter guard: plain baseline loads at 6/8 experts (" +
+                  std::to_string(int(g_used_experts) - 1) + "): " + err);
+      }
+
+      // 1) Recommended drafter slower at every width -> auto-disabled, reopens plain reclaiming 4->6 experts.
+      {
+        EngineOptions eo = setup_offload();
+        eo.drafter = "";  // use file's recommended "mtp"
+        g_round_delay_ms = {{0, 1}, {-1, 4}};  // plain 1 ms; every w>=1 takes 4*(w+1) ms -> ms/tok >= 4.0 > 1.0
+        Engine e;
+        err.clear();
+        const bool ok = e.load(packed_mtp, eo, &err);
+        const int exp = int(g_used_experts) - 1;
+        bool has_adj = false;
+        for (const LoadAdjustment& a : e.load_adjustments())
+          if (a.kind == "drafter" && a.to == "none") has_adj = true;
+        const auto toks = ok ? tokens(e) : std::vector<int32_t>{};
+        check(ok && std::string(e.drafter()) == "none" && exp == 6 && has_adj && toks == plain_toks,
+              "offload drafter guard disables slower recommended drafter and reclaims experts (drafter=" +
+                  std::string(ok ? e.drafter() : "-") + ", experts=" + std::to_string(exp) +
+                  ", adj=" + std::to_string(has_adj) + "): " + err);
+      }
+
+      // 2) Recommended drafter: w=1 beats plain, w>=2 slower -> keeps drafter, caps width to 1 in 1 open.
+      {
+        EngineOptions eo = setup_offload();
+        eo.drafter = "";
+        g_round_delay_ms = {{0, 6}, {1, 2}, {-1, 10}};  // w=1 <= 2.0 ms/tok < 6 ms; w>=2 >= 10.0 ms/tok > 6 ms
+        Engine e;
+        err.clear();
+        const bool ok = e.load(packed_mtp, eo, &err);
+        bool has_adj = false;
+        for (const LoadAdjustment& a : e.load_adjustments())
+          if (a.kind == "draft_width" && a.to == "1") has_adj = true;
+        const auto toks = ok ? tokens(e) : std::vector<int32_t>{};
+        check(ok && std::string(e.drafter()) == "mtp" && e.width() == 1 && g_open_calls == 1 && has_adj &&
+                  toks == plain_toks,
+              "offload drafter guard caps slower wide widths without reopening (drafter=" +
+                  std::string(ok ? e.drafter() : "-") + ", width=" + std::to_string(ok ? e.width() : -1) +
+                  ", opens=" + std::to_string(g_open_calls) + ", adj=" + std::to_string(has_adj) + "): " + err);
+      }
+
+      // 3) Explicit --drafter mtp slower at every width -> kept as requested with identical Gate 4 tokens.
+      {
+        EngineOptions eo = setup_offload();
+        eo.drafter = "mtp";  // explicit user request
+        g_round_delay_ms = {{0, 1}, {-1, 4}};
+        Engine e;
+        err.clear();
+        const bool ok = e.load(packed_mtp, eo, &err);
+        const int exp = int(g_used_experts) - 1;
+        const auto toks = ok ? tokens(e) : std::vector<int32_t>{};
+        check(ok && std::string(e.drafter()) == "mtp" && e.width() > 1 && exp == 4 && g_open_calls == 1 &&
+                  toks == plain_toks,
+              "offload drafter guard honors explicit --drafter even when slower (drafter=" +
+                  std::string(ok ? e.drafter() : "-") + ", width=" + std::to_string(ok ? e.width() : -1) +
+                  ", experts=" + std::to_string(exp) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+      }
+
+      delegated.launch = g_backend->launch;
+      delegated.plan_free = g_backend->plan_free;
+      delegated.link_rate = g_backend->link_rate;
+      g_round_delay_ms.clear();
+      g_plan_width.clear();
+      std::error_code ec;
+      std::filesystem::remove(packed_mtp, ec);
+    }
   }
 }
 

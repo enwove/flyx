@@ -12,6 +12,11 @@
 
 namespace flyx::spec {
 
+struct CalibAccept {
+  double accepted = 0;
+  double trials = 0;
+};
+
 struct TimedGroup {
   const std::vector<flyx_plan*>* rounds;
   const std::vector<std::string>* labels;
@@ -23,6 +28,9 @@ struct TimedGroup {
   // Where given: which rounds were timed (a round whose timing failed, or that the group's failure skipped, keeps
   // out's 1.0, a stand-in no device measured).
   std::vector<bool>* timed = nullptr;
+  // Where both are given: round draft widths and per-round calibration acceptance from rep 0's timed rounds.
+  const std::vector<int>* widths = nullptr;
+  std::vector<CalibAccept>* accept = nullptr;
 };
 
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence
@@ -48,6 +56,28 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
 // every key), each within `tolerance` of the other round's cost for the timings' own spread.
 bool costs_plausible(const std::vector<double>& at_short, const std::vector<double>& at_long, size_t plain,
                      double tolerance = 0.02);
+
+// Extra cold-expert bytes read per single-token decode round at `resident_now` experts/layer relative to a plain
+// load with `resident_plain` experts/layer, walking `plain_nodes` (so looped models count each visit) and using
+// flyx_moe_block::expert_prior when present (sorted descending, matching placement) else uniform routing.
+double cold_expert_bytes_delta(const flyx_model_desc& desc, const std::vector<flyx_node>& plain_nodes,
+                               int resident_now, int resident_plain);
+
+// Measured comparison of drafted rounds against estimated plain decoding while offloading weights.
+struct OffloadDrafterEval {
+  bool valid = false;
+  double plain_ms = 0;         // estimated plain ms/tok without drafter
+  double best_draft_ms = 0;    // best drafted expected ms/tok among timed drafted rounds
+  double accept_rate = 0;      // pooled right-censored geometric MLE from calibration rounds
+  int best_width = 0;          // width achieving best_draft_ms
+  int widest_beneficial = 0;   // widest drafted width with expected ms/tok < plain_ms (0 = none)
+  std::vector<bool> keep;      // per round index: true if plain/width-0 or beneficial drafted width
+};
+
+OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
+                                            const std::vector<bool>& drafter_trees, const std::vector<double>& round_ms,
+                                            const std::vector<bool>& timed, const std::vector<CalibAccept>& accept,
+                                            size_t plain_idx, double plain_ms_est);
 
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would

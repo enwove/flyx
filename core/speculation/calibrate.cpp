@@ -121,6 +121,7 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
+    if (grp.accept) grp.accept->assign(grp.rounds->size(), {});
   }
   Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
   flyx_seq* seq = scratch.seq();
@@ -187,23 +188,37 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
         ok = start();
         double t0 = 0;
         int in_flight = 0;
+        bool in_timed = false;
+        auto read_one = [&] {
+          if (!call(api->read(seq, &r))) return false;
+          if (in_timed && rep == 0 && grp.accept && grp.widths && i < grp.widths->size()) {
+            const int w = (*grp.widths)[i];
+            if (w > 0 && r.n_tokens > 0) {
+              const int acc = std::clamp(r.n_tokens - 1, 0, w);
+              (*grp.accept)[i].accepted += double(acc);
+              (*grp.accept)[i].trials += double(acc < w ? acc + 1 : w);
+            }
+          }
+          return true;
+        };
         for (int k = 0; ok && k < warm + timed; ++k) {
           if (k == warm) {
             while (ok && in_flight > 0) {
-              ok = call(api->read(seq, &r));
+              ok = read_one();
               if (ok) --in_flight;
             }
             if (!ok) break;
+            in_timed = true;
             t0 = os::now_ms();
           }
           ok = call(api->launch(rounds[i], seq, &g));
           if (++in_flight == FLYX_MAX_IN_FLIGHT && ok) {
-            ok = call(api->read(seq, &r));
+            ok = read_one();
             --in_flight;
           }
         }
         while (ok && in_flight > 0) {
-          ok = call(api->read(seq, &r));
+          ok = read_one();
           if (ok) --in_flight;
         }
         const double t = (os::now_ms() - t0) / timed;
@@ -239,6 +254,105 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
         at_long[plain] > at_long[i] * (1 + tolerance))
       return false;
   return true;
+}
+
+double cold_expert_bytes_delta(const flyx_model_desc& desc, const std::vector<flyx_node>& plain_nodes,
+                               int resident_now, int resident_plain) {
+  if (resident_plain <= resident_now) return 0.0;
+  auto visit_block = [&](const flyx_moe_block& f) -> double {
+    if (f.n_experts <= 0 || f.top_k <= 0) return 0.0;
+    const int E = f.n_experts;
+    const int n0 = std::clamp(resident_now, 0, E);
+    const int n1 = std::clamp(resident_plain, 0, E);
+    if (n1 <= n0) return 0.0;
+    double bytes = 0.0;
+    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1}) {
+      if (w < 0 || w >= desc.n_weights) continue;
+      if (desc.weights[w].t) bytes += double(desc.weights[w].t->nbytes);
+      if (desc.weights[w].scale) bytes += double(desc.weights[w].scale->nbytes);
+      if (desc.weights[w].scale2) bytes += double(desc.weights[w].scale2->nbytes);
+    }
+    if (bytes <= 0.0) return 0.0;
+    double miss_delta = double(n1 - n0) / double(E);
+    if (f.expert_prior) {
+      std::vector<uint16_t> prior(f.expert_prior, f.expert_prior + E);
+      std::sort(prior.begin(), prior.end(), std::greater<uint16_t>());
+      double total = 0.0, displaced = 0.0;
+      for (int e = 0; e < E; ++e) {
+        total += double(prior[size_t(e)]);
+        if (e >= n0 && e < n1) displaced += double(prior[size_t(e)]);
+      }
+      if (total > 0.0) miss_delta = displaced / total;
+    }
+    return double(f.top_k) * (bytes / double(E)) * miss_delta;
+  };
+  double delta = 0.0;
+  if (!plain_nodes.empty()) {
+    for (const flyx_node& n : plain_nodes) {
+      if (n.block < 0 || n.block >= desc.n_blocks || desc.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
+      delta += visit_block(desc.blocks[n.block].moe);
+    }
+  } else {
+    for (int i = 0; i < desc.n_blocks; ++i)
+      if (desc.blocks[i].kind == FLYX_BLOCK_MOE) delta += visit_block(desc.blocks[i].moe);
+  }
+  return delta;
+}
+
+OffloadDrafterEval evaluate_offload_drafter(const std::vector<int>& widths, const std::vector<int>& drafters,
+                                            const std::vector<bool>& drafter_trees, const std::vector<double>& round_ms,
+                                            const std::vector<bool>& timed, const std::vector<CalibAccept>& accept,
+                                            size_t plain_idx, double plain_ms_est) {
+  OffloadDrafterEval out;
+  const size_t n = widths.size();
+  if (n == 0 || drafters.size() != n || drafter_trees.size() != n || round_ms.size() != n || timed.size() != n ||
+      accept.size() != n || plain_idx >= n || !timed[plain_idx] || round_ms[plain_idx] <= 0.0 || plain_ms_est <= 0.0)
+    return out;
+  out.plain_ms = std::min(plain_ms_est, round_ms[plain_idx]);
+  double chain_acc = 0.0, chain_trials = 0.0;
+  double all_acc = 0.0, all_trials = 0.0;
+  bool any_drafted = false;
+  for (size_t i = 0; i < n; ++i) {
+    if (drafters[i] >= 0 && widths[i] > 0 && timed[i]) {
+      any_drafted = true;
+      all_acc += accept[i].accepted;
+      all_trials += accept[i].trials;
+      if (!drafter_trees[i]) {
+        chain_acc += accept[i].accepted;
+        chain_trials += accept[i].trials;
+      }
+    }
+  }
+  const double total_acc = chain_trials > 0.0 ? chain_acc : all_acc;
+  const double total_trials = chain_trials > 0.0 ? chain_trials : all_trials;
+  if (!any_drafted || total_trials <= 0.0) return out;
+  out.accept_rate = std::clamp(total_acc / total_trials, 0.0, 1.0);
+  out.keep.assign(n, false);
+  bool have_best = false;
+  for (size_t i = 0; i < n; ++i) {
+    if (drafters[i] < 0 || widths[i] <= 0) {
+      out.keep[i] = true;
+      continue;
+    }
+    if (!timed[i] || round_ms[i] <= 0.0) continue;
+    double expected_tokens = 1.0, pk = 1.0;
+    for (int k = 1; k <= widths[i]; ++k) {
+      pk *= out.accept_rate;
+      expected_tokens += pk;
+    }
+    const double ms_per_tok = round_ms[i] / expected_tokens;
+    if (!have_best || ms_per_tok < out.best_draft_ms) {
+      have_best = true;
+      out.best_draft_ms = ms_per_tok;
+      out.best_width = widths[i];
+    }
+    if (ms_per_tok < out.plain_ms) {
+      out.keep[i] = true;
+      out.widest_beneficial = std::max(out.widest_beneficial, widths[i]);
+    }
+  }
+  out.valid = have_best;
+  return out;
 }
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
