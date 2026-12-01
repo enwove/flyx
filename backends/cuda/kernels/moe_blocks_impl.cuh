@@ -1214,7 +1214,8 @@ struct MoeQ8FastSmem {
 
 __device__ __forceinline__ int q8_swz(int r, int c) { return (c ^ ((r >> 1) & 3)) << 4; }
 
-template <bool IS_DOWN>
+// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.
+template <bool IS_DOWN, bool OUT16 = false>
 __global__ void __launch_bounds__(kQ8FastThreads, 2)
     k_moe_q8_0_mmq_fast(const int8_t* q8_a, const float* q8_d, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
@@ -1371,7 +1372,15 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
         if (col0 >= N_work) continue;
         const float v0 = acc[mi][ni][2 * hr] * rs;
         const float v1 = acc[mi][ni][2 * hr + 1] * rs;
-        if constexpr (IS_DOWN) {
+        if constexpr (IS_DOWN && OUT16) {
+          __half* o16 = reinterpret_cast<__half*>(out) + size_t(sm.pids[r]) * ld_out;
+          if (col0 + 1 < N_work && ((size_t(sm.pids[r]) * ld_out + col0) & 1) == 0) {
+            *reinterpret_cast<__half2*>(o16 + col0) = __floats2half2_rn(v0, v1);
+          } else {
+            o16[col0] = __float2half_rn(v0);
+            if (col0 + 1 < N_work) o16[col0 + 1] = __float2half_rn(v1);
+          }
+        } else if constexpr (IS_DOWN) {
           if (vec2 && col0 + 1 < N_work) {
             *reinterpret_cast<float2*>(o + col0) = make_float2(v0, v1);
           } else {
@@ -1409,12 +1418,23 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
 
 template <bool IS_DOWN>
 void launch_mmq_q8_0_fast(const ExpertMat& W, int I_or_H, int K, int top_k, float situ_beta, float situ_linear_beta,
-                          float* out, int ld_out, const MoeScratch* sc, int max_tiles, bool fuse, const Launch& L) {
+                          float* out, int ld_out, const MoeScratch* sc, int max_tiles, bool fuse, const Launch& L,
+                          bool out16 = false) {
   constexpr size_t smem = sizeof(MoeQ8FastSmem);
   static const bool ready = set_dynamic_smem(k_moe_q8_0_mmq_fast<IS_DOWN>, smem);
   (void)ready;
   const int N_work = IS_DOWN ? W.N : I_or_H;
   const dim3 grid(ceil_div(N_work, IS_DOWN ? kQ8FastBN : (kQ8FastBN / 2)), max_tiles);
+  if constexpr (IS_DOWN) {
+    if (out16) {  // option moe_pairs_f16
+      static const bool ready16 = set_dynamic_smem(k_moe_q8_0_mmq_fast<true, true>, smem);
+      (void)ready16;
+      launch_dependent_smem(k_moe_q8_0_mmq_fast<true, true>, grid, dim3(kQ8FastThreads), smem, L, sc->q8_a, sc->q8_d,
+                            W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k,
+                            situ_beta, situ_linear_beta, out, ld_out, int(fuse));
+      return;
+    }
+  }
   launch_dependent_smem(k_moe_q8_0_mmq_fast<IS_DOWN>, grid, dim3(kQ8FastThreads), smem, L, sc->q8_a, sc->q8_d,
                         W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k,
                         situ_beta, situ_linear_beta, out, ld_out, int(fuse));
@@ -1555,6 +1575,16 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   const Tables T = block_tables();
   const bool has_q8 =
       W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(rows) * size_t(top_k) * size_t(K);
+  if (sc && sc->down16) {  // option moe_pairs_f16: only the Q8_0 prompt kernel writes binary16 pairs
+    if constexpr (std::is_same_v<F, FQ8_0>) {
+      if (has_q8 && sc->tasks && max_tiles > 0 && mma == kMmqRows && opts(L).moe_q8_fast && K % kQ8FastBK == 0) {
+        launch_mmq_q8_0_fast<true>(W, H, K, top_k, 0.f, 0.f, reinterpret_cast<float*>(sc->down16), H, sc, max_tiles,
+                                   false, L, true);
+        return true;
+      }
+    }
+    throw std::logic_error("moe_pairs_f16: a prompt pass's down GEMM on blocks that cannot write binary16 pairs");
+  }
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
     if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
       if constexpr (std::is_same_v<F, FQ8_0>) {

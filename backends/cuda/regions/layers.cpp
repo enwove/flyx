@@ -2165,6 +2165,22 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   float* residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
   float* down_out = f.post_conv ? rv.b.post_raw : residual;
+  // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
+  // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
+  // generic paths round the same pairs the same way.
+  MoeScratch msc16;
+  if (msc && opts(L).moe_pairs_f16 && !ps.round && R > FLYX_MAX_ROWS) {
+    const bool resident = f.down.n_experts > 0 || !f.cold_down;
+    const bool nvfp4 = resident ? f.down.q != nullptr : f.cold_down->nvfp4;
+    const int dtype =
+        resident ? (f.down.packed() ? f.down.blk.dtype : -1) : (f.cold_down->q8 ? f.cold_down->dtype : -1);
+    const bool q8 = resident ? f.down.packed() && f.down.blk.q8 : f.cold_down->q8;
+    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, I, msc, L)) {
+      msc16 = *msc;
+      msc16.down16 = reinterpret_cast<__half*>(msc->down_buf);
+      msc = &msc16;
+    }
+  }
   if (f.mapped && !ps.round && R >= f.mapped->stage_min_rows) {
     f.mapped->owner->prefill(ps, f, msc, down_out, !f.post_conv && !f.body_only, fused);
   } else if (f.cold_gu) {

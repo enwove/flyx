@@ -2054,6 +2054,54 @@ void test_moe_dp4a_variants() {
 
 }  // namespace
 
+// Option moe_pairs_f16: a prompt pass's down GEMM with its pairs in binary16, against the host's sums of the pass's
+// float32 pairs each rounded to binary16 once (the device's FMAs, in pair order): through moe_down, and through one
+// bank over every expert leaving the pairs at their places, summed by moe_sum_slots (scalar and float4).
+static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool nvfp4, int dtype, bool q8,
+                          const float* act, int I, const int* d_eidx, const float* d_ew, int R, int top_k, int H,
+                          MoeScratch sc, const Launch& L, float* y) {
+  const int E = w_dn.n_experts;
+  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, I, &sc, L)) {
+    std::printf("  FAIL moe_pairs_f16 %s: the pass does not take binary16 pairs\n", what.c_str());
+    ++g_fail;
+    return;
+  }
+  const size_t n_pairs = size_t(R) * top_k;
+  CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+  moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  const Vec pairs = down(sc.down_buf, n_pairs * H), ew = down(d_ew, n_pairs);
+  Vec want(size_t(R) * H);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < H; ++c) {
+      float t = 0.f;
+      for (int k = 0; k < top_k; ++k) {
+        const size_t pr = size_t(r) * top_k + k;
+        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(pairs[pr * H + c]))), t);
+      }
+      want[size_t(r) * H + c] = t;
+    }
+  MoeScratch s16 = sc;
+  s16.down16 = reinterpret_cast<__half*>(sc.down_buf);
+  CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+  moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L);
+  CK(cudaGetLastError());
+  const bool direct = down(y, size_t(R) * H) == want;
+  bool slots = true;
+  for (bool fast : {false, true}) {
+    CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+    moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L, nullptr, 0, {{0, E}, true});
+    CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+    moe_sum_slots(sc.down_buf, d_ew, R, top_k, H, y, false, L.st, fast, s16.down16);
+    CK(cudaGetLastError());
+    slots = slots && down(y, size_t(R) * H) == want;
+  }
+  std::printf("  %-4s moe_pairs_f16 %s: moe_down == the host's sums of binary16 pairs\n", direct ? "ok" : "FAIL",
+              what.c_str());
+  std::printf("  %-4s moe_pairs_f16 %s: deferred bank + moe_sum_slots (scalar, float4) == the same\n",
+              slots ? "ok" : "FAIL", what.c_str());
+  g_fail += !direct + !slots;
+}
+
 void test_inkling2_moe() {
   {
     const std::vector<int> ids = {2, 5, 0, 3, 4, 1};
@@ -3458,6 +3506,17 @@ void test_inkling2_moe() {
         cudaFree(x_in);
         cudaFree(act_in);
       }
+      {  // option moe_pairs_f16 on the W4A4 kernel
+        KernelOptions o16 = a4_opts;
+        o16.moe_pairs_f16 = true;
+        Launch L16 = L4;
+        L16.opt = &o16;
+        L16.pass_rows = R;
+        MoeScratch m16 = m;
+        m16.group_rows = R;
+        check_pairs16("moe_nvfp4=2 W4A4", nvfp4_down, true, -1, false, act, I, d_eidx, d_ew, R, top_k, H, m16, L16,
+                      y_s);
+      }
       // A round's 37 rows (Launch::round_rows): the 16-row kernel's bits, option moe_nvfp4=0's on the same pass.
       {
         Launch round = L4;
@@ -3959,6 +4018,16 @@ void test_moe_prompt_fast() {
   expect_bits("moe_q8_fast Q8_0 gate|up raw columns", got[1], want[1]);
   expect_bits("moe_q8_fast Q8_0 down, float4 weighted sum", got[2], want[2]);
   expect_bits("moe_q8_fast Q8_0 down, accumulating", got[3], want[3]);
+  {  // option moe_pairs_f16 on the Q8_0 prompt kernel
+    KernelOptions o = opts(TL);
+    o.moe_mmq = true;
+    o.moe_q8_fast = o.moe_pairs_f16 = true;
+    Launch L = TL;
+    L.opt = &o;
+    L.pass_rows = R;
+    check_pairs16("Q8_0 moe_q8_fast", w_dn, false, FLYX_DT_GGML_Q8_0, true, act, I, d_eidx, d_ew, R, top_k, H, sc, L,
+                  y);
+  }
   for (void* p : {(void*)d_x, (void*)d_ew, (void*)d_eidx, (void*)w_gu.blk.data, (void*)w_gu.blk.scales,
                   (void*)w_dn.blk.data, (void*)w_dn.blk.scales, (void*)w_gu.rs, (void*)sc.pairs, (void*)sc.tasks,
                   (void*)sc.n_tasks, (void*)sc.down_buf, (void*)stage, (void*)act, (void*)raw, (void*)y})

@@ -289,6 +289,8 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// H16 (option moe_pairs_f16): the pairs in binary16 at down_buf (MoeScratch::down16), the same FMAs on their values.
+template <bool H16 = false>
 __global__ void k_moe_weighted_sum(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                                    int accumulate) {
   pdl_trigger();
@@ -298,12 +300,17 @@ __global__ void k_moe_weighted_sum(const float* down_buf, const float* ew, int t
   if (n >= H) return;
   float total = 0.f;
   const float* w = ew + size_t(r) * top_k;
-  const float* base = down_buf + size_t(r) * top_k * H + n;
-  for (int k = 0; k < top_k; ++k) total = __fmaf_rn(w[k], base[size_t(k) * H], total);
+  const size_t at = size_t(r) * top_k * H + n;
+  for (int k = 0; k < top_k; ++k) {
+    const float v = H16 ? __half2float(reinterpret_cast<const __half*>(down_buf)[at + size_t(k) * H])
+                        : down_buf[at + size_t(k) * H];
+    total = __fmaf_rn(w[k], v, total);
+  }
   float* dst = out + size_t(r) * ld_out + n;
   *dst = accumulate ? (*dst + total) : total;
 }
 
+template <bool H16 = false>
 __global__ void __launch_bounds__(256)
     k_moe_weighted_sum_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* out, int ld_out4,
                             int accumulate) {
@@ -316,10 +323,18 @@ __global__ void __launch_bounds__(256)
   const int n4 = blockIdx.x * blockDim.x + threadIdx.x;
   if (n4 >= H4) return;
   float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
-  const float4* base = reinterpret_cast<const float4*>(down_buf) + size_t(r) * top_k * H4 + n4;
+  const size_t at = size_t(r) * top_k * H4 + n4;
   for (int k = 0; k < top_k; ++k) {
     const float wk = s_w[k];
-    const float4 v = base[size_t(k) * H4];
+    float4 v;
+    if constexpr (H16) {  // four binary16 pairs' values: 8 bytes
+      const uint2 q = reinterpret_cast<const uint2*>(down_buf)[at + size_t(k) * H4];
+      const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&q.x));
+      const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&q.y));
+      v = make_float4(a.x, a.y, b.x, b.y);
+    } else {
+      v = reinterpret_cast<const float4*>(down_buf)[at + size_t(k) * H4];
+    }
     total.x = __fmaf_rn(wk, v.x, total.x);
     total.y = __fmaf_rn(wk, v.y, total.y);
     total.z = __fmaf_rn(wk, v.z, total.z);
@@ -344,22 +359,26 @@ inline bool packed_pdl(const Launch& L) { return nvfp4_rounds_of(opts(L)) == kNv
 
 // The weighted sum of a chunk's down pairs: k_moe_weighted_sum, or (option moe_q8_fast, prompt passes) its float4
 // form, the same FMAs in the same order four columns a thread; pdl: as a programmatic dependent (packed_pdl).
+// down16 (option moe_pairs_f16): the pairs in binary16 there instead of down_buf's float32.
 inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out,
-                                int ld_out, bool accumulate, const Launch& L, bool pdl = true) {
+                                int ld_out, bool accumulate, const Launch& L, bool pdl = true,
+                                const __half* down16 = nullptr) {
+  const float* src = down16 ? reinterpret_cast<const float*>(down16) : down_buf;
   const bool vec4 = opts(L).moe_q8_fast && !L.round_rows && top_k <= kMoeRouteMaxTopK && (H & 3) == 0 &&
-                    (ld_out & 3) == 0 &&
-                    ((reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+                    (ld_out & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & (down16 ? 7u : 15u)) == 0 &&
+                    (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
   const int acc = int(accumulate);
   if (vec4) {
     const int H4 = H >> 2;
     const dim3 grid(ceil_div(H4, 256), rows);
-    if (pdl)
-      launch_dependent(k_moe_weighted_sum_vec4, grid, dim3(256), L, down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
-    else k_moe_weighted_sum_vec4<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H4, out, ld_out >> 2, acc);
+    auto kernel = down16 ? k_moe_weighted_sum_vec4<true> : k_moe_weighted_sum_vec4<false>;
+    if (pdl) launch_dependent(kernel, grid, dim3(256), L, src, ew, top_k, H4, out, ld_out >> 2, acc);
+    else kernel<<<grid, 256, 0, L.st>>>(src, ew, top_k, H4, out, ld_out >> 2, acc);
   } else {
     const dim3 grid(ceil_div(H, 256), rows);
-    if (pdl) launch_dependent(k_moe_weighted_sum, grid, dim3(256), L, down_buf, ew, top_k, H, out, ld_out, acc);
-    else k_moe_weighted_sum<<<grid, 256, 0, L.st>>>(down_buf, ew, top_k, H, out, ld_out, acc);
+    auto kernel = down16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
+    if (pdl) launch_dependent(kernel, grid, dim3(256), L, src, ew, top_k, H, out, ld_out, acc);
+    else kernel<<<grid, 256, 0, L.st>>>(src, ew, top_k, H, out, ld_out, acc);
   }
 }
 
@@ -1079,7 +1098,9 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
   const bool vec = !act_bf16 && moe_nvfp4_vec(L, rows);
+  const bool out16 = sc && sc->down16;  // option moe_pairs_f16: only the W4A4 path below writes binary16 pairs
   if (!vec && !has_down) {
+    if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs without the prompt kernels' scratch");
     k_moe_nvfp4_down_serial<SPAN, 4, 2><<<dim3(ceil_div(H, 64), rows), 128, 0, st>>>(
         act, ld_act, W.q, W.s, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate));
     return;
@@ -1092,6 +1113,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: each chunk's
   // pairs at their own place.
   auto pairs_out = [&](int r0) { return defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf; };
+  auto pairs16_out = [&](int r0) { return defer_reduce ? sc->down16 + size_t(r0) * top_k * H : sc->down16; };
   if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
@@ -1100,13 +1122,15 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       if (rc != rows || !tiles_serve(grouped, kMoeA4Rows, rc)) group_tasks(ec, M, W.n_experts, kMoeA4Rows, sc, st, first);
       if (stage_inputs(staged, MoeStaged::a4, rc, rows))
         moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
-      moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false, pairs_out(r0), H, sc, mt, L);
+      moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, 0.f, 0.f, false,
+               out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16);
       if (!defer_reduce)
         launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
-                            accumulate, L);
+                            accumulate, L, true, out16 ? sc->down16 : nullptr);
     }
     return;
   }
+  if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs off the W4A4 kernel");
   const int chunk = vec ? std::min(capacity, FLYX_MAX_ROWS) : capacity;
   for (int r0 = 0; r0 < rows; r0 += chunk) {
     const int rc = std::min(chunk, rows - r0);
@@ -1862,22 +1886,44 @@ void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int r
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st, bool fast) {
+                   bool accumulate, cudaStream_t st, bool fast, const __half* pairs16) {
   const bool vec4 = fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
-                    ((reinterpret_cast<uintptr_t>(slots) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+                    (reinterpret_cast<uintptr_t>(pairs16 ? static_cast<const void*>(pairs16) : slots) &
+                     (pairs16 ? 7u : 15u)) == 0 &&
+                    (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
     const size_t first = size_t(at) * top_k;
+    const float* src = pairs16 ? reinterpret_cast<const float*>(pairs16 + first * hidden) : slots + first * hidden;
     if (vec4) {
       const int H4 = hidden >> 2;
-      k_moe_weighted_sum_vec4<<<dim3(ceil_div(H4, 256), count), 256, 0, st>>>(
-          slots + first * hidden, weights + first, top_k, H4, out + size_t(at) * hidden, H4, int(accumulate));
+      auto kernel = pairs16 ? k_moe_weighted_sum_vec4<true> : k_moe_weighted_sum_vec4<false>;
+      kernel<<<dim3(ceil_div(H4, 256), count), 256, 0, st>>>(src, weights + first, top_k, H4,
+                                                             out + size_t(at) * hidden, H4, int(accumulate));
     } else {
-      k_moe_weighted_sum<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
-          slots + first * hidden, weights + first, top_k, hidden, out + size_t(at) * hidden, hidden, int(accumulate));
+      auto kernel = pairs16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
+      kernel<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(src, weights + first, top_k, hidden,
+                                                                 out + size_t(at) * hidden, hidden, int(accumulate));
     }
     at += count;
   }
+}
+
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int K, const MoeScratch* sc,
+                      const Launch& L) {
+  if (!opts(L).moe_pairs_f16 || L.round_rows || pass_rows <= FLYX_MAX_ROWS || !sc || !sc->down_buf || !sc->tasks ||
+      !sc->pairs)
+    return false;
+  Launch pass = L;
+  pass.pass_rows = pass_rows;
+  if (nvfp4) {  // launch_nvfp4_down's W4A4 path for every group of the pass
+    const int group = std::min(pass_rows, nvfp4_group_rows(sc, top_k));
+    return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
+           nvfp4_a4_take(pass, group * top_k, K, sc);
+  }
+  // moe_blocks_down's Q8_0 prompt kernel (moe_q8_fast) for every chunk of the pass
+  return blk_dtype == FLYX_DT_GGML_Q8_0 && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
+         moe_prompt_mmq(pass, pass_rows, true);
 }
 
 bool moe_q8_mins(const ExpertMat& W) {
@@ -2079,12 +2125,13 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (dispatch.defer_reduce && r0) {
         chunk_sc = *sc;
         chunk_sc.down_buf += size_t(r0) * top_k * H;
+        if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
                                        mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L);
       if (wrote_buf && !dispatch.defer_reduce)
-        launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L));
+        launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16);
     }
     return;
   }
@@ -2099,6 +2146,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       throw std::runtime_error("moe_down: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
     return;
   }
+  if (sc && sc->down16) throw std::logic_error("moe_pairs_f16: bf16 experts write float32 pairs");
   const bool tiled = rows > 1 && sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts &&
                      top_k <= sc->max_top_k;
   if (!tiled) {
