@@ -910,8 +910,8 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan
     L.expert_ahead(b.gate_up, plan.hot[b.gate_up], plan.direct);
     L.expert_ahead(b.down, plan.hot[b.down], plan.direct);
   } else {  // gate and up stored apart, stacked at load (gpt-oss's)
-    L.expert_ahead({b.gate, b.up}, b.n_experts, false);
-    L.expert_ahead(b.down, b.n_experts, false);
+    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], plan.direct);
+    L.expert_ahead(b.down, plan.hot[b.gate], plan.direct);
   }
 }
 
@@ -995,14 +995,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                           plan.layer_max_stride[size_t(b.down)]);
     biases(b.gate_up, plan.direct && plan.hot[b.gate_up] < b.n_experts);
   } else {
-    // Gate and up stored apart, stacked here as one gate|up matrix: the offload plan keeps such a layer's experts on
-    // the device (OffloadPlan::kept_whole)
-    if (plan.hot[b.gate] < b.n_experts || plan.hot[b.down] < b.n_experts)
-      throw std::logic_error("gate and up stacked at load take no cold experts");
+    // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
+    // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
+    // (OffloadPlan::kept_whole: the CPU path computes no stack made at load).
+    const int hot = plan.hot[b.gate];
+    if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+      throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, b.n_experts, false, gate_cold);
-    f.down = L.expert_mat(b.down, b.n_experts, false, down_cold);
-    biases(b.gate, false);
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, plan.direct, gate_cold, !plan.cold.bounce,
+                             plan.layer_max_stride[size_t(b.gate)]);
+    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, !plan.cold.bounce,
+                          plan.layer_max_stride[size_t(b.down)]);
+    biases(b.gate, plan.direct && hot < b.n_experts);
   }
   bind_mapped_moe(L, b, plan, &f);
   if (b.has_shared) {
@@ -2006,14 +2010,11 @@ uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, con
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const flyx_moe_block& f = d.blocks[i].moe;
     if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) continue;  // expert biases: never gathers
-    const int first = f.separate_gate_up ? f.gate : f.gate_up;
+    const int first = f.gate_up >= 0 ? f.gate_up : f.gate;
     if (first < 0 || size_t(first) >= plan.hot.size() || plan.hot[size_t(first)] >= f.n_experts) continue;
-    const std::vector<int> ws = f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down}
-                                                   : std::vector<int>{f.gate_up, f.down};
-    for (const int w : ws) {
-      if (w < 0 || w >= d.n_weights || !d.weights[w].t || d.weights[w].t->ndim != 3) continue;
-      const ExpertLayout l = expert_layout(d.weights[w], bo.packed_blocks);
-      const size_t e = size_t(d.weights[w].t->shape[0]);
+    for (const auto& bound : bound_experts(d, f, bo.packed_blocks)) {
+      const ExpertLayout& l = bound.layout;
+      const size_t e = size_t(f.n_experts);
       most = std::max(most, checkpoint_align(size_mul(pairs, l.payload_bytes() / e)) +
                                 checkpoint_align(size_mul(pairs, l.scale_bytes() / e)) +
                                 checkpoint_align(size_mul(pairs, l.e8_bytes() / e)) + pairs * sizeof(float));
@@ -2821,10 +2822,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
       // A layer the CPU path does not compute (gpt-oss's) gives up experts on mapped pages only
       // (OffloadPlan::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
-      // experts, as make_plan asks it.  Gate and up stacked at load give up none.
-      const bool stacked = b.moe.gate_up < 0 && !b.moe.separate_gate_up;
-      if (!stacked && (cpu_computes_experts(*desc, b.moe) || bo.gpu_experts >= b.moe.n_experts ||
-                       (bo.expert_direct && expert_pages_supported())))
+      // experts, as make_plan asks it.
+      if (cpu_computes_experts(*desc, b.moe) || bo.gpu_experts >= b.moe.n_experts ||
+          (bo.expert_direct && expert_pages_supported()))
         out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.moe.norm);

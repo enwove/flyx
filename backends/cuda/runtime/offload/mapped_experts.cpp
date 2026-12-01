@@ -312,7 +312,7 @@ void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, 
     if (!profile_.empty()) {
       for (size_t i = 0; i < views.size(); ++i)
         fingerprint_ = fingerprint_tensor(fingerprint_, views[i], i < 2);
-      fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);  // none where gate|up are stacked
+      fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);  // none where gate|up is one stored tensor
     }
   }
 }

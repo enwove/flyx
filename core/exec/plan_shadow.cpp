@@ -49,7 +49,7 @@ plan::Shape shape_of_model(const interfaces::Model& model, double resident, cons
     const flyx_moe_block& f = d.blocks[n.block].moe;
     if (f.n_experts <= 0) continue;
     double bytes = 0;
-    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+    for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
       if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
     ++s.moe_visits;
     s.topk = f.top_k;

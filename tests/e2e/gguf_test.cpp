@@ -20,6 +20,7 @@
 //   (--activations nvfp4/bf16) in a file that says bf16 inputs, the same tokens.
 // * gpt-oss's thinking budget through the request path: its analysis closed, the model's own tokens after the
 //   close; what a spent budget refuses, as the tokenizer writes it, and a refusal held there in the model's reply.
+// * gpt-oss's experts on mapped expert pages (CUDA): a split's tokens full residency's.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -831,6 +832,81 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   }
   if (last) *last = rr;
   return true;
+}
+
+// gpt-oss's experts off the GPU (tiny_gpt_oss_wide.gguf: tiny_gpt_oss.py's layout with experts wide enough for mapped
+// pages): gate and up stacked at load page as one gate|up the gate names, the experts' biases beside their pages,
+// moving with their slots.  At 8 of 16 experts a layer the same kernels read every expert, so a split gives full
+// residency's tokens: plain decoding (the prompts' passes staging the host experts), prompt lookup's rounds (which read
+// them in place: a layer with expert biases gathers none), a decode profile written by one load placing the next one's
+// experts (moved between slots at load, their biases with them), every expert resident and back again
+// (set_expert_residency), the attention layers streamed beside them (gpu_layers=1: their biases and sinks stay
+// resident), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at load).
+void gpt_oss_mapped(const std::string& dir) {
+  const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
+  std::vector<std::vector<int32_t>> prompts;
+  for (const int n : {40, 90}) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back(int32_t((i * 37 + n) % 256));
+    for (int i = 0; i < n; ++i) p.push_back(p[size_t(i)]);  // twice over: lookup drafts
+    prompts.push_back(p);
+  }
+  auto tokens = [&](Engine& e) {
+    std::vector<int32_t> all;
+    for (const auto& p : prompts) {
+      const auto t = tokens_of(e, p, 24);
+      all.insert(all.end(), t.begin(), t.end());
+    }
+    return all;
+  };
+  auto estimate = [](Engine& e, const std::string& options) {
+    flyx_open_options oo{};
+    oo.options = options.c_str();
+    flyx_load_estimate est{};
+    if (e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) != 0)
+      throw std::runtime_error("estimate_load: " + std::string(e.api()->last_error()));
+    return est;
+  };
+  const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
+  const std::string split = "gpu_experts=8,expert_profile=0";
+  {
+    auto e = engine(path, "cuda", {.prefill_chunk = 64, .options = split});
+    const flyx_load_estimate est = estimate(*e, split);
+    if (est.experts_per_layer != 16 || est.cpu_experts) {
+      std::printf("  skip gpt-oss on mapped expert pages: the driver maps none here\n");
+      return;
+    }
+    check(tokens(*e) == want, "tiny gpt_oss wide, 8 of 16 experts on the GPU: full residency's tokens");
+    const auto* api = e->api();
+    for (const int n : {16, 8}) {
+      flyx_residency_cost cost{};
+      check(api->set_expert_residency && api->set_expert_residency(e->bmodel(), n, &cost) == 0 && cost.pages > 0 &&
+                tokens(*e) == want,
+            "tiny gpt_oss wide, its residency changed to " + std::to_string(n) + " experts: full residency's tokens");
+    }
+  }
+  check(tokens(*engine(path, "cuda", {.speculative = true, .prefill_chunk = 64, .drafter = "none", .options = split,
+                                      .lookup = true})) == want,
+        "tiny gpt_oss wide, 8 of 16 experts on the GPU: prompt lookup's rounds give full residency's tokens");
+  // A path of this process's own: the gguf_cuda runs (pdl=0, pdl=1, fusion=0) run this test at once.
+  const auto profile = std::filesystem::temp_directory_path() /
+                       ("flyx-gguf-test-gpt-oss-profile-" + std::to_string(flyx::os::process_id()));
+  std::error_code ec;
+  std::filesystem::remove_all(profile, ec);
+  for (const char* placed : {"by no profile", "by the profile the load before wrote"})
+    check(tokens(*engine(path, "cuda", {.prefill_chunk = 64,
+                                        .options = "gpu_experts=8,expert_profile=" + profile.generic_string()})) ==
+              want,
+          std::string("tiny gpt_oss wide, 8 of 16 experts placed ") + placed + ": full residency's tokens");
+  check(std::filesystem::exists(profile), "tiny gpt_oss wide: the mapped split wrote its decode profile");
+  std::filesystem::remove_all(profile, ec);
+  check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1,gpu_experts=8"})) == want,
+        "tiny gpt_oss wide, its attention layers streamed and 8 of 16 experts on the GPU: full residency's tokens");
+  const std::string cpu = "gpu_experts=8,expert_direct=0";
+  auto whole = engine(path, "cuda", {.prefill_chunk = 64, .options = cpu});
+  const flyx_load_estimate kept = estimate(*whole, cpu);
+  check(kept.cpu_experts == 0 && kept.experts_per_layer == 0 && tokens(*whole) == want,
+        "tiny gpt_oss wide, expert_direct=0: its layers kept whole (no expert an axis), full residency's tokens");
 }
 
 // gpt-oss and numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than
@@ -1713,6 +1789,7 @@ int main(int argc, char** argv) {
     gpt_oss(dir, backend);
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
+    if (backend == "cuda") gpt_oss_mapped(dir);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

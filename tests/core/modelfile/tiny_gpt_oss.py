@@ -12,6 +12,10 @@
     tiny_gpt_oss_hd64.gguf, golden_gpt_oss_hd64.json
                           the same at gpt-oss's head dimension, 64 (write's hd): the CUDA backend's kernels for a
                           pass's heads of 64 (the attention making q itself, attn_prep's pass kernel) take its passes
+    tiny_gpt_oss_wide.gguf
+                          the same layout with experts wide enough for mapped expert pages (write_wide: 16 of 512 x
+                          512 on a hidden size of 512), no reference beside it: gguf_test holds a split's tokens to
+                          full residency's
 
 Its vocabulary: the 256 bytes as GPT-2 writes them, harmony's special tokens, reserved ones up to 512.
 """
@@ -146,51 +150,7 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
         put(b + "ffn_down_exps.bias", rnd((E, H), 0.2), None, p + "mlp.experts.down_proj_bias")
     model.load_state_dict(sd)
     model = model.double()
-
-    w = gguf.GGUFWriter(str(out / f"tiny_{stem}.gguf"), "gpt-oss")
-    w.add_name("tiny-gpt-oss")
-    w.add_quantization_version(gguf.GGML_QUANT_VERSION)
-    w.add_block_count(LAYERS)
-    w.add_context_length(131072)
-    w.add_embedding_length(H)
-    w.add_feed_forward_length(INTER)
-    w.add_head_count(NH)
-    w.add_head_count_kv(NKV)
-    w.add_key_length(hd)
-    w.add_value_length(hd)
-    w.add_layer_norm_rms_eps(EPS)
-    w.add_expert_count(E)
-    w.add_expert_used_count(TOP_K)
-    w.add_uint32("gpt-oss.expert_feed_forward_length", INTER)
-    w.add_sliding_window(WINDOW)
-    w.add_rope_freq_base(THETA)
-    w.add_string("gpt-oss.rope.scaling.type", "yarn")
-    w.add_float32("gpt-oss.rope.scaling.factor", FACTOR)
-    w.add_uint32("gpt-oss.rope.scaling.original_context_length", ORIG_CTX)
-    w.add_float32("gpt-oss.rope.scaling.yarn_beta_fast", BETA_FAST)
-    w.add_float32("gpt-oss.rope.scaling.yarn_beta_slow", BETA_SLOW)
-    b = byte_tokens()
-    merged = [b[ord("t")] + b[ord("h")], b[ord("h")] + b[ord("e")]]  # two merges: a tokenizer has some
-    tokens = b + SPECIALS + merged + [f"<|reserved_{i}|>" for i in range(VOCAB - 256 - len(SPECIALS) - len(merged))]
-    w.add_string("tokenizer.ggml.model", "gpt2")
-    w.add_string("tokenizer.ggml.pre", "gpt-4o")
-    w.add_array("tokenizer.ggml.tokens", tokens)
-    w.add_array("tokenizer.ggml.token_type", [1] * 256 + [3] * len(SPECIALS) + [1] * len(merged) +
-                [3] * (VOCAB - 256 - len(SPECIALS) - len(merged)))
-    w.add_array("tokenizer.ggml.merges", [f"{b[ord('t')]} {b[ord('h')]}", f"{b[ord('h')]} {b[ord('e')]}"])
-    special = {t: 256 + i for i, t in enumerate(SPECIALS)}
-    w.add_uint32("tokenizer.ggml.bos_token_id", special["<|startoftext|>"])
-    w.add_uint32("tokenizer.ggml.eos_token_id", special["<|return|>"])
-    w.add_uint32("tokenizer.ggml.padding_token_id", special["<|endoftext|>"])
-    for name, data, typ in tensors:
-        if typ is None:
-            w.add_tensor(name, data)
-        else:
-            w.add_tensor(name, data, raw_dtype=typ)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    special = gguf_file(out / f"tiny_{stem}.gguf", tensors, hd)
 
     eos = [special["<|return|>"], special["<|endoftext|>"], special["<|call|>"]]
     cases = []
@@ -220,4 +180,102 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
                 cases.append({"prompt": prompt, "tokens": ids[n:], "min_margin": margin, "min_router_gap": gap})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
+    stamp.write_text(inputs_digest())
+
+
+def gguf_file(path: Path, tensors, hd: int, h: int = H, inter: int = INTER, e: int = E) -> dict:
+    """The file at path: gpt-oss's keys for these sizes, the vocabulary, the tensors (name, data, raw dtype or None);
+    the special tokens' ids."""
+    w = gguf.GGUFWriter(str(path), "gpt-oss")
+    w.add_name("tiny-gpt-oss")
+    w.add_quantization_version(gguf.GGML_QUANT_VERSION)
+    w.add_block_count(LAYERS)
+    w.add_context_length(131072)
+    w.add_embedding_length(h)
+    w.add_feed_forward_length(inter)
+    w.add_head_count(NH)
+    w.add_head_count_kv(NKV)
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_layer_norm_rms_eps(EPS)
+    w.add_expert_count(e)
+    w.add_expert_used_count(TOP_K)
+    w.add_uint32("gpt-oss.expert_feed_forward_length", inter)
+    w.add_sliding_window(WINDOW)
+    w.add_rope_freq_base(THETA)
+    w.add_string("gpt-oss.rope.scaling.type", "yarn")
+    w.add_float32("gpt-oss.rope.scaling.factor", FACTOR)
+    w.add_uint32("gpt-oss.rope.scaling.original_context_length", ORIG_CTX)
+    w.add_float32("gpt-oss.rope.scaling.yarn_beta_fast", BETA_FAST)
+    w.add_float32("gpt-oss.rope.scaling.yarn_beta_slow", BETA_SLOW)
+    b = byte_tokens()
+    merged = [b[ord("t")] + b[ord("h")], b[ord("h")] + b[ord("e")]]  # two merges: a tokenizer has some
+    tokens = b + SPECIALS + merged + [f"<|reserved_{i}|>" for i in range(VOCAB - 256 - len(SPECIALS) - len(merged))]
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "gpt-4o")
+    w.add_array("tokenizer.ggml.tokens", tokens)
+    w.add_array("tokenizer.ggml.token_type", [1] * 256 + [3] * len(SPECIALS) + [1] * len(merged) +
+                [3] * (VOCAB - 256 - len(SPECIALS) - len(merged)))
+    w.add_array("tokenizer.ggml.merges", [f"{b[ord('t')]} {b[ord('h')]}", f"{b[ord('h')]} {b[ord('e')]}"])
+    special = {t: 256 + i for i, t in enumerate(SPECIALS)}
+    w.add_uint32("tokenizer.ggml.bos_token_id", special["<|startoftext|>"])
+    w.add_uint32("tokenizer.ggml.eos_token_id", special["<|return|>"])
+    w.add_uint32("tokenizer.ggml.padding_token_id", special["<|endoftext|>"])
+    for name, data, typ in tensors:
+        if typ is None:
+            w.add_tensor(name, data)
+        else:
+            w.add_tensor(name, data, raw_dtype=typ)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return special
+
+
+WIDE_H, WIDE_E, WIDE_INTER = 512, 16, 512
+
+
+def write_wide(out: Path):
+    """tiny_gpt_oss_wide.gguf: write's layout with experts wide enough for mapped expert pages, its stacked gate|up
+    4 MiB of MXFP4 blocks a layer and its down 2 MiB (the VMM granule is 2 MiB; the tiny model's planes are under it,
+    which sends their split to the CPU path).  No reference: the tokens of every split are full residency's.  Skipped
+    where the file is there, made from the same inputs."""
+    path, stamp = out / "tiny_gpt_oss_wide.gguf", out / "tiny_gpt_oss_wide.stamp"
+    if stamp.exists() and stamp.read_text() == inputs_digest() and path.exists():
+        return
+    rng = np.random.default_rng(20261201)
+    h, e, inter = WIDE_H, WIDE_E, WIDE_INTER
+
+    def rnd(shape, std):
+        return rng.normal(0.0, std, size=shape).astype(np.float32)
+
+    Q8, FP4 = gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.MXFP4
+    tensors = []
+
+    def put(name, a, typ=None):
+        tensors.append((name, a.astype(np.float32), None) if typ is None else (name, quantized(a, typ)[0], typ))
+
+    put("token_embd.weight", rnd((VOCAB, h), 1.0), Q8)
+    put("output_norm.weight", 1 + rnd((h,), 0.1))
+    put("output.weight", rnd((VOCAB, h), 4 / np.sqrt(h)), Q8)
+    for i in range(LAYERS):
+        b = f"blk.{i}."
+        put(b + "attn_norm.weight", 1 + rnd((h,), 0.1))
+        put(b + "post_attention_norm.weight", 1 + rnd((h,), 0.1))
+        for n, rows in (("q", NH * HD), ("k", NKV * HD), ("v", NKV * HD)):
+            put(b + f"attn_{n}.weight", rnd((rows, h), 1 / np.sqrt(h)), Q8)
+            put(b + f"attn_{n}.bias", rnd((rows,), 0.2))
+        put(b + "attn_output.weight", rnd((h, NH * HD), 1 / np.sqrt(NH * HD)), Q8)
+        put(b + "attn_output.bias", rnd((h,), 0.2))
+        put(b + "attn_sinks.weight", rnd((NH,), 1.0))
+        put(b + "ffn_gate_inp.weight", rnd((e, h), 8 / np.sqrt(h)))
+        put(b + "ffn_gate_inp.bias", rnd((e,), 0.5))
+        put(b + "ffn_gate_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), FP4)
+        put(b + "ffn_up_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), FP4)
+        put(b + "ffn_down_exps.weight", rnd((e, h, inter), 1 / np.sqrt(inter)), FP4)
+        put(b + "ffn_gate_exps.bias", rnd((e, inter), 0.2))
+        put(b + "ffn_up_exps.bias", rnd((e, inter), 0.2))
+        put(b + "ffn_down_exps.bias", rnd((e, h), 0.2))
+    gguf_file(path, tensors, HD, h, inter, e)
     stamp.write_text(inputs_digest())

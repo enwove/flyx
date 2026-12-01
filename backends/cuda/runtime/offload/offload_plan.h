@@ -39,10 +39,19 @@ inline int prompt_slot(bool separate, int projection, bool hold) {
   if (!separate) return projection == 2;
   return !hold && projection == 2 ? 0 : projection;
 }
+// A layer's expert matrices as the load binds them (WeightLoader::expert_mat): stacked gate|up and down; gate, up and
+// down run apart; or gate and up stacked at load, one matrix (an expert's up rows after its gate's) the gate names,
+// and down.  weights: what the matrix stacks, the first naming its planes; projection: prompt_slot's.
+struct BoundExperts {
+  std::vector<int> weights;
+  int projection = 0;
+  ExpertLayout layout;
+};
+std::vector<BoundExperts> bound_experts(const flyx_model_desc& d, const flyx_moe_block& f, bool packed);
 struct ExpertGroup {
   int experts = 0, routed = 0;
   // (gate|up, down) weights, in eviction order; a layer whose gate and up are stored apart names its gate, and the
-  // address space knows its up (ExpertAddressSpace::attach).
+  // address space knows an up run apart (ExpertAddressSpace::attach).
   std::vector<std::pair<int, int>> layers;
 };
 
@@ -75,7 +84,7 @@ struct OffloadPlan {
   // granularity).  Empty otherwise.
   std::string cpu_why;
   // MoE layers kept whole on the device where fewer experts were asked for: off the mapped path those the CPU path's
-  // kernels do not compute (cpu_computes_experts), and gate and up stacked at load on either path.
+  // kernels do not compute (cpu_computes_experts).
   int kept_whole = 0;
   // The streamed dense layers' host copy to pageable memory, only their ring pinned (bounce_layers).
   void bounce_stream();

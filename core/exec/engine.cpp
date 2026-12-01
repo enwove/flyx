@@ -607,7 +607,7 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       const flyx_moe_block& f = d.blocks[n.block].moe;
       if (f.n_experts <= 0) continue;
       double bytes = 0;
-      for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+      for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
         if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
       ++s.moe_visits;
       s.topk = f.top_k;
@@ -628,7 +628,7 @@ uint64_t expert_plane_stride(const interfaces::Model& model) {
     if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
     const flyx_moe_block& f = d.blocks[n.block].moe;
     if (f.n_experts <= 0) continue;
-    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+    for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
       if (w >= 0 && w < d.n_weights && d.weights[w].t)
         if (const uint64_t s = d.weights[w].t->nbytes / uint64_t(f.n_experts); s && (!least || s < least)) least = s;
   }

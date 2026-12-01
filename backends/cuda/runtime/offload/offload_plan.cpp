@@ -314,6 +314,19 @@ bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f) {
          (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
 }
 
+std::vector<BoundExperts> bound_experts(const flyx_model_desc& d, const flyx_moe_block& f, bool packed) {
+  auto layout = [&](int w) {
+    if (w < 0 || w >= d.n_weights) throw std::runtime_error("missing MoE weight");
+    return expert_layout(d.weights[w], packed);
+  };
+  if (f.gate_up >= 0) return {{{f.gate_up}, 0, layout(f.gate_up)}, {{f.down}, 2, layout(f.down)}};
+  if (f.separate_gate_up)
+    return {{{f.gate}, 0, layout(f.gate)}, {{f.up}, 1, layout(f.up)}, {{f.down}, 2, layout(f.down)}};
+  ExpertLayout stack = layout(f.gate);
+  stack.rows = size_add(stack.rows, layout(f.up).rows);
+  return {{{f.gate, f.up}, 0, stack}, {{f.down}, 2, layout(f.down)}};
+}
+
 // Mapped experts run the GPU's own kernels wherever they live, so a layer's cold experts cost only the reads of the
 // ones a token picks; a layer's least-picked experts are picked least, so the misses are fewest spread over as many
 // layers as can still stage their host experts for a prompt pass (expects_cold_route: one expected host route a
@@ -384,8 +397,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     return f.gate_up < 0 ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
   };
   auto first = [](const flyx_moe_block& f) { return f.gate_up < 0 ? f.gate : f.gate_up; };
-  // Gate and up stacked at load stay whole on the device on either path.
-  auto stacked_at_load = [](const flyx_moe_block& f) { return f.gate_up < 0 && !f.separate_gate_up; };
   // No other layer shares any of the layer's weights (a looped program revisits all of them together).
   auto own = [&](const flyx_moe_block& f) {
     const auto ws = projections(f);
@@ -437,7 +448,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (stacked_at_load(f) || (!mapped && !cpu_computes_experts(d, f))) {
+    if (!mapped && !cpu_computes_experts(d, f)) {
       // Every expert stays on the device: off the mapped path where the CPU path does not compute the layer.
       if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) ++plan.kept_whole;
       for (int w : projections(f)) plan.hot[w] = f.n_experts;
@@ -484,28 +495,30 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    const auto ws = projections(f);
+    // The layer's expert matrices as the load binds them (gate and up stacked at load: one matrix of both parts' rows,
+    // its planes the gate's), the widest of their planes' strides as attach takes it over the layer's planes
+    const auto bounds = bound_experts(d, f, o.packed_blocks);
     const size_t e = size_t(f.n_experts);
     size_t max_stride = 0;
-    for (const int w : ws) {
-      const auto layout = expert_layout(weight(w), o.packed_blocks);
-      for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.e8_bytes(),
-                           layout.expert_scales * sizeof(float)})
+    for (const auto& bound : bounds)
+      for (size_t bytes : {bound.layout.payload_bytes(), bound.layout.scale_bytes(), bound.layout.e8_bytes(),
+                           bound.layout.expert_scales * sizeof(float)})
         max_stride = std::max(max_stride, bytes / e);
-    }
-    for (const int w : ws) plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
+    for (const auto& bound : bounds)
+      for (const int w : bound.weights)
+        plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
     if (plan.hot[first(f)] < f.n_experts) {
       if (mapped)
         plan.direct = true;
       else
         plan.cold.include(f.hidden, f.inter, f.top_k);
     }
-    for (size_t k = 0; k < ws.size(); ++k) {
-      const int w = ws[k];
+    for (const auto& bound : bounds) {
+      const int w = bound.weights.front();
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
           expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
-        const auto projection = expert_layout(weight(w), o.packed_blocks);
-        auto& slot = plan.prefill_slots[size_t(prompt_slot(f.gate_up < 0, w == f.down ? 2 : int(k), hold_prefill))];
+        const auto& projection = bound.layout;
+        auto& slot = plan.prefill_slots[size_t(prompt_slot(f.separate_gate_up, bound.projection, hold_prefill))];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
         const size_t gran = vmm_granularity();
         auto rounded = [gran](size_t n) { return size_add(n, gran - 1) / gran * gran; };
@@ -513,9 +526,9 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
                                        rounded(projection.e8_bytes())));
       }
       if (plan.experts[w]) continue;
-      plan.experts[w] = 1;
+      for (int v : bound.weights) plan.experts[v] = 1;
       const auto& src = weight(w);
-      const auto layout = expert_layout(src, o.packed_blocks);
+      const auto& layout = bound.layout;
       const size_t hot = std::min(e, size_t(plan.hot[w]));
       if (plan.direct && hot < e) {
         const size_t granule = vmm_granularity();
@@ -543,7 +556,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         const auto bank = ExpertBankLayout::from(layout, e, e - hot, size_t(o.expert_bank_experts));
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
         if (hold_prefill) {
-          size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : k == 0 ? 0 : 2];
+          size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : bound.projection == 0 ? 0 : 2];
           layer = std::max(layer, bank.bytes(e - hot));
         }
         plan.cold.archive_bytes = size_add(plan.cold.archive_bytes, bank.archive_bytes(e - hot));

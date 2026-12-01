@@ -751,6 +751,7 @@ def main(out):
     tiny_gpt_oss.write(out)
     tiny_gpt_oss.write(out, quant=False, stem="gpt_oss_f32")
     tiny_gpt_oss.write(out, stem="gpt_oss_hd64", hd=64)
+    tiny_gpt_oss.write_wide(out)
     # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
     # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
     # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round
