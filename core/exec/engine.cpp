@@ -1883,6 +1883,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         shape.cold_touched.push_back(std::move(t));
       }
     }
+    // The profile's routes against this load's own rounds (its calibration's, at this split): the decode profile the
+    // placement ranks by can come from other text than the load's (Inkling-2-Mini NVFP4 at 262,144 on an RTX 5070 Ti:
+    // 10 cold pairs a round measured at 110 experts against 6.8 the profile gave, 21.8 at 91 against 14.7), so its
+    // cold routes are taken at the measured share of routed pairs, within the per-request plans' cold-cost bounds.
+    double route_scale = 1;
+    if (facts.decode_pairs >= 1024 && !shape.cold_touched.empty() && shape.moe_visits > 0 && shape.topk > 0) {
+      const auto& one = shape.cold_touched.front();  // a decoded token's (one row)
+      const double predicted = one[size_t(std::clamp(have, 0, int(one.size()) - 1))] / (double(shape.moe_visits) * shape.topk);
+      const double measured = double(facts.decode_cold) / double(facts.decode_pairs);
+      if (predicted > 0) route_scale = std::clamp(measured / predicted, plan::kColdLeast, plan::kColdMost);
+      for (auto& t : shape.cold_touched)
+        for (double& v : t) v *= route_scale;
+    }
     // The link at its measured copy rate; a decoded token's cold experts at the CPU's dot rate, priced as link bytes
     // (cold_cost: the link's rate over the dots'); a pass's own time from the calibration's warm pass, less its rows'
     // cold banks (the per-request plans' seed, plan_seed_link).
@@ -1973,8 +1986,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     c.last_ms_per_token);
       return std::string(s);
     };
-    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s; the long request weighed "
-              "%.2f): %s %s", cands.size(), link.bytes_per_ms / 1e6, dot / 1e9, guard.long_weight,
+    log::info("flyx: cost fit (%zu candidates; the link %.1f GB/s, the CPU's dots %.1f GB/s; cold routes %.2fx the "
+              "profile's, as this load's rounds measured; the long request weighed %.2f): %s %s", cands.size(),
+              link.bytes_per_ms / 1e6, dot / 1e9, route_scale, guard.long_weight,
               pick == 0 ? "keeps" : "takes", text(pick).c_str());
     if (pick != 0) log::info("flyx: cost fit: the load's own: %s", text(0).c_str());
     if (opt_.verbose) {  // how the pick moves with the prior
