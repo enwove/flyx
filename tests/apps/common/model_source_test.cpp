@@ -188,7 +188,7 @@ int main(int argc, char** argv) {
     manifest(R"({"format": 1, "rams": [16, 32], "smaller": "acme/Ink-Smaller-flyx", "cards": [
         {"vram_gb": 16, "card_mib": 16303, "headless": false,
          "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
-         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "ctx": {"16": 16384, "32": 32768}}}]})");
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "drafter": "none", "ctx": {"16": 16384, "32": 32768}}}]})");
     const auto tiered = [&](const std::string& name, uint64_t gpu_mib, bool prefer_quality) {
       const flyx::apps::TierChoice tier{prefer_quality, [gpu_mib] {
                                           return flyx::apps::Machine{gpu_mib, true, 32ull << 30, {}};
@@ -198,10 +198,10 @@ int main(int argc, char** argv) {
     const auto file_of = [&] { return from_path(fs::path(to_path(f.model)).filename()); };
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
     check(ok && file_of() == "Ink-Tiny-Q4_K_M.flyx" && !f.notes.empty() &&
-              f.notes[0] == "16 GB card (16303 MiB, a display on it), 32 GB RAM: Q4_K_M, 32768 tokens (long context; "
-                            "--prefer quality: Q8_0, 8192 tokens)",
+              f.notes[0] == "16 GB card (16303 MiB, a display on it), 32 GB RAM: Q4_K_M, 32768 tokens, no drafter "
+                            "(long context; --prefer quality: Q8_0, 8192 tokens)",
           "no tier named: the manifest's long-context tier, and why" + (ok ? ": " + f.notes[0] : ": " + err));
-    check(ok && f.tier_drafter.empty(), "a pick with no drafter recorded: none to draft with: " + f.tier_drafter);
+    check(ok && f.tier_drafter == "none", "a pick measured decoding plainly: none to draft with: " + f.tier_drafter);
     ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
     check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "--prefer quality: its quality tier" + (ok ? "" : ": " + err));
     check(ok && f.tier_drafter == "mtp", "the quality pick's drafter, as measured on the card: " + f.tier_drafter);
@@ -226,7 +226,7 @@ int main(int argc, char** argv) {
               err.find("acme/Ink-Tiers-flyx:Q4_K_M") != std::string::npos,
           "a manifest of another format refused, the tiers listed: " + err);
     manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
-        "long_context": {"file": "Ink-Tiny-Q2_K.flyx", "ctx": {"16": 16384}}}]})");
+        "long_context": {"file": "Ink-Tiny-Q2_K.flyx", "drafter": "mtp", "ctx": {"16": 16384}}}]})");
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
     check(!ok && err.find("flyx-tiers.json picks Ink-Tiny-Q2_K.flyx for this machine (16 GB card") !=
                      std::string::npos &&
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
               err.find("acme/Ink-Tiers-flyx:Q8_0") != std::string::npos,
           "from the cache: a pick not fetched refused, not another tier served; the cached tiers listed: " + err);
     manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
-        "long_context": {"file": "sub/Ink-Tiny-Q2_K.flyx", "ctx": {"16": 16384}}}]})");
+        "long_context": {"file": "sub/Ink-Tiny-Q2_K.flyx", "drafter": "mtp", "ctx": {"16": 16384}}}]})");
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
     check(!ok && err.find("names sub/Ink-Tiny-Q2_K.flyx, which is no .flyx tier at the repository's top") !=
                      std::string::npos,
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
     manifest(R"({"format": 1, "rams": [16, 32], "cards": [
         {"vram_gb": 16, "card_mib": 16303, "headless": false,
          "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
-         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "ctx": {"16": 16384, "32": 32768}}}]})");
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "drafter": "none", "ctx": {"16": 16384, "32": 32768}}}]})");
     ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
     check(ok && file_of() == "Ink-Tiny-Q8_0.flyx" && f.tier_drafter == "mtp" && !f.notes.empty(),
           "from the cache, one tier fetched: the manifest's pick and its drafter, the tier it names not fetched "
@@ -841,5 +841,31 @@ int main(int argc, char** argv) {
   set_env("HF_HUB_OFFLINE", "");
   set_env("HF_HUB_CACHE", "");
   fs::remove_all(tmp, ec);
+
+  // The drafter a load takes from flyx-tiers.json (flyx run's and flyx serve's): only where it drafts and names none.
+  {
+    using flyx::apps::tier_drafter_for, flyx::apps::tier_drafter_note;
+    flyx::apps::Fetched tiered;
+    tiered.tier_drafter = "mtp";
+    flyx::EngineOptions eo;
+    set_env("FLYX_DRAFTER", "");
+    check(tier_drafter_for(tiered, eo, false) == "mtp", "nothing named: the manifest's drafter");
+    tiered.tier_drafter = "none";
+    check(tier_drafter_for(tiered, eo, false) == "none" &&
+              tier_drafter_note("none") == "decoding plainly, as flyx-tiers.json measured this tier on this card",
+          "a pick measured decoding plainly: none, logged as such");
+    eo.speculative = false;
+    check(tier_drafter_for(tiered, eo, false).empty(), "--no-spec: none taken, nor logged");
+    eo.speculative = true;
+    eo.drafter = "dspine";
+    check(tier_drafter_for(tiered, eo, false).empty(), "--drafter named: it, not the manifest's");
+    eo.drafter.clear();
+    check(tier_drafter_for(tiered, eo, true).empty(), "a drafter file named: the manifest's not taken");
+    set_env("FLYX_DRAFTER", "mtp");
+    check(tier_drafter_for(tiered, eo, false).empty(), "FLYX_DRAFTER set: the manifest's not taken");
+    set_env("FLYX_DRAFTER", "");
+    tiered.tier_drafter.clear();
+    check(tier_drafter_for(tiered, eo, false).empty(), "no tier chosen by a manifest: nothing");
+  }
   return flyx::test::finish("model_source_test");
 }

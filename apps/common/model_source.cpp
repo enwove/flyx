@@ -16,6 +16,7 @@
 #include <set>
 #include <tuple>
 
+#include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
@@ -565,6 +566,9 @@ struct ManifestCard {
 
 bool whole(const nlohmann::json& v) { return v.is_number_unsigned() || (v.is_number_integer() && v >= 0); }
 
+// A value as an error names it: a number, string or literal as written, an array or object by its type alone.
+std::string shown(const nlohmann::json& v) { return v.is_primitive() ? v.dump() : std::string("an ") + v.type_name(); }
+
 // A tier as the log names it: the quantization its file's name carries, else the name.
 std::string tier_label(const std::string& file) {
   const std::string q = hub::quant_in_name(file);
@@ -576,6 +580,9 @@ std::string tier_label(const std::string& file) {
 bool read_manifest(const std::string& text, const std::vector<std::string>& files, std::vector<uint64_t>* rams,
                    std::vector<ManifestCard>* cards, std::string* smaller, std::string* err) {
   const auto bad = [&](const std::string& what) { return *err = "flyx-tiers.json: " + what, false; };
+  // Bounded before parsing: copying or dumping a parsed value recurses once a level.
+  if (!interfaces::json_depth_within(text))
+    return bad("nested more than " + std::to_string(interfaces::kMaxJsonDepth) + " deep");
   const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
   if (!j.is_object()) return bad("no JSON object");
   if (!j.contains("format") || !j["format"].is_number_integer()) return bad("no format number");
@@ -587,12 +594,14 @@ bool read_manifest(const std::string& text, const std::vector<std::string>& file
   if (!j.contains("rams") || !j["rams"].is_array() || j["rams"].empty()) return bad("\"rams\" is no list of GB");
   rams->clear();
   for (const auto& r : j["rams"]) {
-    if (!whole(r) || r == 0) return bad("\"rams\" holds " + r.dump() + ", no whole number of GB");
-    if (std::find(rams->begin(), rams->end(), r.get<uint64_t>()) != rams->end())
-      return bad("\"rams\" holds " + r.dump() + " twice");
+    if (!whole(r) || r == 0) return bad("\"rams\" holds " + shown(r) + ", no whole number of GB");
     rams->push_back(r.get<uint64_t>());
   }
   std::sort(rams->begin(), rams->end());
+  if (const auto twice = std::adjacent_find(rams->begin(), rams->end()); twice != rams->end())
+    return bad("\"rams\" holds " + std::to_string(*twice) + " twice");
+  std::map<std::string, uint64_t> ram_keys;  // a ctx key, the GB it is
+  for (uint64_t r : *rams) ram_keys[std::to_string(r)] = r;
   if (!j.contains("cards") || !j["cards"].is_array() || j["cards"].empty()) return bad("\"cards\" is no list of cards");
   cards->clear();
   for (const auto& c : j["cards"]) {
@@ -613,20 +622,25 @@ bool read_manifest(const std::string& text, const std::vector<std::string>& file
       const std::string where = at + "." + key;
       if (!p.is_object()) return bad(where + " is no object");
       if (!p.contains("file") || !p["file"].is_string()) return bad(where + ".file is no string");
-      if (p.contains("drafter") && !p["drafter"].is_string()) return bad(where + ".drafter is no string");
+      interfaces::DrafterMode mode;
+      if (!p.contains("drafter") || !p["drafter"].is_string() || p["drafter"].get<std::string>().empty() ||
+          !interfaces::parse_drafter_mode(p["drafter"].get<std::string>(), &mode))
+        return bad(where + ".drafter is no --drafter word (" + interfaces::drafter_mode_words() + ")");
       if (p.contains("tok_s") && !p["tok_s"].is_number()) return bad(where + ".tok_s is no number");
+      if (p.contains("tok_s_card") && !p["tok_s_card"].is_boolean())
+        return bad(where + ".tok_s_card is neither true nor false");
       ManifestPick pick;
       pick.file = p["file"].get<std::string>();
-      pick.drafter = p.value("drafter", "");
+      pick.drafter = p["drafter"].get<std::string>();
       const bool at_top = pick.file.ends_with(".flyx") && pick.file.find('/') == std::string::npos;
       if (files.empty() ? !at_top : std::find(files.begin(), files.end(), pick.file) == files.end())
         return bad(where + " names " + pick.file + ", which is no .flyx tier at the repository's top");
       if (!p.contains("ctx") || !p["ctx"].is_object()) return bad(where + ".ctx is no object");
       for (const auto& [ram, tokens] : p["ctx"].items()) {
-        const auto r = std::find_if(rams->begin(), rams->end(), [&](uint64_t v) { return std::to_string(v) == ram; });
-        if (r == rams->end()) return bad(where + ".ctx has \"" + ram + "\", which is none of the rams");
+        const auto r = ram_keys.find(ram);
+        if (r == ram_keys.end()) return bad(where + ".ctx has \"" + ram + "\", which is none of the rams");
         if (!whole(tokens)) return bad(where + ".ctx[\"" + ram + "\"] is no whole number of tokens");
-        pick.ctx[*r] = tokens.get<uint64_t>();
+        pick.ctx[r->second] = tokens.get<uint64_t>();
       }
       if (pick.ctx.size() != rams->size()) return bad(where + ".ctx lacks one of the rams");
       (key == "quality" ? card.quality : card.long_context) = std::move(pick);
@@ -696,7 +710,7 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
                     (!m.display ? "a display taken to be on it" : *m.display ? "a display on it" : "headless") +
                     "), " + std::to_string(col) + " GB RAM: " + tier_label(pick.file) + ", " +
                     std::to_string(pick.ctx.at(col)) + " tokens";
-    if (!pick.drafter.empty()) r += " with " + pick.drafter;
+    r += pick.drafter == "none" ? ", no drafter" : " with " + pick.drafter;
     r += " (";
     if (loads(want)) {
       r += want_word;
@@ -1298,6 +1312,21 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
   };
 }
 
+std::string tier_drafter_for(const Fetched& f, const EngineOptions& eo, bool drafters_named) {
+  // The file's own list takes its first drafter wherever that one reaches the context asked, at any speed, and since
+  // flyx streams layers to reach it (#70) the first can be the slower on a smaller card (Qwen3.8-27B UD-IQ4_XS on a
+  // headless 16 GB card: DSpine at 115 tok/s streaming layers from RAM, MTP at 164 streaming none).
+  if (f.tier_drafter.empty() || !eo.speculative || !eo.drafter.empty() || drafters_named ||
+      !os::getenv_str(env::kDrafter).empty())
+    return "";
+  return f.tier_drafter;
+}
+
+std::string tier_drafter_note(const std::string& drafter) {
+  return (drafter == "none" ? std::string("decoding plainly") : "drafting with " + drafter) +
+         ", as flyx-tiers.json measured this tier on this card";
+}
+
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier) {
   auto progress = make_progress_logger("flyx", 2000);
   Fetched f;
@@ -1311,15 +1340,9 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool c
     if (f.drafters[i] != eo->drafter_files[i])
       std::fprintf(stderr, "flyx: %s is %s\n", eo->drafter_files[i].c_str(), f.drafters[i].c_str());
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx: %s\n", n.c_str());
-  // The tier's drafter as flyx-tiers.json measured it on this card, where none is named: the file's own list takes
-  // its first drafter wherever that one reaches the context asked, at any speed, and since flyx streams layers to
-  // reach it (#70) the first can be the slower on a smaller card (Qwen3.8-27B UD-IQ4_XS on a headless 16 GB card:
-  // DSpine at 115 tok/s streaming layers from RAM, MTP at 164 streaming none).
-  if (!f.tier_drafter.empty() && eo->drafter.empty() && eo->drafter_files.empty() &&
-      os::getenv_str(env::kDrafter).empty()) {
-    eo->drafter = f.tier_drafter;
-    std::fprintf(stderr, "flyx: drafting with %s, as flyx-tiers.json measured this tier on this card\n",
-                 eo->drafter.c_str());
+  if (const std::string d = tier_drafter_for(f, *eo, !eo->drafter_files.empty()); !d.empty()) {
+    eo->drafter = d;
+    std::fprintf(stderr, "flyx: %s\n", tier_drafter_note(d).c_str());
   }
   *model = f.model;
   eo->drafter_files = f.drafters;

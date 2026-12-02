@@ -53,7 +53,9 @@ struct Fetched {
   std::vector<std::string> notes;     // for the log: a drafter published for this model, the MTP file taken
   std::vector<DrafterSource> drafter_sources;  // what the model drafts with: its own MTP layer, the files above
   std::vector<KnownDrafter> suggested;         // the verified drafters for it (known_drafters) not named
-  std::string tier_drafter;  // the --drafter word flyx-tiers.json measured its chosen tier with on this card ("": none)
+  // the --drafter word flyx-tiers.json measured its chosen tier with on this card ("none": plain decoding); "": no
+  // tier chosen by a manifest
+  std::string tier_drafter;
 };
 
 // Authorization predicate evaluated BEFORE any target-following inspection, stat, open, or recursion (true if allowed).
@@ -84,14 +86,15 @@ struct TierChoice {
 // the manifest's rams the machine has (it reports at least 90% of it: the firmware and the kernel keep some), else
 // the smallest.  The pick is the entry's long_context one (quality's with prefer_quality), else the other one; one
 // absent or not loading at that RAM (ctx 0) gives way to the other, and neither to the next smaller entry.  false
-// with *err (a sentence of its own): a manifest not format 1 throughout (a field of the wrong type, a ctx key that
-// is no ram, a file not among `files`; with `files` empty, where the repository's listing is not known (a snapshot
-// read offline), a file that is no .flyx at its top), or no entry that fits (a card smaller than every entry's: the
-// manifest's "smaller" repository named).  true with out->file empty: no GPU (gpu_mib 0), nothing picked.
+// with *err (a sentence of its own): a manifest not format 1 throughout (a field of the wrong type, a drafter that is
+// no --drafter word, a ctx key that is no ram, nesting past 64 levels, a file not among `files`; with `files` empty,
+// where the repository's listing is not known (a snapshot read offline), a file that is no .flyx at its top), or no
+// entry that fits (a card smaller than every entry's: the manifest's "smaller" repository named).  true with
+// out->file empty: no GPU (gpu_mib 0), nothing picked.
 struct TierPick {
   std::string file;    // one of `files` (a .flyx at the repository's top where `files` is empty)
   std::string reason;  // "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp ..."
-  std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("": none recorded)
+  std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("none": plain decoding)
 };
 bool pick_tier(const std::string& manifest, const std::vector<std::string>& files, const Machine& m,
                bool prefer_quality, TierPick* out, std::string* err);
@@ -159,6 +162,13 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
 // error.  choose_tier: a command that loads the model, whose name without a tier takes the one its repository's
 // flyx-tiers.json picks for this machine (eo->prefer_quality).
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier);
+
+// The drafter a load of `f` takes from flyx-tiers.json (f.tier_drafter), where the manifest decides it: the load drafts
+// (eo.speculative) and names none (eo.drafter, FLYX_DRAFTER, or a drafter file: drafters_named); else "".  flyx run's
+// and flyx serve's loads alike.
+std::string tier_drafter_for(const Fetched& f, const EngineOptions& eo, bool drafters_named);
+// The log's line for a load taking flyx-tiers.json's drafter `drafter`.
+std::string tier_drafter_note(const std::string& drafter);
 
 // A model's name for the API from its path: the file's name without .gguf / .flyx.
 // Local paths recognize those extensions in any case; Hub model IDs keep their published spelling.

@@ -205,9 +205,28 @@ int main() {
   check(refused(one_card(R"("vram_gb": 16, "card_mib": 16303, "headless": false, "quality": {"file": 7})"),
                 "quality.file is no string"),
         "a file that is no string");
-  check(refused(one_card(R"("vram_gb": 16, "card_mib": 16303, "headless": false, "long_context": )"
-                         R"({"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", "drafter": 1, "ctx": {"16": 1}})"),
-                "long_context.drafter is no string"),
-        "a drafter that is no string");
+  const auto with_drafter = [&](const std::string& drafter_field) {
+    return one_card(R"("vram_gb": 16, "card_mib": 16303, "headless": false, "long_context": )"
+                    R"({"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", )" + drafter_field + R"("ctx": {"16": 1}})");
+  };
+  for (const std::string bad : {R"("drafter": 1, )", "", R"("drafter": "", )", R"("drafter": "plain", )"})
+    check(refused(with_drafter(bad), "long_context.drafter is no --drafter word (mtp, dflash2"),
+          "a drafter absent, empty, no string or no --drafter word refused: " + bad);
+  TierPick plain;
+  std::string why;
+  check(pick_tier(with_drafter(R"("drafter": "none", )"), kFiles, machine(16303, true, 16), false, &plain, &why) &&
+            plain.drafter == "none" && plain.reason.find("UD-IQ3_XXS, 1 tokens, no drafter (") != std::string::npos,
+        "a pick measured decoding plainly: drafter none, the log says no drafter: " + plain.reason + why);
+  check(refused(one_card(R"("vram_gb": 16, "card_mib": 16303, "headless": false, "quality": )"
+                         R"({"file": "Qwen3.8-27B-UD-IQ3_XXS.flyx", "drafter": "mtp", "tok_s_card": "yes", )"
+                         R"("ctx": {"16": 1}})"),
+                "quality.tok_s_card is neither true nor false"),
+        "a tok_s_card that is no boolean");
+  check(refused(R"({"format": 1, "rams": [16, [[1]]], "cards": []})", "\"rams\" holds an array, no whole number"),
+        "a ram that is an array named by its type, not written out");
+  check(refused(R"({"format": 1, "rams": [32, 16, 32], "cards": []})", "holds 32 twice"), "a ram twice, unsorted");
+  check(refused(R"({"format": 1, "model": )" + std::string(100, '[') + std::string(100, ']') + "}",
+                "nested more than 64 deep"),
+        "a manifest nested past 64 levels refused before it is parsed");
   return flyx::test::finish("pick_tier_test");
 }
