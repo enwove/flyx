@@ -5264,6 +5264,11 @@ void test_graph_room_and_open_options(const std::string& model) {
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_offload_drafter_policy(const std::string& model, flyx_backend_api* delegated) {
   // 1) Pure unit tests for tree_depth() and evaluate_offload_drafter():
   //    noise-margin hysteresis, empirical & fallback tree depth pricing, and multi-drafter independence.
@@ -6269,6 +6274,220 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
     std::error_code ec;
     std::filesystem::remove(packed_dflash, ec);
     std::filesystem::remove(packed_mtp, ec);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_offload_policy_reopen_invariants(const std::string& model, flyx_backend_api* delegated) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_dflash =
+      (std::filesystem::temp_directory_path() / ("elastic_load_h1_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_dflash, &werr),
+          "h1 write packed_dflash: " + werr);
+  }
+  auto base_opts = []() {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    return eo;
+  };
+  // 11) H1: Policy reopens (restart_fit) must preserve the plain target's frozen strata_from switch (fresh and
+  //     recorded cost_fit=on,cost_switch=on) and keep expert_path=exact synchronized with cold_path_mapped.
+  {
+    const std::string h1_dir =
+        (std::filesystem::temp_directory_path() / ("elastic_load_h1-" + std::to_string(os::process_id()))).string();
+    std::error_code ec;
+    std::filesystem::remove_all(h1_dir, ec);
+    std::filesystem::create_directories(h1_dir, ec);
+    const char* prev_dir_env = std::getenv(env::kStrataProfileDir);
+    const std::string prev_dir = prev_dir_env ? prev_dir_env : "";
+    auto set_strata_dir = [](const std::string& v) {
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, v.c_str());
+#else
+      if (v.empty()) unsetenv(env::kStrataProfileDir);
+      else setenv(env::kStrataProfileDir, v.c_str(), 1);
+#endif
+    };
+    set_strata_dir(h1_dir);
+    auto setup_h1_cost = [&](int measured_pos, std::function<int(int, int, bool)> delay_fn) {
+      reset_hooks();
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_strata = true;
+      g_measured = measured_pos;
+      g_kv_row_bytes = g_seq_per_ctx_bytes = 512ull << 10;  // 4096 ctx = 2048 MiB -> auto_from < 4096
+      g_copy_bytes = 64ull << 10;                           // 4096 ctx = 256 MiB copy
+      g_est_gather_row = 32ull << 20;                       // 16 rows = 512 MiB
+      g_size_add_gather = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                    (768ull << 20) + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = std::move(delay_fn);
+    };
+    auto placed_strata = [](Engine& e) {
+      flyx_seq_layout l = e.kv_layout();
+      flyx_seq_size sz{};
+      return e.api()->seq_size(e.bmodel(), &l, &sz) == 0 ? sz.strata_from : -1;
+    };
+    std::string err;
+    std::vector<int32_t> plain_sampled_ref;
+    {  // (a) Fresh cost_fit=on,cost_switch=on with slow recommended drafter -> plain probe pins strata_from=1536,
+       //     then slow-drafter drop calls restart_fit(true) and must keep strata_from=1536 on the reopened plain load.
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      EngineOptions plain_eo = base_opts();
+      plain_eo.max_ctx = 4096;
+      plain_eo.prefill_chunk = 0;
+      plain_eo.kv_method = "auto";
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      plain_eo.lookup = false;
+      plain_eo.lookup_given = true;
+      plain_eo.backend_options = "strata_from=1536";
+      Engine plain;
+      const bool plain_ok = plain.load(tiny_base, plain_eo, &err);
+      check(plain_ok, "h1 plain reference load: " + err);
+      if (plain_ok) plain_sampled_ref = tokens(plain, 12, /*sampled=*/true);
+
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      // After the plain target probe opens (call 1), raise g_measured so losing strata_from=1536 shifts eff to 3072.
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      // Inject plan_facts returning path=3 so cost_fit records plain's CostRecord (strata_from=1536) for (b) too.
+      auto* orig_pf = delegated->plan_facts;
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+        *out = {};
+        out->path = 3;
+        out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+        out->link = 1e12;
+        out->cpu_dot[0] = 1e12;
+        out->cpu_dot[1] = 1e12;
+        if (g_open_calls >= 1) g_measured = 3072;
+        return 0;
+      };
+      Engine e;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->plan_facts = orig_pf;
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      const auto toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && std::string_view(e.drafter()) == "none" && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos && toks == plain_sampled_ref,
+            "h1 fresh cost_switch preserves plain strata_from=1536 across slow-drafter drop reopen (eff=" +
+                std::to_string(eff_strata) + ", opts=" + g_opaque_options + "): " + err);
+    }
+    {  // (b) Recorded cost_fit=on,cost_switch=on + lookup-only reopen: recorded strata_from=1536 must survive
+       //     restart_fit(false) when slow default lookup is disabled to reclaim gather VRAM.
+      setup_h1_cost(3072, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      Engine e;
+      // Load the same file whose plain cost record was written in (a) so load_cost_record hits strata_from=1536.
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      const auto toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && e.lookup_widths().empty() && g_open_calls >= 2 && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos && toks == plain_sampled_ref,
+            "h1 recorded cost_switch preserves strata_from=1536 across lookup-only reopen (opens=" +
+                std::to_string(g_open_calls) + ", eff=" + std::to_string(eff_strata) + ", opts=" + g_opaque_options +
+                "): " + err);
+    }
+    {  // (c) expert_path=exact (cold_path_mapped) stays in backend options across lookup-only reopen (!drafter_changed)
+       //     beside a named drafter, keeping fixed-seed output parity with plain decoding on expert_path=exact.
+      reset_hooks();
+      g_expert_caps = g_auto_cpu_path = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_total_vram = 12ull << 30;
+      const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 64ull << 20;
+      g_mtp_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      g_allocator_experts = 3;
+      g_allocator_experts_plain = 6;
+      g_free_vram = g_target_bytes + (512ull << 20) + reserve + 8 * g_expert_bytes;
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0 && w > 0) return 25000;  // slow lookup -> disabled with gather reclaim
+        return 1000;                         // fast named mtp
+      };
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 128;
+      eo.prefill_chunk = 128;
+      eo.drafter = "mtp";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const bool has_ep_adj = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
+                                          [](const LoadAdjustment& a) { return a.kind == "expert_path"; });
+      const bool has_ep_opt = g_opaque_options.find("expert_path=exact") != std::string::npos;
+      const auto draft_toks = loaded ? tokens(e, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      EngineOptions plain_eo = eo;
+      plain_eo.drafter = "none";
+      plain_eo.speculative = false;
+      plain_eo.lookup = false;
+      plain_eo.lookup_given = true;
+      plain_eo.backend_options = "expert_path=exact";
+      Engine plain;
+      const bool plain_ok = plain.load(tiny_base, plain_eo, &err);
+      check(plain_ok, "h1 plain exact load: " + err);
+      const auto plain_toks = plain_ok ? tokens(plain, 12, /*sampled=*/true) : std::vector<int32_t>{};
+      check(loaded && plain_ok && std::string_view(e.drafter()) == "mtp" && e.lookup_widths().empty() &&
+                g_open_calls >= 2 && has_ep_adj && has_ep_opt && draft_toks == plain_toks,
+            "h1 expert_path=exact survives lookup-only reopen beside named drafter (opens=" +
+                std::to_string(g_open_calls) + ", adj=" + std::to_string(has_ep_adj) +
+                ", opts=" + g_opaque_options + "): " + err);
+    }
+    set_strata_dir(prev_dir);
+    std::filesystem::remove_all(h1_dir, ec);
+  }
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_dflash, ec);
   }
 }
 
@@ -10112,6 +10331,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_host_keep_engine_path(model);
     test_graph_room_and_open_options(model);
     test_offload_drafter_policy(model, &delegated);
+    test_offload_policy_reopen_invariants(model, &delegated);
     test_pr129_review_fixes(model, delegated);
   }
 

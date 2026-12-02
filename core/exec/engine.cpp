@@ -2455,6 +2455,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     fitter = plan::ResidencyFitter{};
     session_host_least = 0;
     const std::string extra = "expert_path=exact";
+    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "expert_path");
     clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + extra;
     upsert_adj("expert_path", "auto", "exact",
                "Cold experts on a path whose tokens no split moves (" + extra + ", the GPU's bits) beside --drafter " +
@@ -3820,7 +3821,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     joint_placed = false;
     joint_lowered_ = false;
     context_trades = 0;
+    const std::string frozen_strata = interfaces::backend_opt_get(clean_backend_opts, "strata_from");
     clean_backend_opts = base_backend_opts;
+    if (!frozen_strata.empty() && interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty())
+      clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + frozen_strata;
+    if (drafter_changed) {
+      if (cold_path_mapped) {
+        cold_path_mapped = false;
+        erase_adj("expert_path");
+      }
+    } else if (cold_path_mapped) {
+      clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "expert_path");
+      clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "expert_path=exact";
+    }
     std::erase_if(load_adjustments_, [](const LoadAdjustment& x) {
       return x.kind == "gpu_experts" || x.kind == "gpu_layers" || x.kind == "prefill_chunk" ||
              x.kind == "qsa_stage";
@@ -5205,8 +5218,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     upsert_adj("drafter", prev, "none",
                                "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
                                    ")");
-                    on_drafter_changed();
-                    restart_fit();
+                    restart_fit(/*drafter_changed=*/true);
                     restarted_from_drafter = true;
                   }
                 } else {
@@ -5229,8 +5241,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   upsert_adj("drafter", prev, "none",
                              "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
                                  ")");
-                  on_drafter_changed();
-                  restart_fit();
+                  restart_fit(/*drafter_changed=*/true);
                   restarted_from_drafter = true;
                 }
               } else if (!user_named_drafter && ev.dropped_any) {
