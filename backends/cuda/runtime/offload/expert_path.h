@@ -142,7 +142,10 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 
 // o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
 // model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
-// chosen and from what, for the verbose report ("" where auto left the options as they were).
-void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
+// chosen and from what, for the verbose report ("" where auto left the options as they were).  held_pinned: pinned
+// bytes held by already-open models that will close before this load; device_vram: hypothetical VRAM budget for
+// estimate_load (0 queries live free VRAM).
+void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr,
+                         size_t held_pinned = 0, uint64_t device_vram = 0);
 
 }  // namespace flyx::cuda

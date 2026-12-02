@@ -310,7 +310,8 @@ uint64_t commit_headroom() {
 }
 }  // namespace
 
-void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
+void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why, size_t held_pinned,
+                         uint64_t device_vram) {
   auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
   char reason[512] = "the option";
   if (path == ExpertPath::automatic) {
@@ -336,7 +337,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
                           "%.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
                           source, r.link, r.cpu, r.cpu_threads, r.exact, r.hybrid_threads, 1 / mapped, 1 / hybrid,
                           1 / cpu);
-    if (path == ExpertPath::cpu && o->host_room) {
+    const uint64_t commit = path == ExpertPath::cpu ? commit_headroom() : 0;
+    if (path == ExpertPath::cpu && (o->host_room || commit)) {
       // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned
       // bank planes and the CPU kernels' copy of the cold experts); the profile's per-layer counts keep the split's
       // bytes, so the count reads no profile.  A plan that cannot be made (its staging past the pinned budget) fits
@@ -345,31 +347,41 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       cpu_path.expert_direct = false;
       cpu_path.expert_hybrid = 0;
       cpu_path.expert_cpu_profile = 0;
-      uint64_t bytes = UINT64_MAX;
+      uint64_t bytes = 0;
+      bool plan_failed = false;
       try {
-        const OffloadPlan plan = plan_offload(d, cpu_path);
+        const OffloadPlan plan = plan_offload(d, cpu_path, held_pinned);
         bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
       } catch (const std::exception&) {
+        plan_failed = true;
       }
-      // Where device memory is charged to host commit (Windows), the VRAM the load may take: what is free now.
-      const uint64_t commit = commit_headroom();
-      size_t device_free = 0, device_total = 0;
-      if (commit && !gpu_memory(&device_free, &device_total)) device_free = 0;
-      cudaGetLastError();
-      if (!cpu_path_fits_host(bytes, o->host_room)) {
+      // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
+      // free_vram during estimate_load, else live free VRAM.
+      uint64_t device_need = device_vram;
+      if (commit && !device_need) {
+        size_t device_free = 0, device_total = 0;
+        if (gpu_memory(&device_free, &device_total)) device_need = uint64_t(device_free);
+        cudaGetLastError();
+      }
+      if (plan_failed) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its offload plan exceeds the pinned host memory budget");
+      } else if (o->host_room && !cpu_path_fits_host(bytes, o->host_room)) {
         path = choose_expert_path(r, false);
         if (n > 0 && size_t(n) < sizeof(reason))
           std::snprintf(reason + n, sizeof(reason) - size_t(n),
                         "; not the CPU path: its host memory (%.2f GiB: the cold experts' planes and the CPU's copy "
                         "of them) is past %.0f%% of the host room (%.2f GiB)",
                         double(bytes) / (1 << 30), 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
-      } else if (!cpu_path_fits_commit(bytes, device_free, commit)) {
+      } else if (commit && !cpu_path_fits_commit(bytes, device_need, commit)) {
         path = choose_expert_path(r, false);
         if (n > 0 && size_t(n) < sizeof(reason))
           std::snprintf(reason + n, sizeof(reason) - size_t(n),
                         "; not the CPU path: its host memory (%.2f GiB) and the device memory the load may take "
                         "(%.2f GiB, charged to commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
-                        double(bytes) / (1 << 30), double(device_free) / (1 << 30), 100 * kCpuPathHostShare,
+                        double(bytes) / (1 << 30), double(device_need) / (1 << 30), 100 * kCpuPathHostShare,
                         double(commit) / (1 << 30));
       }
     }

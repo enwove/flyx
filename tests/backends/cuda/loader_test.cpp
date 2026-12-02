@@ -2736,6 +2736,67 @@ void prefill_slab_reclaim_on_close() {
 
   prefill_vmm_free(&m);
 }
+
+void resolve_expert_path_guards() {
+  // Build a minimal synthetic NVFP4 MoE model desc whose cold CPU offload exceeds any realistic host/commit room
+  // (or triggers plan_offload refusal when pinned budget is tight), and verify:
+  // (1) host_room=0 still honors Windows commit_headroom() when device_vram is huge (no silent bypass);
+  // (2) plan_offload failure logs cleanly without formatting UINT64_MAX ("17179869184.00 GiB").
+  if (!expert_pages_supported()) return;
+  flyx_tensor_view views[2] = {};
+  views[0].dtype = FLYX_DT_GGML_NVFP4;
+  views[0].ndim = 3;
+  views[0].shape[0] = 64;
+  views[0].shape[1] = 2048;
+  views[0].shape[2] = 2048;
+  views[0].nbytes = size_t(64) * 2048 * 2048 / 2;
+  views[1].dtype = FLYX_DT_GGML_NVFP4;
+  views[1].ndim = 3;
+  views[1].shape[0] = 64;
+  views[1].shape[1] = 2048;
+  views[1].shape[2] = 1024;
+  views[1].nbytes = size_t(64) * 2048 * 1024 / 2;
+  flyx_weight weights[2] = {};
+  weights[0].t = &views[0];
+  weights[1].t = &views[1];
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_MOE;
+  blk.moe.n_experts = 64;
+  blk.moe.top_k = 4;
+  blk.moe.hidden = 2048;
+  blk.moe.inter = 1024;
+  blk.moe.gate_up = 0;
+  blk.moe.down = 1;
+  blk.moe.gate = blk.moe.up = -1;
+  flyx_model_desc desc{};
+  desc.n_weights = 2;
+  desc.weights = weights;
+  desc.n_blocks = 1;
+  desc.blocks = &blk;
+
+  // Test with host_room = 0 and a huge hypothetical device_vram (1 PiB) + held_pinned = 0:
+  // On Windows (where commit_headroom() > 0), if auto initially picks cpu, commit check must reject it even though
+  // host_room == 0. On all platforms, reason must never format UINT64_MAX (17179869184.00 GiB).
+  BackendOptions o = resolved("gpu_experts=0", {});
+  o.host_room = 0;
+  std::string why;
+  resolve_nvfp4_decode(desc, &o);
+  resolve_expert_path(desc, &o, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 50);
+  require(why.find("17179869184") == std::string::npos,
+          "resolve_expert_path never formats UINT64_MAX in log reason: " + why);
+#ifdef _WIN32
+  require(o.expert_direct, "resolve_expert_path rejects CPU path on huge device_vram even when host_room == 0: " + why);
+#endif
+
+  // Also test tiny host_room (1 MiB) with non-zero held_pinned: must not pick CPU path and must log cleanly.
+  BackendOptions o2 = resolved("gpu_experts=0", {});
+  o2.host_room = 1ull << 20;
+  std::string why2;
+  resolve_nvfp4_decode(desc, &o2);
+  resolve_expert_path(desc, &o2, &why2, /*held_pinned=*/64ull << 20, /*device_vram=*/1ull << 30);
+  require(o2.expert_direct && why2.find("17179869184") == std::string::npos,
+          "resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2);
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2813,6 +2874,7 @@ int main(int argc, char** argv) {
     plan_facts_static_key_and_cache();
     plan_apply_validation();
     prefill_slab_reclaim_on_close();
+    resolve_expert_path_guards();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
