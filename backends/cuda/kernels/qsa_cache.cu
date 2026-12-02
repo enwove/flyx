@@ -81,7 +81,7 @@ __device__ void copy_positions_packed(const QsaCache& c, const KvRef& kv, int lo
     float x[E];
 #pragma unroll
     for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+      x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                  : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
     if (c.host_store == kQsaStoreQ4_0 || v_part) qsa_pack_q4<E>(x, dst, lane);
     else qsa_pack_k8<E>(x, dst, lane);
@@ -192,7 +192,7 @@ __global__ void k_qsa_encode(QsaCache c, KvRef kv, void* enc_k, void* enc_v, int
     float x[E];
 #pragma unroll
     for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+      x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                  : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
     if (c.host_store == kQsaStoreQ4_0 || v_part) qsa_pack_q4<E>(x, dst, lane);
     else qsa_pack_k8<E>(x, dst, lane);
@@ -373,7 +373,7 @@ __global__ void k_qsa_fetch_store(QsaCache c, KvRef kv, const DevParams* P) {
     float x[E];
 #pragma unroll
     for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+      x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                  : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
     qsa_store_round<E>(x, c.host_store, v_part, lane, fp8);
 #pragma unroll
@@ -434,7 +434,7 @@ __global__ void k_qsa_fetch_packed(QsaCache c, KvRef kv, const DevParams* P) {
       float x[E];
 #pragma unroll
       for (int i = 0; i < E; ++i)
-        x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+        x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                    : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
       qsa_store_round<E>(x, c.host_store, v_part, lane, fp8);
 #pragma unroll
@@ -539,7 +539,7 @@ __global__ void k_qsa_stage_round(QsaCache c, KvRef dst, KvRef src_kv, int pos_l
     float x[E];
 #pragma unroll
     for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+      x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                  : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
     qsa_store_round<E>(x, c.host_store, v_part, lane, fp8);
 #pragma unroll

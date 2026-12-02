@@ -32,6 +32,7 @@ void test_qsa_all() {
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_sparse_index_rollback_and_prec();
+  test_qsa_store_bits();
   for (bool overflow : {false, true}) {
     test_qsa_cache(false, overflow);
     test_qsa_cache(true, overflow);

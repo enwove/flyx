@@ -4,6 +4,7 @@
 #include "ops/attention/ref.h"
 #include "ops/ple/ref.h"
 #include "ops/qsa/ref.h"
+#include "ops/qsa/store.h"
 
 namespace flyx::optest {
 
@@ -1287,6 +1288,129 @@ void test_qsa_cache(bool fp8, bool overflow) {
   std::printf("  %-4s qsa cache, %s: slots given back, counted\n", counted ? "ok" : "FAIL", f.c_str());
   std::printf("  %-4s qsa cache, %s: a pass's rows flushed to host memory\n", flushed ? "ok" : "FAIL", f.c_str());
   g_fail += !(same && same_groups) + !counted + !flushed;
+}
+
+// Gate 1 for the packed host store: qsa_encode's bytes, and what qsa_stage_decode and qsa_stage_round write back into
+// a cache, against ops/qsa/store.h bit for bit: every head size, binary16 and FP8 caches, q4_0 and k8v4.  Rows: zeros,
+// a single one (a flat transform), a one at index 1 (a transform of +-1: the largest-magnitude tie), then random
+// values at random octaves.
+void test_qsa_store_bits() {
+  constexpr int nkv = 2, N = 24;
+  for (int hd : {32, 64, 128, 256})
+    for (bool fp8 : {false, true})
+      for (int mode : {kQsaStoreQ4_0, kQsaStoreK8V4}) {
+        seed("qsa store bits", hd, fp8, mode);
+        const size_t elem = fp8 ? 1 : 2, row = size_t(nkv) * hd * elem, cells = size_t(N) * nkv;
+        std::vector<uint8_t> kb(N * row), vb(N * row);
+        std::vector<float> ks(cells), vs(cells);
+        std::normal_distribution<double> normal(0.0, 1.0);
+        std::uniform_int_distribution<int> octave(-12, 4), code(0, 0x7e);
+        std::uniform_real_distribution<double> scale(0.01, 0.02);
+        auto fill = [&](uint8_t* at, int pos) {
+          const double oct = std::ldexp(1.0, octave(rng));
+          for (int j = 0; j < hd; ++j) {
+            if (fp8) {
+              at[j] = pos == 0 ? 0 : pos <= 2 ? uint8_t(j == pos - 1 ? 0x38 : 0)  // 0x38: 1.0
+                                              : uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
+            } else {
+              const uint16_t h = to_f16(pos == 0 ? 0.0 : pos <= 2 ? (j == pos - 1 ? 4.0 : 0.0) : normal(rng) * oct);
+              std::memcpy(at + 2 * j, &h, 2);
+            }
+          }
+        };
+        for (int p = 0; p < N; ++p)
+          for (int h = 0; h < nkv; ++h) {
+            fill(kb.data() + p * row + h * hd * elem, p);
+            fill(vb.data() + p * row + h * hd * elem, p);
+            ks[size_t(p) * nkv + h] = float(scale(rng)), vs[size_t(p) * nkv + h] = float(scale(rng));
+          }
+        KvRef kv{};
+        kv.k = upload_values(kb.data(), kb.size());
+        kv.v = upload_values(vb.data(), vb.size());
+        if (fp8) kv.ks = upload_values(ks.data(), cells), kv.vs = upload_values(vs.data(), cells);
+        QsaCache c{};
+        c.nkv = nkv;
+        c.row = int(row);
+        c.host_store = mode;
+        c.host_k_row = qsa_host_k_row(mode, nkv, hd, fp8);
+        c.host_v_row = qsa_host_v_row(mode, nkv, hd, fp8);
+        const bool native_k = mode == kQsaStoreK8V4 && fp8;
+        uint8_t* enc_k = native_k ? nullptr : dev<uint8_t>(size_t(N) * c.host_k_row);
+        uint8_t* enc_v = dev<uint8_t>(size_t(N) * c.host_v_row);
+        qsa_encode(c, kv, enc_k, enc_v, 0, N, 0);
+        KvRef dec{}, rnd{};
+        for (KvRef* r : {&dec, &rnd}) {
+          r->k = dev<uint8_t>(kb.size());
+          r->v = dev<uint8_t>(vb.size());
+          if (fp8) r->ks = dev<float>(cells), r->vs = dev<float>(cells);
+        }
+        if (fp8) {  // the decode reads the scales where the caller put them
+          CK(cudaMemcpy(dec.ks, ks.data(), cells * 4, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(dec.vs, vs.data(), cells * 4, cudaMemcpyHostToDevice));
+        }
+        if (native_k) CK(cudaMemcpy(dec.k, kv.k, kb.size(), cudaMemcpyDeviceToDevice));  // K DMA'd as it is
+        qsa_stage_decode(c, dec, enc_k, enc_v, 0, N, native_k, 0);
+        qsa_stage_round(c, rnd, kv, 0, N, true, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> got_k(native_k ? 0 : size_t(N) * c.host_k_row), got_v(size_t(N) * c.host_v_row);
+        if (!native_k) CK(cudaMemcpy(got_k.data(), enc_k, got_k.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got_v.data(), enc_v, got_v.size(), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> dk(kb.size()), dv(vb.size()), rk(kb.size()), rv(vb.size());
+        CK(cudaMemcpy(dk.data(), dec.k, dk.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(dv.data(), dec.v, dv.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rk.data(), rnd.k, rk.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rv.data(), rnd.v, rv.size(), cudaMemcpyDeviceToHost));
+        bool enc_ok = true, dec_ok = true, rnd_ok = true;
+        std::vector<float> x(hd), y(hd);
+        std::vector<uint8_t> want(size_t(std::max(ops::qsa_q4_row_bytes(hd), ops::qsa_k8_row_bytes(hd))));
+        std::vector<uint8_t> cell(hd * elem);
+        for (int p = 0; p < N; ++p)
+          for (int h = 0; h < nkv; ++h)
+            for (int part = 0; part < 2; ++part) {
+              const size_t at = size_t(p) * row + size_t(h) * hd * elem;
+              const uint8_t* src = (part ? vb : kb).data() + at;
+              const float rs = fp8 ? (part ? vs : ks)[size_t(p) * nkv + h] : 1.f;
+              for (int j = 0; j < hd; ++j) {
+                if (fp8) {
+                  x[j] = float(ops::e4m3_to_double(src[j])) * rs;
+                } else {
+                  uint16_t u;
+                  std::memcpy(&u, src + 2 * j, 2);
+                  x[j] = float(from_f16(u));
+                }
+              }
+              if (native_k && !part) {
+                std::memcpy(cell.data(), src, cell.size());
+              } else {
+                const bool q4 = mode == kQsaStoreQ4_0 || part;
+                const int bytes = q4 ? ops::qsa_q4_row_bytes(hd) : ops::qsa_k8_row_bytes(hd);
+                if (q4) ops::qsa_pack_q4(x.data(), hd, want.data());
+                else ops::qsa_pack_k8(x.data(), hd, want.data());
+                const uint8_t* got = (part ? got_v : got_k).data() +
+                                     size_t(p) * (part ? c.host_v_row : c.host_k_row) + size_t(h) * bytes;
+                enc_ok = enc_ok && std::memcmp(got, want.data(), bytes) == 0;
+                if (q4) ops::qsa_unpack_q4(want.data(), hd, y.data());
+                else ops::qsa_unpack_k8(want.data(), hd, y.data());
+                for (int j = 0; j < hd; ++j) {
+                  if (fp8) {
+                    const float q = y[j] / rs;
+                    cell[j] = rs > 0.f ? uint8_t(ops::e4m3_nearest(std::fabs(q)) | (std::signbit(q) ? 0x80 : 0)) : 0;
+                  } else {
+                    const uint16_t u = to_f16(y[j]);
+                    std::memcpy(cell.data() + 2 * j, &u, 2);
+                  }
+                }
+              }
+              dec_ok = dec_ok && std::memcmp((part ? dv : dk).data() + at, cell.data(), cell.size()) == 0;
+              rnd_ok = rnd_ok && std::memcmp((part ? rv : rk).data() + at, cell.data(), cell.size()) == 0;
+            }
+        const bool ok = enc_ok && dec_ok && rnd_ok;
+        std::printf("  %-4s qsa store, hd %d, %s, %s: encoded bytes%s, decoded%s and rounded%s values = "
+                    "ops/qsa/store.h bit for bit\n",
+                    ok ? "ok" : "FAIL", hd, fp8 ? "FP8" : "binary16", mode == kQsaStoreQ4_0 ? "q4_0" : "k8v4",
+                    enc_ok ? "" : " (differ)", dec_ok ? "" : " (differ)", rnd_ok ? "" : " (differ)");
+        g_fail += !ok;
+      }
 }
 
 void test_ple() {

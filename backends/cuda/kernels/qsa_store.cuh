@@ -11,7 +11,8 @@
 namespace flyx::cuda {
 
 // Orthonormal Walsh-Hadamard transform of a row of 32 * E values held E per lane (value i * 32 + lane in x[i]):
-// its own inverse, preserving every inner product (<Hq, Hk> = <q, k>).
+// its own inverse, preserving every inner product (<Hq, Hk> = <q, k>).  Callers hand it FP8 values already rounded
+// (__fmul_rn(e4m3, scale)) so that no product contracts into its first adds: the bits of ops/qsa/store.h.
 template <int E>
 __device__ __forceinline__ void qsa_walsh_hadamard(float (&x)[E], int lane) {
 #pragma unroll
@@ -29,7 +30,7 @@ __device__ __forceinline__ void qsa_walsh_hadamard(float (&x)[E], int lane) {
         const float u = x[i], w = x[i + s];
         x[i] = u + w, x[i + s] = u - w;
       }
-  const float scale = rsqrtf(32.f * E);
+  const float scale = __frsqrt_rn(32.f * E);  // correctly rounded (ops/qsa/store.h); 1/16 exactly at hd 256
 #pragma unroll
   for (int i = 0; i < E; ++i) x[i] *= scale;
 }
@@ -77,7 +78,7 @@ __device__ void qsa_store_round(float (&x)[E], int mode, bool v_part, int lane, 
         if (b > big || (b == big && v > value)) big = b, value = v;
       }
       const float d = value / -8.f, id = d != 0.f ? 1.f / d : 0.f;
-      const int code = min(15, max(0, __float2int_rz(x[i] * id + 8.5f)));
+      const int code = min(15, max(0, __float2int_rz(__fmaf_rn(x[i], id, 8.5f))));
       x[i] = float(code - 8) * __half2float(__float2half_rn(d));
     }
   } else if (mode == kQsaStoreK8V4) {
@@ -118,9 +119,13 @@ __device__ __forceinline__ void qsa_pack_q4(float (&x)[E], uint8_t* dst, int lan
       if (b > big || (b == big && v > value)) big = b, value = v;
     }
     const float d = value / -8.f, id = d != 0.f ? 1.f / d : 0.f;
-    const int code = min(15, max(0, __float2int_rz(x[i] * id + 8.5f)));
+    const int code = min(15, max(0, __float2int_rz(__fmaf_rn(x[i], id, 8.5f))));
     const int hi = __shfl_xor_sync(0xffffffffu, code, 16);
     uint8_t* blk = dst + i * 18;
+    // The scale as one 2-byte __half store (and read back as one 2-byte load): nvcc 13.0.88 for sm_120 miscompiled
+    // the converted binary16 split into two 1-byte stores (its F2I conversion's bytes came out wrong), so do not
+    // write it byte by byte.  blk is 2-byte aligned (18-byte blocks, every row and head stride even), and only this
+    // backend reads the bytes back (device-only: no endianness contract).
     if (lane == 0) *reinterpret_cast<__half*>(blk) = __float2half_rn(d);
     if (lane < 16) blk[2 + lane] = uint8_t(code | (hi << 4));
   }
@@ -150,6 +155,8 @@ __device__ __forceinline__ void qsa_pack_k8(const float (&x)[E], uint8_t* dst, i
     const __half sh = __float2half_rn(fmaxf(qsa_warp_max_abs(x[i]), qsa_warp_max_abs(second)) / 127.f);
     const float s = __half2float(sh);
     uint8_t* blk = dst + (i >> 1) * stride;
+    // One 2-byte store, as qsa_pack_q4's scale (nvcc 13.0.88's byte-split miscompile); 66- and 34-byte blocks keep
+    // blk 2-byte aligned.
     if (lane == 0) *reinterpret_cast<__half*>(blk) = sh;
 #pragma unroll
     for (int k = 0; k < 2 && i + k < E; ++k) {
