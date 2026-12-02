@@ -43,11 +43,11 @@ extern "C" {
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
  * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
  *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
- * ABI 76 (prefill loans; a placeholder while 75 is held by another open change): request_boundary
+ * ABI 75 (prefill loans): request_boundary
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
  *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
  *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages. */
-#define FLYX_BACKEND_ABI_VERSION 76u
+#define FLYX_BACKEND_ABI_VERSION 75u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -930,7 +930,7 @@ typedef struct {
    * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
    * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
   int32_t earlier_checkpoints;
-  /* ABI 76: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
+  /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
   int32_t temporary;
@@ -1276,7 +1276,7 @@ typedef struct {
   double ms;
 } flyx_residency_cost;
 
-/* ABI 76 (see the version note): what a session's own state lets one prefill pass take
+/* ABI 75 (see the version note): what a session's own state lets one prefill pass take
  * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
  * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
  * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
@@ -1633,7 +1633,7 @@ typedef struct flyx_backend_api {
                                flyx_strata_report* out);
   /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences.
-   * Prefill quiescence barrier (begin = 2, ABI 76): when this request is the sole open request and its
+   * Prefill quiescence barrier (begin = 2, ABI 75): when this request is the sole open request and its
    * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
    * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
    * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's
@@ -1646,7 +1646,7 @@ typedef struct flyx_backend_api {
    * pages (by the routes the backend ranks experts by; ties the highest page first, so a layer's low slots stay) and
    * remembers them; a grow brings back first the pages shrinks took since the last page exchange, the last taken
    * first (a prefill loan's return lands the split it lent from, as a request plan's way back does), then the hottest
-   * other host pages (ties the lowest page first).  ABI 76: before, a grow took the hottest host pages
+   * other host pages (ties the lowest page first).  ABI 75: before, a grow took the hottest host pages
    * and ties went by page order either way.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) unless the
    * sole open request entered the prefill quiescence barrier (begin = 2); 2 (refused,
    * nothing moved, and never otherwise for this load) where it maps no expert whose residency moves (every expert
@@ -1712,10 +1712,10 @@ typedef struct flyx_backend_api {
    * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
    * (the planner then prices the fetch at the link's rate). */
   int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
-  /* ABI 76: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
+  /* ABI 75: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
   int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
-  /* ABI 76: optional.  on 1: the device memory set_expert_residency's shrinks free from now on is kept, for the
+  /* ABI 75: optional.  on 1: the device memory set_expert_residency's shrinks free from now on is kept, for the
    * buffers of a temporary plan (flyx_program::temporary) lowered next, which take it before any other device memory
    * (what they leave is freed once they are made), and a temporary plan's plan_free keeps its buffers' memory for the
    * grow that follows, which takes it before any other.  on 0: what is still kept is freed, and pages move as before.

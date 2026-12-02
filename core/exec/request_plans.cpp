@@ -176,7 +176,7 @@ std::string layout_text(int experts, const plan::PlanPoint& p) {
   return s;
 }
 
-// A prefill loan's moves with the backend keeping the device memory they free (keep_lent_pages, ABI 76): the lend's
+// A prefill loan's moves with the backend keeping the device memory they free (keep_lent_pages, ABI 75): the lend's
 // for its workspace, the workspace's for the return, all of it freed at the scope's end.  A loan then frees and takes
 // back no device memory, which Windows placed partly in host memory when taken again (weight-offload.md, "Prefill
 // loans").

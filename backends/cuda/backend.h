@@ -694,7 +694,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
 // Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
 void prefill_vmm_reclaim(flyx_bmodel* m);
 
-// keep_lent_pages (ABI 76): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
+// keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
 // its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
 // loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
 // and cudaMemGetInfo's alike, unchanged 5 s later), and placed the 8 MiB pieces of a workspace taken again past it in

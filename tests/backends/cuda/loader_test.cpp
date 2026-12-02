@@ -784,7 +784,7 @@ void mapped_plane_alignment() {
     api->close(m);
   }
 
-  {  // keep_lent_pages (ABI 76), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
+  {  // keep_lent_pages (ABI 75), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
      // temporary plan's buffers map them and ask the device for no room, the rest is freed; its plan_free keeps them
      // again and the return's grow takes them back, asking room only for the pages the buffers did not hold.  Without
      // it the lend frees its pages and the buffers take new memory, which Windows placed partly in host memory
