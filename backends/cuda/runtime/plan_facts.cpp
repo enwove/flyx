@@ -85,16 +85,24 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
-      // A mode the load takes: a prior where the online take chooses it (set_mode seeds), else it must be the load's.
       if (plan->hybrid_mode > 0) {
-        if (!pool || !(pool->modes() & (1 << std::clamp(plan->hybrid_mode, 1, 2))))
+        if (plan->hybrid_mode != 1 && plan->hybrid_mode != 2)
+          return fail("plan_apply: hybrid_mode must be 0, 1, or 2");
+        if (!pool || !(pool->modes() & (1 << plan->hybrid_mode)))
           return fail("plan_apply: this load does not hand visits in that hybrid mode (another needs another load)");
-        for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
       }
-      const bool ok = !pool                ? false
-                      : plan->hybrid_restart ? pool->restart(plan->hybrid_start, plan->hybrid_cap)
-                      : plan->hybrid_start < 0 || pool->seed(plan->hybrid_start);
-      if (!ok) return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      const bool needs_tuned = plan->hybrid_restart || plan->hybrid_start >= 0;
+      if (!pool || (needs_tuned && !pool->tuned()))
+        return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      if (plan->hybrid_restart) {
+        if (!pool->restart(plan->hybrid_start, plan->hybrid_cap, plan->hybrid_mode > 0 ? plan->hybrid_mode : 0))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      } else {
+        if (plan->hybrid_mode > 0)
+          for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
+        if (plan->hybrid_start >= 0 && !pool->seed(plan->hybrid_start))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      }
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
     }
     out->epoch = m->plan_epoch.load(std::memory_order_relaxed);

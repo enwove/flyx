@@ -531,9 +531,31 @@ void hybrid_restart_case() {
     const uint64_t r0 = pool.revision(1);
     ok &= pool.seed(64) && shares[3] == 64 && pool.revision(1) != r0;
   }
+  // Dual-mode live restart: restart(..., mode) overrides a previously settled mode_decided_ and rejects invalid modes.
+  {
+    HybridPool pool(1, cpu_gate_up_isa());
+    std::vector<uint8_t> shares(kHybridSlots, 0);
+    pool.tune(shares.data(), 128, 160, true, false, false, true);
+    ok &= pool.modes() == ((1 << 1) | (1 << 2)) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
+    ok &= !pool.restart(64, 100, 3) && !pool.restart(64, 100, -1);
+    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
+    // Drive observations until a mode trial starts or settles; restart(..., 1) must still switch back to gate|up.
+    for (int i = 0; i < 400; ++i) {
+      const uint64_t rev = pool.revision(1);
+      const bool whole = HybridPool::down_arm(rev);
+      pool.completed(1, 1, whole ? 9000000LL : 11000000LL, rev);
+    }
+    ok &= pool.restart(64, 100, 1) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
+    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
+    // Single-mode pool rejects the unsupported mode on restart.
+    HybridPool single(1, cpu_gate_up_isa());
+    single.tune(shares.data(), 128, 160, false, false, false, false);
+    ok &= single.modes() == (1 << 1) && !single.restart(64, 100, 2) && single.restart(64, 100, 1);
+  }
   check(ok, "hybrid restart and seed: a restart starts at the share asked within the load's ceiling, its arm's "
-            "revision moves, a per-token controller at zero runs plain rounds; a seed sets only unmeasured slots, at "
-            "least the probe step; neither without an online take");
+            "revision moves, a per-token controller at zero runs plain rounds, dual-mode restart switches mode priors "
+            "past settlement, and invalid modes are refused; a seed sets only unmeasured slots, at least the probe "
+            "step; neither without an online take");
 }
 
 // K5's two modes, chosen by the take with the share (HybridTuner::set_modes), each run started by a prior in the worse

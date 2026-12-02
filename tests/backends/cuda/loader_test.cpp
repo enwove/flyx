@@ -2637,6 +2637,22 @@ void plan_facts_static_key_and_cache() {
   require(cpu_static_threads(8000) == 1 || k_quota != k_before,
           "expert_path_machine_key tracks static cpu_quota_milli");
 }
+
+void plan_apply_validation() {
+  flyx_bmodel m;
+  flyx_cold_state st{};
+  flyx_cold_plan bad_mode{};
+  bad_mode.epoch = 7;
+  bad_mode.hybrid_mode = 3;
+  require(plan_apply(&m, &bad_mode, &st) != 0 && m.plan_epoch.load() == 0,
+          "plan_apply rejects out-of-range hybrid_mode without mutating epoch");
+  flyx_cold_plan no_pool{};
+  no_pool.epoch = 9;
+  no_pool.hybrid_mode = 1;
+  no_pool.hybrid_restart = 1;
+  require(plan_apply(&m, &no_pool, &st) != 0 && m.plan_epoch.load() == 0,
+          "plan_apply rejects restart when no hybrid pool is present");
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2712,6 +2728,7 @@ int main(int argc, char** argv) {
     held_labels();
     env_aliases();
     plan_facts_static_key_and_cache();
+    plan_apply_validation();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
