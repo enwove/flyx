@@ -352,6 +352,11 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       continue;
     plan.placement_blocks.push_back(i);
     plan.placement_weights.emplace_back(f.gate_up, f.down);
+    int visits = 0;
+    for (int j = i; j < d.n_blocks; ++j)
+      visits += d.blocks[j].kind == FLYX_BLOCK_MOE && !d.blocks[j].moe.separate_gate_up &&
+                d.blocks[j].moe.gate_up == f.gate_up && d.blocks[j].moe.down == f.down;
+    plan.placement_visits.push_back(visits);
     const size_t n = f.n_experts;
     const size_t place_bytes = n * (sizeof(int) + sizeof(uint32_t));
     plan.workspace_bytes = size_add(plan.workspace_bytes, place_bytes);
