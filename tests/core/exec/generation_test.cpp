@@ -5,11 +5,14 @@
 // 3. Session::tokenize() must not match an empty history_text_ against every subsequent prompt.
 // 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/exec/engine.h"
@@ -423,6 +426,34 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
   check(engine.generations() == 0, "none under way after");
   check(costs_of(engine.round_costs()) == shared && costs_of(engine.lookup_costs()) == lookup_shared,
         "two generations at once: no round's cost learned");
+}
+
+// FLYX_PLAN=live's plan between requests runs only while its generation is the engine's only one, and a generation
+// that begins on another thread meanwhile waits for it (Engine::while_sole_generation; review of PR 140: the check and
+// the apply were apart, a race for C API callers on several threads).
+void test_while_sole_generation() {
+  Engine e;
+  bool ran = false;
+  check(!e.while_sole_generation([&] { ran = true; }) && !ran, "no generation under way: nothing runs");
+  e.generation_began();
+  std::thread other;
+  std::atomic<bool> began{false};
+  const bool sole = e.while_sole_generation([&] {
+    ran = true;
+    other = std::thread([&] {
+      e.generation_began();
+      began = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(!began.load() && e.generations() == 1, "a generation beginning meanwhile waits for the live plan");
+  });
+  other.join();
+  check(sole && ran && began.load() && e.generations() == 2, "the sole generation's plan ran, then the other began");
+  ran = false;
+  check(!e.while_sole_generation([&] { ran = true; }) && !ran, "two generations under way: nothing runs");
+  e.generation_ended();
+  e.generation_ended();
+  check(e.generations() == 0, "none under way after");
 }
 
 // A request naming no limit (max_new_tokens 0): the engine's default (EngineOptions::max_new_tokens, serve's
@@ -1097,6 +1128,7 @@ int main(int argc, char** argv) {
   test_unaligned_prompt_end_replay(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_first_long_pass();
+  test_while_sole_generation();
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
   return flyx::test::finish("generation_test");

@@ -86,7 +86,10 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     if (d < rot_dim) {
       const int i = d < half ? d : d - half;
       const float c = cs[i], s = cs[half + i];
-      out = d < half ? nv * c - sh[d + half] * s : nv * c + sh[d - half] * s;
+      // The roundings spelled out, one form on every architecture: left to contraction, nvcc fuses x c - y s as
+      // fma(x, c, -(y s)) for sm_100/120 and as fma(-y, s, x c) for sm_80/89/90, so a kernel that rotates the same
+      // heads takes these roundings for a row's q and K bit for bit.
+      out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
     }
     if (is_q) {
       q_out[(size_t(r) * nh + head) * hd + d] = out;

@@ -192,7 +192,7 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
   for (int slot : ws.cold) {
     const int row = slot / K;
     if (row != last_row) {
-      if (f.cold_gu->quant_dot)
+      if (f.cold_gu->uses_quant())
         f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
       else
         f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
@@ -209,7 +209,7 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
   const ColdMatrix::Groups group{ws.ids, ws.cold.data(), starts.data(), groups, K};
   auto prepare_down = [&](int slot) {
     float* x = ws.act.data() + size_t(slot) * I;
-    if (f.cold_down->quant_dot)
+    if (f.cold_down->uses_quant())
       f.cold_down->quantize(x, ws.down_q8.data() + size_t(slot) * (I / 32));
     else
       f.cold_down->prepare(x, vec);

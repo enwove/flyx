@@ -237,6 +237,11 @@ struct BackendOptions {
   // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
   // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
   bool expert_cpu_gpu_order = false;
+  // Under expert_cpu_order=gpu with the bank archive kept, compute cold NVFP4 and Q8_0 experts directly from the bank
+  // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0, which
+  // keeps the copy (for comparison).  On by default: the same bits, no slower anywhere measured, and the cold experts
+  // held once (a pageable copy Windows paged out after the load, the first request then decoding at half speed).
+  bool expert_cpu_planes = true;
   // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
   // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
   bool expert_split_strict = false;
@@ -269,7 +274,8 @@ struct BackendOptions {
   int expert_hybrid_mode = 0;
   // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
   // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
-  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path); the option's
+  // exact is 1 or 2 once parsed (parse_options: the GPU's bits under the rounds the options name).  Under auto,
   // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
   // between loads (auto, 0 or a folder).
   int expert_path = 0;
@@ -460,6 +466,10 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
+  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
+  // (wide=auto)
+  bool fp4 = false;
   bool dspark = false;
 };
 
@@ -905,6 +915,11 @@ struct flyx_bmodel : ModelAllocations {
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
+  // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
+  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
+  // a success for the process).
+  bool host_copy_tried = false;
+  double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -1063,7 +1078,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 4096;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
 // A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
 // at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
@@ -1073,7 +1088,10 @@ constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
 // prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
 // 5070 Ti, PCIe 4.0 x16 and 5.0 x8; report: layer-major/report.md): a sub-pass costs ~50 ms of launches beside a pass
 // and a cold read 170-340 ms, so 2 to 4 a pass were within a few percent of each other on both links, 3 the best on
-// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.
+// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.  One GPU measured,
+// so auto stays opt-in (prefill_layer_major=0 by default) and a fixed prefill_layer_major=N names the sub-pass rows on
+// another; a GPU that measures otherwise needs a rule from the sub-pass's launch cost and the link's cold reads, not a
+// second constant.
 constexpr int kLayerMajorAutoSubs = 3;
 
 
@@ -1879,6 +1897,11 @@ int layer_major_sub_rows(const flyx_bmodel* m);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
+// (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
+// architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
+// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);

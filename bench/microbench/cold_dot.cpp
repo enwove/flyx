@@ -44,6 +44,8 @@ int cold_dot_bench(int argc, char** argv) {
     bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
     bool gpu = false;   // expert_cpu_order=gpu: the GPU's 8-bit groups and the q8 rounds' order (cold_gpu_q8_kernel)
+    bool planes = false;
+    bool vnni = true;
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
@@ -55,7 +57,16 @@ int cold_dot_bench(int argc, char** argv) {
                         {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_scalar", true, CpuIsa::scalar},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_gpu", false, CpuIsa::avx512, true},
                         {FLYX_DT_GGML_Q8_0, "Q8_0_gpu", false, CpuIsa::avx512, true},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_scalar", false, CpuIsa::scalar, true}};
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_avx2", false, CpuIsa::avx2, true},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_gpu_avx2", false, CpuIsa::avx2, true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_scalar", false, CpuIsa::scalar, true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_plane", false, CpuIsa::avx512, true, true, true},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_gpu_plane", false, CpuIsa::avx512, true, true, true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_plane_avx2", false, CpuIsa::avx2, true, true, true},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_plane_avx2_novnni", false, CpuIsa::avx2, true, true, false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_gpu_plane_avx2", false, CpuIsa::avx2, true, true, true},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_gpu_plane_avx2_novnni", false, CpuIsa::avx2, true, true, false},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_gpu_plane_scalar", false, CpuIsa::scalar, true, true, true}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -84,6 +95,44 @@ int cold_dot_bench(int argc, char** argv) {
     const size_t stride = size_t(cols / flyx_block_values(type.dtype)) * block;
     const size_t expert = size_t(rows) * stride;
     const size_t banks = std::max<size_t>(1, (256u << 20) / expert);
+    if (type.planes) {
+      const bool nv = type.dtype == FLYX_DT_GGML_NVFP4;
+      const size_t p_stride = nv ? size_t(cols) / 2 : size_t(cols);
+      const size_t s_stride = size_t(cols) / 16;
+      const size_t p_expert = size_t(rows) * p_stride, s_expert = size_t(rows) * s_stride;
+      std::vector<uint8_t> payload(banks * p_expert), scales(banks * s_expert);
+      for (size_t j = 0; j < p_expert; ++j) payload[j] = uint8_t(rng());
+      if (nv) {
+        std::fill_n(scales.data(), s_expert, uint8_t(0x38));
+      } else {
+        for (size_t j = 0; j < s_expert; j += 2) {
+          scales[j] = uint8_t(rng());
+          scales[j + 1] = 0x30;
+        }
+      }
+      for (size_t n = 1; n < banks; ++n) {
+        std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
+        std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);
+      }
+      PlaneExpertKernel pshared = nullptr;
+      const auto pdot = cold_gpu_q8_plane_kernel(type.dtype, cols, type.isa, &pshared, type.vnni);
+      if (!pdot || !pshared) continue;
+      ActRows x{ids, count, 1, cols, type.dtype, input.data(), q.data(), 1.f, nullptr, nullptr};
+      auto pass = [&](size_t bank) {
+        const auto* p = payload.data() + bank * p_expert;
+        const auto* s = scales.data() + bank * s_expert;
+        pool.run(rows, [&](size_t first, size_t last) {
+          pshared(p, p_stride, s, s_stride, int(first), int(last), x, output.data() + first, rows);
+        });
+      };
+      pass(0);
+      const auto start = std::chrono::steady_clock::now();
+      for (size_t i = 0; i < banks; ++i) pass(i);
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      std::printf("%s,%d,%d,%d,%d,%.3f,%.9g\n", type.name, threads, count, cols, rows,
+                  (payload.size() + scales.size()) / sec / 1e9, double(output.back()));
+      continue;
+    }
     std::vector<uint8_t> weights(banks * expert);
     // Rotate a deterministic bank through a footprint larger than the test machine's last-level cache.
     for (size_t j = 0; j < expert; ++j) weights[j] = uint8_t(rng());
@@ -95,8 +144,8 @@ int cold_dot_bench(int argc, char** argv) {
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
     ExpertKernel shared = nullptr;
-    const auto qdot = type.gpu    ? cold_gpu_q8_kernel(type.dtype, cols, type.isa, &shared)
-                      : type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared)
+    const auto qdot = type.gpu    ? cold_gpu_q8_kernel(type.dtype, cols, type.isa, &shared, type.vnni)
+                      : type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared, type.vnni)
                                   : cold_q8_kernel(type.dtype, type.isa, &shared);
     if ((type.ggml || type.gpu) && !qdot) continue;
     const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);

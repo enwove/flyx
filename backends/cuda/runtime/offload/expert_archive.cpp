@@ -2,6 +2,8 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/backend.h"
 
+#include "ops/dtype/ref.h"
+
 namespace flyx::cuda {
 void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* so) {
   for (size_t k = 0; k < blocks; ++k, in += 36) {
@@ -16,7 +18,7 @@ void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* s
   }
 }
 
-void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned, size_t most) {
+void ColdMatrix::pack_banks(const flyx_weight& w, const ExpertLayout& layout, size_t all, uint8_t* pinned, size_t most) {
   const size_t cold = all - first;
   bank = ExpertBankLayout::from(layout, all, cold, most);
   const size_t total_bytes = bank.archive_bytes(cold);
@@ -24,11 +26,18 @@ void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pin
   archive_size_ = total_bytes;
   if (!pinned) archive.resize(total_bytes);
   uint8_t* base = archive_data();
+  const uint8_t* raw_base =
+      data.empty() ? static_cast<const uint8_t*>(w.t->data) + size_t(first) * size_t(rows) * stride : data.data();
+  size_t s2_count = 0;
+  if (scales.empty() && w.scale2) {
+    s2_count = 1;
+    for (int i = 0; i < w.scale2->ndim; ++i) s2_count = size_mul(s2_count, size_t(w.scale2->shape[i]));
+  }
   size_t offset = 0;
   for (size_t e = 0; e < cold; e += bank.count) {
     const size_t n = std::min(bank.count, cold - e);
     uint8_t* dst = base + offset;
-    const uint8_t* src = data.data() + e * size_t(rows) * stride;
+    const uint8_t* src = raw_base + e * size_t(rows) * stride;
     auto* scale = dst + bank.scale_offset(n);
     if (nvfp4)
       pack_expert_nvfp4(src, n * size_t(rows) * (cols / 64), dst, scale);
@@ -39,10 +48,13 @@ void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pin
       std::memcpy(dst, src, n * bank.payload);
     if (bank.gains) {
       auto* g = reinterpret_cast<float*>(dst + bank.gain_offset(n));
-      if (scales.empty())
-        std::fill_n(g, n, 1.f);
-      else
+      if (!scales.empty()) {
         std::copy_n(scales.data() + e, n, g);
+      } else if (w.scale2) {
+        for (size_t i = 0; i < n; ++i) g[i] = float(ops::load(w.scale2, s2_count == 1 ? 0 : size_t(first) + e + i));
+      } else {
+        std::fill_n(g, n, 1.f);
+      }
     }
     offset += bank.bytes(n);
   }
@@ -72,6 +84,7 @@ void ColdMatrix::exchange(int hot_slot, int cold_slot, int total, uint8_t* bounc
   plane(resident.payload, bank.payload, 0, 0);
   plane(resident.scale, bank.scale, bank.scale_offset(n), bank.scale_offset(1));
   plane(resident.gains, bank.gains, bank.gain_offset(n), bank.gain_offset(1));
+  if (data.empty()) return;
   auto* raw = data.data() + size_t(cold) * rows * stride;
   auto* scale = bounce + bank.scale_offset(1);
   if (q8 || a16h) {

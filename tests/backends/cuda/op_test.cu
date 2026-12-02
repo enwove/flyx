@@ -67,13 +67,15 @@ int main(int argc, char** argv) {
     std::printf("no CUDA device\n");
     return 2;
   }
-  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
+  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
+     // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
+     // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
     const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
                        filtered_test != test_inkling2_loop_ctrl;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !small);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small);
+    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
     TL.scratch = &sc;
   }
   // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
@@ -133,6 +135,9 @@ int main(int argc, char** argv) {
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
   // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
   for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
+  // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
+  test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
+  test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows

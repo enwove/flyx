@@ -9,6 +9,8 @@
 #include <immintrin.h>
 #ifdef _MSC_VER
 #include <intrin.h>
+#else
+#include <cpuid.h>
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FLYX_AVX512 __declspec(noinline)
@@ -154,6 +156,23 @@ bool has_vnni() {
   return (r[2] & (1 << 11)) != 0;
 #else
   return has_avx512() && __builtin_cpu_supports("avx512vnni");
+#endif
+}
+
+bool has_avx_vnni() {
+  if (!has_avx2()) return false;
+#if defined(_MSC_VER)
+  int r[4];
+  __cpuidex(r, 7, 0);
+  if (r[0] < 1) return false;
+  __cpuidex(r, 7, 1);
+  return (r[0] & (1 << 4)) != 0;
+#else
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  __cpuid_count(7, 0, a, b, c, d);
+  if (a < 1) return false;
+  __cpuid_count(7, 1, a, b, c, d);
+  return (a & (1u << 4)) != 0;
 #endif
 }
 
@@ -591,6 +610,7 @@ const ColdCpu& cold_cpu() {
     ColdCpu c;
 #ifdef FLYX_AVX2
     c.avx2 = has_avx2();
+    c.avx_vnni = has_avx_vnni();
     c.avx512 = has_avx512();
     c.vnni = has_vnni();
 #endif
