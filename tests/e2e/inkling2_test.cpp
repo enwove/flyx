@@ -3228,6 +3228,8 @@ int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int
     cb = g_loan_mock.on_prefill;
   }
   if (cb) cb(n, is_loan, call_idx);
+  // Model the fixed work per pass so timing jitter in the reference backend cannot price out the fixture's loans.
+  if (n >= 256) os::sleep_us(60000);
   return g_loan_mock.cpu->prefill(plan, seq, tokens, n, gen);
 }
 
