@@ -156,7 +156,7 @@ void RoundChooser::best_lookup_candidate(int max_lookup, int* out_pref, double* 
     for (int k = std::max(narrow, 0); k <= max_lookup; ++k) {
       if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) continue;
       const double r = lookup_rate(size_t(k));
-      if (r > lookup_rate(size_t(pref))) {
+      if (r > best_rate) {
         pref = k;
         best_rate = r;
       }

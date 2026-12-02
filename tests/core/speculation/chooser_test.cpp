@@ -1314,6 +1314,34 @@ int main() {
       check(!after_rest.lookup && c.in_flight_limit() == 2,
             "cost-aware lookup rests when realized (accepted+1)/cost < plain rate even if accepted >= kLookupWorth");
     }
+
+    // Case 4 (M7): Once wide lookup is ready after two full w=15 rounds, wide lookup is compared against the narrow
+    // winner's running linear best_rate (~14.95 tok/ms), NOT a fresh geometric rate (~15.43 tok/ms). With w=15 at
+    // 1.0 ms and w=31 at 1.96 ms, wide rate (~15.15 tok/ms) lies strictly between 14.95 and 15.43 and must be chosen.
+    {
+      const std::vector<int> wide_w = {3, 7, 15, 31, 63};
+      const std::vector<double> wide_ms = {0.9, 0.95, 1.0, 1.96, 4.5};
+      const std::vector<int32_t> long_p = range(1000, 140);
+      std::vector<int32_t> seq = long_p;
+      append(&seq, range(5000, 10));
+      append(&seq, long_p, 0, 8);
+      RoundChooser c;
+      c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &wide_w, nullptr, &wide_ms);
+      c.begin(true);
+      const RoundChoice r0 = c.next(seq, 0);
+      check(r0.lookup && r0.width == 15, "M7 setup: round 0 probes w=15");
+      append(&seq, long_p, 8, 16);
+      c.result(r0, true, 15, seq, 0, true);
+      const RoundChoice r1 = c.next(seq, 0);
+      check(r1.lookup && r1.width == 15, "M7 setup: round 1 stays on narrow w=15 before kWideNeed=2");
+      append(&seq, long_p, 24, 16);
+      c.result(r1, true, 15, seq, 0, true);
+      const RoundChoice r2 = c.next(seq, 0);
+      check(r2.lookup && r2.width == 31,
+            "M7: wide lookup w=31 (~15.15 tok/ms) beats narrow linear best_rate (~14.95) and beats slower w=63 "
+            "(got lookup=" +
+                std::to_string(int(r2.lookup)) + ", w=" + std::to_string(r2.width) + ")");
+    }
   }
 
   return flyx::test::finish("chooser_test");
