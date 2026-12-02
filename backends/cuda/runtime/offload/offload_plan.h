@@ -47,8 +47,9 @@ struct OffloadPlan {
   std::vector<int> hot; // resident slots of each physical expert projection
   std::vector<size_t> layer_max_stride;  // widest expert plane stride (bytes/expert) of each projection's MoE layer
   std::vector<ExpertGroup> groups;  // the mapped path's, split by mapped_cold_split
-  std::vector<int> placement_blocks;
+  std::vector<int> placement_blocks;  // a placed layer's first MoE block (a program can visit its weights again)
   std::vector<std::pair<int, int>> placement_weights;  // placement_blocks' gate|up and down weights
+  std::vector<int> placement_visits;  // a token's visits of each: the MoE blocks on its weights
   // expert_cpu_profile (CPU path): the local decode profile's routes of each offloaded layer, by its gate|up and down
   // weights (read once, here: the plan and the placement at load take the same reading); empty where none was read.
   std::map<std::pair<int, int>, std::vector<uint64_t>> cpu_profile;

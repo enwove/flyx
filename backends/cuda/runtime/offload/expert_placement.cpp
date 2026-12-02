@@ -86,14 +86,17 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   if (shape.bank_bytes) w->staging.allocate(m, {shape.slot_bytes(0), shape.slot_bytes(1)}, shape.bounce, &w->pool);
   w->resident_ids = m->alloc<int>(shape.pairs);
   if (shape.bank_bytes && m->opt.expert_adapt) {
-    for (int i : plan.placement_blocks) {
-      auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(i)));
+    // A layer's visits a token (expert_cold_routes): every MoE block on its weights, though only its first is placed
+    // (placement_blocks), as the estimate (estimate_cold_routes) and the mapped path count them.
+    for (size_t k = 0; k < plan.placement_blocks.size(); ++k) {
+      auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(plan.placement_blocks[k])));
       auto [it, added] = w->placements.try_emplace(f->cold_gu.get(), *f);
       if (!added) {
-        ++it->second.visits;
+        it->second.visits += plan.placement_visits[k];
         continue;
       }
       auto& placement = it->second;
+      placement.visits = plan.placement_visits[k];
       const size_t n = f->n_experts;
       placement.slots = m->alloc<int>(n);
       placement.counts = m->alloc<uint32_t>(n);
