@@ -38,9 +38,9 @@
 #endif
 
 namespace flyx::cuda {
-void ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
-void ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, uint32_t generation,
-                       cudaStream_t st);
+cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
+cudaError_t ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, const uint32_t* mapped_abort,
+                              uint32_t* mapped_timed_out, uint32_t generation, uint64_t deadline_ns, cudaStream_t st);
 namespace {
 constexpr size_t kLinkBytes = size_t(64) << 20;    // pinned copies: past any cache on the way
 constexpr size_t kPlaneBytes = size_t(256) << 20;  // the CPU's reads: past a 96 MiB L3
@@ -49,6 +49,33 @@ constexpr int kHidden = 2304;                      // Inkling-2-Mini's experts' 
 // cold expert per visit in 1-row plain rounds and four cold experts per visit in 4-row verify rounds).
 constexpr size_t kVisitGuRows = 1024;
 constexpr size_t kVisitDownRows = 512;
+// Hard GPU wait deadline per visit (5 s): prevents an orphaned wait from hanging the stream if the host cannot reply.
+constexpr uint64_t kVisitWaitDeadlineNs = 5'000'000'000ull;
+
+bool is_cuda_context_fatal(cudaError_t err) {
+  switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorLaunchFailure:
+    case cudaErrorLaunchTimeout:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorAssert:
+    case cudaErrorHardwareStackError:
+    case cudaErrorECCUncorrectable:
+    case cudaErrorDeviceUninitialized:
+    case cudaErrorSystemNotReady:
+    case cudaErrorUnknown:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void throw_if_cuda_fatal(cudaError_t err, const char* where) {
+  if (is_cuda_context_fatal(err)) {
+    throw std::runtime_error(std::string(where) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+  }
+}
 
 // The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
 double measure_link() {
@@ -56,27 +83,33 @@ double measure_link() {
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr, t1 = nullptr;
   double best = 0;
-  if (cudaHostAlloc(&host, kLinkBytes, cudaHostAllocDefault) == cudaSuccess &&
-      cudaMalloc(&device, kLinkBytes) == cudaSuccess &&
-      cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreate(&t0) == cudaSuccess &&
-      cudaEventCreate(&t1) == cudaSuccess) {
+  cudaError_t fatal = cudaSuccess;
+  auto note = [&](cudaError_t e) {
+    if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
+    return e == cudaSuccess;
+  };
+  if (note(cudaHostAlloc(&host, kLinkBytes, cudaHostAllocDefault)) && note(cudaMalloc(&device, kLinkBytes)) &&
+      note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) && note(cudaEventCreate(&t0)) &&
+      note(cudaEventCreate(&t1))) {
     std::memset(host, 0x5a, kLinkBytes);
     for (int i = 0; i < 6; ++i) {
-      if (cudaEventRecord(t0, st) != cudaSuccess ||
-          cudaMemcpyAsync(device, host, kLinkBytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
-          cudaEventRecord(t1, st) != cudaSuccess || cudaEventSynchronize(t1) != cudaSuccess)
+      if (!note(cudaEventRecord(t0, st)) ||
+          !note(cudaMemcpyAsync(device, host, kLinkBytes, cudaMemcpyHostToDevice, st)) ||
+          !note(cudaEventRecord(t1, st)) || !note(cudaEventSynchronize(t1)))
         break;
       float ms = 0;
-      if (i && cudaEventElapsedTime(&ms, t0, t1) == cudaSuccess && ms > 0)
+      if (i && note(cudaEventElapsedTime(&ms, t0, t1)) && ms > 0)
         best = std::max(best, double(kLinkBytes) / (double(ms) * 1e-3) / 1e9);
     }
+    note(cudaStreamSynchronize(st));
   }
   if (t1) cudaEventDestroy(t1);
   if (t0) cudaEventDestroy(t0);
   if (st) cudaStreamDestroy(st);
   if (device) cudaFree(device);
   if (host) cudaFreeHost(host);
-  cudaGetLastError();
+  if (fatal == cudaSuccess) cudaGetLastError();
+  throw_if_cuda_fatal(fatal, "expert path link probe");
   return best;
 }
 
@@ -199,16 +232,25 @@ double measure_cpu_visit(const uint8_t* plane, ColdPool& pool, CpuIsa isa, bool 
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr, t1 = nullptr;
   std::vector<double> rates;
-  if (cudaHostAlloc(&host_words, 128, cudaHostAllocMapped) == cudaSuccess &&
-      cudaHostGetDevicePointer(&dev_words, host_words, 0) == cudaSuccess &&
-      cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreate(&t0) == cudaSuccess &&
-      cudaEventCreate(&t1) == cudaSuccess) {
+  cudaError_t fatal = cudaSuccess;
+  auto note = [&](cudaError_t e) {
+    if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
+    return e == cudaSuccess;
+  };
+  if (note(cudaHostAlloc(&host_words, 256, cudaHostAllocMapped)) &&
+      note(cudaHostGetDevicePointer(&dev_words, host_words, 0)) &&
+      note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) && note(cudaEventCreate(&t0)) &&
+      note(cudaEventCreate(&t1))) {
     auto* words = static_cast<uint32_t*>(host_words);
     auto* dwords = static_cast<uint32_t*>(dev_words);
     uint32_t* host_ticket = words;
-    uint32_t* host_pub = words + 16;  // separate cache line
+    uint32_t* host_pub = words + 16;        // separate cache line
+    uint32_t* host_abort = words + 32;      // separate cache line
+    uint32_t* host_timed_out = words + 48;  // separate cache line
     uint32_t* dev_ticket = dwords;
     uint32_t* dev_pub = dwords + 16;
+    uint32_t* dev_abort = dwords + 32;
+    uint32_t* dev_timed_out = dwords + 48;
     const int warmup = round_rows == 1 ? 4 : 2;
     const int timed = round_rows == 1 ? 32 : 12;
     const uint32_t total = uint32_t(warmup + timed);
@@ -219,6 +261,8 @@ double measure_cpu_visit(const uint8_t* plane, ColdPool& pool, CpuIsa isa, bool 
     for (int pass = 0; pass < 3; ++pass) {
       *host_ticket = 0;
       *host_pub = 0;
+      *host_abort = 0;
+      *host_timed_out = 0;
       std::atomic<bool> abort{false};
       std::thread driver([&] {
         const std::atomic_ref<uint32_t> obs(*host_ticket);
@@ -265,34 +309,56 @@ double measure_cpu_visit(const uint8_t* plane, ColdPool& pool, CpuIsa isa, bool 
         }
       });
 
+      auto cancel_wait = [&] {
+        abort.store(true, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
+      };
       bool ok = true;
       for (uint32_t g = 1; g <= total && ok; ++g) {
-        if (g == uint32_t(warmup + 1)) ok = cudaEventRecord(t0, st) == cudaSuccess;
-        if (!ok) break;
-        ddr_handoff_visit(dev_ticket, dev_pub, g, st);
+        if (g == uint32_t(warmup + 1) && !note(cudaEventRecord(t0, st))) {
+          ok = false;
+          break;
+        }
+        if (!note(ddr_handoff_visit(dev_ticket, dev_pub, dev_abort, dev_timed_out, g, kVisitWaitDeadlineNs, st))) {
+          ok = false;
+          break;
+        }
         const cudaError_t q = cudaStreamQuery(st);
-        if (q != cudaSuccess && q != cudaErrorNotReady) ok = false;
+        if (q != cudaSuccess && q != cudaErrorNotReady) {
+          note(q);
+          ok = false;
+          break;
+        }
       }
-      if (ok) ok = cudaEventRecord(t1, st) == cudaSuccess;
-      if (!ok) {
-        abort.store(true, std::memory_order_relaxed);
-        std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
+      if (ok && !note(cudaEventRecord(t1, st))) ok = false;
+      if (!ok) cancel_wait();
+      if (ok && !note(cudaEventSynchronize(t1))) {
+        ok = false;
+        cancel_wait();
       }
-      if (ok) ok = cudaEventSynchronize(t1) == cudaSuccess;
-      abort.store(true, std::memory_order_relaxed);
-      std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
+      // Establish GPU stream completion before joining/resetting mailbox words or freeing mapped memory.
+      if (!note(cudaStreamSynchronize(st))) ok = false;
+      cancel_wait();
       driver.join();
+      if (std::atomic_ref<uint32_t>(*host_timed_out).load(std::memory_order_acquire) != 0) ok = false;
       float ms = 0;
-      if (ok && cudaEventElapsedTime(&ms, t0, t1) == cudaSuccess && ms > 0)
-        rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
+      if (!ok || !note(cudaEventElapsedTime(&ms, t0, t1)) || !(ms > 0)) {
+        // Stop the entire probe on the first failed pass so no subsequent pass runs after a stream or handoff failure.
+        rates.clear();
+        break;
+      }
+      rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
     }
     if (cursor) *cursor = pos;
+    note(cudaStreamSynchronize(st));
   }
   if (t1) cudaEventDestroy(t1);
   if (t0) cudaEventDestroy(t0);
   if (st) cudaStreamDestroy(st);
   if (host_words) cudaFreeHost(host_words);
-  cudaGetLastError();
+  if (fatal == cudaSuccess) cudaGetLastError();
+  throw_if_cuda_fatal(fatal, "expert path visit probe");
   if (rates.empty()) return 0;
   std::sort(rates.begin(), rates.end());
   return rates[rates.size() / 2];
@@ -339,24 +405,41 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
   unsigned* check = nullptr;
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr, t1 = nullptr;
-  if (cudaHostAlloc(&host, kLinkBytes, cudaHostAllocMapped) == cudaSuccess &&
-      cudaHostGetDevicePointer(&mapped, host, 0) == cudaSuccess &&
-      cudaMalloc(&check, sizeof(*check)) == cudaSuccess &&
-      cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreate(&t0) == cudaSuccess &&
-      cudaEventCreate(&t1) == cudaSuccess) {
+  cudaError_t fatal = cudaSuccess;
+  auto note = [&](cudaError_t e) {
+    if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
+    return e == cudaSuccess;
+  };
+  if (note(cudaHostAlloc(&host, kLinkBytes, cudaHostAllocMapped)) && note(cudaHostGetDevicePointer(&mapped, host, 0)) &&
+      note(cudaMalloc(&check, sizeof(*check))) && note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) &&
+      note(cudaEventCreate(&t0)) && note(cudaEventCreate(&t1))) {
     std::fill_n(static_cast<unsigned*>(host), kLinkBytes / sizeof(unsigned), 1u);
     auto gpu_scan = [&](int passes) -> double {
-      if (cudaMemsetAsync(check, 0, sizeof(*check), st) != cudaSuccess || cudaEventRecord(t0, st) != cudaSuccess)
+      if (!note(cudaMemsetAsync(check, 0, sizeof(*check), st)) || !note(cudaEventRecord(t0, st))) {
+        note(cudaStreamSynchronize(st));
         return 0;
-      for (int i = 0; i < passes; ++i) ddr_mapped_read(mapped, kLinkBytes, check, sms, st);
-      if (cudaEventRecord(t1, st) != cudaSuccess || cudaEventSynchronize(t1) != cudaSuccess) return 0;
+      }
+      for (int i = 0; i < passes; ++i) {
+        if (!note(ddr_mapped_read(mapped, kLinkBytes, check, sms, st))) {
+          note(cudaStreamSynchronize(st));
+          return 0;
+        }
+      }
+      if (!note(cudaEventRecord(t1, st)) || !note(cudaEventSynchronize(t1))) {
+        note(cudaStreamSynchronize(st));
+        return 0;
+      }
       float ms = 0;
-      if (cudaEventElapsedTime(&ms, t0, t1) != cudaSuccess || !(ms > 0)) return 0;
+      unsigned sum = 0;
+      if (!note(cudaEventElapsedTime(&ms, t0, t1)) || !(ms > 0) ||
+          !note(cudaMemcpy(&sum, check, sizeof(sum), cudaMemcpyDeviceToHost)) ||
+          sum != unsigned(size_t(passes) * (kLinkBytes / sizeof(unsigned))))
+        return 0;
       return double(passes) * double(kLinkBytes) / (double(ms) * 1e-3) / 1e9;
     };
     // Solo mapped-page read rate (1 warm-up pass, best of 3 runs of 2 passes).
     if (gpu_scan(1) > 0) {
-      for (int i = 0; i < 3; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
+      for (int i = 0; i < 3 && fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
     }
 
     // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR.
@@ -368,7 +451,7 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
       std::atomic<uint64_t> bytes{0};
     };
     auto measure_pair = [&](int dtype, double* out_link, double* out_exact) {
-      if (!(*link_mapped > 0)) return;
+      if (!(*link_mapped > 0) || fatal != cudaSuccess) return;
       CpuGateUpJob job;
       job.dtype = dtype;
       job.K = kHidden;
@@ -422,13 +505,15 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
     };
     measure_pair(FLYX_DT_NVFP4, link_vec, exact_vec);
     measure_pair(FLYX_DT_GGML_NVFP4, link_q8, exact_q8);
+    note(cudaStreamSynchronize(st));
   }
   if (t1) cudaEventDestroy(t1);
   if (t0) cudaEventDestroy(t0);
   if (st) cudaStreamDestroy(st);
   if (check) cudaFree(check);
   if (host) cudaFreeHost(host);
-  cudaGetLastError();
+  if (fatal == cudaSuccess) cudaGetLastError();
+  throw_if_cuda_fatal(fatal, "expert path hybrid probe");
 }
 
 }  // namespace

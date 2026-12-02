@@ -1207,7 +1207,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
-    resolve_expert_path(*desc, &resolved, &expert_path);
+    try {
+      resolve_expert_path(*desc, &resolved, &expert_path);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "open_model: ");
+    }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -1234,7 +1238,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             free_b = total_b = 0;
           }
           flyx_load_estimate estimate{};
-          if (estimate_load(desc, opts, free_b, total_b, &estimate)) return -1;
+          if (const int rc = estimate_load(desc, opts, free_b, total_b, &estimate); rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;

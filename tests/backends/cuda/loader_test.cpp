@@ -4365,6 +4365,70 @@ void cpu_profile_estimate_parity() {
 }
 }  // namespace
 
+cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
+cudaError_t ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, const uint32_t* mapped_abort,
+                              uint32_t* mapped_timed_out, uint32_t generation, uint64_t deadline_ns, cudaStream_t st);
+
+namespace {
+void ddr_handoff_bounded_cancel() {
+  int dev = 0;
+  cudaDeviceProp prop{};
+  if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
+      !prop.canMapHostMemory || prop.multiProcessorCount <= 0) {
+    cudaGetLastError();
+    return;
+  }
+  void *host_words = nullptr, *dev_words = nullptr;
+  cudaStream_t st = nullptr;
+  require(cudaHostAlloc(&host_words, 256, cudaHostAllocMapped) == cudaSuccess, "alloc mapped mailbox");
+  require(cudaHostGetDevicePointer(&dev_words, host_words, 0) == cudaSuccess, "device ptr for mailbox");
+  require(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for mailbox");
+  auto* hw = static_cast<uint32_t*>(host_words);
+  auto* dw = static_cast<uint32_t*>(dev_words);
+
+  // 1) Deadline exit: no host reply and abort=0 -> GPU exits after 5 ms and marks timed_out=1.
+  hw[0] = hw[16] = hw[32] = hw[48] = 0;
+  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000ull, st) == cudaSuccess,
+          "ddr_handoff_visit deadline launch succeeds");
+  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit deadline synchronizes cleanly");
+  require(std::atomic_ref<uint32_t>(hw[0]).load(std::memory_order_acquire) == 1u &&
+              std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 1u,
+          "ddr_handoff_visit records ticket and sets timed_out on deadline");
+
+  // 2) Host abort exit: host sets abort=1 -> GPU exits without timing out.
+  hw[0] = hw[16] = hw[32] = hw[48] = 0;
+  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000'000ull, st) == cudaSuccess,
+          "ddr_handoff_visit abort launch succeeds");
+  (void)cudaStreamQuery(st);
+  std::atomic_ref<uint32_t>(hw[32]).store(1u, std::memory_order_release);
+  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit abort synchronizes cleanly");
+  require(std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 0u,
+          "ddr_handoff_visit host abort exits before deadline");
+
+  // 3) ddr_mapped_read launch check + checksum verification.
+  constexpr size_t kBytes = 1u << 20;
+  void *scan_host = nullptr, *scan_dev = nullptr;
+  unsigned* check = nullptr;
+  require(cudaHostAlloc(&scan_host, kBytes, cudaHostAllocMapped) == cudaSuccess &&
+              cudaHostGetDevicePointer(&scan_dev, scan_host, 0) == cudaSuccess &&
+              cudaMalloc(&check, sizeof(*check)) == cudaSuccess,
+          "alloc mapped scan buffer");
+  std::fill_n(static_cast<unsigned*>(scan_host), kBytes / sizeof(unsigned), 1u);
+  require(cudaMemsetAsync(check, 0, sizeof(*check), st) == cudaSuccess &&
+              ddr_mapped_read(scan_dev, kBytes, check, prop.multiProcessorCount, st) == cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess,
+          "ddr_mapped_read launches and synchronizes");
+  unsigned sum = 0;
+  require(cudaMemcpy(&sum, check, sizeof(sum), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              sum == unsigned(kBytes / sizeof(unsigned)),
+          "ddr_mapped_read checksum matches buffer words");
+  cudaFree(check);
+  cudaFreeHost(scan_host);
+  cudaStreamDestroy(st);
+  cudaFreeHost(host_words);
+}
+}  // namespace
+
 void test_device_room(size_t) {
   if (refuse_room) throw OutOfDeviceMemory("injected device reservation refusal");
   if (room_error) throw std::runtime_error("injected device reservation error");
@@ -4449,6 +4513,7 @@ int main(int argc, char** argv) {
     separate_gate_up_cpu_offload();
     separate_gate_up_cold_visit();
     cpu_profile_estimate_parity();
+    ddr_handoff_bounded_cancel();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

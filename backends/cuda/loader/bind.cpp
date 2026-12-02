@@ -2852,8 +2852,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
   return 0;
 } catch (const std::exception& error) {
-  g_error = error.what();
-  return -1;
+  return fail_exception(error, "");
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
