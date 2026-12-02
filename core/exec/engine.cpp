@@ -285,31 +285,30 @@ std::string cost_record_path(const std::string& dir, const std::string& key) {
 bool load_cost_record(const std::string& key, CostRecord* out) {
   const std::string dir = os::strata_profile_dir();
   if (dir.empty() || key.empty()) return false;
-  std::ifstream f(os::to_path(cost_record_path(dir, key)));
+  const auto text = interfaces::read_small_file(os::to_path(cost_record_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return false;
+  std::istringstream f(*text);
   std::string k, v;
-  if (!std::getline(f, k) || k != key || !std::getline(f, v)) return false;
+  if (!std::getline(f, k)) return false;
+  if (!k.empty() && k.back() == '\r') k.pop_back();
+  if (k != key || !std::getline(f, v)) return false;
+  if (!v.empty() && v.back() == '\r') v.pop_back();
   int pick = 0;
   CostRecord r;
   if (std::sscanf(v.c_str(), "%d %d %d %d", &pick, &r.experts, &r.rows, &r.strata_from) != 4 || r.strata_from < 0)
     return false;
   r.pick = pick != 0;
+  if (r.pick && (r.experts < 0 || r.rows <= 0)) return false;
   *out = r;
   return true;
 }
 void store_cost_record(const std::string& key, const CostRecord& r) {
   const std::string dir = os::strata_profile_dir();
   if (dir.empty() || key.empty() || r.strata_from < 0) return;
-  std::error_code ec;
-  std::filesystem::create_directories(os::to_path(dir), ec);
-  const std::string path = cost_record_path(dir, key), tmp = path + ".tmp";
-  {
-    std::ofstream f(os::to_path(tmp), std::ios::trunc);
-    if (!f) return;
-    f << key << '\n' << (r.pick ? 1 : 0) << ' ' << r.experts << ' ' << r.rows << ' ' << r.strata_from << '\n';
-    if (!f) return;
-  }
-  std::filesystem::rename(os::to_path(tmp), os::to_path(path), ec);
-  if (ec) std::filesystem::remove(os::to_path(tmp), ec);
+  if (r.pick && (r.experts < 0 || r.rows <= 0)) return;
+  std::ostringstream out;
+  out << key << '\n' << (r.pick ? 1 : 0) << ' ' << r.experts << ' ' << r.rows << ' ' << r.strata_from << '\n';
+  interfaces::write_file_atomic(os::to_path(cost_record_path(dir, key)), out.str());
 }
 
 constexpr int kPassComputeSamples = 2;
