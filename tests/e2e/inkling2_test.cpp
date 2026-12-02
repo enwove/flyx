@@ -1943,11 +1943,13 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     for (int k = 0; k < 9; ++k) more = more && wide[k] + 1e-9 >= routes[k] && wide[k] <= wide[0] + 1e-9;
     check(more, "expert_cold_routes, 256 rows: at least a token's at every split, none at all 8 (" +
                     std::to_string(wide[0]) + " at none)");
-    // ABI 71: the link's measured copy rate, once a process (a second ask the same number): 1 to 1,000 GB/s.
+    // ABI 71: the link's measured copy rate, once a load (a second ask the same number): 1 to 1,000 GB/s. Asked before
+    // the check, whose message an argument evaluated first (GCC's order) would otherwise build from a zero rate.
     double rate = 0, again = 0;
-    check(api->host_copy_rate && api->host_copy_rate(e->bmodel(), &rate) == 0 && rate > 1e6 && rate < 1e9 &&
-              api->host_copy_rate(e->bmodel(), &again) == 0 && again == rate,
-          "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s");
+    const bool measured = api->host_copy_rate && api->host_copy_rate(e->bmodel(), &rate) == 0 &&
+                          api->host_copy_rate(e->bmodel(), &again) == 0;
+    check(measured && rate > 1e6 && rate < 1e9 && again == rate,
+          "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s, again " + std::to_string(again / 1e6));
   }
   {  // The shared prefill buffers resize at their own addresses (VMM): a wider plan widens them, and once it is gone a
      // narrower plan's lowering gives the device its memory back (a new narrower slab beside an old one a session's

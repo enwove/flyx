@@ -3780,6 +3780,7 @@ void cold_planes_drop_copy() {
     const uint64_t tight_room = uint64_t(double(planes_host) / kCpuPathHostShare) + 1024;
     require(cpu_path_fits_host(planes_host, tight_room) && !cpu_path_fits_host(copy_host, tight_room),
             "expert_path=auto host guard counts only remaining bytes under expert_cpu_planes=1");
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_path_cache=0", true, true);  // the default reads the planes
     run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, false, true);
     run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", false, true);
     run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false,

@@ -2824,28 +2824,28 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0 || bo.expert_direct) return 0;  // the CPU path only
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
   if (plan.direct || plan.cpu_profile.empty()) return 0;
-  // Each placed layer (its gate|up and down weights) with the routes its profile gives every expert, its MoE visits
-  // a token (a program can visit one layer's weights twice) and its routes a visit.
+  // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
+  // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
+  // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count
+  // (OffloadRuntime::expert_cold_routes).  A layer the split leaves wholly resident or wholly cold is not placed, so
+  // not counted there or here.
   struct Layer {
     int visits = 0, top_k = 0;
+    const std::vector<uint64_t>* routes = nullptr;
   };
-  std::map<std::pair<int, int>, Layer> layers;
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (b.kind != FLYX_BLOCK_MOE) continue;
-    const auto key = std::make_pair(b.moe.separate_gate_up ? b.moe.gate : b.moe.gate_up, b.moe.down);
-    if (!plan.cpu_profile.count(key)) continue;
-    Layer& l = layers[key];
-    ++l.visits;
-    l.top_k = b.moe.top_k;
-  }
+  std::vector<Layer> layers;
   int most = 0;
-  for (const auto& [key, routes] : plan.cpu_profile) most = std::max(most, int(routes.size()));
+  for (size_t k = 0; k < plan.placement_weights.size(); ++k) {
+    const auto it = plan.cpu_profile.find(plan.placement_weights[k]);
+    if (it == plan.cpu_profile.end()) continue;
+    layers.push_back({plan.placement_visits[k], desc->blocks[plan.placement_blocks[k]].moe.top_k, &it->second});
+    most = std::max(most, int(it->second.size()));
+  }
   if (!most || layers.empty()) return 0;
   const int n = std::min(n_out, most + 1);
   std::fill(out, out + n, 0.0);
-  for (const auto& [key, l] : layers) {
-    const std::vector<double> tail = route_tail(plan.cpu_profile.at(key), l.top_k, rows);
+  for (const Layer& l : layers) {
+    const std::vector<double> tail = route_tail(*l.routes, l.top_k, rows);
     const int e = int(tail.size()) - 1;
     for (int experts = 0; experts < n; ++experts) out[experts] += double(l.visits) * tail[size_t(std::min(experts, e))];
   }
