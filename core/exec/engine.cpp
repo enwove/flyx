@@ -622,9 +622,17 @@ bool Engine::layer_major_passes(std::string* err) {
   }
   api_->plan_free(plans_.prefill);
   plans_.prefill = wide;
-  if (opt_.verbose && rows > prefill_chunk_)
+  const bool widened = rows > prefill_chunk_;
+  if (opt_.verbose && widened)
     log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
   prefill_chunk_ = rows;
+  if (widened) {
+    unmerged_chunk_ = 0;
+    layer_major_widened_ = true;
+    workspace_at_.clear();
+    if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
+      workspace_at_[prefill_chunk_] = mi.workspace;
+  }
   return true;
 }
 
@@ -632,6 +640,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
   unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size, its workspace measured anew
+  layer_major_widened_ = false;
   workspace_at_.clear();
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
@@ -1327,6 +1336,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  layer_major_widened_ = false;
   workspace_at_.clear();
   whole_session_at_.clear();
   active_draft_weights_.clear();
@@ -4727,9 +4737,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
   }
+  if (!layer_major_passes(err)) return false;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
                       session_limit);
-  if (!layer_major_passes(err)) return false;
   {
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
     pass_compute_from_cache_ = false;
@@ -4913,7 +4923,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
   dyn_.host_pageable_at_load = host_pageable_budget_;
-  dyn_.widths = opt_.prefill_chunk <= 0 && budget_.workspace.bytes() > 0;
+  dyn_.widths = opt_.prefill_chunk <= 0 && !layer_major_widened_ && budget_.workspace.bytes() > 0;
   if (!workspace_at_.count(prefill_chunk_)) workspace_at_[prefill_chunk_] = held.workspace;
   plan_refresh_routes();
   std::string seed_err;
