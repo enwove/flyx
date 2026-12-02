@@ -3666,18 +3666,23 @@ void mapped_offload_abi_metrics() {
     return mi;
   };
 
-  // 2) Unmeasured (expert_profile=0): mapped_cold_host_share == -1.0, read rate and resident visit time > 0.
+  // 2) Unmeasured (expert_profile=0): mapped_cold_host_share == -1.0, mapped_cold_bytes_per_token == -1.0,
+  //    read rate and resident visit/token time > 0.
   {
     const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=0");
     require(mi.mapped_read_bytes_per_ms > 0.0,
             "mapped_offload_abi_metrics: measure_reads() reports positive mapped_read_bytes_per_ms");
     require(mi.mapped_resident_visit_ms > 0.0,
             "mapped_offload_abi_metrics: measure_reads() reports positive mapped_resident_visit_ms");
+    require(mi.mapped_resident_ms_per_token >= mi.mapped_resident_visit_ms,
+            "mapped_offload_abi_metrics: mapped_resident_ms_per_token sums matching-shape visits");
     require(mi.mapped_cold_host_share == -1.0,
             "mapped_offload_abi_metrics: unmeasured mapped_cold_host_share returns -1.0 sentinel");
+    require(mi.mapped_cold_bytes_per_token == -1.0,
+            "mapped_offload_abi_metrics: unmeasured mapped_cold_bytes_per_token returns -1.0 sentinel");
   }
 
-  // 3) True measured zero cold share: hot half has score 1000, cold half has score 0 -> mapped_cold_host_share == 0.0.
+  // 3) True measured zero cold share: hot half has score 1000, cold half has score 0 -> share == 0.0, bytes == 0.0.
   for (int e = 0; e < E; ++e) {
     prior0[size_t(e)] = e < E / 2 ? 0 : 1000;
     prior1[size_t(e)] = e < E / 2 ? 0 : 1000;
@@ -3686,11 +3691,13 @@ void mapped_offload_abi_metrics() {
     const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
     require(mi.mapped_cold_host_share == 0.0,
             "mapped_offload_abi_metrics: all-resident scored prior reports true 0.0 (not -1.0)");
+    require(mi.mapped_cold_bytes_per_token == 0.0,
+            "mapped_offload_abi_metrics: all-resident scored prior reports true 0.0 cold bytes/token");
   }
 
   // 4) Looped (visits=2, cold share 0.25) + unlooped (visits=1, cold share 0.0):
   //    Linear weighting by visits*top_k gives (2*0.25 + 1*0.0) / (2 + 1) = 1/6 (~0.1667),
-  //    distinct from visits^2 weighting (0.20) and unweighted average (0.125).
+  //    and exact cold bytes/token equals 2 * top_k * 0.25 * expert_stride.
   for (int e = 0; e < E; ++e) {
     prior0[size_t(e)] = e < E / 2 ? 100 : 300;
     prior1[size_t(e)] = e < E / 2 ? 0 : 400;
@@ -3699,6 +3706,10 @@ void mapped_offload_abi_metrics() {
     const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
     require(std::abs(mi.mapped_cold_host_share - (1.0 / 6.0)) < 1e-4,
             "mapped_offload_abi_metrics: looped layer cold_host_share weighted linearly by visits (expected 1/6)");
+    const double expert_stride = double(gu0.size() + dn0.size()) * sizeof(uint16_t) / double(E);
+    const double want_cold_bytes = 2.0 * double(K) * 0.25 * expert_stride;
+    require(std::abs(mi.mapped_cold_bytes_per_token - want_cold_bytes) <= 1e-2 * want_cold_bytes,
+            "mapped_offload_abi_metrics: mapped_cold_bytes_per_token matches exact per-bank visits*top_k*cold*stride");
   }
   std::filesystem::remove_all(tmp_dir, ec);
 }

@@ -1317,12 +1317,21 @@ typedef struct {
    * millisecond (0 when unmeasured or no mapped experts). */
   double mapped_read_bytes_per_ms;
   /* ABI 75: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
-   * linearly across mapped layers by program visits and bounded below by observed decode hits (< 0 when unmeasured
-   * or no mapped experts; 0.0 means all scored/observed routes are resident). */
+   * linearly across all target MoE layers (attached mapped layers and unattached fully resident layers) by routed slots
+   * per token and bounded below by observed decode hits (< 0 when unmeasured or no mapped experts; 0.0 means all
+   * scored/observed routes are resident). */
   double mapped_cold_host_share;
   /* ABI 75: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
    * measure_reads() (0 when unmeasured). */
   double mapped_resident_visit_ms;
+  /* ABI 75: expected cold expert bytes read per target decode token across all MoE layers (< 0 when unmeasured or no
+   * mapped experts; 0.0 means all scored/observed routes are resident). Computed per physical mapped bank using exact
+   * bank visits, top_k, and physical per-expert stride (payload + scales); unattached fully resident layers contribute
+   * 0 cold bytes. */
+  double mapped_cold_bytes_per_token;
+  /* ABI 75: measured lower bound on all-device 1-row MoE compute time per target decode token in milliseconds
+   * (0 when unmeasured), summing resident_visit_ms only across MoE visits matching the timed layer's shape/dtype. */
+  double mapped_resident_ms_per_token;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

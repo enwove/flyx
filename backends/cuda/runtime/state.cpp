@@ -1532,6 +1532,7 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
   out->mapped_cold_host_share = -1.0;
+  out->mapped_cold_bytes_per_token = -1.0;
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
   {
@@ -1557,6 +1558,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
     if (r > 0.0) out->mapped_read_bytes_per_ms = 1.0 / r;
     out->mapped_cold_host_share = me.cold_host_share();
     out->mapped_resident_visit_ms = me.resident_visit_ms();
+    out->mapped_cold_bytes_per_token = me.cold_bytes_per_token();
+    out->mapped_resident_ms_per_token = me.resident_ms_per_token();
   }
   return 0;
 }

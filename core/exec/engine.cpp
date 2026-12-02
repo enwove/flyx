@@ -5054,23 +5054,49 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             double mapped_rate = 0.0;
             double cold_host_share = -1.0;
             double resident_visit_ms = 0.0;
+            double cold_bytes_per_token = -1.0;
+            double resident_ms_per_token = 0.0;
             if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0) {
               mapped_rate = mi.mapped_read_bytes_per_ms;
               cold_host_share = mi.mapped_cold_host_share;
               resident_visit_ms = mi.mapped_resident_visit_ms;
+              cold_bytes_per_token = mi.mapped_cold_bytes_per_token;
+              resident_ms_per_token = mi.mapped_resident_ms_per_token;
             }
             if (mapped_rate <= 0.0 || cand_lay > resident_layers) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             if (mapped_rate <= 0.0) mapped_rate = dma_rate;
             const plan::JointShape shape =
                 joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
-            // When measure_reads() timed an all-device 1-row MoE visit, it gives a direct hardware floor on
-            // non-offload GPU work (plain_ms - moe_visits * resident_visit_ms). Otherwise (streamed dense layers
-            // or backends without measure_reads()), apply a documented 90% fallback heuristic safety floor so
-            // plain_ms_est stays strictly positive.
+            auto moe_routed_bytes_per_token = [&]() -> double {
+              const flyx_model_desc& td = target_m.desc();
+              double sum = 0.0;
+              for (const flyx_node& n : target_m.round_program(0, -1, false)) {
+                if (n.kind != FLYX_NODE_RUN || n.block < 0 || n.block >= td.n_blocks) continue;
+                if (td.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
+                const flyx_moe_block& f = td.blocks[n.block].moe;
+                if (f.n_experts <= 0) continue;
+                double b = 0.0;
+                const int ws[3] = {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down};
+                for (int w : ws) {
+                  if (w < 0 || w >= td.n_weights || !td.weights) continue;
+                  if (td.weights[w].t) b += double(td.weights[w].t->nbytes);
+                  if (td.weights[w].scale) b += double(td.weights[w].scale->nbytes);
+                }
+                sum += double(std::max(1, f.top_k)) * (b / double(f.n_experts));
+              }
+              return sum;
+            };
+            // When measure_reads() timed an all-device 1-row MoE visit, mapped_resident_ms_per_token gives a direct
+            // shape-matched hardware lower bound on non-offload GPU work (fallback: moe_visits * resident_visit_ms for
+            // backends reporting only per-visit time). Otherwise (streamed dense layers or backends without
+            // measure_reads()), apply a documented 90% fallback heuristic safety floor so plain_ms_est stays positive.
             constexpr double kFallbackReclaimShare = 0.9;
             const double measured_floor_ms =
-                (resident_visit_ms > 0.0 && shape.moe_visits > 0) ? double(shape.moe_visits) * resident_visit_ms : 0.0;
+                resident_ms_per_token > 0.0
+                    ? resident_ms_per_token
+                    : ((resident_visit_ms > 0.0 && shape.moe_visits > 0) ? double(shape.moe_visits) * resident_visit_ms
+                                                                         : 0.0);
             const double max_reclaim_ms =
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
@@ -5081,21 +5107,32 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
                 if (shape.experts > resident_experts)
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
-                if (cold_host_share >= 0.0 && cold_host_share <= 1.0) {
+                const bool have_measured_cold =
+                    cold_bytes_per_token >= 0.0 || (cold_host_share >= 0.0 && cold_host_share <= 1.0);
+                if (have_measured_cold) {
                   // Price actual warm-placed cold traffic from placement histograms / observed decode hits instead
-                  // of uniform routing (0.0 is a measured zero cold share; < 0 is unmeasured). When the model supplies
-                  // an expert_prior, weight the promoted slice of the sorted cold tail instead of assuming a flat tail.
+                  // of uniform routing (0.0 is a measured zero cold traffic; < 0 is unmeasured). When the model
+                  // supplies an expert_prior, weight the promoted slice of the sorted cold tail instead of a flat tail.
                   if (const auto prior_frac = plan::prior_cold_reclaim_fraction(
                           target_m.desc(), target_m.round_program(0, -1, false), resident_experts, cand_exp)) {
                     exp_cold_frac = *prior_frac;
                   }
-                  const double cold_total_bytes = double(shape.moe_visits) * cold_host_share * double(shape.topk) *
-                                                  double(shape.expert_bytes);
+                  double cold_total_bytes = cold_bytes_per_token;
+                  if (cold_total_bytes < 0.0) {
+                    const double routed_bytes = moe_routed_bytes_per_token();
+                    const double base_routed =
+                        routed_bytes > 0.0 ? routed_bytes
+                                           : double(shape.moe_visits) * double(shape.topk) * double(shape.expert_bytes);
+                    cold_total_bytes = cold_host_share * base_routed;
+                  }
                   exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / mapped_rate);
                 } else {
-                  const double exp_saved_bytes = double(shape.moe_visits) * double(cand_exp - resident_experts) *
-                                                 (double(shape.topk) / double(shape.experts)) *
-                                                 double(shape.expert_bytes);
+                  const double routed_bytes = moe_routed_bytes_per_token();
+                  const double base_routed =
+                      routed_bytes > 0.0 ? routed_bytes
+                                         : double(shape.moe_visits) * double(shape.topk) * double(shape.expert_bytes);
+                  const double exp_saved_bytes =
+                      base_routed * (double(cand_exp - resident_experts) / double(shape.experts));
                   exp_saved_ms = exp_saved_bytes / mapped_rate;
                 }
               } else if (base_cur.offload_pinned_bytes > after_exp.offload_pinned_bytes) {

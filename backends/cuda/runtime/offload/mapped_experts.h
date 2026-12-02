@@ -91,6 +91,9 @@ public:
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
+  // Record an unattached fully resident MoE layer in a mapped-expert model so cold_host_share() includes its
+  // zero-cold routed slots and resident_ms_per_token() counts matching-shape resident visits.
+  void note_resident_layer(const MoeBlock& block);
   void load_profile();
   void request_boundary(bool begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
@@ -169,9 +172,15 @@ public:
   double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
   double measured_host_bytes() const { return measured_host_bytes_; }
   double resident_visit_ms() const { return resident_visit_ms_; }
-  // Fraction [0, 1] of routed MoE visits hitting host experts across mapped layers from current placement histograms
-  // (weighted linearly by program visits) and observed decode hits at current residency (-1.0 if unmeasured).
+  // Fraction [0, 1] of routed MoE visits hitting host experts across all MoE layers (attached mapped layers and
+  // unattached fully resident layers) from current placement histograms and observed decode hits (-1.0 if unmeasured).
   double cold_host_share() const;
+  // Expected cold expert bytes read per target decode token across all MoE layers (< 0 if unmeasured; 0.0 if all
+  // scored/observed routes are resident). Computed per physical mapped bank using exact visits, top_k, and stride.
+  double cold_bytes_per_token() const;
+  // Lower bound on all-device 1-row MoE compute time per target decode token (ms), summing resident_visit_ms across
+  // MoE visits matching the timed layer's shape/dtype (0 if unmeasured).
+  double resident_ms_per_token() const;
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
@@ -219,6 +228,8 @@ private:
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
+    // Per-bank decode routed hits/slots observed under the current placement (reset on placement moves).
+    uint64_t observed_hits = 0, observed_slots = 0;
     uint8_t* resident = nullptr;     // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;       // cpu_readable(layer, slot, false): gate|up host-readable (hybrid layers)
     uint8_t* cpu_ok_down = nullptr;  // cpu_readable(layer, slot, true): gate|up and down host-readable (hybrid_down)
@@ -348,5 +359,20 @@ private:
          swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;
+  struct MoeShapeKey {
+    int hidden = 0;
+    int inter = 0;
+    int top_k = 0;
+    int gate_kind = 0;
+    int down_kind = 0;
+    bool separate = false;
+    bool operator==(const MoeShapeKey&) const = default;
+  };
+  static MoeShapeKey shape_of(const MoeBlock& b);
+  static MoeShapeKey shape_of(const MappedExpertPair& p);
+  uint64_t resident_routed_slots_ = 0;
+  std::vector<MoeShapeKey> resident_shapes_;
+  bool has_measured_shape_ = false;
+  MoeShapeKey measured_shape_{};
 };
 } // namespace flyx::cuda

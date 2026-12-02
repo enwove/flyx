@@ -294,6 +294,8 @@ int32_t g_seen_prefill_rows = 0;
 double g_mapped_read_bytes_per_ms = 0.0;
 double g_mapped_cold_host_share = -1.0;
 double g_mapped_resident_visit_ms = 0.0;
+double g_mapped_cold_bytes_per_token = -1.0;
+double g_mapped_resident_ms_per_token = 0.0;
 struct HookPlanMeta {
   int width = 0;
   int drafter_kind = 0;  // 0 = plain/given, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_MTP, ...
@@ -775,6 +777,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
     out->mapped_cold_host_share = g_mapped_cold_host_share;
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
     return 0;
   }
   if (g_split_memory) {
@@ -789,6 +793,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
     out->mapped_cold_host_share = g_mapped_cold_host_share;
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
     return 0;
   }
   if (g_session_bytes) {
@@ -803,6 +809,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
     out->mapped_cold_host_share = g_mapped_cold_host_share;
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+    out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
     return 0;
   }
   if (!g_custom_memory) {
@@ -811,6 +819,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
       if (g_mapped_read_bytes_per_ms > 0.0) out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
       if (g_mapped_cold_host_share >= 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
       if (g_mapped_resident_visit_ms > 0.0) out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+      if (g_mapped_cold_bytes_per_token >= 0.0) out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+      if (g_mapped_resident_ms_per_token > 0.0) out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
     }
     return rc;
   }
@@ -824,6 +834,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
   out->mapped_cold_host_share = g_mapped_cold_host_share;
   out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+  out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
+  out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
   return 0;
 }
 
@@ -1130,6 +1142,8 @@ void reset_hooks() {
   g_mapped_read_bytes_per_ms = 0.0;
   g_mapped_cold_host_share = -1.0;
   g_mapped_resident_visit_ms = 0.0;
+  g_mapped_cold_bytes_per_token = -1.0;
+  g_mapped_resident_ms_per_token = 0.0;
   g_open_block_kinds.clear();
   g_plan_meta.clear();
   g_allow_adaptive_mock = false;
@@ -3817,6 +3831,32 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
     check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
           "real MoE offload uses resident_visit_ms instead of hardcoded 90% floor (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M2: mapped_cold_bytes_per_token overrides conditional cold_host_share (e.g., concentrated split where most
+     // banks are fully resident) so tiny true cold bytes keep a beneficial drafter even when cold_host_share is high.
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.5;
+    g_mapped_cold_bytes_per_token = 100.0;  // 0.1 ms at 1e3 B/ms -> negligible reclaim -> drafter kept
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "m2 mapped_cold_bytes_per_token overrides inflated cold_host_share (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M2: mapped_resident_ms_per_token bounds non-offload floor directly (shape-matched lower bound) instead of
+     // multiplying mapped_resident_visit_ms across all MoE visits.
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 0.01 / double(moe_visits);
+    g_mapped_resident_ms_per_token = 18.0;  // bounds max_reclaim_ms <= 2 ms -> keeps 8 ms drafter
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "m2 mapped_resident_ms_per_token overrides single-layer resident_visit_ms extrapolation (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
   const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";

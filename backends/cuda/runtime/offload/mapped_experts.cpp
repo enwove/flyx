@@ -542,6 +542,8 @@ void ExpertAddressSpace::observe(bool between_requests) {
     if (count) {
       visited += count;
       resident += count - cold;
+      h.observed_slots += count;
+      h.observed_hits += count - cold;
       // The histogram contains marginal slot frequencies. Estimate the chance that at least
       // one of the row's K slots is remote, using the placement that actually served the round.
       const double rows = double(count) / h.top_k;
@@ -838,6 +840,10 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   if (exchanged || swapped || mode == Placement::Load) {
     observed_hits_ = 0;
     observed_slots_ = 0;
+    for (auto& [pair, h] : histograms_) {
+      h.observed_hits = 0;
+      h.observed_slots = 0;
+    }
   }
   // Neither a cached slot frequency nor a startup calibration round describes verification of
   // a user reply. Keep the loader's verification gather choice until the warm placement has served real rows;
@@ -1269,7 +1275,11 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   if (moved) {
     observed_hits_ = 0;
     observed_slots_ = 0;
-    for (auto& [pair, h] : histograms_) publish_residency(pair, h);
+    for (auto& [pair, h] : histograms_) {
+      h.observed_hits = 0;
+      h.observed_slots = 0;
+      publish_residency(pair, h);
+    }
     CK(cudaStreamSynchronize(nullptr));
     // promote's rule: on a warm start the loader's verification gather (and hybrid) choice stands until real rows
     // were served; single-row gather flags still track the updated residency.
@@ -2306,7 +2316,11 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     };
     if (have_both) {
       const double none = direct_ms(0), some = direct_ms(n);
-      if (none > 0) resident_visit_ms_ = none;
+      if (none > 0) {
+        resident_visit_ms_ = none;
+        measured_shape_ = shape_of(*layer);
+        has_measured_shape_ = true;
+      }
       if (none > 0 && some > none && host_bytes > 0) {
         read_ms_per_byte_ = (some - none) / (double(n) * host_bytes);
         measured_host_bytes_ = host_bytes;
@@ -2353,6 +2367,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     read_ms_per_byte_ = 0;  // priced at the copy rate instead
     measured_host_bytes_ = 0;
     resident_visit_ms_ = 0;
+    has_measured_shape_ = false;
     r1_gather_overhead_ = 0;
     r1_gather_save_per_cold_ = 0;
     if (verbose_) std::fprintf(stderr, "flyx-cuda: decode's host reads not measured (%s)\n", e.what());
@@ -2368,11 +2383,32 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   }
 }
 
+ExpertAddressSpace::MoeShapeKey ExpertAddressSpace::shape_of(const MoeBlock& b) {
+  auto mat_kind = [](const ExpertMat& m) -> int { return m.packed() ? 2 + int(m.blk.dtype) : (m.q ? 1 : 0); };
+  const int inter = b.separate_gate_up ? b.gate_up.N : b.gate_up.N / 2;
+  return {b.hidden, inter, b.top_k, mat_kind(b.gate_up), mat_kind(b.down), b.separate_gate_up};
+}
+
+ExpertAddressSpace::MoeShapeKey ExpertAddressSpace::shape_of(const MappedExpertPair& p) {
+  auto mat_kind = [](const ExpertMat& m) -> int { return m.packed() ? 2 + int(m.blk.dtype) : (m.q ? 1 : 0); };
+  const int inter = p.separate ? p.gate.mat.N : p.gate.mat.N / 2;
+  return {p.hidden, inter, p.top_k, mat_kind(p.gate.mat), mat_kind(p.down.mat), p.separate};
+}
+
+void ExpertAddressSpace::note_resident_layer(const MoeBlock& block) {
+  std::lock_guard lock(mutex_);
+  resident_routed_slots_ += uint64_t(std::max(1, block.top_k));
+  resident_shapes_.push_back(shape_of(block));
+}
+
 double ExpertAddressSpace::cold_host_share() const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   double weighted_cold = 0.0, weight_sum = 0.0;
+  double attached_slots = 0.0;
   for (const auto& [pair, h] : histograms_) {
+    const double w = double(std::max(1, h.visits)) * double(std::max(1, h.top_k));
+    attached_slots += w;
     const auto& order = h.order;
     double total = 0.0, cold = 0.0;
     for (size_t e = 0; e < order.scores.size(); ++e) {
@@ -2381,21 +2417,73 @@ double ExpertAddressSpace::cold_host_share() const {
       if (!resident(pair, size_t(order.slot[e]))) cold += s;
     }
     if (total > 0.0) {
-      // Weight each physical layer linearly by routed slots per token (visits * top_k); iterating pairs_ and summing
-      // raw scores would double-count visits on looped layers (visits^2).
-      const double w = double(std::max(1, h.visits)) * double(std::max(1, h.top_k));
       weighted_cold += w * (cold / total);
       weight_sum += w;
     }
   }
-  const double hist_cold = weight_sum > 0.0 ? std::clamp(weighted_cold / weight_sum, 0.0, 1.0) : -1.0;
-  const double obs_cold =
-      observed_slots_ > 0
-          ? std::clamp(double(observed_slots_ - std::min(observed_hits_, observed_slots_)) / double(observed_slots_),
-                       0.0, 1.0)
-          : -1.0;
+  const double res_slots = double(resident_routed_slots_);
+  const double hist_cold =
+      weight_sum > 0.0 ? std::clamp(weighted_cold / (weight_sum + res_slots), 0.0, 1.0) : -1.0;
+  double obs_cold = -1.0;
+  if (observed_slots_ > 0) {
+    const double raw = double(observed_slots_ - std::min(observed_hits_, observed_slots_)) / double(observed_slots_);
+    const double scale =
+        (attached_slots + res_slots) > 0.0 ? attached_slots / (attached_slots + res_slots) : 1.0;
+    obs_cold = std::clamp(raw * scale, 0.0, 1.0);
+  }
   if (hist_cold >= 0.0 && obs_cold >= 0.0) return std::max(hist_cold, obs_cold);
   return hist_cold >= 0.0 ? hist_cold : obs_cold;
+}
+
+double ExpertAddressSpace::cold_bytes_per_token() const {
+  std::shared_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  if (histograms_.empty()) return resident_routed_slots_ > 0 ? 0.0 : -1.0;
+  bool any_measured = false;
+  double total_cold_bytes = 0.0;
+  for (const auto& [pair, h] : histograms_) {
+    size_t bank_stride = 0;
+    for (const auto& plane : planes_)
+      if (holds(pair, plane.weight)) bank_stride += plane.stride;
+    if (bank_stride == 0) continue;
+    const double routed_bytes = double(std::max(1, h.visits)) * double(std::max(1, h.top_k)) * double(bank_stride);
+    const auto& order = h.order;
+    double total = 0.0, cold = 0.0;
+    for (size_t e = 0; e < order.scores.size(); ++e) {
+      const double s = double(order.scores[e]);
+      total += s;
+      if (!resident(pair, size_t(order.slot[e]))) cold += s;
+    }
+    const double hist_b = total > 0.0 ? routed_bytes * std::clamp(cold / total, 0.0, 1.0) : -1.0;
+    const double obs_b =
+        h.observed_slots > 0
+            ? routed_bytes * std::clamp(double(h.observed_slots - std::min(h.observed_hits, h.observed_slots)) /
+                                            double(h.observed_slots),
+                                        0.0, 1.0)
+            : -1.0;
+    if (hist_b >= 0.0 && obs_b >= 0.0) {
+      total_cold_bytes += std::max(hist_b, obs_b);
+      any_measured = true;
+    } else if (hist_b >= 0.0) {
+      total_cold_bytes += hist_b;
+      any_measured = true;
+    } else if (obs_b >= 0.0) {
+      total_cold_bytes += obs_b;
+      any_measured = true;
+    }
+  }
+  return any_measured ? total_cold_bytes : -1.0;
+}
+
+double ExpertAddressSpace::resident_ms_per_token() const {
+  std::lock_guard lock(mutex_);
+  if (resident_visit_ms_ <= 0.0 || !has_measured_shape_) return 0.0;
+  size_t matching = 0;
+  for (const auto& p : pairs_)
+    if (shape_of(p) == measured_shape_) ++matching;
+  for (const auto& rs : resident_shapes_)
+    if (rs == measured_shape_) ++matching;
+  return double(matching) * resident_visit_ms_;
 }
 
 HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,
