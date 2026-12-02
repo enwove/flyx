@@ -2238,6 +2238,9 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
                         size_t* gather_lse);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
+// The device bytes of the grouped DFlash rows alloc_batch makes beside DFlash block d, its model's first (BatchDFlash;
+// 0 where the block drafts a sequence at a time).
+uint64_t batch_dflash_bytes(const DFlashBlock& d);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
 // the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
 // s->strata_lse_bytes.

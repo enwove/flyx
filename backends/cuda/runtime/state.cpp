@@ -2979,6 +2979,44 @@ void seq_free(flyx_seq* s) {
   delete s;
 }
 
+namespace {
+
+// The grouped DFlash rows of the batch rounds beside DFlash block d (BatchDFlash), FLYX_MAX_ROWS rows of each of its
+// buffers, each from alloc(bytes), where the block drafts its chains with other sequences' in one pass (groups());
+// DSpine's and a block without convolutions draft a sequence at a time and have none.
+template <class Alloc>
+void alloc_batch_dflash(const DFlashBlock& d, BatchDFlash* f, Alloc&& alloc) {
+  if (!d.groups()) return;
+  const int DH = d.hidden;
+  auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+  f->dtok = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * sizeof(int)));
+  f->dx = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dh = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dhc = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->dtmp = af(size_t(FLYX_MAX_ROWS) * DH);
+  f->ld_dproj = std::max((d.nh + 2 * d.nkv) * d.hd, 2 * d.inter);
+  f->ld_dact = std::max(d.nh * d.hd, d.inter);
+  f->dproj = af(size_t(FLYX_MAX_ROWS) * f->ld_dproj);
+  f->dact = af(size_t(FLYX_MAX_ROWS) * f->ld_dact);
+  f->ddelta = af(size_t(FLYX_MAX_ROWS) * 2 * d.conv_cols());
+  f->dq = af(size_t(FLYX_MAX_ROWS) * d.nh * d.hd);
+  f->cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d.sel_topk * sizeof(int)));
+  f->unary = af(size_t(FLYX_MAX_ROWS) * d.sel_topk);
+  f->hid = af(size_t(FLYX_MAX_ROWS) * d.sel_rank);
+}
+
+}  // namespace
+
+uint64_t batch_dflash_bytes(const DFlashBlock& d) {
+  uint64_t bytes = 0;
+  BatchDFlash rows;
+  alloc_batch_dflash(d, &rows, [&](size_t n) -> void* {
+    bytes += n;
+    return nullptr;
+  });
+  return bytes;
+}
+
 void alloc_batch(flyx_bmodel* m) {
   auto B = std::make_unique<BatchRounds>();
   auto alloc = [&](size_t bytes) {
@@ -2992,24 +3030,7 @@ void alloc_batch(flyx_bmodel* m) {
       d = df;
       break;
     }
-  if (d && d->groups()) {  // DSpine's and a block without convolutions draft a sequence at a time
-    const int DH = d->hidden;
-    auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
-    B->dflash.dtok = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * sizeof(int)));
-    B->dflash.dx = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dh = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dhc = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dtmp = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.ld_dproj = std::max((d->nh + 2 * d->nkv) * d->hd, 2 * d->inter);
-    B->dflash.ld_dact = std::max(d->nh * d->hd, d->inter);
-    B->dflash.dproj = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dproj);
-    B->dflash.dact = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dact);
-    B->dflash.ddelta = af(size_t(FLYX_MAX_ROWS) * 2 * d->conv_cols());
-    B->dflash.dq = af(size_t(FLYX_MAX_ROWS) * d->nh * d->hd);
-    B->dflash.cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d->sel_topk * sizeof(int)));
-    B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
-    B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
-  }
+  if (d) alloc_batch_dflash(*d, &B->dflash, alloc);
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));
