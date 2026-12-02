@@ -411,8 +411,8 @@ void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) 
 }
 
 void HybridPool::captured(int rows, int64_t ns, bool plain) {
-  if (!wide_) return;
   std::lock_guard lead(lead_mu_);
+  if (!wide_) return;
   const int wide = rows >= kHybridTakeWideRows;
   controller(wide).captured(ns, plain);
   std::lock_guard lock(stats_mu_);
@@ -482,9 +482,13 @@ void HybridTuner::seed(int share) {
       if (!t.used) t.share = s;
 }
 
-bool HybridPool::restart(int start, int cap) {
+bool HybridPool::restart(int start, int cap, int mode) {
   std::lock_guard lead(lead_mu_);
   if (!share_) return false;
+  if (mode != 0) {
+    if ((mode != 1 && mode != 2) || !(modes() & (1 << mode))) return false;
+    down_mode_[0] = down_mode_[1] = (mode == 2);
+  }
   const int ceiling = std::clamp(cap < 0 ? load_ceiling_ : cap, 0, load_ceiling_);
   start = std::clamp(start < 0 ? load_start_ : start, 0, ceiling);
   const bool per_token = wide_ != nullptr, spin_first = per_token && start == 0;

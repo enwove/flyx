@@ -291,6 +291,7 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
 void reset_state(flyx_seq* s, int anchor) {
   sync_stream(s);
+  if (s->m->offload) s->m->offload->reset_cold_driver(s);
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
@@ -307,6 +308,8 @@ void reset_state(flyx_seq* s, int anchor) {
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
   s->unread_dropped = false;
+  if (s->hybrid_timing)
+    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
 }
 
 namespace {
@@ -439,9 +442,12 @@ void check_idle(flyx_seq* s, bool recover = false) {
     s->pending.clear();
     s->read_no = s->seq_no;
     s->unread_dropped = true;
+    if (s->hybrid_timing)
+      for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   }
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
+  if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
   if (!recover) check_ple_io(s);
 }
 
@@ -1567,13 +1573,13 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
     r.hybrid_arm[0] = pool->revision(1);
     r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
+    const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
     if (s->hybrid_timing) {
       ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
                                 int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
-      r.key.second |= int(ps.hybrid_plain) << 6;
+      r.key.second |= int(ps.hybrid_plain & classes) << 6;
     }
     if (s->m->offload->has_hybrid_down()) {
-      const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
       ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r.hybrid_arm[0])) |
                                 int(HybridPool::down_arm(r.hybrid_arm[1])) << 1) &
                                ~int(ps.hybrid_plain));
@@ -1840,13 +1846,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows);
+    const uint64_t ggen = s->m->offload ? s->m->offload->gather_gen() : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
     // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
     // one's until they end.
     if (it != s->graph.end() &&
-        (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan)) {
+        (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
+         it->second.gather_gen != ggen)) {
       if (it->second.used > s->read_no) sync_stream(s);
       if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
       s->graph_held -= it->second.bytes;
@@ -1869,7 +1877,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (!make_graph_room(s, size.bytes)) {
           s->graph_retry = s->seq_no + kGraphRecent;
         } else if (split->instantiate()) {
-          it = s->graph.emplace(key, flyx_seq::RoundGraph{nullptr, prefix, size.bytes, 0, std::move(split)}).first;
+          it = s->graph.emplace(key, flyx_seq::RoundGraph{nullptr, prefix, size.bytes, 0, std::move(split), ggen}).first;
           s->graph_held += size.bytes;
           note_graph(s, size);
           say_graph(s->m, "split round", ps.rows, key.second, size);
@@ -1915,7 +1923,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                            double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else if (instantiate(c, &exec)) {
-            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes}).first;
+            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, nullptr, ggen}).first;
             s->graph_held += size.bytes;
             note_graph(s, size);
             say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);

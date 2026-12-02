@@ -227,9 +227,9 @@ struct KernelOptions {
                                 // sm_120a e2m1x2 conversions
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
-  bool moe_pairs_f16 = true;    // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
-                                // (moe_down_pairs16): other bits than float32 pairs, on by default (numerics.md,
-                                // moe_pairs_f16)
+  bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
+                                // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
+                                // MoE files (numerics.md, moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
   bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
@@ -1310,6 +1310,11 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                         bool stage = false, bool q8 = false);
+// Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
+// Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
+// Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
+void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
+                     float* act, float* inject_out, int rows, int streams, int hidden, int rank, const Launch& L);
 // Fused HC up-projection + sigmoid mix + optional next-layer input staging for 1..16 rows (rank <= 1024):
 //   x[r, i] = (1 / streams) * sum_c hc_norm[r, c*H + i] / (1 + exp(-dot(up_w[c*H + i], act[r]))).
 // Optionally stages x into L.scratch (stage_lin, stage_q8) and/or moe_sc (contiguous Q8 for experts).
@@ -1322,7 +1327,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base = nullptr);
+                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
 // ---- gated delta net ------------------------------------------------------------
 struct GdnDims {
@@ -1941,7 +1946,8 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
                           float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
 // takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
-bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L);
+bool loop_ctrl_up_apply_takes(const float* gate, const bf16* W, const float* cur, const float* msg, const float* out,
+                              int rank, int rows, int H, const Launch& L);
 // The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one
 // kernel: out [rows][H] (may alias cur), the bits of gemm + loop_ctrl_apply.
 void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
@@ -2153,7 +2159,8 @@ struct L2Ranges {
 };
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
-               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L);
+               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
+               bool force_generic = false);
 // exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);
@@ -2225,8 +2232,8 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 // Option moe_pairs_f16: whether every expert kernel a prompt pass of pass_rows rows takes for down projections of this
 // format writes its pairs in binary16 (NVFP4 experts on NVFP4 inputs, moe_nvfp4=2's W4A4 kernel; Q8_0 experts on
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
-bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int K, const MoeScratch* sc,
-                      const Launch& L);
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
+                      const MoeScratch* sc, const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0, bool q8_ready = false);

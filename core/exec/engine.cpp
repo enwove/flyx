@@ -285,31 +285,30 @@ std::string cost_record_path(const std::string& dir, const std::string& key) {
 bool load_cost_record(const std::string& key, CostRecord* out) {
   const std::string dir = os::strata_profile_dir();
   if (dir.empty() || key.empty()) return false;
-  std::ifstream f(os::to_path(cost_record_path(dir, key)));
+  const auto text = interfaces::read_small_file(os::to_path(cost_record_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return false;
+  std::istringstream f(*text);
   std::string k, v;
-  if (!std::getline(f, k) || k != key || !std::getline(f, v)) return false;
+  if (!std::getline(f, k)) return false;
+  if (!k.empty() && k.back() == '\r') k.pop_back();
+  if (k != key || !std::getline(f, v)) return false;
+  if (!v.empty() && v.back() == '\r') v.pop_back();
   int pick = 0;
   CostRecord r;
   if (std::sscanf(v.c_str(), "%d %d %d %d", &pick, &r.experts, &r.rows, &r.strata_from) != 4 || r.strata_from < 0)
     return false;
   r.pick = pick != 0;
+  if (r.pick && (r.experts < 0 || r.rows <= 0)) return false;
   *out = r;
   return true;
 }
 void store_cost_record(const std::string& key, const CostRecord& r) {
   const std::string dir = os::strata_profile_dir();
   if (dir.empty() || key.empty() || r.strata_from < 0) return;
-  std::error_code ec;
-  std::filesystem::create_directories(os::to_path(dir), ec);
-  const std::string path = cost_record_path(dir, key), tmp = path + ".tmp";
-  {
-    std::ofstream f(os::to_path(tmp), std::ios::trunc);
-    if (!f) return;
-    f << key << '\n' << (r.pick ? 1 : 0) << ' ' << r.experts << ' ' << r.rows << ' ' << r.strata_from << '\n';
-    if (!f) return;
-  }
-  std::filesystem::rename(os::to_path(tmp), os::to_path(path), ec);
-  if (ec) std::filesystem::remove(os::to_path(tmp), ec);
+  if (r.pick && (r.experts < 0 || r.rows <= 0)) return;
+  std::ostringstream out;
+  out << key << '\n' << (r.pick ? 1 : 0) << ' ' << r.experts << ' ' << r.rows << ' ' << r.strata_from << '\n';
+  interfaces::write_file_atomic(os::to_path(cost_record_path(dir, key)), out.str());
 }
 
 constexpr int kPassComputeSamples = 2;
@@ -622,9 +621,17 @@ bool Engine::layer_major_passes(std::string* err) {
   }
   api_->plan_free(plans_.prefill);
   plans_.prefill = wide;
-  if (opt_.verbose && rows > prefill_chunk_)
+  const bool widened = rows > prefill_chunk_;
+  if (opt_.verbose && widened)
     log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
   prefill_chunk_ = rows;
+  if (widened) {
+    unmerged_chunk_ = 0;
+    layer_major_widened_ = true;
+    workspace_at_.clear();
+    if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
+      workspace_at_[prefill_chunk_] = mi.workspace;
+  }
   return true;
 }
 
@@ -632,6 +639,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   // Prefill passes run whole multiples of the backend's alignment (numerics.md: K).
   prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
   unmerged_chunk_ = 0;  // passes widen again (widen_prefill) from this attempt's own size, its workspace measured anew
+  layer_major_widened_ = false;
   workspace_at_.clear();
   int chunk = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : cost_rows_ > 0 ? cost_rows_ : auto_prefill_chunk();
   if (prefill_cap_ > 0) chunk = std::min(chunk, prefill_cap_);
@@ -1327,6 +1335,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  layer_major_widened_ = false;
   workspace_at_.clear();
   whole_session_at_.clear();
   active_draft_weights_.clear();
@@ -1948,7 +1957,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto session_at = [&](const flyx_load_estimate& e, int rows) -> int64_t {
     if (!e.session_bytes) return 0;
     const bool wide_rounds = opt_.speculative && (opt_.lookup || model_->drafters() > 0);
-    const int64_t gather = wide_rounds ? int64_t(FLYX_MAX_ROWS) * int64_t(e.gather_row_bytes) : 0;
+    const int64_t gather = int64_t(wide_rounds ? FLYX_MAX_ROWS : 1) * int64_t(e.gather_row_bytes);
     return std::max<int64_t>(0, int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes)) +
            gather;
   };
@@ -4727,9 +4736,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
   }
+  if (!layer_major_passes(err)) return false;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
                       session_limit);
-  if (!layer_major_passes(err)) return false;
   {
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
     pass_compute_from_cache_ = false;
@@ -4913,7 +4922,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
   dyn_.host_pageable_at_load = host_pageable_budget_;
-  dyn_.widths = opt_.prefill_chunk <= 0 && budget_.workspace.bytes() > 0;
+  dyn_.widths = opt_.prefill_chunk <= 0 && !layer_major_widened_ && budget_.workspace.bytes() > 0;
   if (!workspace_at_.count(prefill_chunk_)) workspace_at_[prefill_chunk_] = held.workspace;
   plan_refresh_routes();
   std::string seed_err;

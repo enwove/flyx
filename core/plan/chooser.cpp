@@ -2,6 +2,7 @@
 #include "core/plan/chooser.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -39,6 +40,7 @@ int passes_of(int rows, int pass_rows) { return pass_rows > 0 && rows > 0 ? (row
 
 // The calibration's model of a prompt on `path`: its passes' path-independent cost plus each pass's path extra.
 double modelled_prompt_ms(const Calibration& c, int path, int pass_rows, int start, int rows) {
+  if (pass_rows <= 0 || rows <= 0) return 0;
   double ms = 0;
   for (int at = 0; at < rows; at += pass_rows) {
     const int r = std::min(pass_rows, rows - at);
@@ -83,64 +85,91 @@ std::string candidate_name(const Candidate& c) {
 bool decode_calibration(const std::string& text, Calibration* out) {
   std::istringstream in(text);
   std::string line;
-  if (!std::getline(in, line) || line.rfind(kCalibrationMagic, 0) != 0) return false;
+  if (!std::getline(in, line)) return false;
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  if (line.rfind(kCalibrationMagic, 0) != 0) return false;
   Calibration c;
+  enum class Domain { kPos, kNonNeg, kAny };
   struct Field {
     const char* key;
     double* value;
+    Domain domain;
   };
-  const Field fields[] = {{"mapped_eff", &c.mapped_eff},       {"scan_eff", &c.scan_eff},
-                          {"mapped_exposed", &c.mapped_exposed}, {"cpu_exposed", &c.cpu_exposed},
-                          {"dedup", &c.dedup},                 {"cpu_eff", &c.cpu_eff},
-                          {"cpu_rows", &c.cpu_rows},           {"cpu_visit_ms", &c.cpu_visit_ms},
-                          {"cpu_round_ms", &c.cpu_round_ms},   {"cpu_miss", &c.cpu_miss},
-                          {"hybrid_eff", &c.hybrid_eff},       {"hybrid_rows", &c.hybrid_rows},
-                          {"gpu_rows", &c.gpu_rows},           {"gpu_rows_mpos", &c.gpu_rows_mpos},
-                          {"gpu_exact_ms", &c.gpu_exact_ms},   {"gpu_strata_ms", &c.gpu_strata_ms},
-                          {"pass_fixed_ms", &c.pass_fixed_ms}, {"pass_row_ms", &c.pass_row_ms},
-                          {"pass_attn_ms", &c.pass_attn_ms}};
+  const Field fields[] = {{"mapped_eff", &c.mapped_eff, Domain::kPos},
+                          {"scan_eff", &c.scan_eff, Domain::kPos},
+                          {"mapped_exposed", &c.mapped_exposed, Domain::kNonNeg},
+                          {"cpu_exposed", &c.cpu_exposed, Domain::kNonNeg},
+                          {"dedup", &c.dedup, Domain::kNonNeg},
+                          {"cpu_eff", &c.cpu_eff, Domain::kPos},
+                          {"cpu_rows", &c.cpu_rows, Domain::kNonNeg},
+                          {"cpu_visit_ms", &c.cpu_visit_ms, Domain::kNonNeg},
+                          {"cpu_round_ms", &c.cpu_round_ms, Domain::kNonNeg},
+                          {"cpu_miss", &c.cpu_miss, Domain::kPos},
+                          {"hybrid_eff", &c.hybrid_eff, Domain::kPos},
+                          {"hybrid_rows", &c.hybrid_rows, Domain::kAny},
+                          {"gpu_rows", &c.gpu_rows, Domain::kNonNeg},
+                          {"gpu_rows_mpos", &c.gpu_rows_mpos, Domain::kAny},
+                          {"gpu_exact_ms", &c.gpu_exact_ms, Domain::kNonNeg},
+                          {"gpu_strata_ms", &c.gpu_strata_ms, Domain::kNonNeg},
+                          {"pass_fixed_ms", &c.pass_fixed_ms, Domain::kNonNeg},
+                          {"pass_row_ms", &c.pass_row_ms, Domain::kNonNeg},
+                          {"pass_attn_ms", &c.pass_attn_ms, Domain::kNonNeg}};
+  auto no_trailing = [](std::istringstream& l) {
+    std::string extra;
+    return !(l >> extra);
+  };
+  auto read_double = [](std::istringstream& l, double* v) { return bool(l >> *v) && std::isfinite(*v); };
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == '#') continue;
     std::istringstream l(line);
     std::string key;
-    l >> key;
+    if (!(l >> key)) continue;
     if (key == "machine") {
       std::string hex;
-      l >> hex;
-      c.machine = std::strtoull(hex.c_str(), nullptr, 16);
+      if (!(l >> hex) || !no_trailing(l) || hex.empty() || hex[0] == '-' || hex[0] == '+') return false;
+      char* end = nullptr;
+      errno = 0;
+      const unsigned long long val = std::strtoull(hex.c_str(), &end, 16);
+      if (errno != 0 || end != hex.c_str() + hex.size() || val == 0) return false;
+      c.machine = uint64_t(val);
       continue;
     }
     if (key == "pass_row_extra_ms") {
-      for (double& v : c.pass_row_extra_ms) l >> v;
-      if (!l) return false;
+      for (double& v : c.pass_row_extra_ms)
+        if (!read_double(l, &v)) return false;
+      if (!no_trailing(l)) return false;
       continue;
     }
     if (key == "pass_ms") {
-      for (double& v : c.pass_ms) l >> v;
-      if (!l) return false;
+      for (double& v : c.pass_ms)
+        if (!read_double(l, &v)) return false;
+      if (!no_trailing(l)) return false;
       continue;
     }
     if (key == "measured_rounds") {  // measured_rounds PATH MASK
       int path = 0, mask = 0;
-      l >> path >> mask;
-      if (!l || path < 0 || path > 3) return false;
+      if (!(l >> path >> mask) || !no_trailing(l) || path < 0 || path > 3 || mask < 0) return false;
       c.measured_rounds[path] = mask;
       continue;
     }
     if (key == "switch_ms") {  // switch_ms FROM TO MS
       int from = 0, to = 0;
       double ms = 0;
-      l >> from >> to >> ms;
-      if (!l || from < 0 || from > 3 || to < 0 || to > 3) return false;
+      if (!(l >> from >> to) || !read_double(l, &ms) || !no_trailing(l) || from < 0 || from > 3 || to < 0 || to > 3 ||
+          ms < 0)
+        return false;
       c.switch_ms[from][to] = ms;
       continue;
     }
     bool known = false;
     for (const Field& f : fields)
       if (key == f.key) {
-        l >> *f.value;
-        if (!l) return false;
+        double v = 0;
+        if (!read_double(l, &v) || !no_trailing(l)) return false;
+        if (f.domain == Domain::kPos && !(v > 0)) return false;
+        if (f.domain == Domain::kNonNeg && !(v >= 0)) return false;
+        *f.value = v;
         known = true;
       }
     if (!known) return false;
@@ -152,8 +181,10 @@ bool decode_calibration(const std::string& text, Calibration* out) {
 std::string encode_calibration(const Calibration& c) {
   char line[160];
   std::string s = std::string(kCalibrationMagic) + "\n";
-  std::snprintf(line, sizeof(line), "machine %016llx\n", static_cast<unsigned long long>(c.machine));
-  s += line;
+  if (c.machine) {
+    std::snprintf(line, sizeof(line), "machine %016llx\n", static_cast<unsigned long long>(c.machine));
+    s += line;
+  }
   auto put = [&](const char* key, double v) {
     std::snprintf(line, sizeof(line), "%s %.6g\n", key, v);
     s += line;
@@ -362,11 +393,21 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
 
 int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double min_gain) {
   auto& fs = *forecasts;
-  const bool have_incumbent = incumbent >= 0 && size_t(incumbent) < fs.size() && fs[size_t(incumbent)].feasible;
+  auto finite_forecast = [](const Forecast& f) {
+    return std::isfinite(f.whole_ms) && std::isfinite(f.prefill_ms) && std::isfinite(f.round_ms) &&
+           std::isfinite(f.switch_ms);
+  };
+  const bool have_incumbent = incumbent >= 0 && size_t(incumbent) < fs.size() && fs[size_t(incumbent)].feasible &&
+                              finite_forecast(fs[size_t(incumbent)]);
   int best = -1;
   for (size_t i = 0; i < fs.size(); ++i) {
     Forecast& f = fs[i];
     if (!f.feasible) continue;
+    if (!finite_forecast(f)) {
+      f.feasible = false;
+      f.why = "non-finite forecast";
+      continue;
+    }
     if (have_incumbent && int(i) != incumbent) {
       const Forecast& inc = fs[size_t(incumbent)];
       // TTFT: the prompt and the switch before its first token; inter-token: a round's time (tokens come a round at

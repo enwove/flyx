@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
 namespace {
@@ -163,27 +164,12 @@ bool decode_hybrid_takes(const std::string& text, uint64_t key, std::vector<Hybr
 }
 
 bool load_hybrid_takes(const std::filesystem::path& file, uint64_t key, std::vector<HybridTakeEntry>* out) {
-  std::ifstream in(file, std::ios::binary);
-  if (!in) return false;
-  std::ostringstream s;
-  s << in.rdbuf();
-  return decode_hybrid_takes(s.str(), key, out);
+  const auto text = interfaces::read_small_file(file, 64u << 10);
+  return text ? decode_hybrid_takes(*text, key, out) : false;
 }
 
 bool save_hybrid_takes(const std::filesystem::path& file, uint64_t key, const std::vector<HybridTakeEntry>& entries) {
-  std::error_code ec;
-  std::filesystem::create_directories(file.parent_path(), ec);
-  auto temp = file;
-  temp += ".tmp";
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << encode_hybrid_takes(key, entries);
-    if (!out) return false;
-  }
-  std::filesystem::rename(temp, file, ec);
-  if (ec) std::filesystem::remove(temp, ec);
-  return !ec;
+  return interfaces::write_file_atomic(file, encode_hybrid_takes(key, entries));
 }
 
 }  // namespace flyx::cuda

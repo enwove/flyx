@@ -59,6 +59,10 @@ class ColdDriver {
   // A failure in seq's visits since the last take: throws it (std::runtime_error), once.  Until then seq's later
   // visits are released without computing, so none of its rounds waits on a word that never comes.
   void take_error(const flyx_seq* seq);
+  // Clears dead_ (and any latched failure for seq, or all failures if seq is null) once drained and idle.
+  void reset(const flyx_seq* seq = nullptr);
+  // Drops any untaken failure recorded for a closed sequence so heap address reuse cannot poison a later session.
+  void forget(const flyx_seq* seq);
   bool idle();
 
  private:
@@ -73,6 +77,8 @@ class ColdDriver {
   std::deque<Visit> queue_;
   bool busy_ = false, stop_ = false;
   cudaStream_t waiting_ = nullptr;  // the stream of the visit the driver waits on (under mu_)
+  uint32_t waiting_gen_ = 0;        // generation of the visit wait_ticket() is waiting on (under mu_)
+  std::atomic<bool> waiting_ticket_{false};
   std::mutex error_mu_;
   std::vector<std::pair<const flyx_seq*, std::string>> failures_;  // a sequence's first failure, until taken
   std::atomic<bool> dead_{false};  // the device failed: no ticket comes any more

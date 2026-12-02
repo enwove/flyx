@@ -15,6 +15,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -299,14 +300,28 @@ bool map_codes(TmaMap* m, const void* base, int K, int rows) {
 
 bool gemm_q8_0_tma_supported() {
   static const bool ok = [] {
-    int dev = 0, major = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev))
+    int dev = 0, major = 0, minor = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+      cudaGetLastError();
       return false;
-    return major == 12 && encode_fn() != nullptr &&
-           cudaFuncSetAttribute(k_gemm_q8_0_tma<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem)) ==
-               cudaSuccess &&
-           cudaFuncSetAttribute(k_gemm_q8_0_tma<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem)) ==
-               cudaSuccess;
+    }
+    return gemm_q8_0_tma_probe_ok(
+        major, minor, [] { return encode_fn() != nullptr; },
+        [](int i) {
+          cudaFuncAttributes a{};
+          return (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma<false>)
+                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma<true>)) == cudaSuccess;
+        },
+        [](int i) {
+          return (i == 0 ? cudaFuncSetAttribute(k_gemm_q8_0_tma<false>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem))
+                         : cudaFuncSetAttribute(k_gemm_q8_0_tma<true>,
+                                                cudaFuncAttributeMaxDynamicSharedMemorySize, int(kSmem))) ==
+                 cudaSuccess;
+        },
+        [] { cudaGetLastError(); });
   }();
   return ok;
 }

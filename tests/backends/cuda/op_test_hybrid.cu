@@ -531,9 +531,31 @@ void hybrid_restart_case() {
     const uint64_t r0 = pool.revision(1);
     ok &= pool.seed(64) && shares[3] == 64 && pool.revision(1) != r0;
   }
+  // Dual-mode live restart: restart(..., mode) overrides a previously settled mode_decided_ and rejects invalid modes.
+  {
+    HybridPool pool(1, cpu_gate_up_isa());
+    std::vector<uint8_t> shares(kHybridSlots, 0);
+    pool.tune(shares.data(), 128, 160, true, false, false, true);
+    ok &= pool.modes() == ((1 << 1) | (1 << 2)) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
+    ok &= !pool.restart(64, 100, 3) && !pool.restart(64, 100, -1);
+    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
+    // Drive observations until a mode trial starts or settles; restart(..., 1) must still switch back to gate|up.
+    for (int i = 0; i < 400; ++i) {
+      const uint64_t rev = pool.revision(1);
+      const bool whole = HybridPool::down_arm(rev);
+      pool.completed(1, 1, whole ? 9000000LL : 11000000LL, rev);
+    }
+    ok &= pool.restart(64, 100, 1) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
+    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
+    // Single-mode pool rejects the unsupported mode on restart.
+    HybridPool single(1, cpu_gate_up_isa());
+    single.tune(shares.data(), 128, 160, false, false, false, false);
+    ok &= single.modes() == (1 << 1) && !single.restart(64, 100, 2) && single.restart(64, 100, 1);
+  }
   check(ok, "hybrid restart and seed: a restart starts at the share asked within the load's ceiling, its arm's "
-            "revision moves, a per-token controller at zero runs plain rounds; a seed sets only unmeasured slots, at "
-            "least the probe step; neither without an online take");
+            "revision moves, a per-token controller at zero runs plain rounds, dual-mode restart switches mode priors "
+            "past settlement, and invalid modes are refused; a seed sets only unmeasured slots, at least the probe "
+            "step; neither without an online take");
 }
 
 // K5's two modes, chosen by the take with the share (HybridTuner::set_modes), each run started by a prior in the worse
@@ -1196,7 +1218,7 @@ void cold_driver_case() {
         std::lock_guard lock(mu);
         ran.push_back(v.generation);
       }
-      if (v.generation == 3) throw std::runtime_error("visit 3 failed");
+      if (v.generation == 3 || v.generation == 11) throw std::runtime_error("visit failed");
     });
     // The stream's end, or the words a broken driver left unwritten (so a failure here does not hang the suite).
     auto finish = [&] {
@@ -1231,7 +1253,7 @@ void cold_driver_case() {
     try {
       driver.take_error(a);
     } catch (const std::exception& e) {
-      a_thrown = std::string(e.what()) == "visit 3 failed";
+      a_thrown = std::string(e.what()) == "visit failed";
     }
     try {
       driver.take_error(a);
@@ -1245,6 +1267,49 @@ void cold_driver_case() {
     finish();
     driver.drain();
     check(!timed_out && ran.back() == 8 && *published == 8, "cold driver: a sequence computes again once its failure is taken");
+    // Missed-ticket recovery: visit 9 is posted without any kernel writing ticket=9 on the idle stream.
+    // drain() must detect cudaSuccess with *ticket < 9, mark dead_ to abort wait_ticket(), and publish 9.
+    const size_t before_miss = ran.size();
+    driver.post({nullptr, a, st, 1, 9});
+    driver.drain();
+    check(driver.idle() && *published == 9 && ran.size() == before_miss,
+          "cold driver: drain aborts missed-ticket wait on idle stream without deadlocking");
+    // reset() clears dead_ and the sequence's failure so subsequent visits wait normally and execute run_.
+    driver.reset(a);
+    driver.post({nullptr, a, st, 1, 10});
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 10, 1);
+    finish();
+    driver.drain();
+    bool clean_after_reset = true;
+    try {
+      driver.take_error(a);
+    } catch (const std::exception&) {
+      clean_after_reset = false;
+    }
+    check(!timed_out && clean_after_reset && ran.back() == 10 && *published == 10,
+          "cold driver: reset clears dead_ so subsequent visits wait for tickets and compute");
+    // Session close with an untaken failure and destroyed stream: forget(a) clears the stale entry so reusing
+    // the same flyx_seq* address computes normally and drain() never queries the destroyed stream.
+    cudaStream_t tmp_st = nullptr;
+    CK(cudaStreamCreateWithFlags(&tmp_st, cudaStreamNonBlocking));
+    driver.post({nullptr, a, tmp_st, 1, 11});
+    k_driver_visits<<<1, 1, 0, tmp_st>>>(d_ticket, d_published, 11, 1);
+    driver.drain();
+    driver.forget(a);
+    CK(cudaStreamSynchronize(tmp_st));
+    CK(cudaStreamDestroy(tmp_st));
+    driver.post({nullptr, a, st, 1, 12});
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 12, 1);
+    finish();
+    driver.drain();
+    bool clean_after_reuse = true;
+    try {
+      driver.take_error(a);
+    } catch (const std::exception&) {
+      clean_after_reuse = false;
+    }
+    check(!timed_out && clean_after_reuse && ran.back() == 12 && *published == 12,
+          "cold driver: forget clears untaken failure and cleared waiting_ avoids querying a closed session's stream");
   }
   CK(cudaStreamDestroy(st));
   CK(cudaFreeHost(ticket));

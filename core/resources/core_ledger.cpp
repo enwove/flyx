@@ -2,13 +2,32 @@
 #include "core/resources/core_ledger.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <utility>
+#include <vector>
 
 namespace flyx::resources {
 namespace {
 
-thread_local int t_depth = 0;  // this thread's leases held: only the outermost takes a core
+// Per-ledger nesting depth on this thread: only the outermost lease for a ledger takes a core.
+thread_local std::vector<std::pair<const CoreLedger*, int>> t_depths;
+
+int& thread_depth(const CoreLedger* l) {
+  for (auto& [k, v] : t_depths)
+    if (k == l) return v;
+  t_depths.emplace_back(l, 0);
+  return t_depths.back().second;
+}
+
+void drop_thread_depth(const CoreLedger* l) {
+  for (auto it = t_depths.begin(); it != t_depths.end(); ++it) {
+    if (it->first == l) {
+      if (--it->second <= 0) t_depths.erase(it);
+      return;
+    }
+  }
+}
 
 // The quota rounded down (at least one); 0 without one.
 int quota_cores(const CpuBudget& b) { return b.quota > 0 ? std::max(1, int(std::floor(b.quota + 1e-9))) : 0; }
@@ -33,7 +52,9 @@ CoreLedger& CoreLedger::process() {
 }
 
 int32_t CoreLedger::quota_milli() const {
-  return budget_.quota > 0 ? int32_t(std::lround(budget_.quota * 1000.0)) : 0;
+  if (!(budget_.quota > 0) || !std::isfinite(budget_.quota)) return 0;
+  const double scaled = std::round(budget_.quota * 1000.0);
+  return scaled >= double(INT32_MAX) ? INT32_MAX : int32_t(scaled);
 }
 
 int CoreLedger::leases() const {
@@ -48,7 +69,7 @@ void CoreLedger::update_locked() {
 }
 
 CoreLedger::Lease CoreLedger::lease() {
-  if (t_depth++ > 0) return Lease(this, false);
+  if (thread_depth(this)++ > 0) return Lease(this, false);
   std::lock_guard lock(mu_);
   ++leased_;
   update_locked();
@@ -57,7 +78,7 @@ CoreLedger::Lease CoreLedger::lease() {
 
 void CoreLedger::Lease::release() {
   if (!ledger_) return;
-  --t_depth;
+  drop_thread_depth(ledger_);
   if (owns_) {
     std::lock_guard lock(ledger_->mu_);
     --ledger_->leased_;
@@ -73,6 +94,7 @@ CoreLedger::Lease& CoreLedger::Lease::operator=(Lease&& o) noexcept {
     ledger_ = o.ledger_;
     owns_ = o.owns_;
     o.ledger_ = nullptr;
+    o.owns_ = false;
   }
   return *this;
 }

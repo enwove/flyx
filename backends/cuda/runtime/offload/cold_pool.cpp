@@ -85,7 +85,15 @@ int physical_cores() {
 }  // namespace
 
 int cpu_pool_threads(const volatile int32_t* cap) {
-  return std::clamp(cap ? int(*cap) : physical_cores(), 1, 64);
+  return std::clamp(cap ? int(std::atomic_ref<int32_t>(*const_cast<int32_t*>(cap)).load(std::memory_order_acquire))
+                        : physical_cores(),
+                    1, 64);
+}
+
+int cpu_static_threads(int cpu_quota_milli) {
+  const int cores = physical_cores();
+  const int usable = cpu_quota_milli > 0 ? std::min(std::max(1, cpu_quota_milli / 1000), cores) : cores;
+  return std::clamp(usable, 1, 64);
 }
 
 ColdPool::ColdPool(int threads, int spin_us, const volatile int32_t* cap)

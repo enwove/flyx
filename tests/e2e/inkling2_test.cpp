@@ -2518,6 +2518,7 @@ void test_hybrid_experts(const std::filesystem::path& dir, const TinySpec& base,
   for (const std::string place :
        {std::string(""), std::string(",expert_hybrid=1,expert_hybrid_share=50"),
         std::string(",expert_hybrid=1,expert_hybrid_share=100"),
+        std::string(",expert_hybrid=1,expert_hybrid_share=-2,expert_hybrid_cache=0"),
         std::string(",expert_hybrid=2,expert_hybrid_share=50"),
         std::string(",expert_hybrid=2,expert_hybrid_share=100"),
         std::string(",expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0"),

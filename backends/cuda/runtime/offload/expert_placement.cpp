@@ -189,6 +189,8 @@ void OffloadRuntime::start_rounds(cudaStream_t stream) {
   if (mapped_) mapped_->start_rounds(stream);
 }
 
+uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
+
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
 
 bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
@@ -211,6 +213,12 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
 
 void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
+}
+
+void OffloadRuntime::reset_cold_driver(const flyx_seq* sequence) {
+  if (!cold_ || !cold_->driver) return;
+  std::lock_guard submit(cold_->submit_mutex);
+  cold_->driver->reset(sequence);
 }
 
 int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
@@ -341,7 +349,10 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
   if (!cold_) return;
   auto& ws = *cold_;
   std::lock_guard submit(ws.submit_mutex);
-  if (ws.driver) ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
+  if (ws.driver) {
+    ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
+    ws.driver->forget(sequence);
+  }
   std::lock_guard lock(ws.mutex);
   if (sequence && ws.owner_sequence == sequence) {
     if (cudaEventRecord(ws.ready, ws.owner) != cudaSuccess) {

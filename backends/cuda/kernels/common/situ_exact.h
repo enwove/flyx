@@ -15,13 +15,17 @@
 // not flush subnormals.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(__CUDACC__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 
 #ifdef __CUDACC__
 #define FLYX_SITU_FN __host__ __device__ __forceinline__
 #else
-#include <cmath>
 #define FLYX_SITU_FN inline
 #endif
 

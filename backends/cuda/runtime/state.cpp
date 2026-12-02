@@ -302,7 +302,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.moe_experts > 0) {
     b->moe_idx = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
     b->moe_w = f(size_t(R) * n.moe_topk);
-    if (!prefill && b->gather_rows > 1) {
+    if (!prefill && b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
       b->gathered = static_cast<uint8_t*>(alloc(m->offload->mapped_experts().gather_bytes(pairs)));
       b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
@@ -1271,10 +1271,13 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
-  out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
-                   m->prefill_embed_rows_cap * sizeof(int32_t) +
-                   m->prefill_pos3d_cap * sizeof(int32_t);
-  if (m->prefill_slab) out->workspace_kept = m->prefill_slab->held() * m->prefill_slab->gran;
+  {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
+                     m->prefill_embed_rows_cap * sizeof(int32_t) +
+                     m->prefill_pos3d_cap * sizeof(int32_t);
+    if (m->prefill_slab) out->workspace_kept = m->prefill_slab->held() * m->prefill_slab->gran;
+  }
   size_t fr = 0, tot = 0;
   if (!gpu_memory(&fr, &tot)) return fail("cudaMemGetInfo failed");
   out->free = fr;

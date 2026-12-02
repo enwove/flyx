@@ -233,10 +233,11 @@ class HybridPool {
 
   HybridTuner::Stats tune_stats() const;
   // Between requests (plan_apply: no round in flight): the online take restarted, every slot at `start` within the
-  // ceiling `cap` (-1 for either: the load's; never above the load's ceiling).  A per-token controller started at 0
-  // runs its plain rounds first.  Its revision moves, so an observation from before is discarded.  False where no
-  // online take was set up (tune).
-  bool restart(int start, int cap);
+  // ceiling `cap` (-1 for either: the load's; never above the load's ceiling), and optional mode prior `mode` (0: keep,
+  // 1: gate|up, 2: whole pairs).  A per-token controller started at 0 runs its plain rounds first.  Its revision moves,
+  // so an observation from before is discarded.  False where no online take was set up (tune) or `mode` is not
+  // supported by this pool.
+  bool restart(int start, int cap, int mode = 0);
   // The same as a prior (HybridTuner::seed, both row classes): what the take learned stays.  False without an online
   // take.
   bool seed(int share);

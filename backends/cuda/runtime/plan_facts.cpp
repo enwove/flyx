@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The plan chooser's figures (flyx_plan_facts, ABI 63): the loaded cold-expert choice, the machine's rates for every
+// The plan chooser's figures (flyx_plan_facts, ABI 67): the loaded cold-expert choice, the machine's rates for every
 // candidate choice (one expert_path probe, cached per machine), the shared DDR envelope where the load probed it, and
 // the loaded path's decode counters.  It reads; nothing here changes what runs.
 #include <algorithm>
@@ -32,8 +32,19 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
-    const PathRates r = expert_path_rates(m->opt);
-    out->machine = expert_path_machine_key(m->opt);
+    PathRates r{};
+    uint64_t machine = 0;
+    {
+      std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+      if (!m->plan_rates_ready) {
+        m->plan_rates = expert_path_rates(m->opt);
+        m->plan_machine = expert_path_machine_key(m->opt);
+        m->plan_rates_ready = true;
+      }
+      r = m->plan_rates;
+      machine = m->plan_machine;
+    }
+    out->machine = machine;
     out->link = r.link * 1e9;
     out->cpu_dot[0] = r.cpu_ggml * 1e9;
     out->cpu_dot[1] = r.cpu_gpu * 1e9;
@@ -74,16 +85,24 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
-      // A mode the load takes: a prior where the online take chooses it (set_mode seeds), else it must be the load's.
       if (plan->hybrid_mode > 0) {
-        if (!pool || !(pool->modes() & (1 << std::clamp(plan->hybrid_mode, 1, 2))))
+        if (plan->hybrid_mode != 1 && plan->hybrid_mode != 2)
+          return fail("plan_apply: hybrid_mode must be 0, 1, or 2");
+        if (!pool || !(pool->modes() & (1 << plan->hybrid_mode)))
           return fail("plan_apply: this load does not hand visits in that hybrid mode (another needs another load)");
-        for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
       }
-      const bool ok = !pool                ? false
-                      : plan->hybrid_restart ? pool->restart(plan->hybrid_start, plan->hybrid_cap)
-                      : plan->hybrid_start < 0 || pool->seed(plan->hybrid_start);
-      if (!ok) return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      const bool needs_tuned = plan->hybrid_restart || plan->hybrid_start >= 0;
+      if (!pool || (needs_tuned && !pool->tuned()))
+        return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      if (plan->hybrid_restart) {
+        if (!pool->restart(plan->hybrid_start, plan->hybrid_cap, plan->hybrid_mode > 0 ? plan->hybrid_mode : 0))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      } else {
+        if (plan->hybrid_mode > 0)
+          for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
+        if (plan->hybrid_start >= 0 && !pool->seed(plan->hybrid_start))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      }
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
     }
     out->epoch = m->plan_epoch.load(std::memory_order_relaxed);

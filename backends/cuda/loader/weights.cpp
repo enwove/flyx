@@ -766,7 +766,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
-ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive) {
+ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
+                                   size_t layer_max_stride) {
   if (auto it = experts_.find(w); it != experts_.end()) {
     if (auto c = cold_experts_.find(w); c != cold_experts_.end()) cold = c->second;
     return it->second;
@@ -779,7 +780,8 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
   auto plane = [&]<class T>(size_t count) -> T* {
     if (!direct) return m_->alloc<T>(count);
     const size_t bytes = size_mul(count, sizeof(T));
-    return static_cast<T*>(m_->offload->mapped_experts().allocate(m_, w, bytes, all, size_t(hot)));
+    return static_cast<T*>(
+        m_->offload->mapped_experts().allocate(m_, w, bytes, all, size_t(hot), layer_max_stride));
   };
   if (E < all) {
     const bool use_planes = cold_uses_planes(weights_[w], layout, m_->opt.expert_cpu_planes,

@@ -365,7 +365,7 @@ void test_inkling2_loop_ctrl() {
     fo.loop_ctrl_up_fuse = true;
     Launch LF = TL;
     LF.opt = &fo;
-    if (!loop_ctrl_up_apply_takes(dg2, rank, R2, H, LF)) {
+    if (!loop_ctrl_up_apply_takes(dg2, dws, dc2, dm2, dgot, rank, R2, H, LF)) {
       std::printf("  FAIL loop_ctrl_up_apply does not take a 150-row pass\n");
       ++g_fail;
     }
@@ -1125,6 +1125,36 @@ void test_inkling2_rel_attn() {
       std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s): q, r, K/V cache%s\n", same ? "ok" : "FAIL",
                   c.name, c.fp8 ? " and scales" : "");
       g_fail += !same;
+      // Host-tiered KV cache (kv.host_writes = true): verify warp prep writes and fences to host-pinned memory.
+      void *hk_p = nullptr, *hv_p = nullptr;
+      float *hks_p = nullptr, *hvs_p = nullptr;
+      CK(cudaHostAlloc(&hk_p, kv_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&hv_p, kv_bytes, cudaHostAllocMapped));
+      std::memcpy(hk_p, kp.data(), kv_bytes);
+      std::memcpy(hv_p, vp.data(), kv_bytes);
+      if (c.fp8) {
+        CK(cudaHostAlloc(&hks_p, cells * sizeof(float), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&hvs_p, cells * sizeof(float), cudaHostAllocMapped));
+        std::memcpy(hks_p, ksp.data(), cells * sizeof(float));
+        std::memcpy(hvs_p, vsp.data(), cells * sizeof(float));
+      }
+      KvRef kv_host{hk_p, hv_p, hks_p, hvs_p};
+      kv_host.ring = c.ring;
+      kv_host.host_writes = true;
+      rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip,
+                    rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, c.rows, P, kPosPosition, is_swa,
+                    d_qout, d_rout, kv_host, 0, 0, 0, nullptr, true);
+      CK(cudaDeviceSynchronize());
+      const bool host_same =
+          std::memcmp(hk_p, k0.data(), kv_bytes) == 0 && std::memcmp(hv_p, v0.data(), kv_bytes) == 0 &&
+          (!c.fp8 || (std::memcmp(hks_p, ks0.data(), cells * sizeof(float)) == 0 &&
+                      std::memcmp(hvs_p, vs0.data(), cells * sizeof(float)) == 0));
+      cudaFreeHost(hk_p);
+      cudaFreeHost(hv_p);
+      if (hks_p) cudaFreeHost(hks_p);
+      if (hvs_p) cudaFreeHost(hvs_p);
+      std::printf("  %-4s rel_attn_prep attn_prep_warp host-tiered KV (%s)\n", host_same ? "ok" : "FAIL", c.name);
+      g_fail += !host_same;
     }
     // The attention's reference reads what the kernels read (gate 1: the same rounding first): with a binary16 cache,
     // the q and r the prep wrote and the new rows' K/V as the cache holds them.  The prep rounds its float32 values
@@ -2138,11 +2168,17 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
                           const float* act, int I, const int* d_eidx, const float* d_ew, int R, int top_k, int H,
                           MoeScratch sc, const Launch& L, float* y) {
   const int E = w_dn.n_experts;
-  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, I, &sc, L)) {
+  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, H, I, &sc, L)) {
     std::printf("  FAIL moe_pairs_f16 %s: the pass does not take binary16 pairs\n", what.c_str());
     ++g_fail;
     return;
   }
+  if (nvfp4) {
+    const bool odd_rejected = !moe_down_pairs16(true, dtype, q8, R, top_k, H | 1, I, &sc, L);
+    std::printf("  %-4s moe_pairs_f16 %s: rejects odd H for NVFP4\n", odd_rejected ? "ok" : "FAIL", what.c_str());
+    g_fail += !odd_rejected;
+  }
+  auto clamp_f16 = [](float x) { return std::isfinite(x) ? std::fmin(std::fmax(x, -65504.f), 65504.f) : x; };
   const size_t n_pairs = size_t(R) * top_k;
   CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
   moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
@@ -2153,7 +2189,7 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
       float t = 0.f;
       for (int k = 0; k < top_k; ++k) {
         const size_t pr = size_t(r) * top_k + k;
-        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(pairs[pr * H + c]))), t);
+        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(clamp_f16(float(pairs[pr * H + c]))))), t);
       }
       want[size_t(r) * H + c] = t;
     }
@@ -2177,6 +2213,43 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   std::printf("  %-4s moe_pairs_f16 %s: deferred bank + moe_sum_slots (scalar, float4) == the same\n",
               slots ? "ok" : "FAIL", what.c_str());
   g_fail += !direct + !slots;
+
+  // Finite FP16 overflow clamp: huge activations produce finite f32 pairs > 65504, which must clamp to +/-65504
+  // rather than +/-Inf (so 0 * pair stays finite rather than NaN).
+  Vec big_act = down(act, n_pairs * I);
+  for (double& v : big_act) v *= 1e5;
+  float* d_big_act = up(big_act);
+  Vec zero_ew = ew;
+  for (int r = 0; r < R; ++r) zero_ew[size_t(r) * top_k] = 0.0;
+  float* d_zero_ew = up(zero_ew);
+  CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+  moe_bank_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  const Vec big_pairs = down(sc.down_buf, n_pairs * H);
+  bool saw_overflow = false;
+  Vec big_want(size_t(R) * H);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < H; ++c) {
+      float t = 0.f;
+      for (int k = 0; k < top_k; ++k) {
+        const size_t pr = size_t(r) * top_k + k;
+        const float pv = float(big_pairs[pr * H + c]);
+        if (std::fabs(pv) > 65504.f && std::isfinite(pv)) saw_overflow = true;
+        t = std::fmaf(float(zero_ew[pr]), float(from_f16(to_f16(clamp_f16(pv)))), t);
+      }
+      big_want[size_t(r) * H + c] = t;
+    }
+  CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+  moe_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &s16, L);
+  CK(cudaGetLastError());
+  const Vec big_got = down(y, size_t(R) * H);
+  bool all_finite = true;
+  for (double v : big_got) all_finite = all_finite && std::isfinite(v);
+  const bool clamp_ok = saw_overflow && all_finite && big_got == big_want;
+  std::printf("  %-4s moe_pairs_f16 %s: finite overflow clamps to +/-65504 (no Inf/NaN)\n", clamp_ok ? "ok" : "FAIL",
+              what.c_str());
+  g_fail += !clamp_ok;
+  CK(cudaFree(d_big_act));
+  CK(cudaFree(d_zero_ew));
 }
 
 void test_inkling2_moe() {
@@ -2368,6 +2441,19 @@ void test_inkling2_moe() {
       auto* merged = up(residual);
       moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, merged, accumulate, 0);
       expect_bits("mixed CPU and GPU slot reduction", down(merged, rows * hidden), down(out, rows * hidden));
+      // Wrap-safe monotonic wait: published already ahead of generation (including uint32 wraparound) must not hang.
+      uint32_t *pub_h = nullptr, *pub_d = nullptr;
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&pub_h), sizeof(uint32_t), cudaHostAllocMapped));
+      CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&pub_d), pub_h, 0));
+      for (const auto& [pub_val, gen_val] : {std::pair{uint32_t(10), uint32_t(9)},
+                                             std::pair{uint32_t(0), uint32_t(0xFFFFFFFFu)}}) {
+        *pub_h = pub_val;
+        auto* mono = up(residual);
+        moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, mono, accumulate, 0, pub_d, gen_val);
+        expect_bits("moe_sum_mapped monotonic published wait", down(mono, rows * hidden), down(out, rows * hidden));
+        cudaFree(mono);
+      }
+      CK(cudaFreeHost(pub_h));
       cudaFree(merged);
       cudaFree(host_values);
       cudaFree(hot);
@@ -2426,6 +2512,96 @@ void test_inkling2_moe() {
     cudaFree(scores);
     cudaFree(ids);
     cudaFree(weights);
+  }
+
+  // Exact tie-breaking across warps (including 31/32 and 63/64 boundaries), partial-warp E in {1, 17, 33, 60, 511},
+  // top_k == E, multi-warp top_k > 32, E > 512 fallback, direct bit-for-bit parity between k_moe_route_512 and
+  // k_moe_route for both sigmoid and softmax, and Gate 4 row-count invariance.
+  {
+    for (const Route& rt :
+         {Route{1, 1, 1, 1, 1.f}, Route{0, 1, 1, 1, 1.f}, Route{1, 17, 17, 1, 1.f}, Route{0, 17, 8, 1, 1.f},
+          Route{1, 33, 33, 1, 1.5f}, Route{0, 33, 10, 1, 1.f}, Route{1, 60, 8, 1, 1.f}, Route{0, 60, 12, 0, 2.f},
+          Route{1, 128, 8, 1, 1.f}, Route{0, 511, 16, 1, 1.f}, Route{1, 511, 10, 1, 1.f}, Route{0, 512, 32, 1, 1.f},
+          Route{0, 512, 48, 1, 1.5f}, Route{1, 512, 10, 1, 2.f}, Route{0, 768, 10, 1, 1.f}}) {
+      const int R = 8, E = rt.E, top_k = rt.top_k;
+      seed("inkling2_moe_route_ext", rt.sig, R, E, top_k);
+      Vec logits = randv(size_t(R) * E, 1.5);
+      // Row 0: exact ties spanning multiple 32-lane warps.
+      for (int e = 7; e < E; e += 32) logits[size_t(e)] = 3.25;
+      // Row 1: exact ties straddling warp boundaries 31/32 and 63/64.
+      if (E > 32) {
+        logits[size_t(E) + 31] = 3.5;
+        logits[size_t(E) + 32] = 3.5;
+      }
+      if (E > 64) {
+        logits[size_t(E) + 63] = 3.5;
+        logits[size_t(E) + 64] = 3.5;
+      }
+      Vec bias = rt.sig ? randv(size_t(E), 0.2) : Vec{};
+      if (rt.sig) {
+        for (int e = 7; e < E; e += 32) bias[size_t(e)] = 0.125;
+        if (E > 32) {
+          bias[31] = 0.125;
+          bias[32] = 0.125;
+        }
+        if (E > 64) {
+          bias[63] = 0.125;
+          bias[64] = 0.125;
+        }
+      }
+      float* dl = up(logits);
+      float* db = rt.sig ? up(bias) : nullptr;
+      int* di = dev<int>(size_t(R) * top_k);
+      float* dw = dev<float>(size_t(R) * top_k);
+      moe_route(dl, db, R, E, top_k, rt.sig != 0, rt.norm != 0, 1e-20f, rt.scale, di, dw, TL);
+      const auto got_i = down_i(di, size_t(R) * top_k);
+      const Vec got_w = down(dw, size_t(R) * top_k);
+
+      std::vector<int> want_i(size_t(R) * top_k);
+      Vec want_w(size_t(R) * top_k);
+      for (int r = 0; r < R; ++r)
+        ops::moe_route(&logits[size_t(r) * E], rt.sig ? bias.data() : nullptr, E, top_k, rt.sig != 0, rt.norm != 0,
+                       1e-20, rt.scale, &want_i[size_t(r) * top_k], &want_w[size_t(r) * top_k]);
+      const std::string what = std::string(rt.sig ? "moe_route sig" : "moe_route smax") + " E=" + std::to_string(E) +
+                               " k=" + std::to_string(top_k);
+      bool idx_ok = (got_i == want_i);
+      std::printf("  %-4s %-48s\n", idx_ok ? "ok" : "FAIL", (what + " indices").c_str());
+      if (!idx_ok) ++g_fail;
+      expect(what + " weights", got_w, want_w, 1e-5);
+
+      // Direct bit-for-bit comparison of k_moe_route_512 vs generic k_moe_route for both sigmoid and softmax.
+      if (E <= 512) {
+        int* di_gen = dev<int>(size_t(R) * top_k);
+        float* dw_gen = dev<float>(size_t(R) * top_k);
+        moe_route(dl, db, R, E, top_k, rt.sig != 0, rt.norm != 0, 1e-20f, rt.scale, di_gen, dw_gen, TL, true);
+        const auto gen_i = down_i(di_gen, size_t(R) * top_k);
+        const Vec gen_w = down(dw_gen, size_t(R) * top_k);
+        const bool same_i = (got_i == gen_i);
+        std::printf("  %-4s %-48s\n", same_i ? "ok" : "FAIL", (what + " 512==generic idx").c_str());
+        if (!same_i) ++g_fail;
+        expect_bits(what + " 512==generic weights", got_w, gen_w);
+        cudaFree(di_gen);
+        cudaFree(dw_gen);
+      }
+
+      // Gate 4: R=1 row 0 must be bit-identical to R=8 row 0.
+      int* di1 = dev<int>(size_t(top_k));
+      float* dw1 = dev<float>(size_t(top_k));
+      moe_route(dl, db, 1, E, top_k, rt.sig != 0, rt.norm != 0, 1e-20f, rt.scale, di1, dw1, TL);
+      const auto got_i1 = down_i(di1, size_t(top_k));
+      const Vec got_w1 = down(dw1, size_t(top_k));
+      bool g4_i = std::equal(got_i1.begin(), got_i1.end(), got_i.begin());
+      std::printf("  %-4s %-48s\n", g4_i ? "ok" : "FAIL", (what + " Gate 4 R=1==R=8 idx").c_str());
+      if (!g4_i) ++g_fail;
+      expect_bits(what + " Gate 4 R=1==R=8 weights", got_w1, Vec(got_w.begin(), got_w.begin() + top_k));
+
+      cudaFree(di1);
+      cudaFree(dw1);
+      cudaFree(dl);
+      if (db) cudaFree(db);
+      cudaFree(di);
+      cudaFree(dw);
+    }
   }
 
   {

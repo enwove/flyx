@@ -1394,16 +1394,16 @@ void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int
 }
 
 // Option loop_ctrl_up_fuse: the stacked bf16 up projection and the apply in one kernel (loop_ctrl_up_apply_takes).
-bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, int rows, int H, int rank, bool fused,
-                   const Launch& L) {
+bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cur, const float* msg, const float* out,
+                   int rows, int H, int rank, bool fused, const Launch& L) {
   const Lin& u = w.gain_forget;
   return fused && w.stacked && u.w && !u.q && !u.packed() && !u.round.f32 && !u.round.b16 &&
-         loop_ctrl_up_apply_takes(ctrl_gate, rank, rows, H, L);
+         loop_ctrl_up_apply_takes(ctrl_gate, u.w, cur, msg, out, rank, rows, H, L);
 }
 
 void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                      float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
-  if (loop_up_fused(w, ctrl_gate, rows, H, rank, fused, L)) {
+  if (loop_up_fused(w, ctrl_gate, cur, msg, out, rows, H, rank, fused, L)) {
     apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, fused, L);
     loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, out, L.st);
     return;
@@ -1416,7 +1416,7 @@ void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int ra
 void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr) {
-  if (loop_up_fused(w, ctrl_gate, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
+  if (loop_up_fused(w, ctrl_gate, cur, msg, ctrl_gf, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
     apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
     loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
     loop_ctrl_norm_rows(ctrl_gf, n.w, n.offset, n.eps, rows, H, y, ldy, L.st, abuf);
@@ -2160,7 +2160,36 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     const bool stage_down = can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
     hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
                        hc.norm.eps, b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs());
-    if (stacked_di) {
+    const bool down_q8 = stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 && L.scratch->q8 &&
+                         L.scratch->q8_scale && L.scratch->q8_sums &&
+                         (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
+                         down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
+                         (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
+    if (down_q8) {
+      if (stacked_di) {
+        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
+      } else if (hc.phase == FLYX_HC_MIX) {
+        const bool inj_q8 = hc.inject.packed() && hc.inject.blk.size() == 1 &&
+                            hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc.inject.blk[0].q8 &&
+                            (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
+        const bool inj_bf16 = !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
+                              (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
+                              (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
+        if (inj_q8) {
+          hc_down_silu_q8(down_w.blk[0], &hc.inject.blk[0], nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
+        } else if (inj_bf16) {
+          hc_down_silu_q8(down_w.blk[0], nullptr, hc.inject.w, b.hc_norm, b.act, b.hc_inject, R, C, H, hc.rank, L);
+        } else {
+          hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
+          if (down_w.q8_inputs() == hc.inject.q8_inputs() && can_stage_lin(hc.inject, W, R, L))
+            gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
+          else
+            gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
+        }
+      } else {
+        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
+      }
+    } else if (stacked_di) {
       if (stage_down) gemm_presplit(down_w, down_n, W, b.proj, down_n, R, false, L);
       else gemm(b.hc_norm, W, down_w, down_n, W, b.proj, down_n, R, false, L);
       hc_down_silu_split(b.proj, down_n, b.act, b.hc_inject, R, hc.rank, C, st);
@@ -2177,7 +2206,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     }
     const bool up_bf16 = !hc.up.packed() && !hc.up.q && hc.up.w;
     const bool up_q8 = hc.up.packed() && hc.up.blk.size() == 1 && hc.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
-                       hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0;
+                       hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0 &&
+                       (reinterpret_cast<uintptr_t>(hc.up.blk[0].data) & 15u) == 0;
     const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && (up_bf16 || up_q8) && hc.rank <= 1024;
     if (use_up_mix) {
       bool stage_lin = false, stage_q8 = false;
@@ -2439,9 +2469,9 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
 static bool gathers_beside(const Pass& ps, const MoeBlock& f) {
   const auto* s = ps.s;
   const int R = ps.rows, K = f.top_k;
-  return ps.round && R > 1 && R <= ps.v.b.gather_rows && f.mapped && f.mapped->resident && ps.v.b.gather_slot &&
+  return ps.round && R >= 1 && R <= ps.v.b.gather_rows && f.mapped && f.mapped->resident && ps.v.b.gather_slot &&
          s->m->opt.expert_overlap && s->gather_side.st && ps.v.L.st == s->st && R * K <= f.n_experts &&
-         R * K <= kGatherPlanPairs && f.mapped->gather->load(std::memory_order_relaxed);
+         R * K <= kGatherPlanPairs && f.mapped->gather_for(R);
 }
 
 // The projections take the gather scratch in turn: gate|up's copies cross the bus beside the resident gate|up GEMM,
@@ -2492,20 +2522,25 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
     // dtype into one half of [R, K, 2I] (moe_layer's), then SwiGLU.
     GatherPlanes up_planes;
     const ExpertMat up_copies = f.mapped->up.copies(rv.b.gathered, M, &up_planes);
-    auto half = [&](const ExpertMat& w, BankRange bank, int column) {
-      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, false,
+    const bool gate_q8 = moe_round_q8(f.gate_up, R, K, H, msc, L);
+    const bool up_q8 = moe_round_q8(f.up, R, K, H, msc, L);
+    auto half = [&](const ExpertMat& w, BankRange bank, int column, bool q8_ready) {
+      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, q8_ready,
                        nullptr, bank);
     };
     copy_beside(gate_planes, rv.b.gather_slot, s->gather_gate);
-    half(f.gate_up, in_place, 0);
+    if (gate_q8 || up_q8)
+      moe_stage_q8(rv.b.h, H, H, R, *msc, (gate_q8 && moe_q8_mins(f.gate_up)) || (up_q8 && moe_q8_mins(f.up)), st);
+    half(f.gate_up, in_place, 0, gate_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-    half(gate_copies, copied, 0);
+    half(gate_copies, copied, 0, gate_q8);
     copy_beside(up_planes, rv.b.gather_slot, s->gather_gate);
-    half(f.up, in_place, I);
+    half(f.up, in_place, I, up_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-    half(up_copies, copied, I);
+    half(up_copies, copied, I, up_q8);
     copy_beside(down_planes, rv.b.gather_slot, gs.join);
-    swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, M, st);
+    situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
+              moe_situ_exact(L, R, f.gate_up));
   } else {
     copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
     gate_up(f.gate_up, in_place);
@@ -2663,7 +2698,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const int dtype =
         resident ? (f.down.packed() ? f.down.blk.dtype : -1) : (f.cold_down->q8 ? f.cold_down->dtype : -1);
     const bool q8 = resident ? f.down.packed() && f.down.blk.q8 : f.cold_down->q8;
-    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, I, msc, L)) {
+    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, H, I, msc, L)) {
       msc16 = *msc;
       msc16.down16 = reinterpret_cast<__half*>(msc->down_buf);
       msc = &msc16;
@@ -2676,8 +2711,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else if (beside) {
     gathered_experts(ps, f, msc, down_out, fused, round_q8);
   } else {
-    const bool gather = ps.round && R > 1 && R <= rv.b.gather_rows && f.mapped &&
-                        f.mapped->gather->load(std::memory_order_relaxed) && R * K <= E;
+    const bool gather = ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped &&
+                        f.mapped->gather_for(R) && R * K <= E;
     ExpertMat staged;
     // which: 0 gate|up (or gate), 1 a separately stored up, 2 down.  Each gathers into the one scratch once the GEMM
     // before it is done with it (stream order).
@@ -2714,32 +2749,37 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
                   moe_situ_exact(L, R, f.gate_up));
     } else if (f.separate_gate_up) {
-      const bool sep_q8 = fused && !gather && ps.round && moe_round_q8(gate, R, K, H, msc) &&
-                          moe_round_q8(f.up, R, K, H, msc);
-      const bool sep_fuse = sep_q8 && gate.blk.dtype == f.up.blk.dtype && gate.N == I && f.up.N == I &&
-                            R <= FLYX_MAX_ROWS && f.situ_beta == 0.f && f.situ_linear_beta == 0.f;
+      const bool sep_q8 = fused && !gather && ps.round && moe_round_q8(gate, R, K, H, msc, L) &&
+                          moe_round_q8(f.up, R, K, H, msc, L);
+      const bool same_q8_fmt = gate.packed() == f.up.packed() &&
+                               (gate.packed() ? gate.blk.dtype == f.up.blk.dtype : (gate.q && f.up.q));
+      const bool sep_fuse = sep_q8 && same_q8_fmt && gate.N == I && f.up.N == I && R <= FLYX_MAX_ROWS;
+      const bool exact_situ = moe_situ_exact(L, R, gate);
       if (sep_fuse) {
-        grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, true, rv.b.moe_act, I, msc, L, pre_q8, act_bf16,
-                              &f.up);
+        grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
+                              msc, L, pre_q8, act_bf16, &f.up);
       } else if (sep_q8) {
+        act_bf16 = nullptr;
         const bool need_mins = moe_q8_mins(gate) || moe_q8_mins(f.up);
         if (!(staged_ok && x_staged_moe_q8) || (need_mins && !x_staged_moe_mins))
           moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
         moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L, true);
         grouped = moe_gate_up(moe_in, H, f.up, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc, L, true);
-        if (moe_round_q8_down(f.down, R, K, I, msc, L)) {
+        if (!exact_situ && f.situ_beta == 0.f && f.situ_linear_beta == 0.f &&
+            moe_round_q8_down(f.down, R, K, I, msc, L)) {
           swiglu_moe_q8(rv.b.moe_gu, 2 * I, I, R * K, *msc, moe_q8_mins(f.down), st);
           down_q8_ready = true;
         } else {
-          swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
+          situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st, exact_situ);
         }
       } else {
+        act_bf16 = nullptr;
         // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
         // Keep projection(f.up, 1) after gate's GEMM so gather's shared scratch is not overwritten before gate reads it.
         moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
         grouped = moe_gate_up(moe_in, H, projection(f.up, 1), ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I,
                               msc, L);
-        swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
+        situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st, exact_situ);
       }
     } else if (fused) {
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
@@ -2809,7 +2849,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
       gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
     }
-    shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr);
+    shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr,
+                      &L);
   }
 }
 

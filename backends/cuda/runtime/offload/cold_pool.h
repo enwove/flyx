@@ -23,6 +23,8 @@ namespace flyx::cuda {
 // (two hardware threads of one core count once), no quota known.  Spinning workers past a quota are throttled
 // together, mid-visit, and a core's second hardware thread adds little to these memory-bound dots.
 int cpu_pool_threads(const volatile int32_t* cap);
+// Static usable cores from process affinity and CPU quota (millicores; 0 = no quota), ignoring live CoreLedger leases.
+int cpu_static_threads(int cpu_quota_milli);
 
 class ColdPool {
  public:
@@ -40,7 +42,10 @@ class ColdPool {
 
  private:
   void worker(int index);
-  bool parked(int index) const { return cap_ && index >= std::clamp(int(*cap_), 1, 64); }
+  static int read_cpu_cap(const volatile int32_t* cap) {
+    return int(std::atomic_ref<int32_t>(*const_cast<int32_t*>(cap)).load(std::memory_order_acquire));
+  }
+  bool parked(int index) const { return cap_ && index >= std::clamp(read_cpu_cap(cap_), 1, 64); }
   void drain(uint32_t epoch);
   void batch(int base, int n, const std::function<void(int)>& fn);
   // One word holds the batch's epoch (bits 32..63), its task count (16..31) and its next unclaimed task (0..15), so a

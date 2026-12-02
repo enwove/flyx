@@ -685,6 +685,18 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size
   return reinterpret_cast<void*>(va);
 }
 
+void prefill_vmm_reclaim(flyx_bmodel* m) {
+  const Vmm& v = vmm();
+  VmmSlab* slab = m ? m->prefill_slab.get() : nullptr;
+  if (!slab || slab->kept.empty() || !v.missing.empty()) return;
+  const size_t have = slab->handles.size(), held = slab->held();
+  const size_t keep = held > have ? std::min(slab->kept.size(), held - have) : 0;
+  for (size_t i = keep; i < slab->kept.size(); ++i)
+    if (slab->kept[i]) v.release(CUmemGenericAllocationHandle(slab->kept[i]));
+  slab->kept.resize(keep);
+  m->prefill_bytes = (slab->handles.size() + slab->kept.size()) * slab->gran;
+}
+
 bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
   const Vmm& v = vmm();
   VmmSlab* slab = m ? m->prefill_slab.get() : nullptr;
@@ -986,6 +998,11 @@ void flyx_seq::pool_finish() {
   // the buffers it was sized with, so the session's size is the same.
   calendar = m && m->opt.copy_calendar && copy_ring > 0 && copy_chunk_bytes > 0;
   if (calendar) {
+    // Heterogeneous KV layers can take max(q_group) from one layer and max(nkv) from another;
+    // size a single ring buffer to hold at least copy_chunk_positions in the shared calendar layout.
+    copy_chunk_bytes =
+        std::max(copy_chunk_bytes, flyx::cuda::calendar::layout(copy_chunk_positions, code_group, grid).bytes);
+    whole = std::max(whole, flyx::cuda::calendar::layout(int(strata_positions(cap)), code_group, grid).bytes);
     size_t ring_bytes = size_t(copy_ring) * copy_chunk_bytes;
     if (copy_ring > 1) {
       const size_t sized = round_up(copy_bytes + ring_bytes, v.gran);
@@ -1946,8 +1963,20 @@ void flyx_seq::release_mapped() {
     }
     for (unsigned long long h : pool_pieces) v.release(CUmemGenericAllocationHandle(h));
     pool_pieces.clear();
-    if (shared_prefill) shared_prefill->unhold(prefill_shared / v.gran);
-    shared_prefill.reset();
+    if (shared_prefill) {
+      std::shared_ptr<VmmSlab> sp = std::move(shared_prefill);
+      const size_t pieces = prefill_shared / v.gran;
+      prefill_shared = 0;
+      if (m) {
+        auto* bm = const_cast<flyx_bmodel*>(m);
+        std::lock_guard<std::mutex> lock(bm->prefill_mu);
+        if (bm->prefill_owner == this) bm->prefill_owner = nullptr;
+        sp->unhold(pieces);
+        if (bm->prefill_slab == sp) prefill_vmm_reclaim(bm);
+      } else {
+        sp->unhold(pieces);
+      }
+    }
     pool_va = 0;
     mapped.clear();
     staging.clear();

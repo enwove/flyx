@@ -150,9 +150,10 @@ bool has_avx512() {
 
 bool has_vnni() {
 #if defined(_MSC_VER)
+  if (!has_avx512()) return false;
   int r[4];
   __cpuidex(r, 7, 0);
-  return has_avx512() && (r[2] & (1 << 11));
+  return (r[2] & (1 << 11)) != 0;
 #else
   return has_avx512() && __builtin_cpu_supports("avx512vnni");
 #endif

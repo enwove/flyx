@@ -177,11 +177,13 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
   unsigned version = 0;
   unsigned long long file_key = 0;
   PathRates r;
+  auto rate_ok = [](double v) { return std::isfinite(v) && v >= 0; };
   if (std::sscanf(body.c_str(), "flyx expert path rates %u\nkey %llx\nrates %lf %lf %lf %d %d\nchoices %lf %lf %lf %lf",
                   &version, &file_key, &r.link, &r.cpu, &r.exact, &r.cpu_threads, &r.hybrid_threads, &r.cpu_ggml,
                   &r.cpu_gpu, &r.exact_vec, &r.exact_q8) != 11 ||
-      version != kVersion || file_key != key || !(r.link >= 0) || !(r.cpu >= 0) || !(r.exact >= 0) ||
-      !(r.cpu_ggml >= 0) || !(r.cpu_gpu >= 0) || !(r.exact_vec >= 0) || !(r.exact_q8 >= 0))
+      version != kVersion || file_key != key || !rate_ok(r.link) || !rate_ok(r.cpu) || !rate_ok(r.exact) ||
+      !rate_ok(r.cpu_ggml) || !rate_ok(r.cpu_gpu) || !rate_ok(r.exact_vec) || !rate_ok(r.exact_q8) ||
+      r.cpu_threads <= 0 || r.hybrid_threads <= 0)
     return false;
   *out = r;
   return true;

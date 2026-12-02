@@ -42,6 +42,7 @@
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -244,7 +245,7 @@ struct BackendOptions {
   bool expert_split_strict = false;
   // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
   // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
-  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false;
+  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false, moe_pairs_f16_given = false;
   // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
   // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
   // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own
@@ -292,7 +293,7 @@ struct BackendOptions {
   // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
   bool copy_calendar = true;
   int copy_lead = 0, copy_dma_us = 150;
-  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 65,
+  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 69,
   // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
   // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
   const volatile int32_t* cpu_cap = nullptr;
@@ -661,6 +662,8 @@ void prefill_vmm_free(flyx_bmodel* m);
 // cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
 // pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
 bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
+// Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
+void prefill_vmm_reclaim(flyx_bmodel* m);
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
@@ -899,6 +902,11 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
+  std::mutex plan_rates_mu;
+  bool plan_rates_ready = false;
+  flyx::cuda::PathRates plan_rates{};
+  uint64_t plan_machine = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -1323,6 +1331,7 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     std::shared_ptr<flyx::cuda::SplitRound> split;
+    uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
@@ -1877,16 +1886,16 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
-// runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).
+// runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
-// The hybrid's online take restarted between requests (ABI 64).
+// The hybrid's online take restarted between requests (ABI 68).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
-// loader/bind.cpp: estimate_load's companion (ABI 67).
+// loader/bind.cpp: estimate_load's companion (ABI 72).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
                              int32_t n_out);
-// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 68).
+// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 73).
 int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                           flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);

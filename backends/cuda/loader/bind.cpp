@@ -853,17 +853,19 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("separately stored gate and up take cold experts only on mapped pages, all at one split");
     std::shared_ptr<ColdMatrix> gate_cold, up_cold, down_cold;
-    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, gate_cold);
-    f.up = L.expert_mat(b.up, hot, plan.direct, up_cold);
-    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold);
+    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, gate_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
+    f.up = L.expert_mat(b.up, hot, plan.direct, up_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
+    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
     if (plan.direct && hot < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate), L.t(b.down)},
                                                   b.up, L.t(b.up), b.expert_prior);
   } else {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce);
+    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
+                             plan.layer_max_stride[size_t(b.gate_up)]);
+    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
+                          plan.layer_max_stride[size_t(b.down)]);
     if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
@@ -2371,7 +2373,8 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 
 // The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
 // the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
-static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out) {
+static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out,
+                            size_t held_pinned = 0, uint64_t free_vram = 0) {
   BackendOptions& bo = *out;
   if (opts) {
     bo.vision = opts->vision_device;
@@ -2395,7 +2398,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
     bo.host_room = opts->ple_host_room;
   }
   resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
-  resolve_expert_path(desc, &bo);
+  resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
   return 0;
 }
 
@@ -2404,7 +2407,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   if (!desc || !out) return -1;
   *out = {};
   BackendOptions bo{};
-  if (estimate_options(*desc, opts, &bo) != 0) return -1;
+  const size_t held_pinned = open_models_pinned();
+  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
@@ -2832,8 +2836,9 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
                              int32_t n_out) try {
   if (!desc || !out || n_out <= 0 || rows <= 0) return 0;
   BackendOptions bo{};
-  if (estimate_options(*desc, opts, &bo) != 0 || bo.expert_direct) return 0;  // the CPU path only
-  const OffloadPlan plan = plan_offload(*desc, bo);
+  const size_t held_pinned = open_models_pinned();
+  if (estimate_options(*desc, opts, &bo, held_pinned) != 0 || bo.expert_direct) return 0;  // the CPU path only
+  const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
   if (plan.direct || plan.cpu_profile.empty()) return 0;
   // Each placed layer (its gate|up and down weights) with the routes its profile gives every expert, its MoE visits
   // a token (a program can visit one layer's weights twice) and its routes a visit.

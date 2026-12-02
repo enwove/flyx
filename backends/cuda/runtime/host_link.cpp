@@ -43,13 +43,14 @@ double measure(size_t bytes) {
 
 double host_copy_bytes_per_ms() {
   static std::mutex mu;
-  static double measured = -1;  // -1: not yet
+  static double measured = 0.0;  // 0: not yet measured successfully
   std::lock_guard<std::mutex> lock(mu);
-  if (measured < 0) {
-    measured = measure(64ull << 20);
-    if (measured <= 0) measured = measure(16ull << 20);
+  if (measured <= 0.0) {
+    double v = measure(64ull << 20);
+    if (v <= 0.0) v = measure(16ull << 20);
+    if (v > 0.0) measured = v;
   }
-  return std::max(0.0, measured);
+  return measured;
 }
 
 }  // namespace flyx::cuda

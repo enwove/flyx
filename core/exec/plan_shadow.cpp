@@ -4,9 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
-#include <sstream>
 
+#include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
 #include "core/os/path.h"
 #include "nlohmann/json.hpp"
@@ -75,10 +74,8 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
 }
 
 std::string read_text(const std::string& file) {
-  std::ifstream in(os::to_path(file), std::ios::binary);
-  std::stringstream s;
-  s << in.rdbuf();
-  return in ? s.str() : (in.eof() ? s.str() : std::string());
+  const auto text = interfaces::read_small_file(os::to_path(file), 64u << 10);
+  return text ? *text : std::string();
 }
 
 const char* access_path(int path) {

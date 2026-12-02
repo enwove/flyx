@@ -171,6 +171,21 @@ int check() {
             std::fprintf(stderr, "%s K=%d rows=%d isa=%d differs\n", t.name, k, rows, int(isa));
             return 1;
           }
+          if (isa == CpuIsa::avx2 && rows <= 4) {
+            actual.assign(size, -4321.5f);
+            f.job.out = actual.data();
+            const CpuIsa cap = cpu_isa_limit(256);
+            int c = 2;
+            for (int step : {1, 2, 3, 4, 7}) {
+              const int next = std::min(c + step, n);
+              cpu_gate_up(f.job, c, next, cap);
+              c = next;
+            }
+            if (std::memcmp(ref.data(), actual.data(), size * sizeof(float))) {
+              std::fprintf(stderr, "%s K=%d rows=%d avx2 tile splits differ\n", t.name, k, rows);
+              return 1;
+            }
+          }
           compared += rows * (n - 2);
         }
       }

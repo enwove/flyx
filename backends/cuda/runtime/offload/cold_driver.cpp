@@ -41,12 +41,45 @@ void ColdDriver::drain() {
     // A fault ends the GPU's work, and no ticket comes for the visit the driver waits on: the draining thread looks,
     // never the driver itself.  A CUDA call there could wait behind the engine's own (a pageable copy, eager rounds of
     // a session whose K/V is in host memory, may wait for the stream; the stream waits for the driver's words).
-    const cudaStream_t stream = waiting_;
+    const bool waiting_now = waiting_ticket_.load(std::memory_order_acquire);
+    const cudaStream_t stream = waiting_now ? waiting_ : nullptr;
+    const uint32_t gen = waiting_gen_;
     lock.unlock();
     const cudaError_t status = stream ? cudaStreamQuery(stream) : cudaSuccess;
     lock.lock();
-    if (status != cudaSuccess && status != cudaErrorNotReady) dead_.store(true, std::memory_order_release);
+    if (status != cudaSuccess && status != cudaErrorNotReady) {
+      dead_.store(true, std::memory_order_release);
+    } else if (status == cudaSuccess && stream && waiting_ticket_.load(std::memory_order_acquire) &&
+               waiting_ == stream && waiting_gen_ == gen) {
+      const uint32_t seen =
+          std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(ticket_)).load(std::memory_order_acquire);
+      if (int32_t(seen - gen) < 0) dead_.store(true, std::memory_order_release);
+    }
   }
+}
+
+void ColdDriver::forget(const flyx_seq* seq) {
+  if (!seq) return;
+  std::lock_guard lock(error_mu_);
+  failures_.erase(
+      std::remove_if(failures_.begin(), failures_.end(), [&](const auto& f) { return f.first == seq; }),
+      failures_.end());
+}
+
+void ColdDriver::reset(const flyx_seq* seq) {
+  drain();
+  {
+    std::lock_guard lock(error_mu_);
+    if (seq) {
+      failures_.erase(
+          std::remove_if(failures_.begin(), failures_.end(), [&](const auto& f) { return f.first == seq; }),
+          failures_.end());
+    } else {
+      failures_.clear();
+    }
+  }
+  std::lock_guard lock(mu_);
+  if (queue_.empty() && !busy_) dead_.store(false, std::memory_order_release);
 }
 
 bool ColdDriver::idle() {
@@ -84,7 +117,7 @@ bool ColdDriver::wait_ticket(const Visit& v) {
   const auto started = std::chrono::steady_clock::now();
   bool spinning = true;
   for (uint32_t spin = 0;; ++spin) {
-    if (word.load(std::memory_order_acquire) == v.generation) return true;
+    if (int32_t(word.load(std::memory_order_acquire) - v.generation) >= 0) return true;
     if (dead_.load(std::memory_order_acquire)) return false;
     if (spinning) {
       if (!(spin & 63u) && std::chrono::steady_clock::now() - started > std::chrono::microseconds(spin_us_))
@@ -107,9 +140,16 @@ void ColdDriver::loop() {
     queue_.pop_front();
     busy_ = true;
     waiting_ = v.stream;
+    waiting_gen_ = v.generation;
+    waiting_ticket_.store(true, std::memory_order_release);
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     const bool arrived = wait_ticket(v);
+    {
+      std::lock_guard done_wait(mu_);
+      waiting_ticket_.store(false, std::memory_order_release);
+      waiting_ = nullptr;
+    }
     const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     bool skip;
     {
@@ -131,10 +171,11 @@ void ColdDriver::loop() {
         fail("the CPU's cold experts failed");
       }
     }
-    // Always: the sum queued on the GPU waits for exactly this word.
+    // Always: the sum queued on the GPU waits for at least this word.
     std::atomic_ref<uint32_t>(*published_).store(v.generation, std::memory_order_release);
     lock.lock();
     busy_ = false;
+    waiting_ = nullptr;
     if (queue_.empty()) idle_.notify_all();
   }
 }

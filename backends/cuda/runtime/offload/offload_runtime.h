@@ -38,6 +38,7 @@ class OffloadRuntime {
   // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
   // thrown here, once.
   void take_cold_error(const flyx_seq* sequence);
+  void reset_cold_driver(const flyx_seq* sequence);
   // expert_cold_routes (ABI 66): entries written, 0 without mapped experts or the CPU path's placement.
   int expert_cold_routes(int rows, double* out, int n_out);
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
@@ -59,6 +60,7 @@ class OffloadRuntime {
                      uint64_t* pages) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
+  uint64_t gather_gen() const;
   bool wraps_node(size_t block) const;
   auto lease_node(int block, bool round, cudaStream_t compute);
   LayerRing& init_layers(size_t blocks, bool bounce);

@@ -14,7 +14,9 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
 void ddr_mapped_read(const void*, size_t, unsigned*, int, cudaStream_t);
@@ -173,10 +175,9 @@ std::string profile_link(const cudaDeviceProp& gpu) {
 }
 
 DdrEnvelope cached(const std::filesystem::path& file, uint64_t key, const std::vector<int>& counts) {
-  std::error_code ec;
-  if (std::filesystem::file_size(file, ec) > 8192 || ec) return {};
-  std::ifstream in(file, std::ios::binary);
-  std::string body((std::istreambuf_iterator<char>(in)), {});
+  const auto text = interfaces::read_small_file(file, 64u << 10);
+  if (!text) return {};
+  const std::string& body = *text;
   const auto pos = body.rfind("sum ");
   if (pos == std::string::npos) return {};
   std::istringstream trailer(body.substr(pos + 4));
@@ -205,16 +206,7 @@ void save(const std::filesystem::path& file, uint64_t key, const DdrEnvelope& en
     encoded << p.cpu_threads << ' ' << p.gpu_read << ' ' << p.cpu_read << ' ' << p.cpu_alone << '\n';
   const std::string body = encoded.str();
   encoded << "sum " << std::hex << fingerprint_bytes(key, body.data(), body.size()) << '\n';
-  std::error_code ec;
-  std::filesystem::create_directories(file.parent_path(), ec);
-  if (ec) return;
-  auto temp = file;
-  temp += "." + std::to_string(std::random_device{}()) + ".tmp";
-  std::ofstream out(temp, std::ios::binary);
-  out << encoded.str();
-  out.close();
-  if (out) std::filesystem::rename(temp, file, ec);
-  if (!out || ec) std::filesystem::remove(temp, ec);
+  (void)interfaces::write_file_atomic(file, encoded.str());
 }
 }  // namespace
 
@@ -230,7 +222,7 @@ DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
     // physical cores of this process's affinity within its quota, rounded down.
     const int cores = cpu_pool_threads(nullptr), logical = int(std::max(1u, std::thread::hardware_concurrency()));
     const double quota = o.cpu_quota_milli > 0 ? o.cpu_quota_milli / 1000.0 : 0.0;
-    const int n = std::max(1, std::min(cores, quota >= 1 ? int(quota) : logical));
+    const int n = std::max(1, std::min(cores, quota > 0 ? std::max(1, int(quota)) : logical));
     const auto counts = thread_counts(n);
     std::ostringstream machine;
     machine.imbue(std::locale::classic());
@@ -239,13 +231,13 @@ DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
             << profile_link(p) << '|' << o.cpu_brand << '|' << n << '|' << logical << '|' << quota;
     const auto id = machine.str();
     const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
-    const auto profiles = expert_profile_folder("auto");
-    const auto file = profiles.parent_path() / "expert_paths" / ("ddr-v2-" + std::to_string(key) + ".txt");
-    auto envelope = profiles.empty() ? DdrEnvelope{} : cached(file, key, counts);
+    const auto folder = expert_path_folder(o.expert_path_cache);
+    const auto file = folder.empty() ? folder : folder / ("ddr-v2-" + std::to_string(key) + ".txt");
+    auto envelope = file.empty() ? DdrEnvelope{} : cached(file, key, counts);
     const bool hit = !envelope.points.empty();
     if (!hit) {
       envelope = measure(p.multiProcessorCount, counts);
-      if (!profiles.empty()) save(file, key, envelope);
+      if (!file.empty()) save(file, key, envelope);
     }
     if (verbose) {
       std::fprintf(stderr, "flyx-cuda: DDR envelope %s in %.3f ms\n", hit ? "cached" : "measured",
