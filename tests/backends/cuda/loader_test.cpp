@@ -2067,6 +2067,7 @@ void route_budget_and_ticket() {
     b.n_experts = experts;
     b.top_k = 4;
     b.router_bias = -1;
+    b.post_conv = b.res_query = b.sconv = -1;
     b.gate_up = int(weights.size());
     weights.push_back({&gate});
     b.down = int(weights.size());
@@ -2180,6 +2181,73 @@ void route_budget_and_ticket() {
           ("expert_direct=0 takes the CPU path: " + asked.cpu_why).c_str());
   options.expert_direct = true;
   options.gpu_experts = experts / 2;
+  {
+    // Verify VMM granularity governs mapped vs CPU fallback on both small separate gate/up planes (64 KiB,
+    // qwen4_moe-shaped) and large planes (8 MiB), and that estimate_load reports gather_row_bytes > 0 iff mapped.
+    const size_t gran = vmm_granularity();
+    const bool vmm_ok = expert_pages_supported();
+    constexpr int se = 16, sh = 64, si = 32;
+    std::vector<uint16_t> sdata(se * sh * si);
+    flyx_tensor_view sgate{"sgate", FLYX_DT_BF16, 3, {se, si, sh}, sdata.data(), sdata.size() * 2};
+    flyx_tensor_view sup{"sup", FLYX_DT_BF16, 3, {se, si, sh}, sdata.data(), sdata.size() * 2};
+    flyx_tensor_view sdown{"sdown", FLYX_DT_BF16, 3, {se, sh, si}, sdata.data(), sdata.size() * 2};
+    flyx_tensor_view srouter{"srouter", FLYX_DT_BF16, 2, {se, sh}, sdata.data(), se * sh * 2};
+    std::vector<flyx_weight> sweights{{&srouter}, {&sgate}, {&sup}, {&sdown}};
+    flyx_block sblk{};
+    sblk.kind = FLYX_BLOCK_MOE;
+    sblk.moe.hidden = sh;
+    sblk.moe.inter = si;
+    sblk.moe.n_experts = se;
+    sblk.moe.top_k = 4;
+    sblk.moe.router = 0;
+    sblk.moe.router_bias = -1;
+    sblk.moe.post_conv = sblk.moe.res_query = sblk.moe.sconv = -1;
+    sblk.moe.separate_gate_up = 1;
+    sblk.moe.gate = 1;
+    sblk.moe.up = 2;
+    sblk.moe.down = 3;
+    flyx_model_desc sdesc{};
+    sdesc.hidden = sh;
+    sdesc.vocab = 64;
+    sdesc.blocks = &sblk;
+    sdesc.n_blocks = 1;
+    sdesc.weights = sweights.data();
+    sdesc.n_weights = int(sweights.size());
+    BackendOptions sopt;
+    sopt.expert_direct = true;
+    sopt.gpu_experts = 1;
+    const auto splan = plan_offload(sdesc, sopt);
+    const bool small_maps = vmm_ok && sgate.nbytes >= gran;
+    require(splan.direct == small_maps && (splan.cold.pairs != 0) == !small_maps,
+            "64 KiB separate gate/up planes map iff VMM is supported and granularity <= plane size");
+    if (vmm_ok && !small_maps)
+      require(splan.cpu_why.find("mapping granularity") != std::string::npos,
+              ("sub-granularity fallback names mapping granularity: " + splan.cpu_why).c_str());
+    flyx_open_options soo{};
+    soo.max_ctx = 128;
+    soo.gpu_experts_plus_one = 2;
+    soo.options = "expert_path=mapped";
+    flyx_load_estimate sest{};
+    require(estimate_load(&sdesc, &soo, 0, 0, &sest) == 0 && sest.session_bytes > 0,
+            "estimate_load shapes runtime on 64 KiB separate gate/up model");
+    require((sest.offload_pinned_bytes + sest.offload_pageable_bytes) > 0 &&
+                (sest.gather_row_bytes > 0) == small_maps && (sest.cpu_experts != 0) == !small_maps,
+            "estimate_load gather_row_bytes and cpu_experts track VMM granularity on 64 KiB planes");
+
+    desc.hidden = h;
+    desc.vocab = 64;
+    flyx_open_options loo{};
+    loo.max_ctx = 128;
+    loo.gpu_experts_plus_one = experts / 2 + 1;
+    loo.options = "expert_path=mapped";
+    flyx_load_estimate lest{};
+    require(estimate_load(&desc, &loo, 0, 0, &lest) == 0 && lest.session_bytes > 0,
+            "estimate_load shapes runtime on 8 MiB expert model");
+    const bool large_maps = vmm_ok && gate.nbytes >= gran;
+    require((lest.offload_pinned_bytes + lest.offload_pageable_bytes) > 0 &&
+                (lest.gather_row_bytes > 0) == large_maps && (lest.cpu_experts != 0) == !large_maps,
+            "estimate_load gather_row_bytes and cpu_experts track VMM granularity on 8 MiB planes");
+  }
   require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
   require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
   require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
