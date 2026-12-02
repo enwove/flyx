@@ -21,6 +21,7 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -2880,6 +2881,7 @@ struct LoanMockState {
   int seq_max_rows = 0;  // seq_limits' max_rows (0: INT32_MAX), above which prefill fails as CUDA's does
   int refuse_seq_rows = 0;
   bool refuse_seq_limits = false;
+  bool fail_after_temporary_lower = false;
   int opened_dense_layers = -1;
   uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
@@ -2928,6 +2930,7 @@ struct LoanMockState {
     seq_max_rows = 0;
     refuse_seq_rows = 0;
     refuse_seq_limits = false;
+    fail_after_temporary_lower = false;
     opened_dense_layers = -1;
     granularity = 0;
     temporary_lower_ms = 0;
@@ -3034,6 +3037,10 @@ int loan_mock_open(const flyx_model_desc* desc, const flyx_open_options* opts, f
 int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
   std::memset(out, 0, sizeof(*out));
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  if (g_loan_mock.fail_after_temporary_lower && g_loan_mock.loan_plans_live > 0) {
+    g_loan_mock.fail_after_temporary_lower = false;
+    throw std::bad_alloc();  // simulate a host allocation failure in the probe after lowering the temporary plan
+  }
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
   out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
@@ -3754,6 +3761,24 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(load_probe(1, false, true, base, false), "loan probe cache misses for a different dense-layer split");
     check(load_probe(1, false, false, wide, true), "loan probe cache retries a failed sequence limits query");
     set_profile_dir(saved_dir.c_str());
+  }
+
+  {
+    g_loan_mock.reset(512);
+    g_loan_mock.fail_after_temporary_lower = true;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    Engine e;
+    std::string err;
+    bool threw = false;
+    try {
+      e.load(model_path, opts, &err);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    check(threw && g_loan_mock.live_sessions == 0 && g_loan_mock.loan_plans_live == 0 &&
+              g_loan_mock.current_experts == 2 && !g_loan_mock.keeping && g_loan_mock.moves.ends_with("s+l+f+g+"),
+          "loan probe frees the temporary plan and scratch sequence and returns the lend on allocation failure");
   }
 
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every

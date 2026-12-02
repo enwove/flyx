@@ -20,6 +20,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/exec/engine.h"
@@ -186,6 +187,12 @@ class KeepLentPages {
  private:
   const flyx_backend_api* api_;
   flyx_bmodel* m_;
+};
+
+template <class F>
+struct ScopeExit {
+  F run;
+  ~ScopeExit() { run(); }
 };
 
 }  // namespace
@@ -1704,10 +1711,29 @@ bool Engine::time_loan_passes() {
   bool measured_stop = false;
   int experts = load_experts;
   bool moved = false;
+  bool restored = true;
   {
+    std::optional<KeepLentPages> keep;
+    // Free each temporary plan, then the scratch sequence, then return the pages while the pool still keeps them.
+    const ScopeExit restore{[&] {
+      if (experts == load_experts && !moved) return;
+      int rc = -1;
+      for (int tries = 0; tries < 3 && rc != 0; ++tries) {
+        flyx_memory_info before{}, after{};
+        api_->memory(bm_, &before);
+        flyx_residency_cost cost{};
+        rc = api_->set_expert_residency(bm_, load_experts, &cost);
+        api_->memory(bm_, &after);
+        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+      }
+      restored = rc == 0;
+    }};
     flyx_memory_info before_seq{}, after_seq{};
     api_->memory(bm_, &before_seq);
     flyx_seq* seq = nullptr;
+    const ScopeExit free_seq{[&] {
+      if (seq) api_->seq_free(seq);
+    }};
     int widest = std::min(opt_.max_ctx, backend_max_prefill_rows());
     for (; widest >= base; widest /= 2) {
       if (api_->seq_new(bm_, widest + FLYX_MAX_ROWS, &seq) == 0 && seq) break;
@@ -1730,7 +1756,7 @@ bool Engine::time_loan_passes() {
     const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
     // Each fit is relative to load_experts. Compare the cumulative lend with the room before any pages moved.
     const uint64_t host_room = prefill_loan_host_room();
-    const KeepLentPages keep(api_, bm_);
+    keep.emplace(api_, bm_);
     std::vector<int32_t> tokens;
     double last_row_ms = 0;
     for (int rows = base; seq && rows <= widest; rows *= 2) {
@@ -1766,6 +1792,9 @@ bool Engine::time_loan_passes() {
       }
       flyx_plan* plan = plans_.prefill;
       flyx_plan* temporary = nullptr;
+      const ScopeExit free_plan{[&] {
+        if (temporary) api_->plan_free(temporary);
+      }};
       uint64_t ws_bytes = 0;
       double alloc_ms = -1;
       if (rows > base) {
@@ -1775,7 +1804,6 @@ bool Engine::time_loan_passes() {
         const int rc = plan::lower_prefill(api_, bm_, *model_, rows, &temporary, /*temporary=*/true);
         alloc_ms = os::now_ms() - t0;
         if (rc != 0 || !temporary) {
-          if (temporary) api_->plan_free(temporary);
           stopped = std::to_string(rows) + " rows: " + why("their temporary plan was refused");
           break;
         }
@@ -1796,7 +1824,7 @@ bool Engine::time_loan_passes() {
       if (!(ms > 0)) stopped = std::to_string(rows) + " rows: " + why("the pass failed");
       if (temporary) {
         const double t0 = os::now_ms();
-        api_->plan_free(temporary);
+        api_->plan_free(std::exchange(temporary, nullptr));
         const double free_ms = os::now_ms() - t0;
         std::lock_guard<std::mutex> lock(plan_mu_);
         dyn_.ws_alloc_load.emplace_back(double(ws_bytes), alloc_ms);
@@ -1820,25 +1848,11 @@ bool Engine::time_loan_passes() {
       }
       last_row_ms = row_ms;
     }
-    if (seq) api_->seq_free(seq);
-    // Back at the load's split, the pages the lends took first (the seed's way back: a refusal for a moment tries
-    // the same count again, three times).
-    if (experts != load_experts || moved) {
-      int rc = -1;
-      for (int tries = 0; tries < 3 && rc != 0; ++tries) {
-        flyx_memory_info before{}, after{};
-        api_->memory(bm_, &before);
-        flyx_residency_cost cost{};
-        rc = api_->set_expert_residency(bm_, load_experts, &cost);
-        api_->memory(bm_, &after);
-        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
-      }
-      if (rc != 0) {
-        log::warn("flyx: the prefill loans' pass probe did not come back to %d experts a layer: %s", load_experts,
-                  api_->last_error() ? api_->last_error() : "refused");
-        return false;
-      }
-    }
+  }
+  if (!restored) {
+    log::warn("flyx: the prefill loans' pass probe did not come back to %d experts a layer: %s", load_experts,
+              api_->last_error() ? api_->last_error() : "refused");
+    return false;
   }
   note_workspace(0, -1, -1);  // fit
   // Kept where the ladder settled: its measurements stopped it, or it timed every width up to its widest.  A refusal or
