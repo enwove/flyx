@@ -378,11 +378,13 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       cudaGetLastError();
       if (!cpu_path_fits_host(bytes, o->host_room)) {
         path = choose_expert_path(r, false);
+        const char* what = o->expert_cpu_planes && o->expert_cpu_gpu_order && o->expert_cpu_kernels
+                               ? "the cold experts' planes"
+                               : "the cold experts' planes and the CPU's copy of them";
         if (n > 0 && size_t(n) < sizeof(reason))
           std::snprintf(reason + n, sizeof(reason) - size_t(n),
-                        "; not the CPU path: its host memory (%.2f GiB: the cold experts' planes and the CPU's copy "
-                        "of them) is past %.0f%% of the host room (%.2f GiB)",
-                        double(bytes) / (1 << 30), 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
+                        "; not the CPU path: its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",
+                        double(bytes) / (1 << 30), what, 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
       } else if (!cpu_path_fits_commit(bytes, device_free, commit)) {
         path = choose_expert_path(r, false);
         if (n > 0 && size_t(n) < sizeof(reason))

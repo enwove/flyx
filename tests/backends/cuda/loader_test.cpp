@@ -2683,6 +2683,7 @@ void cold_planes_drop_copy() {
       resolve_nvfp4_decode(d, &options);
       resolve_expert_path(d, &options);
       flyx_bmodel m(options);
+      m.packing = true;
       auto plan = plan_offload(d, m.opt);
       require(!plan.direct, "CPU path must not be direct");
       if (force_bounce) {
@@ -2701,6 +2702,7 @@ void cold_planes_drop_copy() {
         m.blocks.emplace_back(f);
       }
       loader.finish();
+      m.packing = false;
       if (plan.cold.pairs) {
         m.offload = std::make_unique<OffloadRuntime>();
         m.offload->init_experts(&m, plan);
@@ -2742,6 +2744,11 @@ void cold_planes_drop_copy() {
     require(with_copy.offload_pageable_bytes - with_planes.offload_pageable_bytes == dropped &&
                 with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
             "expert_cpu_planes=1 drops exact ColdMatrix::data + scales from pageable estimate");
+    const uint64_t copy_host = with_copy.offload_pinned_bytes + with_copy.offload_pageable_bytes;
+    const uint64_t planes_host = with_planes.offload_pinned_bytes + with_planes.offload_pageable_bytes;
+    const uint64_t tight_room = uint64_t(double(planes_host) / kCpuPathHostShare) + 1024;
+    require(cpu_path_fits_host(planes_host, tight_room) && !cpu_path_fits_host(copy_host, tight_room),
+            "expert_path=auto host guard counts only remaining bytes under expert_cpu_planes=1");
     run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, false, true);
     run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", false, true);
     run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false,
