@@ -310,6 +310,58 @@ int main(int argc, char** argv) {
     check(open_models == 0 && closes == opens, "every model the backend opened is closed with the host");
   }
   {
+    // Three-state lookup in want_json / serve.json / want_from_json:
+    // default (lookup_given == false) serializes as null and restores lookup_given == false so automatic offload
+    // lookup policy is not bypassed on reload or server restart; explicit true/false preserve lookup_given == true.
+    ModelHost host(so);
+    ModelHost::Want w;
+    w.model = argv[1];
+    w.eo = eo;
+    w.eo.lookup = true;
+    w.eo.lookup_given = false;
+    check(host.run(w, &err), "default-lookup load succeeds: " + err);
+    const ojson st_default = host.status();
+    ModelHost::Want rem;
+    check(st_default["loaded"]["lookup"].is_null() && st_default["remembered"]["lookup"].is_null() &&
+              ModelHost::remembered(&rem, eo) && rem.eo.lookup && !rem.eo.lookup_given,
+          "default lookup serializes as null and restores lookup_given=false");
+
+    w.eo.lookup = true;
+    w.eo.lookup_given = true;
+    check(host.run(w, &err), "explicit lookup=true load succeeds: " + err);
+    const ojson st_on = host.status();
+    ModelHost::Want rem_on;
+    check(st_on["loaded"]["lookup"].is_boolean() && st_on["loaded"]["lookup"].get<bool>() &&
+              st_on["remembered"]["lookup"].is_boolean() && st_on["remembered"]["lookup"].get<bool>() &&
+              ModelHost::remembered(&rem_on, eo) && rem_on.eo.lookup && rem_on.eo.lookup_given,
+          "explicit lookup=true serializes as true and restores lookup_given=true");
+
+    w.eo.lookup = false;
+    w.eo.lookup_given = true;
+    check(host.run(w, &err), "explicit lookup=false load succeeds: " + err);
+    const ojson st_off = host.status();
+    ModelHost::Want rem_off;
+    check(st_off["loaded"]["lookup"].is_boolean() && !st_off["loaded"]["lookup"].get<bool>() &&
+              st_off["remembered"]["lookup"].is_boolean() && !st_off["remembered"]["lookup"].get<bool>() &&
+              ModelHost::remembered(&rem_off, eo) && !rem_off.eo.lookup && rem_off.eo.lookup_given,
+          "explicit lookup=false serializes as false and restores lookup_given=true");
+
+    ModelHost::Want parsed;
+    std::string perr;
+    EngineOptions base = eo;
+    base.lookup = true;
+    base.lookup_given = false;
+    check(flyx::server::want_from_json(ojson{{"model", argv[1]}, {"lookup", nullptr}}, base, &parsed, &perr) &&
+              parsed.eo.lookup && !parsed.eo.lookup_given,
+          "want_from_json keeps lookup_given=false for lookup: null");
+    check(flyx::server::want_from_json(ojson{{"model", argv[1]}, {"lookup", true}}, base, &parsed, &perr) &&
+              parsed.eo.lookup && parsed.eo.lookup_given,
+          "want_from_json sets lookup_given=true for lookup: true");
+    check(flyx::server::want_from_json(ojson{{"model", argv[1]}, {"lookup", false}}, base, &parsed, &perr) &&
+              !parsed.eo.lookup && parsed.eo.lookup_given,
+          "want_from_json sets lookup_given=true for lookup: false");
+  }
+  {
     // ModelHost::run enforces Want::eo.allow_path before opening the model file.
     ModelHost host(so);
     ModelHost::Want blocked;

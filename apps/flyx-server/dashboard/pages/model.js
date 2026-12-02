@@ -248,7 +248,7 @@ function shown(w) {
            width: w.width === null || w.width === undefined ? "auto" : String(w.width),
            head: w.draft_head === "full" ? "full head" : "1-bit pick",
            weights: dw === "nvfp4" ? "NVFP4" : dw === "q8" ? "Q8_0" : dw === "exact" ? "exact" : "auto",
-           lookup: w.lookup !== false ? "on" : "off", trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "default",
+           lookup: w.lookup === true ? "on" : w.lookup === false ? "off" : "default", trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "default",
            lora: w.lora || "none",
            vision: vOn ? "on" : "off", mmproj: vOn ? (w.mmproj || "auto") : "auto",
            vision_device: normVisionDev(w.vision_device), vision_quant: normVisionQuant(w.vision_quant),
@@ -272,7 +272,7 @@ function formOf(w) {
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
            name: w.name || "", lora: w.lora || "", loraPicked: false,
            spec: w.speculative !== false, ...draftingOf(w), draftPicked: false,
-           width: w.width === null || w.width === undefined ? "" : String(w.width), trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "", lookup: w.lookup !== false,
+           width: w.width === null || w.width === undefined ? "" : String(w.width), trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "", lookup: w.lookup === true ? "on" : w.lookup === false ? "off" : "",
            head: w.draft_head === "full" ? "full" : "", weights: normDraftWeights(w.draft_weights),
            vision: vOn, visionSource: vOn && w.mmproj ? "custom" : "default", mmproj: vOn ? (w.mmproj || "") : "", mmprojPicked: false,
            vision_device: normVisionDev(w.vision_device), vision_quant: normVisionQuant(w.vision_quant),
@@ -290,7 +290,7 @@ function loadBody(chosen, f, hasLoaded = false) {
   // command line from it would not); before any model, null leaves the server's own --kv-gpu and reserves.
   const blankReserve = hasLoaded ? "auto" : null;
   const own = f.draftSource === "custom" && f.spec ? f.drafter.trim() : "";
-  const adv = { width: f.width ? parseInt(f.width, 10) : null, draft_trees: f.trees === "on" ? true : f.trees === "off" ? false : null, lookup: f.lookup,
+  const adv = { width: f.width ? parseInt(f.width, 10) : null, draft_trees: f.trees === "on" ? true : f.trees === "off" ? false : null, lookup: f.lookup === "on" ? true : f.lookup === "off" ? false : null,
                 draft_head: f.head || null, draft_weights: f.weights || null };
   const draft = f.draftSource === "saved" ? f.savedDraft : {
     drafter: own ? f.drafterKind : "", drafters: own ? [own] : [],
@@ -331,7 +331,8 @@ function commandOf(b, shell) {
   if (b.width !== null) parts.push("--width " + b.width);
   if (b.draft_trees === true) parts.push("--draft-trees");
   if (b.draft_trees === false) parts.push("--no-draft-trees");
-  if (!b.lookup) parts.push("--no-lookup");
+  if (b.lookup === true) parts.push("--lookup");
+  if (b.lookup === false) parts.push("--no-lookup");
   if (b.draft_head) parts.push("--backend-opt draft_head=" + b.draft_head);
   if (b.draft_weights) parts.push("--backend-opt draft_weights=" + b.draft_weights);
   if (b.lora) parts.push("--lora " + q(b.lora));
@@ -1136,7 +1137,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   <option value="exact">${t("Exact")}</option>
                 </select><//>
               <${Field} k="lookup" label="Drafts from repeated text" was=${was("lookup")} hint="Where the reply repeats earlier text, that text is proposed too.">
-                <label class="switch"><input type="checkbox" id="sd-lookup" checked=${f.lookup} onChange=${set("lookup")} disabled=${specOff}/><i></i>${t(f.lookup ? "on" : "off")}</label><//>
+                <select id="sd-lookup" value=${f.lookup} onChange=${set("lookup")} disabled=${specOff}>
+                  <option value="">${t("default")}</option><option value="on">${t("on")}</option><option value="off">${t("off")}</option></select><//>
               <${Field} k="trees" label="Draft trees" was=${was("trees")} hint="The drafter proposes several branches at once, not one line.">
                 <select id="sd-trees" value=${f.trees} onChange=${set("trees")} disabled=${specOff}>
                   <option value="">${t("default")}</option><option value="on">${t("on")}</option><option value="off">${t("off")}</option></select><//>

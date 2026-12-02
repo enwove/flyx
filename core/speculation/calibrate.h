@@ -150,13 +150,14 @@ struct OffloadLookupEval {
 };
 
 // Evaluates prompt lookup widths against plain decoding while offloading weights:
-// - Narrow widths (<= FLYX_MAX_ROWS - 1) use RoundChooser's default continuation prior (p = 0.75); wide widths
-//   (> FLYX_MAX_ROWS - 1) use p = 63/64 (RoundChooser's wide-copy prior) and survive only if FLYX_MAX_ROWS - 1
-//   survives (RoundChooser enters wide mode only after full runs of FLYX_MAX_ROWS - 1).
+// - Narrow widths (<= FLYX_MAX_ROWS - 1) use RoundChooser's narrow acceptance model (1 + 0.75 * w, matching
+//   RoundChooser::lookup_accept_); wide widths (> FLYX_MAX_ROWS - 1) use RoundChooser::lookup_rate()'s geometric
+//   continuation prior (p = 63/64) and survive only if FLYX_MAX_ROWS - 1 survives (RoundChooser enters wide mode only
+//   after full runs of FLYX_MAX_ROWS - 1).
 // - plain_ms_no_lookup is the estimated plain latency when lookup is disabled and its gather buffers are reclaimed;
 //   plain_ms_at_cap[k] is the estimated plain latency when lookup is capped to given_widths[k].
-// - Blended ms/tok prices the permanent gather-buffer displacement penalty on non-lookup rounds (1 - hit_rate)
-//   against the gain on lookup hits (hit_rate), with propagated SE scaled by offload_t_crit(timing_reps).  When
+// - Blended ms/tok prices the permanent gather-buffer displacement penalty on non-lookup tokens (1 - hit_rate)
+//   against the gain on lookup-hit tokens (hit_rate), with propagated SE scaled by offload_t_crit(timing_reps).  When
 //   plain_ms_at_cap[k] == plain_ms_no_lookup (no displaced weights), hit_rate cancels identically and the decision
 //   reduces to per-hit ms/tok vs plain_ms with the same Student-t margin.
 OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, const std::vector<double>& lookup_ms,

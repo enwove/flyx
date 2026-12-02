@@ -214,8 +214,10 @@ int32_t g_max_prefill_rows = 0;
 uint64_t g_est_graph_room = 0;
 uint64_t g_seen_device_reserve = 0;
 int32_t g_seen_prefill_rows = 0;
-// Offload drafter evaluation test hooks (ABI 67 mapped read rate, deterministic per-round delay, adaptive tracking).
+// Offload drafter evaluation test hooks (ABI 67 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
+double g_mapped_cold_host_share = 0.0;
+double g_mapped_resident_visit_ms = 0.0;
 struct HookPlanMeta {
   int width = 0;
   int drafter_kind = 0;  // 0 = plain/given, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_MTP, ...
@@ -623,6 +625,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
     out->reserve_floor = g_reserve_floor;
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     return 0;
   }
   if (g_split_memory) {
@@ -635,6 +639,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     return 0;
   }
   if (g_session_bytes) {
@@ -645,11 +651,17 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->workspace = 512ull << 20;
     out->free = g_free_vram - out->weights - out->workspace;
     out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    out->mapped_cold_host_share = g_mapped_cold_host_share;
+    out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     return 0;
   }
   if (!g_custom_memory) {
     const int rc = g_backend->memory(m, out);
-    if (rc == 0 && g_mapped_read_bytes_per_ms > 0.0) out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+    if (rc == 0) {
+      if (g_mapped_read_bytes_per_ms > 0.0) out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+      if (g_mapped_cold_host_share > 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
+      if (g_mapped_resident_visit_ms > 0.0) out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
+    }
     return rc;
   }
   *out = {};
@@ -660,6 +672,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->workspace = g_mem_workspace;
   out->reserve_floor = g_reserve_floor;
   out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
+  out->mapped_cold_host_share = g_mapped_cold_host_share;
+  out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
   return 0;
 }
 
@@ -886,6 +900,8 @@ void reset_hooks() {
   g_seen_device_reserve = 0;
   g_seen_prefill_rows = 0;
   g_mapped_read_bytes_per_ms = 0.0;
+  g_mapped_cold_host_share = 0.0;
+  g_mapped_resident_visit_ms = 0.0;
   g_open_block_kinds.clear();
   g_plan_meta.clear();
   g_allow_adaptive_mock = false;
@@ -2324,6 +2340,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     eo.plan_switch = "off";
     return eo;
   };
+  int moe_visits = 0;
   std::vector<int32_t> plain_ref;
   {
     reset_hooks();
@@ -2336,10 +2353,9 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     Engine e;
     std::string err;
     if (!e.load(model, eo, &err)) return check(false, "moe_offload_reclamation: plain load: " + err);
-    bool has_moe = false;
     for (int i = 0; i < e.model().desc().n_blocks; ++i)
-      if (e.model().desc().blocks[i].kind == FLYX_BLOCK_MOE) has_moe = true;
-    check(has_moe, "moe_offload_reclamation: fixture has real FLYX_BLOCK_MOE (shape.moe_visits > 0)");
+      if (e.model().desc().blocks[i].kind == FLYX_BLOCK_MOE) ++moe_visits;
+    check(moe_visits > 0, "moe_offload_reclamation: fixture has real FLYX_BLOCK_MOE (shape.moe_visits > 0)");
     plain_ref = tokens(e);
     check(!plain_ref.empty(), "moe_offload_reclamation: plain reference produces tokens");
   }
@@ -2378,8 +2394,8 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     }
   }
   std::string err;
-  {  // Finite mapped_rate on real MoE -> saved_ms lowers plain_ms_est below 8 ms drafter -> disables & reclaims 4 exp.
-    setup_moe(1e3, 20000, 8000);
+  {  // Finite mapped_rate on real MoE -> saved_ms lowers plain_ms_est below 15 ms drafter -> disables & reclaims 4 exp.
+    setup_moe(1e3, 20000, 15000);
     EngineOptions eo = base_opts();
     Engine e;
     const bool loaded = e.load(packed_moe_df, eo, &err);
@@ -2388,8 +2404,8 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload reclamation disables slower drafter and reclaims all 4 experts (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
-  {  // Negligible saved_ms (1e12 B/ms) on same 8 ms drafter -> stays enabled at 2 resident experts.
-    setup_moe(1e12, 20000, 8000);
+  {  // Negligible saved_ms (1e12 B/ms) on same 15 ms drafter -> stays enabled at 2 resident experts.
+    setup_moe(1e12, 20000, 15000);
     EngineOptions eo = base_opts();
     Engine e;
     const bool loaded = e.load(packed_moe_df, eo, &err);
@@ -2398,17 +2414,197 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload keeps drafter when saved_ms ~ 0 (drafter=" + std::string(e.drafter()) +
               ", kept=" + std::to_string(kept) + "): " + err);
   }
-  {  // Non-zero plain_ms_est floor: even with cand_exp == shape.experts (exp_cold_frac == 1.0) and tiny mapped_rate
-     // (1.0 B/ms, raw exp_saved_ms >> plain_ms), 90% cap keeps plain_ms_est >= 0.1 * plain_ms (~4.0 ms/tok) so a fast
-     // drafter (< 2.5 ms/tok) stays enabled instead of losing to a bogus 0.0 ms/tok floor!
+  {  // Warm-placed cold_host_share (ABI 67): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
+     // drafter, but warm placement leaves only 0.1% cold traffic -> small saved_ms -> drafter stays enabled!
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.001;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "real MoE offload prices warm-placed cold_host_share instead of uniform routing (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // Fallback 90% floor when resident_visit_ms == 0: even with cand_exp == shape.experts (exp_cold_frac == 1.0) and
+     // tiny mapped_rate (1.0 B/ms, raw exp_saved_ms >> plain_ms), 90% fallback keeps plain_ms_est >= 0.1 * plain_ms
+     // (~4.0 ms/tok) so a fast drafter (< 2.5 ms/tok) stays enabled instead of losing to a bogus 0.0 ms/tok floor.
     setup_moe(1.0, 40000, 100);
     EngineOptions eo = base_opts();
     Engine e;
     const bool loaded = e.load(packed_moe_df, eo, &err);
     check(loaded && std::string_view(e.drafter()) != "none" && tokens(e) == plain_ref,
-          "real MoE offload caps reclamation at 90% of plain_ms so fast drafter is not disabled by 0.0 ms/tok floor "
-          "(drafter=" +
+          "real MoE offload fallback 90% floor keeps fast drafter when resident_visit_ms == 0 (drafter=" +
               std::string(e.drafter()) + "): " + err);
+  }
+  {  // Hardware-derived resident_visit_ms floor (ABI 67):
+     // (a) High resident floor (moe_visits * resident_visit_ms = 18 ms on 20 ms plain) bounds max_reclaim_ms <= 2 ms,
+     //     so the 8 ms drafter stays enabled even with tiny mapped_rate = 1.0 B/ms (where 90% fallback dropped to 2 ms).
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 18.0 / double(moe_visits);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
+          "real MoE offload uses resident_visit_ms as high non-offload floor (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // (b) Low resident floor (moe_visits * resident_visit_ms = 0.01 ms on 40 ms plain) allows reclaiming past the 90%
+     //     fallback cap (plain_ms_est drops to 0.01 ms), disabling the drafter where fallback 90% (4.0 ms) kept it!
+    setup_moe(1.0, 40000, 100);
+    g_mapped_resident_visit_ms = 0.01 / double(moe_visits);
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
+          "real MoE offload uses resident_visit_ms instead of hardcoded 90% floor (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";
+  if (std::filesystem::exists(dspark_path)) {
+    // Issue #1 regression: DSpark (block=8 -> max_drafts=7 -> 8 gather rows) vs uncapped lookup (16 gather rows).
+    // Pass 1 prunes slow DSpark widths (w > 1) and frees its adaptive plan; then check_lookup disables (or caps)
+    // lookup and reopens to reclaim 8 gather rows (kept: 4 -> 6 of 8, still offloaded). Pass 2 must re-run
+    // check_drafter at the new residency so slow DSpark widths and its adaptive plan are NOT resurrected.
+    const std::string packed_moe_ds =
+        (std::filesystem::temp_directory_path() /
+         ("elastic_load_moe_ds-" + std::to_string(os::process_id()) + ".flyx"))
+            .string();
+    {
+      ModelFile two;
+      std::string werr;
+      check(two.open(model, &werr) && two.add(dspark_path.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                modelfile::write_packed(two, {{"recommended", {{"drafter", {"dspark"}}}}}, packed_moe_ds, &werr),
+            "moe_offload_reclamation: write packed dspark fixture: " + werr);
+    }
+    auto run_dspark_reopen = [&](bool cap_lookup, const std::string& label) {
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;  // 16 rows = 512 MiB (4 exp), 8 rows = 256 MiB (2 exp)
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [cap_lookup](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0) return (cap_lookup && w <= 3) ? 100 : 50000;
+        return w <= 1 ? 100 : 25000;
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      const bool lw_ok = cap_lookup ? (e.lookup_widths() == std::vector<int>{3}) : e.lookup_widths().empty();
+      check(loaded && std::string_view(e.drafter()) == "dspark" && kept == 6 && max_kept_w == 1 &&
+                g_adaptive_freed == 2 && lw_ok && tokens(e) == plain_ref,
+            label + " (drafter=" + std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+                ", max_w=" + std::to_string(max_kept_w) + ", adaptive_freed=" + std::to_string(g_adaptive_freed) +
+                ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+    };
+    run_dspark_reopen(false, "DSpark + lookup disable reopen re-prunes slow widths and frees adaptive plan");
+    run_dspark_reopen(true, "DSpark + lookup cap-to-3 reopen re-prunes slow widths and frees adaptive plan");
+    {  // (3) Widths > 1 slow at 4/8 experts become fast at 6/8 experts after lookup disable reclaims gather buffers ->
+       //     Pass 2 re-evaluates check_drafter at kept=6 and restores full width w=7!
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 5000;
+        if (dk == 0) return 100000;
+        const int cur_exp = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+        if (w > 1) return cur_exp < 6 ? 25000 : 0;
+        return 0;
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      int max_kept_w = 0;
+      for (int w : e.widths()) max_kept_w = std::max(max_kept_w, w);
+      check(loaded && std::string_view(e.drafter()) == "dspark" && kept == 6 && max_kept_w == 7 &&
+                g_adaptive_freed == 1 && e.lookup_widths().empty() && tokens(e) == plain_ref,
+            "DSpark + lookup disable reopen restores w=7 when fast at higher residency (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+                ", max_w=" + std::to_string(max_kept_w) + ", adaptive_freed=" + std::to_string(g_adaptive_freed) +
+                "): " + err);
+    }
+    {  // (4) At 4/8 experts w=1 passes (pruned to <=1), then lookup disable reopens at 6/8 where all DSpark widths are
+       //     slower than plain -> Pass 2 re-evaluates check_drafter and disables DSpark completely (reclaiming all 8).
+      reset_hooks();
+      delegated->set_expert_residency = nullptr;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 256ull << 20;
+      g_dflash_savings = 0;
+      g_session_bytes = 256ull << 20;
+      g_est_gather_row = 32ull << 20;
+      g_size_add_gather = true;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_allow_adaptive_mock = true;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 2000;
+        if (dk == 0) return 50000;
+        const int cur_exp = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+        if (cur_exp < 6) return w <= 1 ? 100 : 25000;
+        return 25000;  // all DSpark widths slower than plain at 6/8
+      };
+      EngineOptions eo = base_opts();
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(packed_moe_ds, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && std::string_view(e.drafter()) == "none" && kept == 8 && e.lookup_widths().empty() &&
+                tokens(e) == plain_ref,
+            "DSpark + lookup disable reopen disables drafter when all widths slow at new residency (drafter=" +
+                std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    std::error_code ec;
+    std::filesystem::remove(packed_moe_ds, ec);
   }
   {
     std::error_code ec;
@@ -3331,13 +3527,15 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
                                                    spec::kOffloadTimingReps);
     check(ev.keep_round[1] && !ev.keep_round[2],
           "evaluate_offload_drafter: Student-t margin at reps=5 keeps 1.5-sigma excess and drops 2.5-sigma excess");
-    const double e3 = 1.0 + 0.75 + 0.75 * 0.75 + 0.75 * 0.75 * 0.75;  // geom_expected(3, 0.75) = 2.734375
+    const double e3 = 1.0 + 0.75 * 3.0;  // RoundChooser narrow model: 1 + 0.75 * w = 3.25
     const auto lev_keep = spec::evaluate_offload_lookup({3}, {10.6 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
-                                                        {}, spec::kOffloadTimingReps);
+                                                        {}, 0.10, spec::kOffloadTimingReps);
     const auto lev_drop = spec::evaluate_offload_lookup({3}, {11.0 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
-                                                        {}, spec::kOffloadTimingReps);
-    check(lev_keep.keep_any && !lev_drop.keep_any,
-          "evaluate_offload_lookup: Student-t margin at reps=5 keeps 1.5-sigma excess and drops 2.5-sigma excess");
+                                                        {}, 0.10, spec::kOffloadTimingReps);
+    const auto lev_small_n = spec::evaluate_offload_lookup({3}, {11.0 * e3}, {0.4 * e3}, {true}, 10.0, 0.0, true, 10.0,
+                                                           {}, 0.10, 3);
+    check(lev_keep.keep_any && !lev_drop.keep_any && lev_small_n.keep_any,
+          "evaluate_offload_lookup: Student-t margin at reps=5 keeps 1.5-sigma and drops 2.5-sigma (kept at reps=3)");
   }
   {
     // Tree plans:
@@ -3780,9 +3978,10 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
     {
       // Zero displacement penalty (plain_ms_no_lookup == plain_ms): Student-t hysteresis keeps borderline w=3,
       // drops clearly slower w=7 and w=15, and drops wide w=31 when w=15 is dropped.
-      // geom_expected(3, 0.75) = 2.734375 -> 28.0 / 2.734375 = 10.24 ms/tok vs plain 10.0 (SE 0.4 -> within margin).
+      // 1 + 0.75 * 3 = 3.25 -> 33.3 / 3.25 = 10.25 ms/tok vs plain 10.0 (SE 0.4 -> within margin).
+      // 1 + 0.75 * 7 = 6.25 -> 80.0 / 6.25 = 12.8 ms/tok; 1 + 0.75 * 15 = 12.25 -> 150.0 / 12.25 = 12.24 ms/tok.
       const std::vector<int> gw = {3, 7, 15, 31};
-      const std::vector<double> lms = {28.0, 50.0, 60.0, 40.0};
+      const std::vector<double> lms = {33.3, 80.0, 150.0, 40.0};
       const std::vector<double> lse = {0.5, 0.3, 0.3, 0.3};
       const std::vector<bool> ltimed = {true, true, true, true};
       const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 10.0, 0.4, true, 10.0, {});
@@ -3793,10 +3992,10 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
     }
     {
       // Gather-buffer displacement penalty: plain drops from 20.0 ms to 15.0 ms without lookup (5.0 ms penalty).
-      // Even though w=3 hits at 12.0 ms/tok (< 20.0 ms), 10% hit rate cannot repay 5.0 ms penalty on 90% misses ->
+      // Even though w=3 hits at 12.0 ms/tok (< 20.0 ms), 10% token share cannot repay displacement penalty ->
       // disables all lookup widths.
       const std::vector<int> gw = {3, 7, 15};
-      const std::vector<double> lms = {32.8, 70.0, 120.0};
+      const std::vector<double> lms = {39.0, 100.0, 180.0};
       const std::vector<double> lse = {0.2, 0.2, 0.2};
       const std::vector<bool> ltimed = {true, true, true};
       const std::vector<double> t_cap = {18.5, 19.2, 20.0};
@@ -3805,10 +4004,11 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
             "evaluate_offload_lookup: permanent gather-buffer displacement penalty disables lookup");
     }
     {
-      // Narrower width wins: w=3 is fast (4.0 ms -> ~1.46 ms/tok) and small penalty (0.5 ms vs disabled), while
-      // w=7 and w=15 are slow -> caps to max_narrow_width == 3.
+      // Narrower width wins: w=3 is fast (4.0 ms -> ~1.23 ms/tok) and small penalty (0.5 ms vs disabled), while
+      // w=7 (120 ms -> 19.2 ms/tok) and w=15 (240 ms -> 19.6 ms/tok) lose once displacement penalty is priced ->
+      // caps to max_narrow_width == 3.
       const std::vector<int> gw = {3, 7, 15, 31};
-      const std::vector<double> lms = {4.0, 60.0, 120.0, 80.0};
+      const std::vector<double> lms = {4.0, 120.0, 240.0, 80.0};
       const std::vector<double> lse = {0.1, 0.2, 0.2, 0.2};
       const std::vector<bool> ltimed = {true, true, true, true};
       const std::vector<double> t_cap = {18.0, 19.0, 20.0, 20.0};
@@ -3816,6 +4016,30 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
       check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
                 !ev.keep_width[2] && !ev.keep_width[3],
             "evaluate_offload_lookup: caps to narrow width w=3 when w=3 beats reclaimed plain and w>=7 lose");
+    }
+    {
+      // Narrow w=15 matches RoundChooser's linear acceptance (1 + 0.75 * 15 = 12.25 tok/hit, NOT geometric ~3.96):
+      // 90 ms at w=15 -> 7.35 ms/tok < 10.0 ms plain -> KEPT, so wide w=31 (180 ms -> ~7.1 ms/tok) survives too!
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {25.0, 50.0, 90.0, 180.0};
+      const std::vector<double> lse = {0.2, 0.2, 0.2, 0.2};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 10.0, 0.1, true, 10.0, {});
+      check(ev.keep_any && !ev.dropped_any && ev.max_narrow_width == 15 && ev.keep_width[2] && ev.keep_width[3],
+            "evaluate_offload_lookup: w=15 uses RoundChooser's 1 + 0.75*w (12.25 tok/hit) so fast w=15 and w=31 stay");
+    }
+    {
+      // Token-share blending: at hit_rate = 0.10, w=15 hitting at 10.0 ms/tok (122.5 ms / 12.25) saves 1.0 ms/tok
+      // across the 10% copied token share, which MUST NOT outweigh a 5.0 ms permanent displacement penalty on plain!
+      // (Round-share weighting inflated the hit share with w to 57.6% and falsely kept w=15.)
+      const std::vector<int> gw = {15};
+      const std::vector<double> lms = {122.5};
+      const std::vector<double> lse = {0.2};
+      const std::vector<bool> ltimed = {true};
+      const std::vector<double> t_cap = {20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 15.0, t_cap, 0.10);
+      check(!ev.keep_any && ev.dropped_any && ev.max_narrow_width == 0,
+            "evaluate_offload_lookup: blends by token share so wide w=15 does not inflate hit share vs displacement");
     }
 
     // 8b) End-to-end mapped MoE offload with gather-buffer displacement (32 MiB/row -> 16 rows = 512 MiB = 4 experts).
@@ -3957,6 +4181,111 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
             "combined slow recommended drafter + slow default lookup disables both, reclaims all 8 experts, and "
             "updates drafter adjustment text (drafter=" +
                 std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+    }
+    {  // 8d) Recommended drafter list [dflash2, mtp]: lookup state & adjustments are isolated across advance() trials
+       //     and restored accurately when advance() rolls back to *longest.
+      const std::string packed_rec_lk =
+          (std::filesystem::temp_directory_path() /
+           ("elastic_load_offload_rec_lk-" + std::to_string(os::process_id()) + ".flyx"))
+              .string();
+      {
+        ModelFile two;
+        std::string werr;
+        check(two.open(tiny_base, &werr) &&
+                  two.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                  modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_rec_lk,
+                                          &werr),
+              "write packed recommended [dflash2, mtp] fixture for lookup isolation: " + werr);
+      }
+      auto setup_rec_lk = [&](uint64_t df_bytes, uint64_t mtp_bytes,
+                              std::function<int(int, int, bool)> delay_fn) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_expert_caps = true;
+        g_mapped_experts = true;
+        g_model_experts = 8;
+        g_target_bytes = 2ull << 30;
+        g_expert_bytes = 128ull << 20;
+        g_dflash_bytes = df_bytes;
+        g_dflash_savings = 0;
+        g_mtp_bytes = mtp_bytes;
+        g_ws_per_row = 128ull << 10;
+        g_est_runtime = true;
+        g_mapped_read_bytes_per_ms = 1e12;
+        g_gpu_only_kv = true;
+        g_seq_per_ctx_bytes = 128ull << 10;  // 8192 ctx = 1024 MiB, 4096 = 512 MiB, 2048 = 256 MiB
+        g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + (1280ull << 20) +
+                      256 * g_ws_per_row + (64ull << 20);
+        g_round_delay_us_fn = std::move(delay_fn);
+      };
+      {  // (1) Trial 1 (dflash2) disables lookup and hits gpu_cut (ctx < 8192) -> advance() to Trial 2 (mtp) resets
+         //     lookup=on and strips Trial 1's lookup adjustment so fast lookup on mtp stays enabled at full 8192 ctx.
+        int dflash_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 128ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) {
+                  ++dflash_lookup_timed;
+                  return 50000;  // slow lookup on dflash2 -> disables lookup on Trial 1
+                }
+                return 100;  // fast lookup on mtp -> stays enabled on Trial 2
+              }
+              return 100;
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        const bool loaded = e.load(packed_rec_lk, eo, &err);
+        check(loaded && dflash_lookup_timed > 0 && std::string_view(e.drafter()) == "mtp" &&
+                  e.options().max_ctx == 8192 && !e.lookup_widths().empty() && !find_adj(e, "lookup") &&
+                  tokens(e) == plain_ref_tokens,
+              "advance() resets lookup state and strips lookup adjustment before trying next recommended drafter "
+              "(drafter=" +
+                  std::string(e.drafter()) + ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", df_lk=" + std::to_string(dflash_lookup_timed) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+      }
+      {  // (2) Rollback to *longest: Trial 1 (dflash2) caps lookup to {3} and hits gpu_cut with longer ctx (5120);
+         //     Trial 2 (mtp) loads at shorter ctx (4096 >= kMinFittedCtx) and disables lookup -> rollback restores
+         //     dflash2's max 3 (lookup=true, lookup_max_width=3).
+        int mtp_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;  // caps to {3} on dflash2
+                if (g_opened_mtp) {
+                  ++mtp_lookup_timed;
+                  return 50000;  // disables on mtp
+                }
+              }
+              return 100;
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        const bool loaded = e.load(packed_rec_lk, eo, &err);
+        const LoadAdjustment* la = find_adj(e, "lookup");
+        const std::vector<int> expect_w = {3};
+        check(loaded && mtp_lookup_timed > 0 && std::string_view(e.drafter()) == "dflash2" &&
+                  e.options().max_ctx < 8192 && e.lookup_widths() == expect_w && la && la->to == "max 3" &&
+                  tokens(e) == plain_ref_tokens,
+              "advance() rollback to *longest restores longest drafter's lookup state (drafter=" +
+                  std::string(e.drafter()) + ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
+      }
+      std::error_code ec;
+      std::filesystem::remove(packed_rec_lk, ec);
     }
   }
 

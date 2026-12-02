@@ -36,7 +36,9 @@ extern "C" {
  *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
  * ABI 67: flyx_open_options::device_reserve and prefill_rows (0 = unset); flyx_load_estimate::graph_room_bytes
  *         (estimated round-graph headroom from graph_prices(cc) and model blocks/drafters);
- *         flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none). */
+ *         flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none),
+ *         mapped_cold_host_share (actual cold-route share from placement histograms, 0 = unmeasured), and
+ *         mapped_resident_visit_ms (measured 1-row all-device MoE visit time in ms, 0 = unmeasured). */
 #define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1179,6 +1181,12 @@ typedef struct {
   /* ABI 67: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
    * millisecond (0 when unmeasured or no mapped experts). */
   double mapped_read_bytes_per_ms;
+  /* ABI 67: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted by
+   * placement histograms across mapped layers (0 when no placement histogram is available). */
+  double mapped_cold_host_share;
+  /* ABI 67: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
+   * measure_reads() (0 when unmeasured). */
+  double mapped_resident_visit_ms;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

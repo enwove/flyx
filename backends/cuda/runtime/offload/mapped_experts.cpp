@@ -1774,6 +1774,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }, route_for, 9);
     };
     const double none = visit_ms(0), some = visit_ms(n);
+    if (none > 0) resident_visit_ms_ = none;
     if (none > 0 && some > none && host_bytes)
       read_ms_per_byte_ = (some - none) / (double(n) * double(host_bytes));
     if (verbose_)
@@ -1782,11 +1783,29 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
                    read_ms_per_byte_ > 0 ? 1e-6 / read_ms_per_byte_ : 0., n, top_k, 1e3 * some, 1e3 * none);
   } catch (const std::exception& e) {
     read_ms_per_byte_ = 0;  // priced at the copy rate instead
+    resident_visit_ms_ = 0;
     if (verbose_) std::fprintf(stderr, "flyx-cuda: decode's host reads not measured (%s)\n", e.what());
   }
   if (st) cudaStreamDestroy(st);
   for (void* p : buffers) cudaFree(p);
   cudaGetLastError();
+}
+
+double ExpertAddressSpace::cold_host_share() const {
+  std::shared_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  double total = 0.0, cold = 0.0;
+  for (const auto& pair : pairs_) {
+    const auto it = histograms_.find(pair.weights);
+    if (it == histograms_.end()) continue;
+    const auto& order = it->second.order;
+    for (size_t e = 0; e < order.scores.size(); ++e) {
+      const double s = double(order.scores[e]);
+      total += s;
+      if (!resident(pair.weights, size_t(order.slot[e]))) cold += s;
+    }
+  }
+  return total > 0.0 ? std::clamp(cold / total, 0.0, 1.0) : 0.0;
 }
 
 HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,

@@ -121,6 +121,9 @@ public:
   // the GEMM a round runs (a one-row gate|up visit with and without host experts), for pricing moves.
   void measure_reads(flyx_bmodel* model);
   double read_ms_per_byte() const { return read_ms_per_byte_; }
+  double resident_visit_ms() const { return resident_visit_ms_; }
+  // Fraction of routed MoE visits hitting host experts across mapped layers from current placement histograms (0 if none).
+  double cold_host_share() const;
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
@@ -240,8 +243,8 @@ private:
   size_t requests_ = 0;
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
-  std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
-  std::mutex mutex_;
+  mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;
@@ -271,7 +274,7 @@ private:
   // Measured on this machine: ms a host page byte takes decode to read in place (measure_reads) and a kernel to copy
   // (measure_copies), a swapped expert byte (the swaps' copies, decaying) and a page pair (copies and remaps: every
   // exchange's time over its pairs since the load, pair_time_ / pairs_timed_); 0 until measured.
-  double read_ms_per_byte_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  double read_ms_per_byte_ = 0, resident_visit_ms_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;
 };
 } // namespace flyx::cuda

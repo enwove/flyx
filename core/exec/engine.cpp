@@ -2549,10 +2549,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
     std::string vision_device;
     int ple_placement = 0;
+    bool lookup = true;
+    int lookup_max_width = -1;
   };
+  const bool req_lookup = opt_.lookup;
+  const int req_lookup_max_width = lookup_max_width_;
   std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
   size_t next_drafter = 0;
   bool settled = !recommended || !opt_.elastic_load;  // the drafter is the load's: no other is tried
+  std::vector<std::string> offload_drafter_checked;
+  std::vector<std::string> offload_lookup_checked;
+  std::vector<std::string> offload_slow_drafters;
   auto tear_down = [&] {
     plans_.free(api_);
     if (bm_) {
@@ -2580,15 +2587,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto next_or_longest = [&]() -> bool {
     strata_spent_ms_ = 0;
     std::vector<LoadAdjustment> kept = load_adjustments_;
-    std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+    std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights" || a.kind == "lookup"; });
     while (next_drafter < later_drafters.size())
-      if (draft_with(later_drafters[next_drafter++], req_dw, kept)) return true;
+      if (draft_with(later_drafters[next_drafter++], req_dw, kept)) {
+        opt_.lookup = req_lookup;
+        lookup_max_width_ = req_lookup_max_width;
+        return true;
+      }
     settled = true;  // the load to make is the last
     const Drafted* longest = nullptr;
     for (const Drafted& d : drafted)
       if (!longest || d.ctx > longest->ctx) longest = &d;
     if (!longest) {
       if (!draft_with("none", req_dw, kept)) return false;
+      opt_.lookup = req_lookup;
+      lookup_max_width_ = req_lookup_max_width;
       drafter_named = false;  // none, chosen by the load: it may shorten prefill passes as for any file
       upsert_adj("drafter", listed, "none",
                  "Speculative drafter (" + listed + ") skipped due to tight VRAM; " +
@@ -2599,6 +2612,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     vdev = back.vdev;
     opt_.vision_device = back.vision_device;
     ple_placement = back.ple_placement;
+    opt_.lookup = back.lookup;
+    lookup_max_width_ = back.lookup_max_width;
+    // Re-evaluate offload pruning on the final settled reload so in-place pruned drafter/lookup widths are not restored.
+    offload_drafter_checked.clear();
+    offload_lookup_checked.clear();
     return draft_with(back.drafter, back.dw, back.adjustments);
   };
   // Another drafter of the file's list: the fit's state back at its start (the caller's caps, no probe, no retry, the
@@ -2635,9 +2653,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
 
   int asked_ctx = 0;
-  std::vector<std::string> offload_drafter_checked;
-  std::vector<std::string> offload_lookup_checked;
-  std::vector<std::string> offload_slow_drafters;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -3275,10 +3290,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Evaluate whether the active drafter and/or prompt lookup actually beat plain decoding while offloading weights.
     // On tight VRAM where experts or dense layers are offloaded, speculative verification reads more cold weights per
     // round, and both neural drafters and wide-round gather buffers displace resident target weights.
-    const std::string lookup_eval_key = drafter_ + "|lookup=" + std::to_string(lookup_max_width_);
+    const std::string lookup_state_tag = opt_.lookup ? std::to_string(lookup_max_width_) : "off";
+    const std::string drafter_eval_key = drafter_ + "|lookup=" + lookup_state_tag;
+    const std::string lookup_eval_key = drafter_ + "|lookup=" + lookup_state_tag;
     const bool check_drafter =
         model_->drafters() > 0 &&
-        std::find(offload_drafter_checked.begin(), offload_drafter_checked.end(), drafter_) ==
+        std::find(offload_drafter_checked.begin(), offload_drafter_checked.end(), drafter_eval_key) ==
             offload_drafter_checked.end();
     const bool check_lookup =
         !plans_.given.empty() &&
@@ -3369,33 +3386,51 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (out_lay) *out_lay = cand_lay;
             if (cand_exp <= resident_experts && cand_lay <= resident_layers) return plain_ms;
             double mapped_rate = 0.0;
-            if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0)
+            double cold_host_share = 0.0;
+            double resident_visit_ms = 0.0;
+            if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0) {
               mapped_rate = mi.mapped_read_bytes_per_ms;
+              cold_host_share = mi.mapped_cold_host_share;
+              resident_visit_ms = mi.mapped_resident_visit_ms;
+            }
             if (mapped_rate <= 0.0 || cand_lay > resident_layers) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             if (mapped_rate <= 0.0) mapped_rate = dma_rate;
-            constexpr double kMaxReclaimShare = 0.9;
-            const double max_reclaim_ms = kMaxReclaimShare * plain_ms;
+            const plan::JointShape shape =
+                joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg);
+            // When measure_reads() timed an all-device 1-row MoE visit, it gives a direct hardware floor on
+            // non-offload GPU work (plain_ms - moe_visits * resident_visit_ms). Otherwise (streamed dense layers
+            // or backends without measure_reads()), apply a documented 90% fallback heuristic safety floor so
+            // plain_ms_est stays strictly positive.
+            constexpr double kFallbackReclaimShare = 0.9;
+            const double measured_floor_ms =
+                (resident_visit_ms > 0.0 && shape.moe_visits > 0) ? double(shape.moe_visits) * resident_visit_ms : 0.0;
+            const double max_reclaim_ms =
+                measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
+                                        : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
             if (cand_exp > resident_experts) {
-              const plan::JointShape shape =
-                  joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg);
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
-                const double exp_saved_bytes = double(shape.moe_visits) * double(cand_exp - resident_experts) *
-                                               (double(shape.topk) / double(shape.experts)) * double(shape.expert_bytes);
-                exp_saved_ms = exp_saved_bytes / mapped_rate;
                 if (shape.experts > resident_experts)
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
+                if (cold_host_share > 0.0 && cold_host_share <= 1.0) {
+                  // Price actual warm-placed cold traffic from placement histograms instead of uniform routing.
+                  const double cold_total_bytes = double(shape.moe_visits) * cold_host_share * double(shape.topk) *
+                                                  double(shape.expert_bytes);
+                  exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / mapped_rate);
+                } else {
+                  const double exp_saved_bytes = double(shape.moe_visits) * double(cand_exp - resident_experts) *
+                                                 (double(shape.topk) / double(shape.experts)) *
+                                                 double(shape.expert_bytes);
+                  exp_saved_ms = exp_saved_bytes / mapped_rate;
+                }
               } else if (base_cur.offload_pinned_bytes > after_exp.offload_pinned_bytes) {
                 const double exp_saved_bytes = double(base_cur.offload_pinned_bytes - after_exp.offload_pinned_bytes);
                 exp_saved_ms = exp_saved_bytes / mapped_rate;
                 exp_cold_frac = exp_saved_bytes / double(base_cur.offload_pinned_bytes);
               }
-              // Warm expert placement hits far better than uniform routing, and non-offload GPU work (attention,
-              // embeddings, resident weights) remains even when every cold expert becomes resident, so cap cold-expert
-              // savings to exp_cold_frac * kMaxReclaimShare * plain_ms.
               saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * max_reclaim_ms);
             }
             if (cand_lay > resident_layers && after_exp.offload_pageable_bytes > best_e.offload_pageable_bytes) {
@@ -3412,8 +3447,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const uint64_t target_fp = gpu_footprint(cur_est, cur_gather_rows);
 
           bool restarted_from_drafter = false;
+          bool pruned_drafter_adj_this_pass = false;
+          std::optional<LoadAdjustment> prev_drafter_adj_before_prune;
           if (check_drafter) {
-            offload_drafter_checked.push_back(drafter_);
+            offload_drafter_checked.push_back(drafter_eval_key);
             double plain_ms_est = plain_ms;
             {
               interfaces::ModelOptions mo_plain = mo;
@@ -3488,8 +3525,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     restarted_from_drafter = true;
                   } else {
                     std::vector<LoadAdjustment> kept = load_adjustments_;
-                    std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+                    std::erase_if(kept, [](const LoadAdjustment& a) {
+                      return a.kind == "draft_weights" || a.kind == "lookup";
+                    });
                     if (draft_with("none", req_dw, kept)) {
+                      opt_.lookup = req_lookup;
+                      lookup_max_width_ = req_lookup_max_width;
                       drafter_named = false;
                       settled = true;
                       upsert_adj("drafter", prev, "none",
@@ -3505,8 +3546,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   log::info("flyx: disabling drafter %s while offloading weights (%s)", prev.c_str(), rate_buf);
                   tear_down();
                   std::vector<LoadAdjustment> kept = load_adjustments_;
-                  std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights"; });
+                  std::erase_if(kept, [](const LoadAdjustment& a) {
+                    return a.kind == "draft_weights" || a.kind == "lookup";
+                  });
                   if (draft_with("none", req_dw, kept)) {
+                    opt_.lookup = req_lookup;
+                    lookup_max_width_ = req_lookup_max_width;
                     drafter_named = false;
                     settled = true;
                     upsert_adj("drafter", prev, "none",
@@ -3533,7 +3578,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     kept_ms.push_back(round_ms_[i]);
                     kept_se.push_back(i < round_ms_se_.size() ? round_ms_se_[i] : 0.0);
                     kept_timed.push_back(round_timed_[i]);
-                    kept_ms_per_tok.push_back(round_ms_per_token_[i]);
+                    kept_ms_per_tok.push_back(i < round_ms_per_token_.size() ? round_ms_per_token_[i] : 0.0);
                     kept_trunks.push_back(round_trunks_[i]);
                   } else if (plans_.rounds[i]) {
                     api_->plan_free(plans_.rounds[i]);
@@ -3609,6 +3654,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 }
                 if (drafter_.empty()) drafter_ = "none";
                 if (drafter_ != prev_drafter) {
+                  for (const auto& a : load_adjustments_)
+                    if (a.kind == "drafter") prev_drafter_adj_before_prune = a;
+                  pruned_drafter_adj_this_pass = true;
                   log::info("flyx: pruned slow offloaded drafter(s): %s -> %s", prev_drafter.c_str(), drafter_.c_str());
                   upsert_adj("drafter", prev_drafter, drafter_,
                              "Dropped offloaded drafter(s) slower than plain decoding; keeping " + drafter_);
@@ -3639,11 +3687,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
           // Evaluate prompt lookup under weight offload: wide lookup rounds allocate up to FLYX_MAX_ROWS gather
           // buffers (displacing resident experts) and activate far more cold experts per round than plain decoding.
-          const std::string cur_lookup_key = drafter_ + "|lookup=" + std::to_string(lookup_max_width_);
+          const std::string cur_lookup_key =
+              drafter_ + "|lookup=" + (opt_.lookup ? std::to_string(lookup_max_width_) : "off");
           if (!plans_.given.empty() &&
               std::find(offload_lookup_checked.begin(), offload_lookup_checked.end(), cur_lookup_key) ==
                   offload_lookup_checked.end()) {
             offload_lookup_checked.push_back(cur_lookup_key);
+            auto restore_pruned_drafter_adj = [&] {
+              if (!pruned_drafter_adj_this_pass) return;
+              std::erase_if(load_adjustments_, [](const LoadAdjustment& a) { return a.kind == "drafter"; });
+              if (prev_drafter_adj_before_prune) load_adjustments_.push_back(*prev_drafter_adj_before_prune);
+            };
             const int no_lookup_rows = needed_gather_rows(*model_, false, 0);
             int no_lookup_exp = resident_experts, no_lookup_lay = resident_layers;
             const double plain_ms_no_lookup =
@@ -3681,6 +3735,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 log::info("flyx: disabling prompt lookup while offloading weights (%s)", rate_buf);
                 opt_.lookup = false;
                 lookup_max_width_ = 0;
+                const bool reclaims_vram = no_lookup_exp > resident_experts || no_lookup_lay > resident_layers ||
+                                           (cur_est.gather_row_bytes > 0 && no_lookup_rows < cur_gather_rows);
+                if (reclaims_vram) restore_pruned_drafter_adj();
                 for (auto& a : load_adjustments_) {
                   if (a.kind == "drafter") {
                     const std::string from = "running with prompt lookup";
@@ -3690,8 +3747,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 }
                 upsert_adj("lookup", "on", "off",
                            "Prompt lookup disabled while offloading weights (" + std::string(rate_buf) + ")");
-                const bool reclaims_vram = no_lookup_exp > resident_experts || no_lookup_lay > resident_layers ||
-                                           (cur_est.gather_row_bytes > 0 && no_lookup_rows < cur_gather_rows);
                 if (reclaims_vram) {
                   tear_down();
                   restart_fit(/*drafter_changed=*/true);
@@ -3730,6 +3785,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 upsert_adj("lookup", "on", "max " + std::to_string(lev.max_narrow_width),
                            "Prompt lookup capped to width " + std::to_string(lev.max_narrow_width) +
                                " while offloading weights");
+                restore_pruned_drafter_adj();
                 tear_down();
                 restart_fit(/*drafter_changed=*/true);
                 continue;
@@ -3779,8 +3835,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       int longest = 0;
       for (const Drafted& d : drafted) longest = std::max(longest, d.ctx);
       const bool longer = opt_.max_ctx > longest;
-      drafted.push_back(
-          {opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_, vdev, opt_.vision_device, ple_placement});
+      drafted.push_back({opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_, vdev, opt_.vision_device,
+                         ple_placement, opt_.lookup, lookup_max_width_});
       // --kv-gpu caps the GPU's part only where the K/V past it went to host memory (else all of it is there).
       const bool gpu_cut = opt_.max_ctx < asked_ctx && budget_.ctx_limit == plan::CtxLimit::kGpu &&
                            (opt_.kv_gpu < 0 || budget_.layout.device_positions >= opt_.max_ctx);

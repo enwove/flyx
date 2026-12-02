@@ -611,7 +611,7 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
     return ev;
   }
 
-  constexpr double kNarrowPrior = 0.75;           // matches RoundChooser::lookup_accept_
+  constexpr double kNarrowPrior = 0.75;           // accepted fraction of width, matching RoundChooser::lookup_accept_
   constexpr double kWidePrior = 1.0 - 0.25 / 16;  // matches RoundChooser::kLookPriorMisses / kLookPriorDrafts
   const double h = std::clamp(hit_rate, 1e-3, 1.0);
   const double se_plain = plain_se > 0.0 ? plain_se : 0.0;
@@ -638,17 +638,18 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
     const double scale = t_plain_cap / plain_ms;
     const double l_est = lookup_ms[i] * scale;
     const double se_l = (i < lookup_se.size() && lookup_se[i] > 0.0) ? lookup_se[i] * scale : 0.0;
-    const double exp_tok = geom_expected(w, kNarrowPrior);
+    // Matches RoundChooser::candidates(): narrow lookup expects 1 + lookup_accept_ * w tokens per hit.
+    const double exp_tok = 1.0 + kNarrowPrior * double(w);
     const double hit_ms_tok = l_est / exp_tok;
     const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
     const bool slower_on_hit =
         hit_ms_tok > t_plain_cap + t_crit * sigma_delta_hit && (hit_ms_tok - t_plain_cap) > 1e-6;
 
-    const double e_blend = h * exp_tok + (1.0 - h);
-    const double blend_ms_tok = (h * l_est + (1.0 - h) * t_plain_cap) / e_blend;
+    // Blend by token share h so the assumed copied-token fraction of the workload does not grow with width w.
+    const double blend_ms_tok = h * hit_ms_tok + (1.0 - h) * t_plain_cap;
     const double penalty = std::max(0.0, t_plain_cap - t_plain_0);
-    const double delta = (h * exp_tok / e_blend) * (hit_ms_tok - t_plain_cap) + penalty;
-    const double sigma_delta = (h * exp_tok / e_blend) * sigma_delta_hit;
+    const double delta = h * (hit_ms_tok - t_plain_cap) + penalty;
+    const double sigma_delta = h * sigma_delta_hit;
     const bool slower_than_disabled = delta > t_crit * sigma_delta && delta > 1e-6;
 
     if (ev.best_hit_ms_per_tok == 0.0 || hit_ms_tok < ev.best_hit_ms_per_tok) ev.best_hit_ms_per_tok = hit_ms_tok;
@@ -692,7 +693,7 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
       }
       const double l_est = lookup_ms[i] * scale_kept;
       const double se_l = (i < lookup_se.size() && lookup_se[i] > 0.0) ? lookup_se[i] * scale_kept : 0.0;
-      const double exp_tok = geom_expected(w, kNarrowPrior);
+      const double exp_tok = 1.0 + kNarrowPrior * double(w);
       const double hit_ms_tok = l_est / exp_tok;
       const double sigma_delta_hit = std::hypot(se_l / exp_tok, se_plain);
       const bool slower_on_hit =
