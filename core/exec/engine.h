@@ -659,6 +659,7 @@ class Engine {
   // gets cheaper; their lowerings and frees are the workspace's first cost points.  Without them no loan is priced.
   // False where the lent pages did not come back to the load's split.
   bool time_loan_passes();
+  uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_

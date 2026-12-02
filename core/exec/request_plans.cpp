@@ -1268,6 +1268,12 @@ flyx_seq_limits Engine::pass_limits(Session& s) const {
   return lim;
 }
 
+uint64_t Engine::prefill_loan_host_room() const {
+  const uint64_t os_room =
+      plan::ResidencyFitter::host_room(os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  return std::min(host_ledger_.available(), os_room);
+}
+
 bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note) {
   if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return false;
   std::lock_guard<std::mutex> loan_lock(loan_mu_);
@@ -1319,10 +1325,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   req.align = prefill_align_;
   req.max_rows = max_rows;
   req.free_vram = ledger_.available();
-  const auto ram = os::host_memory();
-  const uint64_t os_host_room =
-      plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-  req.host_free = std::min(host_ledger_.available(), os_host_room);
+  req.host_free = prefill_loan_host_room();
   req.weights_at = [this](int e) { return plan_weights_at(e); };
   req.workspace_at = [this](int r) { return loan_workspace_at(r); };
   req.pass_times = &pass_times;
@@ -1713,6 +1716,8 @@ bool Engine::time_loan_passes() {
     api_->memory(bm_, &after_seq);
     const uint64_t seq_bytes = before_seq.free > after_seq.free ? before_seq.free - after_seq.free : 0;
     const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
+    // Each fit is relative to load_experts. Compare the cumulative lend with the room before any pages moved.
+    const uint64_t host_room = prefill_loan_host_room();
     const KeepLentPages keep(api_, bm_);
     std::vector<int32_t> tokens;
     double last_row_ms = 0;
@@ -1724,6 +1729,10 @@ bool Engine::time_loan_passes() {
           const auto fit = plan::lend_to_fit(load_experts, ws - room, weights_at);
           if (!fit) {
             stopped = std::to_string(rows) + " rows: no split leaves room for their workspace";
+            break;
+          }
+          if (fit->host_bytes > host_room) {
+            stopped = std::to_string(rows) + " rows: the lend exceeds host headroom";
             break;
           }
           want = std::min(experts, fit->experts);

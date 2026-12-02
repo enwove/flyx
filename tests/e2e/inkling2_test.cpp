@@ -3696,6 +3696,20 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "first-pass timing rejects a generation that starts and finishes within the pass");
   }
 
+  {
+    g_loan_mock.reset(1024);
+    std::string err;
+    Engine e;
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    opts.kv_ram = int64_t(3 * g_loan_mock.expert_bytes / 2);
+    check(e.load(model_path, opts, &err), "load with host headroom for only one expert: " + err);
+    check(e.loan_pass_times().widths() == std::vector<int>({256, 512}) &&
+              std::find(g_loan_mock.residency_history.begin(), g_loan_mock.residency_history.end(), 0) ==
+                  g_loan_mock.residency_history.end() && g_loan_mock.current_experts == 2,
+          "loan probe tests cumulative host room before shrinking: 512 rows fit, 1024 would lend two experts");
+  }
+
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every
   // expert plane (granularity over the smallest plane's bytes an expert, here more than the two resident: all of
   // them), each leg timed apart (the mock's shrink 2 ms and grow 8 ms an expert: asymmetric); the temporary
