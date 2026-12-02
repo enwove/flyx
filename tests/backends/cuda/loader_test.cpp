@@ -2009,6 +2009,18 @@ void cold_archive_bounce() {
                 m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
             "cold archive pinned and bounce allocation parity");
   }
+  // When layer_bytes[i] > bank_bytes (wide layer slots), fit_pinned must account for slot_bytes(0) + slot_bytes(1).
+  {
+    OffloadPlan wide;
+    wide.cold.bank_bytes = 4u << 20;
+    wide.cold.layer_bytes[0] = 12u << 20;
+    wide.cold.layer_bytes[1] = 8u << 20;
+    wide.cold.archive_bytes = 64u << 20;
+    wide.pinned_bytes = wide.cold.archive_bytes;
+    wide.fit_pinned(20u << 20);
+    require(wide.cold.bounce && wide.pinned_bytes == (20u << 20) && wide.pageable_bytes == (64u << 20),
+            "fit_pinned accounts for slot_bytes(0) + slot_bytes(1) when layer_bytes exceeds bank_bytes");
+  }
 }
 
 // A PLE table beside cold experts: on the host it takes the room the experts' host storage leaves, and it counts in

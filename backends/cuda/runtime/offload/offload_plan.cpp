@@ -21,8 +21,9 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
     bounce_layers = true;
   }
   if (pinned_bytes <= budget) return;
-  if (cold.archive_bytes > size_mul(2, cold.bank_bytes) && !cold.bounce) {
-    pinned_bytes = size_add(pinned_bytes - cold.archive_bytes, size_mul(2, cold.bank_bytes));
+  const size_t bounce_bytes = size_add(cold.slot_bytes(0), cold.slot_bytes(1));
+  if (cold.archive_bytes > bounce_bytes && !cold.bounce) {
+    pinned_bytes = size_add(pinned_bytes - cold.archive_bytes, bounce_bytes);
     pageable_bytes = size_add(pageable_bytes, cold.archive_bytes);
     cold.bounce = true;
   }
