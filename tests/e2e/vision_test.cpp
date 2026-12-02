@@ -27,6 +27,7 @@
 #include "core/session/store.h"
 #include "core/vision/image.h"
 #include "core/vision/media_span.h"
+#include "backends/common/snapshot_format.h"
 #include "flyx/backend_abi.h"
 #include "models/vision/preprocess.h"
 #include "ops/dtype/ref.h"
@@ -1172,6 +1173,23 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     in.snap_rope_delta = -2;
     CHECK(api->prefill_ex(pplan, seq, &in, nullptr) == 0, "snap_delta prefill_ex");
     CHECK(api->checkpoint(seq, 0) == 64, std::string(name) + ": expected intra-pass checkpoint at 64");
+    {
+      // The checkpoint's own rope_delta, as its snapshot carries it (and a restore puts back): the model's value at
+      // the snapshot (-2), not the pass end's (-4) nor the flag that asked for it (1).  The follow-up tokens below
+      // can come out the same from a tiny model at a few positions' shift, so the value itself is checked.
+      uint64_t bytes = 0;
+      CHECK(api->snapshot_bytes(seq, 0, 0, &bytes) == 0 && bytes >= sizeof(flyx::backends::SnapshotHeader),
+            "snap_delta snapshot_bytes");
+      std::vector<uint8_t> saved(static_cast<size_t>(bytes));
+      void* piece = saved.data();
+      const flyx_host_pieces pieces{&piece, 1, 0, std::max<uint64_t>(4096, bytes)};
+      CHECK(api->snapshot_save(seq, 0, 0, &pieces, bytes) == 64, "snap_delta snapshot_save");
+      flyx::backends::SnapshotHeader h{};
+      std::memcpy(&h, saved.data(), sizeof h);
+      CHECK(h.magic == flyx::backends::kSnapshotMagic && h.pos == 64 && h.rope_delta == -2,
+            std::string(name) + ": intra-pass checkpoint keeps snap_rope_delta -2 (snapshot says " +
+                std::to_string(h.rope_delta) + ")");
+    }
     CHECK(api->restore(seq, 0, followup[0]) == 64, "restore intra-pass checkpoint at 64");
     const auto restored_followup = decode_followup(seq);
     CHECK(restored_followup == res.direct_followup,
