@@ -19,28 +19,77 @@ void reference_spans(int ctx, int chunk, RequestSpan out[3]) {
   }
 }
 
+void PassCompute::set(int rows, double ms) {
+  if (rows <= 0) return;
+  const double v = std::max(0.0, ms);
+  for (Point& p : points) {
+    if (p.rows == rows) {
+      p.ms = v;
+      return;
+    }
+  }
+  points.push_back({rows, v});
+  std::sort(points.begin(), points.end(), [](const Point& a, const Point& b) { return a.rows < b.rows; });
+}
+
+bool PassCompute::has(int rows) const {
+  for (const Point& p : points)
+    if (p.rows == rows) return true;
+  return false;
+}
+
+double PassCompute::at(int rows) const {
+  if (points.empty() || rows <= 0) return 0.0;
+  if (points.size() == 1) return std::max(0.0, points[0].ms * (double(rows) / double(points[0].rows)));
+  size_t lo = 0;
+  if (rows <= points.front().rows) {
+    if (rows == points.front().rows) return points.front().ms;
+    lo = 0;
+  } else if (rows >= points.back().rows) {
+    if (rows == points.back().rows) return points.back().ms;
+    lo = points.size() - 2;
+  } else {
+    while (lo + 1 < points.size() - 1 && points[lo + 1].rows < rows) ++lo;
+  }
+  const Point& a = points[lo];
+  const Point& b = points[lo + 1];
+  const double slope = (b.ms - a.ms) / double(b.rows - a.rows);
+  if (rows < a.rows) return std::max(0.0, a.ms + std::max(0.0, slope) * double(rows - a.rows));
+  if (rows > b.rows) return std::max(0.0, b.ms + std::max(0.0, slope) * double(rows - b.rows));
+  return std::max(0.0, a.ms + slope * double(rows - a.rows));
+}
+
 double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes,
-                      const LinkModel& link) {
+                      const LinkModel& link, const PassCompute* compute) {
   RequestSpan spans[3];
   reference_spans(ctx, chunk, spans);
   const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
   double sum = 0;
   for (const RequestSpan& s : spans) {
     const double passes = double((s.begin - s.reused + s.chunk - 1) / s.chunk);
-    sum += request_cost(shape, p, s, link).total() + passes * pass_bytes / rate;
+    double compute_ms = 0;
+    if (compute && !compute->empty()) {
+      for (int at = s.reused; at < s.begin;) {
+        const int end = std::min(s.begin, at + s.chunk);
+        compute_ms += compute->at(end - at);
+        at = end;
+      }
+    }
+    sum += request_cost(shape, p, s, link).total() + passes * pass_bytes / rate + compute_ms;
   }
   return sum / 3;
 }
 
-double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link) {
+double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link,
+                       const PassCompute* compute) {
   const int all = std::max(2, ctx);
-  return reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link);
+  return reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link, compute);
 }
 
 int cheapest_width(const JointShape& shape, const std::vector<PassWidth>& candidates, int ctx,
-                   std::vector<double>* costs, const LinkModel& link) {
+                   std::vector<double>* costs, const LinkModel& link, const PassCompute* compute) {
   std::vector<double> c;
-  for (const PassWidth& w : candidates) c.push_back(pass_width_cost(shape, w, ctx, link));
+  for (const PassWidth& w : candidates) c.push_back(pass_width_cost(shape, w, ctx, link, compute));
   if (costs) *costs = c;
   if (c.empty()) return -1;
   const double least = *std::min_element(c.begin(), c.end());

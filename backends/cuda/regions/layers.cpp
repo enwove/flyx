@@ -1755,13 +1755,84 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 }
 
-static void CUDART_CB gather_ple_rows(void* data) noexcept {
-  auto& call = *static_cast<flyx_seq::PleCall*>(data);
+static void CUDART_CB ple_issue_cb(void* data) noexcept {
+  auto& op = *static_cast<flyx_seq::PleOp*>(data);
+  if (op.failed->load(std::memory_order_acquire)) return;
   try {
-    call.store->gather(call.ids, call.count, call.packed);
+    *op.pending = op.store->issue(op.ids, op.count, op.packed);
   } catch (...) {
-    call.failed->store(true, std::memory_order_release);
+    op.failed->store(true, std::memory_order_release);
   }
+}
+
+static void CUDART_CB ple_collect_cb(void* data) noexcept {
+  auto& op = *static_cast<flyx_seq::PleOp*>(data);
+  try {
+    op.store->collect(*op.pending);
+  } catch (...) {
+    op.failed->store(true, std::memory_order_release);
+  }
+}
+
+void ple_prefetch_begin(const Pass& ps, const PleBlock& b) {
+  if (b.table || !b.store) return;
+  auto* s = ps.s;
+  const auto& rv = ps.v;
+  const auto& buf = rv.b;
+  cudaStream_t st = rv.L.st;
+  if (!ps.res || !s->ple_side.st || st != s->st) return;
+
+  const auto& sc = s->sconv.at(b.state);
+  const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
+  const int R = ps.rows, heads = b.heads();
+  const auto* tree = tree_of(ps);
+  ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
+
+  auto& stage = s->ple_stages.at(b.state);
+  cudaStream_t ple_st = s->ple_side.st;
+  CK(cudaEventRecord(s->ple_side.fork, st));
+  CK(cudaStreamWaitEvent(ple_st, s->ple_side.fork, 0));
+
+  const int rows0 = std::min(kPleStage, R);
+  const int n0 = rows0 * heads;
+  auto& b0 = stage.bufs[0];
+  CK(cudaMemcpyAsync(b0.ids, buf.ple_ids, size_t(n0) * sizeof(int), cudaMemcpyDeviceToHost, ple_st));
+  CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &b0.ops[rows0]));
+
+  int rows1 = 0;
+  // When a pass spans multiple chunks (prefill), kick off chunk 1 on the background I/O pool
+  // before collecting chunk 0 so both chunks overlap with Embed + Layer 0 and with each other.
+  if (R > kPleStage) {
+    rows1 = std::min(kPleStage, R - kPleStage);
+    const int n1 = rows1 * heads;
+    auto& b1 = stage.bufs[1];
+    CK(cudaMemcpyAsync(b1.ids, buf.ple_ids + size_t(kPleStage) * heads, size_t(n1) * sizeof(int),
+                       cudaMemcpyDeviceToHost, ple_st));
+    CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &b1.ops[rows1]));
+  }
+
+  CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &b0.ops[rows0]));
+  CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n0) * b.stride, cudaMemcpyHostToDevice, ple_st));
+  CK(cudaEventRecord(b0.ready_ev, ple_st));
+
+  ps.res->ple_prefetched = true;
+  ps.res->ple_prefetched_state = b.state;
+  ps.res->ple_prefetched_rows1 = rows1;
+}
+
+void ple_prefetch_discard(const Pass& ps) {
+  if (!ps.res || !ps.res->ple_prefetched) return;
+  auto* s = ps.s;
+  cudaStream_t ple_st = s->ple_side.st;
+  if (ps.res->ple_prefetched_rows1 > 0 && ps.res->ple_prefetched_state >= 0) {
+    auto& b1 = s->ple_stages.at(ps.res->ple_prefetched_state).bufs[1];
+    CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &b1.ops[ps.res->ple_prefetched_rows1]));
+  }
+  CK(cudaEventRecord(s->ple_side.join, ple_st));
+  CK(cudaStreamWaitEvent(ps.v.L.st, s->ple_side.join, 0));
+  ps.res->ple_prefetched = false;
+  ps.res->ple_prefetched_state = -1;
+  ps.res->ple_prefetched_rows1 = 0;
 }
 
 void ple_layer(const Pass& ps, const PleBlock& b) {
@@ -1774,17 +1845,61 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
             Z = heads * D;
   const auto* tree = tree_of(ps);
   cudaStream_t st = rv.L.st;
-  ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
-  if (b.table)
+  if (b.table) {
+    ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st);
-  else {
+  } else if (ps.res && s->ple_side.st && st == s->st) {
+    if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
+      if (ps.res->ple_prefetched) ple_prefetch_discard(ps);
+      ple_prefetch_begin(ps, b);
+    }
     auto& stage = s->ple_stages.at(b.state);
+    cudaStream_t ple_st = s->ple_side.st;
+    const int n_chunks = (R + kPleStage - 1) / kPleStage;
+    for (int c = 0; c < n_chunks; ++c) {
+      const int r = c * kPleStage;
+      const int rows = std::min(kPleStage, R - r), n = rows * heads;
+      const int slot = c & 1;
+      auto& cur = stage.bufs[slot];
+
+      if (c + 1 < n_chunks) {
+        const int r_next = (c + 1) * kPleStage;
+        const int rows_next = std::min(kPleStage, R - r_next), n_next = rows_next * heads;
+        auto& nxt = stage.bufs[(c + 1) & 1];
+        CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &nxt.ops[rows_next]));
+        CK(cudaMemcpyAsync(nxt.device, nxt.host, size_t(n_next) * b.stride, cudaMemcpyHostToDevice, ple_st));
+        CK(cudaEventRecord(nxt.ready_ev, ple_st));
+      }
+
+      CK(cudaStreamWaitEvent(st, cur.ready_ev, 0));
+      ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+
+      if (c + 2 < n_chunks) {
+        const int r2 = (c + 2) * kPleStage;
+        const int rows2 = std::min(kPleStage, R - r2), n2 = rows2 * heads;
+        CK(cudaEventRecord(cur.free_ev, st));
+        CK(cudaStreamWaitEvent(ple_st, cur.free_ev, 0));
+        CK(cudaMemcpyAsync(cur.ids, buf.ple_ids + size_t(r2) * heads, size_t(n2) * sizeof(int),
+                           cudaMemcpyDeviceToHost, ple_st));
+        CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &cur.ops[rows2]));
+      }
+    }
+    CK(cudaEventRecord(s->ple_side.join, ple_st));
+    CK(cudaStreamWaitEvent(st, s->ple_side.join, 0));
+    ps.res->ple_prefetched = false;
+    ps.res->ple_prefetched_state = -1;
+    ps.res->ple_prefetched_rows1 = 0;
+  } else {
+    ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
+    auto& stage = s->ple_stages.at(b.state);
+    auto& b0 = stage.bufs[0];
     for (int r = 0; r < R; r += kPleStage) {
       const int rows = std::min(kPleStage, R - r), n = rows * heads;
-      CK(cudaMemcpyAsync(stage.ids, buf.ple_ids + size_t(r) * heads, n * sizeof(int), cudaMemcpyDeviceToHost, st));
-      CK(cudaLaunchHostFunc(st, gather_ple_rows, &stage.calls[rows]));
-      CK(cudaMemcpyAsync(stage.device, stage.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
-      ple_decode(stage.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+      CK(cudaMemcpyAsync(b0.ids, buf.ple_ids + size_t(r) * heads, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st));
+      CK(cudaLaunchHostFunc(st, ple_issue_cb, &b0.ops[rows]));
+      CK(cudaLaunchHostFunc(st, ple_collect_cb, &b0.ops[rows]));
+      CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
+      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
     }
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);

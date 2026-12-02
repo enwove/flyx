@@ -1155,10 +1155,10 @@ void copy_ring_auto() {
 // each other 6 KiB); a stage kernel a chunk more without DMA; its DMA's copies from host memory nothing.
 void graph_room_hosted() {
   // The room for a session of 8 copies, `host` of them in host memory, on a model of `options` with one counted plan.
-  auto keep = [](BackendOptions options, int host) {
+  auto keep = [](BackendOptions options, int cc, int host) {
     options.graphs = true;
     flyx_bmodel m(options);
-    m.graph_prices = graph_prices(120);
+    m.graph_prices = graph_prices(cc);
     flyx_plan round{};
     plan_lowered(&m, &round);
     plan_counted(&m, &round, size_t(1) << 20);
@@ -1174,21 +1174,99 @@ void graph_room_hosted() {
     return bytes;
   };
   const BackendOptions staged;
-  const size_t resident = keep(staged, 0), kernel = graph_prices(120).kernel;
-  require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * kernel,
-          "copies on the GPU: the plan's count, other heads and the copies' scans");
-  const size_t forks = 2 * 8 * 16;
-  const size_t hosted = keep(staged, 8);
-  require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
-          "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
-  BackendOptions no_dma = staged;
-  no_dma.stage_dma = false;
-  require(keep(no_dma, 8) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
-  BackendOptions unstaged = staged;
-  unstaged.stage_dma = true;
-  unstaged.kernels.stage_ahead = false;
-  require(hosted - keep(unstaged, 8) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
-          "nothing staged ahead: no branches");
+  for (int cc : {86, 120}) {
+    const size_t resident = keep(staged, cc, 0), kernel = graph_prices(cc).kernel;
+    require(resident == (size_t(1) << 20) + (kGraphHeadNodes + kStrataNodes * 8) * kernel,
+            "copies on the GPU: the plan's count, other heads and the copies' scans");
+    const size_t forks = 2 * 8 * 16;
+    const size_t hosted = keep(staged, cc, 8);
+    require(hosted - resident == 2 * 8 * 15 * kernel + kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+            "8 copies in host memory, 16 chunks each: their scans and copies, and their branches");
+    BackendOptions no_dma = staged;
+    no_dma.stage_dma = false;
+    require(keep(no_dma, cc, 8) - hosted == 8 * 16 * kernel, "without DMA a stage kernel a chunk");
+    BackendOptions unstaged = staged;
+    unstaged.stage_dma = true;
+    unstaged.kernels.stage_ahead = false;
+    require(hosted - keep(unstaged, cc, 8) == kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes,
+            "nothing staged ahead: no branches");
+  }
+  // sm_8x (cc < 90) prices graph nodes ~3.3x higher than sm_90+; verify graph_room reflects the wider sm_8x reserve
+  // so Blackwell-only CI still guards cc < 90 round-graph sizing.
+  const GraphPrices sm8x = graph_prices(86), sm90 = graph_prices(120);
+  require(sm8x.kernel > 3 * sm90.kernel && sm8x.copy > 3 * sm90.copy,
+          "sm_8x graph node prices exceed 3x sm_90+ prices");
+  auto room_for_kernels = [](int cc, size_t n_kernels) {
+    BackendOptions options;
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(cc);
+    flyx_plan round{};
+    plan_lowered(&m, &round);
+    plan_counted(&m, &round, kGraphBytes + n_kernels * m.graph_prices.kernel);
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    const size_t room = graph_room(s);
+    forget_graphs(&m, &round);
+    return room;
+  };
+  // 200 kernel nodes: under 2 MiB on sm_120, well over 2 MiB on sm_8x (catches cc < 90 graph room assumptions).
+  const size_t room86 = room_for_kernels(86, 200), room120 = room_for_kernels(120, 200);
+  require(room120 < (size_t(2) << 20) && room86 > (size_t(2) << 20) && room86 > 2 * room120,
+          "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
+}
+
+// estimate_load() wide_rows sizing for NVFP4 models: explicit free_vram honors the 24 GB post-weight threshold across
+// 16/24/32/80 GB budgets, and free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
+void estimate_load_wide_rows() {
+  constexpr int H = 2048, I = 8192, V = 1024;
+  const flyx_tensor_view nvfp4{"nvfp4", FLYX_DT_NVFP4, 2, {H, H}, nullptr, size_t(H) * (H / 2), nullptr, 0, nullptr};
+  const flyx_tensor_view scale{"scale", FLYX_DT_U8, 2, {H, H / 16}, nullptr, size_t(H) * (H / 16), nullptr, 0, nullptr};
+  const flyx_weight weights[] = {{&nvfp4, &scale, nullptr, 0, 0}};
+  flyx_block blocks[1]{};
+  blocks[0].kind = FLYX_BLOCK_MLP;
+  blocks[0].mlp.hidden = H;
+  blocks[0].mlp.inter = I;
+  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H;
+  desc.vocab = V;
+  desc.weights = weights;
+  desc.n_weights = 1;
+  desc.blocks = blocks;
+  desc.n_blocks = 1;
+
+  flyx_open_options opts{};
+  opts.max_ctx = 4096;
+  opts.options = "wide=0";
+  flyx_load_estimate narrow{};
+  require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
+          "NVFP4 wide=0 estimate sizes narrow session");
+  opts.options = "wide=1";
+  flyx_load_estimate wide{};
+  require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
+          "NVFP4 wide=1 estimate sizes wider session than wide=0");
+
+  opts.options = "";
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
+  for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
+            "explicit free_vram leaving < 24 GB after weights picks narrow wide_rows");
+  }
+  for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 && est.session_bytes == wide.session_bytes,
+            "explicit free_vram leaving >= 24 GB after weights picks wide wide_rows");
+  }
+  size_t live_free = 0, live_total = 0;
+  const bool have_live = gpu_memory(&live_free, &live_total);
+  const bool live_roomy = have_live && live_free - std::min<uint64_t>(live_free, narrow.weights_bytes) >= k24GB;
+  flyx_load_estimate unknown{};
+  require(estimate_load(&desc, &opts, 0, 0, &unknown) == 0 &&
+              unknown.session_bytes == (live_roomy ? wide.session_bytes : narrow.session_bytes),
+          "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -2416,6 +2494,7 @@ int main(int argc, char** argv) {
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
+    estimate_load_wide_rows();
     graph_host_copies();
     oom_paths();
     resource_oom_and_retry();

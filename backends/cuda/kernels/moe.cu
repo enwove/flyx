@@ -306,14 +306,18 @@ __global__ void __launch_bounds__(32 * NW)
     k_moe_nvfp4_mma(const float* x, int ldx, const bf16* bf16_a, const uint8_t* __restrict__ Q,
                     const uint8_t* __restrict__ S, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                     const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs, int top_k,
-                    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out) {
+                    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
+                    const float* ew = nullptr, int* counts = nullptr, float* __restrict__ final_out = nullptr,
+                    int accumulate = 0) {
   pdl_trigger();
   pdl_wait();  // x or bf16_a, the experts and the tasks: the kernels before
   static constexpr int VPL = SPAN / 4, WORDS = VPL / 8, BW = VPL / 2;
   static constexpr int THREADS = 32 * NW;
   static constexpr int SM_ROWS = DIRECT_R1 ? 1 : 16;
+  static_assert(!DIRECT_R1 || !IS_DOWN || NW * 8 * NT == 32, "DIRECT_R1 fused down combine expects 32 cols/CTA");
 
   int e, nb;
+  int r1_pid = 0, r1_rid = 0;
   __shared__ alignas(16) bf16 sm_x[2][SM_ROWS][SPAN];
   __shared__ int s_pids[SM_ROWS];
   __shared__ int s_rids[SM_ROWS];
@@ -321,10 +325,8 @@ __global__ void __launch_bounds__(32 * NW)
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
     nb = 1;
-    if (threadIdx.x == 0) {
-      s_pids[0] = int(blockIdx.y);
-      s_rids[0] = IS_DOWN ? int(blockIdx.y) : 0;
-    }
+    r1_pid = int(blockIdx.y);
+    r1_rid = IS_DOWN ? int(blockIdx.y) : 0;
   } else {
     const int tid_y = int(blockIdx.y);
     if (tid_y >= *n_tasks) return;
@@ -336,8 +338,8 @@ __global__ void __launch_bounds__(32 * NW)
       s_pids[threadIdx.x] = pid;
       s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
     }
+    __syncthreads();
   }
-  __syncthreads();
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
@@ -365,20 +367,34 @@ __global__ void __launch_bounds__(32 * NW)
     }
   }
 
+  const bool x_aligned4 = !bf16_a && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
   auto stage = [&](int buf, int k) {
-    if (bf16_a) {
-      constexpr int chunks = SPAN / 8;  // 16 bytes = 8 bf16 values
-      for (int idx = threadIdx.x; idx < nb * chunks; idx += THREADS) {
-        const int b = DIRECT_R1 ? 0 : (idx / chunks);
-        const int c = DIRECT_R1 ? idx : (idx - b * chunks);
-        cp_async16(&sm_x[buf][b][8 * c], bf16_a + size_t(s_rids[b]) * K + k + 8 * c);
-      }
-      cp_async_commit();
-    } else {
-      for (int idx = threadIdx.x; idx < nb * SPAN; idx += THREADS) {
-        const int b = DIRECT_R1 ? 0 : (idx / SPAN);
-        const int j = DIRECT_R1 ? idx : (idx - b * SPAN);
-        sm_x[buf][b][j] = __float2bfloat16_rn(x[size_t(s_rids[b]) * ldx + k + j]);
+    if constexpr (!DIRECT_R1) {
+      if (bf16_a) {
+        constexpr int chunks = SPAN / 8;  // 16 bytes = 8 bf16 values
+        for (int idx = threadIdx.x; idx < nb * chunks; idx += THREADS) {
+          const int b = idx / chunks;
+          const int c = idx - b * chunks;
+          cp_async16(&sm_x[buf][b][8 * c], bf16_a + size_t(s_rids[b]) * K + k + 8 * c);
+        }
+        cp_async_commit();
+      } else if (x_aligned4) {
+        constexpr int chunks4 = SPAN / 4;  // 4 floats -> 4 bf16 (8 bytes), bit-identical to __float2bfloat16_rn
+        for (int idx = threadIdx.x; idx < nb * chunks4; idx += THREADS) {
+          const int b = idx / chunks4;
+          const int c = idx - b * chunks4;
+          const float4 v = *reinterpret_cast<const float4*>(x + size_t(s_rids[b]) * ldx + k + 4 * c);
+          const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+          const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+          *reinterpret_cast<uint2*>(&sm_x[buf][b][4 * c]) =
+              make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+        }
+      } else {
+        for (int idx = threadIdx.x; idx < nb * SPAN; idx += THREADS) {
+          const int b = idx / SPAN;
+          const int j = idx - b * SPAN;
+          sm_x[buf][b][j] = __float2bfloat16_rn(x[size_t(s_rids[b]) * ldx + k + j]);
+        }
       }
     }
   };
@@ -453,21 +469,56 @@ __global__ void __launch_bounds__(32 * NW)
       }
     }
   }
-  stage(0, 0);
+  if constexpr (!DIRECT_R1) stage(0, 0);
   for (int s_idx = 0; s_idx < spans; ++s_idx) {
-    if (bf16_a) cp_async_wait<0>();
-    __syncthreads();
-    if (s_idx + 1 < spans) stage((s_idx + 1) & 1, (s_idx + 1) * SPAN);
+    if constexpr (!DIRECT_R1) {
+      if (bf16_a) cp_async_wait<0>();
+      __syncthreads();
+      if (s_idx + 1 < spans) stage((s_idx + 1) & 1, (s_idx + 1) * SPAN);
+    }
     if (n_base < N_work) {
-      const int buf = s_idx & 1;
       uint32_t av[BW];
       uint32_t bv[DIRECT_R1 ? 1 : BW];
-      const uint4 z = make_uint4(0, 0, 0, 0);
+      if constexpr (DIRECT_R1) {
+        // Direct L1/L2 load for the 4 active lanes (g == 0): zero shared memory and zero barriers in the K loop.
+        if (ra) {
+          if (bf16_a) {
+            const bf16* bp = bf16_a + size_t(r1_rid) * K + s_idx * SPAN + VPL * t4;
 #pragma unroll
-      for (int q = 0; q < VPL / 8; ++q) {
-        const uint4 va = ra ? *reinterpret_cast<const uint4*>(&sm_x[buf][DIRECT_R1 ? 0 : g][VPL * t4 + 8 * q]) : z;
-        av[4 * q] = va.x, av[4 * q + 1] = va.y, av[4 * q + 2] = va.z, av[4 * q + 3] = va.w;
-        if constexpr (!DIRECT_R1) {
+            for (int q = 0; q < VPL / 8; ++q) {
+              const uint4 va = reinterpret_cast<const uint4*>(bp)[q];
+              av[4 * q] = va.x, av[4 * q + 1] = va.y, av[4 * q + 2] = va.z, av[4 * q + 3] = va.w;
+            }
+          } else {
+            const float* xp = x + size_t(r1_rid) * ldx + s_idx * SPAN + VPL * t4;
+            if (x_aligned4) {
+#pragma unroll
+              for (int q = 0; q < VPL / 4; ++q) {
+                const float4 v = reinterpret_cast<const float4*>(xp)[q];
+                const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+                const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+                av[2 * q] = *reinterpret_cast<const uint32_t*>(&lo);
+                av[2 * q + 1] = *reinterpret_cast<const uint32_t*>(&hi);
+              }
+            } else {
+#pragma unroll
+              for (int q = 0; q < VPL / 2; ++q) {
+                const __nv_bfloat162 p = __floats2bfloat162_rn(xp[2 * q], xp[2 * q + 1]);
+                av[q] = *reinterpret_cast<const uint32_t*>(&p);
+              }
+            }
+          }
+        } else {
+#pragma unroll
+          for (int q = 0; q < BW; ++q) av[q] = 0u;
+        }
+      } else {
+        const int buf = s_idx & 1;
+        const uint4 z = make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int q = 0; q < VPL / 8; ++q) {
+          const uint4 va = ra ? *reinterpret_cast<const uint4*>(&sm_x[buf][g][VPL * t4 + 8 * q]) : z;
+          av[4 * q] = va.x, av[4 * q + 1] = va.y, av[4 * q + 2] = va.z, av[4 * q + 3] = va.w;
           const uint4 vb = rb ? *reinterpret_cast<const uint4*>(&sm_x[buf][g + 8][VPL * t4 + 8 * q]) : z;
           bv[4 * q] = vb.x, bv[4 * q + 1] = vb.y, bv[4 * q + 2] = vb.z, bv[4 * q + 3] = vb.w;
         }
@@ -505,7 +556,7 @@ __global__ void __launch_bounds__(32 * NW)
     for (int e_row = 0; e_row < (DIRECT_R1 ? 2 : 4); e_row += 2) {
       const int b = g + (e_row >> 1) * 8;
       if (b >= nb) continue;
-      const size_t out_row = size_t(s_pids[DIRECT_R1 ? 0 : b]) * ld_out;
+      const size_t out_row = size_t(DIRECT_R1 ? r1_pid : s_pids[b]) * ld_out;
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
 #pragma unroll
@@ -520,6 +571,34 @@ __global__ void __launch_bounds__(32 * NW)
               out[out_row + col] = gv;
             }
           }
+        }
+      }
+    }
+  }
+
+  // Optional deterministic last-block combine for DIRECT_R1 down projection: reduces the top_k expert partials in
+  // fixed k = 0..top_k-1 order through L2 (__ldcg), bit-identical to k_moe_weighted_sum without a second launch.
+  if constexpr (DIRECT_R1 && IS_DOWN) {
+    if (counts) {
+      __threadfence();
+      __syncthreads();
+      __shared__ int finish;
+      if (threadIdx.x == 0) {
+        int* c = counts + blockIdx.x;
+        finish = atomicAdd(c, 1) == top_k - 1;
+        if (finish) {
+          __threadfence();
+          *c = 0;
+        }
+      }
+      __syncthreads();
+      if (finish && warp == 0) {
+        const int col = int(blockIdx.x) * (NW * 8 * NT) + lane;
+        if (col < N_exp) {
+          float total = 0.f;
+          for (int k = 0; k < top_k; ++k) total = __fmaf_rn(ew[k], __ldcg(out + size_t(k) * ld_out + col), total);
+          float* dst = final_out + col;
+          *dst = accumulate ? (*dst + total) : total;
         }
       }
     }
@@ -805,10 +884,12 @@ __global__ void __launch_bounds__(32 * NW)
 
 // Whether a call of `rows` rows is a prompt pass's that moe_nvfp4 1 or 2 groups: a pass (Launch::pass_rows where the
 // caller names it, as a call of a pass's pairs as rows does, else the call's rows) of more than FLYX_MAX_ROWS rows,
-// not a round's (Launch::round_rows), not moe_vec's.
+// not a round's (Launch::round_rows).  Option moe_vec still takes W4A4 in prompt passes when moe_nvfp4=2 runs, while
+// keeping float32 vector decode in rounds (and in prompt passes when moe_nvfp4<2 or W4A4 is unavailable).
 bool nvfp4_prompt(const Launch& L, int rows) {
   const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
-  return !L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_nvfp4 >= 1 && !opts(L).moe_vec;
+  return !L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_nvfp4 >= 1 &&
+         (!opts(L).moe_vec || opts(L).moe_nvfp4 == 2);
 }
 
 // The rows a group of the scratch takes: as many as its pairs, tasks and down_buf hold.
@@ -902,19 +983,21 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       continue;
     }
     const bf16* bf_a = nullptr;
-    if (rc > 1 && sc && sc->bf16_a && sc->stage_elems >= size_t(rc) * size_t(K)) {
+    if (rc > FLYX_MAX_ROWS && sc && sc->bf16_a && sc->stage_elems >= size_t(rc) * size_t(K)) {
       launch_dependent(k_moe_stage_bf16, dim3(rc), dim3(256), L, xc, ldx, K, sc->bf16_a);
       bf_a = sc->bf16_a;
     }
     if (rc == 1) {
       if (fuse_act)
-        launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 4, 1>, dim3(ceil_div(N_work, 32), top_k),
-                         dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+        launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1>, dim3(ceil_div(N_work, 16), top_k),
+                         dim3(64), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
+                         situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
+                         (float*)nullptr, 0);
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
                          dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
+                         (float*)nullptr, 0);
     } else if (has_sc) {
       const int M = rc * top_k;
       const int mt = max_work_tiles(M, W.n_experts, 16);
@@ -923,24 +1006,28 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (fuse_act)
         launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, false, 4, 1>, dim3(ceil_div(N_work, 32), mt), dim3(128), L,
                          xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
+                         (float*)nullptr, 0);
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, false, 4, 2>, dim3(ceil_div(N_work, 64), mt), dim3(128),
                          L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                         situ_beta, situ_linear_beta, oc, ld_out);
+                         situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
+                         (float*)nullptr, 0);
     } else {
       // No-scratch multi-row fallback: 1 row at a time via DIRECT_R1 (exact same bits).
       for (int rr = 0; rr < rc; ++rr) {
         if (fuse_act)
-          launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 4, 1>, dim3(ceil_div(N_work, 32), top_k),
-                           dim3(128), L, xc + size_t(rr) * ldx, ldx, nullptr, W.q, W.s, W.rs, W.N, I, K,
-                           ec + size_t(rr) * top_k, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta,
-                           oc + size_t(rr) * top_k * ld_out, ld_out);
+          launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1>, dim3(ceil_div(N_work, 16), top_k),
+                           dim3(64), L, xc + size_t(rr) * ldx, ldx, (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K,
+                           ec + size_t(rr) * top_k, (const MoeTask*)nullptr, (const int*)nullptr, (const int*)nullptr,
+                           top_k, situ_beta, situ_linear_beta, oc + size_t(rr) * top_k * ld_out, ld_out,
+                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0);
         else
           launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
-                           dim3(128), L, xc + size_t(rr) * ldx, ldx, nullptr, W.q, W.s, W.rs, W.N, I, K,
-                           ec + size_t(rr) * top_k, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta,
-                           oc + size_t(rr) * top_k * ld_out, ld_out);
+                           dim3(128), L, xc + size_t(rr) * ldx, ldx, (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K,
+                           ec + size_t(rr) * top_k, (const MoeTask*)nullptr, (const int*)nullptr, (const int*)nullptr,
+                           top_k, situ_beta, situ_linear_beta, oc + size_t(rr) * top_k * ld_out, ld_out,
+                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0);
       }
     }
   }
@@ -1009,22 +1096,31 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       continue;
     }
     const bf16* bf_a = act_bf16;
-    if (!bf_a && rc > 1 && sc->bf16_a && sc->stage_elems >= size_t(M) * size_t(K)) {
+    if (!bf_a && rc > FLYX_MAX_ROWS && sc->bf16_a && sc->stage_elems >= size_t(M) * size_t(K)) {
       launch_dependent(k_moe_stage_bf16, dim3(M), dim3(256), L, ac, ld_act, K, sc->bf16_a);
       bf_a = sc->bf16_a;
     }
+    bool fused_sum = false;
     if (rc == 1) {
-      launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, true, 4, 1>, dim3(ceil_div(H, 32), top_k), dim3(128), L,
-                       ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
-                       sc->down_buf, H);
+      const int tiles = ceil_div(H, 32);
+      const bool on_side = L.side && L.st == L.side->st;
+      int* counts = (!defer_reduce && !on_side && L.scratch && L.scratch->round_count_cap >= size_t(tiles))
+                        ? L.scratch->round_count
+                        : nullptr;
+      fused_sum = counts != nullptr;
+      launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, true, 4, 1>, dim3(tiles, top_k), dim3(128), L, ac, ld_act,
+                       bf_a, W.q, W.s, W.rs, H, H, K, ec, (const MoeTask*)nullptr, (const int*)nullptr,
+                       (const int*)nullptr, top_k, 0.f, 0.f, sc->down_buf, H,
+                       fused_sum ? (ew + size_t(r0) * top_k) : (const float*)nullptr, counts,
+                       fused_sum ? (out + size_t(r0) * ld_out) : (float*)nullptr, int(accumulate));
     } else {
       const int mt = max_work_tiles(M, W.n_experts, 16);
       if (rc != rows || !tiles_serve(grouped, 16, rc)) group_tasks(ec, M, W.n_experts, 16, sc, st, first);
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, false, 4, 2>, dim3(ceil_div(H, 64), mt), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-                       0.f, sc->down_buf, H);
+                       0.f, sc->down_buf, H, (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0);
     }
-    if (!defer_reduce)
+    if (!defer_reduce && !fused_sum)
       launch_dependent(k_moe_weighted_sum, dim3(ceil_div(H, 256), rc), dim3(256), L, sc->down_buf,
                        ew + size_t(r0) * top_k, top_k, H, out + size_t(r0) * ld_out, ld_out, int(accumulate));
   }
@@ -1269,55 +1365,6 @@ struct PrefetchPlane {
   size_t per_expert;
 };
 
-// One block of 256 threads (E <= 256): the top_k scores (a block argmax top_k times, lower index on ties), then
-// those experts' four planes asked of L2 in 32 KB pieces over the block.
-__global__ void __launch_bounds__(256) k_moe_prefetch(const float* scores, int E, int top_k, PrefetchPlane p0,
-                                                      PrefetchPlane p1, PrefetchPlane p2, PrefetchPlane p3) {
-  __shared__ float s_v[8];
-  __shared__ int s_i[8], s_pick[kRouteTop];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  float v = tid < E ? fmaxf(scores[tid], -FLT_MAX) : -INFINITY;  // keep picked/padding below every candidate
-  for (int j = 0; j < top_k; ++j) {
-    float bv = v;
-    int bi = tid;
-#pragma unroll
-    for (int o = 16; o; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-    }
-    if (lane == 0) s_v[warp] = bv, s_i[warp] = bi;
-    __syncthreads();
-    if (tid == 0) {
-      float b = s_v[0];
-      int i = s_i[0];
-      for (int w = 1; w < 8; ++w)
-        if (s_v[w] > b || (s_v[w] == b && s_i[w] < i)) b = s_v[w], i = s_i[w];
-      s_pick[j] = i;
-    }
-    __syncthreads();
-    if (tid == s_pick[j]) v = -INFINITY;
-  }
-  constexpr size_t kPiece = 32768;
-  const PrefetchPlane planes[4] = {p0, p1, p2, p3};
-  for (int j = 0; j < top_k; ++j) {
-    const int e = s_pick[j];
-    if (e < 0 || e >= E) continue;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const PrefetchPlane& pl = planes[q];
-      if (!pl.base) continue;
-      const uint8_t* a = pl.base + size_t(e) * pl.per_expert;
-      const size_t pieces = (pl.per_expert + kPiece - 1) / kPiece;
-      for (size_t c = tid; c < pieces; c += blockDim.x) {
-        const size_t off = c * kPiece;
-        const uint32_t n = uint32_t(min(kPiece, pl.per_expert - off)) & ~15u;
-        if (n && ((reinterpret_cast<uintptr_t>(a + off) & 15u) == 0)) l2_prefetch_bulk(a + off, n);
-      }
-    }
-  }
-}
-
 // Many blocks: block (j, q) asks L2 for plane q of the expert whose score ranks j-th (higher
 // first, lower index on ties), a 16 KB piece a thread, so the requests go out at once.
 __global__ void __launch_bounds__(256) k_moe_prefetch_wide(const float* scores, int E, PrefetchPlane p0,
@@ -1402,21 +1449,16 @@ void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const Exp
   if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
       gate_up.packed() || down.packed()) return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  if (planes < 0) {
-    k_moe_prefetch<<<1, 256, 0, st>>>(scores, E, top_k, PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2},
-                                      PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16},
-                                      PrefetchPlane{down.q, dn_n * size_t(I) / 2},
-                                      PrefetchPlane{down.s, dn_n * size_t(I) / 16});
-    return;
-  }
+  const int mask = planes < 0 ? 15 : planes;
   const PrefetchPlane none{nullptr, 0};
-  // The best-scored guesses only (option guess_k, default 4): the rest are wrong more often than the bandwidth pays.
-  const int k = guess_k > 0 ? std::min(guess_k, top_k) : top_k;
+  // For multi-row rounds (planes < 0) prefetch all top_k experts across all 4 planes with wide CTAs;
+  // for single-row guesses (planes > 0) keep the best-scored guess_k experts (default 4).
+  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
   k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, (planes & 1) ? PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2} : none,
-      (planes & 2) ? PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16} : none,
-      (planes & 4) ? PrefetchPlane{down.q, dn_n * size_t(I) / 2} : none,
-      (planes & 8) ? PrefetchPlane{down.s, dn_n * size_t(I) / 16} : none);
+      scores, E, (mask & 1) ? PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2} : none,
+      (mask & 2) ? PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16} : none,
+      (mask & 4) ? PrefetchPlane{down.q, dn_n * size_t(I) / 2} : none,
+      (mask & 8) ? PrefetchPlane{down.s, dn_n * size_t(I) / 16} : none);
 }
 
 void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {

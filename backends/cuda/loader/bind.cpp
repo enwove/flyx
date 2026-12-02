@@ -1713,7 +1713,8 @@ struct RuntimeShape {
 // way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq,
-                                          const std::vector<char>& is_mtp_blk, uint64_t free_after_weights) try {
+                                          const std::vector<char>& is_mtp_blk,
+                                          std::optional<uint64_t> free_after_weights) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
@@ -2741,7 +2742,18 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
-  const uint64_t free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
+  std::optional<uint64_t> free_after_weights;
+  if (free_vram > 0) {
+    free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
+  } else if (opts && opts->max_ctx > 0) {
+    // 0 means unknown VRAM (ABI 48): mirror open_model()'s post-weight live query so wide_rows matches open().
+    size_t live_free = 0, live_total = 0;
+    if (gpu_memory(&live_free, &live_total)) {
+      free_after_weights = live_free - std::min<uint64_t>(live_free, out->weights_bytes);
+    } else {
+      cudaGetLastError();
+    }
+  }
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q,
                                    is_mtp_blk, free_after_weights)) {
     out->session_bytes = r->session;

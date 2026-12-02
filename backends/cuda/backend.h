@@ -919,19 +919,28 @@ constexpr int kPrefillSplits = 8;
 }  // namespace flyx::cuda
 
 struct flyx_seq {
-  struct PleCall {
-    flyx::backends::PackedRows* store;
-    const int* ids;
-    uint8_t* packed;
-    size_t count;
-    std::atomic<bool>* failed;
+  static constexpr int kPleBufs = 2;
+  struct PleOp {
+    flyx::backends::PackedRows* store = nullptr;
+    const int* ids = nullptr;
+    uint8_t* packed = nullptr;
+    size_t count = 0;
+    flyx::backends::PackedRows::AsyncBatch* pending = nullptr;
+    std::atomic<bool>* failed = nullptr;
   };
-  struct PleStage {
+  struct PleBuf {
     int* ids = nullptr;
     uint8_t *host = nullptr, *device = nullptr;
-    PleCall calls[flyx::cuda::kPleStage + 1]{};
+    flyx::backends::PackedRows::AsyncBatch pending;
+    cudaEvent_t ready_ev = nullptr;  // recorded on ple_side.st after H2D completes
+    cudaEvent_t free_ev = nullptr;   // recorded on st after ple_decode finishes reading device
+    PleOp ops[flyx::cuda::kPleStage + 1]{};
+  };
+  struct PleStage {
+    PleBuf bufs[kPleBufs]{};
   };
   std::vector<PleStage> ple_stages;
+  flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
@@ -1173,6 +1182,7 @@ struct flyx_seq {
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
+    if (ple_side.st) cudaStreamSynchronize(ple_side.st);
     release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1184,6 +1194,15 @@ struct flyx_seq {
       if (e) cudaEventDestroy(e);
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
+    for (auto& ps : ple_stages) {
+      for (auto& b : ps.bufs) {
+        b.pending = {};
+        if (b.ready_ev) cudaEventDestroy(b.ready_ev);
+        if (b.free_ev) cudaEventDestroy(b.free_ev);
+      }
+    }
+    ple_stages.clear();
+    flyx::cuda::destroy_side(ple_side);
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
@@ -1516,9 +1535,13 @@ struct PendingPostConv {
 // safe during CUDA graph capture).
 struct ResState {
   int res_n = 0, prelude_n = 0, loop_n = 0;
-  float* x_cur = nullptr;       // active residual buffer (rv.b.x or rv.b.post_out)
-  PendingPostConv pending{};    // deferred post_conv to fuse into next sublayer
-  bool expert_work = false;     // this pass forked onto expert_side and must rejoin before leaving capture
+  float* x_cur = nullptr;            // active residual buffer (rv.b.x or rv.b.post_out)
+  PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
+  bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
+  const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
+  bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
+  int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
+  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
 };
 
 struct Pass {

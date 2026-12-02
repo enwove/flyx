@@ -387,6 +387,16 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   s->stage_begin(std::move(staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
+  if (!ps.split) {
+    for (size_t i = begin; i < end; ++i) {
+      if (ps.p->nodes[i].kind == FLYX_NODE_RUN && ps.p->block[i]) {
+        if (const auto* pb = std::get_if<PleBlock>(ps.p->block[i]); pb && !pb->table && pb->store) {
+          res_state.pass_ple = pb;
+          break;
+        }
+      }
+    }
+  }
   Pass cur = ps;
   cur.res = &res_state;
   for (size_t i = begin; i < end; ++i) {
@@ -420,6 +430,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
+  if (res_state.ple_prefetched) ple_prefetch_discard(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
@@ -477,6 +488,11 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
     case FLYX_NODE_RUN:
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         if (ps.round) build_rows(s->P, s->drafts, -1, rv.b.tokens, ps.rows, st);
+        if (ps.res && ps.res->pass_ple) {
+          const PleBlock* pb = ps.res->pass_ple;
+          ps.res->pass_ple = nullptr;
+          ple_prefetch_begin(ps, *pb);
+        }
         if (residual16(ps)) {
           embed(rv.b.tokens, e->table, e->hidden, x16_of(rv), ps.rows, st);
           if (ps.n_embeds > 0)

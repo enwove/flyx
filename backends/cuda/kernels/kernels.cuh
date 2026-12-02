@@ -227,7 +227,7 @@ struct Scratch {
   int* q8_count = nullptr;
   // A round's GEMM in 8 bits whose streams are split among blocks of threads (k_round_blocks_split): each set's sums
   // a tile of 8 columns (round_parts_cap floats), and a counter per tile (round_count_cap), zero between launches.
-  // k_rel_round_gqa also shares round_count as its zero-between-launch last-block combine counters.
+  // k_rel_round_gqa and DIRECT_R1 k_moe_nvfp4_mma also share round_count as zero-between-launch combine counters.
   float* round_parts = nullptr;
   size_t round_parts_cap = 0;
   int* round_count = nullptr;
@@ -1039,7 +1039,9 @@ struct MRoPE {
   __host__ __device__ bool active() const { return sec[0] > 0 || sec[1] > 0 || sec[2] > 0; }
 };
 
-constexpr int kPleStage = 16;
+// Heuristic rows per double-buffered PLE staging slot: covers typical decode/speculative rounds in one
+// stage while amortizing prefill D2H/disk/H2D overhead without inflating per-session pinned staging RAM.
+constexpr int kPleStage = 64;
 struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;

@@ -5,6 +5,7 @@
 // RTX 5070 Ti's elastic load finds beside passes of 256, 512 and 1,024 rows (NVFP4: 105, 104, 102 experts; the
 // Flash-Next model at --ctx 4096: 168, 163, 159), priced on the reference requests (a 3,584-token fresh prompt and a
 // 512-token reply).
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,65 @@ int main() {
     check(plan::cheapest_width(nvfp4(), {{105, 256}, {105, 512}}, 4096) == 1, "wider passes at no expert's cost");
     check(plan::cheapest_width(nvfp4(), {{128, 256}, {128, 1024}}, 4096) == 0, "every expert resident: a tie");
     check(plan::cheapest_width(nvfp4(), {}, 4096) == -1, "no candidate");
+  }
+  // Compute curve: a per-row cost higher at narrow widths (like W4A4 prefill on sm_120) moves NVFP4 wider, from 512
+  // to 1,024 rows; a zero-fixed linear curve adds the same time to every width (including partial last passes: 3,584 =
+  // 3 x 1,024 + 512) and leaves the link-only pick alone.
+  {
+    const std::vector<plan::PassWidth> c{{105, 256}, {104, 512}, {102, 1024}};
+    plan::LinkModel fast;
+    fast.bytes_per_ms = 51e6;  // PCIe 5.0 x16
+    std::vector<double> link_only;
+    check(plan::cheapest_width(nvfp4(), c, 4096, &link_only, fast) == 1,
+          "NVFP4 at 51 GB/s link-only: 512 rows (" + costs_text(link_only) + ")");
+
+    plan::PassCompute nonlinear;
+    nonlinear.set(256, 70.0);
+    nonlinear.set(512, 100.0);
+    nonlinear.set(1024, 150.0);
+    std::vector<double> with_nl;
+    const int pick_nl = plan::cheapest_width(nvfp4(), c, 4096, &with_nl, fast, &nonlinear);
+    check(pick_nl == 2 && with_nl.size() == 3 && with_nl[2] < with_nl[1],
+          "non-linear compute (higher per-row cost at narrow widths) moves pick wider to 1,024 (" +
+              costs_text(with_nl) + ")");
+    check(std::fabs(with_nl[2] - plan::pass_width_cost(nvfp4(), c[2], 4096, fast, &nonlinear)) < 1e-9,
+          "pass_width_cost matches cheapest_width with compute");
+
+    plan::PassCompute linear;
+    linear.set(256, 25.6);   // 0.1 ms/row, zero fixed part
+    linear.set(512, 51.2);
+    linear.set(1024, 102.4);
+    std::vector<double> with_lin;
+    const int pick_lin = plan::cheapest_width(nvfp4(), c, 4096, &with_lin, fast, &linear);
+    check(pick_lin == 1, "zero-fixed linear compute leaves link-only pick alone (" + costs_text(with_lin) + ")");
+    for (size_t i = 0; i < c.size(); ++i)
+      check(std::fabs((with_lin[i] - link_only[i]) - 358.4) < 1e-9,
+            "zero-fixed linear compute adds identical time to width " + std::to_string(c[i].rows));
+    // Same at default 16 GB/s link rate and on Flash-Next.
+    check(plan::cheapest_width(nvfp4(), c, 4096, nullptr, {}, &linear) == 1,
+          "zero-fixed linear compute at default link rate leaves NVFP4 pick alone");
+    const std::vector<plan::PassWidth> fn{{168, 256}, {163, 512}, {159, 1024}};
+    check(plan::cheapest_width(flash_next(), fn, 4096, nullptr, {}, &linear) == 2,
+          "zero-fixed linear compute leaves Flash-Next pick alone");
+    // Empty compute preserves link-only costs bit-for-bit.
+    const plan::PassCompute empty;
+    std::vector<double> with_empty;
+    check(plan::cheapest_width(nvfp4(), c, 4096, &with_empty, fast, &empty) == 1 && with_empty == link_only,
+          "empty PassCompute matches link-only costs");
+    // Fully resident model: link-only ties at 0 ms, while non-linear compute favours the wider pass.
+    check(plan::cheapest_width(nvfp4(), {{128, 256}, {128, 512}, {128, 1024}}, 4096, nullptr, fast, &nonlinear) == 2,
+          "fully resident with non-linear compute picks the widest pass");
+    // Piecewise-linear interpolation and extrapolation.
+    check(std::fabs(nonlinear.at(768) - 125.0) < 1e-9 && std::fabs(nonlinear.at(2048) - 250.0) < 1e-9 &&
+              nonlinear.at(0) == 0.0 && empty.at(512) == 0.0,
+          "PassCompute piecewise-linear evaluation");
+    // Negative-slope clamping symmetrically below points.front().rows and above points.back().rows.
+    plan::PassCompute nonmono;
+    nonmono.set(256, 100.0);
+    nonmono.set(512, 90.0);
+    check(std::fabs(nonmono.at(128) - 100.0) < 1e-9 && std::fabs(nonmono.at(1024) - 90.0) < 1e-9 &&
+              std::fabs(nonmono.at(384) - 95.0) < 1e-9,
+          "PassCompute clamps negative slope symmetrically at both ends");
   }
   return flyx::test::finish("pass_width_test");
 }
