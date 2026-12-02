@@ -227,9 +227,9 @@ struct KernelOptions {
                                 // sm_120a e2m1x2 conversions
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
-  bool moe_pairs_f16 = true;    // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
-                                // (moe_down_pairs16): other bits than float32 pairs, on by default (numerics.md,
-                                // moe_pairs_f16)
+  bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
+                                // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
+                                // MoE files (numerics.md, moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
   bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
@@ -2225,8 +2225,8 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 // Option moe_pairs_f16: whether every expert kernel a prompt pass of pass_rows rows takes for down projections of this
 // format writes its pairs in binary16 (NVFP4 experts on NVFP4 inputs, moe_nvfp4=2's W4A4 kernel; Q8_0 experts on
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
-bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int K, const MoeScratch* sc,
-                      const Launch& L);
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
+                      const MoeScratch* sc, const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0, bool q8_ready = false);

@@ -286,11 +286,13 @@ __global__ void __launch_bounds__(kThreads, 1)
               o[col + I_or_H] = u;
             }
           } else if constexpr (OUT16) {
+            auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
             if (c == 0 && col + 1 < N_work) {  // both columns in one store (col even, rows of even ld_out)
-              *reinterpret_cast<__half2*>(o16 + col) = __floats2half2_rn(v, acc[mi][i][2 * hr + 1] * rs * ar);
+              *reinterpret_cast<__half2*>(o16 + col) =
+                  __floats2half2_rn(clamp_f16(v), clamp_f16(acc[mi][i][2 * hr + 1] * rs * ar));
               break;
             }
-            o16[col] = __float2half_rn(v);
+            o16[col] = __float2half_rn(clamp_f16(v));
           } else {
             o[col] = v;
           }

@@ -2090,14 +2090,15 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
   }
 }
 
-bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int K, const MoeScratch* sc,
-                      const Launch& L) {
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
+                      const MoeScratch* sc, const Launch& L) {
   if (!opts(L).moe_pairs_f16 || L.round_rows || pass_rows <= FLYX_MAX_ROWS || !sc || !sc->down_buf || !sc->tasks ||
       !sc->pairs)
     return false;
   Launch pass = L;
   pass.pass_rows = pass_rows;
   if (nvfp4) {  // launch_nvfp4_down's W4A4 path for every group of the pass
+    if ((H & 1) != 0) return false;
     const int group = std::min(pass_rows, nvfp4_group_rows(sc, top_k));
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
            nvfp4_a4_take(pass, group * top_k, K, sc);

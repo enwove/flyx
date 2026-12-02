@@ -1382,12 +1382,14 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
         const float v0 = acc[mi][ni][2 * hr] * rs;
         const float v1 = acc[mi][ni][2 * hr + 1] * rs;
         if constexpr (IS_DOWN && OUT16) {
+          auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
+          const float c0 = clamp_f16(v0), c1 = clamp_f16(v1);
           __half* o16 = reinterpret_cast<__half*>(out) + size_t(sm.pids[r]) * ld_out;
           if (col0 + 1 < N_work && ((size_t(sm.pids[r]) * ld_out + col0) & 1) == 0) {
-            *reinterpret_cast<__half2*>(o16 + col0) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<__half2*>(o16 + col0) = __floats2half2_rn(c0, c1);
           } else {
-            o16[col0] = __float2half_rn(v0);
-            if (col0 + 1 < N_work) o16[col0 + 1] = __float2half_rn(v1);
+            o16[col0] = __float2half_rn(c0);
+            if (col0 + 1 < N_work) o16[col0 + 1] = __float2half_rn(c1);
           }
         } else if constexpr (IS_DOWN) {
           if (vec2 && col0 + 1 < N_work) {

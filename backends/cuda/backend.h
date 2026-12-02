@@ -242,7 +242,7 @@ struct BackendOptions {
   bool expert_split_strict = false;
   // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
   // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
-  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false;
+  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false, moe_pairs_f16_given = false;
   // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
   // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
   // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own

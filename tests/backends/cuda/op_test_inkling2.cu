@@ -2168,11 +2168,17 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
                           const float* act, int I, const int* d_eidx, const float* d_ew, int R, int top_k, int H,
                           MoeScratch sc, const Launch& L, float* y) {
   const int E = w_dn.n_experts;
-  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, I, &sc, L)) {
+  if (!moe_down_pairs16(nvfp4, dtype, q8, R, top_k, H, I, &sc, L)) {
     std::printf("  FAIL moe_pairs_f16 %s: the pass does not take binary16 pairs\n", what.c_str());
     ++g_fail;
     return;
   }
+  if (nvfp4) {
+    const bool odd_rejected = !moe_down_pairs16(true, dtype, q8, R, top_k, H | 1, I, &sc, L);
+    std::printf("  %-4s moe_pairs_f16 %s: rejects odd H for NVFP4\n", odd_rejected ? "ok" : "FAIL", what.c_str());
+    g_fail += !odd_rejected;
+  }
+  auto clamp_f16 = [](float x) { return std::isfinite(x) ? std::fmin(std::fmax(x, -65504.f), 65504.f) : x; };
   const size_t n_pairs = size_t(R) * top_k;
   CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
   moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
@@ -2183,7 +2189,7 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
       float t = 0.f;
       for (int k = 0; k < top_k; ++k) {
         const size_t pr = size_t(r) * top_k + k;
-        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(pairs[pr * H + c]))), t);
+        t = std::fmaf(float(ew[pr]), float(from_f16(to_f16(clamp_f16(float(pairs[pr * H + c]))))), t);
       }
       want[size_t(r) * H + c] = t;
     }
@@ -2207,6 +2213,44 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   std::printf("  %-4s moe_pairs_f16 %s: deferred bank + moe_sum_slots (scalar, float4) == the same\n",
               slots ? "ok" : "FAIL", what.c_str());
   g_fail += !direct + !slots;
+
+  // Finite FP16 overflow clamp: huge expert scales (> 65504) clamp to +/-65504 rather than +/-Inf (so 0 * pair stays
+  // finite rather than NaN).
+  ExpertMat w_big = w_dn;
+  Vec big_scales(E, 1e5);
+  float* d_big_scales = up(big_scales);
+  w_big.scales = d_big_scales;
+  Vec zero_ew = ew;
+  for (int r = 0; r < R; ++r) zero_ew[size_t(r) * top_k] = 0.0;
+  float* d_zero_ew = up(zero_ew);
+  CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
+  moe_bank_down(act, I, w_big, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  const Vec big_pairs = down(sc.down_buf, n_pairs * H);
+  bool saw_overflow = false;
+  Vec big_want(size_t(R) * H);
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < H; ++c) {
+      float t = 0.f;
+      for (int k = 0; k < top_k; ++k) {
+        const size_t pr = size_t(r) * top_k + k;
+        const float pv = float(big_pairs[pr * H + c]);
+        if (std::fabs(pv) > 65504.f && std::isfinite(pv)) saw_overflow = true;
+        t = std::fmaf(float(zero_ew[pr]), float(from_f16(to_f16(clamp_f16(pv)))), t);
+      }
+      big_want[size_t(r) * H + c] = t;
+    }
+  CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+  moe_down(act, I, w_big, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &s16, L);
+  CK(cudaGetLastError());
+  const Vec big_got = down(y, size_t(R) * H);
+  bool all_finite = true;
+  for (double v : big_got) all_finite = all_finite && std::isfinite(v);
+  const bool clamp_ok = saw_overflow && all_finite && big_got == big_want;
+  std::printf("  %-4s moe_pairs_f16 %s: finite overflow clamps to +/-65504 (no Inf/NaN)\n", clamp_ok ? "ok" : "FAIL",
+              what.c_str());
+  g_fail += !clamp_ok;
+  CK(cudaFree(d_big_scales));
+  CK(cudaFree(d_zero_ew));
 }
 
 void test_inkling2_moe() {

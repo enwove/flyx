@@ -821,7 +821,21 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
       kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
       kernel_flag_opt("attn_res_lean", &KernelOptions::attn_res_lean),
-      kernel_flag_opt("moe_pairs_f16", &KernelOptions::moe_pairs_f16),
+      {"moe_pairs_f16",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") {
+           o->kernels.moe_pairs_f16 = false;
+           o->moe_pairs_f16_given = false;
+           return true;
+         }
+         if (!parse_flag_val(key, val, &o->kernels.moe_pairs_f16, err)) return false;
+         o->moe_pairs_f16_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (!o.moe_pairs_f16_given && o.kernels.moe_pairs_f16 == def.kernels.moe_pairs_f16) return "";
+         return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
+       }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

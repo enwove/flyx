@@ -2663,7 +2663,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const int dtype =
         resident ? (f.down.packed() ? f.down.blk.dtype : -1) : (f.cold_down->q8 ? f.cold_down->dtype : -1);
     const bool q8 = resident ? f.down.packed() && f.down.blk.q8 : f.cold_down->q8;
-    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, I, msc, L)) {
+    if (moe_down_pairs16(nvfp4, dtype, q8, R, K, H, I, msc, L)) {
       msc16 = *msc;
       msc16.down16 = reinterpret_cast<__half*>(msc->down_buf);
       msc = &msc16;

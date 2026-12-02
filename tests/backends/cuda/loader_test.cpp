@@ -2385,30 +2385,36 @@ void env_aliases() {
       BackendOptions o = resolved(text, {});
       std::string why;
       resolve_nvfp4_decode(desc, &o, &why);
-      return std::tuple{o.kernels.moe_nvfp4_rounds, o.kernels.moe_situ == kSituExact, o.expert_cpu_gpu_order, why};
+      return std::tuple{o.kernels.moe_nvfp4_rounds, o.kernels.moe_situ == kSituExact, o.expert_cpu_gpu_order,
+                        o.kernels.moe_pairs_f16, why};
     };
-    using Want = std::tuple<int, bool, bool>;
+    using Want = std::tuple<int, bool, bool, bool>;
     auto is = [](const auto& got, Want want) {
       return std::get<0>(got) == std::get<0>(want) && std::get<1>(got) == std::get<1>(want) &&
-             std::get<2>(got) == std::get<2>(want);
+             std::get<2>(got) == std::get<2>(want) && std::get<3>(got) == std::get<3>(want);
     };
-    const Want q8x{kNvfp4RoundsQ8, true, true}, before{kNvfp4RoundsMma, false, false};
+    const Want q8x{kNvfp4RoundsQ8, true, true, true}, before{kNvfp4RoundsMma, false, false, false};
     layers(FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0);
-    require(is(load(""), q8x) && std::get<3>(load("")).rfind("q8x", 0) == 0,
-            "NVFP4 decode: an NVFP4 expert file (NVFP4 and Q8_0 experts) takes q8x by default");
-    require(is(load("moe_nvfp4_rounds=mma"), before) && is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false}) &&
-                is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false}) &&
-                is(load("expert_cpu_order=ggml"), {kNvfp4RoundsQ8, true, false}) &&
-                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, false}),
+    require(is(load(""), q8x) && std::get<4>(load("")).rfind("q8x", 0) == 0,
+            "NVFP4 decode: an NVFP4 expert file (NVFP4 and Q8_0 experts) takes q8x and moe_pairs_f16 by default");
+    require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, false, true}) &&
+                is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false, true}) &&
+                is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false, true}) &&
+                is(load("expert_cpu_order=ggml"), {kNvfp4RoundsQ8, true, false, true}) &&
+                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, false, true}) &&
+                is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, true, false}) &&
+                is(load("moe_pairs_f16=auto"), q8x),
             "NVFP4 decode: a given option keeps its value; the rest follow q8x only where it holds");
     for (const auto& [gu, dn, what] :
          {std::tuple{FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_NVFP4, "Q2_K gate|up beside NVFP4 down"},
           std::tuple{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0, "Q8_0 experts alone"},
           std::tuple{FLYX_DT_NVFP4, FLYX_DT_NVFP4, "flyx NVFP4 planes"}}) {
       layers(gu, dn, gu, dn);
-      require(is(load(""), before) && std::get<3>(load("")).empty() &&
-                  is(load("moe_nvfp4_rounds=q8"), {kNvfp4RoundsQ8, false, false}),
-              (std::string("NVFP4 decode: the defaults before q8x, and no exact SiTU under given q8 rounds: ") + what)
+      require(is(load(""), before) && std::get<4>(load("")).empty() &&
+                  is(load("moe_nvfp4_rounds=q8"), {kNvfp4RoundsQ8, false, false, false}) &&
+                  is(load("moe_pairs_f16=1"), {kNvfp4RoundsMma, false, false, true}) &&
+                  is(load("moe_pairs_f16=auto"), before),
+              (std::string("NVFP4 decode: the defaults before q8x, and no exact SiTU or auto f16 pairs: ") + what)
                   .c_str());
     }
   }
@@ -2417,7 +2423,7 @@ void env_aliases() {
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
                           "expert_hybrid_share=-4", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec"}) {
+                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);

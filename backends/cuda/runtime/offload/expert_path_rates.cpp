@@ -279,8 +279,9 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   if (why) why->clear();
   // moe_vec (FLYX_MOE_VEC) names the vector rounds as moe_nvfp4_rounds=vec does.
   const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
-  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) return;
   const bool file = nvfp4_expert_file(d);
+  if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
+  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) return;
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1,
                                          o->expert_cpu_order_given ? int(o->expert_cpu_gpu_order) : -1);
