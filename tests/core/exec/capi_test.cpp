@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The C API (include/flyx/flyx.h) on the tiny model: a chat request is
 // rendered with the model file's template, or with the one the load options
-// give (chat_template), and the two give different prompts.
+// give (chat_template), and the two give different prompts; a tool call
+// required together with a JSON answer is refused, the reader's words for it.
 //
 //   capi_test TINY.flyx BACKEND
 #include <cstdio>
@@ -106,6 +107,48 @@ void check_handle_lifetime(const char* model, const char* backend) {
   }
 }
 
+// tool_choice "required" or a named function together with a JSON response_format: a reply is a call or the answer,
+// so the request is refused, before anything runs, in the words of the OpenAI fields the C API reads; tool_choice auto
+// with the same answer is taken, on a template whose tool calls this build reads (XML ones).
+void check_call_or_json(const char* model, const char* backend) {
+  flyx_load_options opts{};
+  opts.max_ctx = 256;
+  opts.backend = backend;
+  opts.speculative = 0;
+  opts.chat_template = "{# XML tool syntax: <tool_call> <function= <parameter= #}"
+                       "{% for m in messages %}{{ m.content }}|{% endfor %}";
+  flyx_error err{};
+  flyx_engine* engine = flyx_load(model, &opts, &err);
+  if (!engine) return check(false, std::string("load for tool_choice with a JSON answer: ") + err.message);
+  flyx_session* s = flyx_session_new(engine);
+  const char* tools = R"([{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+    "properties": {"city": {"type": "string"}}, "required": ["city"]}}}])";
+  flyx_message m{"user", "The weather in Paris, as JSON.", nullptr};
+  auto ask = [&](const char* choice, flyx_error* e) {
+    flyx_request rq{};
+    rq.messages = &m;
+    rq.n_messages = 1;
+    rq.max_new_tokens = 2;
+    rq.tools_json = tools;
+    rq.split_output = 1;
+    rq.tool_choice_json = choice;
+    rq.response_format_json = R"({"type": "json_object"})";
+    return flyx_generate(s, &rq, nullptr, nullptr, nullptr, e);
+  };
+  for (const char* choice : {R"("required")", R"({"type": "function", "function": {"name": "get_weather"}})"}) {
+    flyx_error e{};
+    const int rc = ask(choice, &e);
+    check(rc != 0 && std::string(e.message) == "tool_choice 'required' or a named tool cannot be combined with "
+                                               "response_format",
+          std::string("tool_choice ") + choice + " with a JSON response_format: refused (" + e.message + ")");
+  }
+  flyx_error e{};
+  const int taken = ask(R"("auto")", &e);  // first: MSVC builds a call's arguments right to left
+  check(taken == 0, std::string("tool_choice auto with a JSON response_format: taken ") + e.message);
+  flyx_session_free(s);
+  flyx_unload(engine);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -140,6 +183,7 @@ int main(int argc, char** argv) {
     flyx_unload(engine);
   }
   check_handle_lifetime(argv[1], argv[2]);
+  check_call_or_json(argv[1], argv[2]);
   std::string err;
   const Prompt own = prompt_of(argv[1], argv[2], nullptr, &err);
   check(own.tokens > 0, "a chat request with the file's template: " + std::to_string(own.tokens) + " prompt tokens " +

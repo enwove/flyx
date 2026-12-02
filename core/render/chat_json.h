@@ -42,12 +42,20 @@ bool chat_from_anthropic(const ojson& request, std::vector<ChatMessage>* out, st
 // Whether a line is Claude Code's billing line.
 bool is_billing_line(std::string_view line);
 
+// Whether one of the tools ({"type": "function", "function": {...}} or the
+// function itself) is a function named `name`.
+bool has_tool(const std::vector<ojson>& tools, const std::string& name);
+// Whether any of the tools is a function (has_tool's reading of them, any name).
+bool has_function(const std::vector<ojson>& tools);
+
 // OpenAI tool_choice ("auto" | "none" | "required" | {"type": "function",
-// "function": {"name"}}) and parallel_tool_calls; a forced name must be one
-// of the tools.
+// "function": {"name"}}), parallel_tool_calls and response_format (a JSON
+// answer); a forced name must be one of the tools, and a call required
+// ("required" or a named function) is refused together with a JSON answer.
 bool rules_from_openai(const ojson& request, const std::vector<ojson>& tools, ReplyRules* out, std::string* err);
 // Anthropic tool_choice ({"type": "auto" | "any" | "tool" | "none", "name",
-// "disable_parallel_tool_use"}).
+// "disable_parallel_tool_use"}) and output_config.format (a JSON answer); a
+// call required ("any" or a named tool) is refused together with the format.
 bool rules_from_anthropic(const ojson& request, const std::vector<ojson>& tools, ReplyRules* out, std::string* err);
 
 // OpenAI Responses: the items of a conversation (input items, and the output
@@ -64,7 +72,8 @@ using ResponsesNamespaces = std::map<std::string, std::string>;
 bool tools_from_responses(const ojson& tools, std::vector<ojson>* out, std::string* err,
                           ResponsesNamespaces* namespaces = nullptr);
 // Responses tool_choice ("auto" | "none" | "required" | {"type": "function",
-// "name"}), parallel_tool_calls and text.format (a JSON answer).
+// "name"}), parallel_tool_calls and text.format (a JSON answer), a call
+// required refused together with text.format as in rules_from_openai.
 bool rules_from_responses(const ojson& request, const std::vector<ojson>& tools, ReplyRules* out, std::string* err,
                           const ResponsesNamespaces& namespaces = {});
 // The text of a reasoning item: its reasoning_text parts, else its summary,

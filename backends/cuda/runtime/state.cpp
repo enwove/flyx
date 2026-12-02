@@ -289,7 +289,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.moe_experts > 0) {
     b->moe_idx = static_cast<int*>(alloc(size_t(R) * n.moe_topk * sizeof(int)));
     b->moe_w = f(size_t(R) * n.moe_topk);
-    if (!prefill && b->gather_rows > 1) {
+    if (!prefill && b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
       b->gathered = static_cast<uint8_t*>(alloc(m->offload->mapped_experts().gather_bytes(pairs)));
       b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));

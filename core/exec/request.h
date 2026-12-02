@@ -44,6 +44,10 @@ struct Request {
   ReplyRules rules;                  // chat: tool_choice, parallel calls, a JSON answer (core/grammar)
   bool split_output = true;          // chat: thinking and tool calls as their own events
   int thinking_budget = -1;          // chat: the most tokens the reply thinks (-1: no limit; GenerateRequest's)
+  // chat: the reply is asked to think (Anthropic's thinking.type "enabled", thinking left on): render_request refuses
+  // it, the request's fault, where the format has no thinking markers this build reads (ChatTemplate::thinking_markers
+  // false).
+  bool thinking_required = false;
   std::string text;                  // raw text prompt (chat == false)
   std::vector<int32_t> tokens;       // or the prompt as tokens (chat == false, no text)
   GenerateRequest gen;               // limits, sampling, stops (prepare_request fills in the rest)
@@ -62,6 +66,8 @@ struct Request {
 // text of the tokenizer's prefix (MiniCPM5's <s>, which transformers puts
 // before a text: Tokenizer::encode_prompt's tokens).  A prompt given as
 // tokens renders to nothing.  branch_points: see ChatTemplate::render.
+// Thinking required of a format without thinking markers (Request::
+// thinking_required) is refused, as tools are on a format without tool calls.
 bool render_request(const ChatTemplate& chat, const Tokenizer& tok, const Request& rq, RenderedChat* out,
                     std::string* err, bool branch_points = true);
 
@@ -76,14 +82,18 @@ struct PreparedRequest {
   // The grammar did not compile and the request can do without it (tool calls
   // the model may or may not make): why.  Its tool calls are not constrained.
   std::string unconstrained;
-  // prepare_request failed and the fault is the request's: its tools or its schema make no grammar.
+  // prepare_request failed and the fault is the request's: its images, or the grammar its tool_choice, tools or schema
+  // need.
   bool invalid = false;
 };
 
 // The tokens of `rc` for session `s`, the prompt positions worth a checkpoint,
 // the question's checkpoint (kept through the tool calls that follow it), the
-// reply's grammar and its parser.  false with *err when the request needs a
-// grammar that does not compile.
+// reply's grammar and its parser.  false with *err when its images cannot go
+// into the prompt, or when the request needs a grammar it cannot have: a tool
+// call required with no function among its tools, or forced to a function not
+// among them; a tool call required together with a JSON answer; one that does
+// not compile.
 bool prepare_request(Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
                      std::string* err);
 

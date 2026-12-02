@@ -639,7 +639,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     int planned_rows = 0;
     for (const auto& [_, pm] : g_plan_meta) {
       const int r = pm.width + 1;
-      if (r > 1 && r <= FLYX_MAX_ROWS && r > planned_rows) planned_rows = r;
+      if (r >= 1 && r <= FLYX_MAX_ROWS && r > planned_rows) planned_rows = r;
     }
     out->device += uint64_t(planned_rows) * g_est_gather_row;
   }
@@ -5405,7 +5405,9 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
             "evaluate_offload_lookup: picks passing narrow width with lowest blend_ms_tok (w=3 over passing w=7/15)");
     }
 
-    // 8b) End-to-end mapped MoE offload with gather-buffer displacement (32 MiB/row -> 16 rows = 512 MiB = 4 experts).
+    // 8b) End-to-end mapped MoE offload with gather-buffer displacement (36 MiB/row: 16 rows = 576 MiB, 4 rows = 144
+    // MiB, 1 row = 36 MiB under R>=1 gather; freeing 15 rows reclaims 540 MiB >= 4 experts, 12 rows reclaims 432 MiB =
+    // 3 experts).
     auto setup_lookup = [&](double mapped_rate, std::function<int(int, int, bool)> delay_fn) {
       reset_hooks();
       g_total_vram = 16ull << 30;
@@ -5417,15 +5419,16 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
       g_dflash_bytes = 256ull << 20;
       g_dflash_savings = 0;
       g_session_bytes = 256ull << 20;
-      g_est_gather_row = 32ull << 20;  // 16 rows = 512 MiB (4 experts), 4 rows = 128 MiB (1 expert)
+      g_est_gather_row = 36ull << 20;  // 16 rows = 576 MiB, 4 rows = 144 MiB, 1 row = 36 MiB
       g_size_add_gather = true;
       g_ws_per_row = 128ull << 10;
       g_est_runtime = true;
       g_mapped_read_bytes_per_ms = mapped_rate;
-      // Room for target (2 GiB) + 8 experts (1 GiB) + session (256 MiB) + 256-row prefill + 64 MiB.
-      // With 16-row lookup gather buffers (512 MiB), only 4 experts fit; 4-row cap fits 7; disabled fits all 8!
+      // Room for target (2 GiB) + 8 experts (1 GiB) + session (256 MiB) + 256-row prefill + 96 MiB (1 row = 36 MiB +
+      // 60 MiB slack). With 16-row lookup gather buffers (576 MiB), only 4 experts fit; 4-row cap fits 7; disabled (1
+      // gather row) fits all 8!
       g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
-                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+                    g_session_bytes + 256 * g_ws_per_row + (96ull << 20);
       g_round_delay_us_fn = std::move(delay_fn);
     };
     auto find_adj = [](const Engine& e, const std::string& kind) -> const LoadAdjustment* {

@@ -1257,6 +1257,11 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                         bool stage = false, bool q8 = false);
+// Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
+// Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
+// Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
+void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
+                     float* act, float* inject_out, int rows, int streams, int hidden, int rank, const Launch& L);
 // Fused HC up-projection + sigmoid mix + optional next-layer input staging for 1..16 rows (rank <= 1024):
 //   x[r, i] = (1 / streams) * sum_c hc_norm[r, c*H + i] / (1 + exp(-dot(up_w[c*H + i], act[r]))).
 // Optionally stages x into L.scratch (stage_lin, stage_q8) and/or moe_sc (contiguous Q8 for experts).
@@ -1269,7 +1274,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base = nullptr);
+                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
 // ---- gated delta net ------------------------------------------------------------
 struct GdnDims {
@@ -2072,7 +2077,8 @@ struct L2Ranges {
 };
 void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
-               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L);
+               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
+               bool force_generic = false);
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:

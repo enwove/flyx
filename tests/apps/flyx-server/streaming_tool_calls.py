@@ -1,5 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Streaming tool calls emit the function name first and argument JSON incrementally on all three APIs."""
+"""Streaming tool calls emit the function name first and argument JSON incrementally on all three APIs; a call required
+together with a JSON answer is refused on each."""
 import json
 from pathlib import Path
 import sys
@@ -19,8 +20,80 @@ WEATHER_SCHEMA = {
 }
 
 
+def check_call_or_json(client, label):
+    """tool_choice requiring a call ("required" / Anthropic's "any", or a named tool) with a JSON answer: a reply is one
+    or the other, so the two together are the request's fault on every API (SGLang's rule), refused before anything
+    streams, and by count_tokens as by /v1/messages; tool_choice auto with a JSON answer is taken, streamed or not, the
+    reply the answer or tool calls (these formats constrain a JSON answer). A call required of a request with no
+    function among its tools is refused the same way."""
+    schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    prompt = [{"role": "user", "content": "Weather in San Francisco for 3 days, as JSON."}]
+    chat = {"model": "test model", "messages": prompt, "max_tokens": 16, "temperature": 0,
+            "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": WEATHER_SCHEMA}}]}
+    resp = {"model": "test model", "input": prompt[0]["content"], "max_output_tokens": 16, "temperature": 0,
+            "tools": [{"type": "function", "name": "get_weather", "parameters": WEATHER_SCHEMA}]}
+    msgs = {"model": "test model", "messages": prompt, "max_tokens": 16, "temperature": 0,
+            "tools": [{"name": "get_weather", "input_schema": WEATHER_SCHEMA}]}
+    chat_json = {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}}
+    resp_json = {"format": {"type": "json_schema", "name": "x", "schema": schema}}
+    msgs_json = {"format": {"type": "json_schema", "schema": schema}}
+    refused = [
+        ("/v1/chat/completions", chat, {"tool_choice": "required", "response_format": {"type": "json_object"}},
+         "tool_choice 'required' or a named tool cannot be combined with response_format"),
+        ("/v1/chat/completions", chat, {"tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+                                        "response_format": chat_json},
+         "tool_choice 'required' or a named tool cannot be combined with response_format"),
+        ("/v1/responses", resp, {"tool_choice": "required", "text": {"format": {"type": "json_object"}}},
+         "tool_choice 'required' or a named tool cannot be combined with text.format"),
+        ("/v1/responses", resp, {"tool_choice": {"type": "function", "name": "get_weather"}, "text": resp_json},
+         "tool_choice 'required' or a named tool cannot be combined with text.format"),
+        ("/v1/messages", msgs, {"tool_choice": {"type": "any"}, "output_config": msgs_json},
+         "tool_choice 'any' or a named tool cannot be combined with output_config.format"),
+        ("/v1/messages", msgs, {"tool_choice": {"type": "tool", "name": "get_weather"}, "output_config": msgs_json},
+         "tool_choice 'any' or a named tool cannot be combined with output_config.format"),
+    ]
+    # A call required of a request with no function among its tools: refused by the API's reader before the request
+    # is queued (a template error, or 200 headers sent while it waited, otherwise), streamed or not.
+    toolless_chat = {k: v for k, v in chat.items() if k != "tools"}
+    toolless_msgs = {k: v for k, v in msgs.items() if k != "tools"}
+    refused += [
+        ("/v1/chat/completions", chat, {"tools": [{"type": "web_search"}], "tool_choice": "required"},
+         "tool_choice requires a tool call, but none of the tools is a function"),
+        ("/v1/chat/completions", toolless_chat, {"tool_choice": "required"},
+         "tool_choice requires a tool call, but no tools are given"),
+        ("/v1/messages", toolless_msgs, {"tool_choice": {"type": "any"}},
+         "tool_choice requires a tool call, but no tools are given"),
+    ]
+    for path, base, extra, why in refused:
+        for stream in (False, True):
+            st, r = client.post(path, {**base, **extra, "stream": stream})
+            assert st == 400 and r["error"]["type"] == "invalid_request_error" and r["error"]["message"] == why, \
+                (label, path, extra, stream, st, r)
+        if path == "/v1/messages":
+            st, r = client.post("/v1/messages/count_tokens", {**base, **extra})
+            assert st == 400 and r["error"]["type"] == "invalid_request_error" and r["error"]["message"] == why, \
+                (label, "count_tokens", extra, st, r)
+    for path, base, extra in (("/v1/chat/completions", chat, {"tool_choice": "auto", "response_format": chat_json}),
+                              ("/v1/responses", resp, {"tool_choice": "auto", "text": resp_json}),
+                              ("/v1/messages", msgs, {"tool_choice": {"type": "auto"}, "output_config": msgs_json})):
+        st, r = client.post(path, {**base, **extra})
+        assert st == 200, (label, path, extra, st, r)
+        events = list(client.stream(path, {**base, **extra, "stream": True}))
+        names = [name or "" for name, _ in events]
+        if path == "/v1/chat/completions":
+            done = bool(events) and events[-1][1] == "[DONE]"
+        elif path == "/v1/messages":
+            done = bool(names) and names[-1] == "message_stop"
+        else:
+            done = bool(names) and names[-1] in ("response.completed", "response.incomplete")
+        assert "http_error" not in names and done, (label, path, "streamed", events[:2], events[-1:])
+    st, r = client.post("/v1/messages/count_tokens", {**msgs, "tool_choice": {"type": "auto"}, "output_config": msgs_json})
+    assert st == 200 and r["input_tokens"] > 0, (label, "count_tokens, tool_choice auto", st, r)
+
+
 def check_all_apis(url, label):
     client = Client(url, None)
+    check_call_or_json(client, label)
     prompt = [{"role": "user", "content": "Weather in San Francisco for 3 days."}]
     openai_tool = {"type": "function", "function": {"name": "get_weather", "parameters": WEATHER_SCHEMA}}
 

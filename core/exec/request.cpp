@@ -5,6 +5,7 @@
 #include <memory>
 
 #include "core/os/os.h"
+#include "core/render/chat_json.h"
 
 namespace flyx {
 namespace {
@@ -246,6 +247,13 @@ bool render_request(const ChatTemplate& chat, const Tokenizer& tok, const Reques
                     std::string* err, bool branch_points) {
   *out = {};
   if (rq.chat) {
+    // Thinking asked of a format whose replies have none: refused as tools are where the format has no tool calls
+    // (ChatTemplate::render), before anything runs.
+    std::string open, close;
+    if (rq.thinking_required && chat.ok() && !chat.thinking_markers(&open, &close))
+      return *err = std::string("thinking: this model's chat template has no thinking markers this build reads (") +
+                    chat.format() + "): thinking cannot be enabled",
+             false;
     if (chat.render(rq.messages, rq.tools, rq.chat_options, out, err, branch_points, rq.cache_points)) return true;
     if (!rq.join_leading_system || !rq.cache_points.empty() || rq.messages.size() < 2 ||
         rq.messages[0].role != "system" || rq.messages[1].role != "system") return false;
@@ -315,6 +323,26 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     gen.keep_checkpoint = gen.checkpoints.back();
   if (!rq.chat || gen.prefill_only) return true;
 
+  // A tool call required of a request with no function among its tools, or forced to a function not among them: the
+  // request's own fault, whatever the format can constrain (in rules_from_openai's order: the forced function first).
+  // The API readers refuse both before a request is queued; this refuses them for the C API's requests too.
+  const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
+  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
+    out->invalid = true;
+    return *err = "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools", false;
+  }
+  if (call && !has_function(rq.tools)) {
+    out->invalid = true;
+    return *err = rq.tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                   : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
+  }
+  // A call required and a JSON answer: a reply is one or the other (the API readers refuse the two together, in their
+  // names for them), refused here before any format is asked, whether its grammars hold tool calls or not.
+  if (call && rq.rules.json) {
+    out->invalid = true;
+    return *err = "a tool call required by tool_choice cannot be combined with a JSON answer", false;
+  }
   // The grammar the reply must match: tool calls in the format's syntax with
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);

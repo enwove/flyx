@@ -154,16 +154,25 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       remaining -= n;
     }
   }
+  plan.layer_max_stride.assign(size_t(d.n_weights), 0);
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
+    const auto ws = projections(f);
+    const size_t e = size_t(f.n_experts);
+    size_t max_stride = 0;
+    for (const int w : ws) {
+      const auto layout = expert_layout(weight(w), o.packed_blocks);
+      for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.expert_scales * sizeof(float)})
+        max_stride = std::max(max_stride, bytes / e);
+    }
+    for (const int w : ws) plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
     if (plan.hot[first(f)] < f.n_experts) {
       if (mapped)
         plan.direct = true;
       else
         plan.cold.include(f.hidden, f.inter, f.top_k);
     }
-    const auto ws = projections(f);
     for (size_t k = 0; k < ws.size(); ++k) {
       const int w = ws[k];
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
@@ -179,17 +188,18 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       plan.experts[w] = 1;
       const auto& src = weight(w);
       const auto layout = expert_layout(src, o.packed_blocks);
-      const size_t e = size_t(f.n_experts), hot = std::min(e, size_t(plan.hot[w]));
+      const size_t hot = std::min(e, size_t(plan.hot[w]));
       if (plan.direct && hot < e) {
         const size_t granule = vmm_granularity();
         plan.largest_plane = std::max(plan.largest_plane, layout.payload_bytes());
+        const size_t slots = mapped_layer_resident_slots(plan.layer_max_stride[size_t(w)], e, hot, granule);
         for (size_t bytes : {layout.payload_bytes(), layout.scale_bytes(), layout.expert_scales * sizeof(float)}) {
           if (bytes < granule && hot) {
             plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, bytes);
             continue;
           }
-          const size_t device = size_mul(hot, bytes / e) / granule * granule;
           const size_t total = size_add(bytes, granule - 1) / granule * granule;
+          const size_t device = mapped_plane_device_pages(total / granule, bytes / e, e, slots, granule) * granule;
           plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, device);
           plan.mapped_expert_bytes = size_add(plan.mapped_expert_bytes, device);
           plan.pinned_bytes = size_add(plan.pinned_bytes, total - device);

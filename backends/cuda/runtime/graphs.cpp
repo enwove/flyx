@@ -270,9 +270,9 @@ void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
     int gather = 0, planned = 0;
     for (const auto& [plan, g] : m->round_graphs) {
       const int r = plan->width + 1;
-      if (r > 1 && r <= FLYX_MAX_ROWS) {
+      if (r >= 1 && r <= FLYX_MAX_ROWS) {
         if (r > gather) gather = r;
-        if (g.drafted && r > planned) planned = r;
+        if ((g.drafted || r == 1) && r > planned) planned = r;
       }
     }
     m->offload->mapped_experts().set_rows(gather, planned);

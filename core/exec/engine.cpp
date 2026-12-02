@@ -1873,11 +1873,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const std::string strata_dir = os::strata_profile_dir();
   const std::string room_dir =
       interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
-  // Active gather-buffer row count (<= FLYX_MAX_ROWS, or 0 when only 1-row plain decoding is lowered): exact
+  // Active gather-buffer row count (1..FLYX_MAX_ROWS, 1 for plain decoding with R==1 gather): exact
   // counterpart of CUDA ExpertAddressSpace::gather_rows() for the current model, drafter, and lookup width cap.
   auto needed_gather_rows = [&](const interfaces::Model& m, bool lookup_on, int lookup_cap) -> int {
-    if (!opt_.speculative) return 0;
-    int rows = 0;
+    if (!opt_.speculative) return 1;
+    int rows = 1;
     if (m.drafters() > 0 && opt_.width != 0) {
       const bool trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                              m.draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
@@ -1902,7 +1902,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         rows = std::max(rows, std::min(FLYX_MAX_ROWS, w + 1));
       }
     }
-    return rows > 1 ? rows : 0;
+    return rows;
   };
   plan::PassCompute pass_compute;
   std::string pass_compute_key;
@@ -1911,12 +1911,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int compute_least = 0, compute_wide = 0;
   bool price_widths_ran = false;
   // The estimate's session beside passes of `rows` rows (0 where the backend sizes none): with the expert gather
-  // buffers for the widest round this load lowers (ABI 64: R * gather_row_bytes for R > 1, 0 for plain decoding),
+  // buffers for the widest round this load lowers (ABI 64: R * gather_row_bytes for R >= 1),
   // and what an open measured past it.
   auto session_at = [&](const flyx_load_estimate& e, int rows) -> int64_t {
     if (!e.session_bytes) return 0;
     const int gather_rows = needed_gather_rows(*model_, opt_.lookup, lookup_max_width_);
-    const int64_t gather = gather_rows > 1 ? int64_t(gather_rows) * int64_t(e.gather_row_bytes) : 0;
+    const int64_t gather = int64_t(gather_rows) * int64_t(e.gather_row_bytes);
     return std::max<int64_t>(0, int64_t(e.session_bytes) + int64_t(rows - 256) * int64_t(e.session_row_bytes)) +
            gather;
   };
@@ -3906,7 +3906,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           auto gpu_footprint = [&](const flyx_load_estimate& e, int gather_rows) -> uint64_t {
             uint64_t rt = e.min_runtime_bytes;
             if (e.session_bytes) {
-              const int64_t gather = gather_rows > 1 ? int64_t(gather_rows) * int64_t(e.gather_row_bytes) : 0;
+              const int64_t gather = gather_rows >= 1 ? int64_t(gather_rows) * int64_t(e.gather_row_bytes) : 0;
               const int64_t sess =
                   std::max<int64_t>(0, int64_t(e.session_bytes) +
                                            int64_t(prefill_chunk_ - 256) * int64_t(e.session_row_bytes)) +
@@ -4045,7 +4045,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               mo_plain.speculative = false;
               std::string why;
               if (auto plain_m = interfaces::open_model(file_, mo_plain, &why)) {
-                int plain_gather_rows = 0;
+                const int no_spec_gather_rows = needed_gather_rows(*plain_m, false, 0);
+                int plain_gather_rows = no_spec_gather_rows;
                 int32_t plain_lookup_plans = -1;
                 if (opt_.speculative && opt_.lookup) {
                   if (opt_.lookup_given) {
@@ -4054,7 +4055,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   } else if ((cur_est.gather_row_bytes > 0 || cur_est.graph_room_bytes > 0) && !plans_.given.empty()) {
                     // Check what lookup width cap (if any) would survive without the neural drafter so
                     // disabling a slow drafter gets credit for reclaiming gather/graph VRAM when lookup also loses.
-                    const double t0 = estimate_reclaimed_plain(*plain_m, target_fp, 0, -1, nullptr, nullptr);
+                    const double t0 =
+                        estimate_reclaimed_plain(*plain_m, target_fp, no_spec_gather_rows, -1, nullptr, nullptr);
                     std::vector<double> t_cap(plans_.given_widths.size(), plain_ms);
                     for (size_t k = 0; k < plans_.given_widths.size(); ++k) {
                       const int w = plans_.given_widths[k];
@@ -4066,7 +4068,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     const auto lv = spec::evaluate_offload_lookup(plans_.given_widths, lookup_ms_, lookup_ms_se_,
                                                                   lookup_timed_, plain_ms, plain_se, true, t0, t_cap);
                     plain_gather_rows =
-                        lv.keep_any ? needed_gather_rows(*plain_m, true, lv.max_narrow_width) : 0;
+                        lv.keep_any ? needed_gather_rows(*plain_m, true, lv.max_narrow_width) : no_spec_gather_rows;
                     plain_lookup_plans = lv.keep_any ? planned_lookup_count(true, lv.max_narrow_width) : -1;
                   } else {
                     plain_gather_rows = needed_gather_rows(*plain_m, true, lookup_max_width_);
