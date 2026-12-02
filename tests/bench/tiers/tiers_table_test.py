@@ -364,6 +364,27 @@ with tempfile.TemporaryDirectory() as out:
     check(code != 0 and "ranking RAM size of M 16" in err, "--cards: a model's card not measured refused", err)
     os.rename(os.path.join(out, "B.mtp.err"), os.path.join(out, "fit", "16G.32G", "B.mtp.err"))
     os.rename(os.path.join(out, "B.mtp.ok"), os.path.join(out, "fit", "16G.32G", "B.mtp.ok"))
+    # 24 GB with no record of B (a run that left the smaller tier out): B's KL is above the long-context pick's (A),
+    # so it could change no pick: the card is complete; with no record of A's MTP too (the pick's tier), it is not
+    held = os.path.join(out, "held")
+    os.makedirs(held)
+    for name in os.listdir(os.path.join(out, "fit", "24G.32G")):
+        if name.startswith("B."):
+            os.rename(os.path.join(out, "fit", "24G.32G", name), os.path.join(held, name))
+    code, rows, text = picks()
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    check(code == 0 and [r[1:4] for r in rows.get(24, [])] == [["both", "A", "df"]] and cards["incomplete"] == [],
+          "fit: a card missing loads of a tier of higher KL than its long-context pick is complete",
+          (rows.get(24), cards["incomplete"]))
+    for name in [n for n in os.listdir(os.path.join(out, "fit", "24G.32G")) if n.startswith("A.mtp.")]:
+        os.rename(os.path.join(out, "fit", "24G.32G", name), os.path.join(held, name))
+    code, rows, text = picks()
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    check(code == 0 and cards["incomplete"] == ["24"] and "not measured at RAM 32 GB: A mtp (" in text,
+          "fit: a card missing a load of the long-context pick's tier is incomplete", (cards["incomplete"], text))
+    for name in os.listdir(held):
+        os.rename(os.path.join(held, name), os.path.join(out, "fit", "24G.32G", name))
+    os.rmdir(held)
     # a pick with no context at a RAM size (a cards.json made otherwise): not measured, not 0 ("does not load")
     picks()
     cards = json.load(open(os.path.join(out, "cards.json")))

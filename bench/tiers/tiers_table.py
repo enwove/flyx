@@ -35,8 +35,9 @@ are no candidates; --files names those whose drafter is a file of its own (--dra
 one beside MTP (flyx takes one block drafter a model): a tier's is the one the fastest card that picks the tier drafts
 with (where no card's pick has one, the timing GPU's fastest; cards.json's "files"), and every card picks its drafter
 among what the tier's file holds. A load fit did not measure (it skipped it, or left no record) is "not measured", not
-one that does not load; a card where one that could be a candidate is not measured at --rank-ram offers nothing
-(cards.json's incomplete), which --cards and --manifest refuse. Then every load: its context at each RAM size, or why it
+one that does not load; a card where one that could change its picks is not measured at --rank-ram (a candidate whose
+tier's KL is no higher than the long-context pick's, or any where there is none) offers nothing (cards.json's
+incomplete), which --cards and --manifest refuse. Then every load: its context at each RAM size, or why it
 is not a candidate.
 
 --order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
@@ -298,9 +299,12 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     kl_key = lambda t: kl[t] if kl[t] is not None else math.inf  # noqa: E731
     plain = drafters[0]
 
-    def missing_of(c):  # the loads at rank_ram that could be candidates and fit did not measure
+    def missing_of(c, long_):
+        """The loads at rank_ram fit did not measure that could change card c's picks: a candidate's tier whose KL is
+        no higher than long_'s (the long-context pick ranked without them; every pick's KL is at most its), or any
+        candidate's where there is none."""
         return [f"{t} {d}" for t in tiers for d in drafters if (c, rank_ram, t, d) in unmeasured
-                and why_not(c, t, d) in (None, "plain decoding")]
+                and why_not(c, t, d) in (None, "plain decoding") and (long_ is None or kl_key(t) <= kl_key(long_))]
 
     def fitted_on(c):
         return any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G")) for r in rams)
@@ -347,8 +351,9 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     if files:
         fastest = {}  # tier -> (tok/s on the card, drafter) of the fastest pick drafting with one of --files
         for c in cards:
-            if fitted_on(c) and not missing_of(c):
-                for _, t, d in choose(c, lambda t, d: True)[4]:
+            chosen = choose(c, lambda t, d: True)
+            if fitted_on(c) and not missing_of(c, chosen[2]):
+                for _, t, d in chosen[4]:
                     if d in files and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]):
                         fastest[t] = (tok_s(c, t, d)[0], d)
         bad = mismatches(out)
@@ -376,17 +381,17 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
           + " | tok/s | KL | ppl |")
     print("|" + "---|" * (7 + len(rams)))
     picked = {}  # card -> every candidate tier, the ones offered marked, for --cards
-    incomplete = []  # measured cards whose ranking RAM size lacks a load that could be a candidate
+    incomplete = []  # measured cards whose ranking RAM size lacks a load that could change their picks
     fmt = lambda x: "-" if x is None else x  # noqa: E731
     for c in cards:
         fitted = fitted_on(c)
-        missing = missing_of(c)
+        best, quality, long_, no_drafter, picks = choose(c, packable)
+        missing = missing_of(c, long_)
         if fitted and missing:  # a pick ranked without them could be the wrong one
             incomplete.append(str(c))
             print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + " | - | "
                   f"not measured at RAM {rank_ram} GB: {', '.join(missing)} (fit skipped them or has no record) | - |")
             continue
-        best, quality, long_, no_drafter, picks = choose(c, packable)
         if not best:
             floor = f" at {min_tok_s:g} tok/s" if min_tok_s is not None else ""
             note = (f"nothing gets {k(min_ctx)}{floor}" if fitted else "not measured (larger than the GPU)")

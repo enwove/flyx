@@ -120,8 +120,9 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   without `--ram-reserve` a 16 GiB row on a large machine would stream gigabytes of layers a 16 GiB machine has no room
   for. A RAM size of which this machine has not half available is skipped (an error reading its memory stops the
   phase instead): the tables say "not measured", not "does not load", as of a load with no record at all. A card
-  missing one at `RANK_RAM` that could be a candidate offers nothing (its pick could be another), and `manifest`
-  refuses it, as it refuses a pick not measured at every RAM size;
+  missing one at `RANK_RAM` that could change its picks (a candidate of a tier whose KL is no higher than the
+  long-context pick's, or any where it has none) offers nothing, and `manifest` refuses it, as it refuses a pick not
+  measured at every RAM size;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
   the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
