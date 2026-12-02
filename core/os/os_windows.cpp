@@ -27,8 +27,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <functional>
+#include <malloc.h>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -72,17 +74,366 @@ std::string last_error(DWORD code = GetLastError()) {
   return s;
 }
 
+void set_err(std::string* err, const std::string& msg) {
+  if (err) *err = msg;
+}
+
+struct ThreadBounce {
+  uint8_t* ptr = nullptr;
+  size_t cap = 0;
+  size_t align = 0;
+  ~ThreadBounce() { DirectFile::free_aligned(ptr); }
+  uint8_t* ensure(size_t need, size_t alignment) {
+    if (ptr && cap >= need && align >= alignment) return ptr;
+    const size_t next = std::max<size_t>(need, 64 * 1024);
+    auto* fresh = static_cast<uint8_t*>(DirectFile::alloc_aligned(next, alignment));
+    if (!fresh) return nullptr;
+    DirectFile::free_aligned(ptr);
+    ptr = fresh;
+    cap = next;
+    align = alignment;
+    return ptr;
+  }
+};
+
+struct EventPool {
+  std::vector<HANDLE> events;
+  ~EventPool() {
+    for (HANDLE h : events) {
+      if (h) CloseHandle(h);
+    }
+  }
+  bool ensure(size_t n) {
+    while (events.size() < n) {
+      HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (!ev) return false;
+      events.push_back(ev);
+    }
+    return true;
+  }
+};
+
+bool is_direct_unsupported(DWORD code) {
+  return code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION;
+}
+
 }  // namespace
 
+DirectFile::~DirectFile() { close(); }
+
+void DirectFile::close() {
+  if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
+  handle_ = -1;
+  size_ = 0;
+  direct_ = false;
+}
+
+bool DirectFile::is_open() const { return handle_ != -1; }
+
+void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
+  const size_t align = std::max(alignment, sizeof(void*));
+  return _aligned_malloc(std::max<size_t>(bytes, 1), align);
+}
+
+void DirectFile::free_aligned(void* ptr) { _aligned_free(ptr); }
+
+bool DirectFile::open(const std::string& path, std::string* err) {
+  close();
+  path_ = path;
+  alignment_ = kDefaultAlignment;
+  const std::wstring wpath = wide(path);
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+  if (h != INVALID_HANDLE_VALUE) {
+    direct_ = true;
+  } else if (is_direct_unsupported(GetLastError())) {
+    h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    direct_ = false;
+  }
+  if (h == INVALID_HANDLE_VALUE) {
+    set_err(err, path + ": " + last_error());
+    return false;
+  }
+  LARGE_INTEGER sz{};
+  if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) {
+    set_err(err, path + ": cannot stat or empty");
+    CloseHandle(h);
+    direct_ = false;
+    return false;
+  }
+  size_ = static_cast<uint64_t>(sz.QuadPart);
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+  FILE_STORAGE_INFO storage{};
+  if (GetFileInformationByHandleEx(h, FileStorageInfo, &storage, sizeof(storage)) &&
+      storage.LogicalBytesPerSector > 0) {
+    size_t align = kDefaultAlignment;
+    while (align < storage.LogicalBytesPerSector) align *= 2;
+    alignment_ = align;
+  }
+#endif
+  if (direct_) {
+    // Verify the volume actually permits unbuffered sector-aligned overlapped reads.
+    void* probe = alloc_aligned(alignment_, alignment_);
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!probe || !ev) {
+      if (ev) CloseHandle(ev);
+      free_aligned(probe);
+      CloseHandle(h);
+      size_ = 0;
+      direct_ = false;
+      set_err(err, path + ": probe allocation failed");
+      return false;
+    }
+    OVERLAPPED ov{};
+    ov.hEvent = ev;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, probe, DWORD(alignment_), nullptr, &ov);
+    DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || code == ERROR_IO_PENDING) {
+      ok = GetOverlappedResult(h, &ov, &got, TRUE);
+      code = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    CloseHandle(ev);
+    free_aligned(probe);
+    if (!ok && is_direct_unsupported(code)) {
+      CloseHandle(h);
+      h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+      if (h == INVALID_HANDLE_VALUE) {
+        size_ = 0;
+        direct_ = false;
+        set_err(err, path + ": " + last_error());
+        return false;
+      }
+      direct_ = false;
+    } else if (!ok || got == 0) {
+      CloseHandle(h);
+      size_ = 0;
+      direct_ = false;
+      set_err(err, path + ": " + (ok ? "shorter than expected" : last_error(code)));
+      return false;
+    }
+  }
+  handle_ = reinterpret_cast<intptr_t>(h);
+  return true;
+}
+
+bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
+                            size_t* bytes_read, std::string* err) const {
+  if (handle_ == -1 || !aligned_buf || aligned_bytes == 0) {
+    set_err(err, path_ + ": invalid direct read arguments");
+    return false;
+  }
+  if (aligned_offset >= size_) {
+    set_err(err, path_ + ": read past end of file");
+    return false;
+  }
+  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
+      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
+    set_err(err, path_ + ": unaligned direct page read");
+    return false;
+  }
+  thread_local EventPool pool;
+  if (!pool.ensure(1)) {
+    set_err(err, path_ + ": CreateEvent failed: " + last_error());
+    return false;
+  }
+  HANDLE h = reinterpret_cast<HANDLE>(handle_);
+  HANDLE ev = pool.events[0];
+  const size_t want = static_cast<size_t>(std::min<uint64_t>(aligned_bytes, size_ - aligned_offset));
+  auto* p = static_cast<uint8_t*>(aligned_buf);
+  size_t done = 0;
+  while (done < want) {
+    const size_t left = want - done;
+    const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
+    const size_t req_raw = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
+    const size_t req = std::min(req_raw, max_chunk);
+    const uint64_t off = aligned_offset + done;
+    ResetEvent(ev);
+    OVERLAPPED ov{};
+    ov.Offset = DWORD(off);
+    ov.OffsetHigh = DWORD(off >> 32);
+    ov.hEvent = ev;
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, p + done, DWORD(req), nullptr, &ov);
+    DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || code == ERROR_IO_PENDING) {
+      ok = GetOverlappedResult(h, &ov, &got, TRUE);
+      code = ok ? ERROR_SUCCESS : GetLastError();
+    }
+    if (!ok || got == 0) {
+      set_err(err, path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code)));
+      return false;
+    }
+    done += static_cast<size_t>(got);
+    if (done < want && direct_ && (done % alignment_) != 0) {
+      set_err(err, path_ + ": short unaligned direct read");
+      return false;
+    }
+  }
+  if (want < aligned_bytes) std::memset(p + want, 0, aligned_bytes - want);
+  if (bytes_read) *bytes_read = want;
+  return true;
+}
+
+bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::string* err) const {
+  if (count == 0) return true;
+  if (handle_ == -1 || !reqs) {
+    set_err(err, path_ + ": invalid direct batch arguments");
+    return false;
+  }
+  // Heuristic Win32 overlapped window: matches MAXIMUM_WAIT_OBJECTS and bounds per-thread EventPool handles
+  // while keeping NVMe queues saturated across batched 4 KiB page reads.
+  static constexpr size_t kMaxInFlight = 64;
+  thread_local EventPool pool;
+  const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
+  HANDLE h = reinterpret_cast<HANDLE>(handle_);
+
+  for (size_t base = 0; base < count; base += kMaxInFlight) {
+    const size_t n = std::min(count - base, kMaxInFlight);
+    if (!pool.ensure(n)) {
+      set_err(err, path_ + ": CreateEvent failed: " + last_error());
+      return false;
+    }
+    std::vector<OVERLAPPED> ovs(n);
+    std::vector<size_t> wants(n, 0);
+    std::vector<uint8_t> active(n, 0);
+    bool failed = false;
+    std::string first_err;
+
+    for (size_t i = 0; i < n; ++i) {
+      const PageRead& r = reqs[base + i];
+      if (!r.dst || r.bytes == 0 || r.offset >= size_ || (r.offset % alignment_) != 0 ||
+          (r.bytes % alignment_) != 0 || (reinterpret_cast<uintptr_t>(r.dst) % alignment_) != 0) {
+        failed = true;
+        first_err = path_ + ": invalid or unaligned batch page read";
+        break;
+      }
+      const size_t want = static_cast<size_t>(std::min<uint64_t>(r.bytes, size_ - r.offset));
+      wants[i] = want;
+      const size_t req_raw = direct_ ? ((want + alignment_ - 1) / alignment_) * alignment_ : want;
+      const size_t req_bytes = std::min(req_raw, max_chunk);
+      ResetEvent(pool.events[i]);
+      ovs[i] = {};
+      ovs[i].Offset = DWORD(r.offset);
+      ovs[i].OffsetHigh = DWORD(r.offset >> 32);
+      ovs[i].hEvent = pool.events[i];
+      BOOL ok = ReadFile(h, r.dst, DWORD(req_bytes), nullptr, &ovs[i]);
+      DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+      if (ok || code == ERROR_IO_PENDING) {
+        active[i] = 1;
+      } else {
+        failed = true;
+        first_err = path_ + ": " + last_error(code);
+        break;
+      }
+    }
+
+    if (failed) {
+      for (size_t i = 0; i < n; ++i) {
+        if (active[i]) CancelIoEx(h, &ovs[i]);
+      }
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+      if (!active[i]) continue;
+      DWORD got = 0;
+      BOOL ok = GetOverlappedResult(h, &ovs[i], &got, TRUE);
+      if (failed) continue;
+      const PageRead& r = reqs[base + i];
+      if (!ok || got == 0) {
+        const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+        failed = true;
+        first_err = path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code));
+        continue;
+      }
+      size_t done = static_cast<size_t>(got);
+      const size_t want = wants[i];
+      auto* p = static_cast<uint8_t*>(r.dst);
+      while (done < want) {
+        if (direct_ && (done % alignment_) != 0) {
+          failed = true;
+          first_err = path_ + ": short unaligned direct read";
+          break;
+        }
+        const size_t left = want - done;
+        const size_t req_raw = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
+        const size_t req = std::min(req_raw, max_chunk);
+        const uint64_t off = r.offset + done;
+        ResetEvent(pool.events[i]);
+        OVERLAPPED rem_ov{};
+        rem_ov.Offset = DWORD(off);
+        rem_ov.OffsetHigh = DWORD(off >> 32);
+        rem_ov.hEvent = pool.events[i];
+        DWORD rem_got = 0;
+        BOOL rem_ok = ReadFile(h, p + done, DWORD(req), nullptr, &rem_ov);
+        DWORD rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
+        if (rem_ok || rem_code == ERROR_IO_PENDING) {
+          rem_ok = GetOverlappedResult(h, &rem_ov, &rem_got, TRUE);
+          rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
+        }
+        if (!rem_ok || rem_got == 0) {
+          failed = true;
+          first_err =
+              path_ + ": " + (rem_ok || rem_code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(rem_code));
+          break;
+        }
+        done += static_cast<size_t>(rem_got);
+      }
+      if (!failed && want < r.bytes) std::memset(p + want, 0, r.bytes - want);
+    }
+
+    if (failed) {
+      set_err(err, first_err);
+      return false;
+    }
+  }
+  return true;
+}
+
+bool DirectFile::read_at(uint64_t offset, void* dst, size_t bytes, std::string* err) const {
+  if (handle_ == -1) {
+    set_err(err, path_ + ": direct file not open");
+    return false;
+  }
+  if (bytes == 0) return offset <= size_;
+  if (!dst || offset > size_ || bytes > size_ - offset) {
+    set_err(err, path_ + ": read past end of file");
+    return false;
+  }
+  if ((offset % alignment_) == 0 && (bytes % alignment_) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) % alignment_) == 0) {
+    return read_pages(offset, dst, bytes, nullptr, err);
+  }
+  const uint64_t aligned_off = (offset / alignment_) * alignment_;
+  const size_t lead = static_cast<size_t>(offset - aligned_off);
+  const size_t aligned_len = ((lead + bytes) + alignment_ - 1) / alignment_ * alignment_;
+  thread_local ThreadBounce bounce;
+  uint8_t* tmp = bounce.ensure(aligned_len, alignment_);
+  if (!tmp) {
+    set_err(err, path_ + ": aligned bounce allocation failed");
+    return false;
+  }
+  size_t got = 0;
+  if (!read_pages(aligned_off, tmp, aligned_len, &got, err)) return false;
+  if (got < lead + bytes) {
+    set_err(err, path_ + ": shorter than expected");
+    return false;
+  }
+  std::memcpy(dst, tmp + lead, bytes);
+  return true;
+}
+
 MappedFile::~MappedFile() {
+  direct_.reset();
   if (data_) UnmapViewOfFile(data_);
   if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
 
 bool MappedFile::open(const std::string& path, std::string* err) {
   path_ = path;
-  HANDLE f = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE f = CreateFileW(wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (f == INVALID_HANDLE_VALUE) {
     *err = path + ": " + last_error();
     return false;
@@ -119,6 +470,37 @@ void MappedFile::read_ahead(size_t offset, size_t len) const {
   if (!data_ || offset >= size_) return;
   WIN32_MEMORY_RANGE_ENTRY range{const_cast<uint8_t*>(data_) + offset, std::min(len, size_ - offset)};
   PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+}
+
+const DirectFile* MappedFile::ensure_direct() const {
+  std::call_once(direct_once_, [this] {
+    if (path_.empty()) return;
+    auto df = std::make_unique<DirectFile>();
+    if (df->open(path_)) direct_ = std::move(df);
+  });
+  return direct_.get();
+}
+
+bool MappedFile::direct_active() const {
+  const DirectFile* df = ensure_direct();
+  return df && df->is_direct();
+}
+
+bool MappedFile::read_direct(uint64_t offset, void* dst, size_t bytes) const {
+  if (const DirectFile* df = ensure_direct()) return df->read_at(offset, dst, bytes);
+  return read_at(offset, dst, bytes);
+}
+
+bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
+  if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count);
+  if (count > 0 && !reqs) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
+    if (!read_at(reqs[i].offset, reqs[i].dst, want)) return false;
+    if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);
+  }
+  return true;
 }
 
 RandomAccessFile::~RandomAccessFile() { close(); }

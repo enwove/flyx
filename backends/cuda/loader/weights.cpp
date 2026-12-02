@@ -457,6 +457,7 @@ void WeightLoader::finish() {
     CK(cudaStreamSynchronize(staging_->st));
     staging_.reset();
   }
+  CK(cudaStreamSynchronize(nullptr));  // small (< 1 MiB) H2D uploads run on the default stream
   packed_scratch_.reset();
 }
 

@@ -4,23 +4,182 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::backends {
 
+struct PackedRowsOptions {
+  // Heuristic worker count: 4 concurrent 4 KiB unbuffered readers saturate typical NVMe random-read
+  // latency hiding without oversubscribing small host CPUs (0 runs page reads inline on caller thread).
+  size_t io_threads = 4;
+  // Opt-in only (default off so idle servers never defeat NVMe APST sleep or poll network storage).
+  bool keepalive = false;
+  // Heuristic idle interval matching common NVMe APST power-state transitions when keepalive is enabled.
+  uint32_t keepalive_interval_ms = 200;
+};
+
 // One immutable table per instance. All tiers return original packed rows in caller order.
+// Disk-backed tiers coalesce misses into 4 KiB aligned page reads over a dedicated worker pool,
+// cache hot rows in an 8-way set-associative CLOCK cache, and support async issue()/collect().
 class PackedRows {
  public:
-  PackedRows(const flyx_tensor_view& table, int placement, uint64_t hot_bytes, uint64_t host_room) : table_(table) {
+  // Heuristic 8-way associativity: cuts n-gram hash conflicts vs direct-mapped caches while keeping
+  // per-set linear tag scans and CLOCK sweeps within a single cache line.
+  static constexpr int kWays = 8;
+  static constexpr size_t kPageSize = 4096;
+  using Options = PackedRowsOptions;
+
+  struct Stats {
+    uint64_t hits = 0;             // row cache hits
+    uint64_t misses = 0;           // unique row cache misses fetched from storage
+    uint64_t pages_read = 0;       // unique 4 KiB pages read from storage
+    uint64_t batches = 0;          // issue() calls
+    uint64_t keepalive_reads = 0;  // idle keep-alive 4 KiB reads issued
+  };
+
+ private:
+  struct AlignedSlab {
+    uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+
+    AlignedSlab() = default;
+    ~AlignedSlab() { reset(); }
+    AlignedSlab(const AlignedSlab&) = delete;
+    AlignedSlab& operator=(const AlignedSlab&) = delete;
+    AlignedSlab(AlignedSlab&& o) noexcept : ptr(o.ptr), bytes(o.bytes) {
+      o.ptr = nullptr;
+      o.bytes = 0;
+    }
+    AlignedSlab& operator=(AlignedSlab&& o) noexcept {
+      if (this != &o) {
+        reset();
+        ptr = o.ptr;
+        bytes = o.bytes;
+        o.ptr = nullptr;
+        o.bytes = 0;
+      }
+      return *this;
+    }
+
+    bool allocate(size_t n, size_t alignment = kPageSize) {
+      reset();
+      if (n == 0) return true;
+      const size_t align = std::max(alignment, sizeof(void*));
+#ifdef _WIN32
+      ptr = static_cast<uint8_t*>(_aligned_malloc(n, align));
+#else
+      void* raw = nullptr;
+      if (posix_memalign(&raw, align, n) == 0) ptr = static_cast<uint8_t*>(raw);
+#endif
+      if (!ptr) return false;
+      bytes = n;
+      return true;
+    }
+
+    void reset() {
+      if (!ptr) return;
+#ifdef _WIN32
+      _aligned_free(ptr);
+#else
+      std::free(ptr);
+#endif
+      ptr = nullptr;
+      bytes = 0;
+    }
+
+    uint8_t* data() const { return ptr; }
+  };
+
+  struct MissRow {
+    int32_t id = -1;
+    size_t first_slot = 0;
+    std::vector<size_t> dup_slots;
+  };
+
+  struct PageSlice {
+    uint64_t page_index = 0;
+    size_t miss_index = 0;
+    size_t src_off = 0;
+    size_t dst_off = 0;
+    size_t len = 0;
+  };
+
+  struct PageTask {
+    uint64_t page_index = 0;
+    size_t slice_begin = 0;
+    size_t slice_end = 0;
+  };
+
+  struct BatchState {
+    uint8_t* dst = nullptr;
+    std::vector<MissRow> rows;
+    std::unique_ptr<std::atomic<size_t>[]> remaining;
+    std::vector<PageSlice> slices;
+    std::vector<PageTask> pages;
+    std::atomic<size_t> next_page{0};
+    std::atomic<size_t> done_pages{0};
+    std::atomic<bool> failed{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string error;
+
+    void wait() {
+      if (done_pages.load(std::memory_order_acquire) >= pages.size()) return;
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return done_pages.load(std::memory_order_acquire) >= pages.size(); });
+    }
+  };
+
+ public:
+  class AsyncBatch {
+   public:
+    AsyncBatch() = default;
+    ~AsyncBatch() {
+      if (state_) state_->wait();
+    }
+    AsyncBatch(const AsyncBatch&) = delete;
+    AsyncBatch& operator=(const AsyncBatch&) = delete;
+    AsyncBatch(AsyncBatch&& o) noexcept : state_(std::move(o.state_)) {}
+    AsyncBatch& operator=(AsyncBatch&& o) noexcept {
+      if (this != &o) {
+        if (state_) state_->wait();
+        state_ = std::move(o.state_);
+      }
+      return *this;
+    }
+    bool pending() const { return state_ != nullptr; }
+
+   private:
+    friend class PackedRows;
+    explicit AsyncBatch(std::shared_ptr<BatchState> state) : state_(std::move(state)) {}
+    std::shared_ptr<BatchState> state_;
+  };
+
+  PackedRows(const flyx_tensor_view& table, int placement, uint64_t hot_bytes, uint64_t host_room,
+             Options opts = {})
+      : table_(table) {
     if (table.ndim != 2 || table.shape[0] <= 0 || table.shape[1] <= 0 || !table.nbytes ||
         table.nbytes % table.shape[0] || table.nbytes > SIZE_MAX)
       throw std::runtime_error("PLE: invalid packed table");
@@ -36,6 +195,7 @@ class PackedRows {
     if (placement != FLYX_PLE_DISK && placement != FLYX_PLE_HYBRID) throw std::runtime_error("PLE: invalid placement");
     if (!table.read_at || !table.file || table.file_offset > UINT64_MAX - table.nbytes)
       throw std::runtime_error("PLE: disk placement requires a positioned file reader");
+    table_end_ = table.file_offset + table.nbytes;
     if (placement == FLYX_PLE_HYBRID) {
       const uint64_t bytes = sizeof(Set) + kWays * stride_;
       sets_ = size_t(std::min<uint64_t>(hot_bytes / bytes, (uint64_t(table.shape[0]) + kWays - 1) / kWays));
@@ -44,43 +204,309 @@ class PackedRows {
         payload_.resize(sets_ * kWays * stride_);
       }
     }
-  }
-
-  size_t stride() const { return stride_; }
-  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set); }
-
-  void gather(const int32_t* rows, size_t n, uint8_t* dst) {
-    std::vector<size_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
-    for (size_t i = 0; i < n;) {
-      const int32_t id = rows[order[i]];
-      if (id < 0 || id >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
-      auto* row = dst + order[i++] * stride_;
-      if (!resident_.empty())
-        std::memcpy(row, resident_.data() + size_t(id) * stride_, stride_);
-      else if (!lookup(id, row)) {
-        if (table_.read_at(table_.file, table_.file_offset + uint64_t(id) * stride_, row, stride_))
-          throw std::runtime_error("PLE: failed to read packed row " + std::to_string(id));
-        insert(id, row);
+    try {
+      io_threads_ = opts.io_threads;
+      if (io_threads_ > 0) {
+        if (!slab_.allocate(io_threads_ * kPageSize, kPageSize))
+          throw std::runtime_error("PLE: failed to allocate aligned page slab");
+        workers_.reserve(io_threads_);
+        for (size_t w = 0; w < io_threads_; ++w) {
+          workers_.emplace_back([this, w] { worker_loop(w); });
+        }
       }
-      while (i < n && rows[order[i]] == id) std::memcpy(dst + order[i++] * stride_, row, stride_);
+      last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+      if (opts.keepalive) set_keepalive(true, opts.keepalive_interval_ms);
+    } catch (...) {
+      shutdown();
+      throw;
     }
   }
 
+  ~PackedRows() { shutdown(); }
+
+  PackedRows(const PackedRows&) = delete;
+  PackedRows& operator=(const PackedRows&) = delete;
+
+  size_t stride() const { return stride_; }
+  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + slab_.bytes; }
+  bool is_disk_backed() const { return resident_.empty(); }
+  int cache_ways() const { return kWays; }
+  size_t cache_sets() const { return sets_; }
+  size_t cache_capacity_rows() const { return sets_ * kWays; }
+
+  Stats stats() const {
+    Stats s;
+    s.hits = hits_.load(std::memory_order_relaxed);
+    s.misses = misses_.load(std::memory_order_relaxed);
+    s.pages_read = pages_read_.load(std::memory_order_relaxed);
+    s.batches = batches_.load(std::memory_order_relaxed);
+    s.keepalive_reads = keepalive_reads_.load(std::memory_order_relaxed);
+    return s;
+  }
+
+  void reset_stats() {
+    hits_.store(0, std::memory_order_relaxed);
+    misses_.store(0, std::memory_order_relaxed);
+    pages_read_.store(0, std::memory_order_relaxed);
+    batches_.store(0, std::memory_order_relaxed);
+    keepalive_reads_.store(0, std::memory_order_relaxed);
+  }
+
+  // Starts or stops periodic 4 KiB aligned keep-alive reads during idle periods to prevent NVMe APST sleep.
+  // Opt-in only; guaranteed instant clean teardown on disable or destruction.
+  void set_keepalive(bool enabled, uint32_t interval_ms = 200) {
+    if (!is_disk_backed()) return;
+    std::lock_guard<std::mutex> ctrl(keepalive_ctrl_mu_);
+    std::thread to_join;
+    {
+      std::lock_guard<std::mutex> lk(keepalive_mu_);
+      if (!enabled) {
+        if (!keepalive_active_) return;
+        keepalive_active_ = false;
+        keepalive_cv_.notify_all();
+        to_join = std::move(keepalive_thread_);
+      } else {
+        const uint32_t clamped = std::max<uint32_t>(1, interval_ms);
+        if (keepalive_active_ && keepalive_interval_ms_ == clamped) return;
+        if (keepalive_active_) {
+          keepalive_active_ = false;
+          keepalive_cv_.notify_all();
+          to_join = std::move(keepalive_thread_);
+        }
+        keepalive_interval_ms_ = clamped;
+      }
+    }
+    if (to_join.joinable()) to_join.join();
+    if (!enabled) return;
+
+    std::lock_guard<std::mutex> lk(keepalive_mu_);
+    keepalive_active_ = true;
+    try {
+      keepalive_thread_ = std::thread([this] { keepalive_loop(); });
+    } catch (...) {
+      keepalive_active_ = false;
+      throw;
+    }
+  }
+
+  // Submits a batch of row lookups asynchronously. `rows` is consumed synchronously before return;
+  // `dst` must remain valid until collect() completes.
+  AsyncBatch issue(const int32_t* rows, size_t n, uint8_t* dst) {
+    batches_.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) return {};
+
+    if (!resident_.empty()) {
+      for (size_t i = 0; i < n; ++i) {
+        const int32_t id = rows[i];
+        if (id < 0 || id >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
+        std::memcpy(dst + i * stride_, resident_.data() + size_t(id) * stride_, stride_);
+      }
+      return {};
+    }
+
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+
+    auto state = std::make_shared<BatchState>();
+    state->dst = dst;
+
+    uint64_t batch_hits = 0;
+    for (size_t i = 0; i < n;) {
+      const int32_t id = rows[order[i]];
+      if (id < 0 || id >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
+      const size_t first_slot = order[i++];
+      const size_t dup_begin = i;
+      while (i < n && rows[order[i]] == id) ++i;
+
+      uint8_t* first_dst = dst + first_slot * stride_;
+      if (lookup(id, first_dst)) {
+        for (size_t k = dup_begin; k < i; ++k) std::memcpy(dst + order[k] * stride_, first_dst, stride_);
+        batch_hits += uint64_t(1 + (i - dup_begin));
+      } else {
+        MissRow mr;
+        mr.id = id;
+        mr.first_slot = first_slot;
+        if (i > dup_begin) {
+          mr.dup_slots.reserve(i - dup_begin);
+          for (size_t k = dup_begin; k < i; ++k) mr.dup_slots.push_back(order[k]);
+        }
+        state->rows.push_back(std::move(mr));
+      }
+    }
+    if (batch_hits) hits_.fetch_add(batch_hits, std::memory_order_relaxed);
+    if (state->rows.empty()) return {};
+
+    misses_.fetch_add(uint64_t(state->rows.size()), std::memory_order_relaxed);
+    state->remaining = std::make_unique<std::atomic<size_t>[]>(state->rows.size());
+    state->slices.reserve(state->rows.size() * 2);
+
+    for (size_t m = 0; m < state->rows.size(); ++m) {
+      const uint64_t byte_off = table_.file_offset + uint64_t(state->rows[m].id) * stride_;
+      const uint64_t first_page = byte_off / kPageSize;
+      const uint64_t last_page = (byte_off + stride_ - 1) / kPageSize;
+      state->remaining[m].store(size_t(last_page - first_page + 1), std::memory_order_relaxed);
+      for (uint64_t p = first_page; p <= last_page; ++p) {
+        const uint64_t page_start = p * kPageSize;
+        const uint64_t seg_start = std::max(byte_off, page_start);
+        const uint64_t seg_end = std::min(byte_off + stride_, page_start + kPageSize);
+        state->slices.push_back(PageSlice{p, m, size_t(seg_start - page_start), size_t(seg_start - byte_off),
+                                          size_t(seg_end - seg_start)});
+      }
+    }
+
+    std::sort(state->slices.begin(), state->slices.end(),
+              [](const PageSlice& a, const PageSlice& b) { return a.page_index < b.page_index; });
+
+    state->pages.reserve(state->slices.size());
+    for (size_t s = 0; s < state->slices.size();) {
+      const uint64_t p = state->slices[s].page_index;
+      const size_t begin = s++;
+      while (s < state->slices.size() && state->slices[s].page_index == p) ++s;
+      state->pages.push_back(PageTask{p, begin, s});
+    }
+
+    if (workers_.empty()) {
+      AlignedSlab local_page;
+      if (!local_page.allocate(kPageSize, kPageSize))
+        throw std::runtime_error("PLE: failed to allocate aligned page buffer");
+      for (size_t p = 0; p < state->pages.size(); ++p) process_page(*state, p, local_page.data());
+      return AsyncBatch(std::move(state));
+    }
+
+    const size_t n_pages = state->pages.size();
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      queue_.push_back(state);
+    }
+    if (n_pages == 1)
+      queue_cv_.notify_one();
+    else
+      queue_cv_.notify_all();
+    return AsyncBatch(std::move(state));
+  }
+
+  // Waits for an in-flight AsyncBatch and propagates any storage I/O error.
+  void collect(AsyncBatch& batch) {
+    if (!batch.state_) return;
+    auto state = std::move(batch.state_);
+    state->wait();
+    if (state->failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(state->mu);
+      throw std::runtime_error(state->error.empty() ? "PLE: failed to read packed rows" : state->error);
+    }
+  }
+
+  void gather(const int32_t* rows, size_t n, uint8_t* dst) {
+    AsyncBatch batch = issue(rows, n, dst);
+    collect(batch);
+  }
+
  private:
-  static constexpr int kWays = 4;
   struct Set {
     std::mutex lock;
-    int32_t id[kWays] = {-1, -1, -1, -1};
-    bool used[kWays]{};
+    std::array<int32_t, kWays> id;
+    std::array<bool, kWays> used{};
     unsigned hand = 0;
+    Set() { id.fill(-1); }
   };
+
+  static int64_t steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
+  void process_page(BatchState& batch, size_t page_idx, uint8_t* page_buf) {
+    const PageTask& task = batch.pages[page_idx];
+    if (!batch.failed.load(std::memory_order_acquire)) {
+      const uint64_t page_off = task.page_index * kPageSize;
+      const size_t read_len =
+          page_off < table_end_ ? size_t(std::min<uint64_t>(kPageSize, table_end_ - page_off)) : kPageSize;
+      if (table_.read_at(table_.file, page_off, page_buf, read_len) != 0) {
+        std::lock_guard<std::mutex> lk(batch.mu);
+        if (!batch.failed.exchange(true, std::memory_order_acq_rel)) {
+          const int32_t first_row = batch.rows[batch.slices[task.slice_begin].miss_index].id;
+          batch.error = "PLE: failed to read packed row " + std::to_string(first_row);
+        }
+      } else {
+        pages_read_.fetch_add(1, std::memory_order_relaxed);
+        last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+        for (size_t s = task.slice_begin; s < task.slice_end; ++s) {
+          const PageSlice& sl = batch.slices[s];
+          const MissRow& mr = batch.rows[sl.miss_index];
+          uint8_t* row_dst = batch.dst + mr.first_slot * stride_;
+          std::memcpy(row_dst + sl.dst_off, page_buf + sl.src_off, sl.len);
+          if (batch.remaining[sl.miss_index].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (size_t dup : mr.dup_slots) std::memcpy(batch.dst + dup * stride_, row_dst, stride_);
+            insert(mr.id, row_dst);
+          }
+        }
+      }
+    }
+    if (batch.done_pages.fetch_add(1, std::memory_order_acq_rel) + 1 == batch.pages.size()) {
+      std::lock_guard<std::mutex> lk(batch.mu);
+      batch.cv.notify_all();
+    }
+  }
+
+  void worker_loop(size_t worker_idx) {
+    uint8_t* page_buf = slab_.data() + worker_idx * kPageSize;
+    for (;;) {
+      std::shared_ptr<BatchState> batch;
+      size_t page_idx = 0;
+      {
+        std::unique_lock<std::mutex> lk(queue_mu_);
+        for (;;) {
+          while (!queue_.empty()) {
+            auto& front = queue_.front();
+            const size_t idx = front->next_page.fetch_add(1, std::memory_order_relaxed);
+            if (idx < front->pages.size()) {
+              batch = front;
+              page_idx = idx;
+              if (idx + 1 >= front->pages.size()) queue_.pop_front();
+              break;
+            }
+            queue_.pop_front();
+          }
+          if (batch) break;
+          if (stop_workers_) return;
+          queue_cv_.wait(lk, [&] { return stop_workers_ || !queue_.empty(); });
+        }
+      }
+      process_page(*batch, page_idx, page_buf);
+    }
+  }
+
+  void keepalive_loop() {
+    AlignedSlab ka_buf;
+    if (!ka_buf.allocate(kPageSize, kPageSize)) return;
+    const size_t read_len = size_t(std::min<uint64_t>(kPageSize, table_end_));
+    if (read_len == 0) return;
+
+    std::unique_lock<std::mutex> lk(keepalive_mu_);
+    while (keepalive_active_) {
+      const uint32_t interval_ms = keepalive_interval_ms_;
+      if (keepalive_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return !keepalive_active_; }))
+        break;
+      const int64_t now_ns = steady_now_ns();
+      const int64_t idle_ns = now_ns - last_io_ns_.load(std::memory_order_relaxed);
+      if (idle_ns >= int64_t(interval_ms) * 1000000LL) {
+        lk.unlock();
+        if (table_.read_at(table_.file, 0, ka_buf.data(), read_len) == 0) {
+          keepalive_reads_.fetch_add(1, std::memory_order_relaxed);
+          last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
+        }
+        lk.lock();
+      }
+    }
+  }
+
   bool lookup(int32_t id, uint8_t* dst) {
     if (!sets_) return false;
     const size_t index = size_t(id) % sets_;
     auto& set = cache_[index];
-    std::lock_guard guard(set.lock);
+    std::lock_guard<std::mutex> guard(set.lock);
     for (int i = 0; i < kWays; ++i) {
       if (set.id[i] != id) continue;
       set.used[i] = true;
@@ -89,18 +515,50 @@ class PackedRows {
     }
     return false;
   }
+
+  void shutdown() noexcept {
+    set_keepalive(false);
+    if (!workers_.empty()) {
+      {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stop_workers_ = true;
+      }
+      queue_cv_.notify_all();
+      for (auto& t : workers_) {
+        if (t.joinable()) t.join();
+      }
+      workers_.clear();
+      // Fail any unstarted batches cleanly so no waiter can stall.
+      std::deque<std::shared_ptr<BatchState>> leftover;
+      {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        leftover.swap(queue_);
+      }
+      for (auto& batch : leftover) {
+        std::lock_guard<std::mutex> lk(batch->mu);
+        if (!batch->failed.exchange(true, std::memory_order_acq_rel)) batch->error = "PLE: reader closed";
+        batch->done_pages.store(batch->pages.size(), std::memory_order_release);
+        batch->cv.notify_all();
+      }
+    }
+  }
+
   void insert(int32_t id, const uint8_t* src) {
     if (!sets_) return;
     const size_t index = size_t(id) % sets_;
     auto& set = cache_[index];
-    std::lock_guard guard(set.lock);
-    for (auto key : set.id)
-      if (key == id) return;
+    std::lock_guard<std::mutex> guard(set.lock);
+    for (int i = 0; i < kWays; ++i) {
+      if (set.id[i] == id) {
+        set.used[i] = true;
+        return;
+      }
+    }
     while (set.used[set.hand]) {
       set.used[set.hand] = false;
       set.hand = (set.hand + 1) % kWays;
     }
-    auto slot = set.hand;
+    const unsigned slot = set.hand;
     std::memcpy(payload_.data() + (index * kWays + slot) * stride_, src, stride_);
     set.id[slot] = id;
     set.used[slot] = true;
@@ -108,8 +566,34 @@ class PackedRows {
   }
 
   flyx_tensor_view table_;
-  size_t stride_ = 0, sets_ = 0;
-  std::vector<uint8_t> resident_, payload_;
+  uint64_t table_end_ = 0;
+  size_t stride_ = 0;
+  size_t sets_ = 0;
+  size_t io_threads_ = 0;
+  std::vector<uint8_t> resident_;
+  std::vector<uint8_t> payload_;
   std::unique_ptr<Set[]> cache_;
+
+  AlignedSlab slab_;
+  std::mutex queue_mu_;
+  std::condition_variable queue_cv_;
+  std::deque<std::shared_ptr<BatchState>> queue_;
+  bool stop_workers_ = false;
+  std::vector<std::thread> workers_;
+
+  std::mutex keepalive_ctrl_mu_;
+  std::mutex keepalive_mu_;
+  std::condition_variable keepalive_cv_;
+  bool keepalive_active_ = false;
+  uint32_t keepalive_interval_ms_ = 200;
+  std::thread keepalive_thread_;
+
+  std::atomic<int64_t> last_io_ns_{0};
+  std::atomic<uint64_t> hits_{0};
+  std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> pages_read_{0};
+  std::atomic<uint64_t> batches_{0};
+  std::atomic<uint64_t> keepalive_reads_{0};
 };
+
 }  // namespace flyx::backends
