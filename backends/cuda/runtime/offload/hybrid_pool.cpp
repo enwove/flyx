@@ -411,8 +411,8 @@ void HybridPool::completed(int rows, int tokens, int64_t ns, uint64_t revision) 
 }
 
 void HybridPool::captured(int rows, int64_t ns, bool plain) {
-  if (!wide_) return;
   std::lock_guard lead(lead_mu_);
+  if (!wide_) return;
   const int wide = rows >= kHybridTakeWideRows;
   controller(wide).captured(ns, plain);
   std::lock_guard lock(stats_mu_);

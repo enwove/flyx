@@ -21,6 +21,8 @@
 
 namespace flyx::cuda {
 
+constexpr int kCpuGateUpMaxK = 32768;
+
 // Whether the CPU gives the GPU's gate|up bits for this block type (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q8_0 and
 // FLYX_DT_GGML_NVFP4, 3D NVFP4 experts under the q8 rounds, on 8-bit inputs; FLYX_DT_NVFP4, those experts under the
 // vector rounds, on float32 inputs).

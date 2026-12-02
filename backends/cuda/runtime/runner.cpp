@@ -1573,13 +1573,13 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
     r.hybrid_arm[0] = pool->revision(1);
     r.hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
+    const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
     if (s->hybrid_timing) {
       ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r.hybrid_arm[0])) |
                                 int(HybridPool::plain_arm(r.hybrid_arm[1])) << 1);
-      r.key.second |= int(ps.hybrid_plain) << 6;
+      r.key.second |= int(ps.hybrid_plain & classes) << 6;
     }
     if (s->m->offload->has_hybrid_down()) {
-      const int classes = p->adaptive() ? 3 : 1 << int(rows >= kHybridTakeWideRows);
       ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r.hybrid_arm[0])) |
                                 int(HybridPool::down_arm(r.hybrid_arm[1])) << 1) &
                                ~int(ps.hybrid_plain));

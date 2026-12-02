@@ -1529,7 +1529,8 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       const int rounds = nvfp4_rounds_of(model->opt.kernels);
       const bool nvfp4 = !g.packed() && g.q && g.s && rounds != kNvfp4RoundsMma;
       const int dtype = g.packed() ? g.blk.dtype : rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
-      if (layer.separate || !(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256)
+      if (layer.separate || !(nvfp4 || (g.packed() && g.blk.q8)) || !cpu_gate_up_type(dtype) || layer.hidden % 256 ||
+          layer.hidden > kCpuGateUpMaxK)
         continue;
       // Its gate|up (and down for expert_hybrid >= 2) payload and scale planes: the host reads of their host pages, and
       // the workers' map of them.  A scale plane small enough to sit in device memory leaves the CPU a host copy; a
@@ -1581,17 +1582,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         const int I = g.N / 2;
         if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
             (down_nvfp4 || (d.packed() && d.blk.q8)) && g.N == 2 * I && I > 0 && I % 32 == 0 &&
-            grant_mat(d, &layer.down_cpu_scales)) {
+            I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
           hybrid_down_ = true;
           hybrid_N_ = std::max(hybrid_N_, d.N);
         }
       }
       auto& h = histograms_.at(layer.weights);
-      h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
+      if (!h.cpu_ok) h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;
       if (layer.hybrid_down) {
-        h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
         layer.cpu_ok_down = h.cpu_ok_down;
       }
       publish_residency(layer.weights, h);

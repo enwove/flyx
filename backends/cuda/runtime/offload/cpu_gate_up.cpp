@@ -44,7 +44,7 @@ namespace {
 using namespace ops::ggml;
 
 constexpr int kBlock = 256, kGroups = kBlock / 32, kLanes = 32;
-constexpr int kMaxK = 32768, kMaxUnits = kMaxK / 32;
+constexpr int kMaxK = kCpuGateUpMaxK, kMaxUnits = kMaxK / 32;
 
 // Bit j of a sign byte as byte j of a word: 0xFF where weight j is negative.
 const std::array<uint64_t, 256>& sign_bytes() {
