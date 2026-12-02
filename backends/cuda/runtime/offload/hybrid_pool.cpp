@@ -921,7 +921,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.jobs = jobs;
   // About three chunks a worker, of whole 32-column runs.
   const int target = std::max(1, int(workers_.size()) * 3);
-  const int columns = std::clamp(((N * jobs + target - 1) / target + 31) / 32 * 32, 32, half);
+  const int columns = std::clamp(((N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, half), half);
   v.columns = columns;
   v.half_per_job = (half + columns - 1) / columns;
   v.per_job = up_dtype ? 2 * v.half_per_job : v.half_per_job;
@@ -932,7 +932,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.situ_beta = m.situ_beta;
   v.situ_linear_beta = m.situ_linear_beta;
   if (down_dtype) {
-    const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, 32, down_N);
+    const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, down_N), down_N);
     v.down_columns = dcols;
     v.down_per_job = (down_N + dcols - 1) / dcols;
     v.down_chunks = jobs * v.down_per_job;
