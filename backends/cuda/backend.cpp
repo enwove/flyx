@@ -1113,7 +1113,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
-    if (opts) {  // the core's CPU ledger (ABI 65): what the CPU pools take, and the machine's CPU
+    if (opts) {  // the core's CPU ledger (ABI 69): what the CPU pools take, and the machine's CPU
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;

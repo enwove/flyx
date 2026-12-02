@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The plan chooser's figures (flyx_plan_facts, ABI 63): the loaded cold-expert choice, the machine's rates for every
+// The plan chooser's figures (flyx_plan_facts, ABI 67): the loaded cold-expert choice, the machine's rates for every
 // candidate choice (one expert_path probe, cached per machine), the shared DDR envelope where the load probed it, and
 // the loaded path's decode counters.  It reads; nothing here changes what runs.
 #include <algorithm>

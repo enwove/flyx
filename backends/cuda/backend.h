@@ -1882,16 +1882,16 @@ bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
-// runtime/plan_facts.cpp: the plan chooser's figures (ABI 63).
+// runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
-// The hybrid's online take restarted between requests (ABI 64).
+// The hybrid's online take restarted between requests (ABI 68).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
-// loader/bind.cpp: estimate_load's companion (ABI 67).
+// loader/bind.cpp: estimate_load's companion (ABI 72).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
                              int32_t n_out);
-// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 68).
+// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 73).
 int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                           flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
