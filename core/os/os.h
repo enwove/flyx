@@ -7,11 +7,67 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace flyx::os {
+
+// Read-only unbuffered direct file reader bypassing the OS page cache
+// (O_DIRECT on Linux, F_NOCACHE on macOS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED on Windows).
+// Falls back to buffered positioned reads only when the filesystem rejects unbuffered I/O.
+class DirectFile {
+ public:
+  static constexpr size_t kDefaultAlignment = 4096;
+  struct PageRead {
+    uint64_t offset = 0;  // aligned to alignment()
+    void* dst = nullptr;  // aligned to alignment()
+    size_t bytes = 0;     // multiple of alignment()
+  };
+
+  DirectFile() = default;
+  ~DirectFile();
+  DirectFile(const DirectFile&) = delete;
+  DirectFile& operator=(const DirectFile&) = delete;
+
+  bool open(const std::string& path, std::string* err = nullptr);
+  void close();
+  bool is_open() const;
+  bool is_direct() const { return direct_; }
+  uint64_t size() const { return size_; }
+  size_t alignment() const { return alignment_; }
+  const std::string& path() const { return path_; }
+
+  // Reads page/sector-aligned pages into an aligned buffer. Tail reads where
+  // aligned_offset + aligned_bytes exceeds size() succeed with the valid bytes
+  // [0, min(aligned_bytes, size_ - aligned_offset)) and zero-filled trailing bytes.
+  bool read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
+                  size_t* bytes_read = nullptr, std::string* err = nullptr) const;
+
+  // Issues a batch of aligned page reads concurrently (overlapped ReadFile on Windows;
+  // positioned O_DIRECT reads on POSIX).
+  bool read_pages_batch(const PageRead* reqs, size_t count, std::string* err = nullptr) const;
+
+  // Reads an arbitrary [offset, offset + bytes) byte range without polluting the OS page cache.
+  // Uses zero-copy direct I/O when offset, dst, and bytes are aligned; otherwise stages through
+  // a thread-local aligned bounce buffer.
+  bool read_at(uint64_t offset, void* dst, size_t bytes, std::string* err = nullptr) const;
+
+  static void* alloc_aligned(size_t bytes, size_t alignment = kDefaultAlignment);
+  static void free_aligned(void* ptr);
+
+ private:
+  std::string path_;
+  uint64_t size_ = 0;
+  size_t alignment_ = kDefaultAlignment;
+  bool direct_ = false;
+#ifdef _WIN32
+  intptr_t handle_ = -1;
+#else
+  int fd_ = -1;
+#endif
+};
 
 // Read-only memory map of a whole file.
 class MappedFile {
@@ -30,11 +86,19 @@ class MappedFile {
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
   // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
   void release_pages() const;
+  // Unbuffered positioned read via a lazily opened DirectFile; falls back to buffered read_at only if open fails.
+  bool read_direct(uint64_t offset, void* dst, size_t bytes) const;
+  bool read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const;
+  bool direct_active() const;
 
  private:
+  const DirectFile* ensure_direct() const;
+
   const uint8_t* data_ = nullptr;
   size_t size_ = 0;
   std::string path_;
+  mutable std::once_flag direct_once_;
+  mutable std::unique_ptr<DirectFile> direct_;
 #ifdef _WIN32
   intptr_t handle_ = -1;
 #else
@@ -107,6 +171,18 @@ std::string executable_dir();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);
 double now_ms();
+// Test hook: overrides now_ms() so timing-sensitive unit tests do not depend on wall-clock scheduling jitter.
+// Returns the previous override; pass nullptr to restore the real monotonic clock.
+using NowMsFn = double (*)();
+NowMsFn set_now_ms_for_test(NowMsFn fn);
+
+struct ScopedNowMsForTest {
+  NowMsFn prev;
+  explicit ScopedNowMsForTest(NowMsFn fn) : prev(set_now_ms_for_test(fn)) {}
+  ~ScopedNowMsForTest() { set_now_ms_for_test(prev); }
+  ScopedNowMsForTest(const ScopedNowMsForTest&) = delete;
+  ScopedNowMsForTest& operator=(const ScopedNowMsForTest&) = delete;
+};
 double unix_seconds();  // wall clock
 
 // This process: CPU time used (user + system) and resident memory.
@@ -141,11 +217,14 @@ struct HostMemory {
   bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
   uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
   uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
-  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + unreclaimable kernel))
+  uint64_t cgroup_pinnable_available = UINT64_MAX;  // v2: least per-level headroom for cuMemCreate(HOST) (reuses kernel_reclaimable)
   uint64_t cgroup_current = 0;                  // cgroup memory.current (of tightest-headroom level)
   uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
   uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
   uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
+  uint64_t cgroup_slab_reclaimable = 0;         // cgroup memory.stat: slab_reclaimable
+  uint64_t cgroup_kernel_reclaimable = 0;       // idle driver-pooled kernel pages reusable by cuMemCreate(HOST)
   uint64_t cgroup_file_mapped = 0;              // cgroup memory.stat: file_mapped
   uint64_t cgroup_active_file = 0;              // cgroup memory.stat: active_file
   uint64_t cgroup_inactive_file = 0;            // cgroup memory.stat: inactive_file
@@ -153,7 +232,11 @@ struct HostMemory {
 
   bool cgroup_limited() const { return cgroup_limit != UINT64_MAX; }
   uint64_t cgroup_held() const {
-    return cgroup_current - std::min(cgroup_current, cgroup_active_file + cgroup_inactive_file);
+    const uint64_t file =
+        cgroup_active_file > UINT64_MAX - cgroup_inactive_file ? UINT64_MAX : cgroup_active_file + cgroup_inactive_file;
+    const uint64_t reclaimable =
+        file > UINT64_MAX - cgroup_slab_reclaimable ? UINT64_MAX : file + cgroup_slab_reclaimable;
+    return cgroup_current - std::min(cgroup_current, reclaimable);
   }
 };
 HostMemory host_memory();

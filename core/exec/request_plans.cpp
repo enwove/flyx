@@ -106,8 +106,10 @@ bool Engine::plan_follow_weights(uint64_t weights, std::string* why) {
   const int64_t more = int64_t(weights) - int64_t(dyn_.weights_at_load);
   const uint64_t lease = uint64_t(std::max<int64_t>(0, int64_t(dyn_.lease_at_load) + more));
   budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(dyn_.room_at_load) - more));
-  host_ledger_.set_budget(uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0,
-                                                       int64_t(dyn_.host_at_load))));
+  const uint64_t new_host =
+      uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0, int64_t(dyn_.host_at_load)));
+  host_ledger_.set_budget(new_host);
+  host_pageable_budget_ = std::min(dyn_.host_pageable_at_load, new_host);
   return ledger_.resize(&budget_.weights, lease, why, /*past_budget=*/true);
 }
 
@@ -156,10 +158,17 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     if (more >= host) return false;
     host -= more;
   }
+  const uint64_t own_unmapped =
+      own_held && session.size.host > session.size.host_mapped ? session.size.host - session.size.host_mapped : 0;
+  const uint64_t used_unmapped = host_unmapped_.load();
+  const uint64_t other_unmapped = used_unmapped - std::min(used_unmapped, own_unmapped);
+  const uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
+                                              ? host_pageable_budget_ - other_unmapped
+                                              : 0);
   flyx_seq_layout l{};
   flyx_seq_size sz{};
   if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
-                           session.layout.strata_from))
+                           session.layout.strata_from, host_pg))
     return false;
   placed->layout = l;
   placed->size = sz;
@@ -332,11 +341,12 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   if (!est.ok) return *note = "kept: " + est.why, false;
   if (est.experts == dyn_.experts && est.device_positions == now.device_positions && est.copies_host == now.hosted)
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
-  // The session's state goes through host memory as a snapshot: a long conversation's may not fit there beside the
-  // K/V the host already holds.
+  // The session's state goes through host memory as a snapshot (HostBuffer: cudaHostAlloc / new[], never
+  // cuMemCreate(HOST)): bound it by both pinned and pageable room so an idle driver pool is never miscounted for it.
   const auto ram = os::host_memory();
-  const uint64_t host_room =
-      plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  const auto rooms =
+      plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  const uint64_t host_room = std::min(rooms.pinned, rooms.pageable);
   if (est.state_bytes > host_room)
     return *note = "kept: the session's state (" + gb(est.state_bytes) + ") does not fit in the host memory free (" +
                    gb(host_room) + ")",

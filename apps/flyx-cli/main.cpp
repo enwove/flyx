@@ -103,7 +103,7 @@ constexpr int kPromptSetMaxNew = 512;
                "  --sampling-profile NAME  chat thinking preset: thinking (default) or thinking_coding\n"
                "  --temperature T, --top-p P, --top-k K, --seed S   sampling (run/bench default: greedy, chat: model defaults)\n"
                "  --presence-penalty P, --frequency-penalty F       what a token already in the reply loses\n"
-               "                       from its logit, once and per time it was chosen (default 0)\n"
+               "                       from its logit, once and per time it was chosen (run/bench: 0, chat: model defaults)\n"
                "  --accept-min-p P, --accept-typical E   relaxed acceptance of drafts (lossy: the output may differ\n"
                "                       from plain decoding): a draft within P of the top token's probability, or\n"
                "                       above min(E, sqrt(E) exp(-entropy)) (default 0: off)\n"

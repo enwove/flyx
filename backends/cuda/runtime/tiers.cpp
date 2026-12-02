@@ -198,6 +198,9 @@ void DevicePieces::release() {
   if (!va && handles.empty()) return;
   const Vmm& v = vmm();
   if (va) {
+    // Unlike cudaFree, cuMemUnmap does not synchronize pending GPU transfers or kernels; drain before unmapping so
+    // in-flight work (e.g. asynchronous H2D copies into a weight arena) cannot fault the CUDA context.
+    if (mapped) (void)cudaDeviceSynchronize();
     if (granule_mappings) {
       for (size_t o = 0; o < mapped; o += v.gran) v.unmap(CUdeviceptr(va) + o, v.gran);
     } else {
@@ -602,6 +605,7 @@ void prefill_vmm_free(flyx_bmodel* m) {
   if (!m) return;
   const Vmm& v = vmm();
   if (m->prefill_va && v.missing.empty() && m->prefill_slab) {
+    (void)cudaDeviceSynchronize();
     const size_t g = m->prefill_slab->gran;
     for (size_t o = 0; o < m->prefill_va_bytes; o += g) v.unmap(CUdeviceptr(m->prefill_va) + o, g);
     v.address_free(CUdeviceptr(m->prefill_va), m->prefill_va_bytes);

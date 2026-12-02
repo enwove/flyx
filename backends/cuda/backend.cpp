@@ -513,6 +513,16 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       bool_choice_opt("draft_kv", &BackendOptions::draft_kv16, "16", "fp8"),
       bool_choice_opt("blocks", &BackendOptions::packed_blocks, "packed", "bf16"),
+      {"hc_quant",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->hc_quant = val == "auto" ? -1 : (val == "1" ? 1 : 0);
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.hc_quant == def.hc_quant) return "";
+         return std::string("hc_quant=") + (o.hc_quant < 0 ? "auto" : (o.hc_quant ? "1" : "0"));
+       }},
       {"embed",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "host", "gpu"}, err)) return false;

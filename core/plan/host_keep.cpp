@@ -78,9 +78,14 @@ bool parse_u64(std::string_view s, uint64_t* out) {
   return true;
 }
 
+uint64_t cgroup_live_kernel(const os::HostMemory& mem) {
+  return sat_sub(mem.cgroup_kernel, sat_add(mem.cgroup_slab_reclaimable, mem.cgroup_kernel_reclaimable));
+}
+
 uint64_t cgroup_non_file(const os::HostMemory& mem) {
-  const uint64_t parts = sat_add(sat_add(mem.cgroup_anon, mem.cgroup_shmem), mem.cgroup_kernel);
-  return std::max(mem.cgroup_held(), parts);
+  const uint64_t live_held = sat_sub(mem.cgroup_held(), mem.cgroup_kernel_reclaimable);
+  const uint64_t parts = sat_add(sat_add(mem.cgroup_anon, mem.cgroup_shmem), cgroup_live_kernel(mem));
+  return std::max(live_held, parts);
 }
 
 uint64_t fallback_exec_working_set(const os::HostMemory& mem) {
@@ -133,13 +138,26 @@ uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfil
   const uint64_t machine_pinnable = sat_sub(machine_raw, mem.cma_free);
   if (!mem.cgroup_limited()) return machine_pinnable;
   uint64_t cg_avail = mem.cgroup_available;
-  if (mem.cgroup_v2 && (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0)) {
-    // Use per-level non_file_available when populated by cgroup_memory() so nested hierarchies never mix a child's
-    // limit with a parent's counters; fall back to single-level calculation for synthetic HostMemory snapshots.
-    const uint64_t cg_non_file_avail = mem.cgroup_non_file_available != UINT64_MAX
-                                           ? mem.cgroup_non_file_available
-                                           : sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
-    cg_avail = std::min(cg_avail, cg_non_file_avail);
+  if (mem.cgroup_v2) {
+    if (mem.cgroup_pinnable_available != UINT64_MAX) {
+      // Per-level cgroup v2 pinnable headroom computed by cgroup_memory(): excludes active/inactive file,
+      // slab_reclaimable, and idle driver-pooled kernel pages (KReclaimable - SReclaimable) that cuMemCreate(HOST)
+      // reuses in place without increasing memory.current.
+      if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0)
+        cg_avail = mem.cgroup_pinnable_available;
+      else
+        cg_avail = std::max(cg_avail, mem.cgroup_pinnable_available);
+    } else if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0 || mem.cgroup_kernel_reclaimable > 0) {
+      // Fallback for synthetic HostMemory snapshots that populate cgroup counters without cgroup_pinnable_available.
+      if (mem.cgroup_kernel_reclaimable > 0) {
+        cg_avail = sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
+      } else {
+        const uint64_t cg_non_file_avail = mem.cgroup_non_file_available != UINT64_MAX
+                                               ? mem.cgroup_non_file_available
+                                               : sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
+        cg_avail = std::min(cg_avail, cg_non_file_avail);
+      }
+    }
   }
   return std::min(machine_pinnable, cg_avail);
 }
@@ -163,7 +181,7 @@ bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, c
   if (!profile) return false;
   bool persisted_changed = false;
   if (after_open.cgroup_v2 && offloaded_pinned_bytes >= kKernelDetectMinBytes) {
-    const uint64_t dk = sat_sub(after_open.cgroup_kernel, before_open.cgroup_kernel);
+    const uint64_t dk = sat_sub(cgroup_live_kernel(after_open), cgroup_live_kernel(before_open));
     const uint64_t cg_held_delta = sat_sub(cgroup_non_file(after_open), cgroup_non_file(before_open));
     const uint64_t cg_anon_shmem_delta = sat_add(sat_sub(after_open.cgroup_anon, before_open.cgroup_anon),
                                                  sat_sub(after_open.cgroup_shmem, before_open.cgroup_shmem));
@@ -234,7 +252,7 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
                                      sat_sub(after_peak.cgroup_shmem, before_alloc.cgroup_shmem))
                            : 0;
   if (after_peak.cgroup_v2 && mapped >= kKernelDetectMinBytes) {
-    const uint64_t dk = sat_sub(after_peak.cgroup_kernel, before_alloc.cgroup_kernel);
+    const uint64_t dk = sat_sub(cgroup_live_kernel(after_peak), cgroup_live_kernel(before_alloc));
     const uint64_t d_unattributed_held = sat_sub(cg_held_delta, cg_anon_shmem_delta);
     const uint64_t threshold = std::min<uint64_t>(mapped / 2, 64ull << 20);
     if (std::max(dk, d_unattributed_held) >= threshold) {

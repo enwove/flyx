@@ -139,12 +139,14 @@ bool read_optional_token_limit(const ojson& body, const char* key, bool allow_ze
 }
 
 bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* out, apps::SamplingMode* mode,
-                   std::string* err) {
+                   std::string* err, bool* explicit_profile) {
   *mode = thinking ? apps::SamplingMode::Thinking : apps::SamplingMode::NonThinking;
+  if (explicit_profile) *explicit_profile = false;
   if (auto it = body.find("sampling_profile"); it != body.end() && !it->is_null()) {
-    if (*it != "thinking_coding" || !thinking)
-      return *err = "sampling_profile must be thinking_coding with thinking enabled", false;
-    *mode = apps::SamplingMode::ThinkingCoding;
+    if (!thinking || !it->is_string() || (*it != "thinking" && *it != "thinking_coding"))
+      return *err = "sampling_profile must be thinking or thinking_coding with thinking enabled", false;
+    *mode = *it == "thinking_coding" ? apps::SamplingMode::ThinkingCoding : apps::SamplingMode::Thinking;
+    if (explicit_profile) *explicit_profile = true;
   }
   auto num = [&](const char* key, double lo, double hi, auto& field) {
     auto it = body.find(key);
@@ -929,8 +931,9 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
                const std::function<void(httplib::Response&, const JobEvent&)>& on_refused, AdmittedJob* out) {
   apps::SamplingOverrides request;
   apps::SamplingMode mode;
+  bool explicit_profile = false;
   std::string err;
-  if (!read_sampling(body, in.chat && in.chat_options.enable_thinking, &request, &mode, &err)) {
+  if (!read_sampling(body, in.chat && in.chat_options.enable_thinking, &request, &mode, &err, &explicit_profile)) {
     if (anthropic) send_anthropic_error(res, 400, err);
     else send_openai_error(res, 400, err);
     return false;
@@ -941,7 +944,7 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
       return part.kind == interfaces::ContentPart::kImage;
     });
   });
-  auto resolved = out->served.sampling->get(mode, images);
+  auto resolved = out->served.sampling->get(mode, images, explicit_profile);
   resolved.overlay(request, apps::SamplingOrigin::Request);
   out->sampling = resolved.params();
   request.apply_controls(&out->sampling);

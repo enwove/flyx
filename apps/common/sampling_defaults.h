@@ -29,13 +29,13 @@ struct ResolvedSampling {
 };
 
 struct SamplingDefaults {
-  ResolvedSampling thinking, non_thinking, thinking_coding;
-  std::optional<ResolvedSampling> thinking_vision, non_thinking_vision;
+  ResolvedSampling thinking, non_thinking, thinking_coding, thinking_general;
+  std::optional<ResolvedSampling> thinking_vision, thinking_general_vision, non_thinking_vision;
   SamplingMode thinking_profile = SamplingMode::Thinking;
   std::string profile_model;
   std::vector<std::string> warnings;
 
-  const ResolvedSampling& get(SamplingMode mode, bool images = false) const;
+  const ResolvedSampling& get(SamplingMode mode, bool images = false, bool explicit_profile = false) const;
   nlohmann::json describe() const;
   std::string log_text() const;
 };

@@ -19,6 +19,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/plans.h"
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
@@ -368,8 +369,14 @@ class Engine {
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
+  void release_host_usage(uint64_t host_bytes, uint64_t mapped_bytes) {
+    host_mapped_.fetch_sub(mapped_bytes);
+    host_unmapped_.fetch_sub(host_bytes > mapped_bytes ? host_bytes - mapped_bytes : 0);
+  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  uint64_t host_pageable_room() const { return host_pageable_budget_; }
+  uint64_t host_unmapped_in_use() const { return host_unmapped_.load(); }
   plan::HostKeepProfile host_keep_profile() const {
     std::lock_guard<std::mutex> lock(host_keep_mu_);
     return host_keep_profile_;
@@ -456,6 +463,9 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
+  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
+  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
+  void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
  private:
   // The per-request plans' state (request_plans.cpp).
@@ -476,7 +486,7 @@ class Engine {
     // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
     // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
     // the load's and lowered in full, lost every undone grow for good).
-    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0;
+    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0, host_pageable_at_load = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -564,7 +574,10 @@ class Engine {
     int experts = 0;
     double streamed_bytes = 0;
     int rows = 0;
+    uint64_t prefill_row_bytes = 0;
+    uint64_t session_row_bytes = 0;
     plan::LinkModel link;
+    plan::PassCompute compute;
   };
   bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
@@ -618,6 +631,20 @@ class Engine {
   void measure_link_rate();
   double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
   bool link_rate_probed_ = false;
+  uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
+  uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
+  // Cached pass-compute curve metadata for runtime staleness detection (self-heals noisy/stale records).
+  std::mutex pass_compute_mu_;
+  bool pass_compute_from_cache_ = false;
+  std::string pass_compute_cache_dir_;
+  std::string pass_compute_cache_key_;
+  plan::PassCompute pass_compute_cached_;
+  plan::JointShape pass_compute_shape_;
+  int pass_compute_experts_ = 0;
+  double pass_compute_streamed_bytes_ = 0;
+  double pass_compute_rate_ = 0;
+  int pass_compute_stale_streak_ = 0;
+  int pass_compute_stale_dir_ = 0;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
@@ -632,8 +659,10 @@ class Engine {
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   ResourceLedger host_ledger_;
+  uint64_t host_pageable_budget_ = 0;
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
+  std::atomic<uint64_t> host_unmapped_{0};
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;
