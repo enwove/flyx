@@ -3653,6 +3653,20 @@ void resolve_expert_path_guards() {
       require(m1.expert_direct == m4.expert_direct && m1.expert_hybrid == m4.expert_hybrid,
               "mixed NVFP4+BF16 file pins auto to plain 1r path (Gate 4)");
     }
+    // B3: expert_threads must be bounded to the execution pool's cap (64 for ColdPool, hardware_concurrency for
+    // RowPool) so absurd thread requests never try to spawn thousands of probe workers.
+    {
+      const BackendOptions pool64 = resolved("expert_threads=64", {});
+      const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
+      require(expert_path_machine_key(pool64) == expert_path_machine_key(pool_huge),
+              "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
+      const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
+      const std::string row_cap_str = "expert_cpu_pool=0,expert_threads=" + std::to_string(hw);
+      const BackendOptions row_cap = resolved(row_cap_str.c_str(), {});
+      const BackendOptions row_huge = resolved("expert_cpu_pool=0,expert_threads=1000000", {});
+      require(expert_path_machine_key(row_cap) == expert_path_machine_key(row_huge),
+              "expert_threads is capped to RowPool's hardware_concurrency limit in rate probes");
+    }
   }
 }
 

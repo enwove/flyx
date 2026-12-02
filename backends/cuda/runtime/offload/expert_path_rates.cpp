@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -71,44 +72,87 @@ bool is_cuda_context_fatal(cudaError_t err) {
   }
 }
 
+struct ProbeFatalError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 void throw_if_cuda_fatal(cudaError_t err, const char* where) {
   if (is_cuda_context_fatal(err)) {
-    throw std::runtime_error(std::string(where) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    throw ProbeFatalError(std::string(where) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
   }
 }
 
-// The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
-double measure_link() {
-  void *host = nullptr, *device = nullptr;
+// Scoped owner for CUDA resources acquired by a probe.  Destruction drains the stream before destroying events,
+// stream, device memory, and pinned host memory (mirrors GpuScan in ddr_envelope.cpp).
+struct ScopedProbeCuda {
+  void* host = nullptr;
+  void* device = nullptr;
   cudaStream_t st = nullptr;
-  cudaEvent_t t0 = nullptr, t1 = nullptr;
-  double best = 0;
+  cudaEvent_t t0 = nullptr;
+  cudaEvent_t t1 = nullptr;
   cudaError_t fatal = cudaSuccess;
-  auto note = [&](cudaError_t e) {
+
+  bool note(cudaError_t e) {
     if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
     return e == cudaSuccess;
-  };
-  if (note(cudaHostAlloc(&host, kLinkBytes, cudaHostAllocDefault)) && note(cudaMalloc(&device, kLinkBytes)) &&
-      note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) && note(cudaEventCreate(&t0)) &&
-      note(cudaEventCreate(&t1))) {
-    std::memset(host, 0x5a, kLinkBytes);
-    for (int i = 0; i < 6; ++i) {
-      if (!note(cudaEventRecord(t0, st)) ||
-          !note(cudaMemcpyAsync(device, host, kLinkBytes, cudaMemcpyHostToDevice, st)) ||
-          !note(cudaEventRecord(t1, st)) || !note(cudaEventSynchronize(t1)))
-        break;
-      float ms = 0;
-      if (i && note(cudaEventElapsedTime(&ms, t0, t1)) && ms > 0)
-        best = std::max(best, double(kLinkBytes) / (double(ms) * 1e-3) / 1e9);
-    }
-    note(cudaStreamSynchronize(st));
   }
-  if (t1) cudaEventDestroy(t1);
-  if (t0) cudaEventDestroy(t0);
-  if (st) cudaStreamDestroy(st);
-  if (device) cudaFree(device);
-  if (host) cudaFreeHost(host);
-  if (fatal == cudaSuccess) cudaGetLastError();
+
+  void drain() {
+    if (st) (void)note(cudaStreamSynchronize(st));
+  }
+
+  ~ScopedProbeCuda() {
+    if (st) (void)cudaStreamSynchronize(st);
+    if (t1) cudaEventDestroy(t1);
+    if (t0) cudaEventDestroy(t0);
+    if (st) cudaStreamDestroy(st);
+    if (device) cudaFree(device);
+    if (host) cudaFreeHost(host);
+    if (fatal == cudaSuccess) cudaGetLastError();
+  }
+};
+
+struct JoinGuard {
+  std::vector<std::thread>& workers;
+  ~JoinGuard() {
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+};
+
+struct StopJoinGuard {
+  std::atomic<bool>& stop;
+  std::vector<std::thread>& workers;
+  ~StopJoinGuard() {
+    stop.store(true, std::memory_order_release);
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+};
+
+// The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
+double measure_link() {
+  double best = 0;
+  cudaError_t fatal = cudaSuccess;
+  {
+    ScopedProbeCuda r;
+    if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocDefault)) && r.note(cudaMalloc(&r.device, kLinkBytes)) &&
+        r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
+        r.note(cudaEventCreate(&r.t1))) {
+      std::memset(r.host, 0x5a, kLinkBytes);
+      for (int i = 0; i < 6; ++i) {
+        if (!r.note(cudaEventRecord(r.t0, r.st)) ||
+            !r.note(cudaMemcpyAsync(r.device, r.host, kLinkBytes, cudaMemcpyHostToDevice, r.st)) ||
+            !r.note(cudaEventRecord(r.t1, r.st)) || !r.note(cudaEventSynchronize(r.t1)))
+          break;
+        float ms = 0;
+        if (i && r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) && ms > 0)
+          best = std::max(best, double(kLinkBytes) / (double(ms) * 1e-3) / 1e9);
+      }
+      r.drain();
+    }
+    fatal = r.fatal;
+  }
   throw_if_cuda_fatal(fatal, "expert path link probe");
   return best;
 }
@@ -117,13 +161,17 @@ double measure_link() {
 // warm up: seconds.
 template <class Fn>
 double best_pass(int threads, size_t n, Fn fn) {
+  threads = std::max(1, threads);
   double best = 0;
   for (int pass = 0; pass < 4; ++pass) {
     const auto start = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
-    for (int t = 1; t < threads; ++t) workers.emplace_back([&, t] { fn(n * t / threads, n * (t + 1) / threads); });
-    fn(0, n / threads);
-    for (auto& w : workers) w.join();
+    workers.reserve(size_t(threads - 1));
+    {
+      JoinGuard join{workers};
+      for (int t = 1; t < threads; ++t) workers.emplace_back([&, t] { fn(n * t / threads, n * (t + 1) / threads); });
+      fn(0, n / threads);
+    }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (pass && (best == 0 || s < best)) best = s;
   }
@@ -187,8 +235,15 @@ double measure_cpu_visit(const uint8_t* plane, ColdPool& pool, CpuIsa isa, bool 
                          int round_rows, size_t* cursor) {
   int device = 0;
   cudaDeviceProp prop{};
-  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
-      !prop.canMapHostMemory) {
+  const cudaError_t dev_err = cudaGetDevice(&device);
+  if (dev_err != cudaSuccess) {
+    throw_if_cuda_fatal(dev_err, "expert path visit probe");
+    cudaGetLastError();
+    return 0;
+  }
+  const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
+  if (prop_err != cudaSuccess || !prop.canMapHostMemory) {
+    throw_if_cuda_fatal(prop_err, "expert path visit probe");
     cudaGetLastError();
     return 0;
   }
@@ -227,137 +282,151 @@ double measure_cpu_visit(const uint8_t* plane, ColdPool& pool, CpuIsa isa, bool 
   const int slot = 0;
   ActRows x{&slot, 1, 1, kHidden, dt, x32.data(), x8.data(), 1.f, nullptr, nullptr};
 
-  void* host_words = nullptr;
-  void* dev_words = nullptr;
-  cudaStream_t st = nullptr;
-  cudaEvent_t t0 = nullptr, t1 = nullptr;
   std::vector<double> rates;
+  rates.reserve(3);
   cudaError_t fatal = cudaSuccess;
-  auto note = [&](cudaError_t e) {
-    if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
-    return e == cudaSuccess;
-  };
-  if (note(cudaHostAlloc(&host_words, 256, cudaHostAllocMapped)) &&
-      note(cudaHostGetDevicePointer(&dev_words, host_words, 0)) &&
-      note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) && note(cudaEventCreate(&t0)) &&
-      note(cudaEventCreate(&t1))) {
-    auto* words = static_cast<uint32_t*>(host_words);
-    auto* dwords = static_cast<uint32_t*>(dev_words);
-    uint32_t* host_ticket = words;
-    uint32_t* host_pub = words + 16;        // separate cache line
-    uint32_t* host_abort = words + 32;      // separate cache line
-    uint32_t* host_timed_out = words + 48;  // separate cache line
-    uint32_t* dev_ticket = dwords;
-    uint32_t* dev_pub = dwords + 16;
-    uint32_t* dev_abort = dwords + 32;
-    uint32_t* dev_timed_out = dwords + 48;
-    const int warmup = round_rows == 1 ? 4 : 2;
-    const int timed = round_rows == 1 ? 32 : 12;
-    const uint32_t total = uint32_t(warmup + timed);
-    constexpr size_t kTaskRows = 64;
-    std::atomic<float> sink{0};
-    size_t pos = cursor ? (*cursor % total_rows) : 0;
+  {
+    ScopedProbeCuda r;
+    void* dev_words = nullptr;
+    if (r.note(cudaHostAlloc(&r.host, 256, cudaHostAllocMapped)) &&
+        r.note(cudaHostGetDevicePointer(&dev_words, r.host, 0)) &&
+        r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
+        r.note(cudaEventCreate(&r.t1))) {
+      auto* words = static_cast<uint32_t*>(r.host);
+      auto* dwords = static_cast<uint32_t*>(dev_words);
+      uint32_t* host_ticket = words;
+      uint32_t* host_pub = words + 16;        // separate cache line
+      uint32_t* host_abort = words + 32;      // separate cache line
+      uint32_t* host_timed_out = words + 48;  // separate cache line
+      uint32_t* dev_ticket = dwords;
+      uint32_t* dev_pub = dwords + 16;
+      uint32_t* dev_abort = dwords + 32;
+      uint32_t* dev_timed_out = dwords + 48;
+      const int warmup = round_rows == 1 ? 4 : 2;
+      const int timed = round_rows == 1 ? 32 : 12;
+      const uint32_t total = uint32_t(warmup + timed);
+      constexpr size_t kTaskRows = 64;
+      std::atomic<float> sink{0};
+      size_t pos = cursor ? (*cursor % total_rows) : 0;
 
-    for (int pass = 0; pass < 3; ++pass) {
-      *host_ticket = 0;
-      *host_pub = 0;
-      *host_abort = 0;
-      *host_timed_out = 0;
-      std::atomic<bool> abort{false};
-      std::thread driver([&] {
-        const std::atomic_ref<uint32_t> obs(*host_ticket);
-        std::atomic_ref<uint32_t> pub(*host_pub);
-        for (uint32_t g = 1; g <= total; ++g) {
-          while (int32_t(obs.load(std::memory_order_acquire) - g) < 0) {
-            if (abort.load(std::memory_order_relaxed)) {
-              pub.store(total, std::memory_order_release);
-              return;
-            }
-#if defined(_M_X64) || defined(__x86_64__)
-            _mm_pause();
-#else
-            std::this_thread::yield();
-#endif
+      for (int pass = 0; pass < 3; ++pass) {
+        *host_ticket = 0;
+        *host_pub = 0;
+        *host_abort = 0;
+        *host_timed_out = 0;
+        std::atomic<bool> abort{false};
+        auto cancel_wait = [&] {
+          abort.store(true, std::memory_order_release);
+          std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
+          std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
+        };
+        struct DriverGuard {
+          std::atomic<bool>& abort;
+          uint32_t* host_abort;
+          uint32_t* host_pub;
+          uint32_t total;
+          cudaStream_t st;
+          std::thread driver;
+          void cancel() {
+            abort.store(true, std::memory_order_release);
+            std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
+            std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
           }
-          for (int rr = 0; rr < round_rows; ++rr) {
-            if (use_planes)
-              prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-            else if (quant)
-              quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+          ~DriverGuard() {
+            cancel();
+            if (st) (void)cudaStreamSynchronize(st);
+            if (driver.joinable()) driver.join();
           }
-          for (size_t phase_rows : {gu_rows, down_rows}) {
-            if (pos + phase_rows > total_rows) pos = 0;
-            const size_t base = pos;
-            pos += phase_rows;
-            const int tasks = int((phase_rows + kTaskRows - 1) / kTaskRows);
-            pool.run(tasks, [&](int t) {
-              const size_t first = base + size_t(t) * kTaskRows;
-              const size_t stop = std::min(first + kTaskRows, base + phase_rows);
-              float sum = 0;
-              if (use_planes) {
-                float buf[64];
-                shared(payload, p_row, scales, s_row, int(first), int(stop), x, buf, 64);
-                for (size_t i = 0; i < stop - first; ++i) sum += buf[i];
-              } else {
-                for (size_t r = first; r < stop; ++r)
-                  sum += quant ? quant(plane + r * row, x8.data(), kHidden) : floats(plane + r * row, x32.data(), kHidden);
+        } guard{abort, host_abort, host_pub, total, r.st, {}};
+        guard.driver = std::thread([&] {
+          const std::atomic_ref<uint32_t> obs(*host_ticket);
+          std::atomic_ref<uint32_t> pub(*host_pub);
+          for (uint32_t g = 1; g <= total; ++g) {
+            while (int32_t(obs.load(std::memory_order_acquire) - g) < 0) {
+              if (abort.load(std::memory_order_relaxed)) {
+                pub.store(total, std::memory_order_release);
+                return;
               }
-              sink.store(sum, std::memory_order_relaxed);
-            });
+#if defined(_M_X64) || defined(__x86_64__)
+              _mm_pause();
+#else
+              std::this_thread::yield();
+#endif
+            }
+            for (int rr = 0; rr < round_rows; ++rr) {
+              if (use_planes)
+                prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
+              else if (quant)
+                quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+            }
+            for (size_t phase_rows : {gu_rows, down_rows}) {
+              if (pos + phase_rows > total_rows) pos = 0;
+              const size_t base = pos;
+              pos += phase_rows;
+              const int tasks = int((phase_rows + kTaskRows - 1) / kTaskRows);
+              pool.run(tasks, [&](int t) {
+                const size_t first = base + size_t(t) * kTaskRows;
+                const size_t stop = std::min(first + kTaskRows, base + phase_rows);
+                float sum = 0;
+                if (use_planes) {
+                  float buf[64];
+                  shared(payload, p_row, scales, s_row, int(first), int(stop), x, buf, 64);
+                  for (size_t i = 0; i < stop - first; ++i) sum += buf[i];
+                } else {
+                  for (size_t rr_i = first; rr_i < stop; ++rr_i)
+                    sum += quant ? quant(plane + rr_i * row, x8.data(), kHidden)
+                                 : floats(plane + rr_i * row, x32.data(), kHidden);
+                }
+                sink.store(sum, std::memory_order_relaxed);
+              });
+            }
+            pub.store(g, std::memory_order_release);
           }
-          pub.store(g, std::memory_order_release);
-        }
-      });
+        });
 
-      auto cancel_wait = [&] {
-        abort.store(true, std::memory_order_release);
-        std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
-        std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
-      };
-      bool ok = true;
-      for (uint32_t g = 1; g <= total && ok; ++g) {
-        if (g == uint32_t(warmup + 1) && !note(cudaEventRecord(t0, st))) {
-          ok = false;
-          break;
+        bool ok = true;
+        for (uint32_t g = 1; g <= total && ok; ++g) {
+          if (g == uint32_t(warmup + 1) && !r.note(cudaEventRecord(r.t0, r.st))) {
+            ok = false;
+            break;
+          }
+          if (!r.note(ddr_handoff_visit(dev_ticket, dev_pub, dev_abort, dev_timed_out, g, kVisitWaitDeadlineNs,
+                                        r.st))) {
+            ok = false;
+            break;
+          }
+          const cudaError_t q = cudaStreamQuery(r.st);
+          if (q != cudaSuccess && q != cudaErrorNotReady) {
+            r.note(q);
+            ok = false;
+            break;
+          }
         }
-        if (!note(ddr_handoff_visit(dev_ticket, dev_pub, dev_abort, dev_timed_out, g, kVisitWaitDeadlineNs, st))) {
+        if (ok && !r.note(cudaEventRecord(r.t1, r.st))) ok = false;
+        if (!ok) cancel_wait();
+        if (ok && !r.note(cudaEventSynchronize(r.t1))) {
           ok = false;
-          break;
+          cancel_wait();
         }
-        const cudaError_t q = cudaStreamQuery(st);
-        if (q != cudaSuccess && q != cudaErrorNotReady) {
-          note(q);
-          ok = false;
-          break;
-        }
-      }
-      if (ok && !note(cudaEventRecord(t1, st))) ok = false;
-      if (!ok) cancel_wait();
-      if (ok && !note(cudaEventSynchronize(t1))) {
-        ok = false;
+        // Establish GPU stream completion before joining/resetting mailbox words or freeing mapped memory.
+        if (!r.note(cudaStreamSynchronize(r.st))) ok = false;
         cancel_wait();
+        guard.driver.join();
+        if (std::atomic_ref<uint32_t>(*host_timed_out).load(std::memory_order_acquire) != 0) ok = false;
+        float ms = 0;
+        if (!ok || !r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) || !(ms > 0)) {
+          // Stop the entire probe on the first failed pass so no subsequent pass runs after a stream or handoff
+          // failure.
+          rates.clear();
+          break;
+        }
+        rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
       }
-      // Establish GPU stream completion before joining/resetting mailbox words or freeing mapped memory.
-      if (!note(cudaStreamSynchronize(st))) ok = false;
-      cancel_wait();
-      driver.join();
-      if (std::atomic_ref<uint32_t>(*host_timed_out).load(std::memory_order_acquire) != 0) ok = false;
-      float ms = 0;
-      if (!ok || !note(cudaEventElapsedTime(&ms, t0, t1)) || !(ms > 0)) {
-        // Stop the entire probe on the first failed pass so no subsequent pass runs after a stream or handoff failure.
-        rates.clear();
-        break;
-      }
-      rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
+      if (cursor) *cursor = pos;
+      r.drain();
     }
-    if (cursor) *cursor = pos;
-    note(cudaStreamSynchronize(st));
+    fatal = r.fatal;
   }
-  if (t1) cudaEventDestroy(t1);
-  if (t0) cudaEventDestroy(t0);
-  if (st) cudaStreamDestroy(st);
-  if (host_words) cudaFreeHost(host_words);
-  if (fatal == cudaSuccess) cudaGetLastError();
   throw_if_cuda_fatal(fatal, "expert path visit probe");
   if (rates.empty()) return 0;
   std::sort(rates.begin(), rates.end());
@@ -395,124 +464,127 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
   *link_mapped = *link_vec = *exact_vec = *link_q8 = *exact_q8 = 0;
   int device = 0;
   cudaDeviceProp prop{};
-  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
-      !prop.canMapHostMemory || prop.multiProcessorCount <= 0) {
+  const cudaError_t dev_err = cudaGetDevice(&device);
+  if (dev_err != cudaSuccess) {
+    throw_if_cuda_fatal(dev_err, "expert path hybrid probe");
+    cudaGetLastError();
+    return;
+  }
+  const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
+  if (prop_err != cudaSuccess || !prop.canMapHostMemory || prop.multiProcessorCount <= 0) {
+    throw_if_cuda_fatal(prop_err, "expert path hybrid probe");
     cudaGetLastError();
     return;
   }
   const int sms = prop.multiProcessorCount;
-  void *host = nullptr, *mapped = nullptr;
-  unsigned* check = nullptr;
-  cudaStream_t st = nullptr;
-  cudaEvent_t t0 = nullptr, t1 = nullptr;
   cudaError_t fatal = cudaSuccess;
-  auto note = [&](cudaError_t e) {
-    if (e != cudaSuccess && fatal == cudaSuccess && is_cuda_context_fatal(e)) fatal = e;
-    return e == cudaSuccess;
-  };
-  if (note(cudaHostAlloc(&host, kLinkBytes, cudaHostAllocMapped)) && note(cudaHostGetDevicePointer(&mapped, host, 0)) &&
-      note(cudaMalloc(&check, sizeof(*check))) && note(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking)) &&
-      note(cudaEventCreate(&t0)) && note(cudaEventCreate(&t1))) {
-    std::fill_n(static_cast<unsigned*>(host), kLinkBytes / sizeof(unsigned), 1u);
-    auto gpu_scan = [&](int passes) -> double {
-      if (!note(cudaMemsetAsync(check, 0, sizeof(*check), st)) || !note(cudaEventRecord(t0, st))) {
-        note(cudaStreamSynchronize(st));
-        return 0;
-      }
-      for (int i = 0; i < passes; ++i) {
-        if (!note(ddr_mapped_read(mapped, kLinkBytes, check, sms, st))) {
-          note(cudaStreamSynchronize(st));
+  {
+    ScopedProbeCuda r;
+    void* mapped = nullptr;
+    if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocMapped)) &&
+        r.note(cudaHostGetDevicePointer(&mapped, r.host, 0)) && r.note(cudaMalloc(&r.device, sizeof(unsigned))) &&
+        r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
+        r.note(cudaEventCreate(&r.t1))) {
+      auto* check = static_cast<unsigned*>(r.device);
+      std::fill_n(static_cast<unsigned*>(r.host), kLinkBytes / sizeof(unsigned), 1u);
+      auto gpu_scan = [&](int passes) -> double {
+        if (!r.note(cudaMemsetAsync(check, 0, sizeof(*check), r.st)) || !r.note(cudaEventRecord(r.t0, r.st))) {
+          r.drain();
           return 0;
         }
-      }
-      if (!note(cudaEventRecord(t1, st)) || !note(cudaEventSynchronize(t1))) {
-        note(cudaStreamSynchronize(st));
-        return 0;
-      }
-      float ms = 0;
-      unsigned sum = 0;
-      if (!note(cudaEventElapsedTime(&ms, t0, t1)) || !(ms > 0) ||
-          !note(cudaMemcpy(&sum, check, sizeof(sum), cudaMemcpyDeviceToHost)) ||
-          sum != unsigned(size_t(passes) * (kLinkBytes / sizeof(unsigned))))
-        return 0;
-      return double(passes) * double(kLinkBytes) / (double(ms) * 1e-3) / 1e9;
-    };
-    // Solo mapped-page read rate (1 warm-up pass, best of 3 runs of 2 passes).
-    if (gpu_scan(1) > 0) {
-      for (int i = 0; i < 3 && fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
-    }
-
-    // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR.
-    const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
-    const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
-    const std::vector<int8_t> x8(kHidden, 127);
-    std::vector<float> out(rows);
-    struct alignas(64) Progress {
-      std::atomic<uint64_t> bytes{0};
-    };
-    auto measure_pair = [&](int dtype, double* out_link, double* out_exact) {
-      if (!(*link_mapped > 0) || fatal != cudaSuccess) return;
-      CpuGateUpJob job;
-      job.dtype = dtype;
-      job.K = kHidden;
-      job.payload = plane;
-      job.scales = plane + rows * (kHidden / 2);
-      job.xf = x.data();
-      job.x = x8.data();
-      job.dx = dx.data();
-      job.rows = 1;
-      job.out = out.data();
-      job.ld_out = rows;
-      auto progress = std::make_unique<Progress[]>(size_t(threads));
-      Progress* const prog = progress.get();
-      std::atomic<bool> stop{false};
-      std::vector<std::thread> workers;
-      workers.reserve(size_t(threads));
-      constexpr size_t kChunkRows = 256;
-      for (int t = 0; t < threads; ++t) {
-        workers.emplace_back([&job, &stop, prog, rows, row, threads, isa, t] {
-          const size_t lo = rows * size_t(t) / size_t(threads);
-          const size_t hi = rows * size_t(t + 1) / size_t(threads);
-          size_t pos = lo;
-          uint64_t done = 0;
-          while (!stop.load(std::memory_order_relaxed)) {
-            const size_t stop_r = std::min(pos + kChunkRows, hi);
-            cpu_gate_up(job, int(pos), int(stop_r), isa);
-            done += uint64_t(stop_r - pos) * uint64_t(row);
-            prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
-            pos = stop_r < hi ? stop_r : lo;
+        for (int i = 0; i < passes; ++i) {
+          if (!r.note(ddr_mapped_read(mapped, kLinkBytes, check, sms, r.st))) {
+            r.drain();
+            return 0;
           }
-        });
-      }
-      for (int t = 0; t < threads; ++t)
-        while (!prog[size_t(t)].bytes.load(std::memory_order_relaxed)) std::this_thread::yield();
-      auto sum_bytes = [prog, threads] {
-        uint64_t b = 0;
-        for (int t = 0; t < threads; ++t) b += prog[size_t(t)].bytes.load(std::memory_order_relaxed);
-        return b;
+        }
+        if (!r.note(cudaEventRecord(r.t1, r.st)) || !r.note(cudaEventSynchronize(r.t1))) {
+          r.drain();
+          return 0;
+        }
+        float ms = 0;
+        unsigned sum = 0;
+        if (!r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) || !(ms > 0) ||
+            !r.note(cudaMemcpy(&sum, check, sizeof(sum), cudaMemcpyDeviceToHost)) ||
+            sum != unsigned(size_t(passes) * (kLinkBytes / sizeof(unsigned))))
+          return 0;
+        return double(passes) * double(kLinkBytes) / (double(ms) * 1e-3) / 1e9;
       };
-      const uint64_t b0 = sum_bytes();
-      const auto t_start = std::chrono::steady_clock::now();
-      const double gl = gpu_scan(3);
-      const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-      const uint64_t b1 = sum_bytes();
-      stop.store(true, std::memory_order_relaxed);
-      for (auto& w : workers) w.join();
-      if (gl > 0 && wall > 0 && b1 > b0) {
-        *out_link = gl;
-        *out_exact = double(b1 - b0) / wall / 1e9;
+      // Solo mapped-page read rate (1 warm-up pass, best of 3 runs of 2 passes).
+      if (gpu_scan(1) > 0) {
+        for (int i = 0; i < 3 && r.fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
       }
-    };
-    measure_pair(FLYX_DT_NVFP4, link_vec, exact_vec);
-    measure_pair(FLYX_DT_GGML_NVFP4, link_q8, exact_q8);
-    note(cudaStreamSynchronize(st));
+
+      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR.
+      const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
+      const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
+      const std::vector<int8_t> x8(kHidden, 127);
+      std::vector<float> out(rows);
+      struct alignas(64) Progress {
+        std::atomic<uint64_t> bytes{0};
+      };
+      auto measure_pair = [&](int dtype, double* out_link, double* out_exact) {
+        if (!(*link_mapped > 0) || r.fatal != cudaSuccess) return;
+        CpuGateUpJob job;
+        job.dtype = dtype;
+        job.K = kHidden;
+        job.payload = plane;
+        job.scales = plane + rows * (kHidden / 2);
+        job.xf = x.data();
+        job.x = x8.data();
+        job.dx = dx.data();
+        job.rows = 1;
+        job.out = out.data();
+        job.ld_out = rows;
+        auto progress = std::make_unique<Progress[]>(size_t(threads));
+        Progress* const prog = progress.get();
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> workers;
+        workers.reserve(size_t(threads));
+        constexpr size_t kChunkRows = 256;
+        uint64_t b0 = 0, b1 = 0;
+        double gl = 0, wall = 0;
+        {
+          StopJoinGuard guard{stop, workers};
+          for (int t = 0; t < threads; ++t) {
+            workers.emplace_back([&job, &stop, prog, rows, row, threads, isa, t] {
+              const size_t lo = rows * size_t(t) / size_t(threads);
+              const size_t hi = rows * size_t(t + 1) / size_t(threads);
+              size_t pos = lo;
+              uint64_t done = 0;
+              while (!stop.load(std::memory_order_relaxed)) {
+                const size_t stop_r = std::min(pos + kChunkRows, hi);
+                cpu_gate_up(job, int(pos), int(stop_r), isa);
+                done += uint64_t(stop_r - pos) * uint64_t(row);
+                prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
+                pos = stop_r < hi ? stop_r : lo;
+              }
+            });
+          }
+          for (int t = 0; t < threads; ++t)
+            while (!prog[size_t(t)].bytes.load(std::memory_order_relaxed)) std::this_thread::yield();
+          auto sum_bytes = [prog, threads] {
+            uint64_t b = 0;
+            for (int t = 0; t < threads; ++t) b += prog[size_t(t)].bytes.load(std::memory_order_relaxed);
+            return b;
+          };
+          b0 = sum_bytes();
+          const auto t_start = std::chrono::steady_clock::now();
+          gl = gpu_scan(3);
+          wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+          b1 = sum_bytes();
+        }
+        if (gl > 0 && wall > 0 && b1 > b0) {
+          *out_link = gl;
+          *out_exact = double(b1 - b0) / wall / 1e9;
+        }
+      };
+      measure_pair(FLYX_DT_NVFP4, link_vec, exact_vec);
+      measure_pair(FLYX_DT_GGML_NVFP4, link_q8, exact_q8);
+      r.drain();
+    }
+    fatal = r.fatal;
   }
-  if (t1) cudaEventDestroy(t1);
-  if (t0) cudaEventDestroy(t0);
-  if (st) cudaStreamDestroy(st);
-  if (check) cudaFree(check);
-  if (host) cudaFreeHost(host);
-  if (fatal == cudaSuccess) cudaGetLastError();
   throw_if_cuda_fatal(fatal, "expert path hybrid probe");
 }
 
@@ -530,7 +602,11 @@ size_t row_pool_threads(const BackendOptions& o) {
 namespace {
 
 int cpu_path_threads(const BackendOptions& o) {
-  if (o.expert_threads) return std::max(1, o.expert_threads);
+  if (o.expert_threads > 0) {
+    // Bound to the execution pool's own cap (ColdPool clamps to 64; RowPool clamps to hardware_concurrency).
+    const int cap = o.expert_cpu_pool ? 64 : int(std::max(1u, std::thread::hardware_concurrency()));
+    return std::clamp(o.expert_threads, 1, cap);
+  }
   return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
 }
 int hybrid_threads(const BackendOptions& o) {
@@ -585,7 +661,13 @@ PathRates measure_rates(const BackendOptions& o) {
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
   r.hybrid_threads = hybrid_threads(o);
-  std::vector<uint8_t> plane(kPlaneBytes);
+  std::vector<uint8_t> plane;
+  try {
+    plane.resize(kPlaneBytes);
+  } catch (const std::bad_alloc&) {
+    select_active_rates(o, &r);
+    return r;
+  }
   std::mt19937_64 rng(2026);
   for (size_t i = 0; i + 8 <= plane.size(); i += 8) {
     const uint64_t v = rng();
@@ -593,13 +675,26 @@ PathRates measure_rates(const BackendOptions& o) {
   }
   // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
   const CpuIsa isa = cpu_isa_limit(o.expert_simd);
-  r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false, false);
-  r.cpu_gpu = o.expert_cpu_kernels
-                  ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true, o.expert_cpu_planes)
-                  : r.cpu_ggml;
-  r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
-  r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
-  {
+  auto safe_probe = [](auto&& fn) {
+    try {
+      fn();
+    } catch (const ProbeFatalError&) {
+      throw;
+    } catch (const std::bad_alloc&) {
+    } catch (const std::system_error&) {
+    }
+  };
+  safe_probe([&] {
+    r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false, false);
+    r.cpu_gpu = o.expert_cpu_kernels
+                    ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true, o.expert_cpu_planes)
+                    : r.cpu_ggml;
+  });
+  safe_probe([&] {
+    r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
+    r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
+  });
+  safe_probe([&] {
     ColdPool pool(r.cpu_threads, std::max(0, o.expert_cpu_spin_us));
     size_t cursor = 0;
     r.cpu_ggml_r1 = measure_cpu_visit(plane.data(), pool, isa, o.expert_cpu_kernels, false, false, 1, &cursor);
@@ -613,9 +708,11 @@ PathRates measure_rates(const BackendOptions& o) {
       r.cpu_gpu_r1 = r.cpu_ggml_r1;
       r.cpu_gpu_r4 = r.cpu_ggml_r4;
     }
-  }
-  measure_hybrid_concurrent(plane.data(), r.hybrid_threads, hybrid_isa(o), &r.link_mapped, &r.hybrid_link_vec,
-                            &r.hybrid_exact_vec, &r.hybrid_link_q8, &r.hybrid_exact_q8);
+  });
+  safe_probe([&] {
+    measure_hybrid_concurrent(plane.data(), r.hybrid_threads, hybrid_isa(o), &r.link_mapped, &r.hybrid_link_vec,
+                              &r.hybrid_exact_vec, &r.hybrid_link_q8, &r.hybrid_exact_q8);
+  });
   select_active_rates(o, &r);
   return r;
 }
