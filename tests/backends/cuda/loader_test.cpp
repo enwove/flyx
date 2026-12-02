@@ -17,6 +17,7 @@
 #include <cuda.h>
 
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
@@ -2619,6 +2620,23 @@ void resource_oom_and_retry() {
   device_lost_for_test(-1);
   reset_resource_faults();
 }
+
+void plan_facts_static_key_and_cache() {
+  volatile int32_t live_cap = 8;
+  BackendOptions o;
+  o.cpu_cap = &live_cap;
+  o.cpu_quota_milli = 8000;
+  o.cpu_brand = "test-cpu";
+  const uint64_t k_before = expert_path_machine_key(o);
+  live_cap = 1;  // simulate live CoreLedger leases reducing *cpu_cap
+  const uint64_t k_after = expert_path_machine_key(o);
+  require(k_before == k_after && k_before != 0,
+          "expert_path_machine_key must stay invariant when live *cpu_cap changes");
+  o.cpu_quota_milli = 1000;
+  const uint64_t k_quota = expert_path_machine_key(o);
+  require(cpu_static_threads(8000) == 1 || k_quota != k_before,
+          "expert_path_machine_key tracks static cpu_quota_milli");
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2693,6 +2711,7 @@ int main(int argc, char** argv) {
     packed_drafter(true);
     held_labels();
     env_aliases();
+    plan_facts_static_key_and_cache();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

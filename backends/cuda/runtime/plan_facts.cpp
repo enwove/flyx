@@ -32,8 +32,19 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
-    const PathRates r = expert_path_rates(m->opt);
-    out->machine = expert_path_machine_key(m->opt);
+    PathRates r{};
+    uint64_t machine = 0;
+    {
+      std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+      if (!m->plan_rates_ready) {
+        m->plan_rates = expert_path_rates(m->opt);
+        m->plan_machine = expert_path_machine_key(m->opt);
+        m->plan_rates_ready = true;
+      }
+      r = m->plan_rates;
+      machine = m->plan_machine;
+    }
+    out->machine = machine;
     out->link = r.link * 1e9;
     out->cpu_dot[0] = r.cpu_ggml * 1e9;
     out->cpu_dot[1] = r.cpu_gpu * 1e9;

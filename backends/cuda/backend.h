@@ -42,6 +42,7 @@
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -896,6 +897,11 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
+  std::mutex plan_rates_mu;
+  bool plan_rates_ready = false;
+  flyx::cuda::PathRates plan_rates{};
+  uint64_t plan_machine = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};

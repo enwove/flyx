@@ -88,6 +88,12 @@ int cpu_pool_threads(const volatile int32_t* cap) {
   return std::clamp(cap ? int(*cap) : physical_cores(), 1, 64);
 }
 
+int cpu_static_threads(int cpu_quota_milli) {
+  const int cores = physical_cores();
+  const int usable = cpu_quota_milli > 0 ? std::min(std::max(1, cpu_quota_milli / 1000), cores) : cores;
+  return std::clamp(usable, 1, 64);
+}
+
 ColdPool::ColdPool(int threads, int spin_us, const volatile int32_t* cap)
     : spin_us_(std::max(0, spin_us)), cap_(cap) {
   const int n = std::clamp(threads, 1, 64);

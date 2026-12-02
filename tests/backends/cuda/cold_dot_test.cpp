@@ -150,6 +150,11 @@ int main() {
                     decode(true, -1, -1, 0) == std::tuple{2, true, false} &&
                     decode(true, 0, 1, 1) == std::tuple{0, true, true},
                 "NVFP4 decode: a given option keeps its value, the others follow q8x only where it holds");
+    const int base_cores = cuda::cpu_static_threads(0);
+    test::check(base_cores >= 1 && base_cores <= 64 &&
+                    cuda::cpu_static_threads(500) == 1 &&
+                    cuda::cpu_static_threads(4000) == std::min(base_cores, 4),
+                "cpu_static_threads: bounded by static quota and independent of live CoreLedger leases");
   }
   {
     cuda::ExpertOrder o(8);

@@ -135,19 +135,19 @@ double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
 }  // namespace
 
 int hybrid_pool_threads(const BackendOptions& o) {
-  return std::clamp(cpu_pool_threads(o.cpu_cap) - 1, 1, HybridPool::kDefaultMaxThreads);
+  return std::clamp(cpu_static_threads(o.cpu_quota_milli) - 1, 1, HybridPool::kDefaultMaxThreads);
 }
 
 size_t row_pool_threads(const BackendOptions& o) {
   const size_t n = RowPool::default_threads();
-  return o.cpu_cap && o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_pool_threads(o.cpu_cap))) : n;
+  return o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_static_threads(o.cpu_quota_milli))) : n;
 }
 
 namespace {
 
 int cpu_path_threads(const BackendOptions& o) {
   if (o.expert_threads) return std::max(1, o.expert_threads);
-  return o.expert_cpu_pool ? cpu_pool_threads(o.cpu_cap) : int(row_pool_threads(o));
+  return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
 }
 int hybrid_threads(const BackendOptions& o) {
   return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
@@ -155,6 +155,12 @@ int hybrid_threads(const BackendOptions& o) {
 CpuIsa hybrid_isa(const BackendOptions& o) {
   const CpuIsa widest = cpu_gate_up_isa();
   return o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
+}
+
+void select_active_rates(const BackendOptions& o, PathRates* r) {
+  r->cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r->cpu_gpu : r->cpu_ggml;
+  const int rounds = nvfp4_rounds_of(o.kernels);
+  r->exact = rounds == kNvfp4RoundsQ8 ? r->exact_q8 : rounds == kNvfp4RoundsVec ? r->exact_vec : 0;
 }
 
 // What the rates depend on: the GPU (its UUID), its PCI slot and driver (the link), the CPU, the threads and
@@ -197,10 +203,7 @@ PathRates measure_rates(const BackendOptions& o) {
   r.cpu_gpu = o.expert_cpu_kernels ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true) : r.cpu_ggml;
   r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
   r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
-  r.cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
-  // The hybrid's NVFP4 kernel is the one its rounds pair it with (q8: 8-bit inputs; vec: the vector rounds' order).
-  const int rounds = nvfp4_rounds_of(o.kernels);
-  r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
+  select_active_rates(o, &r);
   return r;
 }
 }  // namespace
@@ -214,7 +217,9 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   for (const auto& [k, r] : kept)
     if (k == key) {
       if (source) *source = "kept";
-      return r;
+      PathRates out = r;
+      select_active_rates(o, &out);
+      return out;
     }
   PathRates r;
   const auto folder = expert_path_folder(o.expert_path_cache);
@@ -243,6 +248,7 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   }
   if (source) *source = cached ? "cached" : "measured";
   kept.emplace_back(key, r);
+  select_active_rates(o, &r);
   return r;
 }
 

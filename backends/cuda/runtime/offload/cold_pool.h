@@ -23,6 +23,8 @@ namespace flyx::cuda {
 // (two hardware threads of one core count once), no quota known.  Spinning workers past a quota are throttled
 // together, mid-visit, and a core's second hardware thread adds little to these memory-bound dots.
 int cpu_pool_threads(const volatile int32_t* cap);
+// Static usable cores from process affinity and CPU quota (millicores; 0 = no quota), ignoring live CoreLedger leases.
+int cpu_static_threads(int cpu_quota_milli);
 
 class ColdPool {
  public:
