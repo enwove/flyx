@@ -264,7 +264,7 @@ void separate_nvfp4_exact_case(int R, int I) {
   ko.moe_nvfp4_rounds = kNvfp4RoundsQ8;
   ko.moe_situ = kSituExact;
   Launch L = TL;
-  L.opts = &ko;
+  L.opt = &ko;
 
   const bool q8_ok = moe_round_q8(gate, R, top_k, K, &sc, L) && moe_round_q8(upm, R, top_k, K, &sc, L) &&
                      moe_situ_exact(L, R, gate);

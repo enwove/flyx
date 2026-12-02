@@ -2795,9 +2795,10 @@ void resolve_expert_path_guards() {
   resolve_nvfp4_decode(desc, &o);
   resolve_expert_path(desc, &o, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 50);
   require(why.find("17179869184") == std::string::npos,
-          "resolve_expert_path never formats UINT64_MAX in log reason: " + why);
+          ("resolve_expert_path never formats UINT64_MAX in log reason: " + why).c_str());
 #ifdef _WIN32
-  require(o.expert_direct, "resolve_expert_path rejects CPU path on huge device_vram even when host_room == 0: " + why);
+  require(o.expert_direct,
+          ("resolve_expert_path rejects CPU path on huge device_vram even when host_room == 0: " + why).c_str());
 #endif
 
   // Also test tiny host_room (1 MiB) with non-zero held_pinned: must not pick CPU path and must log cleanly.
@@ -2807,7 +2808,7 @@ void resolve_expert_path_guards() {
   resolve_nvfp4_decode(desc, &o2);
   resolve_expert_path(desc, &o2, &why2, /*held_pinned=*/64ull << 20, /*device_vram=*/1ull << 30);
   require(o2.expert_direct && why2.find("17179869184") == std::string::npos,
-          "resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2);
+          ("resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2).c_str());
 }
 }  // namespace
 

@@ -2214,17 +2214,16 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
               slots ? "ok" : "FAIL", what.c_str());
   g_fail += !direct + !slots;
 
-  // Finite FP16 overflow clamp: huge expert scales (> 65504) clamp to +/-65504 rather than +/-Inf (so 0 * pair stays
-  // finite rather than NaN).
-  ExpertMat w_big = w_dn;
-  Vec big_scales(E, 1e5);
-  float* d_big_scales = up(big_scales);
-  w_big.scales = d_big_scales;
+  // Finite FP16 overflow clamp: huge activations produce finite f32 pairs > 65504, which must clamp to +/-65504
+  // rather than +/-Inf (so 0 * pair stays finite rather than NaN).
+  Vec big_act = down(act, n_pairs * I);
+  for (double& v : big_act) v *= 1e5;
+  float* d_big_act = up(big_act);
   Vec zero_ew = ew;
   for (int r = 0; r < R; ++r) zero_ew[size_t(r) * top_k] = 0.0;
   float* d_zero_ew = up(zero_ew);
   CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
-  moe_bank_down(act, I, w_big, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  moe_bank_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
   const Vec big_pairs = down(sc.down_buf, n_pairs * H);
   bool saw_overflow = false;
   Vec big_want(size_t(R) * H);
@@ -2240,7 +2239,7 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
       big_want[size_t(r) * H + c] = t;
     }
   CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
-  moe_down(act, I, w_big, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &s16, L);
+  moe_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &s16, L);
   CK(cudaGetLastError());
   const Vec big_got = down(y, size_t(R) * H);
   bool all_finite = true;
@@ -2249,7 +2248,7 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   std::printf("  %-4s moe_pairs_f16 %s: finite overflow clamps to +/-65504 (no Inf/NaN)\n", clamp_ok ? "ok" : "FAIL",
               what.c_str());
   g_fail += !clamp_ok;
-  CK(cudaFree(d_big_scales));
+  CK(cudaFree(d_big_act));
   CK(cudaFree(d_zero_ew));
 }
 
