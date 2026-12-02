@@ -34,6 +34,39 @@ constexpr size_t kQ8PartsFloats = size_t(6) << 20;
 constexpr int kRoundPartsColumns = 36864;
 constexpr uintptr_t kScratchAlign = 256;
 
+}  // namespace
+
+// The 1..16-row GEMMs' three planes in a session's round set (lay_out: first in its scratch, which starts its
+// arena): from one plane's start to the next's, for rows of K values, 16 rows of K values rounded up to 256 KiB and
+// at least 512 KiB (512 up to K = 16384, 768 up to 24576, 1024 up to 32768).  Every block of the skinny GEMMs
+// (k_gemm_skinny and its kin) reads all three planes, so where in a 2 MiB page they lie changes the GEMM's speed.
+// `cuda_bench planes N K ROWS K_MAX 8 KIB,...` times the GEMM with its planes from the start of each of 8 pages,
+// plane_gap and each spacing listed apart, against random offsets of those pages with the planes one after the other
+// (where a scratch carved anywhere in a page has them).  On the bf16 shapes of Qwen3-8B, Qwen3.8-27B (with EAGLE-4's
+// and a 5-tap DFlash2's GEMMs), gpt-oss-20b, Gemma-4-E2B, 32B and 70B dense models at 8 and 16 rows, 37 in all, with
+// each GPU's table's configurations, plane_gap's spacing (the mean of the 8 pages) against the random offsets' mean:
+// RTX PRO 6000 Server -6.9% to +1.1% (the random offsets' slowest up to +22.5%; with the Workstation table's
+// configurations -7.0% to +0.4%), A100 -8.0% to +0.5%, L40S -11.9% to 0.0%, H100 -3.5% to +3.0% (+0.8% at most up
+// to K = 16384; there one placement's time also varies from page to page, by 6.8% or more for a tenth of them, 1.6%
+// on the RTX PRO 6000).  At K = 17408 (the 27B's MLP down projection) 768 KiB beats 640 at 16 rows by 0.3% (H100)
+// to 1.1% (L40S), at 8 rows by 1.2% (RTX PRO 6000) and 4.0% (A100), and is within 0.2% of it at 8 rows on the
+// others, though 16 rows of its third plane then run 32 KiB into the next page.
+size_t plane_gap(int K) {
+  constexpr size_t kLeast = size_t(512) << 10, kStep = size_t(256) << 10;
+  const size_t rows16 = size_t(16) * size_t(K) * sizeof(bf16);
+  return std::max(kLeast, (rows16 + kStep - 1) / kStep * kStep) / sizeof(bf16);
+}
+
+bf16* Scratch::plane(int i, int rows, int K, const char* what) const {
+  if (i < 0 || i >= 3 || rows < 0 || K < 0 || rows > planes_rows || K > planes_k) {  // a sizing bug in the backend
+    std::fprintf(stderr, "flyx-cuda: %s needs plane %d of 3, of %d rows of %d values, the scratch holds %d of %d\n",
+                 what, i, rows, K, planes_rows, planes_k);
+    std::abort();
+  }
+  return planes + size_t(i) * (planes_gap ? planes_gap : plane_gap(K));
+}
+
+namespace {
 // Buffers one after another from an address, each at its alignment.
 struct Carve {
   uintptr_t at;
@@ -48,12 +81,25 @@ struct Carve {
 
 // The scratch's layout from `base` (a multiple of kScratchAlign): the one description that both sizes the scratch
 // (from 0) and carves it.  Returns where it ends.
-// Counters stay dedicated (kernels expect them zeroed between launches); the active GEMM staging areas are mutually
-// exclusive per launch (1..16-row round staging vs >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and
-// share one union base.
+// A round set's 1..16-row GEMMs' planes come first, plane_gap(K) apart, planes_at into it (a session's round set
+// starts its arena: build_seq): 0, or for an NVFP4 stack (RowNeeds::fp4, whose GEMMs read the high plane alone) its
+// GPU's table's nvfp4_planes_kib (the measurements: there).  Counters stay dedicated (kernels expect them zeroed
+// between launches); the other GEMM staging areas are mutually exclusive per launch (1..16-row round staging vs
+// >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
+// planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  Scratch* s) {
+                  size_t planes_at, Scratch* s) {
   Carve c{base};
+  const bool first = planes_at != kPlanesStaged;
+  s->planes_rows = std::min(rows, 16);
+  s->planes_k = k_max;
+  // From the first plane's start to the last's end: plane_gap grows with K, so k_max's rows take the most.
+  s->planes_gap = first ? 0 : size_t(s->planes_rows) * k_max;
+  const size_t planes = 2 * (first ? plane_gap(k_max) : s->planes_gap) + size_t(s->planes_rows) * k_max;
+  if (first) {
+    c.at += planes_at;
+    s->planes = c.take<bf16>(planes, 256);
+  }
   // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
   // Shared by split Q8 round GEMMs (k_round_blocks_split) and fused relative-attention round combine (k_rel_round_gqa).
@@ -67,7 +113,8 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   const uintptr_t work = (c.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
 
   // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either >16-row q8_parts OR <=16-row round staging
-  // (split, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16 and <=16 rows.
+  // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
+  // and <=16 rows.
   Carve cq{work};
   const size_t q8 = size_t(std::max(rows, 16)) * k_max;
   s->q8 = cq.take<int8_t>(q8, 256);
@@ -82,8 +129,7 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   }
 
   Carve ca{q_tail};
-  s->split_cap = size_t(std::min(rows, 16)) * k_max;
-  s->split = ca.take<bf16>(3 * s->split_cap, 256);
+  if (!first) s->planes = ca.take<bf16>(planes, 256);
   s->pairs_cap = pairs_values(rows, k_max);
   s->pairs = ca.take<uint16_t>(s->pairs_cap, 256);
   s->q8_sums = ca.take<float>(size_t(k_max), 16);  // a round's: 16 rows, K / 16 each
@@ -130,16 +176,16 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 }
 }  // namespace
 
-size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4) {
+size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4) {
+                      bool need_q4, size_t planes_at) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, &s);
+  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);
@@ -148,8 +194,8 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
   return s;
 }
 
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows) {
-  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at) {
+  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at);
   // The tiles' counters start at zero; every GEMM leaves them so.  Waited for: callers launch on streams that do
   // not wait for the default one.
   if ((s.q8_count && cudaMemset(s.q8_count, 0, kQ8Tiles * sizeof(int)) != cudaSuccess) ||
@@ -205,8 +251,8 @@ Out split_out(const Launch& L, int rows, int K, bool q8) {
     return o;
   }
   if (rows <= 16) {
-    check_fits(size_t(rows) * K, sc.split_cap, "a fused producer");
-    return Out{nullptr, sc.split, sc.split + sc.split_cap, sc.split + 2 * sc.split_cap};
+    constexpr const char* what = "a fused producer";
+    return Out{nullptr, sc.plane(0, rows, K, what), sc.plane(1, rows, K, what), sc.plane(2, rows, K, what)};
   }
   check_fits(size_t(rows) * K, sc.abuf_cap, "a fused producer");
   if (sc.af32) {

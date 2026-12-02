@@ -8,6 +8,16 @@
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
+# An NVFP4 stack's round set has its 1..16-row GEMMs' planes 192 KiB into its scratch (lay_out): those GEMMs read the
+# high plane alone, and at 16 rows their speed goes with where in a page it lies.  Against random offsets of a page,
+# weighting the NVFP4 27B's and its NVFP4 DFlash2's eight shapes by the weights they read a round (`cuda_bench planes4
+# N K 16 25600 8 0,2,...,62,64,128,...,1024,514,...,526`): 1.8% faster at 192 KiB (from 4.1% faster, the 27B's down
+# projection, to 8.2% slower, the drafter's 5120 x 4096 output projection), 0.9% slower at the page's start (to 10.1%
+# slower), the best of 55 offsets.  The NVFP4 27B with DFlash2 at 15 drafts a round (`flyx bench quasar.flyx --drafter
+# dflash2 --drafter-file dflash2 --no-lookup --width 15 -n 256` on GSM8K): 440.3 tok/s with the planes 192 KiB in,
+# 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
+# faster from the page's start as from 2 to 96 KiB on (their tables say none).
+nvfp4_planes_kib = 192
 
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"

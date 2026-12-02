@@ -248,14 +248,28 @@ struct KernelOptions {
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
+// Elements from one of the three bf16 planes a 1..16-row GEMM on rows of K values reads to the next, in a session's
+// round set (launch.cu: the rule and what it was measured on).
+size_t plane_gap(int K);
+// scratch_bytes' and scratch_carve's planes_at: the 1..16-row GEMMs' three planes first, that many bytes into the
+// scratch (a multiple of 256), plane_gap(K) apart (a session's round set: 0, or its tuning table's for an NVFP4 stack,
+// gemm_tuning_nvfp4_planes_at), or, kPlanesStaged, among its round staging, one after the other (any other scratch).
+constexpr size_t kPlanesStaged = ~size_t(0);
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
-// GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
-// prefill GEMMs.  The backend owns it: each session one for its rounds, the
-// model one for prefill passes; the kernels of one stream use it in turn.
+// GEMMs (three bf16 planes, plane()) and the bf16 rows of the prefill GEMMs.
+// The backend owns it: each session one for its rounds, the model one for
+// prefill passes; the kernels of one stream use it in turn.
 constexpr int kQ8Tiles = 4096;  // tiles of a prefill GEMM in 8 bits whose runs of K can go side by side
 struct Scratch {
-  bf16* split = nullptr;
-  size_t split_cap = 0;
+  // The 1..16-row GEMMs' three planes, from `planes`: up to planes_rows rows of up to planes_k values each,
+  // plane_gap(K) apart (a session's round set: lay_out), or planes_gap apart where it is set (the other scratches,
+  // one plane after the other; cuda_bench planes, a spacing to time).  Every address in them comes from plane().
+  bf16* planes = nullptr;
+  int planes_rows = 0, planes_k = 0;
+  size_t planes_gap = 0;
+  // The i-th plane (0 the high parts, 1 the middle ones, 2 the low ones) of `rows` rows of K values, a row every K
+  // values; aborts where the scratch holds no such rows (a sizing bug in the backend; `what`: the kernel that asked).
+  bf16* plane(int i, int rows, int K, const char* what) const;
   bf16* abuf = nullptr;
   size_t abuf_cap = 0;
   // GEMMs on GGML block weights (gemm_blocks.cu): 1..16 rows as binary16 in pairs of rows (pairs_cap values),
@@ -314,14 +328,16 @@ struct Scratch {
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
 // (one layout does both; memory too small is a bug and aborts).  q8_parts:
 // room for the runs of K of prefill GEMMs in 8 bits side by side (else they
-// take them in turn).  scratch_carve() does no device work; scratch_in()
-// also sets the tiles' counters to zero, which memory that starts zeroed
-// already has.
+// take them in turn).  planes_at: where the 1..16-row GEMMs' planes lie (a
+// session's round set's first, carved where its arena starts: build_seq).
+// scratch_carve() does no device work; scratch_in() also sets the tiles'
+// counters to zero, which memory that starts zeroed already has.
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true);
+                     bool need_q4 = true, size_t planes_at = kPlanesStaged);
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                      bool need_glu = true, bool need_q4 = true);
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false);
+                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
+                   size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // silu(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives.
 struct RoundGlu {
@@ -495,6 +511,9 @@ int gemm_tuning_for(const char* device_name, int cc, bool* by_arch = nullptr);
 int gemm_tuning_named(const char* name);
 std::string gemm_tuning_names();
 const char* gemm_tuning_name(int tuning);
+// Bytes into a session's round set's scratch where an NVFP4 stack's 1..16-row GEMMs' planes start on this table's
+// GPU (its nvfp4_planes_kib; 0 without a table or where it says none): those GEMMs read the high plane alone.
+size_t gemm_tuning_nvfp4_planes_at(int tuning);
 // Whether tuning table `tuning` has its kernels compiled for compute capability `cc` (always true with FLYX_TUNE_CANDIDATES).
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.

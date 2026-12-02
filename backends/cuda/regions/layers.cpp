@@ -166,15 +166,16 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   }
 }
 
-// Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or 3-plane split) for gemm_presplit:
-// safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide rounds in
-// linear.cpp; L.scratch->q8/split are dedicated per-launch staging buffers never overwritten by MoE/GDN/attention).
+// Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or the three planes, Scratch::plane) for
+// gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide
+// rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
+// MoE/GDN/attention).
 static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
   if (w.round.f32 || w.round.b16) return false;
   const size_t need = size_t(R) * size_t(K);
   if (w.packed()) return w.q8_inputs() && K % 32 == 0 && need <= L.scratch->q8_round_cap;
-  if (opts(L).row_gemms || need > L.scratch->split_cap) return false;
+  if (opts(L).row_gemms || R > L.scratch->planes_rows || K > L.scratch->planes_k) return false;
   if (w.q) return K % 64 == 0;
   return w.w != nullptr && K % 64 == 0 && (reinterpret_cast<uintptr_t>(w.w) & 15) == 0;
 }
@@ -1739,7 +1740,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool kv_shares_q = in_raw[0] == in_raw[1] && in_raw[0] == in_raw[2] && same_norm(a.q_norm_in, a.k_norm_in) &&
                            same_norm(a.q_norm_in, a.v_norm_in);
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
-  // the q path's GEMMs share (rmsnorm_split of other weights writes Scratch::split).
+  // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
   const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && a.conv <= 64 &&
                          a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
