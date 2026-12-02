@@ -2818,10 +2818,10 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     if (!win.state && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
-      // Fill one full 2-CTA/SM occupancy wave across this GPU's SMs (up to 64 splits, 2 splits/lane in
-      // rel_round_output). Strictly independent of rows (Gate 4: identical math across plain and DSpark).
-      const int wave_slots = std::max(1, (2 * device_sm_count()) / nkv);
-      const int slots = std::min(std::max(1, splits), std::min(64, std::max(kAttnCoresSplits, wave_slots)));
+      // Fixed GPU- and row-count-independent split cap (up to 2 splits/lane in rel_round_output).
+      // Identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
+      constexpr int kAttnRelMaxSplits = 48;
+      const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
       const bool on_side = L.side && L.st == L.side->st;
       // Split GEMMs and attention use these zero-between-launch counters on the same stream. Some scratch
       // layouts omit them. In that case the identical warp reduction runs in a stream-ordered second kernel.

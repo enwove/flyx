@@ -291,7 +291,7 @@ Every option here but `moe_vec` changes only where and when kernels run, never a
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
-| `moe_vec` | `0` \| `1` | `0` | NVFP4 experts with float32 inputs on column-at-a-time vector kernels at every width (`1`) instead of bf16 inputs on tensor cores: another arithmetic contract (both are tested against float64, [Numerics](design/numerics.md)), kept for measurement. |
+| `moe_vec` | `0` \| `1` | `0` | NVFP4 experts with float32 inputs on column-at-a-time vector kernels (`1`) instead of bf16 inputs on tensor cores in rounds (and in prompt passes when `moe_nvfp4 < 2` or W4A4 is unavailable; prompt passes of more than 16 rows with `moe_nvfp4=2` on sm_120a still use W4A4): another arithmetic contract (both are tested against float64, [Numerics](design/numerics.md)), kept for measurement. |
 | `sc_cluster` | `1` \| `4` \| `8` | `8` | A fused sublayer's row over a cluster of this many blocks (sm_90 and later, where the device fits the cluster; otherwise, and with `1`, one block). |
 | `warm` | sum of `1`, `2`, `4`, `16` | `23` | L2 warming on the expert stream during rounds: the next MoE's router (`1`), loop controller (`2`), residual query and norm (`4`), and the next attention's small weights (`16`). `0`: none. |
 | `expert_prefetch` | `0` \| `1` \| `2` | `2` | Guess the next MoE's experts from the residual and prefetch their weights: in rounds of 2 or more rows (`2`), in every round (`1`) or never (`0`). |

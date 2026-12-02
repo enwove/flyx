@@ -570,9 +570,15 @@ bool Generation::finish_prefill() {
   return true;
 }
 
-static bool single_allowed_token(const std::vector<uint32_t>& mask) {
+static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
+  if (vocab <= 0 || mask.empty()) return false;
+  const size_t full = size_t(vocab / 32);
+  const int rem = vocab & 31;
+  const uint32_t tail = rem ? ((1u << rem) - 1u) : 0u;
   int found = 0;
-  for (uint32_t w : mask) {
+  for (size_t i = 0; i < mask.size() && i <= full; ++i) {
+    uint32_t w = mask[i];
+    if (i == full) w &= tail;
     if (!w) continue;
     if ((w & (w - 1)) != 0 || ++found > 1) return false;
   }
@@ -594,7 +600,7 @@ void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_p
     params->mask = mask_.data();
   } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
     req_.grammar->allowed(mask_.data());
-    if (single_allowed_token(mask_)) {
+    if (single_allowed_token(mask_, e_->model().desc().vocab)) {
       masked = true;
       params->mask = mask_.data();
     }
@@ -623,26 +629,12 @@ bool Generation::launch(const RoundChoice& round, bool masked) {
   flyx_plan* plan = nullptr;
   prepare_round(round, masked, &params, &plan);
   launch_epoch_[in_flight_] = e_->generation_epoch();
-  // One-time round-graph capture on an idle sequence (nothing in flight) is host setup, not GPU decode work.
-  // Exclude that setup span from decoding_ms_ and launch_ms_[0] when graph_stats reports a new capture.
-  const bool check_capture = alone_ && !batched_ && in_flight_ == 0 && api_->graph_stats != nullptr;
-  flyx_graph_stats gs_before{};
-  const bool have_before = check_capture && api_->graph_stats(s_->seq(), &gs_before) == 0;
   const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
   if (api_->launch(plan, s_->seq(), &params) != 0) {
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
   }
-  double launch_at = launching;
-  if (have_before) {
-    flyx_graph_stats gs_after{};
-    if (api_->graph_stats(s_->seq(), &gs_after) == 0 && gs_after.captured > gs_before.captured) {
-      const double after = os::now_ms();
-      decoding_ms_ += after - launching;
-      launch_at = after;
-    }
-  }
-  launch_ms_[in_flight_] = alone_ && !batched_ ? launch_at : kUntimed;
+  launch_ms_[in_flight_] = alone_ && !batched_ ? launching : kUntimed;
   launch_at_[in_flight_] = static_cast<int>(s_->tokens().size());
   launch_idle_[in_flight_] = in_flight_ == 0;
   launched_[in_flight_++] = round;
