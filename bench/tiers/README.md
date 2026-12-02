@@ -105,7 +105,10 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
 
 - the card: the GPU with `--vram-reserve` holding back all but the memory of the smallest card of that size
   (`card_mib`: an RTX 5070 Ti's 16,303 MiB for 16 GB), less `VRAM_OTHERS` (2.5 GiB, what Windows' desktop and other
-  programs hold of a card). On a real card of that size it holds back `VRAM_OTHERS` alone. With `HEADLESS=1` (the
+  programs hold of a card). It also holds back what flyx keeps free of that card by default (`--vram-reserve auto`,
+  the larger of 384 MiB and a 40th of the card, [`docs/server.md`](../../docs/server.md)), since an explicit
+  `--vram-reserve` replaces that default and a load would otherwise get more of the card than `flyx run` gives a user.
+  On a real card of that size it holds back `VRAM_OTHERS` and that default alone. With `HEADLESS=1` (the
   default) each card is loaded a second time holding back nothing (a Linux machine or a card no display uses: the
   `<V>hG` directories, "headless" rows);
 - the machine: half its RAM for flyx's K/V (`--kv-ram`), the other half for other programs;
@@ -162,10 +165,10 @@ far from it).
 The speeds are the timing GPU's unless the card's own were measured. Measure them: a tier flyx streams layers of
 decodes slower on that card whatever the prompt, and `MIN_TOK_S` reads the card's speed. Run `speed` on the real card
 with `CARD=<V>` (and again with `CARD=<V>h` for its headless rows; `REPS=1` is enough), which loads every
-configuration as `fit` loads that card (`--ctx max`, the card's memory less `VRAM_OTHERS` or nothing, half of
-`RANK_RAM` for K/V), and copy its `speed/` into the timing machine's `$OUT` as `speed.<V>G/` or `speed.<V>hG/` (its
-tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its `mismatches.txt` and
-`speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
+configuration as `fit` loads that card (`--ctx max`, the card's memory less flyx's default reserve and `VRAM_OTHERS`
+or nothing, half of `RANK_RAM` for K/V), and copy its `speed/` into the timing machine's `$OUT` as `speed.<V>G/` or
+`speed.<V>hG/` (its tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its
+`mismatches.txt` and `speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
 names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
 smaller card has less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds
 is a fixed number, `VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and

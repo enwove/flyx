@@ -379,11 +379,15 @@ manifest() {
 }
 
 # reserve TOTAL USED CARD_MIB OTHERS: the GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond
-# what a card of CARD_MIB with OTHERS GiB held leaves flyx (MiB in). A GPU up to 64 MiB short of it holds back nothing:
-# an idle real card of that size shows a few MiB used (nvidia-persistenced, a console). Nothing when it is smaller.
+# what a card of CARD_MIB with OTHERS GiB held leaves flyx (MiB in), plus what flyx keeps free of that card by default
+# (--vram-reserve auto: the larger of 384 MiB and a 40th of the card, docs/server.md): an explicit --vram-reserve
+# replaces that default, so without it a load would get more of the card than `flyx run` gives a user. A GPU up to
+# 64 MiB short of the card counts as the card: an idle real card of that size shows a few MiB used
+# (nvidia-persistenced, a console). Nothing when it is smaller.
 reserve() {
   awk -v t="$1" -v u="$2" -v m="$3" -v o="$4" 'BEGIN { f = t - u - (m - o * 1024); if (f < -64) exit
-                                                     r = f * 1048576 / 1e9; printf "%.2f", (r < 0 ? 0 : r) }'
+                                                     a = (m / 40 > 384 ? m / 40 : 384)
+                                                     r = ((f < 0 ? 0 : f) + a) * 1048576 / 1e9; printf "%.2f", r }'
 }
 
 # verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
