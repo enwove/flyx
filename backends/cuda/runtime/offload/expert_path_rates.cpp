@@ -1,0 +1,395 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The machine's rates for the expert path's choice, measured on the device and the CPU (expert_path.h), and the
+// options' resolution.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/row_pool.h"
+#include "core/interfaces/atomic_file.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace flyx::cuda {
+namespace {
+constexpr size_t kLinkBytes = size_t(64) << 20;    // pinned copies: past any cache on the way
+constexpr size_t kPlaneBytes = size_t(256) << 20;  // the CPU's reads: past a 96 MiB L3
+constexpr int kHidden = 2304;                      // Inkling-2-Mini's experts' K (the rates hardly depend on it)
+
+// The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
+double measure_link() {
+  void *host = nullptr, *device = nullptr;
+  cudaStream_t st = nullptr;
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  double best = 0;
+  if (cudaHostAlloc(&host, kLinkBytes, cudaHostAllocDefault) == cudaSuccess &&
+      cudaMalloc(&device, kLinkBytes) == cudaSuccess &&
+      cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess && cudaEventCreate(&t0) == cudaSuccess &&
+      cudaEventCreate(&t1) == cudaSuccess) {
+    std::memset(host, 0x5a, kLinkBytes);
+    for (int i = 0; i < 6; ++i) {
+      if (cudaEventRecord(t0, st) != cudaSuccess ||
+          cudaMemcpyAsync(device, host, kLinkBytes, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+          cudaEventRecord(t1, st) != cudaSuccess || cudaEventSynchronize(t1) != cudaSuccess)
+        break;
+      float ms = 0;
+      if (i && cudaEventElapsedTime(&ms, t0, t1) == cudaSuccess && ms > 0)
+        best = std::max(best, double(kLinkBytes) / (double(ms) * 1e-3) / 1e9);
+    }
+  }
+  if (t1) cudaEventDestroy(t1);
+  if (t0) cudaEventDestroy(t0);
+  if (st) cudaStreamDestroy(st);
+  if (device) cudaFree(device);
+  if (host) cudaFreeHost(host);
+  cudaGetLastError();
+  return best;
+}
+
+// fn(first, last) over [0, n) on `threads` threads (the caller one of them), the best of three passes after one to
+// warm up: seconds.
+template <class Fn>
+double best_pass(int threads, size_t n, Fn fn) {
+  double best = 0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    for (int t = 1; t < threads; ++t) workers.emplace_back([&, t] { fn(n * t / threads, n * (t + 1) / threads); });
+    fn(0, n / threads);
+    for (auto& w : workers) w.join();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (pass && (best == 0 || s < best)) best = s;
+  }
+  return best;
+}
+
+// The CPU path's NVFP4 dot (its kernels as ColdMatrix::resolve picks them: with expert_cpu_kernels ggml's Q8_0 inputs
+// and integer dot, or the GPU's q8 order with expert_cpu_order=gpu, else the generic float kernel) over GGUF NVFP4 rows
+// of the plane, one input row.
+double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast, bool gpu_order) {
+  const int dt = FLYX_DT_GGML_NVFP4;
+  const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
+  const size_t rows = kPlaneBytes / row;
+  const QuantDot quant = !fast        ? nullptr
+                         : gpu_order ? cold_gpu_q8_kernel(dt, kHidden, isa)
+                                     : cold_ggml_kernel(dt, kHidden, isa);
+  const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
+  if (!quant && !floats) return 0;
+  const std::vector<float> x32(kHidden, 1.f);
+  std::vector<ColdQ8> x8(kHidden / 32);
+  quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+  std::atomic<float> sink{0};
+  const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
+    float sum = 0;
+    for (size_t r = first; r < last; ++r)
+      sum += quant ? quant(plane + r * row, x8.data(), kHidden) : floats(plane + r * row, x32.data(), kHidden);
+    sink.store(sum, std::memory_order_relaxed);
+  });
+  return s > 0 ? double(rows * row) / s / 1e9 : 0;
+}
+
+// The hybrid's exact NVFP4 gate|up (cpu_gate_up) over the plane's rows (K / 2 code bytes, then the scales), one row:
+// the vector rounds' order on float32 inputs (FLYX_DT_NVFP4), or the q8 rounds' on 8-bit ones (FLYX_DT_GGML_NVFP4).
+double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
+  const size_t row = kHidden / 2 + kHidden / 16, rows = kPlaneBytes / row;
+  const std::vector<float> x(kHidden, 1.f), dx(kHidden / 32, 1.f / 127);
+  const std::vector<int8_t> x8(kHidden, 127);
+  std::vector<float> out(rows);
+  CpuGateUpJob job;
+  job.dtype = dtype;
+  job.K = kHidden;
+  job.payload = plane;
+  job.scales = plane + rows * (kHidden / 2);
+  job.xf = x.data();
+  job.x = x8.data();
+  job.dx = dx.data();
+  job.rows = 1;
+  job.out = out.data();
+  job.ld_out = rows;
+  const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
+    cpu_gate_up(job, int(first), int(last), isa);
+  });
+  return s > 0 ? double(rows * row) / s / 1e9 : 0;
+}
+
+}  // namespace
+
+int hybrid_pool_threads(const BackendOptions& o) {
+  return std::clamp(cpu_static_threads(o.cpu_quota_milli) - 1, 1, HybridPool::kDefaultMaxThreads);
+}
+
+size_t row_pool_threads(const BackendOptions& o) {
+  const size_t n = RowPool::default_threads();
+  return o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_static_threads(o.cpu_quota_milli))) : n;
+}
+
+namespace {
+
+int cpu_path_threads(const BackendOptions& o) {
+  if (o.expert_threads) return std::max(1, o.expert_threads);
+  return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
+}
+int hybrid_threads(const BackendOptions& o) {
+  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+}
+CpuIsa hybrid_isa(const BackendOptions& o) {
+  const CpuIsa widest = cpu_gate_up_isa();
+  return o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
+}
+
+void select_active_rates(const BackendOptions& o, PathRates* r) {
+  r->cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r->cpu_gpu : r->cpu_ggml;
+  const int rounds = nvfp4_rounds_of(o.kernels);
+  r->exact = rounds == kNvfp4RoundsQ8 ? r->exact_q8 : rounds == kNvfp4RoundsVec ? r->exact_vec : 0;
+}
+
+// What the rates depend on: the GPU (its UUID), its PCI slot and driver (the link), the CPU, the threads and
+// instruction sets the two CPU kernels run, and the CPU path's kernels.
+std::string path_machine(const BackendOptions& o) {
+  int device = 0, driver = 0;
+  cudaDeviceProp p{};
+  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) return "";
+  cudaDriverGetVersion(&driver);
+  std::string s = p.name;
+  char part[128];
+  for (unsigned char b : p.uuid.bytes) {
+    std::snprintf(part, sizeof(part), "%02x", unsigned(b));
+    s += part;
+  }
+  std::snprintf(part, sizeof(part), "|%04x:%02x:%02x|%d|", unsigned(p.pciDomainID), unsigned(p.pciBusID),
+                unsigned(p.pciDeviceID), driver);
+  s += part;
+  s += o.cpu_brand;
+  // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
+                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
+  return s + part;
+}
+
+PathRates measure_rates(const BackendOptions& o) {
+  PathRates r;
+  r.link = measure_link();
+  r.cpu_threads = cpu_path_threads(o);
+  r.hybrid_threads = hybrid_threads(o);
+  std::vector<uint8_t> plane(kPlaneBytes);
+  std::mt19937_64 rng(2026);
+  for (size_t i = 0; i + 8 <= plane.size(); i += 8) {
+    const uint64_t v = rng();
+    std::memcpy(plane.data() + i, &v, 8);
+  }
+  // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
+  const CpuIsa isa = cpu_isa_limit(o.expert_simd);
+  r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels, false);
+  r.cpu_gpu = o.expert_cpu_kernels ? measure_cpu_path(plane.data(), r.cpu_threads, isa, true, true) : r.cpu_ggml;
+  r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
+  r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
+  select_active_rates(o, &r);
+  return r;
+}
+}  // namespace
+
+PathRates expert_path_rates(const BackendOptions& o, const char** source) {
+  static std::mutex mu;
+  static std::vector<std::pair<uint64_t, PathRates>> kept;
+  const std::string machine = path_machine(o);
+  const uint64_t key = expert_path_key(machine);
+  std::lock_guard lock(mu);
+  for (const auto& [k, r] : kept)
+    if (k == key) {
+      if (source) *source = "kept";
+      PathRates out = r;
+      select_active_rates(o, &out);
+      return out;
+    }
+  PathRates r;
+  const auto folder = expert_path_folder(o.expert_path_cache);
+  const auto file = folder.empty() ? folder : expert_path_file(folder, key);
+  bool cached = false;
+  if (!file.empty()) {
+    if (const auto text = interfaces::read_small_file(file, 64u << 10))
+      cached = decode_path_rates(*text, key, &r);
+  }
+  if (!cached) {
+    r = measure_rates(o);
+    if (!file.empty() && r.link > 0) (void)interfaces::write_file_atomic(file, encode_path_rates(key, r));
+  }
+  if (source) *source = cached ? "cached" : "measured";
+  if (r.link > 0) kept.emplace_back(key, r);
+  select_active_rates(o, &r);
+  return r;
+}
+
+uint64_t expert_path_machine_key(const BackendOptions& o) { return expert_path_key(path_machine(o)); }
+
+ExpertChoice expert_choice_of(const BackendOptions& o) {
+  ExpertChoice c;
+  const auto path = ExpertPath(std::clamp(o.expert_path, 0, 3));
+  c.path = path != ExpertPath::automatic ? path : o.expert_direct ? (o.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                                                                  : ExpertPath::cpu;
+  c.rounds = o.kernels.moe_nvfp4_rounds;
+  c.cpu_gpu_order = o.expert_cpu_gpu_order;
+  c.exact_situ = o.kernels.moe_situ == kSituExact;
+  return c;
+}
+
+void apply_expert_choice(const ExpertChoice& c, BackendOptions* o) {
+  o->expert_path = int(c.path);
+  o->kernels.moe_nvfp4_rounds = std::clamp(c.rounds, 0, 2);
+  o->expert_cpu_gpu_order = c.cpu_gpu_order;
+  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
+  o->nvfp4_rounds_given = o->moe_situ_given = o->expert_cpu_order_given = true;  // pinned, as its options pin it
+}
+
+static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
+
+void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
+  if (why) why->clear();
+  // moe_vec (FLYX_MOE_VEC) names the vector rounds as moe_nvfp4_rounds=vec does.
+  const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
+  const bool file = nvfp4_expert_file(d);
+  if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
+  if (rounds_given && o->moe_situ_given && o->expert_cpu_order_given) return;
+  const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
+                                         o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1,
+                                         o->expert_cpu_order_given ? int(o->expert_cpu_gpu_order) : -1);
+  if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
+  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
+  o->expert_cpu_gpu_order = c.cpu_gpu_order;
+  if (!why || !file) return;
+  const char* rounds[] = {"mma", "vec", "q8"};
+  *why = std::string(c.rounds == kNvfp4RoundsQ8 && c.exact_situ && c.cpu_gpu_order ? "q8x" : "not q8x") +
+         " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
+         (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
+         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +
+         (o->expert_cpu_order_given ? " (given)" : "");
+}
+
+namespace {
+// The commit this process may still charge (Windows: the commit limit less the commit charge, GlobalMemoryStatusEx's
+// ullAvailPageFile); 0 elsewhere, where device memory is not charged to host commit.
+uint64_t commit_headroom() {
+#ifdef _WIN32
+  MEMORYSTATUSEX s{};
+  s.dwLength = sizeof(s);
+  if (GlobalMemoryStatusEx(&s)) return uint64_t(s.ullAvailPageFile);
+#endif
+  return 0;
+}
+}  // namespace
+
+void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why, size_t held_pinned,
+                         uint64_t device_vram) {
+  auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
+  char reason[512] = "the option";
+  if (path == ExpertPath::automatic) {
+    // The older options decide where given, and auto leaves everything else as it was: a model whose offload is not
+    // mostly NVFP4 experts (Q2 and IQ GGUFs keep the mapped path), none past the cap, no mapped pages here.
+    if (o->expert_direct_given || o->expert_hybrid_given || !nvfp4_expert_offload(d, o->gpu_experts) ||
+        !o->expert_direct || !expert_pages_supported()) {
+      if (why) why->clear();
+      return;
+    }
+    const char* source = "";
+    PathRates r = expert_path_rates(*o, &source);
+    // The options' own CPU-side rates: the CPU path's order; the hybrid's kernel for the rounds (none under mma).
+    const int rounds = nvfp4_rounds_of(o->kernels);
+    r.cpu = o->expert_cpu_gpu_order && o->expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
+    r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
+    path = choose_expert_path(r);
+    o->expert_path_chosen = true;
+    double mapped, hybrid, cpu;
+    expert_path_times(r, &mapped, &hybrid, &cpu);
+    int n = std::snprintf(reason, sizeof(reason),
+                          "auto, %s rates: link %.1f GB/s, the CPU path %.1f GB/s on %d threads, the hybrid's CPU "
+                          "%.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
+                          source, r.link, r.cpu, r.cpu_threads, r.exact, r.hybrid_threads, 1 / mapped, 1 / hybrid,
+                          1 / cpu);
+    const uint64_t commit = path == ExpertPath::cpu ? commit_headroom() : 0;
+    if (path == ExpertPath::cpu && (o->host_room || commit)) {
+      // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned
+      // bank planes and the CPU kernels' copy of the cold experts); the profile's per-layer counts keep the split's
+      // bytes, so the count reads no profile.  A plan that cannot be made (its staging past the pinned budget) fits
+      // nowhere.
+      BackendOptions cpu_path = *o;
+      cpu_path.expert_direct = false;
+      cpu_path.expert_hybrid = 0;
+      cpu_path.expert_cpu_profile = 0;
+      uint64_t bytes = 0;
+      bool plan_failed = false;
+      try {
+        const OffloadPlan plan = plan_offload(d, cpu_path, held_pinned);
+        bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
+      } catch (const std::exception&) {
+        plan_failed = true;
+      }
+      // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
+      // free_vram during estimate_load, else live free VRAM.
+      uint64_t device_need = device_vram;
+      if (commit && !device_need) {
+        size_t device_free = 0, device_total = 0;
+        if (gpu_memory(&device_free, &device_total)) device_need = uint64_t(device_free);
+        cudaGetLastError();
+      }
+      if (plan_failed) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its offload plan exceeds the pinned host memory budget");
+      } else if (o->host_room && !cpu_path_fits_host(bytes, o->host_room)) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its host memory (%.2f GiB: the cold experts' planes and the CPU's copy "
+                        "of them) is past %.0f%% of the host room (%.2f GiB)",
+                        double(bytes) / (1 << 30), 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
+      } else if (commit && !cpu_path_fits_commit(bytes, device_need, commit)) {
+        path = choose_expert_path(r, false);
+        if (n > 0 && size_t(n) < sizeof(reason))
+          std::snprintf(reason + n, sizeof(reason) - size_t(n),
+                        "; not the CPU path: its host memory (%.2f GiB) and the device memory the load may take "
+                        "(%.2f GiB, charged to commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
+                        double(bytes) / (1 << 30), double(device_need) / (1 << 30), 100 * kCpuPathHostShare,
+                        double(commit) / (1 << 30));
+      }
+    }
+  }
+  switch (path) {
+    case ExpertPath::mapped:
+      o->expert_direct = true;
+      o->expert_hybrid = 0;
+      break;
+    case ExpertPath::hybrid:
+      o->expert_direct = true;
+      o->expert_hybrid = std::max(1, o->expert_hybrid);
+      break;
+    case ExpertPath::cpu:
+      o->expert_direct = false;
+      break;
+    default:
+      break;
+  }
+  if (why) *why = std::string(expert_path_name(path)) + " (" + reason + ")";
+}
+
+}  // namespace flyx::cuda

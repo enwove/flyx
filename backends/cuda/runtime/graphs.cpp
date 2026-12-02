@@ -346,7 +346,12 @@ size_t graph_keep(const flyx_seq& s, bool count) {
       round = g.bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
-    room += round;
+    // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs
+    // (when the model supports hybrid_down) beside each other without evicting during mode switches.
+    const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
+    const bool hybrid_timed =
+        m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
+    room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;
     most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and

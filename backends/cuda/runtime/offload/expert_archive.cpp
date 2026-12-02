@@ -16,14 +16,18 @@ void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* s
   }
 }
 
-void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all) {
+void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned, size_t most) {
   const size_t cold = all - first;
-  bank = ExpertBankLayout::from(layout, all, cold);
-  archive.resize(bank.archive_bytes(cold));
+  bank = ExpertBankLayout::from(layout, all, cold, most);
+  const size_t total_bytes = bank.archive_bytes(cold);
+  archive_pinned = pinned;
+  archive_size_ = total_bytes;
+  if (!pinned) archive.resize(total_bytes);
+  uint8_t* base = archive_data();
   size_t offset = 0;
   for (size_t e = 0; e < cold; e += bank.count) {
     const size_t n = std::min(bank.count, cold - e);
-    uint8_t* dst = archive.data() + offset;
+    uint8_t* dst = base + offset;
     const uint8_t* src = data.data() + e * size_t(rows) * stride;
     auto* scale = dst + bank.scale_offset(n);
     if (nvfp4)
@@ -45,13 +49,18 @@ void ColdMatrix::pack_banks(const ExpertLayout& layout, size_t all) {
 }
 
 void ColdMatrix::exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce) {
-  if (!bank.count || hot_slot < 0 || hot_slot >= first || cold_slot < first || cold_slot >= total || !bounce)
+  if (!bank.count || hot_slot < 0 || hot_slot >= first || cold_slot < first || cold_slot >= total)
     throw std::logic_error("invalid expert exchange");
+  std::vector<uint8_t> scratch;
+  if (!bounce) {
+    scratch.resize(bank.bytes(1));
+    bounce = scratch.data();
+  }
   const int cold = cold_slot - first;
   const size_t group = size_t(cold) / bank.count;
   const size_t lane = size_t(cold) % bank.count;
   const size_t n = std::min(bank.count, size_t(total - first) - group * bank.count);
-  uint8_t* image = archive.data() + group * bank.bytes(bank.count);
+  uint8_t* image = archive_data() + group * bank.bytes(bank.count);
   auto plane = [&](void* gpu, size_t bytes, size_t image_offset, size_t bounce_offset) {
     if (!bytes) return;
     auto* device = static_cast<uint8_t*>(gpu) + size_t(hot_slot) * bytes;

@@ -1,7 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <set>
 #include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,21 +22,140 @@
 #endif
 #include <limits>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <stdexcept>
 #include "backends/cuda/runtime/row_pool.h"
 #include <vector>
 
+#include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include <atomic>
 #include <fstream>
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "core/interfaces/atomic_file.h"
+#include "ops/activation/ref.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
 int main() {
   using namespace flyx;
+  // The expert path's choice (expert_path.h) from a machine's rates, GB/s (link, the CPU path's dots, the hybrid's
+  // exact gate|up): no link measured keeps the mapped path, and so does a CPU path below kCpuPathRatio of the link
+  // (round 2's PCIe 5.0 x16 host); at or past it the CPU path (round 2's x8 host, round 1's); the hybrid only where it
+  // beats the mapped path by kHybridPathMargin.  And the rates' file: its text round-trips, another key, version or
+  // checksum is not read.
+  {
+    using cuda::ExpertPath;
+    using cuda::PathRates;
+    auto pick = [](double link, double cpu, double exact) {
+      PathRates r;
+      r.link = link, r.cpu = cpu, r.exact = exact;
+      return cuda::choose_expert_path(r);
+    };
+    test::check(pick(0, 60, 40) == ExpertPath::mapped && pick(52.5, 25.1, 29.3) == ExpertPath::mapped &&
+                    pick(50, 34, 0) == ExpertPath::mapped,
+                "expert path: no link measured, or a CPU path below its ratio of the link, stays mapped");
+    test::check(pick(19.2, 27.7, 26.6) == ExpertPath::cpu && pick(28.9, 58, 40) == ExpertPath::cpu &&
+                    pick(50, 35, 0) == ExpertPath::cpu,
+                "expert path: the CPU path at its ratio of the link or past it");
+    test::check(pick(20, 0, 40) == ExpertPath::hybrid && pick(20, 0, 3) == ExpertPath::mapped,
+                "expert path: the hybrid where its predicted cold reads beat the link by its margin");
+    // The CPU path refused (its host bytes past kCpuPathHostShare of the host room): the faster of the other two.
+    auto pick_without_cpu = [](double link, double cpu, double exact) {
+      PathRates r;
+      r.link = link, r.cpu = cpu, r.exact = exact;
+      return cuda::choose_expert_path(r, false);
+    };
+    test::check(pick_without_cpu(19.2, 27.7, 26.6) == ExpertPath::hybrid &&
+                    pick_without_cpu(50, 35, 0) == ExpertPath::mapped &&
+                    pick_without_cpu(0, 60, 40) == ExpertPath::mapped,
+                "expert path: without the CPU path, the hybrid where it beats the link by its margin, else mapped");
+    const uint64_t gib = 1ull << 30;
+    test::check(cuda::cpu_path_fits_host(25 * gib, 0) && cuda::cpu_path_fits_host(18 * gib, 24 * gib) &&
+                    !cuda::cpu_path_fits_host(18 * gib + 1, 24 * gib) &&
+                    !cuda::cpu_path_fits_host(UINT64_MAX, 24 * gib),
+                "expert path: the CPU path's host bytes within kCpuPathHostShare of the room (none given: no limit)");
+    test::check(cuda::cpu_path_fits_commit(13 * gib, 15 * gib, 0) &&
+                    cuda::cpu_path_fits_commit(9 * gib, 15 * gib, 32 * gib) &&
+                    !cuda::cpu_path_fits_commit(9 * gib + 1, 15 * gib, 32 * gib),
+                "expert path: on Windows the CPU path's host bytes and the device's within kCpuPathHostShare of the "
+                "commit headroom (none measured: no limit)");
+    PathRates r;
+    r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
+    r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;
+    const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
+    const std::string text = cuda::encode_path_rates(key, r);
+    PathRates back, untouched;
+    std::string broken = text;
+    broken[broken.find("58.5")] = '9';
+    test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link && back.cpu == r.cpu &&
+                    back.exact == r.exact && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
+                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
+                    back.exact_q8 == r.exact_q8 &&
+                    !cuda::decode_path_rates(text, key + 1, &untouched) &&
+                    !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
+                    cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
+                    cuda::expert_path_folder("0").empty(),
+                "expert path rates: the file round-trips; another key or a broken checksum is not read");
+
+    // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
+    // output at every placement, what a choice leaves out, and the predicted cold time from that choice's own rates.
+    using cuda::ExpertChoice;
+    const ExpertChoice mapped{}, cpu_ggml{ExpertPath::cpu, 0, false, false},
+        cpu_gpu{ExpertPath::cpu, 2, true, true}, cpu_half{ExpertPath::cpu, 2, true, false},
+        hyb_mma{ExpertPath::hybrid, 0, false, false}, hyb_q8{ExpertPath::hybrid, 2, false, false};
+    test::check(cuda::expert_choice_options(cpu_gpu) ==
+                        "expert_path=cpu,moe_nvfp4_rounds=q8,expert_cpu_order=gpu,moe_situ=exact" &&
+                    cuda::expert_choice_options(mapped) ==
+                        "expert_path=mapped,moe_nvfp4_rounds=mma,expert_cpu_order=ggml,moe_situ=fast",
+                "expert choice: the options that pin it");
+    test::check(cuda::expert_choice_placement_invariant(mapped) && cuda::expert_choice_placement_invariant(hyb_q8) &&
+                    cuda::expert_choice_placement_invariant(cpu_gpu) &&
+                    !cuda::expert_choice_placement_invariant(cpu_ggml) &&
+                    !cuda::expert_choice_placement_invariant(cpu_half),
+                "expert choice: placement-invariant output on the mapped path, the hybrid, and the CPU path only in "
+                "the GPU's order under q8 rounds and the exact SiTU");
+    test::check(cuda::expert_choice_caveat(mapped).empty() && cuda::expert_choice_caveat(cpu_gpu).empty() &&
+                    !cuda::expert_choice_caveat(hyb_mma).empty() && !cuda::expert_choice_caveat(cpu_half).empty(),
+                "expert choice: what a choice leaves out");
+    double m, h, c;
+    PathRates own = r;
+    own.cpu = r.cpu_ggml, own.exact = r.exact_q8;  // the hybrid under q8: its q8 kernel beside the CPU's reads
+    cuda::expert_path_times(own, &m, &h, &c);
+    test::check(cuda::expert_choice_seconds_per_byte(r, cpu_gpu) == 1 / r.cpu_gpu &&
+                    cuda::expert_choice_seconds_per_byte(r, cpu_ggml) == 1 / r.cpu_ggml &&
+                    cuda::expert_choice_seconds_per_byte(r, hyb_q8) == h &&
+                    cuda::expert_choice_seconds_per_byte(r, mapped) == 1 / r.link &&
+                    cuda::expert_choice_seconds_per_byte(r, hyb_mma) == 1 / r.link,
+                "expert choice: predicted cold time from the choice's own rates (the hybrid pairs nothing with mma)");
+
+    // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
+    // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the
+    // others follow q8x only where it holds (the exact SiTU under q8 rounds, the GPU order under both).
+    auto decode = [](bool file, int rounds, int exact, int gpu) {
+      const cuda::Nvfp4Decode c = cuda::nvfp4_decode_for(file, rounds, exact, gpu);
+      return std::tuple{c.rounds, c.exact_situ, c.cpu_gpu_order};
+    };
+    test::check(decode(true, -1, -1, -1) == std::tuple{2, true, true} &&
+                    decode(false, -1, -1, -1) == std::tuple{0, false, false} &&
+                    decode(false, 2, -1, -1) == std::tuple{2, false, false},
+                "NVFP4 decode: q8x on an NVFP4 expert file only; given q8 rounds elsewhere keep the fast SiTU");
+    test::check(decode(true, 0, -1, -1) == std::tuple{0, false, false} &&
+                    decode(true, 1, -1, -1) == std::tuple{1, false, false} &&
+                    decode(true, -1, 0, -1) == std::tuple{2, false, false} &&
+                    decode(true, -1, -1, 0) == std::tuple{2, true, false} &&
+                    decode(true, 0, 1, 1) == std::tuple{0, true, true},
+                "NVFP4 decode: a given option keeps its value, the others follow q8x only where it holds");
+    const int base_cores = cuda::cpu_static_threads(0);
+    test::check(base_cores >= 1 && base_cores <= 64 &&
+                    cuda::cpu_static_threads(500) == 1 &&
+                    cuda::cpu_static_threads(4000) == std::min(base_cores, 4),
+                "cpu_static_threads: bounded by static quota and independent of live CoreLedger leases");
+  }
   {
     cuda::ExpertOrder o(8);
     o.counts = {1, 1, 1, 1, 8, 7, 0, 0};
@@ -585,6 +708,80 @@ int main() {
       test::check(caught, "caller and worker exceptions reach the submitter");
     }
   }
+  // expert_cpu_pool's workers: every task of a batch exactly once, batch after batch (sleeping between some), with any
+  // thread count, and a task's exception at the caller.
+  for (int threads : {1, 2, 5}) {
+    for (int spin : {0, 200}) {
+      cuda::ColdPool pool(threads, spin);
+      test::check(pool.threads() == threads, "cold pool thread count");
+      for (int batch = 0; batch < 40; ++batch) {
+        const int n = 1 + batch * 7 % 61;
+        std::vector<std::atomic<int>> hits(static_cast<size_t>(n));
+        pool.run(n, [&](int task) { hits[size_t(task)].fetch_add(1); });
+        bool once = true;
+        for (auto& h : hits) once = once && h.load() == 1;
+        test::check(once, "cold pool runs every task once");
+        if (batch % 13 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      bool caught = false;
+      try {
+        pool.run(30, [&](int task) {
+          if (task == 17) throw std::runtime_error("task");
+        });
+      } catch (const std::runtime_error&) {
+        caught = true;
+      }
+      test::check(caught, "a cold pool task's exception reaches the caller");
+      std::atomic<int> after{0};
+      pool.run(9, [&](int) { after.fetch_add(1); });
+      test::check(after.load() == 9, "the cold pool runs after an exception");
+      const int many = cuda::ColdPool::kMaxBatch * 2 + 17;  // more tasks than a batch claims
+      std::vector<std::atomic<int>> each(static_cast<size_t>(many));
+      pool.run(many, [&](int task) { each[size_t(task)].fetch_add(1); });
+      bool all_once = true;
+      for (auto& h : each) all_once = all_once && h.load() == 1;
+      test::check(all_once, "the cold pool splits more tasks than a batch claims");
+    }
+  }
+  // The ledger's cap (core/resources/core_ledger.h, BackendOptions::cpu_cap): a batch started under a cap of 2 runs on
+  // two threads at most, every task once; the cap raised, on more; none of it moves a task's result.
+  {
+    volatile int32_t cap = 2;
+    cuda::ColdPool pool(6, 200, &cap);
+    std::mutex mu;
+    std::set<std::thread::id> ran;
+    auto batch = [&](int n) {
+      ran.clear();
+      std::vector<std::atomic<int>> hits(static_cast<size_t>(n));
+      pool.run(n, [&](int task) {
+        hits[size_t(task)].fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        std::lock_guard lock(mu);
+        ran.insert(std::this_thread::get_id());
+      });
+      bool once = true;
+      for (auto& h : hits) once = once && h.load() == 1;
+      return once;
+    };
+    bool capped = true;
+    for (int i = 0; i < 20; ++i) capped = capped && batch(64) && ran.size() <= 2;
+    test::check(capped, "a cold pool under a cap of 2 runs a batch on two threads at most, every task once");
+    cap = 6;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));  // the parked workers look once a millisecond
+    size_t most = 0;
+    bool once = true;
+    for (int i = 0; i < 20; ++i) once = once && batch(64), most = std::max(most, ran.size());
+    test::check(once && most > 2, "the cap raised: the workers take tasks again");
+    cap = 1;
+    bool alone = true;
+    for (int i = 0; i < 5; ++i) alone = alone && batch(32) && ran.size() == 1;
+    test::check(alone, "a cap of 1: the caller alone");
+  }
+  test::check(cuda::cpu_pool_threads(nullptr) >= 1 && [] {
+    volatile int32_t c = 3;
+    volatile int32_t z = 0;
+    return cuda::cpu_pool_threads(&c) == 3 && cuda::cpu_pool_threads(&z) == 1;
+  }(), "cpu_pool_threads: the ledger's where there is one (at least one), else the physical cores");
   {
     float values[65]{};
     values[1] = INFINITY;
@@ -722,6 +919,306 @@ int main() {
       test::check(std::fabs(cuda::cold_dot_limited(dtype, data.data(), x.data(), cols, cuda::cpu_isa_limit(isa)) -
                             expected) <= 2e-6 * norm,
                   "compressed CPU GEMV vs float64 for dtype " + std::to_string(dtype));
+    }
+  }
+  // expert_cpu_kernels: the CPU path's NVFP4 and Q8_0 in ggml's CPU arithmetic (cold_q8.cpp).
+  {
+    using cuda::CpuIsa;
+    const CpuIsa isas[] = {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512};
+    auto same_q8 = [](const std::vector<cuda::ColdQ8>& a, const std::vector<cuda::ColdQ8>& b) {
+      for (size_t g = 0; g < a.size(); ++g)
+        if (std::memcmp(&a[g].d, &b[g].d, sizeof(float)) || std::memcmp(a[g].q, b[g].q, 32)) return false;
+      return true;
+    };
+    // The inputs: ggml's Q8_0 groups, d = binary16(m / 127) and q = nearbyint(value * (127 / m)) (ties to even), the
+    // same bits on every instruction set; ties (m = 127, so value * 127 / m = value), a scale that is a binary16
+    // subnormal, and the non-finite rules (a group with an infinite or no magnitude is zeros; NaN quantizes to 0).
+    std::vector<float> row(7 * 32);
+    for (auto& v : row) v = float(int(rng() % 4097) - 2048) / 512.f;
+    const float ties[] = {127.f, 2.5f, 3.5f, -2.5f, -0.5f, 0.5f, 1.5f, -126.5f};
+    std::copy(std::begin(ties), std::end(ties), row.begin() + 32);
+    for (int i = 0; i < 32; ++i) row[64 + i] = float(i - 16) * 1e-5f;  // d below binary16's normal range
+    std::fill_n(row.begin() + 96, 32, 0.f);
+    row[128 + 3] = INFINITY;
+    row[160 + 5] = std::nanf("");
+    for (int i = 0; i < 32; ++i) row[192 + i] = i % 2 ? 1e30f : -1e-30f;
+    std::vector<cuda::ColdQ8> want(row.size() / 32);
+    for (size_t g = 0; g < want.size(); ++g) {
+      float m = 0;
+      for (int i = 0; i < 32; ++i)
+        if (std::fabs(row[32 * g + i]) > m) m = std::fabs(row[32 * g + i]);
+      want[g] = {};
+      if (!(m > 0) || !std::isfinite(m)) continue;
+      want[g].d = float(ops::ggml::half(ops::float_to_f16_bits(m / 127.f)));
+      for (int i = 0; i < 32; ++i) {
+        const float v = row[32 * g + i] * (127.f / m);
+        want[g].q[i] = std::isnan(v) ? int8_t(0) : int8_t(std::nearbyint(v));
+      }
+    }
+    test::check(want[1].q[1] == 2 && want[1].q[2] == 4 && want[1].q[3] == -2 && want[1].q[4] == 0 &&
+                    want[1].q[7] == -126 && want[2].d > 0 && want[2].d < 6.2e-5f && want[4].d == 0 &&
+                    want[5].d > 0 && want[5].q[5] == 0,
+                "ggml Q8_0 inputs: ties to even, a subnormal scale, non-finite groups and values");
+    for (const auto isa : isas) {
+      std::vector<cuda::ColdQ8> got(want.size());
+      cuda::quantize_ggml_q8_0(row.data(), got.data(), int(row.size()), isa);
+      test::check(same_q8(got, want), "ggml Q8_0 inputs: every instruction set gives ggml's groups (ISA " +
+                                          std::to_string(int(isa)) + ")");
+    }
+
+    for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+      const bool nv = dtype == FLYX_DT_GGML_NVFP4;
+      for (int cols : nv ? std::vector<int>{64, 128, 1152, 2304, 4160} : std::vector<int>{32, 96, 1152, 2304}) {
+        const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
+        constexpr int kRows = 11, kInputs = 12;  // eleven weight rows; twelve input rows (a tile of 8, then 4)
+        std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
+        for (auto& b : data) b = uint8_t(rng());
+        for (size_t i = 0; i < data.size(); i += bytes) {
+          if (nv) {
+            for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 3 ? 40 + rng() % 40 : rng());  // 0x7F, 0xFF too
+          } else {
+            data[i] = uint8_t(rng());
+            data[i + 1] = uint8_t(36 | ((i / bytes) % 2) << 7);
+            if (i / bytes % 7 == 3) data[i + 2] = 0x80;  // -128
+          }
+        }
+        std::vector<float> x(size_t(kInputs) * cols);
+        for (size_t i = 0; i < x.size(); ++i)
+          x[i] = float(int(rng() % 4097) - 2048) / 2048.f * (i % 97 == 0 ? 1e-3f : i % 89 == 0 ? 40.f : 1.f);
+        std::vector<cuda::ColdQ8> q(x.size() / 32);
+        cuda::quantize_ggml_q8_0(x.data(), q.data(), int(x.size()), CpuIsa::scalar);
+        const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
+        flyx_tensor_view view{};
+        view.dtype = dtype;
+        // Against float64 of the inputs the kernel reads: the integer sums are exact; each lane's float32 sum rounds once
+        // a block and its scale product once, then the reduction tree (4 levels at most).
+        bool bounded = true;
+        for (int w = 0; w < kRows; ++w)
+          for (int r = 0; r < kInputs; ++r) {
+            const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
+            view.data = weights;
+            double exact = 0, magnitude = 0;
+            for (int k = 0; k < cols; ++k) {
+              const auto& group = q[size_t(r) * (cols / 32) + k / 32];
+              const double term = ops::load(&view, k) * (double(group.d) * group.q[k % 32]);
+              exact += term;
+              magnitude += std::fabs(term);
+            }
+            const int lane_terms = nv ? cols / 64 : cols / 32;
+            const double u = std::ldexp(1., -24) * (lane_terms + 5), bound = u / (1 - u) * magnitude;
+            const float got = cuda::cold_ggml_dot_scalar(dtype, weights, q.data() + size_t(r) * (cols / 32), cols);
+            bounded = bounded && std::fabs(double(got) - exact) <= bound;
+          }
+        test::check(bounded, "ggml cold dot vs float64 of its 8-bit inputs: " + name);
+        for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
+          const auto isa = isas[std::min(kind, 2)];
+          cuda::ExpertKernel shared = nullptr;
+          const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, isa, &shared, kind == 3);
+          if (!dot || !shared) {
+            test::check(false, "ggml cold dot for every instruction set: " + name);
+            continue;
+          }
+          bool same = true;
+          for (int w = 0; w < kRows; ++w)
+            for (int r = 0; r < kInputs; ++r) {
+              const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
+              const cuda::ColdQ8* input = q.data() + size_t(r) * (cols / 32);
+              same = same && dot(weights, input, cols) == cuda::cold_ggml_dot_scalar(dtype, weights, input, cols);
+            }
+          test::check(same, "ggml cold dot: the scalar form's bits (kernel " + std::to_string(kind) + ") " + name);
+          // A tile of n input rows (two tiles past 8; rows picked through slots / divisor) gives each row's own bits.
+          const int slots[kInputs * 2] = {22, 3, 14, 0, 9, 17, 6, 20, 1, 12, 19, 4, 7, 15, 10, 23, 2, 8, 11, 5, 21, 13, 16, 18};
+          bool tiled = true;
+          for (int n = 1; n <= kInputs; ++n) {
+            cuda::ActRows rows{slots, n, 2, cols, dtype, nullptr, q.data(), 0.375f, nullptr, dot};
+            std::vector<float> out(size_t(n) * kRows, -1.f);
+            shared(data.data(), size_t(blocks) * bytes, 1, kRows, rows, out.data(), kRows);
+            for (int r = 0; r < n; ++r)
+              for (int w = 1; w < kRows; ++w) {
+                const float one = dot(data.data() + size_t(w) * blocks * bytes, q.data() + size_t(slots[r] / 2) * (cols / 32),
+                                      cols);
+                tiled = tiled && out[size_t(r) * kRows + w - 1] == 0.375f * one;
+              }
+          }
+          test::check(tiled, "ggml cold dot tiles keep each row's bits (kernel " + std::to_string(kind) + ") " + name);
+        }
+      }
+      // Exact where float32 holds every partial sum: power-of-two scales (NVFP4 e4m3 0x38 is 1; Q8_0 binary16 0x3C00
+      // is 1) and inputs whose largest magnitude is 127 (d = 1), so the dot is the integer sum itself.
+      const int cols = 2304, per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
+      std::vector<uint8_t> data(size_t(cols / per) * bytes);
+      for (auto& b : data) b = uint8_t(rng());
+      for (size_t i = 0; i < data.size(); i += bytes) {
+        if (nv)
+          std::fill_n(data.data() + i, 4, uint8_t(0x38));
+        else
+          data[i] = 0x00, data[i + 1] = 0x3C;
+      }
+      std::vector<float> x(cols);
+      for (int k = 0; k < cols; ++k) x[k] = k % 32 == 0 ? 127.f : float(int(rng() % 255) - 127);
+      std::vector<cuda::ColdQ8> q(cols / 32);
+      cuda::quantize_ggml_q8_0(x.data(), q.data(), cols);
+      flyx_tensor_view view{};
+      view.dtype = dtype;
+      view.data = data.data();
+      double exact = 0;
+      for (int k = 0; k < cols; ++k) exact += ops::load(&view, k) * x[k];
+      bool equal = std::fabs(exact) < std::ldexp(1., 24);
+      for (int kind = 0; kind < 4; ++kind)
+        if (auto dot = cuda::cold_ggml_kernel(dtype, cols, isas[std::min(kind, 2)], nullptr, kind == 3))
+          equal = equal && double(dot(data.data(), q.data(), cols)) == exact;
+      test::check(equal, std::string("ggml cold dot exact on exact inputs: ") + (nv ? "NVFP4" : "Q8_0"));
+    }
+
+    // The GPU's q8 order (expert_cpu_order=gpu): the scalar form against float64 of its inputs (the GPU's 8-bit
+    // groups, prepare_cold_q8); every instruction set and tile of input rows its bits; and the bits of cpu_gate_up's
+    // kernels for the q8 rounds (FLYX_DT_GGML_NVFP4 on the planes the GPU reads, Q8_0), which op_test_hybrid compares
+    // with the GPU's rounds bit for bit: two implementations of moe_dp4a_tile's order on the file's and the planes'
+    // layouts.
+    for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+      const bool nv = dtype == FLYX_DT_GGML_NVFP4;
+      for (int cols : nv ? std::vector<int>{64, 256, 1152, 1408, 2304, 4352} : std::vector<int>{32, 256, 1152, 1408, 2304}) {
+        const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
+        constexpr int kRows = 11, kInputs = 12;
+        std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
+        for (auto& b : data) b = uint8_t(rng());
+        for (size_t i = 0; i < data.size(); i += bytes) {
+          if (nv) {
+            // Scales as the CPU path holds them (ColdMatrix: bit 7 cleared, 0x7F zero): e4m3 normals and subnormals.
+            for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 3 ? 40 + rng() % 40 : rng() % 0x7F);
+          } else {
+            data[i] = uint8_t(rng());
+            data[i + 1] = uint8_t(36 | ((i / bytes) % 2) << 7);
+            if (i / bytes % 7 == 3) data[i + 2] = 0x80;  // -128
+          }
+        }
+        std::vector<float> x(size_t(kInputs) * cols);
+        for (size_t i = 0; i < x.size(); ++i)
+          x[i] = float(int(rng() % 4097) - 2048) / 2048.f * (i % 97 == 0 ? 1e-3f : i % 89 == 0 ? 40.f : 1.f);
+        std::vector<cuda::ColdQ8> q(x.size() / 32);
+        cuda::prepare_cold_q8(x.data(), q.data(), int(x.size()), CpuIsa::scalar);
+        const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
+        flyx_tensor_view view{};
+        view.dtype = dtype;
+        // Each lane rounds twice a unit (NVFP4: once a 16-value group) and once for each scale product, then 5 levels
+        // of the tree: with n = 2 ceil(units / 32) + 5 (NVFP4: 4 ceil(...) + 5), |got - exact| <= gamma(n) magnitude.
+        bool bounded = true;
+        const int units = cols / 32, per_lane = (units + 31) / 32;
+        for (int w = 0; w < kRows; ++w)
+          for (int r = 0; r < kInputs; ++r) {
+            const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
+            view.data = weights;
+            double exact = 0, magnitude = 0;
+            for (int k = 0; k < cols; ++k) {
+              const auto& group = q[size_t(r) * units + k / 32];
+              const double term = ops::load(&view, k) * (double(group.d) * group.q[k % 32]);
+              exact += term;
+              magnitude += std::fabs(term);
+            }
+            const double u = std::ldexp(1., -24) * ((nv ? 4 : 2) * per_lane + 5), bound = u / (1 - u) * magnitude;
+            const float got = cuda::cold_gpu_q8_dot_scalar(dtype, weights, q.data() + size_t(r) * units, cols);
+            bounded = bounded && std::fabs(double(got) - exact) <= bound;
+          }
+        test::check(bounded, "GPU-order cold dot vs float64 of its 8-bit inputs: " + name);
+        for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
+          cuda::ExpertKernel shared = nullptr;
+          const cuda::QuantDot dot = cuda::cold_gpu_q8_kernel(dtype, cols, isas[std::min(kind, 2)], &shared, kind == 3);
+          if (!dot || !shared) {
+            test::check(false, "GPU-order cold dot for every instruction set: " + name);
+            continue;
+          }
+          bool same = true, tiled = true;
+          for (int w = 0; w < kRows; ++w)
+            for (int r = 0; r < kInputs; ++r) {
+              const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
+              const cuda::ColdQ8* input = q.data() + size_t(r) * units;
+              same = same && dot(weights, input, cols) == cuda::cold_gpu_q8_dot_scalar(dtype, weights, input, cols);
+            }
+          const int slots[kInputs * 2] = {22, 3, 14, 0, 9, 17, 6, 20, 1, 12, 19, 4, 7, 15, 10, 23, 2, 8, 11, 5, 21, 13, 16, 18};
+          for (int n = 1; n <= kInputs; ++n) {
+            cuda::ActRows rows{slots, n, 2, cols, dtype, nullptr, q.data(), 0.375f, nullptr, dot};
+            std::vector<float> out(size_t(n) * kRows, -1.f);
+            shared(data.data(), size_t(blocks) * bytes, 1, kRows, rows, out.data(), kRows);
+            for (int r = 0; r < n; ++r)
+              for (int w = 1; w < kRows; ++w)
+                tiled = tiled && out[size_t(r) * kRows + w - 1] ==
+                                     0.375f * dot(data.data() + size_t(w) * blocks * bytes,
+                                                  q.data() + size_t(slots[r] / 2) * units, cols);
+          }
+          test::check(same, "GPU-order cold dot: the scalar form's bits (kernel " + std::to_string(kind) + ") " + name);
+          test::check(tiled, "GPU-order cold dot tiles keep each row's bits (kernel " + std::to_string(kind) + ") " + name);
+        }
+        if (cols % 256) continue;  // cpu_gate_up takes whole 256-value spans
+        // The planes the GPU reads (the loader's packing): NVFP4 codes two a byte in value order and the scale bytes;
+        // Q8_0 the signed bytes and each block's binary16 scale.
+        std::vector<uint8_t> payload(size_t(kRows) * cols * (nv ? 1 : 2) / 2), scales(size_t(kRows) * (nv ? cols / 16 : cols / 16));
+        for (int w = 0; w < kRows; ++w)
+          for (int b = 0; b < blocks; ++b) {
+            const uint8_t* in = data.data() + (size_t(w) * blocks + b) * bytes;
+            if (nv) {
+              for (int g = 0; g < 4; ++g) {
+                scales[size_t(w) * (cols / 16) + 4 * b + g] = in[g];
+                auto code = [&](int l) { return l < 8 ? in[4 + 8 * g + l] & 15 : in[4 + 8 * g + l - 8] >> 4; };
+                for (int i = 0; i < 8; ++i)
+                  payload[size_t(w) * (cols / 2) + 32 * b + 8 * g + i] = uint8_t(code(2 * i) | code(2 * i + 1) << 4);
+              }
+            } else {
+              std::memcpy(payload.data() + size_t(w) * cols + 32 * b, in + 2, 32);
+              std::memcpy(scales.data() + (size_t(w) * blocks + b) * 2, in, 2);
+            }
+          }
+        std::vector<int8_t> x8(q.size() * 32);
+        std::vector<float> dx(q.size());
+        for (size_t g = 0; g < q.size(); ++g) {
+          std::memcpy(x8.data() + 32 * g, q[g].q, 32);
+          dx[g] = q[g].d;
+        }
+        cuda::CpuGateUpJob job;
+        job.dtype = nv ? FLYX_DT_GGML_NVFP4 : FLYX_DT_GGML_Q8_0;
+        job.K = cols;
+        job.payload = payload.data();
+        job.scales = scales.data();
+        job.x = x8.data();
+        job.dx = dx.data();
+        job.rows = kInputs;
+        std::vector<float> gu(size_t(kInputs) * kRows);
+        job.out = gu.data();
+        job.ld_out = kRows;
+        cuda::cpu_gate_up(job, 0, kRows, CpuIsa::scalar);
+        bool hybrid = true;
+        for (int w = 0; w < kRows; ++w)
+          for (int r = 0; r < kInputs; ++r)
+            hybrid = hybrid && gu[size_t(r) * kRows + w] ==
+                                   cuda::cold_gpu_q8_dot_scalar(dtype, data.data() + size_t(w) * blocks * bytes,
+                                                                q.data() + size_t(r) * units, cols);
+        test::check(hybrid, "GPU-order cold dot == the hybrid's q8 gate|up kernel on the GPU's planes: " + name);
+      }
+    }
+
+    // The exact SiTU (moe_situ=exact, situ_exact.h) against float64: within 8 ulp of each value wherever the result is
+    // a normal number, and NaN, infinities, signed zeros and SwiGLU (beta 0) as moe_situ takes them.
+    {
+      double worst = 0;
+      for (int i = 0; i < 200000; ++i) {
+        const float g = std::ldexp(float(int(rng() % 2000001) - 1000000) / 1e6f, int(rng() % 12) - 6);
+        const float u = std::ldexp(float(int(rng() % 2000001) - 1000000) / 1e6f, int(rng() % 12) - 6);
+        for (const auto& [beta, lb] : {std::pair{6.f, 8.f}, std::pair{6.f, 0.f}, std::pair{0.f, 0.f}}) {
+          float got;
+          cuda::cold_situ_exact(&g, &u, 1, beta, lb, &got);
+          const double want = beta > 0 ? ops::situ(g, u, beta, lb) : ops::silu(g) * double(u);
+          if (std::fabs(want) < 1e-30) continue;
+          const double ulp = std::ldexp(1., std::ilogb(want) - 23);
+          worst = std::max(worst, std::fabs(double(got) - want) / ulp);
+        }
+      }
+      test::check(worst <= 8, "exact SiTU within 8 ulp of float64 (worst " + std::to_string(worst) + ")");
+      const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+      float out[4];
+      const float g4[4] = {nan, inf, -inf, 0.f}, u4[4] = {1.f, 1.f, 1.f, -0.f};
+      cuda::cold_situ_exact(g4, u4, 4, 6.f, 8.f, out);
+      test::check(std::isnan(out[0]) && std::fabs(out[1] - 48. * std::tanh(0.125)) <= 1e-5 && out[2] == 0.f &&
+                      out[3] == 0.f,
+                  "exact SiTU: NaN, infinities and zeros");
     }
   }
   return test::finish("cold_dot");

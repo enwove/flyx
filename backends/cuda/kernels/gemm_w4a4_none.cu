@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Builds without sm_120: no W4A4 prefill GEMM and no FP4-input expert GEMM (gemm_w4a4.cu, moe_w4a4.cu need sm_120a).
+// Builds without sm_120: no W4A4 prefill GEMM, no FP4-input expert GEMM and no TMA Q8_0 GEMM (gemm_w4a4.cu,
+// moe_w4a4.cu, gemm_q8_tma.cu need sm_120a).
 #include <cstdlib>
 
 #include "backends/cuda/kernels/kernels.cuh"
@@ -16,10 +17,15 @@ void gemm_w4a4(const uint8_t*, const uint8_t*, const float*, const uint8_t*, con
   std::abort();
 }
 bool moe_w4a4_supported() { return false; }
+bool gemm_q8_0_tma_supported() { return false; }
+bool gemm_q8_0_tma(const int8_t*, const float*, const uint8_t*, const uint16_t*, int, int, float*, int, int, bool, int,
+                   cudaStream_t) {
+  return false;
+}
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, float, float, bool, float*, int,
-              const MoeScratch*, int, const Launch&) {
+              const MoeScratch*, int, const Launch&, bool) {
   std::abort();
 }
 

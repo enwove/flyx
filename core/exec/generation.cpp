@@ -13,7 +13,6 @@
 namespace flyx {
 
 namespace {
-constexpr int kAnchorTokens = 10 * 1024;
 
 int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
@@ -32,8 +31,31 @@ Generation::~Generation() {
   e_->end_prefill_loan(*s_, request_started_);
   if (request_started_) api_->request_boundary(s_->seq(), 0);
   e_->settle_loan_return();  // a loan's return the backend refused while this request was open
+  shadow_end();
   e_->generation_ended();
   s_->set_in_use(false);
+}
+
+void Generation::shadow_begin(int reused) {
+  PlanShadow* sh = e_->plan_shadow();
+  if (!sh || req_.prefill_only) return;
+  shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0);
+  shadowed_ = shadow_.ok;
+  // A live plan only while this request has the model to itself (no other generation's rounds in flight).
+  if (e_->generations() == 1) sh->apply_live(api_, e_->bmodel(), &shadow_);
+  shadow_epoch_ = e_->generation_epoch();
+}
+
+// After the backend's request boundary (the mapped path counts the request's routes there): the record, unless
+// another request shared the device meanwhile (the counters would mix them).
+void Generation::shadow_end() {
+  PlanShadow* sh = e_->plan_shadow();
+  if (!sh || !shadowed_ || failed_ || e_->generation_epoch() != shadow_epoch_) return;
+  shadowed_ = false;
+  const flyx_usage& u = result_.usage;
+  if (finish_ == FLYX_FINISH_CANCEL || u.new_tokens <= 0) return;
+  sh->end(api_, e_->bmodel(), shadow_, u.reused_tokens, u.prompt_tokens - u.reused_tokens, shadow_passes_,
+          u.prefill_ms, u.rounds, emitted_, u.rounds + u.drafted, u.decode_ms);
 }
 
 bool Generation::device_ready() const {
@@ -238,6 +260,7 @@ bool Generation::start() {
     if (replay_ok) {
       result_.usage.prompt_tokens = n_;
       result_.usage.reused_tokens = n_;
+      shadow_begin(n_);
       if (req_.on_prefill) req_.on_prefill(n_, n_);
       end_keep_ = keep_ == n_;
       replayed_first_ = true;
@@ -252,6 +275,7 @@ bool Generation::start() {
   }
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
+  shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
@@ -395,6 +419,7 @@ bool Generation::prefill() {
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal) {
+    ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
@@ -447,6 +472,7 @@ bool Generation::prefill() {
         in.snap_rope_delta = snap_delta;
       }
     }
+    ++shadow_passes_;
     if (api_->prefill_ex(e_->active_prefill_plan(*s_), s_->seq(), &in, sample ? &g_ : nullptr) != 0)
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }

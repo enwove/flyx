@@ -406,6 +406,7 @@ void test_inkling2_rel_prep_kv_sc();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
+void test_moe_prompt_fast();
 void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
 

@@ -975,6 +975,21 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
   freeze(kept, now, resident ? kExact : "the load's estimate (the advice did not hold its placement)");
 }
 
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, flyx_seq_layout* layout, flyx_seq_size* size) {
+  const flyx_seq_layout& l = budget.layout;
+  KvTiers t = tiers;
+  t.method = l.method;
+  t.method_arg = l.method_arg;
+  std::string why;
+  flyx_seq_layout placed{};
+  flyx_seq_size s{};
+  if (!tiered(api, bm, l.max_ctx, t, room, &placed, &s, &why) || s.host > budget.host_budget) return false;
+  *layout = placed;
+  *size = s;
+  return true;
+}
+
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,
                         const ResourceLedger& ledger, Budget* budget, bool preserve_placement) {
   budget->declined_pair_host_rows = 0;

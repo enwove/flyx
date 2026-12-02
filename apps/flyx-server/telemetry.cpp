@@ -17,7 +17,9 @@
 // without a GPU), process (CPU seconds, resident bytes, its RAM in all), system (RAM, CPUs),
 // totals, recent (finished requests, newest first, each with the plan it ran on), load (the model being fetched or
 // loaded, state none | fetching | loading | ready | failed, progress, error; model is null while none is served),
-// plan (per-request plans: dynamic, why off, epoch, recent changes; null without a model).
+// plan (per-request plans: dynamic, why off, epoch, recent changes; null without a model), plan_chooser (the
+// per-request plan chooser's shadow record of the last request that ran alone: the plan that ran, its measurements,
+// every candidate's forecast, the path per owner and the epoch; null without one).
 #include <algorithm>
 
 #include "apps/common/chat_options.h"
@@ -193,6 +195,43 @@ ojson snapshot_json(const Server& s, int recent) {
               {"clock_limits", clock_limit_names(d.clock_limits)},
               {"process_host", d.process_host ? ojson(d.process_host) : ojson(nullptr)}};
   }
+  if (d.bus_bill.present && device.is_object()) {
+    const auto& bill = d.bus_bill;
+    auto interval = [&](const flyx_bus_interval& v, uint64_t divisor) {
+      auto bytes = [&](uint64_t n) -> ojson {
+        if (!divisor || !bill.counters_valid) return nullptr;
+        return double(n) / double(divisor);
+      };
+      return ojson{{"rx_bytes", bytes(v.rx_bytes)}, {"tx_bytes", bytes(v.tx_bytes)},
+                   {"seconds", divisor ? ojson(v.seconds / double(divisor)) : ojson(nullptr)}};
+    };
+    constexpr const char* names[] = {"cold_experts", "hosted_copies", "exact_host_rows", "staging", "maintenance", "other"};
+    ojson per_round = ojson::object(), estimated = ojson::object();
+    for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
+      if (i == FLYX_BUS_MAINTENANCE) continue;
+      auto v = interval(bill.classes[i], bill.samples);
+      v["observed_visits"] = bill.observed_visits[i];
+      v["represented_visits"] = bill.represented_visits[i];
+      v["observed"] = interval(bill.observed[i], 1);
+      per_round[names[i]] = std::move(v);
+      estimated[names[i]] = {{"rx_bytes", known(bill.estimated_rx_per_round[i])},
+                             {"tx_bytes", known(bill.estimated_tx_per_round[i])}};
+    }
+    constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped", "cpu"};
+    device["bus_bill"] = {{"rounds", bill.rounds}, {"committed_tokens", bill.tokens}, {"sampled_rounds", bill.samples},
+      {"decode", interval(bill.decode, 1)}, {"reference_rounds", bill.reference_rounds}, {"reference", interval(bill.reference, 1)}, {"per_sampled_round", per_round}, {"estimated_bytes_per_round", estimated},
+      {"hosted_scan_payload_bytes", bill.hosted_scan_payload_bytes}, {"exact_scan_payload_bytes", bill.exact_scan_payload_bytes},
+      {"copy_transitions", interval(bill.copy_transitions, 1)},
+      {"copy_transitions_per_round", interval(bill.copy_transitions, bill.rounds)},
+      {"reference_transitions", interval(bill.reference_transitions, 1)},
+      {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)},
+      {"maintenance_per_round", interval(bill.classes[FLYX_BUS_MAINTENANCE], bill.rounds)},
+      {"overlapping_requests", bool(bill.shared_device)},
+      {"hosted_copy_count", bill.hosted_copies}, {"max_scanned_prefix", bill.scanned_prefix},
+      {"cpu_ms_per_token", bill.tokens && bill.process_cpu_seconds >= 0 ?
+         ojson(1000 * bill.process_cpu_seconds / bill.tokens) : ojson(nullptr)},
+      {"owner_paths", ojson::array({paths[std::min(bill.path, 3u)]})}, {"hybrid", bill.path == 2}, {"epoch", bill.epoch}};
+  }
   const os::ProcessUsage pu = os::process_usage();
   const os::SystemMemory sm = os::system_memory();
   ojson records = ojson::array();
@@ -226,6 +265,7 @@ ojson snapshot_json(const Server& s, int recent) {
     j["plan"] = {{"epoch", r.plan_epoch},
                  {"experts", known(r.plan_experts)},
                  {"device_positions", known(r.plan_device_positions)},
+                 {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
                  {"note", r.plan_note.empty() ? ojson(nullptr) : ojson(r.plan_note)}};
     records.push_back(std::move(j));
@@ -262,6 +302,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"host_mapped", t.host_mapped},
                       {"sessions", sessions}}},
           {"device", device},
+          {"plan_chooser", t.plan_json.empty() ? ojson(nullptr) : ojson::parse(t.plan_json, nullptr, false)},
           {"process", {{"cpu_s", pu.cpu_seconds}, {"rss", pu.rss_bytes},
                        {"ram", process_ram(pu.rss_bytes, t.host_mapped, device_ok ? d.process_host : 0)}}},
           {"system", {{"ram_total", sm.total}, {"ram_available", sm.available}, {"cpus", os::cpu_count()},
