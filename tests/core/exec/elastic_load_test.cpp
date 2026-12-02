@@ -6564,6 +6564,99 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
+void test_offload_policy_m1(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_two =
+      (std::filesystem::temp_directory_path() / ("elastic_load_m1_two-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_two, &werr),
+          "m1 write packed_two: " + werr);
+  }
+  const std::string m1_dir =
+      (std::filesystem::temp_directory_path() / ("elastic_load_m1-" + std::to_string(os::process_id()))).string();
+  const char* prev_dir_env = std::getenv(env::kStrataProfileDir);
+  const std::string prev_dir = prev_dir_env ? prev_dir_env : "";
+  auto set_strata_dir = [](const std::string& v) {
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, v.c_str());
+#else
+    if (v.empty()) unsetenv(env::kStrataProfileDir);
+    else setenv(env::kStrataProfileDir, v.c_str(), 1);
+#endif
+  };
+  auto run_case = [&](bool lookup, bool lookup_given, bool want_lookup, const char* label) {
+    std::error_code ec;
+    std::filesystem::remove_all(m1_dir, ec);
+    std::filesystem::create_directories(m1_dir, ec);
+    set_strata_dir(m1_dir);
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 384ull << 20;
+    g_dflash_savings = 0;
+    g_mtp_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e12;
+    g_strata = true;
+    g_measured = 1536;
+    g_kv_row_bytes = g_seq_per_ctx_bytes = 512ull << 10;  // 4096 ctx = 2048 MiB -> auto_from < 4096
+    g_copy_bytes = 64ull << 10;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  (768ull << 20) + 256 * g_ws_per_row + (64ull << 20);
+    // dflash2 is slow -> advance() switches to mtp (fast); lookup is fast so default lookup stays enabled on mtp.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk == 0 && w == 0) return 2000;
+      if (dk == FLYX_BLOCK_DFLASH2) return 25000;
+      return 300;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 0;
+    eo.kv_method = "auto";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = lookup;
+    eo.lookup_given = lookup_given;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=on,cost_switch=on";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_two, eo, &err);
+    const bool has_lookup = !e.lookup_widths().empty();
+    const bool has_lk_adj = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
+                                        [](const LoadAdjustment& a) { return a.kind == "lookup"; });
+    check(loaded && std::string_view(e.drafter()) == "mtp" && has_lookup == want_lookup && !has_lk_adj,
+          std::string("m1 ") + label + " preserved across cold cost_switch + advance() (drafter=" +
+              std::string(e.drafter()) + ", has_lookup=" + std::to_string(has_lookup) +
+              ", lk_adj=" + std::to_string(has_lk_adj) + "): " + err);
+  };
+  run_case(/*lookup=*/true, /*lookup_given=*/true, /*want_lookup=*/true, "explicit --lookup");
+  run_case(/*lookup=*/false, /*lookup_given=*/true, /*want_lookup=*/false, "explicit --no-lookup");
+  run_case(/*lookup=*/true, /*lookup_given=*/false, /*want_lookup=*/true, "default lookup");
+  set_strata_dir(prev_dir);
+  std::error_code ec;
+  std::filesystem::remove_all(m1_dir, ec);
+  std::filesystem::remove(packed_two, ec);
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
   auto list_pc_files = [](const std::string& d) {
     std::vector<std::filesystem::path> out;
@@ -10401,6 +10494,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_offload_drafter_policy(model, &delegated);
     test_offload_policy_reopen_invariants(model, &delegated);
     test_offload_policy_reclaim_h2(model);
+    test_offload_policy_m1(model);
     test_pr129_review_fixes(model, delegated);
   }
 

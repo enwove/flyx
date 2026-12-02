@@ -3614,6 +3614,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // for plain decoding, prompt lookup and a drafter, so the same tokens (AGENTS.md rule 4).  The load's own split and
   // passes are its own fit's, at that switch.
   bool cost_lookup = false;  // the caller's prompt lookup, off while the target fits alone
+  const bool req_lookup = opt_.lookup;
+  const int req_lookup_max_width = lookup_max_width_;
   // The record's key: the target's file, the device, the context asked, the K/V's options, the backend's options and
   // the target's own estimate's switch (the free memory the load starts from, as the estimate reads it).
   if (cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts && opt_.prefill_chunk <= 0 &&
@@ -3729,8 +3731,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool lookup = true;
     int lookup_max_width = -1;
   };
-  const bool req_lookup = opt_.lookup;
-  const int req_lookup_max_width = lookup_max_width_;
   std::vector<Drafted> drafted;  // the loads made so far, one per drafter of the list
   size_t next_drafter = 0;
   bool settled = !recommended || !opt_.elastic_load;  // the drafter is the load's: no other is tried
