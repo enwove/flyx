@@ -1585,6 +1585,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int ple_placement = opt_.ple_placement;
   int auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
   int resident_experts = opt_.gpu_experts, resident_layers = opt_.gpu_layers;
+  int fit_dense_layers = 0;  // the target's layers the fit could stream (its estimate's dense_layers), once it ran
   for (auto [key, flag, cap] : {std::tuple{"gpu_experts", "--gpu-experts", &resident_experts},
                                 std::tuple{"gpu_layers", "--gpu-layers", &resident_layers}}) {
     const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
@@ -2356,6 +2357,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const uint64_t room = free - std::min(free, device_reserve(total));
     using Caps = plan::ResidencyFitter::Caps;
     const Caps limits{fit_experts ? current.experts_per_layer : 0, fit_layers ? current.dense_layers : 0};
+    fit_dense_layers = current.dense_layers;
     const Caps before{resident_experts < 0 ? current.experts_per_layer : resident_experts,
                       resident_layers < 0 ? current.dense_layers : resident_layers};
     auto estimate_at = [&](const interfaces::Model& model, Caps trial, const flyx_load_estimate& from,
@@ -3585,12 +3587,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // The file's recommended drafters (the caller naming none), the longest context first: past the first, each in turn
   // while the GPU is what cut the context the load got short of the one asked (host memory, or --kv-gpu naming the
-  // GPU's part, would cut any drafter's alike); the load keeps the drafter of the longest, the earlier of equal ones
-  // (the faster: the list's order).  A drafter that cannot load at all is passed over; when none loads, none drafts
-  // (prompt lookup), as for a file recommending none.  A load without the elastic fit takes the first as named.
+  // GPU's part, would cut any drafter's alike), or while the fit streamed some of the target's layers from RAM to
+  // reach it; the load keeps the drafter of the longest, of equal ones the one with the most target layers on the GPU
+  // (every layer a token streams over the bus costs it more than the drafters' speeds differ: Qwen3.8-27B UD-IQ4_XS on
+  // a headless 16 GB card, DSpine at 115 tok/s with 57 of 64 layers on the GPU, MTP at 164 with all of them), then
+  // the earlier (the faster: the list's order).  A drafter that cannot load at all is passed over; when none loads,
+  // none drafts (prompt lookup), as for a file recommending none.  A load without the elastic fit takes the first as
+  // named.
   struct Drafted {
     std::string drafter;
     int ctx = 0;
+    int layers = INT_MAX;  // the target layers on the GPU where the fit streamed the rest (INT_MAX: all of them)
     interfaces::DraftWeightsMode dw = interfaces::DraftWeightsMode::kAuto;
     std::vector<LoadAdjustment> adjustments;
     interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
@@ -3633,7 +3640,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     settled = true;  // the load to make is the last
     const Drafted* longest = nullptr;
     for (const Drafted& d : drafted)
-      if (!longest || d.ctx > longest->ctx) longest = &d;
+      if (!longest || d.ctx > longest->ctx || (d.ctx == longest->ctx && d.layers > longest->layers)) longest = &d;
     if (!longest) {
       if (!draft_with("none", req_dw, kept)) return false;
       drafter_named = false;  // none, chosen by the load: it may shorten prefill passes as for any file
@@ -4725,16 +4732,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (advance()) continue;
     }
     if (ok && !settled) {
-      int longest = 0;
-      for (const Drafted& d : drafted) longest = std::max(longest, d.ctx);
-      const bool longer = opt_.max_ctx > longest;
+      // Streamed: the fit, not the caller (--gpu-layers), left some of the target's layers in RAM.
+      const int layers =
+          caps_layers < 0 && resident_layers >= 0 && resident_layers < fit_dense_layers ? resident_layers : INT_MAX;
+      bool best = true;  // past every drafter loaded before: a longer context, or as long with more layers on the GPU
+      for (const Drafted& d : drafted)
+        best = best && (opt_.max_ctx > d.ctx || (opt_.max_ctx == d.ctx && layers > d.layers));
       drafted.push_back(
-          {opt_.drafter, opt_.max_ctx, cur_dw, load_adjustments_, vdev, opt_.vision_device, ple_placement});
+          {opt_.drafter, opt_.max_ctx, layers, cur_dw, load_adjustments_, vdev, opt_.vision_device, ple_placement});
       // --kv-gpu caps the GPU's part only where the K/V past it went to host memory (else all of it is there).
       const bool gpu_cut = opt_.max_ctx < asked_ctx && budget_.ctx_limit == plan::CtxLimit::kGpu &&
                            (opt_.kv_gpu < 0 || budget_.layout.device_positions >= opt_.max_ctx);
-      const bool last = !gpu_cut || next_drafter == later_drafters.size();
-      if (!(last && longer)) {
+      const bool last = !(gpu_cut || layers != INT_MAX) || next_drafter == later_drafters.size();
+      if (!(last && best)) {
         tear_down();
         advance();  // a later drafter, or back to the longest: this one at least
         continue;
@@ -4742,13 +4752,26 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       settled = true;
     }
     if (ok && a_list && opt_.drafter != first_drafter && opt_.drafter != "none") {
+      // "dflash2 91136", or "dspine 262144 (57 layers on the GPU)" where the fit streamed the rest.
+      const auto on_gpu = [](int layers) {
+        if (layers == INT_MAX) return std::string();
+        return " (" + std::to_string(layers) + (layers == 1 ? " layer" : " layers") + " on the GPU)";
+      };
       std::string others;
+      int layers = INT_MAX;
+      bool by_layers = false;  // another got as long a context: the layers on the GPU chose
       for (const Drafted& d : drafted)
-        if (d.drafter != opt_.drafter)
-          others += (others.empty() ? "" : ", ") + d.drafter + " " + std::to_string(d.ctx);
+        if (d.drafter != opt_.drafter) {
+          others += (others.empty() ? "" : ", ") + d.drafter + " " + std::to_string(d.ctx) + on_gpu(d.layers);
+          by_layers = by_layers || d.ctx == opt_.max_ctx;
+        } else {
+          layers = d.layers;
+        }
       upsert_adj("drafter", first_drafter, opt_.drafter,
-                 "Drafter " + opt_.drafter + " for the longest context (" + std::to_string(opt_.max_ctx) +
-                     " tokens; " + (others.empty() ? first_drafter + " does not load" : others) +
+                 "Drafter " + opt_.drafter + " for the longest context" +
+                     (by_layers ? " with the most target layers on the GPU" : "") + " (" +
+                     std::to_string(opt_.max_ctx) + " tokens" + on_gpu(layers) + "; " +
+                     (others.empty() ? first_drafter + " does not load" : others) +
                      "): the model file's recommended drafters, in order");
     }
     if (ok) {

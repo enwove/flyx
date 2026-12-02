@@ -7283,6 +7283,54 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(passed.drafter == "mtp" && passed.ctx == 8192,
           "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
     std::filesystem::remove(unopened);
+    // Both getting the context asked (--ctx max, the K/V on the GPU), MTP, the first, only by streaming target layers
+    // from RAM (8 layers of 8 MiB): DFlash2, which keeps more of them on the GPU, though later in the list.
+    const std::string mtp_first = packed + ".mtp.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"mtp", "dflash2"}}}}}, mtp_first, &err),
+          "a packed file recommending MTP, then DFlash2: " + err);
+    const auto streamed = [&](uint64_t room) {
+      reset_hooks();
+      g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 192ull << 20;
+      g_expert_bytes = 8ull << 20;
+      g_mtp_bytes = 48ull << 20;
+      g_dflash_bytes = g_dflash_savings = 0;
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 32ull << 10;  // 4096 positions: 128 MiB
+      g_total_vram = 16ull << 30;
+      g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = eo.ctx_max = true;
+      eo.kv_ram = int64_t(1ull << 30);
+      Loaded r;
+      Engine e;
+      std::string why;
+      if (!e.load(mtp_first, eo, &why)) {
+        check(false, "the recommending file loads with layers streamed: " + why);
+        return r;
+      }
+      r = {e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), {}};
+      return r;
+    };
+    const auto adjusted = [](const Loaded& l, const std::string& kind) {
+      std::string all;
+      for (const LoadAdjustment& a : l.adjustments)
+        if (a.kind == kind) all += a.to + ": " + a.detail + "; ";
+      return all;
+    };
+    for (const auto& [room, dflash_streams] : {std::pair{420ull << 20, false}, std::pair{380ull << 20, true}}) {
+      const Loaded l = streamed(room);
+      const std::string why = adjusted(l, "drafter");
+      check(l.drafter == "dflash2" && l.ctx == 4096 && l.opens == 2 &&
+                why.find("with the most target layers on the GPU") != std::string::npos &&
+                why.find("mtp 4096 (") != std::string::npos && adjusted(l, "gpu_layers").empty() != dflash_streams,
+            std::string("MTP streaming layers for the context, DFlash2 ") +
+                (dflash_streams ? "fewer" : "none") + ": DFlash2, reported (" + l.drafter + ", " +
+                std::to_string(l.ctx) + ", " + std::to_string(l.opens) + " opens): " + why);
+    }
+    std::filesystem::remove(mtp_first);
     std::filesystem::remove(packed);
   }
 
