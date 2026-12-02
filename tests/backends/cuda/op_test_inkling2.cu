@@ -365,7 +365,7 @@ void test_inkling2_loop_ctrl() {
     fo.loop_ctrl_up_fuse = true;
     Launch LF = TL;
     LF.opt = &fo;
-    if (!loop_ctrl_up_apply_takes(dg2, rank, R2, H, LF)) {
+    if (!loop_ctrl_up_apply_takes(dg2, dws, dc2, dm2, dgot, rank, R2, H, LF)) {
       std::printf("  FAIL loop_ctrl_up_apply does not take a 150-row pass\n");
       ++g_fail;
     }

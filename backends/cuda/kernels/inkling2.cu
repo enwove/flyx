@@ -3409,11 +3409,14 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
                                                norm_eps, H, y, ldy, abuf);
 }
 
-bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L) {
+bool loop_ctrl_up_apply_takes(const float* gate, const bf16* W, const float* cur, const float* msg, const float* out,
+                              int rank, int rows, int H, const Launch& L) {
   // where gemm takes k_gemm_tc for the up projection (gemm.cu: more than 16 rows, not a round's or a draft's, no
   // row_gemms, tc_fits), the stacked weight's halves 64-column tiles
   return opts(L).loop_ctrl_up_fuse && rows > 16 && !L.round_rows && !L.draft && !opts(L).row_gemms &&
-         rank % 32 == 0 && rank <= kLcMaxRank && H % kLcCols == 0 && (reinterpret_cast<uintptr_t>(gate) % 8) == 0;
+         rank % 32 == 0 && rank <= kLcMaxRank && H % kLcCols == 0 && (reinterpret_cast<uintptr_t>(gate) % 8) == 0 &&
+         (reinterpret_cast<uintptr_t>(W) % 16) == 0 && (reinterpret_cast<uintptr_t>(cur) % 8) == 0 &&
+         (reinterpret_cast<uintptr_t>(msg) % 8) == 0 && (reinterpret_cast<uintptr_t>(out) % 8) == 0;
 }
 
 void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,

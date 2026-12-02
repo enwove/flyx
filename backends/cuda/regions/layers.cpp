@@ -1394,16 +1394,16 @@ void apply_loop_ctrl_gf(const float* cur, const float* msg, int rows, int H, int
 }
 
 // Option loop_ctrl_up_fuse: the stacked bf16 up projection and the apply in one kernel (loop_ctrl_up_apply_takes).
-bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, int rows, int H, int rank, bool fused,
-                   const Launch& L) {
+bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cur, const float* msg, const float* out,
+                   int rows, int H, int rank, bool fused, const Launch& L) {
   const Lin& u = w.gain_forget;
   return fused && w.stacked && u.w && !u.q && !u.packed() && !u.round.f32 && !u.round.b16 &&
-         loop_ctrl_up_apply_takes(ctrl_gate, rank, rows, H, L);
+         loop_ctrl_up_apply_takes(ctrl_gate, u.w, cur, msg, out, rank, rows, H, L);
 }
 
 void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                      float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
-  if (loop_up_fused(w, ctrl_gate, rows, H, rank, fused, L)) {
+  if (loop_up_fused(w, ctrl_gate, cur, msg, out, rows, H, rank, fused, L)) {
     apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, fused, L);
     loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, out, L.st);
     return;
@@ -1416,7 +1416,7 @@ void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int ra
 void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr) {
-  if (loop_up_fused(w, ctrl_gate, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
+  if (loop_up_fused(w, ctrl_gate, cur, msg, ctrl_gf, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
     apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
     loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
     loop_ctrl_norm_rows(ctrl_gf, n.w, n.offset, n.eps, rows, H, y, ldy, L.st, abuf);

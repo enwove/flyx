@@ -1941,7 +1941,8 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
                           float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
 // takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
-bool loop_ctrl_up_apply_takes(const float* gate, int rank, int rows, int H, const Launch& L);
+bool loop_ctrl_up_apply_takes(const float* gate, const bf16* W, const float* cur, const float* msg, const float* out,
+                              int rank, int rows, int H, const Launch& L);
 // The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one
 // kernel: out [rows][H] (may alias cur), the bits of gemm + loop_ctrl_apply.
 void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
