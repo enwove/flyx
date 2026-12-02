@@ -1693,6 +1693,11 @@ bool Engine::time_loan_passes() {
       seq = nullptr;
     }
     if (!seq) stopped = why("no sequence for the load's pass");
+    // The sequence's own pass cap (seq_limits: a pageable or host-stored K/V layer's ring), as a loan's width is.
+    if (flyx_seq_limits lim{INT32_MAX, INT32_MAX}; seq && api_->seq_limits) {
+      if (api_->seq_limits(seq, &lim) != 0) lim.max_rows = base;
+      widest = std::min(widest, int(lim.max_rows));
+    }
     api_->memory(bm_, &after_seq);
     const uint64_t seq_bytes = before_seq.free > after_seq.free ? before_seq.free - after_seq.free : 0;
     const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
