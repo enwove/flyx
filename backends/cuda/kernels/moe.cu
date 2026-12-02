@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(512)
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
   } else {
     const float raw = valid ? lr[tid] : -INFINITY;
-    float wmx = raw;
+    float wmx = fmaxf(-INFINITY, raw);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) wmx = fmaxf(wmx, __shfl_xor_sync(0xffffffffu, wmx, o));
     if (lane == 0) s_mx[warp] = wmx;
@@ -167,10 +167,25 @@ __global__ void __launch_bounds__(512)
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     const float ex = valid ? expf(raw - mx) : 0.f;
-    const float wz = warp_tree_sum(ex);
-    if (lane == 0) s_z[warp] = wz;
+    // Match k_moe_route's exact 128-thread strided accumulation and 4-warp block_sum order so softmax gating
+    // is bit-for-bit identical to k_moe_route across all E <= 512.
+    s_p[warp][lane] = ex;
     __syncthreads();
-    const float z = warp_tree_sum(lane < nw ? s_z[lane] : 0.f);
+    if (tid < kRouteThreads) {
+      float zt = 0.f;
+      for (int e = tid; e < E; e += kRouteThreads) zt += s_p[e >> 5][e & 31];
+      zt = warp_sum(zt);
+      if (lane == 0) s_z[warp] = zt;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      const int active_w = nw < 4 ? nw : 4;
+      float t = lane < active_w ? s_z[lane] : 0.f;
+      t = warp_sum(t);
+      if (lane == 0) s_z[0] = t;
+    }
+    __syncthreads();
+    const float z = s_z[0];
     p = valid ? (ex * (1.f / z)) : 0.f;
     const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
@@ -1645,11 +1660,12 @@ void l2_warm(const L2Ranges& r, cudaStream_t st) {
 }
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
-               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L) {
+               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
+               bool force_generic) {
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
-  if (n_experts <= 512) {
+  if (!force_generic && n_experts <= 512) {
     const int threads = ceil_div(n_experts, 32) * 32;
     launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
                      int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);

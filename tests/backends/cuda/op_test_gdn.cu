@@ -638,18 +638,41 @@ void test_hc() {
           if (r_rows > 1) {
             auto* d_act_r1 = dev<float>(size_t(rank));
             auto* d_inj_r1 = dev<float>(size_t(streams));
+            auto* d_act_sq_r1 = dev<float>(size_t(rank));
+            auto* d_inj_sq_r1 = dev<float>(size_t(streams));
+            auto* d_act_bf_r1 = dev<float>(size_t(rank));
             auto* d_inj_bf_r1 = dev<float>(size_t(streams));
-            blocks_stage(d_srms, wide, wide, 1, L, true);
-            hc_down_silu_q8(stacked_q8, nullptr, nullptr, nullptr, d_act_r1, d_inj_r1, 1, streams, hidden, rank, L);
-            hc_down_silu_q8(down_only_q8, nullptr, d_inj_bf16, d_srms, d_act_r1, d_inj_bf_r1, 1, streams, hidden, rank,
-                            L);
-            check_flag(same_f32_bits(d_act_r1, d_act_st, size_t(rank)) &&
-                           same_f32_bits(d_inj_r1, d_inj_st, size_t(streams)) &&
-                           same_f32_bits(d_inj_bf_r1, d_inj_bf, size_t(streams)),
-                       tag + " hc_down_silu_q8 Gate 4 R=1 == R=" + std::to_string(r_rows) + " bit-exact");
+            auto* d_act_col_r1 = dev<float>(size_t(rank));
+            bool all_rows_exact = true;
+            for (int r = 0; r < r_rows; ++r) {
+              const float* row_srms = d_srms + size_t(r) * wide;
+              blocks_stage(row_srms, wide, wide, 1, L, true);
+              hc_down_silu_q8(stacked_q8, nullptr, nullptr, nullptr, d_act_r1, d_inj_r1, 1, streams, hidden, rank, L);
+              hc_down_silu_q8(down_only_q8, &inj_only_q8, nullptr, nullptr, d_act_sq_r1, d_inj_sq_r1, 1, streams,
+                              hidden, rank, L);
+              hc_down_silu_q8(down_only_q8, nullptr, d_inj_bf16, row_srms, d_act_bf_r1, d_inj_bf_r1, 1, streams,
+                              hidden, rank, L);
+              hc_down_silu_q8(down_only_q8, nullptr, nullptr, nullptr, d_act_col_r1, nullptr, 1, streams, hidden, rank,
+                              L);
+              all_rows_exact =
+                  all_rows_exact &&
+                  same_f32_bits(d_act_r1, d_act_st + size_t(r) * rank, size_t(rank)) &&
+                  same_f32_bits(d_inj_r1, d_inj_st + size_t(r) * streams, size_t(streams)) &&
+                  same_f32_bits(d_act_sq_r1, d_act_sq + size_t(r) * rank, size_t(rank)) &&
+                  same_f32_bits(d_inj_sq_r1, d_inj_sq + size_t(r) * streams, size_t(streams)) &&
+                  same_f32_bits(d_act_bf_r1, d_act_bf + size_t(r) * rank, size_t(rank)) &&
+                  same_f32_bits(d_inj_bf_r1, d_inj_bf + size_t(r) * streams, size_t(streams)) &&
+                  same_f32_bits(d_act_col_r1, d_act_col + size_t(r) * rank, size_t(rank));
+            }
+            check_flag(all_rows_exact,
+                       tag + " hc_down_silu_q8 Gate 4 every row == R=1 bit-exact (R=" + std::to_string(r_rows) + ")");
             CK(cudaFree(d_act_r1));
             CK(cudaFree(d_inj_r1));
+            CK(cudaFree(d_act_sq_r1));
+            CK(cudaFree(d_inj_sq_r1));
+            CK(cudaFree(d_act_bf_r1));
             CK(cudaFree(d_inj_bf_r1));
+            CK(cudaFree(d_act_col_r1));
           }
 
           CK(cudaFree(d_di_bf16));
@@ -832,15 +855,52 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     };
 
-    // Tiny (H=32, C=4, rank=32, R=3) + real Flash-Next (H=2560, C=4, rank=320, R=1 & R=4)
-    // + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + multi-pass streams (C=8) + H > 5120 tail (H=5632).
+    // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
+    // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + multi-pass streams
+    // (C=8) + H > 5120 tail (H=5632).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
+    run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
+    run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
     run_hc_shape(1, 4, 2560, 320, true, "hc flash-next(R=1,H=2560)");
     run_hc_shape(4, 4, 2560, 320, true, "hc flash-next(R=4,H=2560)");
     run_hc_shape(1, 4, 2048, 512, true, "hc qwen4(R=1,H=2048)");
     run_hc_shape(4, 4, 2048, 512, true, "hc qwen4(R=4,H=2048)");
     run_hc_shape(2, 8, 64, 96, true, "hc streams8(R=2,C=8,H=64)");
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
+
+    // hc_scatter_rmsnorm R=16 (spread) vs R=17 (non-spread) boundary bit-identity.
+    {
+      const int ws = 4, wh = 256, wwide = ws * wh, wmax_r = 17;
+      seed("hc_scatter_spread_boundary", ws, wh);
+      const size_t wsc_bytes = scratch_bytes(wmax_r, wwide, true);
+      auto* wsc_mem = dev<unsigned char>(wsc_bytes);
+      Scratch wsc = scratch_in(wsc_mem, wsc_bytes, wmax_r, wwide, true);
+      Launch WL = TL;
+      WL.scratch = &wsc;
+
+      Vec w_rmsw = randv(wwide, 0.5), w_in = randv(size_t(wmax_r) * wwide);
+      auto* d_wrmsw = up(w_rmsw);
+      auto* d_win = up(w_in);
+      auto* d_wnorm16 = dev<float>(size_t(16) * wwide);
+      auto* d_wnorm17 = dev<float>(size_t(17) * wwide);
+
+      // R=16 (k_hc_rmsnorm_spread) vs R=17 (k_hc_scatter_rmsnorm) with x_scat == nullptr: bit-identical rows 0..15.
+      hc_scatter_rmsnorm(nullptr, nullptr, d_win, nullptr, d_wrmsw, 1.f, 1e-6f, d_wnorm16, 16, ws, wh, WL, true, true);
+      std::vector<float> sc16(size_t(16) * (wwide / 32));
+      CK(cudaMemcpy(sc16.data(), wsc.q8_scale, sc16.size() * 4, cudaMemcpyDeviceToHost));
+      hc_scatter_rmsnorm(nullptr, nullptr, d_win, nullptr, d_wrmsw, 1.f, 1e-6f, d_wnorm17, 17, ws, wh, WL, true, true);
+      std::vector<float> sc17(size_t(16) * (wwide / 32));
+      CK(cudaMemcpy(sc17.data(), wsc.q8_scale, sc17.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(same_f32_bits(d_wnorm16, d_wnorm17, size_t(16) * wwide) &&
+                     std::memcmp(sc16.data(), sc17.data(), sc16.size() * 4) == 0,
+                 "hc_scatter_rmsnorm R=16 spread == R=17 non-spread bit-exact");
+
+      CK(cudaFree(d_wrmsw));
+      CK(cudaFree(d_win));
+      CK(cudaFree(d_wnorm16));
+      CK(cudaFree(d_wnorm17));
+      CK(cudaFree(wsc_mem));
+    }
 
     // Non-multiple-of-32 hidden (H=48) without Q8 staging: ensures warp shuffles never diverge on tail lanes.
     {
@@ -898,6 +958,8 @@ void test_hc() {
       MoeScratch dummy_msc{};
       dummy_msc.q8_a = reinterpret_cast<int8_t*>(1);
       BlockMat dummy_bm{};
+      Launch no_sc = TL;
+      no_sc.scratch = nullptr;
       expect_throws([&] { hc_scatter_rmsnorm(nullptr, nullptr, nullptr, nullptr, nullptr, 0.f, 1e-6f, nullptr, 1, 4, 48, TL, true, true); },
                     "hc_scatter_rmsnorm rejects hidden%32!=0 for q8");
       expect_throws([&] { hc_up_mix(nullptr, nullptr, nullptr, nullptr, 1, 4, 48, 32, TL, true, true, nullptr, false); },
@@ -908,9 +970,11 @@ void test_hc() {
                     "hc_up_mix_q8 rejects rank%32!=0");
       expect_throws([&] { hc_up_mix_q8(nullptr, dummy_bm, nullptr, nullptr, 1, 4, 48, 32, TL, true, true, nullptr, false); },
                     "hc_up_mix_q8 rejects hidden%32!=0 for stage_q8");
+      expect_throws([&] { hc_down_silu_q8(dummy_bm, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 4, 32, 32, TL); },
+                    "hc_down_silu_q8 rejects rows <= 0");
       expect_throws([&] { hc_down_silu_q8(dummy_bm, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 4, 12, 32, TL); },
                     "hc_down_silu_q8 rejects W%32!=0");
-      expect_throws([&] { hc_down_silu_q8(dummy_bm, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 4, 32, 32, TL); },
+      expect_throws([&] { hc_down_silu_q8(dummy_bm, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 4, 32, 32, no_sc); },
                     "hc_down_silu_q8 rejects missing scratch");
       expect_throws([&] { hc_down_silu_q8(dummy_bm, nullptr, nullptr, nullptr, nullptr, nullptr, FLYX_MAX_ROWS + 1, 4, 32, 32, TL); },
                     "hc_down_silu_q8 rejects rows > FLYX_MAX_ROWS");
@@ -930,19 +994,21 @@ void test_hc() {
     expect("shared_expert_add in-place with base", down(d_inout, base_ref.size()), base_ref, 1e-6);
 
     // shared_expert_add: real Flash-Next (H=2560), multi-CTA disjoint spread (H=5632), odd scalar fallback (H=139),
-    // and Gate 4 R=1 == R=8 bit-exact.
+    // base == nullptr spread path, unaligned-pointer fallback with hidden % 4 == 0, and Gate 4 R=1 == R=8 bit-exact.
     for (const int sh_h : {2560, 5632, 139}) {
       const int sh_r = 8;
       seed("shared_expert_add_shapes", sh_r, sh_h);
       Vec sx = randv(size_t(sh_r) * sh_h), srot = randv(sh_h, 0.25), sexp = randv(size_t(sh_r) * sh_h),
           sbase = randv(size_t(sh_r) * sh_h);
-      Vec sref(size_t(sh_r) * sh_h);
+      Vec sref(size_t(sh_r) * sh_h), sref_nb(size_t(sh_r) * sh_h);
       for (int r = 0; r < sh_r; ++r) {
         double g = 0.0;
         for (int i = 0; i < sh_h; ++i) g += sx[size_t(r) * sh_h + i] * srot[i];
         const double sg = ops::sigmoid(g);
-        for (int i = 0; i < sh_h; ++i)
+        for (int i = 0; i < sh_h; ++i) {
           sref[size_t(r) * sh_h + i] = sbase[size_t(r) * sh_h + i] + sg * sexp[size_t(r) * sh_h + i];
+          sref_nb[size_t(r) * sh_h + i] = sx[size_t(r) * sh_h + i] + sg * sexp[size_t(r) * sh_h + i];
+        }
       }
       auto* d_sx = up(sx);
       auto* d_srot = up(srot);
@@ -958,6 +1024,22 @@ void test_hc() {
       expect(tag + " disjoint vs float64", down(d_disj, sref.size()), sref, 1e-5);
       check_flag(same_f32_bits(d_disj, d_inpl, size_t(sh_r) * sh_h), tag + " disjoint == in-place bit-exact");
       check_flag(same_f32_bits(d_r1, d_disj, size_t(sh_h)), tag + " Gate 4 R=1 == R=8 bit-exact");
+      if (sh_h == 2560) {
+        auto* d_nb_disj = up(sx);
+        auto* d_nb_inpl = up(sx);
+        auto* d_nb_r1 = up(Vec(sx.begin(), sx.begin() + sh_h));
+        shared_expert_add(d_nb_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
+        shared_expert_add(d_nb_inpl, d_nb_inpl, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
+        shared_expert_add(d_nb_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, nullptr, &TL);
+        expect(tag + " base==null spread vs float64", down(d_nb_disj, sref_nb.size()), sref_nb, 1e-5);
+        check_flag(same_f32_bits(d_nb_disj, d_nb_inpl, size_t(sh_r) * sh_h),
+                   tag + " base==null disjoint == in-place bit-exact");
+        check_flag(same_f32_bits(d_nb_r1, d_nb_disj, size_t(sh_h)),
+                   tag + " base==null Gate 4 R=1 == R=8 bit-exact");
+        CK(cudaFree(d_nb_disj));
+        CK(cudaFree(d_nb_inpl));
+        CK(cudaFree(d_nb_r1));
+      }
       CK(cudaFree(d_sx));
       CK(cudaFree(d_srot));
       CK(cudaFree(d_sexp));
@@ -965,6 +1047,45 @@ void test_hc() {
       CK(cudaFree(d_disj));
       CK(cudaFree(d_inpl));
       CK(cudaFree(d_r1));
+    }
+
+    // Unaligned-pointer fallback when hidden % 4 == 0: offset pointers by +1 float (4 bytes) so vec4 alignment fails
+    // and k_shared_add_scalar runs cleanly.
+    for (const int uh : {64, 2560}) {
+      const int ur = 4;
+      seed("shared_expert_add_unaligned", ur, uh);
+      Vec ux = randv(size_t(ur) * uh), urot = randv(uh, 0.25), uexp = randv(size_t(ur) * uh),
+          ubase = randv(size_t(ur) * uh);
+      Vec uref(size_t(ur) * uh);
+      for (int r = 0; r < ur; ++r) {
+        double g = 0.0;
+        for (int i = 0; i < uh; ++i) g += ux[size_t(r) * uh + i] * urot[i];
+        const double sg = ops::sigmoid(g);
+        for (int i = 0; i < uh; ++i)
+          uref[size_t(r) * uh + i] = ubase[size_t(r) * uh + i] + sg * uexp[size_t(r) * uh + i];
+      }
+      auto up_off1 = [](const Vec& v) {
+        Vec pad(v.size() + 1, 0.0);
+        std::copy(v.begin(), v.end(), pad.begin() + 1);
+        return up(pad);
+      };
+      auto* d_ux_raw = up_off1(ux);
+      auto* d_urot_raw = up_off1(urot);
+      auto* d_uexp_raw = up_off1(uexp);
+      auto* d_ubase_raw = up_off1(ubase);
+      auto* d_uout_raw = dev<float>(size_t(ur) * uh + 1);
+      auto* d_ur1_raw = dev<float>(size_t(uh) + 1);
+      shared_expert_add(d_uout_raw + 1, d_ux_raw + 1, d_urot_raw + 1, d_uexp_raw + 1, ur, uh, 0, d_ubase_raw + 1, &TL);
+      shared_expert_add(d_ur1_raw + 1, d_ux_raw + 1, d_urot_raw + 1, d_uexp_raw + 1, 1, uh, 0, d_ubase_raw + 1, &TL);
+      const std::string utag = "shared_expert_add unaligned(H=" + std::to_string(uh) + ")";
+      expect(utag + " vs float64", down(d_uout_raw + 1, uref.size()), uref, 1e-5);
+      check_flag(same_f32_bits(d_ur1_raw + 1, d_uout_raw + 1, size_t(uh)), utag + " Gate 4 R=1 == R=4 bit-exact");
+      CK(cudaFree(d_ux_raw));
+      CK(cudaFree(d_urot_raw));
+      CK(cudaFree(d_uexp_raw));
+      CK(cudaFree(d_ubase_raw));
+      CK(cudaFree(d_uout_raw));
+      CK(cudaFree(d_ur1_raw));
     }
   }
 }

@@ -8,6 +8,7 @@ namespace flyx::cuda {
 namespace {
 
 constexpr int kHcNormCache = 10;
+constexpr int kMaxGridY = 65535;
 
 // Exact block_sum order for 512-thread (16-warp) blocks (matches rows.cu block512_sum bit-for-bit).
 __device__ __forceinline__ float hc_block512_sum(float v) {
@@ -572,7 +573,7 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
   if (W % 32 != 0) throw std::runtime_error("hc_down_silu_q8: streams * hidden must be a multiple of 32");
   if (!L.scratch || !L.scratch->q8 || !L.scratch->q8_scale || !L.scratch->q8_sums ||
       size_t(rows) * size_t(W) > L.scratch->q8_round_cap)
-    throw std::runtime_error("hc_down_silu_q8: requires pre-staged Q8 round scratch");
+    throw std::runtime_error("hc_down_silu_q8: requires pre-staged round Q8 scratch");
   if (down_q8.dtype != FLYX_DT_GGML_Q8_0 || !down_q8.q8 || !down_q8.data || !down_q8.scales ||
       (reinterpret_cast<uintptr_t>(down_q8.data) & 15u) != 0 ||
       (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) != 0)
@@ -601,9 +602,9 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
   }
   const int total_n = inject_out ? (rank + streams) : rank;
   if (rows == 1) {
-    launch_dependent(k_hc_down_silu_q8<1>, dim3(total_n, 1), dim3(256), L, L.scratch->q8, L.scratch->q8_scale, hc_norm,
-                     down_q8.data, down_q8.scales, inj_data, inj_scales, inject_out ? inject_bf16 : nullptr, act,
-                     inject_out, rows, streams, W, rank);
+    launch_dependent(k_hc_down_silu_q8<1>, dim3(total_n, 1), dim3(256), L, L.scratch->q8, L.scratch->q8_scale,
+                     hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales, inject_out ? inject_bf16 : nullptr,
+                     act, inject_out, rows, streams, W, rank);
   } else {
     launch_dependent(k_hc_down_silu_q8<4>, dim3(total_n, ceil_div(rows, 4)), dim3(256), L, L.scratch->q8,
                      L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
@@ -664,18 +665,24 @@ void shared_expert_add(float* x, const float* input, const float* router, const 
   const bool vec4 = (hidden & 3) == 0 && ((px | pi | pr | pe | pb) & 15u) == 0;
   const size_t span = size_t(rows) * size_t(hidden) * sizeof(float);
   const bool disjoint = (px + span <= pi) || (pi + span <= px);
-  auto run = [&](auto kernel, dim3 grid) {
-    if (L) launch_dependent(kernel, grid, dim3(512), *L, x, input, router, expert, base, hidden);
-    else kernel<<<grid, 512, 0, st>>>(x, input, router, expert, base, hidden);
+  auto run = [&](auto kernel, dim3 grid, float* xr, const float* ir, const float* er, const float* br) {
+    if (L) launch_dependent(kernel, grid, dim3(512), *L, xr, ir, router, er, br, hidden);
+    else kernel<<<grid, 512, 0, st>>>(xr, ir, router, er, br, hidden);
   };
   if (vec4) {
     if (disjoint && hidden > 2048) {
-      run(k_shared_add_vec4<true>, dim3(ceil_div(hidden, 2048), rows));
+      const int gx = ceil_div(hidden, 2048);
+      for (int at = 0; at < rows;) {
+        const int count = std::min(rows - at, kMaxGridY);
+        const size_t off = size_t(at) * size_t(hidden);
+        run(k_shared_add_vec4<true>, dim3(gx, count), x + off, input + off, expert + off, base ? base + off : nullptr);
+        at += count;
+      }
     } else {
-      run(k_shared_add_vec4<false>, dim3(rows));
+      run(k_shared_add_vec4<false>, dim3(rows), x, input, expert, base);
     }
     return;
   }
-  run(k_shared_add_scalar, dim3(rows));
+  run(k_shared_add_scalar, dim3(rows), x, input, expert, base);
 }
 }  // namespace flyx::cuda

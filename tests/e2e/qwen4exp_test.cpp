@@ -1103,6 +1103,32 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
                   std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
       }
     }
+  if (backend == "cuda") {
+    // End-to-end Q8_0 hyper-connections dispatch (hc_quant=1 -> hc_down_silu_q8 + hc_up_mix_q8):
+    // fused matches unfused tightly and Gate 4 holds for MTP greedy and sampled decoding.
+    const auto q_fused = trace_of(moe + ".gguf", {}, backend, true, FLYX_PLE_GPU, prompt, "hc_quant=1");
+    const auto q_unfused = trace_of(moe + ".gguf", {}, backend, false, FLYX_PLE_GPU, prompt, "hc_quant=1");
+    double max_fu = 0.0;
+    for (size_t i = 0; i < q_fused.size(); ++i) {
+      require(std::isfinite(q_fused[i]) && std::isfinite(q_unfused[i]), "hc_quant=1 logits finite");
+      max_fu = std::max(max_fu, std::abs(double(q_fused[i]) - double(q_unfused[i])));
+    }
+    check(max_fu < 1e-2, "hc_quant=1 fused vs unfused max diff " + std::to_string(max_fu));
+    EngineOptions hopt = base_opts(backend, fused);
+    if (!hopt.backend_options.empty()) hopt.backend_options += ',';
+    hopt.backend_options += "hc_quant=1";
+    Engine hplain;
+    load_or_throw(hplain, moe + ".gguf", hopt, "qwen4 hc_quant=1 plain");
+    const auto h_greedy = fresh_generate(hplain, make_text_req(prompt, 12, false));
+    const auto h_sampled = fresh_generate(hplain, make_text_req(prompt, 12, true));
+    hopt.drafter = "mtp";
+    Engine hmtp;
+    load_or_throw(hmtp, moe + ".gguf", hopt, "qwen4 hc_quant=1 mtp");
+    check(fresh_generate(hmtp, make_text_req(prompt, 12, false)) == h_greedy,
+          "qwen4 hc_quant=1 MTP greedy == plain (Gate 4)");
+    check(fresh_generate(hmtp, make_text_req(prompt, 12, true)) == h_sampled,
+          "qwen4 hc_quant=1 MTP sampled == plain (Gate 4)");
+  }
 }
 
 // The Qwen4 sizes' networks (make_qwen4exp.py write_qwen4_family), each under a name a converter gives it, against

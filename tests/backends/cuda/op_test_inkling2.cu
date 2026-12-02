@@ -2105,19 +2105,40 @@ void test_inkling2_moe() {
     cudaFree(weights);
   }
 
-  // Exact tie-breaking across warps, multi-warp top_k > 32, E > 512 fallback, and Gate 4 row-count invariance.
+  // Exact tie-breaking across warps (including 31/32 and 63/64 boundaries), partial-warp E in {1, 17, 33, 60, 511},
+  // top_k == E, multi-warp top_k > 32, E > 512 fallback, direct bit-for-bit parity between k_moe_route_512 and
+  // k_moe_route for both sigmoid and softmax, and Gate 4 row-count invariance.
   {
     for (const Route& rt :
-         {Route{1, 128, 8, 1, 1.f}, Route{0, 512, 32, 1, 1.f}, Route{0, 512, 48, 1, 1.5f},
-          Route{1, 512, 10, 1, 2.f}, Route{0, 768, 10, 1, 1.f}}) {
+         {Route{1, 1, 1, 1, 1.f}, Route{0, 1, 1, 1, 1.f}, Route{1, 17, 17, 1, 1.f}, Route{0, 17, 8, 1, 1.f},
+          Route{1, 33, 33, 1, 1.5f}, Route{0, 33, 10, 1, 1.f}, Route{1, 60, 8, 1, 1.f}, Route{0, 60, 12, 0, 2.f},
+          Route{1, 128, 8, 1, 1.f}, Route{0, 511, 16, 1, 1.f}, Route{1, 511, 10, 1, 1.f}, Route{0, 512, 32, 1, 1.f},
+          Route{0, 512, 48, 1, 1.5f}, Route{1, 512, 10, 1, 2.f}, Route{0, 768, 10, 1, 1.f}}) {
       const int R = 8, E = rt.E, top_k = rt.top_k;
       seed("inkling2_moe_route_ext", rt.sig, R, E, top_k);
       Vec logits = randv(size_t(R) * E, 1.5);
-      // Inject exact ties spanning multiple 32-lane warps in row 0.
+      // Row 0: exact ties spanning multiple 32-lane warps.
       for (int e = 7; e < E; e += 32) logits[size_t(e)] = 3.25;
+      // Row 1: exact ties straddling warp boundaries 31/32 and 63/64.
+      if (E > 32) {
+        logits[size_t(E) + 31] = 3.5;
+        logits[size_t(E) + 32] = 3.5;
+      }
+      if (E > 64) {
+        logits[size_t(E) + 63] = 3.5;
+        logits[size_t(E) + 64] = 3.5;
+      }
       Vec bias = rt.sig ? randv(size_t(E), 0.2) : Vec{};
       if (rt.sig) {
         for (int e = 7; e < E; e += 32) bias[size_t(e)] = 0.125;
+        if (E > 32) {
+          bias[31] = 0.125;
+          bias[32] = 0.125;
+        }
+        if (E > 64) {
+          bias[63] = 0.125;
+          bias[64] = 0.125;
+        }
       }
       float* dl = up(logits);
       float* db = rt.sig ? up(bias) : nullptr;
@@ -2133,11 +2154,26 @@ void test_inkling2_moe() {
         ops::moe_route(&logits[size_t(r) * E], rt.sig ? bias.data() : nullptr, E, top_k, rt.sig != 0, rt.norm != 0,
                        1e-20, rt.scale, &want_i[size_t(r) * top_k], &want_w[size_t(r) * top_k]);
       const std::string what = std::string(rt.sig ? "moe_route sig" : "moe_route smax") + " E=" + std::to_string(E) +
-                               " k=" + std::to_string(top_k) + " ties";
+                               " k=" + std::to_string(top_k);
       bool idx_ok = (got_i == want_i);
       std::printf("  %-4s %-48s\n", idx_ok ? "ok" : "FAIL", (what + " indices").c_str());
       if (!idx_ok) ++g_fail;
       expect(what + " weights", got_w, want_w, 1e-5);
+
+      // Direct bit-for-bit comparison of k_moe_route_512 vs generic k_moe_route for both sigmoid and softmax.
+      if (E <= 512) {
+        int* di_gen = dev<int>(size_t(R) * top_k);
+        float* dw_gen = dev<float>(size_t(R) * top_k);
+        moe_route(dl, db, R, E, top_k, rt.sig != 0, rt.norm != 0, 1e-20f, rt.scale, di_gen, dw_gen, TL, true);
+        const auto gen_i = down_i(di_gen, size_t(R) * top_k);
+        const Vec gen_w = down(dw_gen, size_t(R) * top_k);
+        const bool same_i = (got_i == gen_i);
+        std::printf("  %-4s %-48s\n", same_i ? "ok" : "FAIL", (what + " 512==generic idx").c_str());
+        if (!same_i) ++g_fail;
+        expect_bits(what + " 512==generic weights", got_w, gen_w);
+        cudaFree(di_gen);
+        cudaFree(dw_gen);
+      }
 
       // Gate 4: R=1 row 0 must be bit-identical to R=8 row 0.
       int* di1 = dev<int>(size_t(top_k));

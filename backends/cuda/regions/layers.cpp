@@ -2611,7 +2611,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (fused) {
       const bool sh_staged = staged_ok && x_staged_lin && router_kept_scratch &&
                              x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L);
-      if (sh_staged && R <= 16 && I_shared >= 2048 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
+      if (sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
           gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L)) {
         const RoundGlu glu{rv.b.proj, 2 * I_shared, I_shared};
         Launch gu = L;
