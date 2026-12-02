@@ -8174,6 +8174,61 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
   }
 
+  // Item 2d: a model of MXFP4 experts (the tiny gpt-oss) whose 8192 automatic rows (49.4 GB left after its weights) leave
+  // too little beside them for its K/V (resident_auto): the cut aims at 4096 rows, the widest its restore takes
+  // (widen_prefill: kAutoMaxPrefillRows for every model), so its compute probe measures 256 to 4096 rows, nothing past
+  // them, and no message says 8192.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-mxfp4-priced-cut").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    reset_hooks();
+    g_target_bytes = 4ull << 30;
+    g_ws_per_row = 5ull << 20;  // 256 rows 1.25 GiB, 4096 rows 20 GiB, 8192 rows 40 GiB
+    g_seq_fixed_bytes = 64ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 512ull << 10;  // 16384 positions: 8 GiB, 3.5 GiB of it beside 8192 rows
+    g_est_runtime = true;
+    g_est_session = g_seq_fixed_bytes;
+    g_strata = true;
+    g_total_vram = 96ull << 30;
+    g_free_vram = g_target_bytes + (46ull << 30);
+    g_link_rate_bytes_per_ms = 50e6;
+    g_pass_ms = {{256, 10}, {512, 11}, {1024, 12}, {2048, 14}, {4096, 18}, {8192, 26}};
+    g_pass_ms_mock = true;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 16384;
+    eo.ctx_given = true;
+    eo.kv_ram = int64_t(32ull << 30);
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.backend_options = "strata_from=1024";
+    Engine e;
+    err.clear();
+    const std::string oss = (std::filesystem::path(model).parent_path() / "tiny_gpt_oss.gguf").string();
+    const bool loaded = e.load(oss, eo, &err);
+    g_pass_ms_mock = false;
+    g_pass_ms.clear();
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+    const int widest = g_pass_rows.empty() ? 0 : *std::max_element(g_pass_rows.begin(), g_pass_rows.end());
+    std::string said;
+    bool names_8192 = false;
+    for (const LoadAdjustment& a : loaded ? e.load_adjustments() : std::vector<LoadAdjustment>{})
+      if (a.kind == "prefill_chunk") {
+        said = a.from + " -> " + a.to + ": " + a.detail;
+        names_8192 = a.from == "8192" || a.detail.find("8192") != std::string::npos;
+      }
+    check(loaded && widest == 4096 && !names_8192 && e.prefill_chunk() <= 4096,
+          "MXFP4 experts under resident_auto: the cut aims at 4096 rows, probed up to them (widest pass " +
+              std::to_string(widest) + ", chunk " + std::to_string(loaded ? e.prefill_chunk() : -1) + ", " +
+              (said.empty() ? std::string("no prefill_chunk adjustment") : said) + "): " + err);
+  }
+
   // Item 5b: Drafted model with --joint-fit on and 64 MiB persistent lazy prefill-module drop must NOT double-credit
   // refit_vram_paid_ into joint_fit_of (cold Load 1 == warm Load 2).
   {

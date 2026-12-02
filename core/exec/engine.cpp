@@ -2839,7 +2839,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   bool cost_own_hit = false;      // ... its own (a drafter's or prompt lookup's) decision
   int target_switch = -1;  // the switch pinned for every attempt (strata_from): plain decoding's, recorded or fitted
   bool kept_for_drafter = false;
-  int passes_before_cut = 0;  // the passes' rows before the ladder first shortened them (0: not shortened)
+  // The passes' rows before the ladder first shortened them (a cut priced for resident weights: at most
+  // kAutoMaxPrefillRows, the widest it restores; 0: not shortened).
+  int passes_before_cut = 0;
   bool priced_cut = false;    // prefill_cap_ came from resident_auto pricing (spare room may still widen to 4,096)
   // least: to kElasticMinPrefill rows at once (the split's shortfall at them measured: no width between fits).
   // Passes the cost fit priced stay: its split already gave the experts it judged them worth (shed more instead).
@@ -4139,7 +4141,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           // wherever they happen to fit made one configuration load two ways (Qwen3.8-27B Q4_K_M at --ctx 32768, 59 of
           // 64 layers: 1,024-row passes and 14 of 16 layers' copies in host memory, or 256-row passes with all copies
           // and 2,048 positions on the GPU, by a few MB of free memory).  Not where cold experts run on the CPU (no
-          // price: their passes' cost is not link bytes), nor on a split the caller gave.
+          // price: their passes' cost is not link bytes), nor on a split the caller gave.  A cut priced for resident
+          // weights (resident_auto) aims at kAutoMaxPrefillRows at most, the most its restore takes where the open
+          // widens (wide_prefill: widened passes stop there for every model), whatever the automatic passes' rows (a
+          // model of MXFP4 experts' 8192): its target, its compute probe and its message stop there.
           const int least = fit_rows(est, free_vram),
                     wide = prefill_chunk_for(free_vram - std::min(free_vram, est.weights_bytes), model_->desc(),
                                              device_.sm_major, max_auto_prefill_rows());
@@ -4149,14 +4154,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               ((fit_layers && resident_layers >= 0 && resident_layers < est.dense_layers) ||
                (fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer));
           const bool resident_auto = target_resident_auto && link_prices_experts;
-          const int effective_wide = std::min(wide, fit_ctx);
+          const int cut_wide = resident_auto ? std::min(wide, kAutoMaxPrefillRows) : wide;
+          const int effective_wide = std::min(cut_wide, fit_ctx);
           if (est.session_bytes && !opt_.prefill_chunk && (!drafter_named || resident_auto) && least < effective_wide &&
               !prefill_cap_ && (runtime_at(est, wide) - runtime > room || fit_off_gpu || resident_auto)) {
             prefill_cap_ = least;
-            passes_before_cut = wide;
+            passes_before_cut = cut_wide;
             priced_cut = resident_auto;
-            upsert_adj("prefill_chunk", std::to_string(wide), std::to_string(least),
-                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(wide) +
+            upsert_adj("prefill_chunk", std::to_string(cut_wide), std::to_string(least),
+                       "Prefill passes of " + std::to_string(least) + " rows instead of " + std::to_string(cut_wide) +
                            " (a slower prompt)");
             if (link_prices_experts && api_->link_rate) {
               compute_least = least;
@@ -4708,6 +4714,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     t[5] = os::now_ms();
     opened = ok;
+    weights_on_host_ = open_pinned || open_pageable;
     // The arithmetic bind applied, where it can differ from the estimate's: plain decoding's own load's (Probe::plain)
     // is the one the drafter's tokens must keep.
     if (ok && (expert_fit || plain_probe_experts || probe == Probe::plain) && api_->plan_apply) {
@@ -5654,10 +5661,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int keep_sessions =
         session_limit > 0 ? session_limit : fully_resident ? kDefaultSessions : kOffloadDefaultSessions;
     const int max_auto = max_auto_prefill_rows();
+    // Widened passes stop at kAutoMaxPrefillRows for every model, and so do the ones a cut priced for resident weights
+    // restores (priced_cut: its target is no wider, fit_before_open): a model of MXFP4 experts takes 8192 rows from the
+    // automatic size alone, where the room the weights leave asks for it (prefill_chunk_for: gpt-oss-20b gained nothing
+    // from 8192 at 34 GB).
     if (ok && (wide_prefill || restore) && (asked_ctx == opt_.max_ctx || priced_cut) &&
         prefill_chunk_ < std::min(opt_.max_ctx, max_auto)) {
       if (!widen_prefill(attempt_tiers, keep_sessions, retry_wide_rows,
-                         wide_prefill ? max_auto : std::min(passes_before_cut, max_auto), price ? &*price : nullptr)) {
+                         wide_prefill ? std::min(max_auto, kAutoMaxPrefillRows) : std::min(passes_before_cut, max_auto),
+                         price ? &*price : nullptr)) {
         // A wider plan can replace the backend's shared scratch even when lowering fails.
         // Reopen at the proven size and placement. If an intermediate pass remains, check its exact bill too.
         prefill_cap_ = prefill_chunk_;
@@ -5954,16 +5966,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   // Prefill passes past the rounds' rows (these prefilled the calibration prompt's 64), for a model of MXFP4 MoE experts
   // where the device loads kernels on their first launch (a GPU), once the load has succeeded: 256 rows, then twice as
-  // many up to the longest pass, the expert pass kernels' tiles changing with the rows an expert gets (gpt-oss-20b on
-  // an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once loaded).  Other models' kernels
+  // many up to the longest pass a prompt in the context runs (the passes' rows, or the context's longest prompt where
+  // that is shorter: prompt_limit), the expert pass kernels' tiles changing with the rows an expert gets (gpt-oss-20b
+  // on an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once loaded).  Not where the split
+  // keeps weights in host memory: each pass then moves its cold experts or layers over the link first (seconds a pass
+  // for gpt-oss-120b's experts beside a 32 GB GPU, for tens of ms of a first prompt's).  Other models' kernels
   // change with the rows too (the tuning tables' GEMM tiles past 128 rows; at 512 the GEMMs' of NVFP4 inputs and, over
   // FP8 caches, the grouped flash kernel's), but their first prompt gains 0 to 3 ms for seconds of load (Qwen3.8-27B
   // UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
   const double warm_t0 = os::now_ms();
-  if (device_.sm_major > 0 && opt_.warm_prefill && mxfp4_experts(model_->desc())) {
+  if (device_.sm_major > 0 && opt_.warm_prefill && mxfp4_experts(model_->desc()) && !weights_on_host_) {
     std::vector<int> lengths;
-    for (int n = 256; n < 2 * prefill_chunk_; n *= 2) {
-      const int len = std::min(n, prefill_chunk_) / prefill_align_ * prefill_align_;
+    const int longest = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
+    for (int n = 256; n < 2 * longest; n *= 2) {
+      const int len = std::min(n, longest) / prefill_align_ * prefill_align_;
       if (len > 64 && (lengths.empty() || len > lengths.back())) lengths.push_back(len);
     }
     if (const std::string why = spec::warm_prefill(api_, bm_, plans_.prefill, lengths, calibration_prompt());

@@ -59,8 +59,9 @@ inline constexpr int kDefaultSessions = 8;
 // Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic and widened prefill passes (auto_max_prefill_rows): kAutoMaxPrefillRows, and
-// kAutoMaxMxfp4PrefillRows for a model with a sparse MoE block of MXFP4 experts.
+// Upper bound on automatic prefill passes (auto_max_prefill_rows): kAutoMaxPrefillRows, and kAutoMaxMxfp4PrefillRows
+// for a model with a sparse MoE block of MXFP4 experts; on widened ones kAutoMaxPrefillRows for every model (a prefill
+// loan's wider passes run on a temporary plan of their own: core/plan/prefill_loan.h).
 inline constexpr int kAutoMaxPrefillRows = 4096;
 inline constexpr int kAutoMaxMxfp4PrefillRows = 8192;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
@@ -195,9 +196,9 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
-  // On a GPU, once the load of a model of MXFP4 MoE experts (mxfp4_experts: gpt-oss) succeeds: prefill passes of 256
-  // rows, then twice as many up to the longest, untimed, so a prompt's first pass of a length waits for no kernel's
-  // module.  FLYX_WARM_PREFILL=0 turns it off.  The output is the same either way.
+  // On a GPU, once the load of a model of MXFP4 MoE experts (mxfp4_experts: gpt-oss) succeeds with every weight on the
+  // GPU: prefill passes of 256 rows, then twice as many up to the longest, untimed, so a prompt's first pass of a length
+  // waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns it off.  The output is the same either way.
   bool warm_prefill = true;
   bool warm_prefill_given = false;
   // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
@@ -248,8 +249,8 @@ bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info
 // weights (gpt-oss): its prefill passes of an automatic size (prefill_chunk_for) and the load's prefill warm-up
 // (EngineOptions::warm_prefill) go by it.
 bool mxfp4_experts(const flyx_model_desc& desc);
-// The upper bound on automatic and widened prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where
-// it has MXFP4 experts, else kAutoMaxPrefillRows.
+// The upper bound on automatic prefill passes of the model desc describes: kAutoMaxMxfp4PrefillRows where it has MXFP4
+// experts, else kAutoMaxPrefillRows.
 int auto_max_prefill_rows(const flyx_model_desc& desc);
 // The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0): by the device memory the weights
 // leave, free_bytes, the sparse MoE blocks of MXFP4 experts of the model desc describes and the GPU's compute
@@ -918,6 +919,8 @@ class Engine {
   bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
   int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
   int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
+  // The open's split keeps weights in host memory (its estimate's offload bytes): no prefill warm-up (warm_prefill).
+  bool weights_on_host_ = false;
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
