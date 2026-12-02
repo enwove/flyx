@@ -3650,6 +3650,34 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "loan subtest G: restored base experts and freed loan plan");
   }
 
+  // A full first pass feeds the price before progress, unless another generation lived during that pass.
+  {
+    g_loan_mock.reset(512);
+    std::string err;
+    Engine e;
+    check(e.load(model_path, make_opts("auto"), &err), "load for first-pass timing: " + err);
+    Session sa(&e), sb(&e);
+    check(sa.init(&err) && sb.init(&err), "initialize first-pass timing sessions: " + err);
+    GenerateRequest req;
+    req.prompt.assign(prompt_1024.begin(), prompt_1024.begin() + 256);
+    req.max_new_tokens = 1;
+    size_t samples_at_callback = 0;
+    req.on_prefill = [&](int, int) { samples_at_callback = e.loan_pass_times().at(256).size(); };
+    const size_t before = e.loan_pass_times().at(256).size();
+    auto generate = [&] {
+      Generation ga(&sa, req, {});
+      while (!ga.done()) ga.advance(true);
+      sa.reset_after_error();  // each pass starts at position zero
+    };
+    generate();
+    check(samples_at_callback == before + 1, "first-pass sample is recorded before the progress callback");
+    g_loan_mock.on_prefill = [&](int, bool, int) { Generation gb(&sb, req, {}); };
+    generate();
+    g_loan_mock.on_prefill = nullptr;
+    check(e.loan_pass_times().at(256).size() == before + 1,
+          "first-pass timing rejects a generation that starts and finishes within the pass");
+  }
+
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every
   // expert plane (granularity over the smallest plane's bytes an expert, here more than the two resident: all of
   // them), each leg timed apart (the mock's shrink 2 ms and grow 8 ms an expert: asymmetric); the temporary

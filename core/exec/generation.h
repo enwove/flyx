@@ -217,8 +217,6 @@ class Generation {
   bool start();
   bool prefill();
   bool finish_prefill();
-  // The pass timed_rows_ names, once the device finished it: a sample of its width's time (Engine::note_pass_time).
-  void note_timed_pass();
   bool checkpoint_prompt_end();
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
@@ -284,8 +282,6 @@ class Generation {
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   bool prefill_loaned_ = false;    // this generation used a temporary wide prefill loan
-  int timed_rows_ = 0;             // a fresh prompt's first pass, its plan's whole width, in flight (0: none)
-  double timed_from_ = 0;          // ... submitted then
   FreshPasses fresh_;              // fresh_passes()
   int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
                                    // restore point in place of its end (-1: none; Session::round_tail)
