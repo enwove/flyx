@@ -2870,6 +2870,10 @@ struct LoanMockState {
   std::vector<int> decode_experts;
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
   std::string last_err;
+  // keep_lent_pages' state, and the loan's moves in order, each with it: s shrink, g grow, l a temporary plan lowered,
+  // x one refused, f one freed, p a loan pass; '+' kept, '-' not (loan_moves()).
+  bool keeping = false;
+  std::string moves;
 
   uint64_t ws_for(int rows) const { return ws_fixed + uint64_t(std::max(0, rows)) * ws_per_row; }
   uint64_t seq_bytes_for(int ctx) const {
@@ -2905,6 +2909,12 @@ struct LoanMockState {
     decode_experts.clear();
     on_prefill = nullptr;
     last_err.clear();
+    keeping = false;
+    moves.clear();
+  }
+  void note_move(char what) {  // under mu
+    moves += what;
+    moves += keeping ? '+' : '-';
   }
 };
 
@@ -3048,6 +3058,7 @@ int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
       if (g_loan_mock.oom_above_rows > 0 && prog->max_rows > g_loan_mock.oom_above_rows) {
         g_loan_mock.last_err = "mock: injected OOM for wide loan plan";
+        if (prog->temporary) g_loan_mock.note_move('x');
         return FLYX_ERR_OOM;
       }
       const bool is_loan = prog->temporary != 0;
@@ -3073,6 +3084,7 @@ int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     if (is_loan) {
       g_loan_mock.loan_ws += g_loan_mock.ws_for(prog->max_rows);
       ++g_loan_mock.loan_plans_live;
+      g_loan_mock.note_move('l');
     } else if (prog->max_rows > g_loan_mock.base_prefill_rows) {
       g_loan_mock.base_prefill_rows = prog->max_rows;
       g_loan_mock.base_ws = g_loan_mock.ws_for(prog->max_rows);
@@ -3090,6 +3102,7 @@ void loan_mock_plan_free(flyx_plan* p) {
         const uint64_t ws = g_loan_mock.ws_for(it->second.first);
         g_loan_mock.loan_ws -= std::min(g_loan_mock.loan_ws, ws);
         if (g_loan_mock.loan_plans_live > 0) --g_loan_mock.loan_plans_live;
+        g_loan_mock.note_move('f');
       }
       g_loan_mock.plans.erase(it);
     }
@@ -3126,6 +3139,7 @@ int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency
   const int diff = std::abs(experts - g_loan_mock.current_experts);
   const uint64_t bytes = uint64_t(diff) * g_loan_mock.expert_bytes;
   const bool shrink = experts < g_loan_mock.current_experts;
+  if (diff > 0) g_loan_mock.note_move(shrink ? 's' : 'g');
   g_loan_mock.current_experts = experts;
   g_loan_mock.residency_history.push_back(experts);
   if (out) {
@@ -3158,6 +3172,7 @@ int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int
     if (const auto it = g_loan_mock.plans.find(plan); it != g_loan_mock.plans.end()) is_loan = it->second.second;
     call_idx = int(g_loan_mock.prefill_calls.size());
     g_loan_mock.prefill_calls.push_back({n, g_loan_mock.current_experts, is_loan});
+    if (is_loan) g_loan_mock.note_move('p');
     cb = g_loan_mock.on_prefill;
   }
   if (cb) cb(n, is_loan, call_idx);
@@ -3183,6 +3198,12 @@ int loan_mock_launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const
   if (g_loan_mock.cpu->launch_batch) return g_loan_mock.cpu->launch_batch(plans, seqs, gens, n);
   for (int32_t i = 0; i < n; ++i)
     if (const int rc = g_loan_mock.cpu->launch(plans[i], seqs[i], gens[i]); rc != 0) return rc;
+  return 0;
+}
+
+int loan_mock_keep_lent_pages(flyx_bmodel*, int32_t on) {
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  g_loan_mock.keeping = on != 0;
   return 0;
 }
 
@@ -3214,6 +3235,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.launch = loan_mock_launch;
   g_loan_mock_api.launch_batch = loan_mock_launch_batch;
   g_loan_mock_api.seq_limits = loan_mock_seq_limits;
+  g_loan_mock_api.keep_lent_pages = loan_mock_keep_lent_pages;
   register_builtin_backend("test-prefill-loan", loan_mock_entry);
 
   auto make_opts = [](const std::string& plan_switch) {
@@ -3294,10 +3316,15 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.decode_experts.clear();
     g_loan_mock.residency_history.clear();
     g_loan_mock.boundary2_calls = 0;
+    g_loan_mock.moves.clear();
 
     GenerateResult r{};
     const auto got = run_gen(e, prompt_1024, 12, &r);
     check(same_tokens(got, want_1024), "loan subtest A: Gate 4 bit-identical tokens vs no-loan");
+    // The lend and the workspace with the backend keeping the lent device memory, the pass with nothing kept, the
+    // workspace freed and the return with it kept again (keep_lent_pages), and nothing kept after.
+    check(g_loan_mock.moves == "s+l+p-f+g+" && !g_loan_mock.keeping,
+          "loan subtest A: the loan's moves keep its device memory, its pass none (moves " + g_loan_mock.moves + ")");
     check(r.plan_note.find("prefill loan:") != std::string::npos, "loan subtest A: plan_note records prefill loan");
     check(g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].rows == 1024 &&
               g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].experts < 2,
@@ -3321,9 +3348,14 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest B load: " + err);
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.oom_above_rows = 512;  // 1024 fails OOM -> must back off to 512!
+    g_loan_mock.moves.clear();
     GenerateResult r{};
     const auto got = run_gen(e, prompt_1024, 12, &r);
     check(same_tokens(got, want_1024), "loan subtest B (OOM backoff): bit-identical tokens");
+    // The refused width, the narrower one's partial return and its workspace inside the lend's keep (a refused
+    // workspace gives its pages back to it), the passes with nothing kept.
+    check(g_loan_mock.moves == "s+x+g+l+p-p-f+g+" && !g_loan_mock.keeping,
+          "loan subtest B: the backoff keeps the lent device memory (moves " + g_loan_mock.moves + ")");
     check(g_loan_mock.prefill_calls.size() == 2 && g_loan_mock.prefill_calls[0].rows == 512 &&
               g_loan_mock.prefill_calls[0].is_loan,
           "loan subtest B: backed off cleanly to 512-row loaned passes");

@@ -728,16 +728,24 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
 // before lent expert pages are restored.  In device pieces where the driver maps them, as the shared buffers are
 // (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces kPiecesFloor, so one allocation
 // took 512 MiB more than the loan had made room for, and every width a loan tried failed (Inkling-2-Mini NVFP4, a
-// 37K-token prompt, RTX 5070 Ti: 2048, 1536 and 1024 rows after lending 9, 8 and 5 experts a layer).
+// 37K-token prompt, RTX 5070 Ti: 2048, 1536 and 1024 rows after lending 9, 8 and 5 experts a layer).  While the lent
+// pages are kept (keep_lent_pages), over them first, what they do not cover in new pages of the granularity, and what
+// of them the buffers leave freed: no device memory a lend freed is taken again (LentPages).
 int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
   void* base = nullptr;
   size_t total = 0, held = 0;
   auto pieces = std::make_unique<DevicePieces>();
+  bool keeping = false;
+  {
+    std::lock_guard<std::mutex> kept(m->lent_pages.mu);
+    keeping = m->lent_pages.on;
+  }
   try {
     auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
     total = prefill_set_bytes(m, rows, 0);  // laid out as one pass: a temporary plan runs no layer-major passes
-    base = device_pieces(total, pieces.get());
+    base = keeping ? lent_pages_range(total, pieces.get(), &m->lent_pages) : device_pieces(total, pieces.get());
+    if (keeping) m->lent_pages.free_kept();  // what the buffers leave: the loan's lent bytes less its workspace
     held = pieces->bytes;
     if (!base) {
       pieces.reset();
@@ -781,6 +789,7 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
       cudaFree(p->loan_alloc);
     m->loan_prefill_bytes.fetch_sub(p->loan_bytes, std::memory_order_relaxed);
   } else if (p->loan_pieces) {
+    p->loan_pieces->lent = nullptr;  // no model: its pages freed
     p->loan_pieces.reset();
   } else {
     cudaFree(p->loan_alloc);
@@ -788,6 +797,12 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
   p->loan_alloc = nullptr;
   p->loan_bytes = 0;
   p->loan_bufs = {};
+}
+
+int keep_lent_pages(flyx_bmodel* m, int32_t on) {
+  if (!m) return fail("keep_lent_pages: no model");
+  m->lent_pages.set(on != 0);
+  return 0;
 }
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);

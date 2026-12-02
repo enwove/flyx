@@ -43,8 +43,8 @@ extern "C" {
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
  * ABI 76 (prefill loans; a placeholder while 74 and 75 are held by other open changes): request_boundary
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
- *         (flyx_seq_limits), flyx_program::temporary, and set_expert_residency's grow bringing back first the pages
- *         its shrinks took, last first. */
+ *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
+ *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages. */
 #define FLYX_BACKEND_ABI_VERSION 76u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1693,6 +1693,13 @@ typedef struct flyx_backend_api {
   /* ABI 76: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
   int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
+  /* ABI 76: optional.  on 1: the device memory set_expert_residency's shrinks free from now on is kept, for the
+   * buffers of a temporary plan (flyx_program::temporary) lowered next, which take it before any other device memory
+   * (what they leave is freed once they are made), and a temporary plan's plan_free keeps its buffers' memory for the
+   * grow that follows, which takes it before any other.  on 0: what is still kept is freed, and pages move as before.
+   * A prefill loan's lend, workspace and return then neither free nor take device memory.  Returns 0, negative on
+   * error.  NULL: memory is freed and taken as pages move. */
+  int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

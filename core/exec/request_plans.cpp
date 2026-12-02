@@ -67,6 +67,26 @@ std::string layout_text(int experts, const plan::PlanPoint& p) {
   return s;
 }
 
+// A prefill loan's moves with the backend keeping the device memory they free (keep_lent_pages, ABI 76): the lend's
+// for its workspace, the workspace's for the return, all of it freed at the scope's end.  A loan then frees and takes
+// back no device memory, which Windows placed partly in host memory when taken again (weight-offload.md, "Prefill
+// loans").
+class KeepLentPages {
+ public:
+  KeepLentPages(const flyx_backend_api* api, flyx_bmodel* m) : api_(api), m_(m) {
+    if (api_->keep_lent_pages) api_->keep_lent_pages(m_, 1);
+  }
+  ~KeepLentPages() {
+    if (api_->keep_lent_pages) api_->keep_lent_pages(m_, 0);
+  }
+  KeepLentPages(const KeepLentPages&) = delete;
+  KeepLentPages& operator=(const KeepLentPages&) = delete;
+
+ private:
+  const flyx_backend_api* api_;
+  flyx_bmodel* m_;
+};
+
 }  // namespace
 
 std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts) const {
@@ -1199,6 +1219,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   flyx_memory_info base_mi{};
   api_->memory(bm_, &base_mi);
   const uint64_t weights_before = base_mi.weights;
+  const KeepLentPages keep(api_, bm_);  // the lend's device memory for the workspace (and a failed loan's return)
 
   int cur_experts = base_experts;
   bool any_pages_moved = false;
@@ -1356,6 +1377,7 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
     while (api_->ready(s.seq()) == 0) os::sleep_us(50);
   }
 
+  const KeepLentPages keep(api_, bm_);  // the workspace's device memory for the return
   double wall_free = 0;
   if (loan_.wide_plan) {
     const double tf0 = os::now_ms();

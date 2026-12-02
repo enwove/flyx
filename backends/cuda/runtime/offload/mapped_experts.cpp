@@ -1224,7 +1224,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         }
         for (const auto& [pg, from_lent] : chosen) {
           moving = {&plane, pg};
-          relocate_expert_page(plane.memory, pg, !shrink);
+          relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);
           plane.hot[pg] = shrink ? 0 : 1;
           if (shrink) {
             plane.lent_pages.push_back(pg);
