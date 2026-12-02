@@ -2701,9 +2701,15 @@ void plan_apply_validation() {
 }
 
 void prefill_slab_reclaim_on_close() {
-  const size_t gran = vmm_piece_bytes();
-  if (gran == 0) return;  // VMM unavailable on this device
+  if (!vmm_supported()) return;  // VMM unavailable on this device
   flyx_bmodel m;
+  size_t gran = 0;
+  if (!prefill_vmm_alloc(&m, 1, &gran, 1) || !m.prefill_slab || gran == 0) {
+    prefill_vmm_free(&m);
+    return;
+  }
+  gran = m.prefill_slab->gran;
+  prefill_vmm_free(&m);
   size_t actual = 0;
   void* va = prefill_vmm_alloc(&m, 4 * gran, &actual, 4 * gran);
   require(va != nullptr && m.prefill_slab && m.prefill_slab->handles.size() == 4,
