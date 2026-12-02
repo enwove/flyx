@@ -3210,7 +3210,8 @@ int main(int argc, char** argv) {
           const std::string cpu = "head_cert=0,expert_path=cpu,gpu_experts=2,";
           auto e = load_engine(path.string(), "cuda", {.backend_opts = cpu});
           for (const auto& [opts, want] : {std::pair{cpu, 0}, std::pair{cpu + "expert_split_strict=1", 1},
-                                           std::pair{cpu + before, 1}}) {
+                                           std::pair{cpu + before, 1}, std::pair{cpu + "expert_cpu_kernels=0", 1},
+                                           std::pair{cpu + "expert_prefill_min=0", 1}}) {
             flyx_open_options oo{};
             oo.options = opts.c_str();
             flyx_load_estimate est{};
@@ -3229,6 +3230,19 @@ int main(int argc, char** argv) {
             check(want.size() == 12 && fresh_gen(*plain, prompt, 12) == want,
                   "q8x Gate 4 across splits: DSpark at two resident experts gives plain decoding's tokens (" + place +
                       ")");
+          }
+          // Gate 4 under expert_path=auto with fixed split and >16-row prompt across both CPU orders and no-archive.
+          for (const std::string extra :
+               {"expert_cpu_order=gpu", "expert_cpu_order=ggml", "expert_prefill_min=0"}) {
+            const std::string opts = "head_cert=0,expert_path=auto,gpu_experts=2," + extra;
+            auto a_plain = load_engine(path.string(), "cuda", {.backend_opts = opts});
+            auto a_draft = load_engine(path.string(), "cuda",
+                                       {.speculative = true, .drafter = "dspark", .drafter_files = {draft.string()},
+                                        .backend_opts = opts});
+            const auto ptok = fresh_gen(*a_plain, prompt, 12);
+            const auto dtok = fresh_gen(*a_draft, prompt, 12);
+            check(ptok.size() == 12 && dtok == ptok,
+                  "Gate 4 expert_path=auto (>16-row prompt): DSpark matches plain (" + extra + ")");
           }
         }
       }

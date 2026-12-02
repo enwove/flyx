@@ -154,6 +154,15 @@ void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
 // auto chose, for the verbose report ("" where nothing was left to auto).
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
+// Whether cold experts on the CPU produce the exact bits of the mapped/hybrid GPU path for this model and options:
+// all-NVFP4/Q8_0 expert file under q8x (q8 rounds, exact SiTU, GPU-order CPU kernels enabled) with the prompt archive
+// retained so prompt passes > FLYX_MAX_ROWS stage to the GPU's prompt kernels.
+bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
+
+// Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
+// probing or touching disk.  Pass nullptr to restore normal behavior.
+void expert_path_rates_override_for_test(const PathRates* rates);
+
 // o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
 // model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
 // chosen and from what, for the verbose report ("" where auto left the options as they were).  held_pinned: pinned

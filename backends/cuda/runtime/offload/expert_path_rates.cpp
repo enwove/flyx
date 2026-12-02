@@ -9,6 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <system_error>
@@ -533,9 +534,34 @@ PathRates measure_rates(const BackendOptions& o) {
   select_active_rates(o, &r);
   return r;
 }
+std::mutex g_rates_override_mu;
+std::optional<PathRates> g_rates_override;
 }  // namespace
 
+void expert_path_rates_override_for_test(const PathRates* rates) {
+  std::lock_guard lock(g_rates_override_mu);
+  if (rates)
+    g_rates_override = *rates;
+  else
+    g_rates_override.reset();
+}
+
+bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {
+  return nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
+         bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order && bo.expert_cpu_kernels &&
+         bo.keep_expert_archive;
+}
+
 PathRates expert_path_rates(const BackendOptions& o, const char** source) {
+  {
+    std::lock_guard lock(g_rates_override_mu);
+    if (g_rates_override) {
+      if (source) *source = "override";
+      PathRates out = *g_rates_override;
+      select_active_rates(o, &out);
+      return out;
+    }
+  }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, PathRates>> kept;
   const std::string machine = path_machine(o);
@@ -639,18 +665,23 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     const char* source = "";
     PathRates r = expert_path_rates(*o, &source);
     select_active_rates(*o, &r);
-    const int round_rows = std::max(1, o->round_rows);
+    // Gate 4: a drafter's width may change expert_path=auto only among bit-identical implementations (q8x on an
+    // all-NVFP4/Q8_0 expert file with GPU-order CPU kernels enabled and prompt archive retained).  When the CPU path
+    // uses placement-dependent arithmetic, price at the plain 1-row shape so enabling a drafter cannot switch
+    // arithmetic contracts on the same split.
+    const bool drafter_free = cpu_path_bit_identical(d, *o);
+    const int round_rows = drafter_free ? std::max(1, o->round_rows) : 1;
     path = choose_expert_path(r, round_rows);
     o->expert_path_chosen = true;
     double mapped, hybrid, cpu;
     expert_path_times(r, round_rows, &mapped, &hybrid, &cpu);
     int n = std::snprintf(
         reason, sizeof(reason),
-        "auto (%d-row rounds, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
+        "auto (%d-row rounds%s, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
         "%dr) on %d threads, hybrid %.1f + %.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
-        round_rows, source, r.link, r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4,
-        kPathProbeWideRows, r.cpu_threads, r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid,
-        1 / cpu);
+        round_rows, (!drafter_free && o->round_rows > 1) ? " [pinned to plain: non-q8x CPU]" : "", source, r.link,
+        r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4, kPathProbeWideRows, r.cpu_threads,
+        r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
     const uint64_t commit = path == ExpertPath::cpu ? commit_headroom() : 0;
     if (path == ExpertPath::cpu && (o->host_room || commit)) {
       // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned

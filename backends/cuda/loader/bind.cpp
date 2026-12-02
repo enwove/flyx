@@ -38,9 +38,7 @@ void expect(bool ok, const std::string& what) {
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
 bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
-  const bool q8x = nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
-                   bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order;
-  return bo.expert_split_strict || !q8x;
+  return bo.expert_split_strict || !cpu_path_bit_identical(d, bo);
 }
 
 // Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give

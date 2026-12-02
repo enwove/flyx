@@ -3554,6 +3554,105 @@ void resolve_expert_path_guards() {
     oo6.round_rows = 4;
     flyx_load_estimate est6{};
     require(estimate_load(&desc, &oo6, 0, 0, &est6) == 0, "estimate_load succeeds with round_rows=4");
+    // B1 (Gate 4): with rates that cross between hybrid at 1r and cpu at 4r, drafter width may switch paths ONLY when
+    // CPU is proven bit-identical to mapped/hybrid (all-NVFP4/Q8_0 file, q8x, GPU-order CPU kernels enabled, archive
+    // kept).  Under ggml order, expert_cpu_kernels=0, expert_prefill_min=0, or a mixed NVFP4+BF16 file (>=50% NVFP4),
+    // 1r and 4r must resolve to the identical plain-target path.
+    struct RatesGuard {
+      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
+      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
+    };
+    PathRates cross{};
+    cross.link = 57.0;
+    cross.link_mapped = 47.0;
+    cross.cpu_gpu = cross.cpu_ggml = 55.0;
+    cross.cpu_gpu_r1 = cross.cpu_ggml_r1 = 32.0;
+    cross.cpu_gpu_r4 = cross.cpu_ggml_r4 = 52.0;
+    cross.exact_q8 = cross.exact_vec = 42.0;
+    cross.hybrid_link_q8 = cross.hybrid_link_vec = 26.0;
+    cross.hybrid_exact_q8 = cross.hybrid_exact_vec = 42.0;
+    cross.cpu_threads = 8;
+    cross.hybrid_threads = 7;
+    if (expert_pages_supported()) {
+      RatesGuard rg(cross);
+      auto pick = [&](const flyx_model_desc& md, const std::string& opt_str, int rr) {
+        BackendOptions bo = resolved(opt_str.c_str(), {});
+        bo.round_rows = rr;
+        bo.keep_expert_archive = bo.expert_prefill_min != 0;
+        resolve_nvfp4_decode(md, &bo);
+        resolve_expert_path(md, &bo);
+        return bo;
+      };
+      // 1) All-NVFP4 default q8x with archive kept: 1r -> hybrid, 4r -> cpu.
+      const auto q1 = pick(desc, "gpu_experts=0", 1);
+      const auto q4 = pick(desc, "gpu_experts=0", 4);
+      require(q1.expert_direct && q1.expert_hybrid > 0 && !q4.expert_direct,
+              "q8x all-NVFP4 crosses from hybrid at 1r to cpu at 4r");
+      {
+        flyx_open_options oo_q4{};
+        oo_q4.options = "gpu_experts=0";
+        oo_q4.round_rows = 4;
+        flyx_load_estimate est_q4{};
+        require(estimate_load(&desc, &oo_q4, 0, 0, &est_q4) == 0 && est_q4.cpu_experts == 0,
+                "bit-identical q8x CPU path reports cpu_experts == 0");
+      }
+      // 2) expert_cpu_order=ggml: 4r must NOT switch to cpu (Gate 4).
+      const auto g1 = pick(desc, "gpu_experts=0,expert_cpu_order=ggml", 1);
+      const auto g4 = pick(desc, "gpu_experts=0,expert_cpu_order=ggml", 4);
+      require(g1.expert_direct && g1.expert_hybrid > 0 && g4.expert_direct && g4.expert_hybrid > 0,
+              "expert_cpu_order=ggml pins auto to plain 1r path (Gate 4)");
+      // 3) expert_cpu_kernels=0: GPU-order kernel is inactive, so 4r stays on plain path and forced cpu sets cpu_experts.
+      const auto k1 = pick(desc, "gpu_experts=0,expert_cpu_kernels=0", 1);
+      const auto k4 = pick(desc, "gpu_experts=0,expert_cpu_kernels=0", 4);
+      require(k1.expert_direct && k4.expert_direct && k1.expert_hybrid == k4.expert_hybrid,
+              "expert_cpu_kernels=0 pins auto to plain 1r path (Gate 4)");
+      require(!cpu_path_bit_identical(desc, k1), "expert_cpu_kernels=0 is not bit-identical");
+      {
+        flyx_open_options oo_k{};
+        oo_k.options = "gpu_experts=0,expert_path=cpu,expert_cpu_kernels=0";
+        flyx_load_estimate est_k{};
+        require(estimate_load(&desc, &oo_k, 0, 0, &est_k) == 0 && est_k.cpu_experts != 0,
+                "forced CPU path with expert_cpu_kernels=0 reports cpu_experts != 0");
+      }
+      // 4) expert_prefill_min=0 (!keep_expert_archive): prompt >16 rows differs, so 4r stays on plain path.
+      const auto a1 = pick(desc, "gpu_experts=0,expert_prefill_min=0", 1);
+      const auto a4 = pick(desc, "gpu_experts=0,expert_prefill_min=0", 4);
+      require(a1.expert_direct && a4.expert_direct && a1.expert_hybrid == a4.expert_hybrid,
+              "expert_prefill_min=0 pins auto to plain 1r path (Gate 4)");
+      require(!cpu_path_bit_identical(desc, a1), "expert_prefill_min=0 is not bit-identical");
+      {
+        flyx_open_options oo_a{};
+        oo_a.options = "gpu_experts=0,expert_path=cpu,expert_prefill_min=0";
+        flyx_load_estimate est_a{};
+        require(estimate_load(&desc, &oo_a, 0, 0, &est_a) == 0 && est_a.cpu_experts != 0,
+                "forced CPU path with expert_prefill_min=0 reports cpu_experts != 0");
+      }
+      // 5) Mixed NVFP4 (>=50% bytes) + BF16 file: passes nvfp4_expert_offload but fails nvfp4_expert_file.
+      std::vector<uint16_t> bf16_dn(size_t(e) * hidden * inter, 0);
+      flyx_tensor_view tv_bf16_dn{};
+      tv_bf16_dn.name = "dn_bf16";
+      tv_bf16_dn.dtype = FLYX_DT_BF16;
+      tv_bf16_dn.ndim = 3;
+      tv_bf16_dn.shape[0] = e;
+      tv_bf16_dn.shape[1] = hidden;
+      tv_bf16_dn.shape[2] = inter;
+      tv_bf16_dn.data = bf16_dn.data();
+      tv_bf16_dn.nbytes = bf16_dn.size() * 2;
+      flyx_weight mweights[4] = {weights[0], weights[1], weights[2], {&tv_bf16_dn}};
+      flyx_block mblocks[2] = {blk, blk};
+      mblocks[1].moe.down = 3;  // block 0 all-NVFP4 + block 1 NVFP4 gate_up & BF16 down => ~58% NVFP4
+      flyx_model_desc mdesc = desc;
+      mdesc.n_weights = 4;
+      mdesc.weights = mweights;
+      mdesc.n_blocks = 2;
+      mdesc.blocks = mblocks;
+      require(nvfp4_expert_offload(mdesc, 0) && !nvfp4_expert_file(mdesc),
+              "mixed NVFP4+BF16 fixture passes nvfp4_expert_offload but not nvfp4_expert_file");
+      const auto m1 = pick(mdesc, "gpu_experts=0", 1);
+      const auto m4 = pick(mdesc, "gpu_experts=0", 4);
+      require(m1.expert_direct == m4.expert_direct && m1.expert_hybrid == m4.expert_hybrid,
+              "mixed NVFP4+BF16 file pins auto to plain 1r path (Gate 4)");
+    }
   }
 }
 
