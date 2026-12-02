@@ -998,6 +998,11 @@ void flyx_seq::pool_finish() {
   // the buffers it was sized with, so the session's size is the same.
   calendar = m && m->opt.copy_calendar && copy_ring > 0 && copy_chunk_bytes > 0;
   if (calendar) {
+    // Heterogeneous KV layers can take max(q_group) from one layer and max(nkv) from another;
+    // size a single ring buffer to hold at least copy_chunk_positions in the shared calendar layout.
+    copy_chunk_bytes =
+        std::max(copy_chunk_bytes, flyx::cuda::calendar::layout(copy_chunk_positions, code_group, grid).bytes);
+    whole = std::max(whole, flyx::cuda::calendar::layout(int(strata_positions(cap)), code_group, grid).bytes);
     size_t ring_bytes = size_t(copy_ring) * copy_chunk_bytes;
     if (copy_ring > 1) {
       const size_t sized = round_up(copy_bytes + ring_bytes, v.gran);

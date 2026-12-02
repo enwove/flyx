@@ -71,6 +71,18 @@ void geometry() {
            cal::layout(f.positions + cal::kTile, kCodeGroup, kGrid).bytes > bytes;
   }
   check(aligned && most, "fit: the most whole tiles whose sub-rings fit, each sub-ring 256-byte aligned");
+  // Heterogeneous KV layers: layer A has larger code_group, layer B has larger grid.
+  // Taking max(per-layer span) alone can fall short of calendar::layout(P, max_code, max_grid).bytes when copy_ring == 1.
+  const size_t cg_a = 8 * 16 * 8 * 4, g_a = 4 * 4;
+  const size_t cg_b = 4 * 16 * 8 * 4, g_b = 16 * 4;
+  const int64_t P = 4096;
+  const size_t span_a = cal::layout(P, cg_a, g_a).bytes;
+  const size_t span_b = cal::layout(P, cg_b, g_b).bytes;
+  const size_t max_cg = std::max(cg_a, cg_b), max_g = std::max(g_a, g_b);
+  const size_t raw_chunk = std::max(span_a, span_b);
+  const size_t cal_chunk = std::max(raw_chunk, cal::layout(P, max_cg, max_g).bytes);
+  check(cal::fit(raw_chunk, max_cg, max_g).positions < P && cal::fit(cal_chunk, max_cg, max_g).positions >= P,
+        "heterogeneous layers: calendar layout bytes guarantee >= copy_chunk_positions at copy_ring == 1");
 }
 
 // Of copy k's chunks, those that wait only for items of earlier copies (they land however long the copy's own reads
