@@ -1798,8 +1798,8 @@ bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const Moe
   if (sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K)) return false;
   const bool has_sc = sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
   const int pass = L.pass_rows ? L.pass_rows : rows;
-  const int chunk =
-      moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K, W.blk.q8 && ops->mmq);
+  const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(top_k) * K,
+                                     W.blk.q8 && ops->mmq);
   return rows <= chunk;
 }
 
