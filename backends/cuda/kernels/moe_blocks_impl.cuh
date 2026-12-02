@@ -1672,7 +1672,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
       if (a.act_bf16) a.act_bf16[at] = __float2bfloat16_rn(value);
       else a.out[at] = value;
     } else {
-      a.out[at] = __ldcv(raw + col);
+      a.out[at] = __ldcv(raw + a.col_off + col);
     }
     return;
   }
@@ -1684,7 +1684,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     s_rid[0] = pair / a.top_k;
   }
   __syncthreads();
-  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, nullptr, nullptr, nullptr,
+  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.W_up, a.D_up, a.RS_up,
                                       a.N, a.I, a.K, slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta, a.out,
                                       a.ld_out, a.act_bf16, a.exact_situ);
 }

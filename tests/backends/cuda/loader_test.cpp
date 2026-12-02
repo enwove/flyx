@@ -3,6 +3,7 @@
 // fail its room check otherwise).
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <numeric>
 #include <cstdint>
 #include <cstdio>
@@ -3253,6 +3254,337 @@ void resolve_expert_path_guards() {
   require(o2.expert_direct && why2.find("17179869184") == std::string::npos,
           ("resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2).c_str());
 }
+
+void separate_gate_up_cpu_offload() {
+  // Verify separate_gate_up (Qwen4Exp) planning, host-memory accounting, estimate_load, bind(), and
+  // expert_path=auto host-room guard on the CPU cold-expert path for both NVFP4 and GGML block types.
+  constexpr int H = 256, I = 128, E = 8, V = 32;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint8_t> nvfp4_gu(size_t(E) * I * (H / 64) * 36, 0);
+  const std::vector<uint8_t> nvfp4_dn(size_t(E) * H * (I / 64) * 36, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gate{"gate", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_gu.data(), nvfp4_gu.size()};
+  flyx_tensor_view tv_up{"up", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_gu.data(), nvfp4_gu.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, nvfp4_dn.data(), nvfp4_dn.size()};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate}, {&tv_up}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = -1;
+  mb.separate_gate_up = 1;
+  mb.gate = 3;
+  mb.up = 4;
+  mb.down = 5;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 7;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  // Stacked equivalent with 2*I gate|up for host-memory comparison.
+  const std::vector<uint8_t> nvfp4_stacked(size_t(E) * (2 * I) * (H / 64) * 36, 0);
+  flyx_tensor_view tv_gu_stacked{"gu", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, nvfp4_stacked.data(),
+                                 nvfp4_stacked.size()};
+  flyx_weight weights_stacked[] = {
+      {&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu_stacked}, {&tv_down}, {&tv_head},
+  };
+  flyx_block blocks_stacked[3] = {blocks[0], blocks[1], blocks[2]};
+  blocks_stacked[1].moe.separate_gate_up = 0;
+  blocks_stacked[1].moe.gate_up = 3;
+  blocks_stacked[1].moe.gate = blocks_stacked[1].moe.up = -1;
+  blocks_stacked[1].moe.down = 4;
+  blocks_stacked[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+  flyx_model_desc d_stacked = d;
+  d_stacked.weights = weights_stacked;
+  d_stacked.n_weights = 6;
+  d_stacked.blocks = blocks_stacked;
+
+  BackendOptions cpu_opt{};
+  std::string err;
+  require(parse_options("head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0", &cpu_opt, &err),
+          err.c_str());
+  cpu_opt.gpu_experts = 4;
+  cpu_opt.keep_expert_archive = true;
+  resolve_nvfp4_decode(d, &cpu_opt);
+  require(nvfp4_expert_offload(d, cpu_opt.gpu_experts), "nvfp4_expert_offload recognizes separate_gate_up NVFP4 model");
+
+  const OffloadPlan sep_plan = plan_offload(d, cpu_opt);
+  const OffloadPlan stk_plan = plan_offload(d_stacked, cpu_opt);
+  require(!sep_plan.direct && sep_plan.cold.pairs > 0, "separate_gate_up CPU plan offloads cold experts");
+  require(sep_plan.hot[3] == 4 && sep_plan.hot[4] == 4 && sep_plan.hot[5] == 4,
+          "separate_gate_up CPU plan respects gpu_experts=4");
+  require(sep_plan.pinned_bytes >= stk_plan.pinned_bytes && sep_plan.pageable_bytes >= stk_plan.pageable_bytes,
+          "separate_gate_up CPU host-memory estimate accounts for all three projections");
+  require(sep_plan.cold.layer_bytes[0] == 0 && sep_plan.cold.layer_bytes[1] == 0,
+          "separate_gate_up CPU plan skips incompatible 2-projection layer_bytes");
+
+  // estimate_load matches bind() device, pinned, and pageable bytes for separate_gate_up CPU offload.
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0";
+  opts.gpu_experts_plus_one = flyx_encode_cap(4);
+  flyx_load_estimate est{};
+  require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
+  require(est.experts_per_layer == E && est.cpu_experts == 0,
+          "NVFP4 separate_gate_up under q8x reports cpu_experts == 0 (GPU-identical)");
+  {
+    flyx_bmodel m(cpu_opt);
+    bind(&m, d);
+    const auto& f = std::get<MoeBlock>(m.blocks[1]);
+    require(f.separate_gate_up && !f.mapped && f.cold_gu && f.cold_up && f.cold_down,
+            "bind() populates cold_gu, cold_up, and cold_down for separate_gate_up CPU path");
+    require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
+                m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+            ("separate_gate_up CPU estimate matches bind() bytes (dev=" + std::to_string(m.bytes) + "/" +
+             std::to_string(est.weights_bytes) + " pin=" + std::to_string(m.pinned_bytes) + "/" +
+             std::to_string(est.offload_pinned_bytes) + " page=" + std::to_string(m.host_bytes - m.pinned_bytes) +
+             "/" + std::to_string(est.offload_pageable_bytes) + ")")
+                .c_str());
+  }
+
+  // With a tight host_room, resolve_expert_path rejects the CPU path for separate_gate_up.
+  if (expert_pages_supported()) {
+    BackendOptions auto_opt = resolved("gpu_experts=0", {});
+    auto_opt.host_room = 1ull << 16;  // 64 KiB: far below 3-projection cold bytes
+    std::string why;
+    resolve_nvfp4_decode(d, &auto_opt);
+    resolve_expert_path(d, &auto_opt, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 24);
+    require(auto_opt.expert_direct,
+            ("resolve_expert_path rejects CPU path for separate_gate_up when host_room is tight: " + why).c_str());
+  }
+
+  // GGML mixed gate (Q8_0) + up (Q4_0) + down (Q8_0) separate_gate_up CPU offload: cpu_experts > 0 and bind matches est.
+  const std::vector<uint8_t> q8_gu(size_t(E) * I * (H / 32) * 34, 0);
+  const std::vector<uint8_t> q4_up(size_t(E) * I * (H / 32) * 18, 0);
+  const std::vector<uint8_t> q8_dn(size_t(E) * H * (I / 32) * 34, 0);
+  flyx_tensor_view tv_gate_q8{"gate_q8", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, q8_gu.data(), q8_gu.size()};
+  flyx_tensor_view tv_up_q4{"up_q4", FLYX_DT_GGML_Q4_0, 3, {E, I, H}, q4_up.data(), q4_up.size()};
+  flyx_tensor_view tv_dn_q8{"dn_q8", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, q8_dn.data(), q8_dn.size()};
+  flyx_weight weights_mix[] = {
+      {&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate_q8}, {&tv_up_q4}, {&tv_dn_q8}, {&tv_head},
+  };
+  weights_mix[3].activations = weights_mix[4].activations = weights_mix[5].activations = FLYX_ACT_Q8;
+  flyx_model_desc d_mix = d;
+  d_mix.weights = weights_mix;
+  flyx_load_estimate est_mix{};
+  require(estimate_load(&d_mix, &opts, 0, 0, &est_mix) == 0, "estimate_load mixed separate_gate_up CPU path");
+  require(est_mix.cpu_experts == 4, "mixed GGML separate_gate_up CPU path reports cpu_experts == 4");
+  {
+    BackendOptions mix_opt{};
+    require(parse_options(opts.options, &mix_opt, &err), err.c_str());
+    mix_opt.gpu_experts = 4;
+    mix_opt.keep_expert_archive = true;
+    resolve_nvfp4_decode(d_mix, &mix_opt);
+    flyx_bmodel m(mix_opt);
+    bind(&m, d_mix);
+    const auto& f = std::get<MoeBlock>(m.blocks[1]);
+    require(f.cold_gu && f.cold_up && f.cold_down && f.cold_gu->dtype == FLYX_DT_GGML_Q8_0 &&
+                f.cold_up->dtype == FLYX_DT_GGML_Q4_0 && f.cold_down->dtype == FLYX_DT_GGML_Q8_0,
+            "bind() preserves mixed separate gate/up dtypes on CPU path");
+    require(m.bytes == est_mix.weights_bytes && m.pinned_bytes == est_mix.offload_pinned_bytes &&
+                m.host_bytes - m.pinned_bytes == est_mix.offload_pageable_bytes,
+            "mixed separate_gate_up CPU estimate matches bind() device, pinned, and pageable bytes");
+  }
+}
+
+void separate_gate_up_cold_visit() {
+  uint64_t s = 0x9e3779b97f4a7c15ull;
+  auto rng = [&]() -> uint64_t {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return s * 0x2545f4914f6cdd1dull;
+  };
+  constexpr int E = 4, H = 256, I = 128, top_k = 2, n_rows = 3;
+  const int pairs = n_rows * top_k;
+  const int ids[pairs] = {2, 3, 2, 2, 3, 2};
+  const int slots[pairs] = {0, 2, 3, 5, 1, 4};  // grouped: expert 2 has 4 slots, expert 3 has 2 slots
+  const int offsets[3] = {0, 4, 6};
+  const ColdMatrix::Groups groups{ids, slots, offsets, 2, top_k};
+  std::vector<float> x_raw(size_t(n_rows) * H);
+  for (auto& v : x_raw) v = float(int(rng() % 4097) - 2048) / 1024.f;
+  RowPool rpool(2);
+  ColdPool cpool(2, 0);
+
+  auto fill_blocks = [&](int dtype, std::vector<uint8_t>& buf) {
+    const int bbytes = flyx_block_bytes(dtype);
+    for (auto& b : buf) b = uint8_t(rng());
+    for (size_t i = 0; i < buf.size(); i += size_t(bbytes)) {
+      if (dtype == FLYX_DT_GGML_NVFP4) {
+        for (int g = 0; g < 4; ++g) buf[i + g] = uint8_t(40 + rng() % 40);
+      } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_0) {
+        buf[i] = uint8_t(rng());
+        buf[i + 1] = uint8_t(0x34 | ((i / size_t(bbytes)) % 2) << 7);
+      } else if (dtype == FLYX_DT_GGML_IQ3_XXS) {
+        buf[i] = uint8_t(rng());
+        buf[i + 1] = 0x34;
+      }
+    }
+  };
+
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+    const int per = flyx_block_values(dtype), bbytes = flyx_block_bytes(dtype);
+    const size_t gu_row = size_t(H / per) * bbytes;
+    const size_t dn_row = size_t(I / per) * bbytes;
+    std::vector<uint8_t> gate_raw(size_t(E) * I * gu_row);
+    std::vector<uint8_t> up_raw(size_t(E) * I * gu_row);
+    std::vector<uint8_t> stacked_raw(size_t(E) * (2 * I) * gu_row);
+    std::vector<uint8_t> dn_raw(size_t(E) * H * dn_row);
+    fill_blocks(dtype, gate_raw);
+    fill_blocks(dtype, up_raw);
+    fill_blocks(dtype, dn_raw);
+    for (int e = 0; e < E; ++e) {
+      std::memcpy(stacked_raw.data() + size_t(e) * (2 * I) * gu_row, gate_raw.data() + size_t(e) * I * gu_row,
+                  size_t(I) * gu_row);
+      std::memcpy(stacked_raw.data() + (size_t(e) * (2 * I) + I) * gu_row, up_raw.data() + size_t(e) * I * gu_row,
+                  size_t(I) * gu_row);
+    }
+    flyx_tensor_view tv_gate{"gate", dtype, 3, {E, I, H}, gate_raw.data(), gate_raw.size()};
+    flyx_tensor_view tv_up{"up", dtype, 3, {E, I, H}, up_raw.data(), up_raw.size()};
+    flyx_tensor_view tv_stk{"gu", dtype, 3, {E, 2 * I, H}, stacked_raw.data(), stacked_raw.size()};
+    flyx_tensor_view tv_dn{"dn", dtype, 3, {E, H, I}, dn_raw.data(), dn_raw.size()};
+    flyx_weight w_gate{&tv_gate}, w_up{&tv_up}, w_stk{&tv_stk}, w_dn{&tv_dn};
+    if (dtype == FLYX_DT_GGML_Q8_0) w_gate.activations = w_up.activations = w_stk.activations = w_dn.activations = FLYX_ACT_Q8;
+    for (bool gpu_order : {false, true}) {
+      const bool exact = gpu_order;
+      const float beta = gpu_order ? 0.f : 6.f, lbeta = gpu_order ? 0.f : 8.f;
+      std::vector<float> ref_visit;
+      for (int simd : {0, 256, 512}) {
+        ColdMatrix cm_gate(w_gate, 2, expert_layout(w_gate, true)), cm_up(w_up, 2, expert_layout(w_up, true)),
+            cm_stk(w_stk, 2, expert_layout(w_stk, true)), cm_dn(w_dn, 2, expert_layout(w_dn, true));
+        cm_gate.resolve(simd, true, true, gpu_order, exact);
+        cm_up.resolve(simd, true, true, gpu_order, exact);
+        cm_stk.resolve(simd, true, true, gpu_order, exact);
+        cm_dn.resolve(simd, true, true, gpu_order, exact);
+
+        std::vector<float> x_in = x_raw;
+        std::vector<ColdQ8> q_in(size_t(n_rows) * (H / 32));
+        for (int r = 0; r < n_rows; ++r) {
+          cm_gate.prepare(x_in.data() + size_t(r) * H, false);
+          cm_gate.quantize(x_in.data() + size_t(r) * H, q_in.data() + size_t(r) * (H / 32));
+        }
+        std::vector<float> act_stk(size_t(pairs) * I, -1.f), act_sep(size_t(pairs) * I, -2.f);
+        cm_stk.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_stk.data());
+        cm_gate.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_sep.data(), &cm_up);
+        const std::string tag = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") +
+                                (gpu_order ? " gpu" : " ggml") + " simd=" + std::to_string(simd);
+        require(act_stk == act_sep, ("separate ColdMatrix::project == stacked: " + tag).c_str());
+
+        std::vector<float> act_v_stk(size_t(pairs) * I, 0.f), out_v_stk(size_t(pairs) * H, 0.f);
+        std::vector<float> act_v_sep(size_t(pairs) * I, 0.f), out_v_sep(size_t(pairs) * H, 0.f);
+        std::vector<ColdQ8> q_dn_stk(size_t(pairs) * (I / 32)), q_dn_sep(size_t(pairs) * (I / 32));
+        auto prep_stk = [&](int slot) {
+          cm_dn.prepare(act_v_stk.data() + size_t(slot) * I, false);
+          cm_dn.quantize(act_v_stk.data() + size_t(slot) * I, q_dn_stk.data() + size_t(slot) * (I / 32));
+        };
+        auto prep_sep = [&](int slot) {
+          cm_dn.prepare(act_v_sep.data() + size_t(slot) * I, false);
+          cm_dn.quantize(act_v_sep.data() + size_t(slot) * I, q_dn_sep.data() + size_t(slot) * (I / 32));
+        };
+        cold_visit(cpool, {&cm_stk, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_stk.data(),
+                           q_dn_stk.data(), out_v_stk.data(), prep_stk});
+        cold_visit(cpool, {&cm_gate, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_sep.data(),
+                           q_dn_sep.data(), out_v_sep.data(), prep_sep, &cm_up});
+        require(out_v_stk == out_v_sep, ("separate cold_visit == stacked cold_visit: " + tag).c_str());
+        if (ref_visit.empty()) ref_visit = out_v_sep;
+        require(out_v_sep == ref_visit, ("separate cold_visit ISA-invariant: " + tag).c_str());
+      }
+    }
+  }
+
+  for (int up_dtype : {FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ3_XXS}) {
+    const size_t g_row = size_t(H / 32) * 34;
+    const size_t u_row = size_t(H / flyx_block_values(up_dtype)) * flyx_block_bytes(up_dtype);
+    const size_t d_row = size_t(I / 32) * 34;
+    std::vector<uint8_t> g_raw(size_t(E) * I * g_row), u_raw(size_t(E) * I * u_row), d_raw(size_t(E) * H * d_row);
+    fill_blocks(FLYX_DT_GGML_Q8_0, g_raw);
+    fill_blocks(up_dtype, u_raw);
+    fill_blocks(FLYX_DT_GGML_Q8_0, d_raw);
+    flyx_tensor_view tv_g{"g", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, g_raw.data(), g_raw.size()};
+    flyx_tensor_view tv_u{"u", up_dtype, 3, {E, I, H}, u_raw.data(), u_raw.size()};
+    flyx_tensor_view tv_d{"d", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, d_raw.data(), d_raw.size()};
+    flyx_weight wg{&tv_g}, wu{&tv_u}, wd{&tv_d};
+    wg.activations = wu.activations = wd.activations = FLYX_ACT_Q8;
+    ColdMatrix cm_g(wg, 2, expert_layout(wg, true)), cm_u(wu, 2, expert_layout(wu, true)),
+        cm_d(wd, 2, expert_layout(wd, true));
+    cm_g.resolve(512, true, true, false, false);
+    cm_u.resolve(512, true, true, false, false);
+    cm_d.resolve(512, true, true, false, false);
+
+    std::vector<float> x_g = x_raw, x_u = x_raw;
+    std::vector<ColdQ8> q_g(size_t(n_rows) * (H / 32)), q_u(size_t(n_rows) * (H / 32));
+    for (int r = 0; r < n_rows; ++r) {
+      cm_g.prepare(x_g.data() + size_t(r) * H, false);
+      if (cm_g.uses_quant()) cm_g.quantize(x_g.data() + size_t(r) * H, q_g.data() + size_t(r) * (H / 32));
+      cm_u.prepare(x_u.data() + size_t(r) * H, false);
+      if (cm_u.uses_quant()) cm_u.quantize(x_u.data() + size_t(r) * H, q_u.data() + size_t(r) * (H / 32));
+    }
+    std::vector<float> act_ref(size_t(pairs) * I, 0.f), out_ref(size_t(pairs) * H, 0.f);
+    std::vector<ColdQ8> q_dn_ref(size_t(pairs) * (I / 32));
+    for (int g = 0; g < groups.count; ++g) {
+      const int off = groups.offsets[g], cnt = groups.offsets[g + 1] - off, expert = groups.ids[groups.slots[off]];
+      std::vector<float> g_out(size_t(cnt) * I), u_out(size_t(cnt) * I);
+      cm_g.project_tile(expert, 0, I, groups.slots + off, cnt, top_k, x_g.data(), q_g.data(), g_out.data(), I);
+      cm_u.project_tile(expert, 0, I, groups.slots + off, cnt, top_k, x_u.data(),
+                        cm_u.uses_quant() ? q_u.data() : nullptr, u_out.data(), I);
+      for (int r = 0; r < cnt; ++r) {
+        const int slot = groups.slots[off + r];
+        float* dst = act_ref.data() + size_t(slot) * I;
+        for (int c = 0; c < I; ++c) {
+          const float gv = g_out[size_t(r) * I + c], uv = u_out[size_t(r) * I + c];
+          dst[c] = (gv / (1.f + std::exp(-gv))) * uv;
+        }
+        cm_d.prepare(dst, false);
+        cm_d.quantize(dst, q_dn_ref.data() + size_t(slot) * (I / 32));
+      }
+      std::vector<float> d_out(size_t(cnt) * H);
+      cm_d.project_tile(expert, 0, H, groups.slots + off, cnt, 1, act_ref.data(), q_dn_ref.data(), d_out.data(), H);
+      for (int r = 0; r < cnt; ++r)
+        std::memcpy(out_ref.data() + size_t(groups.slots[off + r]) * H, d_out.data() + size_t(r) * H,
+                    size_t(H) * sizeof(float));
+    }
+
+    std::vector<float> act_got(size_t(pairs) * I, 0.f), out_got(size_t(pairs) * H, 0.f);
+    std::vector<ColdQ8> q_dn_got(size_t(pairs) * (I / 32));
+    auto prep_dn = [&](int slot) {
+      cm_d.prepare(act_got.data() + size_t(slot) * I, false);
+      cm_d.quantize(act_got.data() + size_t(slot) * I, q_dn_got.data() + size_t(slot) * (I / 32));
+    };
+    cold_visit(cpool, {&cm_g, &cm_d, groups, 0.f, 0.f, x_g.data(), q_g.data(), act_got.data(), q_dn_got.data(),
+                       out_got.data(), prep_dn, &cm_u, x_u.data(), cm_u.uses_quant() ? q_u.data() : nullptr});
+    require(out_got == out_ref,
+            (std::string("mixed separate cold_visit (Q8_0 + ") +
+             (up_dtype == FLYX_DT_GGML_Q4_0 ? "Q4_0" : "IQ3_XXS") + ")")
+                .c_str());
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -3333,6 +3665,8 @@ int main(int argc, char** argv) {
     plan_apply_validation();
     prefill_slab_reclaim_on_close();
     resolve_expert_path_guards();
+    separate_gate_up_cpu_offload();
+    separate_gate_up_cold_visit();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

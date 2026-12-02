@@ -124,35 +124,42 @@ void ColdMatrix::resolve(int simd, bool integer, bool fast, bool gpu, bool exact
            : float_dot ? project_rows<Inputs::floats>
                        : project_rows<Inputs::scalar>;
 }
+void ColdMatrix::project_tile(int expert, int r0, int r1, const int* slots, int count, int divisor,
+                              const float* values, const ColdQ8* quant, float* out, size_t ld_out) const {
+  const auto* w = data.data() + size_t(expert) * rows * stride;
+  ActRows x{slots, count, divisor, cols, dtype, values, quant, scales.empty() ? 1.f : scales[expert], float_dot,
+            quant_dot};
+  const auto fn = count > 1 && shared_kernel ? shared_kernel : kernel;
+  fn(w, stride, r0, r1, x, out, ld_out);
+}
+
 void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1, bool gate, float beta,
-                                 float linear_beta, const float* values, const ColdQ8* quant, float* output) const {
-  const int width = gate ? rows / 2 : rows;
+                                 float linear_beta, const float* values, const ColdQ8* quant, float* output,
+                                 const ColdMatrix* up, const float* up_values, const ColdQ8* up_quant) const {
+  const int width = up ? rows : (gate ? rows / 2 : rows);
   constexpr int tile = 32;
   float lo[ColdShape::chunk * tile], hi[ColdShape::chunk * tile];
-  const int expert = groups.ids[groups.slots[groups.offsets[group]]] - first;
-  const auto* w = data.data() + size_t(expert) * rows * stride;
+  const int phys = groups.ids[groups.slots[groups.offsets[group]]];
+  const int expert = phys - first;
+  const int up_expert = up ? phys - up->first : 0;
+  const float* u_val = up_values ? up_values : values;
+  const ColdQ8* u_q8 = up_quant ? up_quant : quant;
+  const int divisor = gate ? groups.top_k : 1;
   for (int offset = groups.offsets[group]; offset < groups.offsets[group + 1];) {
     const int count = std::min(ColdShape::chunk, groups.offsets[group + 1] - offset);
-    ActRows x{groups.slots + offset,
-              count,
-              gate ? groups.top_k : 1,
-              cols,
-              dtype,
-              values,
-              quant,
-              scales.empty() ? 1.f : scales[expert],
-              float_dot,
-              quant_dot};
-    const auto project_tile = count > 1 && shared_kernel ? shared_kernel : kernel;
+    const int* slots = groups.slots + offset;
     if (!gate && count == 1) {
-      kernel(w, stride, j0, j1, x, output + size_t(*x.slots) * width + j0, width);
+      project_tile(expert, j0, j1, slots, 1, 1, values, quant, output + size_t(*slots) * width + j0, width);
     } else {
       for (int j = j0; j < j1; j += tile) {
         const int stop = std::min(j + tile, j1);
-        project_tile(w, stride, j, stop, x, lo, tile);
-        if (gate) project_tile(w, stride, width + j, width + stop, x, hi, tile);
+        project_tile(expert, j, stop, slots, count, divisor, values, quant, lo, tile);
+        if (up)
+          up->project_tile(up_expert, j, stop, slots, count, divisor, u_val, u_q8, hi, tile);
+        else if (gate)
+          project_tile(expert, width + j, width + stop, slots, count, divisor, values, quant, hi, tile);
         for (int r = 0; r < count; ++r) {
-          const size_t at = size_t(x.slots[r]) * width + j;
+          const size_t at = size_t(slots[r]) * width + j;
           if (gate && exact_situ) {
             cold_situ_exact(lo + r * tile, hi + r * tile, stop - j, beta, linear_beta, output + at);
           } else if (gate) {
@@ -171,8 +178,9 @@ void ColdMatrix::project_columns(const Groups& groups, int group, int j0, int j1
 }
 
 void ColdMatrix::project(RowPool& pool, const Groups& groups, bool gate, float beta, float linear_beta,
-                         const float* values, const ColdQ8* quant, float* output) const {
-  const int width = gate ? rows / 2 : rows;
+                         const float* values, const ColdQ8* quant, float* output, const ColdMatrix* up,
+                         const float* up_values, const ColdQ8* up_quant) const {
+  const int width = up ? rows : (gate ? rows / 2 : rows);
   constexpr size_t rows_per_line = 64 / sizeof(float);
   const size_t lines = (size_t(width) + rows_per_line - 1) / rows_per_line;
   pool.run(size_mul(size_t(groups.count), lines), [&](size_t begin, size_t end) {
@@ -182,7 +190,8 @@ void ColdMatrix::project(RowPool& pool, const Groups& groups, bool gate, float b
       const size_t stop_line = std::min(end, (group + 1) * lines);
       const int j0 = int((begin % lines) * rows_per_line);
       const int j1 = int(std::min(size_t(width), (stop_line - group * lines) * rows_per_line));
-      project_columns(groups, int(group), j0, j1, gate, beta, linear_beta, values, quant, output);
+      project_columns(groups, int(group), j0, j1, gate, beta, linear_beta, values, quant, output, up, up_values,
+                      up_quant);
       begin = stop_line;
     }
   });
@@ -190,7 +199,7 @@ void ColdMatrix::project(RowPool& pool, const Groups& groups, bool gate, float b
 
 void cold_visit(ColdPool& pool, const ColdVisit& v) {
   const ColdMatrix &gu = *v.gate_up, &dn = *v.down;
-  const int width = gu.rows / 2;
+  const int width = v.up ? gu.rows : gu.rows / 2;
   // Tasks of 32 SiTU columns (64 weight rows) and of 64 down rows: some 80 KiB of NVFP4 weights each at Inkling's
   // shapes, several a worker even for one expert.
   constexpr int kGateCols = 32, kDownRows = 64;
@@ -221,7 +230,7 @@ void cold_visit(ColdPool& pool, const ColdVisit& v) {
       };
       try {
         gu.project_columns(v.groups, g, part * kGateCols, std::min(width, (part + 1) * kGateCols), true, v.beta,
-                           v.linear_beta, v.values, v.quant, v.act);
+                           v.linear_beta, v.values, v.quant, v.act, v.up, v.up_values, v.up_quant);
       } catch (...) {
         failed.store(true, std::memory_order_relaxed);
         finish();

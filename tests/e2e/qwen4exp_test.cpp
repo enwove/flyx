@@ -927,14 +927,115 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     }
     check(weights(e) == at_load, "a count and back returns the load's device bytes exactly");
   }
-  {  // off the mapped path: every expert of these layers stays on the device, full residency's tokens and bytes
+  // Hybrid cold experts on qwen4exp_wide (layer 0: Q8_0 gate + Q4_0 up; layer 1: Q8_0 gate + Q8_0 up + Q8_0 down):
+  // layer 1 takes hybrid=1 (and hybrid=2 under moe_situ=exact), matching full residency bit-for-bit.
+  for (const std::string& hopt : std::vector<std::string>{
+           ",gpu_experts=8,expert_hybrid=1,expert_hybrid_share=100",
+           ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
+           ",gpu_experts=8,expert_hybrid=2,expert_hybrid_share=100,moe_situ=exact"}) {
     Engine e;
-    const std::string cpu = ",gpu_experts=8,expert_direct=0";
-    load(e, cpu);
-    const auto est = estimate(e, cpu);
-    check(!est.cpu_experts && est.experts_per_layer == 0, "expert_direct=0 leaves no cold expert to the CPU");
-    check(weights(e) == full_weights, "expert_direct=0 keeps every separately stored expert on the device");
-    check(fresh_generate(e, greedy) == want, "expert_direct=0: full residency's tokens");
+    load(e, hopt);
+    check(weights(e) < full_weights, "hybrid offloads separate gate/up (" + hopt + ")");
+    if (hopt.find("moe_situ=exact") == std::string::npos) {
+      check(fresh_generate(e, greedy) == want, "hybrid greedy tokens == full residency (" + hopt + ")");
+      check(fresh_generate(e, sampled) == want_sampled, "hybrid sampled tokens == full residency (" + hopt + ")");
+    }
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  // CPU cold-expert path on qwen4exp_wide (mixed Q8_0+Q4_0 and Q8_0+Q8_0): cold experts actually offload,
+  // AVX-512 == AVX2, and spec == plain (Gate 4).
+  {
+    std::vector<int32_t> cpu8_512;
+    for (const std::string& copt : std::vector<std::string>{
+             ",gpu_experts=8,expert_direct=0,expert_simd=512",
+             ",gpu_experts=8,expert_direct=0,expert_simd=256",
+             ",gpu_experts=8,expert_direct=0,expert_cpu_driver=0",
+             ",gpu_experts=0,expert_direct=0"}) {
+      Engine e;
+      load(e, copt);
+      const auto est = estimate(e, copt);
+      check(est.experts_per_layer == 32 && est.cpu_experts > 0, "CPU path offloads separate gate/up (" + copt + ")");
+      check(weights(e) < full_weights, "CPU path reduces device weights (" + copt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=512") cpu8_512 = tok;
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=256")
+        check(tok == cpu8_512, "qwen4exp_wide CPU path: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+  }
+  // NVFP4 + Q8_0 separate gate/up (qwen4exp_nvfp4): resolves to q8x automatically, so full residency == mapped ==
+  // hybrid=1 == hybrid=2 == CPU path (expert_cpu_order=gpu) bit-for-bit across splits and SIMD widths, and spec == plain.
+  {
+    const std::string nv_path = dir + "/qwen4exp_nvfp4.gguf";
+    auto load_nv = [&](Engine& e, const std::string& options) {
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = base + options;
+      opt.prefill_chunk = 32;
+      opt.max_ctx = 128;
+      load_or_throw(e, nv_path, opt, "qwen4exp_nvfp4" + options);
+    };
+    auto est_nv = [&](Engine& e, const std::string& options) {
+      const std::string all = base + options;
+      flyx_open_options oo{};
+      oo.options = all.c_str();
+      flyx_load_estimate est{};
+      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
+              "estimate_load nvfp4 (" + options + ")");
+      return est;
+    };
+    std::vector<int32_t> nv_want, nv_want_sampled;
+    uint64_t nv_full_weights = 0;
+    {
+      Engine full;
+      load_nv(full, "");
+      nv_want = fresh_generate(full, greedy);
+      nv_want_sampled = fresh_generate(full, sampled);
+      nv_full_weights = weights(full);
+      const auto est = est_nv(full, "");
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
+    }
+    for (const std::string& opt : std::vector<std::string>{
+             ",gpu_experts=0,expert_path=mapped",
+             ",gpu_experts=16,expert_path=mapped",
+             ",gpu_experts=32,expert_path=mapped,expert_gather=0",
+             ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100",
+             ",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100",
+             ",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
+             ",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100",
+             ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100",
+             ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0",
+             ",gpu_experts=0,expert_direct=0,expert_simd=512",
+             ",gpu_experts=0,expert_direct=0,expert_simd=256",
+             ",gpu_experts=16,expert_direct=0,expert_simd=512",
+             ",gpu_experts=32,expert_direct=0,expert_simd=512",
+             ",gpu_experts=32,expert_direct=0,expert_simd=256",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_driver=0"}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4 q8x gpu-identical (" + opt + ")");
+      check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
+      check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 q8x greedy == full residency (" + opt + ")");
+      check(fresh_generate(e, sampled) == nv_want_sampled, "qwen4exp_nvfp4 q8x sampled == full residency (" + opt + ")");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+    // Explicit ggml order on qwen4exp_nvfp4 CPU path: AVX-512 == AVX2 and spec == plain.
+    std::vector<int32_t> ggml_512;
+    for (const std::string& opt : std::vector<std::string>{
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=512",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=256"}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.cpu_experts > 0, "qwen4exp_nvfp4 ggml order reports cpu_experts > 0 (" + opt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (ggml_512.empty())
+        ggml_512 = tok;
+      else
+        check(tok == ggml_512, "qwen4exp_nvfp4 CPU ggml order: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
   }
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).

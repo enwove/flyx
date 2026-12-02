@@ -1111,13 +1111,14 @@ __global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFi
   if (c0 >= N_work) return;
   float* orow = a.out + size_t(pair) * a.ld_out;
   if (!v.late) {
+    if (a.only_if_late) return;
     const int col = c0 + lane;
     if (lane >= COLS || col >= N_work) return;
     const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
     if constexpr (FUSE_ACT)
       orow[col] = situ_val(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta);
     else
-      orow[col] = __ldcv(raw + col);
+      orow[col] = __ldcv(raw + a.col_off + col);
     return;
   }
   const int pid[1] = {pair};

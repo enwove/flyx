@@ -442,7 +442,7 @@ struct MoeBlock {
   Lin shared_gu, shared_down;
   float* shared_router = nullptr;
   const MappedExpertPair* mapped = nullptr;
-  std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+  std::shared_ptr<ColdMatrix> cold_gu, cold_up, cold_down;
   uint32_t* route_histogram = nullptr;
   const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;
