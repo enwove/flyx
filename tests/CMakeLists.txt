@@ -240,6 +240,8 @@ flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
+add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(packed_rows_test backends/common/packed_rows_test.cpp)
 add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
@@ -578,8 +580,8 @@ flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/b
 # Two builds' flyx bench --prompts records of one command: the same answers and rounds over the prompts both hold, and
 # what fails (bench/ab/same_runs.py; records made up, no model).
 flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
-# bench/tiers/tiers_table.py's table and --recommended JSON on an output directory made up (no model): a mismatched
-# drafter excluded and refused, a workload timing no decode a failure.
+# bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
+# model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
@@ -719,7 +721,10 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
+  # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
+  set_tests_properties(cuda_sticky_error PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
   # The driver refusing the host-page probe: no load fails, the CPU path where experts are cold (a process of its own).
   flyx_register_test(cuda_expert_probe_refused cuda_loader_test probe-refused)
   # The probe refused once for want of host memory: probed again at the next call (a process of its own).
@@ -737,9 +742,14 @@ if(TARGET flyx-cuda)
   # windows) and Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped).
   add_dependencies(runtime_estimate_test flyx-cuda)
   flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
+                     ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
                      ${ASSETS}/tiny_llama_nvfp4.flyx
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
-                     ${qwen4exp_assets}/qwen4exp_coder.gguf ${qwen4exp_assets}/qwen4exp_parent.gguf
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf+${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/dspark-tiny-q8.gguf:dspark
+                     ${qwen4exp_assets}/qwen4_plain.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf
+                     ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
+                     ${qwen4exp_assets}/qwen4exp_parent.gguf
                      ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
   set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
 

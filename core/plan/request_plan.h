@@ -38,6 +38,11 @@ struct PlanPoint {
   double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
 };
 
+// Pre-request reply length prior (tokens) before any request finishes: shared by load-time pass-width pricing
+// (pass_width.cpp) and per-request plan estimation (request_plans.cpp), replaced on the first completed request by the
+// online reply-length EWMA (dyn_.output_ewma) or an explicit max_tokens.
+inline constexpr int kReplyGuess = 512;
+
 // A request as expected at its boundary.
 struct RequestSpan {
   int reused = 0;   // positions already in the session's state
@@ -48,27 +53,28 @@ struct RequestSpan {
   double tokens_per_round = 1;
 };
 
-// The link's rates; 0 where not known (kDefaultLinkBytesPerMs stands in).
+// The link's rates; 0 where the backend provides no measurement (kDefaultLinkBytesPerMs is the fallback).
 struct LinkModel {
-  double bytes_per_ms = 0;         // a round's and a pass's reads over the link
+  double bytes_per_ms = 0;         // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
   double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
   double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
-  // The most a residency change took against that price (the backend's own time for it over the price of the pages
-  // it planned): 1 until one took longer.  Only changes that planned pages count: a move of the session's placement
-  // alone has none to price, its time is relayout_ms's.
+  // What residency changes took against that price (the backend's own time for one over the price of the pages it
+  // planned), the recent ones' lower median: 1 until changes took longer.  Only changes that planned pages count: a
+  // move of the session's placement alone has none to price, its time is relayout_ms's.
   double switch_scale = 1;
-  // The most a move took beside its residency change and its state's legs: the session's sequences freed and made
-  // again, their graphs captured.  0 until a move was measured.
+  // What moves took beside their residency change and their state's legs (the session's sequences freed and made
+  // again, their graphs captured), the recent ones' lower median.  0 until a move was measured.
   double relayout_ms = 0;
   // A session's state through host memory and back (the snapshot's bytes each way, both counted, a millisecond): its
-  // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the slowest a
-  // move took.  0: priced as pages.
+  // pieces allocated, saved, loaded, as a move takes it; the calibration's scratch state at load, then the recent
+  // moves' lower median.  0: priced as pages.
   double state_bytes_per_ms = 0;
   // A decode round's parts against their bytes at the link's rate (fit_rounds, from the measured rounds; 1: as priced).
   // cold_cost, its cold experts' (uniform routing's bytes): below 1 where the backend keeps the experts the routes
   // favour, above 1 where scattered cold reads run under the link's rate (a few experts resident: about 6).
-  // other_cost, its hosted copies' scans and exact host reads (whole streams: the link's own rate against the default
-  // one; x8, PCIe 5.0 x8: about 0.5).  A prefill pass's rows touch nearly every expert and read at the link's rate.
+  // other_cost, its hosted copies' scans and exact host reads (whole streams: near 1 against the measured link rate,
+  // or the ratio to the fallback when the backend provides no link_rate).  A prefill pass's rows touch nearly every
+  // expert and read at the link's rate.
   double cold_cost = 1, other_cost = 1;
 };
 constexpr double kColdLeast = 0.02, kColdMost = 50;  // the cold cost's bounds
@@ -80,14 +86,17 @@ struct RoundSample {
   double round_ms = 0, cold_ms = 0, other_ms = 0;
 };
 // What the samples give: round_ms = compute_ms + cold x cold_ms + other x other_ms, by least squares beside a ridge
-// towards the prices themselves (cold 1, other 1) of one weight for both, so that a residual goes mostly to the part
-// that dominates the rounds: rounds at a short position teach the cold cost, rounds past the switch with copies hosted
-// the other.  A compute below 0 is refitted at 0, the costs within their bounds.
+// towards the prices themselves (cold 1, other 1) of one weight for both (0.3 of a sample at the larger part's size,
+// and 0.3 toward zero compute), so that a residual goes mostly to the part that dominates the rounds: rounds at a short
+// position teach the cold cost, rounds past the switch with copies hosted the other.  A compute below 0 is refitted at
+// 0, the costs within their bounds.
 struct RoundFit {
   double cold = 1, other = 1, compute_ms = 0;
 };
 RoundFit fit_rounds(const RoundSample* samples, int n);
-constexpr double kDefaultLinkBytesPerMs = 16e6;  // 16 GB/s: a PCIe 4.0 x16 link's copies, or 5.0 x8
+// Fallback host-to-device rate used ONLY when the backend does not provide flyx_backend_api::link_rate (e.g. cpu_ref)
+// or its measurement fails; not a tuned constant for GPU links.
+constexpr double kDefaultLinkBytesPerMs = 16e6;
 
 struct SwitchPolicy {
   double min_gain = 0.02;   // of the request's predicted time

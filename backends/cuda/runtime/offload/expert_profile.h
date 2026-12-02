@@ -28,9 +28,6 @@ uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes);
 // and last 64 KiB.
 uint64_t fingerprint_tensor(uint64_t h, const flyx_tensor_view* v, bool whole);
 
-// A shipped row is indexed by the router and its selection bias, independently of expert quantization.
-std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts);
-
 std::filesystem::path expert_profile_folder(const std::string& option);
 std::filesystem::path expert_profile_file(const std::filesystem::path& folder, uint64_t fingerprint);
 

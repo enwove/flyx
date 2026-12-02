@@ -189,10 +189,18 @@ size_t vmm_granularity() {
   return v.missing.empty() && v.gran > 0 ? v.gran : (2ull << 20);
 }
 
+size_t vmm_piece_bytes() {
+  const Vmm& v = vmm();
+  return v.missing.empty() && v.gran > 0 ? piece_of(v) : kPieceBytes;
+}
+
 void DevicePieces::release() {
   if (!va && handles.empty()) return;
   const Vmm& v = vmm();
   if (va) {
+    // Unlike cudaFree, cuMemUnmap does not synchronize pending GPU transfers or kernels; drain before unmapping so
+    // in-flight work (e.g. asynchronous H2D copies into a weight arena) cannot fault the CUDA context.
+    if (mapped) (void)cudaDeviceSynchronize();
     if (granule_mappings) {
       for (size_t o = 0; o < mapped; o += v.gran) v.unmap(CUdeviceptr(va) + o, v.gran);
     } else {
@@ -214,6 +222,11 @@ std::atomic<bool> g_vmm_fallback{false};
 }  // namespace
 
 bool vmm_supported() { return vmm().missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed); }
+
+size_t weight_arena_piece() {
+  const Vmm& v = vmm();
+  return v.missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed) ? piece_of(v) : 0;
+}
 
 size_t pieces_floor() {
   const Vmm& v = vmm();
@@ -592,6 +605,7 @@ void prefill_vmm_free(flyx_bmodel* m) {
   if (!m) return;
   const Vmm& v = vmm();
   if (m->prefill_va && v.missing.empty() && m->prefill_slab) {
+    (void)cudaDeviceSynchronize();
     const size_t g = m->prefill_slab->gran;
     for (size_t o = 0; o < m->prefill_va_bytes; o += g) v.unmap(CUdeviceptr(m->prefill_va) + o, g);
     v.address_free(CUdeviceptr(m->prefill_va), m->prefill_va_bytes);
@@ -1006,12 +1020,12 @@ void flyx_seq::create_stage_stream() {
   if (dry || staging.empty() || stage_side.st) return;
   int least = 0, greatest = 0;
   CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-  CK(cudaStreamCreateWithPriority(&stage_side.st, cudaStreamNonBlocking, greatest));
-  CK(cudaEventCreateWithFlags(&stage_side.fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&stage_side.join, cudaEventDisableTiming));
+  CK(create_stream_priority(&stage_side.st, cudaStreamNonBlocking, greatest));
+  CK(create_event_flags(&stage_side.fork, cudaEventDisableTiming));
+  CK(create_event_flags(&stage_side.join, cudaEventDisableTiming));
   for (auto* evs : {&stage_ready, &stage_free}) {  // a staging's, then a ring buffer's
     evs->resize(staging.size() + size_t(copy_ring));
-    for (auto& e : *evs) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    for (auto& e : *evs) CK(create_event_flags(&e, cudaEventDisableTiming));
   }
 }
 

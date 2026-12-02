@@ -32,6 +32,10 @@ struct OffloadPlan {
   std::array<size_t, 2> prefill_slots{};
   size_t largest_plane = 0;
   size_t resident_expert_bytes = 0, workspace_bytes = 0;
+  // Subsets of resident_expert_bytes and workspace_bytes not carved from DeviceArena: mapped expert pages
+  // (expert_pages) and allocations made after bind_model() turns off m->packing (prefill slots, CPU cold experts,
+  // placement buffers).  estimate_load() rounds only the arena-carved remainder to weight_arena_piece().
+  size_t mapped_expert_bytes = 0, post_bind_workspace_bytes = 0;
   size_t pinned_bytes = 0, pageable_bytes = 0;
   bool bounce_layers = false, direct = false;
   // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split) or

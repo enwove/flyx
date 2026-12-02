@@ -130,8 +130,9 @@ bool read_optional_token_limit(const ojson& body, const char* key, bool allow_ze
                                std::string* err);
 // temperature / top_p / top_k / seed / presence_penalty / frequency_penalty
 // from a request body; request values win over the server defaults for the thinking mode.
+// When explicit_profile is non-null, sets *explicit_profile = true if the request named a sampling_profile.
 bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* out, apps::SamplingMode* mode,
-                   std::string* err);
+                   std::string* err, bool* explicit_profile = nullptr);
 // "stop": a string or a list of strings.
 bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 

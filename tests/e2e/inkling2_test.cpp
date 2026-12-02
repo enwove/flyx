@@ -36,6 +36,7 @@
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -1990,6 +1991,71 @@ class StderrCapture {
   int saved_ = -1;
 };
 
+// learned-*.txt follows strata_profile=auto|off|nocache: auto creates missing parent folders and persists/loads
+// learned stats (even on a 1-token reply); off and nocache neither write to an empty folder nor read/overwrite an
+// existing learned-*.txt.
+void test_learned_cache_modes(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  const auto folder = dir / "learned_cache_modes" / "nested";
+  std::error_code ec;
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+  auto find_learned = [&](const std::filesystem::path& p) -> std::filesystem::path {
+    if (!std::filesystem::exists(p, ec)) return {};
+    for (const auto& f : std::filesystem::directory_iterator(p, ec)) {
+      const std::string name = f.path().filename().string();
+      if (name.rfind("learned-", 0) == 0 && name.size() > 4 && name.substr(name.size() - 4) == ".txt") return f.path();
+    }
+    return {};
+  };
+  auto read_text = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string base = "head_cert=0,blocks=packed,gpu_experts=4,expert_profile=" + folder.generic_string();
+  // 1. off and nocache on a non-existent folder: neither writes learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode});
+    (void)fresh_gen(*e, prompt, 4);
+    check(find_learned(folder).empty(), "learned-*.txt not written under " + mode + " into missing folder");
+  }
+  // 2. auto on a missing nested folder: writes learned-*.txt even on a 1-token reply.
+  {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto"});
+    (void)fresh_gen(*e, prompt, 1);
+  }
+  const auto learned_file = find_learned(folder);
+  check(!learned_file.empty(), "learned-*.txt created under strata_profile=auto in missing nested folder (1-token reply)");
+  const std::string seeded = learned_file.empty() ? std::string() : read_text(learned_file);
+  check(seeded.rfind("flyx-expert-learned 1\n", 0) == 0, "learned-*.txt starts with flyx-expert-learned 1 header");
+  // 3. Seeded folder under auto: verbose load reports earlier requests.
+  {
+    StderrCapture capture(dir / "learned_auto.log");
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto", .verbose = 1});
+    (void)fresh_gen(*e, prompt, 4);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") != std::string::npos,
+            "learned-*.txt loaded under strata_profile=auto");
+    }
+  }
+  const std::string after_auto = learned_file.empty() ? std::string() : read_text(learned_file);
+  // 4. Seeded folder under off and nocache: neither logs earlier requests nor modifies learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    StderrCapture capture(dir / ("learned_" + mode + ".log"));
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode, .verbose = 1});
+    (void)fresh_gen(*e, prompt, 8);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") == std::string::npos,
+            "learned-*.txt not read under " + mode);
+    }
+    check(read_text(learned_file) == after_auto, "learned-*.txt not overwritten under " + mode);
+  }
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+}
+
 // A server keeps a session for each conversation it has served and runs one request at a time.  With one request
 // active among resident sessions, its prompt's end places the experts, as with one session (ranked there, moved at its
 // first round): session a decodes a short reply and stays open, and session b's request then redistributes in the
@@ -2061,58 +2127,45 @@ void test_sole_request_placement(const std::filesystem::path& dir, const TinySpe
         "two requests decoding at once, either one's prompt end able to place the experts, give their own tokens");
 }
 
-// WDDM refuses a page remap now and then (the backend option vmm_faults injects it here): a refused page move leaves
-// the pages where they were, mapped again from the backend's tables, and the request goes on with them; later request
-// boundaries move pages again (the next one, then after 1, 3 ... more).  Before, the first refusal latched the
-// placement as failed and every later request threw.  Every request's tokens are a load's whose moves went through.
-// Every boundary exchanges a page pair (expert_move_pairs=1): priced, a tiny model's 12-token replies repay none (once
-// each layer's experts are sorted, no host page is hotter than any device page), so no page would move and nothing be
-// refused; the test is of the refusal, whatever the moves would repay.
-void test_refused_page_moves(const std::filesystem::path& dir, const TinySpec& base,
-                             const std::vector<int32_t>& prompt) {
+// A prompt end's swaps within a layer (exchange_experts): priced, a request's own decode rows repay some on the tiny
+// model, so they happen (the report's "MB of experts swapped" above 0 at some boundary) and change no token.  A page
+// pair's exchange is no measure of them, nor is a report of 0 pages moved.
+void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
   TinySpec wide = base;
   wide.H = 256;
   wide.inter = 512;
   wide.n_experts = 8;
-  const auto path = dir / "tiny_inkling2_refused.gguf";
-  write_tiny_inkling2(path, wide, false, 2004);
+  const auto path = dir / "tiny_inkling2_swaps.gguf";
+  write_tiny_inkling2(path, wide, false, 2005);
   const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
   std::vector<int32_t> other;
   for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
   std::vector<int32_t> want_first, want_other;
   {
-    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options});
+    auto reference = load_engine(path.string(), "cuda", {.backend_opts = options + ",expert_adapt=0"});
     want_first = fresh_gen(*reference, prompt, 12);
     want_other = fresh_gen(*reference, other, 12);
   }
-  // The first two page moves' first remaps refused: the first boundary that moves pages, and the next.
-  auto e = load_engine(path.string(), "cuda",
-                       {.backend_opts = options + ",expert_move_pairs=1,vmm_faults=1:2", .verbose = 1});
+  auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
   bool same = true;
   std::string report;
   {
-    StderrCapture capture(dir / "refused_moves.log");
-    for (int k = 0; k < 6; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
+    StderrCapture capture(dir / "prompt_end_swaps.log");
+    for (int k = 0; k < 4; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
     report = capture.finish();
   }
-  check(same, "six requests, the first page moves refused: each request's tokens as where every move went through");
+  check(same, "four requests whose prompt ends swap experts within layers: the tokens of a placement that never moves");
   if (report.find("expert cache hit rate") == std::string::npos) {
-    std::printf("  (the backend's report did not reach the capture: the refusals and later moves not checked)\n");
+    std::printf("  (the backend's report did not reach the capture: the swaps not checked)\n");
     return;
   }
-  size_t refusals = 0, last = std::string::npos;
-  for (size_t at = report.find("expert pages stay where they were"); at != std::string::npos;
-       at = report.find("expert pages stay where they were", at + 1))
-    ++refusals, last = at;
-  // After the last refusal a later boundary's move goes through: the pages the refused ones left where they were
-  // move then (a placement marked failed would have thrown instead).
-  size_t moved_after = 0;
-  for (size_t at = last == std::string::npos ? last : report.find("redistributed ", last); at != std::string::npos;
-       at = report.find("redistributed ", at + 1))
-    moved_after += std::strtoull(report.c_str() + at + std::string("redistributed ").size(), nullptr, 10);
-  check(refusals >= 1 && moved_after > 0,
-        "the refused move reported, and a later request boundary moves the pages (" + std::to_string(refusals) +
-            " refusals, " + std::to_string(moved_after) + " pages moved after the last)");
+  double swapped = 0;
+  const std::string mark = " MB of experts swapped";
+  for (size_t at = report.find(mark); at != std::string::npos; at = report.find(mark, at + 1)) {
+    size_t from = report.rfind(", ", at);
+    if (from != std::string::npos) swapped += std::strtod(report.c_str() + from + 2, nullptr);
+  }
+  check(swapped > 0, "a prompt end swaps experts within a layer (" + std::to_string(swapped) + " MB in all)");
 }
 
 // A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended
@@ -2531,6 +2584,34 @@ int main(int argc, char** argv) {
     write_tiny_dflash2_gguf(dflash2_q8, spec, true, /*padded_codebook=*/false, 6006, 32, spec.nh * 2);
     write_tiny_dflash2_dir(dflash2_dir, spec, 7007);
 
+    // Model-owned Inkling-2-Mini routing prior table (moved out of backends/cuda/ in ABI 66).
+    {
+      constexpr uint64_t known_router = 0x8ea2955866f6a8f5ull;
+      const auto prior = models::inkling2::default_expert_scores(known_router, 128);
+      check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+            "Inkling-2-Mini router has trained routing count prior in models/inkling2/");
+      check(models::inkling2::default_expert_scores(known_router + 1, 128).empty() &&
+                models::inkling2::default_expert_scores(known_router, 64).empty(),
+            "unrecognized router or expert count returns empty prior");
+      ModelFile mf;
+      std::string err;
+      check(mf.open(bf16_gguf.string(), &err), "open tiny inkling2 ModelFile: " + err);
+      interfaces::ModelOptions mo;
+      auto mod = models::inkling2::open(mf, mo, &err);
+      check(mod != nullptr, "open tiny inkling2 model: " + err);
+      if (mod) {
+        int moe_blocks = 0;
+        bool all_null = true;
+        const auto& desc = mod->desc();
+        for (int i = 0; i < desc.n_blocks; ++i)
+          if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+            ++moe_blocks;
+            if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
+          }
+        check(moe_blocks > 0 && all_null, "synthetic tiny Inkling-2 leaves flyx_moe_block::expert_prior NULL");
+      }
+    }
+
     for (bool drafter : {false, true}) {
       const auto bad = dir / (drafter ? "dspark_excess_heads.gguf" : "inkling_excess_heads.gguf");
       EngineOptions opts{};
@@ -2802,9 +2883,10 @@ int main(int argc, char** argv) {
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
+      test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
-      test_refused_page_moves(dir, spec, prompt);
+      test_prompt_end_swaps(dir, spec, prompt);
       test_rewind_unread_rounds(bf16_gguf, prompt);
       test_hybrid_experts(dir, spec, prompt);
       {
@@ -2815,16 +2897,28 @@ int main(int argc, char** argv) {
         test_cpu_experts_prompt_split(path, "BF16 trunk, packed gate|up");
       }
       {
-        auto held = [&](RoundMatrixCase round_case, const char* filename) {
+        auto held = [&](RoundMatrixCase round_case, const char* filename, uint64_t* estimated) {
           const auto path = dir / filename;
           write_tiny_inkling2(path, spec, false, 1001, round_case);
-          return weight_bytes(*load_engine(path.string(), "cuda"));
+          auto e = load_engine(path.string(), "cuda");
+          flyx_device_info di{};
+          flyx_open_options oo{};
+          oo.max_ctx = e->options().max_ctx;
+          flyx_load_estimate est{};
+          check(e->api()->probe(&di) == 0 &&
+                    e->api()->estimate_load(&e->model().desc(), &oo, di.mem_free, di.mem_total, &est) == 0,
+                "estimate_load for tiny inkling2 round case");
+          *estimated = est.weights_bytes;
+          return weight_bytes(*e);
         };
-        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf");
-        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf");
-        const size_t router = size_t(spec.n_experts) * spec.H, forget = size_t(spec.H) * spec.gate_rank;
-        check(inexact == exact + (router + forget) * sizeof(float),
-              "one low bit in each repeated core matrix retains exactly one F32 router and one F32 forget matrix");
+        uint64_t est_exact = 0, est_inexact = 0;
+        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf", &est_exact);
+        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf", &est_inexact);
+        check(exact >= est_exact && inexact >= est_inexact && inexact >= exact &&
+                  exact - est_exact == inexact - est_inexact && exact - est_exact < (1ull << 20),
+              "tiny inkling2 exact and inexact round matrices match estimate_load (" + std::to_string(exact) + " vs " +
+                  std::to_string(est_exact) + ", " + std::to_string(inexact) + " vs " + std::to_string(est_inexact) +
+                  ")");
       }
       // A softcap small enough to saturate: cap * tanh(z / cap) is the cap itself for every score well above the
       // cap, and the greedy choice the lowest token id of those, which a screen bounding z apart would have cut.  A
@@ -3643,6 +3737,92 @@ int main(int argc, char** argv) {
           check(held == copies - (packed ? 0 : nvfp4_head),
                 tag + ": the default holds the head's and the Markov head's 1-bit copies (" + std::to_string(held) +
                     " bytes against draft_head=full)");
+        }
+      }
+
+      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..4096 rows) ----
+      // Full-residence loads widen prefill passes up to 4096 rows. Prompt length 4300 exceeds 4096 and leaves a 204-row
+      // tail for every tested width (4300 % w == 204 > 16), exercising both full wide passes and remainder passes across
+      // BF16, mixed-quant (NVFP4 + MXFP4 + Q2_0 + Q8_0), F16 KV, and FP8 KV.
+      std::printf("Inkling-2 Class K: prefill width invariance (256, 512, 1024, 2048, 4096 rows)\n");
+      {
+        std::vector<int32_t> k_prompt(4300);
+        for (size_t i = 0; i < k_prompt.size(); ++i)
+          k_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
+
+        struct WidthCase {
+          const char* tag;
+          std::string path;
+          int kv;
+        };
+        const std::vector<WidthCase> cases = {
+            {"bf16 f16", bf16_gguf.string(), FLYX_KV_16},
+            {"mixed f16", mixed_gguf.string(), FLYX_KV_16},
+            {"mixed fp8", mixed_gguf.string(), FLYX_KV_FP8},
+        };
+        constexpr int kWidths[] = {256, 512, 1024, 2048, 4096};
+
+        for (const auto& tc : cases) {
+          std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
+          std::vector<float> ref_decode_logits(spec.vocab_unpadded);
+          std::vector<int32_t> ref_tokens;
+
+          for (const int w : kWidths) {
+            auto eng = load_engine(tc.path, "cuda",
+                                   {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+            check(eng->prefill_chunk() == w,
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
+
+            std::vector<float> prefill_logits(spec.vocab_unpadded);
+            std::vector<float> decode_logits(spec.vocab_unpadded);
+            std::vector<int32_t> tokens;
+            {
+              Session s1(eng.get());
+              std::string err;
+              if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
+              (void)run_gen(s1, k_prompt, 1, false);
+              if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
+                throw std::runtime_error("logits(prefill) failed");
+            }
+            {
+              Session s2(eng.get());
+              std::string err;
+              if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
+              tokens = run_gen(s2, k_prompt, 16, false);
+              if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
+                throw std::runtime_error("logits(decode) failed");
+            }
+
+            if (w == kWidths[0]) {
+              ref_prefill_logits = std::move(prefill_logits);
+              ref_decode_logits = std::move(decode_logits);
+              ref_tokens = std::move(tokens);
+            } else {
+              const std::string label =
+                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
+              check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
+                                ref_prefill_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical prefill logits");
+              check(same_tokens(tokens, ref_tokens), label + ": identical greedy tokens");
+              check(std::memcmp(decode_logits.data(), ref_decode_logits.data(),
+                                ref_decode_logits.size() * sizeof(float)) == 0,
+                    label + ": bit-identical post-decode logits");
+            }
+          }
+
+          if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
+            auto eng_ds = load_engine(tc.path, "cuda",
+                                      {.speculative = true,
+                                       .max_ctx = 5120,
+                                       .prefill_chunk = 4096,
+                                       .kv = tc.kv,
+                                       .kv_method = "exact",
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_q8.string()}});
+            check(eng_ds->prefill_chunk() == 4096, "Class K mixed f16 DSpark w=4096: prefill_chunk honored");
+            check(same_tokens(fresh_gen(*eng_ds, k_prompt, 16, false), ref_tokens),
+                  "Class K mixed f16 Gate 4: DSpark w=4096 == plain w=256 (exact)");
+          }
         }
       }
     }

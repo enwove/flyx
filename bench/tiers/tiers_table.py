@@ -2,16 +2,45 @@
 """Markdown tables for run_tiers.sh's output directory (run_tiers.sh table CONFIG runs it).
 
     python3 bench/tiers/tiers_table.py OUT TIER... -- DRAFTER...
-    python3 bench/tiers/tiers_table.py --recommended OUT TIER DRAFTER -- DRAFTER...   (run_tiers.sh pack runs it)
+    python3 bench/tiers/tiers_table.py --order OUT TIER [--choosers "auto ..."] -- DRAFTER...  (run_tiers.sh pack)
+    python3 bench/tiers/tiers_table.py --recommended OUT TIER NAME=WORD... -- DRAFTER...      (run_tiers.sh pack)
+    python3 bench/tiers/tiers_table.py --fit OUT --cards "8 16 ..." --ram "16 32 ..." [--rank-ram R] [--min-ctx N] \
+        [--max-kl X] [--choosers "auto ..."] [--model NAME --json OUT/cards.json [--ppl-basis B]] TIER... \
+        -- DRAFTER...                                                                         (table)
+    python3 bench/tiers/tiers_table.py --cards OUT/cards.json...                     (several models' card table)
+    python3 bench/tiers/tiers_table.py --verify OUT CARD RAM TIER...                  (run_tiers.sh verify runs it)
+    python3 bench/tiers/tiers_table.py --manifest OUT --mib "16=16303 ..." [--others G] [--smaller REPO] \
+        [--words "NAME=WORD ..."] -- TIER=FILE...                              (run_tiers.sh manifest runs it)
 
 OUT/speed/<tier>/<drafter>.<workload>.<rep>.err hold `flyx run`'s reports, <drafter>.vram the sampled memory.used
 (MiB); OUT/sizes.tsv the tier files' sizes; OUT/kl/<tier>.txt kld's comparison with the reference; OUT/mismatches.txt
 the drafted outputs that are not plain decoding's. Per workload the median over repetitions; a config's headline
 tok/s is the geometric mean of its four workloads' medians (tokens/round: the arithmetic mean).
 
---recommended prints the JSON `flyx pack --recommended` puts in a tier's file: the drafter it runs with when none is
-named, and the measurements behind it (every drafter's headline tok/s, KL and top-1 when measured, the commit and GPU).
+--fit prints, for every card (GiB of VRAM) of run_tiers.sh fit, two tiers to offer, ranked at one RAM size
+(--rank-ram, default the first) with their context at every RAM size: quality, the lowest KL of the tiers that get
+--min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the model's own context
+(one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest context, then the
+fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding (the first DRAFTER, itself a
+candidate only for a tier no drafter runs on, its file then recording none), it was timed, and flyx did not drop it
+to fit (keeping it with 4-bit layers is fine); --max-kl leaves out tiers above that KL (and tiers without one);
+--choosers names the configurations that choose a drafter as they run (auto), which a packed file cannot record and
+so are no candidates. Then every load: its context at each RAM size, or why it is not a candidate.
+
+--order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
+decoding, then each slower one only where it held less peak VRAM than every one before it. --recommended prints the
+JSON `flyx pack --recommended` puts in a tier's file: the drafters' --drafter words in that order (flyx drafts with
+the first, and tries the next where one costs context), and the measurements behind them (every drafter's headline
+tok/s and peak VRAM, KL and top-1 when measured, the commit and GPU).
+
+--cards merges several models' --fit tiers (each OUT/cards.json, the model to prefer first) into one card table:
+with one ppl basis, each model's own picks ranked against the other models' by ppl; else a card's quality tier is
+the first model's that offers one, its long-context tier the first model's that gets that model's own context.
+--verify compares the packed files loaded on a real card (run_tiers.sh verify) with fit's loads on the card of that
+size: the drafter the file's list keeps there, and its context; it exits 1 when one differs. --manifest writes the
+repository's flyx-tiers.json (README step 7) from OUT/cards.json.
 """
+import glob
 import json
 import math
 import os
@@ -39,9 +68,10 @@ def report(path):
     return {"new": int(new), "tok_s": float(tok_s), "per_round": float(per_round)}
 
 
-def config(out, tier, drafter):
-    """Per workload medians and the headline, or None when a workload has no report."""
-    d = os.path.join(out, "speed", tier)
+def config(out, tier, drafter, speed="speed"):
+    """Per workload medians and the headline, or None when a workload has no report (speed: the directory under OUT,
+    speed.<V>G for a real card's)."""
+    d = os.path.join(out, speed, tier)
     per = {}
     for w in WORKLOADS:
         rs = [r for r in (report(os.path.join(d, f)) for f in sorted(os.listdir(d)) if f.startswith(f"{drafter}.{w}.")
@@ -62,15 +92,238 @@ def peak_vram(out, tier, drafter):
     return max(xs) / 1024 if xs else None
 
 
-def recommended(out, tier, drafter, drafters):
-    mismatched = os.path.exists(os.path.join(out, "mismatches.txt")) and any(
-        line.split()[:2] == [tier, drafter] for line in open(os.path.join(out, "mismatches.txt")))
-    if mismatched:
-        sys.exit(f"{tier} with {drafter}: in mismatches.txt (a drafted text differs from plain decoding's, or was "
-                 "not compared)")
+def mismatches(out):
+    """The (tier, drafter) pairs whose drafted text was not plain decoding's: the timing GPU's and every real card's
+    (speed.<V>G/mismatches.txt)."""
+    paths = [os.path.join(out, "mismatches.txt")] + [os.path.join(out, d, "mismatches.txt") for d in (
+        os.listdir(out) if os.path.isdir(out) else []) if d.startswith("speed.")]
+    return {tuple(line.split()[:2]) for p in paths if os.path.exists(p) for line in open(p) if len(line.split()) >= 2}
+
+
+def order(out, tier, drafters, choosers=()):
+    """The drafters a tier's packed file recommends, in order: of the named drafters (not DRAFTERS' first, plain
+    decoding, nor a chooser) whose text matched plain decoding and that were timed, the fastest first, then each slower
+    one only where it held less VRAM than every one before it: flyx tries the next where the one before cost context
+    (#114), and a slower drafter holding as much would not give it more."""
+    bad = mismatches(out)
+    timed = {d: config(out, tier, d) for d in drafters[1:] if d not in choosers and (tier, d) not in bad}
+    kept, least = [], math.inf
+    for d in sorted((d for d in timed if timed[d]), key=lambda d: -timed[d]["tok_s"]):
+        vram = peak_vram(out, tier, d)
+        if not kept or (vram is not None and vram < least):
+            kept.append(d)
+            least = min(least, vram if vram is not None else math.inf)
+    return kept
+
+
+CTX = re.compile(r"--ctx max: context (\d+) tokens")
+OWN = re.compile(r"--ctx max: context (\d+) tokens, the model's own|\(the model's own: (\d+)\)")
+GPU_PART = re.compile(r"K/V of the first (\d+) on the GPU")
+DROPPED = "skipped due to tight VRAM"  # flyx dropped the drafter named (engine.cpp's "drafter" adjustment)
+NVFP4 = "weights quantized to NVFP4 (4-bit) to save VRAM"  # flyx kept the drafter with 4-bit layers
+SWITCHED = re.compile(r"Drafter (\S+) for the longest context")  # a packed file's later drafter (#114)
+DRAFTS = re.compile(r"([\d.]+) drafts/round")
+# --drafter words that choose (auto, all) or name none: no drafter a packed file can record (engine.cpp
+# recommended_drafters refuses them)
+NOT_PACKABLE = ("auto", "all", "none")
+
+
+def load(path):
+    """A fit load's context, its positions on the GPU, the model's own context, and what flyx changed to fit the
+    drafter; None when it did not load."""
+    if not os.path.exists(path[:-len(".err")] + ".ok"):
+        return None
+    try:
+        text = open(path, errors="replace").read()
+    except OSError:
+        return None
+    ctx = CTX.findall(text)
+    if not ctx:
+        return None
+    ctx = int(ctx[-1])
+    own = [int(a or b) for a, b in OWN.findall(text)]
+    part = GPU_PART.findall(text)
+    gpu = 0 if "K/V in host memory, read over" in text else int(part[-1]) if part else ctx
+    return {"ctx": ctx, "gpu": gpu, "own": own[-1] if own else ctx, "dropped": DROPPED in text,
+            "nvfp4": NVFP4 in text}
+
+
+def card_size(c):
+    """A card's GB as sold: "16" a card with a desktop (VRAM_OTHERS held), "16h" one without (headless)."""
+    return int(str(c).rstrip("h"))
+
+
+def card_label(c):
+    return f"{card_size(c)} headless" if str(c).endswith("h") else str(c)
+
+
+def gpu_name(d):
+    """The GPU run_tiers.sh speed timed on (d's speed-header.txt: the nvidia-smi line after the commit's), or None."""
+    try:
+        lines = [x for x in open(os.path.join(d, "speed-header.txt")).read().splitlines() if not x.startswith("#")]
+    except OSError:
+        return None
+    return lines[0].split(", ")[0].removeprefix("NVIDIA ").removeprefix("GeForce ") if lines else None
+
+
+def timed_on(gpus, timing):
+    """The tables' line naming the GPU each card size was timed on (a size no consumer card has was a workstation
+    card's: its speeds are that card's, not a consumer card's)."""
+    named = "; ".join(f"{v} GB: {gpus[v]}" for v in sorted(gpus, key=int))
+    return f"Timed on: {named + '; ' if named else ''}* {timing or 'the timing GPU'}."
+
+
+def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, model="", json_path=None,
+        ppl_basis=""):
+    if rank_ram not in rams:
+        sys.exit(f"--rank-ram {rank_ram} is none of --ram {' '.join(rams)}")
+    mismatched = mismatches(out)
+    speed = {(t, d): config(out, t, d) for t in tiers for d in drafters}
+    # A real card's own speeds where run_tiers.sh speed ran on it (OUT/speed.<V>G), for its rows and its headless
+    # twin's; else the timing GPU's (marked *).
+    card_speed = {}
+    for c in cards:
+        sub = f"speed.{card_size(c)}G"
+        if os.path.isdir(os.path.join(out, sub, "speed")):
+            sys.exit(f"{out}/{sub}/speed: copy the real card's speed/ as {sub} (its tier directories directly in it)")
+        if os.path.isdir(os.path.join(out, sub)):
+            card_speed[c] = {(t, d): config(out, t, d, sub) for t in tiers for d in drafters}
+    gpus = {str(card_size(c)): g for c in cards if (g := gpu_name(os.path.join(out, f"speed.{card_size(c)}G")))}
+    timing = gpu_name(out)
+
+    def tok_s(c, t, d):
+        own = card_speed.get(c, {}).get((t, d))
+        return (own["tok_s"], "") if own else (speed[(t, d)]["tok_s"], "*")
+
+    kl, ppl = {}, {}
+    for t in tiers:
+        try:
+            m = KL.search(open(os.path.join(out, "kl", f"{t}.txt")).read())
+        except OSError:
+            m = None
+        kl[t] = float(m[2]) if m else None
+        ppl[t] = float(m[6]) if m else None
+    loads = {(c, r, t, d): load(os.path.join(out, "fit", f"{c}G.{r}G", f"{t}.{d}.err"))
+             for c in cards for r in rams for t in tiers for d in drafters}
+    own = max((ld["own"] for ld in loads.values() if ld), default=None)
+
+    def why_not(t, d):  # why a configuration that loads is no candidate, or None
+        if d == drafters[0] and any(why_not(t, x) is None for x in drafters[1:]):
+            return "plain decoding"  # the reference (DRAFTERS' first): the pick only for a tier no drafter runs
+        if d in choosers:
+            return "chooser"
+        if (t, d) in mismatched:
+            return "mismatch"
+        if not speed[(t, d)]:
+            return "not timed"
+        if max_kl is not None and (kl[t] is None or kl[t] > max_kl):
+            return "KL above --max-kl" if kl[t] is not None else "no KL"
+        return None
+
+    def ctx_of(c, r, t, d):
+        ld = loads[(c, r, t, d)]
+        return ld["ctx"] if ld and not ld["dropped"] else 0
+
+    k = lambda n: f"{n / 1024:.0f}K" if n >= 1024 else str(n)  # noqa: E731
+    kl_key = lambda t: kl[t] if kl[t] is not None else math.inf  # noqa: E731
+    print(f"Per card, two tiers (RAM {rank_ram} GB ranks them; the context at every RAM size follows): quality, the "
+          f"lowest KL of the tiers that get {k(min_ctx)} or more; long context, the lowest KL of those that get the "
+          f"model's own ({k(own) if own else '-'}). A tier's drafter: of its drafters, the longest context, then the "
+          "fastest. No drafter: a tier of lower KL than the long-context one that gets the model's own context only "
+          "decoding plainly (--drafter none: slower). Headless: a card no desktop holds memory of. tok/s: the card's "
+          "own, or * the timing GPU's.\n")
+    print("| card GB | pick | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams)
+          + " | tok/s | KL | ppl |")
+    print("|" + "---|" * (7 + len(rams)))
+    picked = {}  # card -> every candidate tier, the ones offered marked, for --cards
+    fmt = lambda x: "-" if x is None else x  # noqa: E731
+    for c in cards:
+        measured = any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G")) for r in rams)
+        best = {}  # tier -> (drafter, context at rank_ram): its longest context, then its fastest drafter
+        for t in tiers:
+            ds = [d for d in drafters if why_not(t, d) is None and ctx_of(c, rank_ram, t, d) >= min_ctx]
+            if ds:
+                d = max(ds, key=lambda d: (ctx_of(c, rank_ram, t, d), tok_s(c, t, d)[0]))
+                best[t] = (d, ctx_of(c, rank_ram, t, d))
+        if not best:
+            note = (f"nothing gets {k(min_ctx)}" if measured else "not measured (larger than the GPU)")
+            print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + f" | - | {note} | - |")
+            continue
+        quality = min(best, key=lambda t: (kl_key(t), -best[t][1], -tok_s(c, t, best[t][0])[0]))
+        full = [t for t in best if own and best[t][1] >= own]
+        long_ = min(full, key=lambda t: (kl_key(t), -tok_s(c, t, best[t][0])[0])) if full else None
+        # Plain decoding where it alone gets the model's own context, at a lower KL than the long-context tier.
+        plain = drafters[0]
+        bare = [t for t in tiers if own and ctx_of(c, rank_ram, t, plain) >= own and speed[(t, plain)]
+                and kl[t] is not None and (max_kl is None or kl[t] <= max_kl)
+                and (long_ is None or kl[t] < kl_key(long_)) and best.get(t, (None, 0))[1] < own]
+        no_drafter = min(bare, key=kl_key) if bare else None
+        picks = [("both", quality, best[quality][0])] if long_ == quality else [
+            ("quality", quality, best[quality][0])] + ([("long context", long_, best[long_][0])] if long_ else [])
+        if no_drafter:
+            picks.append(("no drafter", no_drafter, plain))
+        offered = {(t, d): pick for pick, t, d in picks}
+        for t in sorted(set(best) | {no_drafter} - {None}, key=tiers.index):
+            for d in dict.fromkeys(x for x in (best[t][0] if t in best else None,
+                                                plain if t == no_drafter else None) if x):
+                v, mark = tok_s(c, t, d)
+                picked.setdefault(c, []).append({"pick": offered.get((t, d), "candidate"), "tier": t, "drafter": d,
+                                                 "tok_s": round(v, 1), "tok_s_card": not mark, "kl": kl[t],
+                                                 "ppl": ppl[t],
+                                                 "ctx": {r: ctx_of(c, r, t, d) for r in rams}})
+        for pick, t, d in picks:
+            cells = [k(ctx_of(c, r, t, d)) if ctx_of(c, r, t, d) else "no" for r in rams]
+            ld = loads[(c, rank_ram, t, d)]
+            cells[rams.index(rank_ram)] += f" ({k(ld['gpu'])} on the GPU)" + (" nvfp4" if ld["nvfp4"] else "")
+            v, mark = tok_s(c, t, d)
+            print(f"| {card_label(c)} | {pick} | {t} | {d} | " + " | ".join(cells) + f" | {v:.1f}{mark} | "
+                  f"{fmt(kl[t])} | {fmt(ppl[t])} |")
+        if not long_:
+            print(f"| {card_label(c)} | long context | - | - | " + " | ".join("-" for _ in rams)
+                  + f" | - | none gets {k(own)} | - |")
+    if json_path:
+        with open(json_path, "w") as f:
+            json.dump({"model": model, "rams": rams, "rank_ram": rank_ram, "own": own, "min_ctx": min_ctx,
+                       "ppl_basis": ppl_basis, "cards": picked, "gpus": gpus, "timing_gpu": timing,
+                       "measured": [str(c) for c in cards if any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G"))
+                                                            for r in rams)]}, f, indent=1)
+    print("\n" + timed_on(gpus, timing))
+    print("\nEvery load: context (on the GPU) at each RAM size; nvfp4: flyx kept the drafter with 4-bit layers; "
+          "dropped: flyx ran without it (no candidate)\n")
+    print("| card GB | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams) + " |")
+    print("|" + "---|" * (3 + len(rams)))
+    for c in cards:
+        for t in tiers:
+            for d in drafters:
+                cells = []
+                for r in rams:
+                    ld = loads[(c, r, t, d)]
+                    cells.append("no" if not ld else f"{k(ld['ctx'])} ({k(ld['gpu'])})"
+                                 + (" dropped" if ld["dropped"] else " nvfp4" if ld["nvfp4"] else ""))
+                if all(x == "no" for x in cells):
+                    measured = any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G")) for r in rams)
+                    cells = ["does not load" if measured else "not measured"] + [""] * (len(rams) - 1)
+                note = why_not(t, d)
+                print(f"| {card_label(c)} | {t} | {d}{' (' + note + ')' if note else ''} | " + " | ".join(cells)
+                      + " |")
+
+
+def recommended(out, tier, named, drafters):
+    """named: (configuration, --drafter word) pairs, in the order the file tries them."""
+    bad = mismatches(out)
     res = {d: config(out, tier, d) for d in drafters}
-    if not res.get(drafter):
-        sys.exit(f"{tier} with {drafter}: no measurement in {out}/speed")
+    words = [w for _, w in named]
+    for w in words:
+        if w in NOT_PACKABLE:
+            sys.exit(f"{tier}: --drafter {w} names no drafter a packed file can record")
+    if len(set(words)) != len(words):
+        sys.exit(f"{tier}: a drafter named twice ({' '.join(words)})")
+    for drafter, _ in named:
+        if (tier, drafter) in bad:
+            sys.exit(f"{tier} with {drafter}: in mismatches.txt (a drafted text differs from plain decoding's, or was "
+                     "not compared)")
+        if not res.get(drafter):
+            sys.exit(f"{tier} with {drafter}: no measurement in {out}/speed")
     head = open(os.path.join(out, "speed-header.txt")).read().splitlines()
     commit = re.search(r"flyx (\S+),", head[0]) if head else None
     gpu = head[1].split(", ")[:2] if len(head) > 1 else []
@@ -80,6 +333,8 @@ def recommended(out, tier, drafter, drafters):
         "gpu": ", driver ".join(gpu) if gpu else "unknown",
         "workloads": "bench/drafters_27b_common.sh: code, cache, list, reason; decode tok/s, geometric mean",
         "decode_tok_s": {d: round(r["tok_s"], 1) for d, r in res.items() if r},
+        "peak_vram_gib": {d: round(peak_vram(out, tier, d), 2) for d in res if peak_vram(out, tier, d)},
+        "configurations": [d for d, _ in named],
     }
     try:
         kl = KL.search(open(os.path.join(out, "kl", f"{tier}.txt")).read())
@@ -93,13 +348,226 @@ def recommended(out, tier, drafter, drafters):
             measured["kl_gpu"] = ", driver ".join(kl_head[1].split(", ")[:2])
         except (OSError, IndexError):
             pass
-    print(json.dumps({"drafter": drafter, "measured": measured}, indent=1))
+    print(json.dumps({"drafter": [w for _, w in named], "measured": measured}, indent=1))
+
+
+def timing_gpus(models):
+    """The timing GPU of the models' * speeds: one, or each model's where they differ."""
+    named = {m["model"]: m["timing_gpu"] for m in models if m["timing_gpu"]}
+    if len(set(named.values())) <= 1:
+        return next(iter(named.values()), None)
+    return ", ".join(f"{g} ({m})" for m, g in named.items())
+
+
+def cards_table(paths):
+    """One card table of several models' --fit candidates (run_tiers.sh table's OUT/cards.json), the models in the
+    order given (the one to prefer first). Where every model's ppl_basis is the same (one tokenizer, the same KL
+    texts: the ppl of one is the ppl of another), a card's picks are each model's own (KL ranks a model's tiers: a
+    tier's ppl differs from the next one's by less than the texts' noise, Qwen3.8-27B's Q4_K_M 0.0085 KL and ppl
+    4.144 beside IQ4_XS's 0.0133 and 4.127), ranked against the other models' by ppl: quality, the lowest ppl of the
+    models' quality tiers; long context, of their long-context tiers; no drafter, of their no-drafter tiers one of
+    lower ppl than the long-context tier. Otherwise
+    a card's quality tier is the first model's that offers one, its long-context tier the first model's that gets that
+    model's own context (KL ranks one model's tiers only)."""
+    models = [json.load(open(p)) for p in paths]
+    rams = models[0]["rams"]
+    if any(m["rams"] != rams for m in models):
+        sys.exit("--cards: the models were fit at different RAM sizes (" + "; ".join(
+            f"{m['model']}: {' '.join(m['rams'])}" for m in models) + ")")
+    by_ppl = len({m.get("ppl_basis") or None for m in models}) == 1 and models[0].get("ppl_basis")
+    if by_ppl:  # a pick without ppl (kl not run, or failed) cannot be ranked: say so rather than leave it out
+        unranked = sorted({f"{m['model']} {p['tier']}" for m in models for ps in m["cards"].values() for p in ps
+                           if p["pick"] != "candidate" and p.get("ppl") is None})
+        if unranked:
+            sys.exit("--cards: no ppl for " + ", ".join(unranked) + " (run_tiers.sh kl), which ranking by it needs")
+    order_key = lambda c: (card_size(c), str(c).endswith("h"))  # noqa: E731
+    cards = sorted({str(c) for m in models for c in list(m["cards"]) + m["measured"]}, key=order_key)
+    k = lambda n: f"{n / 1024:.0f}K" if n >= 1024 else str(n)  # noqa: E731
+    fmt = lambda x: "-" if x is None else x  # noqa: E731
+    print("| card GB | pick | model | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams)
+          + " | tok/s | KL | ppl |")
+    print("|" + "---|" * (8 + len(rams)))
+    for c in cards:
+        rows = []
+        if by_ppl:
+            def best(picks, below=math.inf):  # the models' picks of these kinds: the lowest ppl
+                return min(((m, p) for m in models for p in m["cards"].get(c, [])
+                            if p["pick"] in picks and p.get("ppl") is not None and p["ppl"] < below),
+                           key=lambda x: x[1]["ppl"], default=None)
+            q = best(("quality", "both"))
+            lg = best(("long context", "both"))
+            nd = best(("no drafter",), lg[1]["ppl"] if lg else math.inf)
+            rows = ([("both",) + q] if q and lg and q[1] is lg[1] else
+                    ([("quality",) + q] if q else []) + ([("long context",) + lg] if lg else []))
+            rows += [("no drafter",) + nd] if nd else []
+        else:
+            last = len(models) - 1  # the no-drafter tier: of the models up to the long-context one's
+            for want in ("quality", "long context"):
+                for i, m in enumerate(models):
+                    p = next((p for p in m["cards"].get(c, []) if p["pick"] in (want, "both")), None)
+                    if p:
+                        rows.append((want, m, p))
+                        last = i if want == "long context" else last
+                        break
+            if len(rows) >= 2 and rows[0][2] is rows[1][2]:
+                rows = [("both", rows[0][1], rows[0][2])] + rows[2:]
+            for m in models[:last + 1]:
+                p = next((p for p in m["cards"].get(c, []) if p["pick"] == "no drafter"), None)
+                if p:
+                    rows.append(("no drafter", m, p))
+                    break
+        if not rows:
+            print(f"| {card_label(c)} | - | - | - | - | " + " | ".join("-" for _ in rams)
+                  + " | - | no model offers a tier | - |")
+        for want, m, p in rows:
+            cells = [k(p["ctx"].get(str(r), 0)) if p["ctx"].get(str(r)) else "no" for r in rams]
+            speed = f"{p['tok_s']}{'' if p['tok_s_card'] else '*'}"  # *: the timing GPU's, not the card's own
+            print(f"| {card_label(c)} | {want} | {m['model']} | {p['tier']} | {p['drafter']} | " + " | ".join(cells)
+                  + f" | {speed} | {fmt(p['kl'])} | {fmt(p.get('ppl'))} |")
+    print("\ntok/s: the card's own, or * the timing GPU's (the card did not time that tier and drafter). "
+          + timed_on({v: g for m in reversed(models) for v, g in m["gpus"].items()}, timing_gpus(models)))
+    print("\n" + ("Ranked across models by ppl over the same texts with one tokenizer (" + by_ppl + "); KL is "
+                  "against each model's own unquantized weights." if by_ppl else
+                  "KL is against each model's own unquantized weights: it ranks one model's tiers, not one model "
+                  "against another."))
+
+
+def verify(out, card, ram, tiers):
+    """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err) against what fit gave on
+    the card of that size: the drafter the file's list would keep (the longest context, the earlier of equal ones) and
+    its context. The load must also say it took the file's drafters and draft with the one it kept, as pack checks."""
+    k = lambda n: f"{n / 1024:.0f}K" if n >= 1024 else str(n)  # noqa: E731
+    print(f"Card {card} GB, RAM {ram} GB: fit's loads against the packed file on this card\n")
+    print("| tier | drafters | fit: drafter | fit: context | here: drafter | here: context | same |")
+    print("|---|---|---|---|---|---|---|")
+    differ = 0
+    for t in tiers:
+        try:
+            rec = json.load(open(os.path.join(out, "pack", f"{t}.json")))
+        except OSError:
+            print(f"| {t} | - | - | - | - | - | **not packed** |")
+            differ += 1
+            continue
+        names = rec["measured"].get("configurations", [])
+        words = rec["drafter"] if isinstance(rec["drafter"], list) else [rec["drafter"]]
+        if not words:
+            print(f"| {t} | - | - | - | - | - | **records no drafter** |")
+            differ += 1
+            continue
+        expect, best = "-", 0
+        for name, word in zip(names, words):
+            ld = load(os.path.join(out, "fit", f"{card}G.{ram}G", f"{t}.{name}.err"))
+            if ld and not ld["dropped"] and ld["ctx"] > best:
+                expect, best = word, ld["ctx"]
+        here = load(os.path.join(out, "verify", f"{t}.err"))
+        drafter = "-"
+        if here:
+            text = open(os.path.join(out, "verify", f"{t}.err"), errors="replace").read()
+            switched = SWITCHED.findall(text)
+            drafts = DRAFTS.findall(text)
+            took = re.search(rf"^flyx: the model file's recommended settings: drafter {re.escape(words[0])}( |$)",
+                             text, re.M)
+            if here["dropped"]:
+                drafter = "dropped"
+            elif not took:
+                drafter = "not the file's drafters"
+            elif not drafts or float(drafts[-1]) <= 0:
+                drafter = "did not draft"
+            else:
+                drafter = switched[-1] if switched else words[0]
+        same = bool(here) and drafter == expect and here["ctx"] == best
+        differ += not same
+        print(f"| {t} | {' '.join(words)} | {expect} | {k(best) if best else 'no'} | "
+              f"{drafter} | {k(here['ctx']) if here else 'does not load'} | "
+              f"{'yes' if same else '**no**'} |")
+    return 1 if differ else 0
+
+
+def manifest(out, mib, others, smaller, files, words):
+    """The repository's flyx-tiers.json (README step 7: what flyx run org/name picks for a card) from --fit's
+    OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them, their
+    drafter as its --drafter word (words: a configuration's, where it differs from its name). The no-drafter row is
+    the user's choice to make (--drafter none), not flyx's: it is left out."""
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    # the timing GPU's header, then each real card's (speed.<V>G/): every flyx commit and date measured with
+    stamps = []
+    for d in [out] + sorted(glob.glob(os.path.join(out, "speed.*G"))):
+        try:
+            head = open(os.path.join(d, "speed-header.txt")).readline()
+        except OSError:
+            continue
+        stamp = re.match(r"# (\d{4}-\d\d-\d\d)T\S*, flyx (\S+),", head)
+        if stamp:
+            stamps.append(stamp.groups())
+    commits = list(dict.fromkeys(c for _, c in stamps))
+    rams = [int(r) for r in cards["rams"]]
+    entries = []
+    missing = sorted({card_size(c) for c in cards["cards"]} - set(mib))
+    if missing:
+        sys.exit("--mib names no card_mib for " + ", ".join(f"{v} GB" for v in missing))
+    for c, picks in cards["cards"].items():
+        entry = {"vram_gb": card_size(c), "card_mib": mib[card_size(c)], "headless": c.endswith("h")}
+        for key, names in (("quality", ("quality", "both")), ("long_context", ("long context", "both"))):
+            p = next((p for p in picks if p["pick"] in names), None)
+            if p is None:
+                continue
+            if p["tier"] not in files:
+                sys.exit(f"{p['tier']}: no .flyx file named for it")
+            entry[key] = {"file": files[p["tier"]], "drafter": words.get(p["drafter"], p["drafter"]),
+                          "tok_s": p["tok_s"], "tok_s_card": p["tok_s_card"],
+                          "ctx": {str(r): p["ctx"].get(str(r), 0) for r in rams}}
+        if "quality" in entry or "long_context" in entry:
+            entries.append(entry)
+    entries.sort(key=lambda e: (e["vram_gb"], e["headless"]))
+    doc = {"format": 1, "model": cards["model"],
+           "measured": {"flyx": ", ".join(commits) or "unknown", "date": max((d for d, _ in stamps), default="unknown"),
+                        "min_ctx": cards["min_ctx"], "vram_others_gib": others, "gpus": cards["gpus"],
+                        "timing_gpu": cards["timing_gpu"]},
+           "rams": rams}
+    if smaller:
+        doc["smaller"] = smaller
+    doc["cards"] = entries
+    print(json.dumps(doc, indent=1))
+    named = sorted({p["file"] for e in entries for p in (e.get("quality"), e.get("long_context")) if p})
+    print("the files it names (publish them beside it): " + " ".join(named), file=sys.stderr)
+    return 0
 
 
 def main(argv):
+    if argv[0] == "--fit":
+        out, rest, opts = argv[1], argv[2:], {}
+        while rest and rest[0] in ("--cards", "--ram", "--rank-ram", "--min-ctx", "--max-kl", "--choosers", "--model",
+                                   "--json", "--ppl-basis"):
+            opts[rest[0]], rest = rest[1], rest[2:]
+        sep = rest.index("--")
+        rams = opts["--ram"].split()
+        # each card, then its headless twin where fit loaded one (OUT/fit/<V>hG.<R>G)
+        cards = [x for c in opts["--cards"].split() for x in (c, c + "h")
+                 if x == c or any(os.path.isdir(os.path.join(out, "fit", f"{x}G.{r}G")) for r in rams)]
+        return fit(out, rest[:sep], rest[sep + 1:], cards, rams, opts.get("--rank-ram", rams[0]),
+                   int(opts.get("--min-ctx", 32768)), float(opts["--max-kl"]) if "--max-kl" in opts else None,
+                   opts.get("--choosers", "").split(), opts.get("--model", ""), opts.get("--json"),
+                   opts.get("--ppl-basis", ""))
     if argv[0] == "--recommended":
         sep = argv.index("--")
-        return recommended(argv[1], argv[2], argv[3], argv[sep + 1:])
+        return recommended(argv[1], argv[2], [tuple(x.split("=", 1)) for x in argv[3:sep]], argv[sep + 1:])
+    if argv[0] == "--order":
+        out, tier, rest = argv[1], argv[2], argv[3:]
+        choosers = rest[1].split() if rest[0] == "--choosers" else []
+        print(" ".join(order(out, tier, rest[rest.index("--") + 1:], choosers)))
+        return 0
+    if argv[0] == "--cards":
+        return cards_table(argv[1:])
+    if argv[0] == "--manifest":
+        out, rest, opts = argv[1], argv[2:], {}
+        while rest and rest[0] in ("--mib", "--others", "--smaller", "--words"):
+            opts[rest[0]], rest = rest[1], rest[2:]
+        mib = {int(v): int(m) for v, m in (x.split("=") for x in opts["--mib"].split())}
+        files = dict(x.split("=", 1) for x in rest[rest.index("--") + 1:])
+        words = dict(x.split("=", 1) for x in opts.get("--words", "").split())
+        return manifest(out, mib, float(opts.get("--others", 0)), opts.get("--smaller"), files, words)
+    if argv[0] == "--verify":
+        return verify(argv[1], argv[2], argv[3], argv[4:])
     out = argv[0]
     sep = argv.index("--")
     tiers, drafters = argv[1:sep], argv[sep + 1:]
@@ -108,11 +576,7 @@ def main(argv):
         for line in open(os.path.join(out, "sizes.tsv")):
             t, s = line.split()
             sizes[t] = int(s) / 1e9
-    mismatched = set()
-    if os.path.exists(os.path.join(out, "mismatches.txt")):
-        for line in open(os.path.join(out, "mismatches.txt")):
-            f = line.split()
-            mismatched.add((f[0], f[1]))
+    mismatched = mismatches(out)  # the timing GPU's and every real card's, as --fit excludes them
     drafted = [d for d in drafters if d != "plain"]
 
     print("| tier | size GB | KL mean | KL p99 | top-1 % | ppl (BF16) | plain tok/s | best drafter | best tok/s | "
@@ -150,4 +614,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

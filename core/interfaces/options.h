@@ -223,6 +223,29 @@ inline bool normalize_image_detail(std::string_view value, std::string* canonica
   return false;
 }
 
+enum class EnginePolicyMode { kAuto, kOn, kOff };
+
+inline bool parse_engine_policy(std::string_view name, std::string_view value, EnginePolicyMode* out,
+                                std::string* canonical, std::string* err) {
+  if (value.empty() || value == "auto") {
+    if (out) *out = EnginePolicyMode::kAuto;
+    if (canonical) *canonical = "auto";
+    return true;
+  }
+  if (value == "on") {
+    if (out) *out = EnginePolicyMode::kOn;
+    if (canonical) *canonical = "on";
+    return true;
+  }
+  if (value == "off") {
+    if (out) *out = EnginePolicyMode::kOff;
+    if (canonical) *canonical = "off";
+    return true;
+  }
+  if (err) *err = "invalid " + std::string(name) + " '" + std::string(value) + "' (expected auto, on, or off)";
+  return false;
+}
+
 // Helpers for comma-separated "key=value,key=value" backend option strings (last value wins).
 inline std::string backend_opt_get(std::string_view opts, std::string_view key) {
   std::string val;
@@ -262,6 +285,40 @@ inline std::string backend_opt_set(std::string_view opts, std::string_view key, 
   out += '=';
   out.append(value);
   return out;
+}
+
+// True when a strata-profile-controlled disk cache may read and write under `dir`: disabled when `dir` is empty or
+// when the last `strata_profile=...` token in `backend_opts` is `off` or `nocache` (case-insensitive, comma/space
+// separated).
+inline bool strata_cache_enabled(std::string_view dir, std::string_view backend_opts) {
+  if (dir.empty()) return false;
+  auto eq_ascii_ci = [](std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      unsigned char ca = static_cast<unsigned char>(a[i]);
+      unsigned char cb = static_cast<unsigned char>(b[i]);
+      if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+      if (ca != cb) return false;
+    }
+    return true;
+  };
+  auto is_sep = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  bool enabled = true;
+  size_t i = 0;
+  while (i < backend_opts.size()) {
+    while (i < backend_opts.size() && is_sep(backend_opts[i])) ++i;
+    size_t j = i;
+    while (j < backend_opts.size() && !is_sep(backend_opts[j])) ++j;
+    const std::string_view tok = backend_opts.substr(i, j - i);
+    const size_t eq = tok.find('=');
+    if (eq != std::string_view::npos && eq_ascii_ci(tok.substr(0, eq), "strata_profile")) {
+      const std::string_view val = tok.substr(eq + 1);
+      enabled = !eq_ascii_ci(val, "off") && !eq_ascii_ci(val, "nocache");
+    }
+    i = j;
+  }
+  return enabled;
 }
 
 }  // namespace flyx::interfaces

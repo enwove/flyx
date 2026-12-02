@@ -73,7 +73,9 @@ int main() {
   }
   entries[0].value[0].measured = true;
   entries[0].value[0].idle_us = 4.3f;
-  const uint64_t key = hybrid_cache_key("RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000", entries);
+  const std::string machine = "RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000";
+  const HybridCacheKernel kernel{true, -1, "rtx5070ti"};
+  const uint64_t key = hybrid_cache_key(machine, kernel, entries);
   const std::string text = encode_hybrid_takes(key, entries);
   std::vector<HybridTakeEntry> back;
   const bool round = decode_hybrid_takes(text, key, &back) && back.size() == 2 && back[0].host == 59 &&
@@ -88,12 +90,17 @@ int main() {
   const bool refused = !decode_hybrid_takes(text, key + 1, &untouched) && !decode_hybrid_takes(flipped, key, &untouched) &&
                        !decode_hybrid_takes(text.substr(0, text.rfind("sum")), key, &untouched) &&
                        !decode_hybrid_takes("", key, &untouched) && untouched.size() == 1;
-  const bool keyed = hybrid_cache_key("another machine", entries) != key &&
-                     hybrid_cache_key("RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000",
-                                      {entries[0]}) != key;
+  const bool keyed = hybrid_cache_key("another machine", kernel, entries) != key &&
+                     hybrid_cache_key(machine, kernel, {entries[0]}) != key &&
+                     hybrid_cache_key(machine, {false, -1, "rtx5070ti"}, entries) != key &&
+                     hybrid_cache_key(machine, {true, 0, "rtx5070ti"}, entries) != key &&
+                     hybrid_cache_key(machine, {true, -1, "rtx4090"}, entries) != key &&
+                     hybrid_cache_key(machine, {true, -1, ""}, entries) ==
+                         hybrid_cache_key(machine, {true, -1, "defaults"}, entries) &&
+                     hybrid_cache_key(machine, {true, -1, "defaults"}, entries) != key;
   check(round && refused && keyed && hybrid_cache_folder("0").empty() &&
             hybrid_cache_folder("/tmp/x") == std::filesystem::path("/tmp/x"),
-        "hybrid take cache: the text round-trips; another key, a changed byte or a missing checksum is refused");
+        "hybrid take cache: the text round-trips; another key, kernel config, changed byte or missing checksum is refused");
   const auto folder = std::filesystem::temp_directory_path() / "flyx_hybrid_cache_test";
   std::filesystem::remove_all(folder);
   const auto file = hybrid_cache_file(folder, key);

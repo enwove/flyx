@@ -539,6 +539,11 @@ bool Generation::finish_prefill() {
   s_->record(r, -2);
   if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
+  const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
+  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+      n_ <= s_->plan().layout.device_positions) {
+    e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
+  }
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
   // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the
   // 27B) stay off the time to the first token.
@@ -570,17 +575,40 @@ bool Generation::finish_prefill() {
   return true;
 }
 
+static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
+  if (vocab <= 0 || mask.empty()) return false;
+  const size_t full = size_t(vocab / 32);
+  const int rem = vocab & 31;
+  const uint32_t tail = rem ? ((1u << rem) - 1u) : 0u;
+  int found = 0;
+  for (size_t i = 0; i < mask.size() && i <= full; ++i) {
+    uint32_t w = mask[i];
+    if (i == full) w &= tail;
+    if (!w) continue;
+    if ((w & (w - 1)) != 0 || ++found > 1) return false;
+  }
+  return found == 1;
+}
+
 void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan) {
   *params = g_;
   // A token the thinking budget forces is chosen under the mask from the start, not chosen again after: where no round
   // is in flight, so that the budget's state is the reply's.  Behind one in flight it may be stale (that round may
   // write the forced token, or the marker's last), and a mask from it would force the token again: such a round goes
   // unmasked, rejected() checks it when it is read.  No mask once the reply the grammar holds has ended (rejected()):
-  // its matcher has none to give.
+  // its matcher has none to give.  On the reply's opening round with none in flight, also mask when the grammar allows
+  // exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked rejection,
+  // rollback, and discarded in-flight round.
   masked = (masked || (thinking_.forced() >= 0 && in_flight_ == 0)) && constrained();
   if (masked) {
     fill_mask();
     params->mask = mask_.data();
+  } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
+    req_.grammar->allowed(mask_.data());
+    if (single_allowed_token(mask_, e_->model().desc().vocab)) {
+      masked = true;
+      params->mask = mask_.data();
+    }
   }
   if (round.lookup) {
     params->drafts = s_->rounds().drafts().data();
@@ -632,7 +660,8 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
 }
 
 bool Generation::round_ready() const {
-  return in_rounds() && !stage_due_ && in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
+  return in_rounds() && !stage_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
+         in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
 bool Generation::next_round(NextRound* out) {
@@ -798,6 +827,7 @@ bool Generation::finish_up() {
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
   e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
+  e_->observe_first_request(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
               req_.rendered_text.empty() ? nullptr : &req_.rendered_text,

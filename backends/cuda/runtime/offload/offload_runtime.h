@@ -26,8 +26,9 @@ class OffloadRuntime {
   void on_session_open(flyx_bmodel* m, cudaStream_t stream = nullptr);
   void on_session_close(flyx_bmodel* m, const flyx_seq* sequence = nullptr);
   void maintain(flyx_bmodel* m);
-  // A prompt's last pass has run: `decode_limit` tokens at most may follow it (negative: not known).
-  void finish_prompt(cudaStream_t stream, int decode_limit);
+  // A prompt's last pass has run: `decode_limit` tokens at most may follow it (negative: not known), and
+  // `context_room` tokens remain before max_ctx (negative: not known).
+  void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream` (ExpertAddressSpace::start_rounds).
   void start_rounds(cudaStream_t stream);
   void request_boundary(bool begin, cudaStream_t stream);

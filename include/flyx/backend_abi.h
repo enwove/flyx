@@ -30,7 +30,12 @@
 extern "C" {
 #endif
 
-#define FLYX_BACKEND_ABI_VERSION 65u
+/* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
+ * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
+ *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
+ *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
+ * ABI 69: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes (expected host QSA cache reads per row). */
+#define FLYX_BACKEND_ABI_VERSION 69u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -780,6 +785,11 @@ typedef struct {
   int32_t sconv, sconv_offset;         /* FLYX_STATE_SHORTCONV index and channel offset */
   int32_t body_only, separate_gate_up, gate, up;
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
+  /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
+   * (0-65535, lossless integer routing counts from a model-provided reference corpus;
+   * NULL = none).  Used only as an initial placement hint for expert offloading; never
+   * affects math.  Model-owned until close (matching flyx_ple_block::multipliers). */
+  const uint16_t* expert_prior;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter (ABI 45): per-layer context tap mix + K/V projection,
@@ -1001,6 +1011,9 @@ typedef struct {
   /* Minimum free device bytes the backend's allocator enforces (ABI 53; e.g. Windows WDDM pieces/paged floor, 0 when
    * unconstrained).  The planner clamps any smaller --vram-reserve to this floor. */
   uint64_t reserve_floor;
+  /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
+   * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
+  int32_t max_prefill_rows;
 } flyx_device_info;
 
 /* Why the clocks are below their maximum (flyx_device_stats.clock_limits). */
@@ -1144,6 +1157,13 @@ typedef struct {
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
    * memory, where without them that context's K/V fits on the device.  0: none. */
   uint64_t speed;
+  /* Of `weights`, all optional copies trim() can release (ABI 66): `speed` (steps 1-2: target head copies) plus
+   * draft-head copies (steps 3-4: NVFP4 draft head and 1-bit SignHead copies).  0: unknown or none (callers fall
+   * back to `speed`). */
+  uint64_t trimmable;
+  /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
+   * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
+  uint64_t granularity;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -1200,7 +1220,7 @@ typedef struct {
    * the device's part, ABI 39).  No process memory figure counts it (Linux's resident set, Windows' working set and
    * private bytes); the rest of host is page-locked memory the process maps, which they do. */
   uint64_t host_mapped;
-  /* ABI 65: the bytes a decode round of one row is expected to read from host memory into the device's cache of
+  /* ABI 69: the bytes a decode round of one row is expected to read from host memory into the device's cache of
    * the QSA layers whose K/V the layout puts in host memory (the working set of the reuse distances the backend
    * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
@@ -1282,7 +1302,7 @@ typedef struct {
 /* All functions return 0 on success unless stated otherwise; on failure
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
  * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size).
- * FLYX_ERR_DEVICE (-3) signals that the device's context failed (CUDA's
+ * FLYX_ERR_DEVICE (-3, ABI 62) signals that the device's context failed (CUDA's
  * "sticky" errors: an illegal address, a launch failure, an unknown error):
  * the call that found it and every later one that touches the device return
  * it, memory() among them, so an engine can ask after any failure; only a new
@@ -1467,6 +1487,12 @@ typedef struct flyx_backend_api {
    * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing).
    * experts_per_layer -1 asks only: 0 where a change would run now, else 1 or 2 as above; nothing moves. */
   int (*set_expert_residency)(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+  /* ABI 65: optional.  Measure the device's pinned host-to-device staging transfer rate in bytes per millisecond
+   * along the copy path prefill uses (CUDA: portable page-locked 64 MiB buffer with 16 MiB fallback, one warmup copy
+   * plus the median of three event-timed async copies).  Returns 0 with *bytes_per_ms > 0 on success, non-zero on
+   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
+   * which case the planner falls back to kDefaultLinkBytesPerMs. */
+  int (*link_rate)(double* bytes_per_ms);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

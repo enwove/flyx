@@ -5,10 +5,13 @@
 #include "backends/cuda/runtime/offload/cpu_budget.h"
 #include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
+#include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <random>
 #include <system_error>
 #include <thread>
@@ -18,6 +21,9 @@ namespace flyx::cuda {
 
 // Each embedded training slot contributes two pseudo-slots. The file contains only local observations.
 constexpr uint64_t kPriorWeight = 2;
+
+std::atomic<int> g_forced_pairs{0};
+void expert_move_pairs_for_test(int pairs) { g_forced_pairs.store(std::max(pairs, 0), std::memory_order_relaxed); }
 
 size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
   return checkpoint_align(size_mul(pairs, payload / mat.n_experts)) +
@@ -192,9 +198,8 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
 
 void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
                                 const std::array<const flyx_tensor_view*, 4>& views, int up,
-                                const flyx_tensor_view* up_view) {
+                                const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
   verbose_ = model->verbose != 0;
-  forced_pairs_ = model->opt.expert_move_pairs;
   const size_t n = block.n_experts;
   if (up >= 0 && !ups_.emplace(gate, up).second && ups_.at(gate) != up)
     throw std::logic_error("a mapped layer's gate with two separately stored ups");
@@ -204,11 +209,14 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     profiles_enabled_ = model->opt.expert_adapt && model->opt.expert_profile != "0";
     if (profiles_enabled_) {
       profile_ = expert_profile_folder(model->opt.expert_profile);
-      const uint64_t router = fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, views[0], true), views[1], true);
-      h.prior = default_expert_scores(router, n);
-      if (verbose_ && model->opt.profile)
+      learned_cache_ = !profile_.empty() && model->opt.strata_profile == strata_profile::Mode::automatic;
+      if (expert_prior && std::any_of(expert_prior, expert_prior + n, [](uint16_t v) { return v != 0; }))
+        h.prior.assign(expert_prior, expert_prior + n);
+      if (verbose_ && model->opt.profile) {
+        const uint64_t router = fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, views[0], true), views[1], true);
         std::fprintf(stderr, "flyx-cuda: expert router %d %d %016llx\n", gate, down,
                      static_cast<unsigned long long>(router));
+      }
     }
     if (!profile_.empty()) {
       for (size_t i = 0; i < views.size(); ++i)
@@ -570,9 +578,11 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   if (priced) limit = pays ? moves_that_pay(gains(0, limit), rows, pair_ms_ > 0 ? pair_ms_ : 2 * double(granule_) *
                                                                                                 copy_ms_per_byte_)
                            : 0;
-  // Testing (expert_move_pairs): at least that many pairs, the best by their saving even where it is none.
+  // Testing (expert_move_pairs_for_test): at least that many pairs, the best by their saving even where it is none.
   const size_t forced =
-      mode == Placement::Load ? 0 : std::min({size_t(std::max(forced_pairs_, 0)), device.size(), host.size()});
+      mode == Placement::Load
+          ? 0
+          : std::min({size_t(g_forced_pairs.load(std::memory_order_relaxed)), device.size(), host.size()});
   limit = std::max(limit, forced);
   size_t exchanged = 0;  // the pairs whose backings changed places: device[k] and host[k], k < exchanged
   std::string refusal;
@@ -624,19 +634,27 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };
+  // A pair's cost: every exchange's time over its pairs since the load, the load's own placement (hundreds of pairs)
+  // among them.  A pair timed alone carries a batch's fixed cost too (its fence and the driver's first calls: 1.2 to
+  // 2.3 ms against 1.1 ms a pair in a batch, NVFP4 on an RTX 5070 Ti): it prices the rest only before anything else
+  // was timed, and weighs as one pair after.
+  auto timed = [&](double ms, size_t pairs) {
+    pair_time_ += ms;
+    pairs_timed_ += double(pairs);
+    pair_ms_ = pair_time_ / pairs_timed_;
+  };
   if (priced && limit && !(pair_ms_ > 0)) {
     // The first pair alone, timed: what the rest are priced at.
     const auto t = std::chrono::steady_clock::now();
     if (exchange(1)) {
-      pair_ms_ = ms_since(t);
+      timed(ms_since(t), 1);
       limit = std::max(1 + moves_that_pay(gains(1, limit), rows, pair_ms_), forced);
     }
   }
   if (refusal.empty()) {
     const auto batch = std::chrono::steady_clock::now();
     const size_t from = exchanged;
-    if (exchange(limit) && priced && limit > from)
-      pair_ms_ = 0.5 * pair_ms_ + 0.5 * ms_since(batch) / double(limit - from);
+    if (exchange(limit) && limit > from) timed(ms_since(batch), limit - from);
   }
   if (exchanged) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
@@ -795,10 +813,38 @@ void ExpertAddressSpace::measure_copies() {
   if (ms > 0) copy_ms_per_byte_ = double(ms) / double(pages.size() * granule_);
 }
 
-double ExpertAddressSpace::expected_rows(int decode_limit) const {
-  const double cap = decode_limit >= 0 ? double(decode_limit) * std::max(1, planned_rows()) : HUGE_VAL;
-  if (decode_rows_ >= 0) return std::min(decode_rows_, cap);
-  return decode_limit >= 0 ? double(decode_limit) : 0;
+double ExpertAddressSpace::expected_rows(int decode_limit, cudaStream_t stream, int context_room) const {
+  const auto session = stream ? sessions_learned_.find(stream) : sessions_learned_.end();
+  const double replies =
+      session != sessions_learned_.end() && session->second.rows >= 0 ? session->second.rows : learned_.rows;
+  return expected_decode_rows(replies, mix_rows_, decode_limit, context_room, planned_rows());
+}
+
+std::filesystem::path ExpertAddressSpace::learned_file() const {
+  char name[48];
+  std::snprintf(name, sizeof(name), "learned-%016llx.txt", static_cast<unsigned long long>(fingerprint_));
+  return profile_ / name;
+}
+
+void ExpertAddressSpace::save_learned() noexcept {
+  std::lock_guard saving(save_mu_);
+  std::string text;
+  std::filesystem::path file;
+  try {
+    std::lock_guard lock(mutex_);
+    if (!learned_due_ || !learned_cache_) return;
+    learned_due_ = false;
+    text = encode_learned(learned_);
+    file = learned_file();
+  } catch (...) {
+    return;
+  }
+  // Written whole through a unique sibling temp file and renamed into place: a reader never sees half of it,
+  // missing parent directories are created, wide paths stay intact on Windows, and a failure keeps the last file.
+  if (!interfaces::write_file_atomic(file, text)) {
+    std::lock_guard lock(mutex_);
+    learned_due_ = true;
+  }
 }
 
 std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
@@ -1005,13 +1051,13 @@ std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   return lock;
 }
 
-// Before any request has ended the prompt-end ranking takes the prompt's routes at this weight (fit_mixture's lambda):
-// the likelihood maximum over the decode of the D1 prompts (a source-code document and a review question: 3.8K, 32K and
-// 131K tokens, 128 tokens decoded) on Inkling-2-Mini NVFP4 and Q2_K_XL, 0.367 pooled; each request's own fit was 0.33
-// to 0.41, at every length alike, and the hit rate it gives is flat from 0.35 to 0.5 (docs/design/weight-offload.md).
-constexpr double kUnfittedPromptWeight = 0.37;
+// Before any request has ended, the prompt-end ranking starts from a neutral equal-weight mixture of the prompt's
+// routes and the prior (lambda = 0.5, docs/design/weight-offload.md).  As soon as the first request completes,
+// fit_prompt_mixture replaces this prior with the maximum-likelihood lambda for that prompt length (persisted per
+// session and per machine).
+constexpr double kUnfittedPromptWeight = 0.5;
 
-void ExpertAddressSpace::rank_by_prompt() {
+void ExpertAddressSpace::rank_by_prompt(cudaStream_t stream) {
   double rows = 0;
   size_t layers = 0;
   for (auto& [_, h] : histograms_) {
@@ -1031,7 +1077,9 @@ void ExpertAddressSpace::rank_by_prompt() {
   }
   mix_rows_ = layers ? rows / double(layers) : 0;
   mix_due_ = true;
-  const double lambda = mixture_.at(mix_rows_, kUnfittedPromptWeight);
+  const auto session = sessions_learned_.find(stream);
+  const double own = session != sessions_learned_.end() ? session->second.mixture.at(mix_rows_, -1) : -1;
+  const double lambda = own >= 0 ? own : learned_.mixture.at(mix_rows_, kUnfittedPromptWeight);
   for (auto& [_, h] : histograms_) {
     // The routes behind both (the prior's and the prompt's), so that the scores keep the routes' scale that later
     // observations add counts to, alike in every layer (each sees every row's top_k routes).
@@ -1045,10 +1093,12 @@ void ExpertAddressSpace::rank_by_prompt() {
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: a %.0f-row prompt ranks experts at %.3f its routes, %.3f the prior (%s)\n",
                  mix_rows_, lambda, 1 - lambda,
-                 mixture_.at(mix_rows_, -1) < 0 ? "no request fitted yet" : "fitted to the requests before");
+                 own >= 0                                 ? "fitted to the session's requests before"
+                 : learned_.mixture.at(mix_rows_, -1) < 0 ? "no request fitted yet"
+                                                          : "fitted to this machine's requests before");
 }
 
-void ExpertAddressSpace::fit_prompt_mixture() {
+void ExpertAddressSpace::fit_prompt_mixture(cudaStream_t stream) {
   if (!mix_due_) return;
   mix_due_ = false;
   std::vector<double> prompt, prior;
@@ -1066,18 +1116,21 @@ void ExpertAddressSpace::fit_prompt_mixture() {
   }
   if (!layers) return;
   rows /= double(layers);
-  const double expected = decode_rows_;
-  decode_rows_ = decode_rows_ < 0 ? rows : 0.5 * decode_rows_ + 0.5 * rows;
+  const double expected = expected_rows(-1, stream);
   const double fit = fit_mixture(prompt, prior, decode);
-  mixture_.learn(mix_rows_, fit);
+  for (auto* l : {&learned_, &sessions_learned_[stream]}) {
+    l->rows = l->rows < 0 ? rows : 0.5 * l->rows + 0.5 * rows;
+    l->mixture.learn(mix_rows_, fit);
+  }
+  learned_due_ = true;
   if (verbose_)
     std::fprintf(stderr,
                  "flyx-cuda: %.0f decode rows (%.0f expected) fit the %.0f-row prompt's weight at %.3f; such prompts' "
                  "now %.3f\n",
-                 rows, expected, mix_rows_, fit, mixture_.at(mix_rows_, kUnfittedPromptWeight));
+                 rows, expected, mix_rows_, fit, sessions_learned_[stream].mixture.at(mix_rows_, kUnfittedPromptWeight));
 }
 
-void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit) {
+void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   // One session, or one request among resident sessions: a server keeps a session for each conversation it has
@@ -1091,11 +1144,11 @@ void ExpertAddressSpace::finish_prompt(cudaStream_t stream, int decode_limit) {
   else CK(cudaDeviceSynchronize());
   try {
     observe();
-    if (user_started_ || !warm_start_) rank_by_prompt();
+    if (user_started_ || !warm_start_) rank_by_prompt(stream);
     // The moves wait for the request's first round (start_rounds): the first token goes out without them, and a reply
     // that ends with it moves nothing.
     if (pending_ && moves_due()) {
-      move_rows_ = expected_rows(decode_limit);
+      move_rows_ = expected_rows(decode_limit, stream, context_room);
       move_due_.store(true, std::memory_order_release);
       pending_ = false;
     }
@@ -1140,7 +1193,7 @@ void ExpertAddressSpace::open() {
   if (failed_) throw std::runtime_error("mapped expert placement failed");
   if (!sessions_ && pending_ && scratch_ && moves_due()) {
     try {
-      promote(Placement::ColdPrompt, expected_rows(-1));
+      promote(Placement::ColdPrompt, expected_rows(-1, nullptr));
       pending_ = false;
       refused_moves_ = 0;
     } catch (const PageMoveRefused& e) {
@@ -1157,6 +1210,7 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   --sessions_;
+  if (seq) sessions_learned_.erase(seq->st);
   try {
     if (seq) CK(cudaStreamSynchronize(seq->st));
     if (sessions_ == 0 && !failed_) observe();
@@ -1203,7 +1257,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
           CK(cudaMemcpy(h.decode.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
           if (!profile_.empty()) changed |= record_decode(h);
         }
-        fit_prompt_mixture();
+        fit_prompt_mixture(stream);
         save = changed;
         if (verbose_)
           std::fprintf(stderr, "flyx-cuda: expert profile recording %.1f ms\n",
@@ -1212,10 +1266,10 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
         CK(cudaDeviceSynchronize());
         pending_ = false;
         observe(true);
-        fit_prompt_mixture();
+        fit_prompt_mixture(stream);
         if (pending_ && moves_due()) {
           try {
-            promote(Placement::BetweenRequests, expected_rows(-1));
+            promote(Placement::BetweenRequests, expected_rows(-1, nullptr));
             refused_moves_ = 0;
           } catch (const PageMoveRefused& e) {
             move_refused(e);
@@ -1233,6 +1287,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
     }
   }
   if (save) save_profile();
+  if (learned_cache_) save_learned();
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
@@ -1269,7 +1324,13 @@ void ExpertAddressSpace::save_profile() {
 void ExpertAddressSpace::load_profile() {
   if (!profiles_enabled_ || histograms_.empty()) return;
   auto layers = profile_layers();
-  if (!profile_.empty()) load_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers);
+  if (!profile_.empty()) {
+    load_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &layers);
+    if (learned_cache_) {
+      if (load_learned_file(learned_file(), &learned_) && verbose_ && learned_.rows >= 0)
+        std::fprintf(stderr, "flyx-cuda: this machine's earlier requests: %.0f decode rows a reply\n", learned_.rows);
+    }
+  }
   uint64_t local_slots = 0;
   for (const auto& layer : layers)
     for (const auto n : layer.scores) local_slots = add_routes(local_slots, n);
@@ -1338,7 +1399,7 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us) {
 
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const auto& o = model->opt;
-  if (o.expert_hybrid <= 0 || pairs_.empty() || hybrid_) return;
+  if (!o.expert_hybrid || pairs_.empty() || hybrid_) return;
   const CpuIsa widest = cpu_gate_up_isa();
   const CpuIsa isa =
       o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
@@ -1425,19 +1486,17 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   }
   // The online take: a share of a visit's candidates, a layer and row class each, which the workers tune from each
   // visit's wait (HybridPool::tune): more while the CPU answers before the GPU looks, less while the GPU waits.
-  void* shares = nullptr;
-  CK(cudaHostAlloc(&shares, kHybridSlots, cudaHostAllocMapped));
+  // ModelAllocations is a base of flyx_bmodel, so offload (and HybridPool's workers) destroys before host_allocs frees.
+  uint8_t* device = nullptr;
+  uint8_t* shares = model->host_pinned<uint8_t>(kHybridSlots, &device);
   std::memset(shares, start, kHybridSlots);
-  hybrid_share_.host = static_cast<uint8_t*>(shares);
-  void* device = nullptr;
-  CK(cudaHostGetDevicePointer(&device, shares, 0));
   int index = 0;
   for (auto& layer : pairs_)
     if (layer.cpu_ok && index < kHybridSlots / 2) {
       layer.hybrid_share = static_cast<const volatile uint8_t*>(device);
       layer.hybrid_index = index++;
     }
-  hybrid_->tune(hybrid_share_.host, start);
+  hybrid_->tune(shares, start);
   if (verbose_ && share == -1)
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: %d CPU workers (%s), a share of a visit's host experts tuned "
                          "online from half\n", hybrid_->threads(), isa_name);
@@ -1475,7 +1534,9 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     first_layer.push_back(&layer);
   }
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
-  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), shapes);
+  const char* tuning = gemm_tuning_name(o.kernels.tuning);
+  const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults"};
+  const uint64_t key = hybrid_cache_key(hybrid_machine(hybrid_->threads(), isa, o.expert_hybrid_wait_us), kernel, shapes);
   const auto file = folder.empty() ? folder : hybrid_cache_file(folder, key);
   std::vector<HybridTakeEntry> cached;
   bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();
@@ -1667,6 +1728,9 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     sc.max_top_k = top_k;
     sc.pairs = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
     sc.tasks = static_cast<MoeTask*>(dev(size_t(top_k) * sizeof(MoeTask)));
+    // The down GEMM's per-route outputs, as a round's scratch holds them: without down_buf, packed GGML skips 8-bit
+    // staging (can_q8) and NVFP4 falls back to k_moe_nvfp4_vec_sum (with moe_vec) or k_moe_nvfp4_down_serial.
+    sc.down_buf = static_cast<float*>(dev(size_t(top_k) * K * sizeof(float)));
     sc.n_tasks = static_cast<int*>(dev(sizeof(int)));
     sc.stage_elems = size_t(top_k) * std::max(K, I);  // either GEMM's rows staged
     auto* staged = static_cast<uint8_t*>(dev(sc.stage_elems * sizeof(bf16)));

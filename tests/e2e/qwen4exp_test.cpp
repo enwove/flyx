@@ -933,7 +933,7 @@ void test_mapped_separate(const std::string& dir, bool fused) {
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
 std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
                             bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "",
-                            uint64_t* weights = nullptr) {
+                            uint64_t* weights = nullptr, flyx_load_estimate* out_est = nullptr) {
   EngineOptions opt = base_opts(backend, fused);
   if (!extra.empty()) opt.backend_options += "," + extra;
   opt.ple_placement = tier;
@@ -941,10 +941,21 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   opt.shards = shards;
   Engine engine;
   load_or_throw(engine, file, opt, file);
-  if (weights) {  // the device bytes the load keeps (memory().weights)
+  if (weights || out_est) {  // the device bytes the load keeps (memory().weights) and its load estimate
     flyx_memory_info info{};
     require(engine.api()->memory(engine.bmodel(), &info) == 0, "memory()");
-    *weights = info.weights;
+    if (weights) *weights = info.weights;
+    if (out_est) {
+      flyx_device_info di{};
+      flyx_open_options oo{};
+      oo.max_ctx = opt.max_ctx;
+      oo.options = opt.backend_options.c_str();
+      oo.ple_placement = tier;
+      oo.ple_hot_bytes = 1024;
+      require(engine.api()->probe(&di) == 0 && engine.api()->estimate_load &&
+                  engine.api()->estimate_load(&engine.model().desc(), &oo, di.mem_free, di.mem_total, out_est) == 0,
+              "estimate_load()");
+    }
   }
   Session session(&engine);
   std::string error;
@@ -1094,15 +1105,23 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
-      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "", &whole);
+      flyx_load_estimate whole_est{};
+      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "", &whole, &whole_est);
+      check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
+            file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
+                std::to_string(whole_est.weights_bytes));
       for (const auto& [place, streams] : std::vector<std::pair<std::string, bool>>{
                {"gpu_layers=1", true}, {"gpu_experts=2", false}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
-        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights), at),
+        flyx_load_estimate est{};
+        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est), at),
               file + " with " + place + ": the whole model's bits");
-        check(streams ? weights < whole : weights == whole,
+        const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
+        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) &&
+                  (streams ? offloaded > 0 : offloaded == 0 && weights == whole),
               file + " with " + place + ": the device keeps " + std::to_string(weights) +
-                  " weight bytes against the whole model's " + std::to_string(whole));
+                  " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
+                  std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
       }
     }
 }

@@ -30,9 +30,19 @@ namespace {
 // Hand-picked (docs/design/weight-offload.md, "Per-request plans"): no measurement gives them.
 constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the next ones from
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
-constexpr double kOutputGuess = 512;    // a reply's tokens before any was seen (the EWMA's start)
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
+constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
+
+// The lower median of `samples` (none: 0): one measurement far off, a move another program slowed, does not set it;
+// as many as half of the recent ones do.
+double lower_median(const std::deque<double>& samples) {
+  if (samples.empty()) return 0;
+  std::vector<double> v(samples.begin(), samples.end());
+  const size_t at = (v.size() - 1) / 2;
+  std::nth_element(v.begin(), v.begin() + std::ptrdiff_t(at), v.end());
+  return v[at];
+}
 constexpr int kLeastLearnRounds = 16;   // decode rounds a request needs to teach the cold cost
 constexpr size_t kRoundSamples = 16;    // the requests' rounds the cold cost is fitted over
 
@@ -98,8 +108,10 @@ bool Engine::plan_follow_weights(uint64_t weights, std::string* why) {
   const int64_t more = int64_t(weights) - int64_t(dyn_.weights_at_load);
   const uint64_t lease = uint64_t(std::max<int64_t>(0, int64_t(dyn_.lease_at_load) + more));
   budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(dyn_.room_at_load) - more));
-  host_ledger_.set_budget(uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0,
-                                                       int64_t(dyn_.host_at_load))));
+  const uint64_t new_host =
+      uint64_t(std::clamp<int64_t>(int64_t(dyn_.host_at_load) + more, 0, int64_t(dyn_.host_at_load)));
+  host_ledger_.set_budget(new_host);
+  host_pageable_budget_ = std::min(dyn_.host_pageable_at_load, new_host);
   return ledger_.resize(&budget_.weights, lease, why, /*past_budget=*/true);
 }
 
@@ -148,10 +160,17 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     if (more >= host) return false;
     host -= more;
   }
+  const uint64_t own_unmapped =
+      own_held && session.size.host > session.size.host_mapped ? session.size.host - session.size.host_mapped : 0;
+  const uint64_t used_unmapped = host_unmapped_.load();
+  const uint64_t other_unmapped = used_unmapped - std::min(used_unmapped, own_unmapped);
+  const uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
+                                              ? host_pageable_budget_ - other_unmapped
+                                              : 0);
   flyx_seq_layout l{};
   flyx_seq_size sz{};
   if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
-                           session.layout.strata_from))
+                           session.layout.strata_from, host_pg))
     return false;
   placed->layout = l;
   placed->size = sz;
@@ -202,7 +221,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     link = dyn_.link;
     recent = dyn_.recent;
     experts = dyn_.experts;
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = std::clamp(q.reused, 0, q.prompt);
     span.begin = q.prompt;
     span.end = q.expected_length > 0 ? q.expected_length : q.prompt + int(output);
@@ -276,7 +295,6 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   const bool moves = best != experts || best_point.device_positions != now.device_positions ||
                      best_point.hosted != now.hosted;
   const uint64_t state = moves ? uint64_t(span.reused) * dyn_.shape.kv_bytes : 0;
-  e.expert_pages = uint32_t(pages >> 21);
   e.state_bytes = state;
   e.link_bytes = pages + 2 * state;
   e.graph_rebuilds = moves ? 1 : 0;
@@ -327,11 +345,12 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   if (!est.ok) return *note = "kept: " + est.why, false;
   if (est.experts == dyn_.experts && est.device_positions == now.device_positions && est.copies_host == now.hosted)
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
-  // The session's state goes through host memory as a snapshot: a long conversation's may not fit there beside the
-  // K/V the host already holds.
-  const auto ram = os::system_memory();
-  const uint64_t host_room = plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved,
-                                                              opt_.ram_reserve);
+  // The session's state goes through host memory as a snapshot (HostBuffer: cudaHostAlloc / new[], never
+  // cuMemCreate(HOST)): bound it by both pinned and pageable room so an idle driver pool is never miscounted for it.
+  const auto ram = os::host_memory();
+  const auto rooms =
+      plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  const uint64_t host_room = std::min(rooms.pinned, rooms.pageable);
   if (est.state_bytes > host_room)
     return *note = "kept: the session's state (" + gb(est.state_bytes) + ") does not fit in the host memory free (" +
                    gb(host_room) + ")",
@@ -346,7 +365,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
     past.assign(dyn_.recent.begin(), dyn_.recent.end());
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : kOutputGuess;
+    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
     span.reused = reused;
     span.begin = q.prompt;
     span.end = std::min(q.expected_length > 0 ? q.expected_length : q.prompt + int(output), current.layout.max_ctx);
@@ -608,22 +627,33 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_.since_switch = 0;
     dyn_.last_direction = moved_to > before_experts ? 1 : moved_to < before_experts ? -1 : dyn_.last_direction;
-    // What the move took against its price, each part apart and kept at the most (moves whose price runs low are the
-    // ones that hurt): the state's legs at the slowest rate a move gave; the residency change, where it planned pages,
-    // by the backend's own time for it against those pages at the seed's rate and fixed time; the rest of the move
-    // (sequences made again, graphs captured) as relayout_ms.  A move of the placement alone, priced against no pages
-    // at the seed's fixed time (on CUDA the residency's time covers its whole call, so that is a call's overhead),
-    // drove the scale to its cap and priced every later page eight times over.
+    // What the move took against its price, each part apart: the state's legs as a transfer rate (bytes each way per
+    // ms); the residency change, where it planned pages, by the backend's own time for it against those pages at the
+    // seed's rate and fixed time; the rest of the move (sequences made again, graphs captured) as relayout_ms.  All
+    // three follow the recent moves (their lower medians), not the worst one took: a move another program slowed (or
+    // the WDDM's paging) priced every later one at it for the rest of the load, and plans stopped moving.
+    // A move of the placement alone, priced against no pages at the seed's fixed time (on CUDA the residency's time
+    // covers its whole call, so that is a call's overhead), drove the scale to eight before.
     if (ok && !undone && r.bytes && state_ms > 0) {
-      const double rate = 2.0 * double(r.bytes) / state_ms;
-      dyn_.link.state_bytes_per_ms =
-          dyn_.link.state_bytes_per_ms > 0 ? std::min(dyn_.link.state_bytes_per_ms, rate) : rate;
+      dyn_.state_rate_samples.push_back(2.0 * double(r.bytes) / state_ms);
+      while (dyn_.state_rate_samples.size() > kRecentMoves) dyn_.state_rate_samples.pop_front();
+      dyn_.link.state_bytes_per_ms = lower_median(dyn_.state_rate_samples);
     }
     if (ok && !undone) {
-      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0)
-        dyn_.link.switch_scale = std::max(dyn_.link.switch_scale, cost.ms / priced);
-      const double rest = seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0);
-      dyn_.link.relayout_ms = std::max(dyn_.link.relayout_ms, rest);
+      if (const double priced = plan::pages_ms(planned, dyn_.link); planned > 0 && cost.ms > 0 && priced > 0) {
+        dyn_.scale_samples.push_back(cost.ms / priced);
+        while (dyn_.scale_samples.size() > kRecentMoves) dyn_.scale_samples.pop_front();
+        dyn_.link.switch_scale = std::max(1.0, lower_median(dyn_.scale_samples));
+      }
+      const double rest = std::max(0.0, seconds * 1000 - cost.ms - (r.bytes ? state_ms : 0.0));
+      if (dyn_.first_relayout_ms < 0) {
+        dyn_.first_relayout_ms = rest;
+      } else {
+        dyn_.relayout_samples.push_back(rest);
+        while (dyn_.relayout_samples.size() > kRecentMoves) dyn_.relayout_samples.pop_front();
+      }
+      dyn_.link.relayout_ms =
+          dyn_.relayout_samples.empty() ? dyn_.first_relayout_ms : lower_median(dyn_.relayout_samples);
     }
   }
   log::info("flyx: request plan %llu: %s -> %s in %.2f s (%u expert pages, %.2f GB; %s)",

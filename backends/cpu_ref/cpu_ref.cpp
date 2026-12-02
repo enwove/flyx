@@ -1887,6 +1887,7 @@ int probe(flyx_device_info* out) {
   *out = {};
   std::snprintf(out->name, sizeof(out->name), "cpu (float64 reference)");
   out->fp4_inputs = 1;  // round_nvfp4, in float64
+  out->max_prefill_rows = 0;  // unlimited
   return 0;
 }
 
@@ -2011,9 +2012,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
       if (lookup_tables.count(i)) {
+        flyx::backends::PackedRows::Options ple_opts{};
+        ple_opts.io_threads = 0;  // single-threaded reference backend: run page reads inline without worker threads
         m->packed[i] = std::make_unique<flyx::backends::PackedRows>(*w.t, opts ? opts->ple_placement : FLYX_PLE_AUTO,
                                                                     opts ? opts->ple_hot_bytes : 0,
-                                                                    opts ? opts->ple_host_room : 0);
+                                                                    opts ? opts->ple_host_room : 0, ple_opts);
         m->W.push_back(w.t);  // Decode only the selected rows of the packed table.
         continue;
       }
@@ -3222,6 +3225,7 @@ const flyx_backend_api kApi = {
     nullptr,  // prepare_strata_advice: it reads every position exactly, nothing to measure
     nullptr,  // request_boundary
     nullptr,  // set_expert_residency: it maps no experts
+    nullptr,  // link_rate: CPU reference has no host-to-device bus
 };
 
 }  // namespace

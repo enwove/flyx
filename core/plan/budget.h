@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
 
@@ -23,6 +24,9 @@ struct GpuHeld {
   bool runtime_known = false;
 };
 
+// Minimum context length (and binary-search step granule) for fitted context / OOM reporting.
+inline constexpr int kLeastCtx = 1024;
+
 // A context shorter than the one wanted, where account() fitted it to memory: what a longer one did not fit in,
 // the GPU or the host memory K/V may take.
 enum class CtxLimit { kNone, kGpu, kHost };
@@ -36,7 +40,7 @@ struct SessionPlan {
 // Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
 // logical AUTO switch are fixed by the load. Fall back to the verified full layout if the projection differs.
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
-                              uint64_t device_room, uint64_t host_room);
+                              uint64_t device_room, uint64_t host_room, uint64_t host_pageable_room = UINT64_MAX);
 
 struct Budget {
   Lease weights, workspace;
@@ -53,6 +57,9 @@ struct Budget {
   // Where a session's K/V caches go, the host memory that takes, and how much may be taken.
   flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   uint64_t session_host_bytes = 0, host_budget = 0;
+  // Ceiling for host bytes not allocated via cuMemCreate(HOST) (s.host - s.host_mapped: checkpoints, pageable K/V,
+  // host Strata copies, SnapshotStore).  Default UINT64_MAX keeps direct test fixtures bounded by host_budget alone.
+  uint64_t host_pageable_budget = UINT64_MAX;
   // Of session_host_bytes: what is mapped for the device only, in no process memory figure (flyx_seq_size.host_mapped).
   uint64_t session_host_mapped = 0;
   std::string tier_note;  // why K/V that did not fit (or past tiers.gpu) stayed on the GPU
@@ -93,13 +100,24 @@ struct KvTiers {
   // Minimum prefill workspace to reserve even if a backend released prefill-only buffers (e.g. QSA staging) during
   // round calibration before account() ran.
   uint64_t min_workspace = 0;
+  // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
+  HostKeepProfile host_keep_profile;
+  // True when host K/V or mandatory host checkpoints do not allocate via cuMemCreate(HOST) (CPU backend or --kv-ram 0
+  // checkpoints): caps host_budget() by min(pinned, pageable) so idle driver-pool headroom is never granted to
+  // allocations that cannot reuse it.  GPU backends with unmapped/pageable host K/V report host_mapped < host in
+  // flyx_seq_size and are bounded by host_pageable_budget without core inspecting backend options.
+  bool pageable_host = false;
 };
 
-// The host memory kv_ram's auto leaves to the system and other programs, of a machine with `total_ram` bytes: a
-// sixteenth of it, at least 2 GiB (32 GB: 2 GiB; 64 GB: 4; 128 GB: 8).  The K/V's host memory is page-locked, so
-// nothing else can have it back while the model is served.
-uint64_t host_keep(uint64_t total_ram);
+// The host memory K/V may take: explicit tiers.ram, or pinnable host/cgroup availability less host_keep() (or
+// tiers.ram_reserve) and tiers.reserved, scaled for measured pinning overhead (and capped by pageable availability
+// when tiers.pageable_host is true).
+uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem);
 uint64_t host_budget(const KvTiers& tiers);
+// Ceiling for non-cuMemCreate(HOST) host allocations (cudaHostAlloc checkpoints/copies, malloc/pageable K/V,
+// SnapshotStore): explicit tiers.ram, else min(pinned, pageable) host room.
+uint64_t host_pageable_budget(const KvTiers& tiers, const os::HostMemory& mem);
+uint64_t host_pageable_budget(const KvTiers& tiers);
 
 // Device VRAM held back for the CUDA context, fragmentation, and desktop stability: max(384 MiB, total / 40), at least
 // 832 MiB where Windows pages the GPU's memory out of the backend's sight (WSL2).
@@ -135,7 +153,8 @@ bool account(const flyx_backend_api* api, flyx_bmodel* bm, bool has_drafter, boo
 
 // Rebill a wider prefill plan against the loaded weights and the already chosen layout.
 bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
-                     uint64_t host_room, ResourceLedger* ledger, Budget* out);
+                     uint64_t host_room, ResourceLedger* ledger, Budget* out,
+                     uint64_t host_pageable_room = UINT64_MAX);
 
 // What holds the GPU besides the model, in words ("other programs and the driver hold 3.77 GB of its 17.09 GB,
 // flyx's own runtime 0.54 GB"); "" when nothing does or the backend reports no memory.
@@ -168,7 +187,7 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 // of the advice, as a session moved between placements keeps the one its snapshot was taken under.
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx = 0,
-                   int32_t strata_from = FLYX_STRATA_ADVISE);
+                   int32_t strata_from = FLYX_STRATA_ADVISE, uint64_t host_pageable_budget = UINT64_MAX);
 
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep

@@ -816,6 +816,8 @@ void test_inkling2_rel_attn() {
       {"swa ring fp8 hd64 R=101", 4, 2, 64, 8, 48, 48, 160, 176, 101, true},
       {"global f16 hd128 R=37", 8, 2, 128, 16, 128, 0, 0, 50, 37, false},
       {"global fp8 hd128 R=37", 12, 4, 128, 16, 128, 0, 0, 50, 37, true},
+      {"global f16 hd128 G3 R=70 skip-rel", 6, 2, 128, 16, 32, 0, 0, 256, 70, false},
+      {"global fp8 hd128 G3 R=70 skip-rel", 6, 2, 128, 16, 32, 0, 0, 256, 70, true},
       {"swa fp8 hd64 R=5", 8, 4, 64, 8, 16, 16, 64, 70, 5, true},
       {"global f16 hd32 R=8", 4, 2, 32, 8, 16, 0, 0, 40, 8, false},
       {"global fp8 hd32 R=1", 4, 2, 32, 8, 32, 0, 0, 40, 1, true},
@@ -955,7 +957,7 @@ void test_inkling2_rel_attn() {
     float* d_sink = up(sink);
     float* d_gate = up(gate);
     float* d_out = dev<float>(size_t(c.rows) * q_dim);
-    const int splits = c.rows == 16 ? kAttnCoresSplits : 16;
+    const int splits = c.rows == 16 ? 64 : 16;
     float* d_part = dev<float>(attention_partial_floats(c.rows, c.nh, c.hd, splits));
 
     rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip,
@@ -1167,7 +1169,8 @@ void test_inkling2_rel_attn() {
       Launch separate = round;
       separate.scratch = nullptr;  // float output without the last-block counter uses the separate reducer
       auto launch = [&](int first_row, int count, const DevParams* base, int add, float* dst, const Launch& L,
-                        int cap = kAttnCoresSplits) {
+                        int cap = -1) {
+        if (cap < 0) cap = splits;
         CK(cudaMemsetAsync(dst, 0xff, size_t(count) * q_dim * sizeof(float), L.st));
         rel_attention(d_qout + size_t(first_row) * q_dim, d_rout + size_t(first_row) * c.nh * c.d_rel, kv, d_rb,
                       d_sink + size_t(first_row) * c.nh, c.nh, d_gate + size_t(first_row) * q_dim, q_dim, c.nh, c.nkv,
@@ -1190,7 +1193,7 @@ void test_inkling2_rel_attn() {
       int worst_pos = 0, mismatch_rows = -1, mismatch_pos = -1;
       for (int boundary : boundaries) {
         // Input rows 6, 7, 8 see boundary - 1, boundary, boundary + 1 causal keys. Move those three queries
-        // between different indices (and both lanes of a row pair) while keeping their absolute positions fixed.
+        // between different indices (and across round widths 1..16) while keeping their absolute positions fixed.
         const int first_pos = boundary - 8;
         for (int i = 0; i < 3; ++i) {
           DevParams decode{};
@@ -1216,12 +1219,16 @@ void test_inkling2_rel_attn() {
         }
 
         // R=1 also exercises a query addressed by its offset from the graph's base position. Compare the
-        // two-kernel fallback once per boundary with both grouped rows live, using the same float output contract.
-        for (int rows : {1, 3, 4, 8, 16}) {
+        // two-kernel fallback once per boundary with grouped rows live, using the same float output contract.
+        for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
           int offset = 0;
           if (rows == 1) {
             for (int i = 0; i < 3; ++i)
               launch(6 + i, 1, P_round, first_pos + 6 + i, d_out + i * q_dim, round);
+          } else if (rows == 2) {
+            launch(6, 2, P_round, first_pos + 6, d_out, round);
+            launch(8, 1, P_round, first_pos + 8, d_out + 2 * q_dim, round);
+            offset = 0;
           } else if (rows == 16) {
             DevParams base{};
             base.position = first_pos;
@@ -1230,7 +1237,7 @@ void test_inkling2_rel_attn() {
             CK(cudaStreamSynchronize(replay.st));
             offset = 6;
           } else {
-            const int first_row = rows == 3 ? 6 : rows == 4 ? 5 : 3;
+            const int first_row = rows <= 4 ? (9 - rows) : (10 - rows);
             launch(first_row, rows, P_round, first_pos + first_row, d_out, round);
             offset = 6 - first_row;
           }
@@ -1239,22 +1246,23 @@ void test_inkling2_rel_attn() {
             mismatch_pos = first_pos + 6;
           }
         }
-        launch(5, 4, P_round, first_pos + 5, d_out, separate);
-        if (!matches_decode(1) && mismatch_pos < 0) {
+        launch(3, 8, P_round, first_pos + 3, d_out, separate);
+        if (!matches_decode(3) && mismatch_pos < 0) {
           mismatch_rows = 0;  // separate reducer
           mismatch_pos = first_pos + 6;
         }
-        // Exercise the single slot and an odd number of slots at their first reuse and on both ring seams.
-        for (int cap : {1, 3}) {
+        // Exercise 1, 3, 32, 48 and 64 split caps at their first reuse and on both ring seams (including s >= 32
+        // 2-splits/lane reduction in rel_round_output).
+        for (int cap : {1, 3, 32, 48, 64}) {
           if (boundary != 16 * cap && !(c.ring && total > c.ring)) continue;
-          launch(5, 4, P_round, first_pos + 5, d_out, round, cap);
+          launch(3, 8, P_round, first_pos + 3, d_out, round, cap);
           for (int i = 0; i < 3; ++i)
             launch(6 + i, 1, P_round, first_pos + 6 + i, d_decode + i * q_dim, round, cap);
           CK(cudaMemcpy(decoded.data(), d_decode, decoded.size() * sizeof(float), cudaMemcpyDeviceToHost));
-          const bool same = matches_decode(1);
+          const bool same = matches_decode(3);
           const std::string tag = std::string(c.name) + " boundary=" + std::to_string(boundary) +
                                   " splits=" + std::to_string(cap);
-          std::printf("  %-4s relative attention decode vs R=4 (%s)\n", same ? "ok" : "FAIL", tag.c_str());
+          std::printf("  %-4s relative attention decode vs R=8 (%s)\n", same ? "ok" : "FAIL", tag.c_str());
           g_fail += !same;
           expect("rel_attn " + tag, Vec(begin, begin + c.hd), ref, c.fp8 ? 5e-4 : 3e-5);
         }
@@ -1263,14 +1271,14 @@ void test_inkling2_rel_attn() {
       std::printf("  %-4s relative attention boundaries vs float64 (%s, ctx=%d): worst %.2e at position %d\n",
                   max_error <= tol ? "ok" : "FAIL", c.name, c.ctx, max_error, worst_pos);
       g_fail += max_error > tol;
-      std::printf("  %-4s relative attention decode vs 1/3/4/8/16 and separate combine (%s, ctx=%d, %zu boundaries)\n",
+      std::printf("  %-4s relative attention decode vs 1..8/16 and separate combine (%s, ctx=%d, %zu boundaries)\n",
                   mismatch_pos < 0 ? "ok" : "FAIL", c.name, c.ctx, boundaries.size());
       if (mismatch_pos >= 0) {
         std::printf("       mismatch in positions %d..%d, rows=%d (0 for separate combine)\n",
                     mismatch_pos, mismatch_pos + 2, mismatch_rows);
         ++g_fail;
       }
-      const size_t counters = size_t((c.rows + 1) / 2) * c.nkv;  // a tile of two rows: k_rel_round_gqa's grid
+      const size_t counters = size_t(c.rows) * c.nkv;  // one query row per CTA: k_rel_round_gqa's grid
       const bool have_counters = round.scratch->round_count && round.scratch->round_count_cap >= counters;
       bool zero = false;
       if (have_counters) {
@@ -2778,6 +2786,57 @@ void test_inkling2_moe() {
       run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false, false, 3e-5);
     }
     set_moe_vec(false);
+    // DIRECT_R1 fused down combine (L.scratch->round_count) vs unfused k_moe_weighted_sum (L.scratch == nullptr):
+    // bit-identical for both accumulate=false and accumulate=true, including partial trailing tiles (H % 32 != 0)
+    // and top_k > 2, with all ceil_div(H, 32) split counters reset to zero.
+    {
+      const int H_odd = 139, I_odd = 128, top_k_odd = 6;
+      const size_t tiles = size_t((H_odd + 31) / 32);
+      Vec dn_odd_raw = randv(size_t(E) * H_odd * I_odd, 0.2);
+      ExpertMat w_dn_odd{};
+      Vec dn_odd_f64;
+      make_nvfp4_experts(dn_odd_raw, H_odd, I_odd, &w_dn_odd, &dn_odd_f64);
+      Vec act_odd = randv(size_t(top_k_odd) * I_odd, 0.5);
+      Vec ew_odd = randv(size_t(top_k_odd), 0.5);
+      Vec bias_odd = randv(size_t(H_odd), 0.5);
+      std::vector<int> eidx_odd = {5, 1, 7, 2, 0, 4};
+      float* d_act_odd = up(act_odd);
+      float* d_ew_odd = up(ew_odd);
+      int* d_eidx_odd = dev<int>(eidx_odd.size());
+      CK(cudaMemcpy(d_eidx_odd, eidx_odd.data(), eidx_odd.size() * sizeof(int), cudaMemcpyHostToDevice));
+      MoeScratch m_odd = msc;
+      m_odd.pairs = dev<int>(size_t(top_k_odd));
+      m_odd.tasks = dev<MoeTask>(size_t(top_k_odd));
+      m_odd.down_buf = dev<float>(size_t(top_k_odd) * H_odd);
+      m_odd.max_top_k = top_k_odd;
+      Launch unfused = TL;
+      unfused.scratch = nullptr;
+      for (bool acc : {false, true}) {
+        float* d_fused = up(bias_odd);
+        float* d_unfused = up(bias_odd);
+        moe_down(d_act_odd, I_odd, w_dn_odd, d_eidx_odd, d_ew_odd, 1, top_k_odd, H_odd, I_odd, d_fused, H_odd, acc,
+                 &m_odd, TL);
+        moe_down(d_act_odd, I_odd, w_dn_odd, d_eidx_odd, d_ew_odd, 1, top_k_odd, H_odd, I_odd, d_unfused, H_odd, acc,
+                 &m_odd, unfused);
+        const std::string tag =
+            std::string("nvfp4 DIRECT_R1 fused == unfused (H=139, top_k=6, acc=") + (acc ? "true)" : "false)");
+        expect_bits(tag, down(d_fused, size_t(H_odd)), down(d_unfused, size_t(H_odd)));
+        const bool have_c = TL.scratch && TL.scratch->round_count && TL.scratch->round_count_cap >= tiles;
+        bool zero = false;
+        if (have_c) {
+          const auto counts = down_i(TL.scratch->round_count, tiles);
+          zero = std::all_of(counts.begin(), counts.end(), [](int v) { return v == 0; });
+        }
+        std::printf("  %-4s nvfp4 DIRECT_R1 releases all %zu counters (acc=%s)\n",
+                    have_c && zero ? "ok" : "FAIL", tiles, acc ? "true" : "false");
+        g_fail += !(have_c && zero);
+        cudaFree(d_fused);
+        cudaFree(d_unfused);
+      }
+      for (void* q : {(void*)w_dn_odd.q, (void*)w_dn_odd.s, (void*)w_dn_odd.rs, (void*)d_act_odd, (void*)d_ew_odd,
+                      (void*)d_eidx_odd, (void*)m_odd.pairs, (void*)m_odd.tasks, (void*)m_odd.down_buf})
+        cudaFree(q);
+    }
     // NVFP4 inputs (option moe_nvfp4=2, sm_120a's FP4 tensor cores): moe_quant_a4 against the host's rounding
     // (ops::round_nvfp4_terms; its first term quantize_rows_nvfp4's bits), the expert GEMMs against float64 on the
     // inputs so rounded, and classes R and K: the same bits in passes of 17 and 20 rows, in calls
@@ -2908,6 +2967,35 @@ void test_inkling2_moe() {
         const Vec round_act = down(act_s, size_t(R) * top_k * I);
         moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, L0);
         expect_bits("moe_nvfp4=2 a round's 37 rows == moe_nvfp4=0", round_act, down(act_s, size_t(R) * top_k * I));
+      }
+      // moe_vec=1 + moe_nvfp4=2 decoupling: prompt passes (> 16 rows) keep W4A4 bits; rounds keep F32 vector bits.
+      {
+        KernelOptions vec_a4_opts = a4_opts;
+        vec_a4_opts.moe_vec = true;
+        Launch Lv4 = TL;
+        Lv4.opt = &vec_a4_opts;
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, Lv4);
+        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4);
+        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt gate|up == moe_nvfp4=2", down(act_s, size_t(R) * top_k * I),
+                    got_act);
+        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt down == moe_nvfp4=2", down(y_s, size_t(R) * H), y37);
+
+        Launch Lv4_round = Lv4;
+        Lv4_round.round_rows = true;
+        KernelOptions vec_only_opts = a4_opts;
+        vec_only_opts.moe_nvfp4 = 1;
+        vec_only_opts.moe_vec = true;
+        Launch Lv1_round = TL;
+        Lv1_round.opt = &vec_only_opts;
+        Lv1_round.round_rows = true;
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, Lv4_round);
+        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4_round);
+        const Vec got_vr_act = down(act_s, size_t(R) * top_k * I), got_vr_y = down(y_s, size_t(R) * H);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, act_s, I, &m, Lv1_round);
+        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv1_round);
+        expect_bits("moe_vec=1 + moe_nvfp4=2 round gate|up == moe_vec=1", got_vr_act,
+                    down(act_s, size_t(R) * top_k * I));
+        expect_bits("moe_vec=1 + moe_nvfp4=2 round down == moe_vec=1", got_vr_y, down(y_s, size_t(R) * H));
       }
       // The 37 rows over and over in a pass of 300, and in passes of 260 and 257 grouped 256 rows at a time.
       for (const auto& [RR, group] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {

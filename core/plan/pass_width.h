@@ -16,10 +16,8 @@
 
 namespace flyx::plan {
 
-constexpr int kReplyGuess = 512;  // a reply's tokens before any was seen (request_plans.cpp's kOutputGuess)
-
 // The requests a load prices its prefill passes on: a turn as the request plans expect one before any was seen, a
-// reply of kReplyGuess tokens after a prompt computed fresh, ending at each of the joint fit's three lengths
+// reply of kReplyGuess tokens (request_plan.h) after a prompt computed fresh, ending at each of the joint fit's three lengths
 // (joint_lengths: the start of a conversation, the middle and the end of the context), the fresh prompt the first's
 // (4,096 positions, the context where it is shorter, less the reply: 3,584 tokens) and the rest of the context before
 // it a prefix the cache holds.  Not a prompt filling the context: a long prompt is mostly a prefix the cache already
@@ -27,10 +25,25 @@ constexpr int kReplyGuess = 512;  // a reply's tokens before any was seen (reque
 // fresh prompt is the request plans' to price at its boundary, by its own length.  The rounds still read the K/V of
 // the whole conversation before them.
 void reference_spans(int ctx, int chunk, RequestSpan out[3]);
-// The reference requests' mean link time on `p` in passes of `chunk` rows (request_cost), and `pass_bytes` more a
-// pass (what every pass reads besides: the layers left in host memory, streamed whole).
+// Measured compute time of one prefill pass of `rows` tokens on this model, device and kernel mode (wall time less
+// link time), as sorted (rows, ms) points.  Empty: no compute measurement (0 ms, preserving link-only prices).
+struct PassCompute {
+  struct Point {
+    int rows = 0;
+    double ms = 0;
+  };
+  std::vector<Point> points;  // sorted by rows ascending, unique rows > 0, ms >= 0
+  bool empty() const { return points.empty(); }
+  void set(int rows, double ms);
+  bool has(int rows) const;
+  double at(int rows) const;
+};
+
+// The reference requests' mean time on `p` in passes of `chunk` rows (request_cost), plus `pass_bytes` more a pass
+// (what every pass reads besides: the layers left in host memory, streamed whole) and each pass's measured compute
+// time (where given; nullptr or empty keeps link-only prices).
 double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int chunk, double pass_bytes = 0,
-                      const LinkModel& link = {});
+                      const LinkModel& link = {}, const PassCompute* compute = nullptr);
 
 // A split and the prefill passes it holds beside a session.
 struct PassWidth {
@@ -41,12 +54,14 @@ struct PassWidth {
 };
 
 // The reference requests' cost on `w` (reference_cost: its passes' cold expert reads, QSA host K/V prefill reads when
-// qsa_hosted is set, and its rounds'), every other position exact on the device.
-double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link = {});
+// qsa_hosted is set, compute, and its rounds'), every other position exact on the device.
+double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link = {},
+                       const PassCompute* compute = nullptr);
 
 // Of the candidates (the most experts first), the index of the cheapest by pass_width_cost, the earliest within
 // kJointTie of it (a model's margin: more experts).  Their costs in *costs where given.  -1 where there are none.
 int cheapest_width(const JointShape& shape, const std::vector<PassWidth>& candidates, int ctx,
-                   std::vector<double>* costs = nullptr, const LinkModel& link = {});
+                   std::vector<double>* costs = nullptr, const LinkModel& link = {},
+                   const PassCompute* compute = nullptr);
 
 }  // namespace flyx::plan
