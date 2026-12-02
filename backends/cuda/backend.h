@@ -659,6 +659,8 @@ void prefill_vmm_free(flyx_bmodel* m);
 // cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
 // pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
 bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
+// Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
+void prefill_vmm_reclaim(flyx_bmodel* m);
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity

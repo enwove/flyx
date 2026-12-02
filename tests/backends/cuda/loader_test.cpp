@@ -2659,6 +2659,55 @@ void plan_apply_validation() {
   require(plan_apply(&m, &no_pool, &st) != 0 && m.plan_epoch.load() == 0,
           "plan_apply rejects restart when no hybrid pool is present");
 }
+
+void prefill_slab_reclaim_on_close() {
+  const size_t gran = vmm_piece_bytes();
+  if (gran == 0) return;  // VMM unavailable on this device
+  flyx_bmodel m;
+  size_t actual = 0;
+  void* va = prefill_vmm_alloc(&m, 4 * gran, &actual, 4 * gran);
+  require(va != nullptr && m.prefill_slab && m.prefill_slab->handles.size() == 4,
+          "prefill_vmm_alloc creates 4-piece VMM slab");
+  m.prefill_bytes = actual;
+
+  // Simulate two strata sessions holding 4 and 2 pieces of the shared prefill slab.
+  flyx_seq s_big, s_small;
+  s_big.m = &m;
+  s_big.shared_prefill = m.prefill_slab;
+  s_big.prefill_shared = 4 * gran;
+  s_big.staging.push_back({});  // mark mapped/staging non-empty as build_mapped does
+  m.prefill_slab->hold(4);
+
+  s_small.m = &m;
+  s_small.shared_prefill = m.prefill_slab;
+  s_small.prefill_shared = 2 * gran;
+  s_small.staging.push_back({});
+  m.prefill_slab->hold(2);
+
+  // Shrink prefill slab to 1 piece: 3 pieces must stay in kept while s_big holds 4.
+  size_t fresh = 0;
+  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize shrinks to 1 piece");
+  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
+  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.size() == 3,
+          "shrunk slab keeps 3 pieces while 4-piece holder is open");
+  flyx_memory_info mem{};
+  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 4 * gran && mem.workspace_kept == 4 * gran,
+          "memory() reports 4-piece workspace and workspace_kept before close");
+
+  // Closing s_big drops max holder from 4 to 2: pieces [2, 4) must be reclaimed immediately.
+  s_big.release_mapped();
+  require(m.prefill_slab->kept.size() == 1, "closing 4-piece session reclaims pieces above remaining 2-piece holder");
+  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 2 * gran && mem.workspace_kept == 2 * gran,
+          "memory() drops workspace and workspace_kept to 2 pieces");
+
+  // Closing s_small drops max holder to 0: remaining kept piece is reclaimed and workspace == 1 piece.
+  s_small.release_mapped();
+  require(m.prefill_slab->kept.empty(), "closing last session reclaims all kept pieces");
+  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
+          "memory() drops workspace to 1 piece and workspace_kept to 0");
+
+  prefill_vmm_free(&m);
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -2735,6 +2784,7 @@ int main(int argc, char** argv) {
     env_aliases();
     plan_facts_static_key_and_cache();
     plan_apply_validation();
+    prefill_slab_reclaim_on_close();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
