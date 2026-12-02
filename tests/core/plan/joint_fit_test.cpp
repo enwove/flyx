@@ -158,5 +158,47 @@ int main() {
     check(x && y && x->experts == y->experts, "the same inputs give the same split");
   }
 
+  // Prior-weighted cold-tail reclaim fraction: falls back to nullopt without priors, equals uniform ratio on flat
+  // priors, weights the promoted slice higher on skewed priors, deduplicates looped block visits, and hits 1.0 at full.
+  {
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_MOE;
+    blk.moe.n_experts = 8;
+    blk.moe.top_k = 2;
+    blk.moe.gate_up = -1;
+    blk.moe.down = -1;
+    blk.moe.gate = -1;
+    blk.moe.up = -1;
+    flyx_model_desc desc{};
+    desc.n_blocks = 1;
+    desc.blocks = &blk;
+    const std::vector<flyx_node> prog = {{0, 0}};
+
+    check(!plan::prior_cold_reclaim_fraction(desc, prog, 4, 6).has_value(),
+          "prior_cold_reclaim_fraction returns nullopt when expert_prior is null");
+
+    const uint16_t flat[8] = {10, 10, 10, 10, 10, 10, 10, 10};
+    blk.moe.expert_prior = flat;
+    const auto f_flat = plan::prior_cold_reclaim_fraction(desc, prog, 4, 6);
+    check(f_flat && std::abs(*f_flat - 0.5) < 1e-9, "flat expert_prior matches uniform cold-tail ratio 2/4 = 0.5");
+
+    // Cold tail after top 4 (scores 100, 90, 80, 70) is {40, 30, 10, 0}; promoting 2 removes (40+30)/(40+30+10+0)=7/8.
+    const uint16_t skewed[8] = {0, 100, 10, 90, 30, 80, 40, 70};
+    blk.moe.expert_prior = skewed;
+    const auto f_skew = plan::prior_cold_reclaim_fraction(desc, prog, 4, 6);
+    check(f_skew && std::abs(*f_skew - 0.875) < 1e-9,
+          "skewed expert_prior weights promoted cold-tail slice accurately (7/8 = 0.875)");
+
+    // Looped visits to the same physical MoE block preserve 1 slot per physical expert and exact ratio.
+    const std::vector<flyx_node> looped = {{0, 0}, {0, 1}, {0, 2}};
+    const auto f_loop = plan::prior_cold_reclaim_fraction(desc, looped, 4, 6);
+    check(f_loop && std::abs(*f_loop - 0.875) < 1e-9,
+          "looped visits to one physical MoE block keep exact 0.875 reclaim fraction");
+
+    // Full promotion hits 1.0 even when remaining cold tail includes zeros.
+    const auto f_full = plan::prior_cold_reclaim_fraction(desc, prog, 4, 8);
+    check(f_full && std::abs(*f_full - 1.0) < 1e-9, "promoting to all experts reclaims 100% of cold tail");
+  }
+
   return flyx::test::finish("joint_fit_test");
 }

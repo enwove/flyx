@@ -4003,7 +4003,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
                 if (cold_host_share >= 0.0 && cold_host_share <= 1.0) {
                   // Price actual warm-placed cold traffic from placement histograms / observed decode hits instead
-                  // of uniform routing (0.0 is a measured zero cold share; < 0 is unmeasured).
+                  // of uniform routing (0.0 is a measured zero cold share; < 0 is unmeasured). When the model supplies
+                  // an expert_prior, weight the promoted slice of the sorted cold tail instead of assuming a flat tail.
+                  if (const auto prior_frac = plan::prior_cold_reclaim_fraction(
+                          target_m.desc(), target_m.round_program(0, -1, false), resident_experts, cand_exp)) {
+                    exp_cold_frac = *prior_frac;
+                  }
                   const double cold_total_bytes = double(shape.moe_visits) * cold_host_share * double(shape.topk) *
                                                   double(shape.expert_bytes);
                   exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / mapped_rate);
