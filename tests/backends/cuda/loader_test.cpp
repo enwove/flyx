@@ -720,7 +720,13 @@ void mapped_plane_alignment() {
       }
       require(count == want, msg);
     };
+    const size_t payload_bytes = max_stride + 2 * (size_t(I) * (H / 64) * 32);
+    const size_t scale_stride = size_t(I) * (H / 64) * 4;
     check_prefix(expect_r3, "initial hot=3 keeps slots 0..2 resident across every plane (not 0%)");
+    require(m->offload->mapped_experts().measured_read_ms_per_byte() > 0.0,
+            "measure_reads() measures host reads when both payload and scale planes have host pages");
+    require(std::abs(m->offload->mapped_experts().measured_host_bytes() - double(payload_bytes + 2 * scale_stride)) < 1.0,
+            "measure_reads() counts host-resident scale plane bytes alongside payload bytes for cold host slots");
     flyx_residency_cost cost{};
     require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages > 0, "grow residency 3 -> 6");
     check_prefix(expect_r6, "set_resident(6) keeps slots 0..5 resident across every plane");
@@ -732,7 +738,9 @@ void mapped_plane_alignment() {
 
   {  // Fully-resident small scale plane beside cold payload pages: at hot = gran / 128 KiB + 1 (17 at 2 MiB), both
      // 2-page NVFP4 scale planes sit 100% on the device while gate/up/down payload planes still hold cold slots.
-     // measure_reads() must classify slots by paging payload planes rather than bailing out with read_ms_per_byte_==0.
+     // measure_reads() must classify slots by paging payload planes rather than bailing out with read_ms_per_byte_==0,
+     // and must count only the payload bytes that actually sit in host memory.
+    const size_t payload_bytes = max_stride + 2 * (size_t(I) * (H / 64) * 32);
     const size_t scale_stride = size_t(I) * (H / 64) * 4;
     const size_t scale_pages = (size_t(E) * scale_stride + gran - 1) / gran;
     const size_t hot_full_scale = std::min<size_t>(E - 4, gran / scale_stride + 1);
@@ -756,6 +764,8 @@ void mapped_plane_alignment() {
     require(count == r_full_scale, "fully-resident scale plane matches expected resident slot count");
     require(m->offload->mapped_experts().measured_read_ms_per_byte() > 0.0,
             "measure_reads() still measures host payload reads when small scale planes are 100% resident");
+    require(std::abs(m->offload->mapped_experts().measured_host_bytes() - double(payload_bytes)) < 1.0,
+            "measure_reads() excludes 100% device-resident scale plane bytes from host_bytes");
     api->close(m);
   }
 

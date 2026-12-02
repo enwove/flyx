@@ -126,6 +126,7 @@ public:
   // and choosing single-row gather.
   void measure_reads(flyx_bmodel* model);
   double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
+  double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
@@ -282,7 +283,7 @@ private:
   // (measure_copies), single-row gather fixed overhead and per-cold-route saving (measure_reads), a swapped expert
   // byte (the swaps' copies, decaying) and a page pair (copies and remaps: every exchange's time over its pairs since
   // the load, pair_time_ / pairs_timed_); 0 until measured.
-  double read_ms_per_byte_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
   double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;
 };

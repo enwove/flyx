@@ -1806,21 +1806,37 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   // GEMM reads its host bytes at its own rate (timing the gate|up GEMM alone priced NVFP4's host reads at about half
   // what a decoded token paid for them).  Where no layer has enough resident experts for an all-device reference
   // (e.g. ge=0), fall back to an all-host layer so single-row gather can still be compared against direct reads.
-  // Classify slots and host_bytes by payload planes that actually page per expert (at least one host page): small
-  // scale planes (1..3 granules) reach 100% device residency while payload planes still hold cold experts, which would
-  // otherwise count on >= 1 for every slot and hide every host expert.
+  // Classify slots by payload planes that actually page per expert (at least one host page): small scale planes
+  // (1..3 granules) reach 100% device residency while payload planes still hold cold experts, which would otherwise
+  // count on >= 1 for every slot and hide every host expert.  When at least top_k cold slots also have their scale
+  // pages in host memory, prefer those so every timed host visit reads the same host byte count; otherwise fall back
+  // to payload-cold slots.  In all cases, count each chosen host slot's actual host-resident bytes across both payload
+  // and scale planes so read_ms_per_byte_ is not inflated by uncounted host scale reads (~6% on NVFP4).
   auto pages_on_host = [&](const Plane& plane, std::pair<int, int> weights) {
     if (!holds(weights, plane.weight) || plane.hot.empty() || plane.is_scale) return false;
     return std::any_of(plane.hot.begin(), plane.hot.end(), [](uint8_t h) { return !h; });
   };
+  auto slot_all_on_host = [&](std::pair<int, int> weights, int slot) {
+    bool any = false;
+    for (const auto& plane : planes_) {
+      if (plane.hot.empty() || !holds(weights, plane.weight)) continue;
+      any = true;
+      const size_t first = size_t(slot) * plane.stride / granule_,
+                   last = (size_t(slot + 1) * plane.stride - 1) / granule_;
+      for (size_t p = first; p <= last; ++p)
+        if (plane.hot[p]) return false;
+    }
+    return any;
+  };
   const MappedExpertPair* layer = nullptr;
   const MappedExpertPair* host_only_layer = nullptr;
-  std::vector<int> host, device, fallback_host;
+  std::vector<int> host, full_host, device, fallback_host;
   double host_share = 0;
   bool have_both = false;
   for (const auto& candidate : pairs_) {
     const ExpertMat& g = candidate.gate.mat;
     host.clear();
+    full_host.clear();
     device.clear();
     for (int slot = 0; slot < g.n_experts; ++slot) {
       int on = 0, off = 0;
@@ -1829,9 +1845,13 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
         const size_t first = size_t(slot) * plane.stride / granule_, last = (size_t(slot + 1) * plane.stride - 1) / granule_;
         for (size_t p = first; p <= last; ++p) (plane.hot[p] ? on : off) += 1;
       }
-      if (off && !on) host.push_back(slot);
+      if (off && !on) {
+        host.push_back(slot);
+        if (slot_all_on_host(candidate.weights, slot)) full_host.push_back(slot);
+      }
       if (on && !off && resident(candidate.weights, size_t(slot))) device.push_back(slot);
     }
+    if (int(full_host.size()) >= candidate.top_k) host = std::move(full_host);
     if (int(host.size()) >= candidate.top_k && int(device.size()) >= candidate.top_k) {
       layer = &candidate;
       have_both = true;
@@ -1863,9 +1883,27 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   // The visit decode runs: one row, its top_k routes, as many of them on host experts as the placement's scores send
   // there (at least one), against the same visit with all on device experts: gate/up with activation, then down.
   const int n = have_both ? std::clamp(int(std::lround(top_k * host_share)), 1, top_k) : top_k;
-  size_t host_bytes = 0;  // an expert's bytes in paging host payload planes (gate/up and down)
-  for (const auto& plane : planes_)
-    if (pages_on_host(plane, layer->weights)) host_bytes += plane.stride;
+  constexpr int kMeasureReps = 9;
+  auto slot_host_bytes = [&](int slot) -> size_t {
+    size_t bytes = 0;
+    for (const auto& plane : planes_) {
+      if (plane.hot.empty() || !holds(layer->weights, plane.weight)) continue;
+      const size_t begin = size_t(slot) * plane.stride, end = begin + plane.stride;
+      for (size_t p = begin / granule_; p < plane.hot.size() && p * granule_ < end; ++p)
+        if (!plane.hot[p]) bytes += std::min(end, (p + 1) * granule_) - std::max(begin, p * granule_);
+    }
+    return bytes;
+  };
+  double host_bytes = 0;  // mean host-resident bytes per timed host route (payload + host-resident scale pages)
+  if (!host.empty()) {
+    size_t timed_routes = 0;
+    for (int i = 2; i < kMeasureReps + 2; ++i)
+      for (int p = 0; p < n; ++p) {
+        host_bytes += double(slot_host_bytes(host[(size_t(i) * n + p) % host.size()]));
+        ++timed_routes;
+      }
+    if (timed_routes) host_bytes /= double(timed_routes);
+  }
   const bool can_gather = model->opt.expert_gather && top_k <= E;
   const bool use_overlap = can_gather && model->opt.expert_overlap && layer->resident && top_k <= kGatherPlanPairs;
   std::vector<void*> buffers;
@@ -1976,7 +2014,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
         }
         moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, down_q8_ready);
-      }, before, 9);
+      }, before, kMeasureReps);
     };
     auto gather_ms = [&](int on_host) {
       auto before = [&](int i) { route_for(on_host, i); };
@@ -2067,12 +2105,14 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
           const ExpertMat down_s = layer->down.gather(gathered, ids, gather_ids, top_k, st);
           moe_down(act, I, down_s, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped);
         }
-      }, before, 9);
+      }, before, kMeasureReps);
     };
     if (have_both) {
       const double none = direct_ms(0), some = direct_ms(n);
-      if (none > 0 && some > none && host_bytes)
-        read_ms_per_byte_ = (some - none) / (double(n) * double(host_bytes));
+      if (none > 0 && some > none && host_bytes > 0) {
+        read_ms_per_byte_ = (some - none) / (double(n) * host_bytes);
+        measured_host_bytes_ = host_bytes;
+      }
       double g_none = -1, g_some = -1;
       if (can_gather) {
         g_none = gather_ms(0);
@@ -2113,6 +2153,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     }
   } catch (const std::exception& e) {
     read_ms_per_byte_ = 0;  // priced at the copy rate instead
+    measured_host_bytes_ = 0;
     r1_gather_overhead_ = 0;
     r1_gather_save_per_cold_ = 0;
     if (verbose_) std::fprintf(stderr, "flyx-cuda: decode's host reads not measured (%s)\n", e.what());
