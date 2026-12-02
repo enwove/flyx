@@ -660,7 +660,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
-  if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 74): it moves and bills nothing itself
+  if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 76): it moves and bills nothing itself
     if (!s->m->offload) return 1;  // no barrier: nothing here moves residency
     return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
   }
