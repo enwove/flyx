@@ -2604,6 +2604,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   const int nw = desc->n_weights;
   std::vector<char> is_vis, is_drafter(size_t(nw), 0), is_dv_w(size_t(nw), 0), is_host_embed(size_t(nw), 0);
   std::vector<std::optional<DraftQuant>> linear_quant(static_cast<size_t>(nw));
+  // DV's weights dv() holds otherwise than tensor_dev_bytes() counts them (a vector float32, a matrix bf16): their
+  // device bytes.
+  std::vector<std::optional<uint64_t>> dv_held(static_cast<size_t>(nw));
   auto mark = [&](std::vector<char>& vec, int w) {
     if (w >= 0 && w < nw) vec[size_t(w)] = 1;
   };
@@ -2776,6 +2779,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       mark_norm(is_dv_w, b.dv.norm);
       for (int w : {b.dv.mask_emb, b.dv.res_in, b.dv.res_out, b.dv.sel_a, b.dv.sel_h, b.dv.sel_b, b.dv.sel_alpha})
         mark(is_dv_w, w);
+      // As dv() holds them: the MASK embedding bf16 as stored (mat), the selector's A, H and B float32 (vec), alpha a
+      // number on the host (host_f32).
+      auto hold = [&](int w, uint64_t value_bytes) {
+        if (w >= 0 && w < nw && desc->weights[w].t)
+          dv_held[size_t(w)] = uint64_t(WeightLoader::numel(desc->weights[w].t)) * value_bytes;
+      };
+      hold(b.dv.mask_emb, sizeof(bf16));
+      for (int w : {b.dv.sel_a, b.dv.sel_h, b.dv.sel_b}) hold(w, sizeof(float));
+      hold(b.dv.sel_alpha, 0);
       dv_extra += uint64_t(b.dv.vocab) * uint64_t(b.dv.sel_rank) * 2 * sizeof(float);
     } else if (b.kind == FLYX_BLOCK_DV_LAYER) {
       mark_norm(is_dv_w, b.dv_layer.norm), mark_norm(is_dv_w, b.dv_layer.post_norm);
@@ -2889,7 +2901,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       nvfp4_draft_bytes += tensor_dev_bytes(v, is_lin, quant.has_value() ? DraftQuant::kNvfp4 : hc_q[size_t(i)],
                                             quant.has_value());
     } else if (is_dv_w[size_t(i)]) {
-      dv_bytes += tensor_dev_bytes(v, false, DraftQuant::kNone);
+      dv_bytes += dv_held[size_t(i)] ? *dv_held[size_t(i)] : tensor_dev_bytes(v, false, DraftQuant::kNone);
     } else if (const auto held = held_as[size_t(i)]; held && v->ndim == 2) {
       target_bytes += held_bytes(*v, *held);
     } else if (!is_host_embed[size_t(i)]) {

@@ -4056,7 +4056,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     drafting.push_back(make(model, backend, true, "none", false, "", true, 512, -1));
     // On the GPU, DV's weights once each and as its kernels read them: the canvas's norms float, its adapters, MASK
     // embedding and residual context bf16 as stored, the selector's matrices float32 (alpha a number on the host),
-    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
+    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.  The load's
+    // estimate leaves out the copies trim() gives back (memory()'s trimmable: the head's W12 and certified copies,
+    // made after the weights in what room is left), which memory()'s weights hold too.
     flyx_memory_info with{}, without{};
     const Engine &a = *drafting[0], &b = *drafting[1];
     if (dv_file && a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
@@ -4081,11 +4083,14 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
                              a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
                              b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
       const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      check(estimated && est_with.draft_weights_bytes == want + dv_tables && with.weights == expected_with &&
-                without.weights == est_without.weights_bytes && with.weights >= without.weights,
-            "DV's weights on the device: " + std::to_string(with.weights) + " bytes (expected " +
-                std::to_string(expected_with) + ", plain " + std::to_string(without.weights) + ", draft " +
-                std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) + ")");
+      const uint64_t held_with = with.weights - with.trimmable, held_without = without.weights - without.trimmable;
+      check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
+                held_without == est_without.weights_bytes && held_with >= held_without,
+            "DV's weights on the device: " + std::to_string(held_with) + " bytes past " +
+                std::to_string(with.trimmable) + " trim() gives back (expected " + std::to_string(expected_with) +
+                ", plain " + std::to_string(held_without) + " expected " + std::to_string(est_without.weights_bytes) +
+                ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) +
+                ")");
     }
   }
   int k = 0;
