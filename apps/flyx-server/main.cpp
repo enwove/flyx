@@ -45,8 +45,12 @@
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/resources/core_ledger.h"
 
 namespace {
+
+// A request body this large holds a core of the ledger while it is handled (set_pre_routing_handler below).
+constexpr uint64_t kLeasedBody = uint64_t(64) << 10;
 
 volatile std::sig_atomic_t g_stop_signal = 0;
 
@@ -559,7 +563,22 @@ int run(int argc, char** argv) {
     }
   }
   // Connections past the workers wait for one, as many again at most: more are closed at once, not left to hang.
-  http.new_task_queue = [threads = args.threads] { return new httplib::ThreadPool(threads, threads); };
+  // Wrap each connection task so an aborted body read or exception cannot leave a CoreLedger lease on the worker.
+  struct ReleasingTaskQueue final : httplib::TaskQueue {
+    httplib::ThreadPool pool;
+    explicit ReleasingTaskQueue(size_t n) : pool(n, n) {}
+    bool enqueue(std::function<void()> fn) override {
+      return pool.enqueue([f = std::move(fn)]() mutable {
+        struct Guard {
+          ~Guard() { release_request_core(); }
+        } guard;
+        f();
+      });
+    }
+    void shutdown() override { pool.shutdown(); }
+    void on_idle() override { pool.on_idle(); }
+  };
+  http.new_task_queue = [threads = args.threads] { return new ReleasingTaskQueue(threads); };
   http.set_payload_max_length(flyx::apps::kHttpMaxPayloadBytes);
   // What httplib answers itself (no route, a body past the limit, a request it cannot read) in the error body the
   // API's clients read, as the handlers' own errors are: Anthropic's on its paths, OpenAI's elsewhere.  A response
@@ -594,10 +613,17 @@ int run(int argc, char** argv) {
   });
   http.set_read_timeout(flyx::apps::kHttpReadTimeoutSec, 0);
   http.set_write_timeout(flyx::apps::kHttpTimeoutSec, 0);
+  // A request with a large body (a document, a long prompt: 64 KiB or more) keeps its handler's thread busy reading,
+  // parsing and submitting it: the thread holds a core of the process's ledger (core/resources/core_ledger.h) until it
+  // either waits on the scheduler (admit_job / collect_events), finishes routing, or exits the connection task, so
+  // under a CPU quota the backend's CPU pools give one up while the body is parsed without losing a core while asleep.
   http.set_pre_routing_handler([&srv](const httplib::Request& req, httplib::Response& res) {
-    return admit_browser_request(srv, req, res) ? httplib::Server::HandlerResponse::Unhandled
-                                                : httplib::Server::HandlerResponse::Handled;
+    release_request_core();
+    if (!admit_browser_request(srv, req, res)) return httplib::Server::HandlerResponse::Handled;
+    if (req.get_header_value_u64("Content-Length") >= kLeasedBody) acquire_request_core();
+    return httplib::Server::HandlerResponse::Unhandled;
   });
+  http.set_post_routing_handler([](const httplib::Request&, httplib::Response&) { release_request_core(); });
   add_base_routes(http, models, args.dashboard_dir);
   add_openai_chat_routes(http, &srv);
   add_anthropic_messages_routes(http, &srv);

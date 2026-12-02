@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <set>
 #include <vector>
@@ -14,6 +15,39 @@
 
 namespace flyx::models::qwen4exp {
 namespace {
+
+struct DefaultRow {
+  uint64_t router;
+  uint16_t scores[512];
+};
+#include "models/qwen4exp/default_expert_scores.inc"
+
+constexpr uint64_t kFingerprintSeed = 14695981039346656037ull;
+
+// FNV-1a over 8-byte words, the tail's bytes zero-padded (matches bench/expert_profiles/generate.py).
+uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
+  const auto* p = static_cast<const unsigned char*>(data);
+  for (size_t i = 0; i < bytes; i += 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, p + i, std::min<size_t>(8, bytes - i));
+    h = (h ^ word) * 1099511628211ull;
+  }
+  return h;
+}
+
+uint64_t fingerprint_tensor_whole(uint64_t h, const flyx_tensor_view* v) {
+  if (!v) return h;
+  const int64_t meta[6] = {v->dtype, v->ndim, v->shape[0], v->shape[1], v->shape[2], int64_t(v->nbytes)};
+  h = fingerprint_bytes(h, meta, sizeof(meta));
+  if (!v->data) return h;
+  return fingerprint_bytes(h, v->data, v->nbytes);
+}
+
+const uint16_t* lookup_expert_prior(const flyx_tensor_view* router, const flyx_tensor_view* bias, size_t experts) {
+  const uint64_t fp = fingerprint_tensor_whole(fingerprint_tensor_whole(kFingerprintSeed, router), bias);
+  const auto scores = default_expert_scores(fp, experts);
+  return scores.empty() ? nullptr : scores.data();
+}
 
 void require(bool valid, const std::string& what) {
   if (!valid) throw std::runtime_error("qwen4exp: " + what);
@@ -325,6 +359,7 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
     if (v.get<double>() > 0) f.route_scale = float(v.get<double>());
   }
   f.router = tables_.weight(p + "ffn_gate_inp.weight", {f.n_experts, h_});
+  f.expert_prior = lookup_expert_prior(tables_.tensor(p + "ffn_gate_inp.weight"), nullptr, size_t(f.n_experts));
   f.separate_gate_up = !tables_.has(p + "ffn_gate_up_exps.weight");
   require(f.separate_gate_up || (!tables_.has(p + "ffn_gate_exps.weight") &&
                                  !tables_.has(p + "ffn_up_exps.weight")),
@@ -660,6 +695,12 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, 
   auto model = std::make_unique<Decoder>(file);
   model->build(file, options);
   return model;
+}
+
+std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
+  for (const auto& row : kDefaultRows)
+    if (router == row.router && experts == std::size(row.scores)) return row.scores;
+  return {};
 }
 
 }  // namespace flyx::models::qwen4exp

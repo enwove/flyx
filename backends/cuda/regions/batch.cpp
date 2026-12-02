@@ -52,8 +52,10 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
         GdnBuf& sb = s->gdn[size_t(g.state)];
         const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
         const int next = ps.p->width == 0 ? kSlotNext : -1;
+        GdnBufs replay = sb.replay;
+        replay.d.sigmoid_output = gd.sigmoid_output;
         gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, sb.replay, s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
+                  g.gated.w, g.gated.eps, replay, s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
                   g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
       }
       if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);

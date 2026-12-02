@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
@@ -265,10 +266,79 @@ int main(int argc, char** argv) {
           "a Responses conversation renders as its chat");
     ReplyRules rules;
     check(rules_from_responses(ojson::parse(R"({"tool_choice": {"type": "function", "name": "get_weather"},
-      "parallel_tool_calls": false, "text": {"format": {"type": "json_schema", "name": "x",
-      "schema": {"type": "object"}}}})"), tb, &rules, &err) && rules.tools == ReplyRules::kForced &&
-              rules.forced == "get_weather" && !rules.parallel && rules.json && rules.schema == ojson{{"type", "object"}},
-          "Responses tool_choice, parallel_tool_calls and text.format: " + err);
+      "parallel_tool_calls": false})"), tb, &rules, &err) && rules.tools == ReplyRules::kForced &&
+              rules.forced == "get_weather" && !rules.parallel && !rules.json,
+          "Responses tool_choice and parallel_tool_calls: " + err);
+    check(rules_from_responses(ojson::parse(R"({"tool_choice": "auto", "text": {"format": {"type": "json_schema",
+      "name": "x", "schema": {"type": "object"}}}})"), tb, &rules, &err) && rules.tools == ReplyRules::kAuto &&
+              rules.json && rules.schema == ojson{{"type", "object"}},
+          "Responses text.format, tool_choice auto: " + err);
+    // A call required (tool_choice "required", Anthropic's "any", or a named tool) together with a JSON answer, on
+    // each API, in its names; tool_choice auto or none with one taken.
+    const std::string with_text = R"(, "text": {"format": {"type": "json_object"}}})";
+    for (const char* choice : {R"("required")", R"({"type": "function", "name": "get_weather"})"}) {
+      std::string why;
+      const bool taken = rules_from_responses(ojson::parse(std::string(R"({"tool_choice": )") + choice + with_text),
+                                              tb, &rules, &why);
+      check(!taken && why == "tool_choice 'required' or a named tool cannot be combined with text.format",
+            std::string("Responses tool_choice ") + choice + " and text.format: refused (" + why + ")");
+    }
+    for (const char* choice : {R"("required")", R"({"type": "function", "function": {"name": "get_weather"}})"}) {
+      std::string why;
+      const bool taken = rules_from_openai(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                                        R"(, "response_format": {"type": "json_schema",
+        "json_schema": {"name": "x", "schema": {"type": "object"}}}})"), ta, &rules, &why);
+      check(!taken && why == "tool_choice 'required' or a named tool cannot be combined with response_format",
+            std::string("chat tool_choice ") + choice + " and response_format: refused (" + why + ")");
+    }
+    for (const char* choice : {R"("auto")", R"("none")"})
+      check(rules_from_openai(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                           R"(, "response_format": {"type": "json_object"}})"), ta, &rules, &err) &&
+                rules.json && rules.tools != ReplyRules::kRequired,
+            std::string("chat tool_choice ") + choice + " and response_format: taken " + err);
+    for (const char* choice : {R"({"type": "any"})", R"({"type": "tool", "name": "get_weather"})"}) {
+      std::string why;
+      const bool taken = rules_from_anthropic(ojson::parse(std::string(R"({"tool_choice": )") + choice +
+                                                           R"(, "output_config": {"format": {"type": "json_schema",
+        "schema": {"type": "object"}}}})"), ta, &rules, &why);
+      check(!taken && why == "tool_choice 'any' or a named tool cannot be combined with output_config.format",
+            std::string("Anthropic tool_choice ") + choice + " and output_config.format: refused (" + why + ")");
+    }
+    check(rules_from_anthropic(ojson::parse(R"({"tool_choice": {"type": "auto"}, "output_config": {"format":
+      {"type": "json_schema", "schema": {"type": "object"}}}})"), ta, &rules, &err) && rules.json &&
+              rules.tools == ReplyRules::kAuto,
+          "Anthropic tool_choice auto and output_config.format: taken " + err);
+    // A call required of a request with no function among its tools: refused by the reader, before the request is
+    // queued, in prepare_request's words.
+    const std::vector<ojson> no_function = {ojson::parse(R"({"type": "web_search"})")};
+    const std::pair<std::vector<ojson>, std::string> toolless[] = {
+        {no_function, "tool_choice requires a tool call, but none of the tools is a function"},
+        {{}, "tool_choice requires a tool call, but no tools are given"}};
+    for (const auto& [tools, why] : toolless) {
+      std::string got;
+      check(!rules_from_openai(ojson::parse(R"({"tool_choice": "required"})"), tools, &rules, &got) && got == why,
+            "chat tool_choice required, no function among the tools: refused (" + got + ")");
+      got.clear();
+      check(!rules_from_anthropic(ojson::parse(R"({"tool_choice": {"type": "any"}})"), tools, &rules, &got) &&
+                got == why,
+            "Anthropic tool_choice any, no function among the tools: refused (" + got + ")");
+    }
+    // A format that is no JSON answer's, in each API's name for the field.
+    const std::pair<const char*, bool> formats[] = {
+        {R"({"type": "xml"})", false}, {R"({"type": 5})", false}, {R"({"type": "json_schema", "json_schema": 5})", true}};
+    for (const auto& [format, json_schema] : formats) {
+      std::string chat_why, responses_why;
+      const bool chat_taken = rules_from_openai(ojson::parse(std::string(R"({"response_format": )") + format + "}"),
+                                                ta, &rules, &chat_why);
+      const bool responses_taken = rules_from_responses(
+          ojson::parse(std::string(R"({"text": {"format": )") + format + "}}"), tb, &rules, &responses_why);
+      const std::string says = json_schema ? ".json_schema must be an object"
+                                           : R"( type must be "text", "json_object" or "json_schema")";
+      check(!chat_taken && chat_why == "response_format" + says && !responses_taken &&
+                responses_why == "text.format" + says,
+            std::string("a format ") + format + ": refused, as response_format and as text.format (" + chat_why +
+                "; " + responses_why + ")");
+    }
     ojson grouped = ojson::parse(R"([
       {"type":"function","name":"read"},
       {"type":"namespace","name":"files","description":"Project files.","tools":[
@@ -363,6 +433,27 @@ int main(int argc, char** argv) {
               !chat_from_anthropic(ojson::parse(R"({"tools": "bad", "messages": [{"role": "user", "content": "hi"}]})"),
                                    &bad_m, &bad_t, &err),
           "malformed Anthropic system / tools refused");
+    // Claude Code sends its environment block (working directory, platform, git state) as a system turn inside
+    // the history, beside the request's top-level system: it stays a system turn where the client put it.
+    std::vector<ChatMessage> env;
+    std::vector<ojson> env_tools;
+    const ojson env_req = ojson::parse(R"({
+      "system": "You are a coding agent.",
+      "messages": [{"role": "user", "content": "Fix the test."},
+                   {"role": "system", "content": [{"type": "text", "text": "# Environment"},
+                                                  {"type": "text", "text": "Platform: linux."}]},
+                   {"role": "developer", "content": "Be brief."},
+                   {"role": "assistant", "content": "Working on it."}]})");
+    check(chat_from_anthropic(env_req, &env, &env_tools, &err) && env.size() == 5 && env[1].role == "user" &&
+              env[2].role == "system" && env[2].content == "# Environment\nPlatform: linux." &&
+              env[3].role == "system" && env[3].content == "Be brief." && env[4].role == "assistant",
+          "a system turn inside the Anthropic history keeps its place (" + err + ")");
+    check(!chat_from_anthropic(ojson::parse(R"({"messages": [{"role": "tool", "content": "out"}]})"), &bad_m, &bad_t,
+                               &err) &&
+              !chat_from_anthropic(
+                  ojson::parse(R"({"messages": [{"role": "system", "content": [{"type": "image", "source": {}}]}]})"),
+                  &bad_m, &bad_t, &err),
+          "an Anthropic tool turn and a non-text system block refused");
   }
 
   // The tiny model's own template writes no tool calls: tools are refused, plain chat renders.

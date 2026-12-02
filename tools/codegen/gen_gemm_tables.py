@@ -36,7 +36,11 @@ own: ``architectures = ["8.9"]``, compute capabilities, each in one table at mos
 A table may also say how kernels launch on its GPU: ``pdl = true``, programmatic
 dependent launch unless the backend's options say otherwise (a
 table that inherits takes its parent's unless it says).  It never changes the
-bits: a kernel reads what the one before wrote only after waiting for it.
+bits: a kernel reads what the one before wrote only after waiting for it.  And
+where the 1..16-row GEMMs' input planes start in a session's round set when
+every projection is NVFP4 (those GEMMs read the high plane alone):
+``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
+way, else 0 (lay_out in kernels/common/launch.cu).  Neither changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -103,7 +107,7 @@ def round_key(d: dict) -> tuple:
     return key({**ROUND_DEFAULTS, **d}, ROUND_KEYS)
 # GGML block types by name: FLYX_DT_GGML_<name> in include/flyx/backend_abi.h
 GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ2_XXS", "IQ2_XS",
-              "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "MXFP4", "Q2_0")
+              "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "MXFP4", "Q2_0", "NVFP4")
 # The families of rules: bit i of a sku's `families` is FAMILIES[i]; the keys each takes in [defaults] or [rules].
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
@@ -113,7 +117,7 @@ MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
-MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K"})
+MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "NVFP4"})
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)
@@ -701,18 +705,19 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("enum : unsigned {")
     out += [f"  kFamily{''.join(w.capitalize() for w in f.split('_'))} = {1 << i}u," for i, f in enumerate(FAMILIES)]
     out.append("};")
-    out.append("// pdl: kernels launch as programmatic dependents on this GPU unless the options say otherwise")
+    out.append("// pdl: kernels launch as programmatic dependents on this GPU unless the options say otherwise;")
+    out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
-               "bool pdl; };")
-    for i, (n, devs, _, _) in enumerate(skus):
+               "bool pdl; int nvfp4_planes_kib; };")
+    for i, (n, devs, _, _, _) in enumerate(skus):
         lst = ", ".join('"' + x.replace('"', '\\"') + '"' for x in devs) or "nullptr"
         out.append(f"inline const char* const kDevices{i}[] = {{{lst}}};")
     has = {sku: sum(1 << i for i, f in enumerate(FAMILIES) if f in fam) for sku, fam in families}
     out.append("inline const Sku kSkus[] = {")
-    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}}},'
-            for i, (n, devs, p, pdl) in enumerate(skus)]
+    out += [f'    {{"{n}", kDevices{i}, {len(devs)}, {p}, {has.get(i, 0)}u, {"true" if pdl else "false"}, {kib}}},'
+            for i, (n, devs, p, pdl, kib) in enumerate(skus)]
     if not skus:
-        out.append('    {"none", nullptr, 0, -1, 0u, false},')
+        out.append('    {"none", nullptr, 0, -1, 0u, false, 0},')
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
@@ -909,7 +914,10 @@ def main(argv=None) -> int:
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
         expert_prefill.append(rows)
-        skus.append((t["sku"], list(t.get("devices", [])), parent, t.get("pdl")))
+        kib = t.get("nvfp4_planes_kib")
+        if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):
+            raise SystemExit(f"{path}: nvfp4_planes_kib takes KiB from 0 to 1024, not {kib!r}")
+        skus.append((t["sku"], list(t.get("devices", [])), parent, t.get("pdl"), kib))
         sku_archs.append(table_arch(path, t))
         sid = len(skus) - 1
         for arch in t.get("architectures", []):
@@ -925,20 +933,23 @@ def main(argv=None) -> int:
         own = family_rules(t.get("rules", {}), f"{path} [rules]", c, every=False, default_rounds=defaults["blocks_round"])
         if own:
             families.append((sid, own))
-    for sid, (_, _, parent, _) in enumerate(skus):  # an inheritance chain ends
+    for sid, (_, _, parent, _, _) in enumerate(skus):  # an inheritance chain ends
         seen, s = set(), sid
         while s >= 0:
             if s in seen:
                 raise SystemExit(f"the tables' inherit chain from {skus[sid][0]} goes round")
             seen.add(s)
             s = skus[s][2]
-    # A table's own pdl, else the nearest inherited table's that says, else off.
+    # A table's own pdl and nvfp4_planes_kib, else the nearest inherited table's that says, else off (0).
     resolved = []
-    for name, devs, parent, pdl in skus:
+    for name, devs, parent, pdl, kib in skus:
         s = parent
         while pdl is None and s >= 0:
             pdl, s = skus[s][3], skus[s][2]
-        resolved.append((name, devs, parent, bool(pdl)))
+        s = parent
+        while kib is None and s >= 0:
+            kib, s = skus[s][4], skus[s][2]
+        resolved.append((name, devs, parent, bool(pdl), kib or 0))
     skus = resolved
     families.append((-1, defaults))
 

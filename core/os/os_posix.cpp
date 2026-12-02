@@ -22,6 +22,7 @@
 #include <fstream>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -442,7 +443,14 @@ std::string getenv_str(const char* name, const std::string& fallback) {
 
 bool env_exists(const char* name) { return std::getenv(name) != nullptr; }
 
+namespace {
+std::atomic<NowMsFn> g_now_ms_override{nullptr};
+}  // namespace
+
+NowMsFn set_now_ms_for_test(NowMsFn fn) { return g_now_ms_override.exchange(fn, std::memory_order_acq_rel); }
+
 double now_ms() {
+  if (const NowMsFn fn = g_now_ms_override.load(std::memory_order_acquire)) return fn();
   using namespace std::chrono;
   return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
@@ -537,16 +545,22 @@ HostMemory host_memory() {
     m.watermark_headroom = std::max(m.min_free / 4, scaled);
   }
   // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
-  // the process, however much the machine has free.
-  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
+  // the process, however much the machine has free.  On Linux >= 7.0, freed cuMemCreate(HOST) pages kept in the
+  // NVIDIA driver's reclaimable pool appear in /proc/meminfo's KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
+  // while remaining charged to cgroup v2's `kernel` counter.
+  const HostKernelMisc host_km = parse_meminfo_kernel_misc(read("/proc/meminfo"));
+  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read, host_km);
   m.cgroup_v2 = cg.v2;
   m.cgroup_limit = cg.limit;
   m.cgroup_available = cg.available;
   m.cgroup_non_file_available = cg.non_file_available;
+  m.cgroup_pinnable_available = cg.pinnable_available;
   m.cgroup_current = cg.current;
   m.cgroup_anon = cg.anon;
   m.cgroup_shmem = cg.shmem;
   m.cgroup_kernel = cg.kernel;
+  m.cgroup_slab_reclaimable = cg.slab_reclaimable;
+  m.cgroup_kernel_reclaimable = cg.kernel_reclaimable;
   m.cgroup_file_mapped = cg.file_mapped;
   m.cgroup_active_file = cg.active_file;
   m.cgroup_inactive_file = cg.inactive_file;

@@ -1,13 +1,29 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
 namespace {
 
+constexpr int kHcNormCache = 10;
+constexpr int kMaxGridY = 65535;
+
+// Exact block_sum order for 512-thread (16-warp) blocks (matches rows.cu block512_sum bit-for-bit).
+__device__ __forceinline__ float hc_block512_sum(float v) {
+  __shared__ float sh[16];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  v = warp_sum(v);
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  const float t = lane < 16 ? sh[lane] : 0.f;
+  return warp_sum(t);
+}
+
 __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
-                          int streams, int hidden) {
+                          int streams, int hidden, float* wide_copy) {
+  pdl_trigger();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
   if (i >= hidden) return;
@@ -15,42 +31,658 @@ __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, c
   float sum = 0;
   for (int c = 0; c < streams; ++c) {
     const size_t stream = size_t(r) * streams + c, j = stream * hidden + i;
-    if (phase == FLYX_HC_EXPAND)
+    if (phase == FLYX_HC_EXPAND) {
       wide[j] = x[x_at];
-    else if (phase == FLYX_HC_SCATTER)
-      wide[j] += (2.f / (1.f + expf(-inject[stream] / streams))) * x[x_at];
-    else
+    } else if (phase == FLYX_HC_SCATTER) {
+      const float v = wide[j] + (2.f / (1.f + expf(-inject[stream] / streams))) * x[x_at];
+      wide[j] = v;
+      if (wide_copy) wide_copy[j] = v;
+    } else {
       sum += norm[j] / (1.f + expf(-gain[j]));
+    }
   }
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) x[x_at] = sum / streams;
 }
 
 __global__ void k_hc_down(float* x, int64_t n, int streams) {
+  pdl_trigger();
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) x[i] = silu(x[i] / streams);
 }
 
-__global__ void k_shared_add(float* x, const float* input, const float* router, const float* expert, int hidden) {
+__global__ void k_hc_down_split(const float* src, int ld_src, float* act, float* inject, int rank, int streams) {
+  pdl_trigger();
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = blockIdx.y;
+  const float* sr = src + size_t(r) * ld_src;
+  if (k < rank) {
+    act[size_t(r) * rank + k] = silu(sr[k] / streams);
+  } else if (inject && k < rank + streams) {
+    inject[size_t(r) * streams + (k - rank)] = sr[k];
+  }
+}
+
+__global__ void __launch_bounds__(512, 2)
+    k_hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int hidden) {
+  pdl_trigger();
+  const int c = blockIdx.x, r = blockIdx.y;
+  const float* xr = x + size_t(r) * ldx + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+  float* yr = y + size_t(r) * ldy + size_t(c) * hidden;
+  float xv[kHcNormCache], wv[kHcNormCache];
+#pragma unroll
+  for (int u = 0; u < kHcNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) xv[u] = xr[i], wv[u] = wr[i];
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kHcNormCache; ++u)
+    if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
+  for (int i = threadIdx.x + kHcNormCache * 512; i < hidden; i += 512) {
+    const float v = xr[i];
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+#pragma unroll
+  for (int u = 0; u < kHcNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) yr[i] = __fmul_rn(xv[u] * inv, offset + wv[u]);
+  }
+  for (int i = threadIdx.x + kHcNormCache * 512; i < hidden; i += 512) yr[i] = __fmul_rn(xr[i] * inv, offset + wr[i]);
+}
+
+template <int Cache>
+__global__ void __launch_bounds__(512, 2)
+    k_hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy,
+                         const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden) {
+  pdl_trigger();
+  const int c = blockIdx.x, r = blockIdx.y;
+  const int W = streams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+
+  // Preload static norm weights while the previous kernel finishes (PDL overlap).
+  float wv[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) wv[u] = wr[i];
+  }
+  pdl_wait();
+
+  const float* xr = x_scat ? (x_scat + size_t(r) * hidden) : nullptr;
+  const float inj_scale = xr ? (2.f / (1.f + expf(-inject[size_t(r) * streams + c] / streams))) : 0.f;
+
+  float xv[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) {
+      float v = wide[base + i];
+      if (xr) {
+        v += inj_scale * xr[i];
+        wide[base + i] = v;
+        if (wide_copy) wide_copy[base + i] = v;
+      }
+      xv[u] = v;
+    }
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < Cache; ++u)
+    if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
+  if constexpr (Cache >= kHcNormCache) {
+    for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512) {
+      float v = wide[base + i];
+      if (xr) {
+        v += inj_scale * xr[i];
+        wide[base + i] = v;
+        if (wide_copy) wide_copy[base + i] = v;
+      }
+      ss = __fmaf_rn(v, v, ss);
+    }
+  }
+  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  if (o.q8) {
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) {
+      const int i = threadIdx.x + u * 512;
+      if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xv[u] * inv, offset + wv[u]));
+    }
+    if constexpr (Cache >= kHcNormCache) {
+      for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
+        put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
+    }
+    return;
+  }
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
+  }
+  if constexpr (Cache >= kHcNormCache) {
+    for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
+      put<true>(o, base + i, base + i, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
+  }
+}
+
+// Multi-CTA per-stream RMSNorm when no in-place scatter writes to `wide` (race-free, bit-identical to k_hc_rmsnorm).
+__global__ void __launch_bounds__(512, 2)
+    k_hc_rmsnorm_spread(const float* wide, const float* __restrict__ w, float offset, float eps, Out o, int streams,
+                        int hidden) {
+  pdl_trigger();
+  const int c = blockIdx.x, seg = blockIdx.y, r = blockIdx.z;
+  const int i = seg * 512 + threadIdx.x;
+  const int W = streams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const float wval = i < hidden ? w[size_t(c) * hidden + i] : 0.f;
+  pdl_wait();
+
+  float ss = 0.f, xval = 0.f;
+  for (int j = threadIdx.x; j < hidden; j += 512) {
+    const float v = wide[base + j];
+    if (j == i) xval = v;
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  if (o.q8) {
+    // Launcher guarantees hidden % 32 == 0 when o.q8 is set, so every warp is wholly in-bounds or out-of-bounds.
+    if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xval * inv, offset + wval));
+    return;
+  }
+  if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xval * inv, offset + wval));
+}
+
+// Fused HC Q8_0 down projection + silu(v / streams) + optional inject projection (stacked Q8_0, separate Q8_0,
+// or separate BF16 reading hc_norm). One 256-thread (8-warp) CTA per output column (and up to RB rows),
+// saturating SMs on narrow-N decode with coalesced 16-byte loads, 2-deep weight prefetch, and a fixed
+// 8-warp balanced tree reduction (strictly R-independent, Gate 4).
+template <int RB>
+__global__ void __launch_bounds__(256)
+    k_hc_down_silu_q8(const int8_t* q8_a, const float* q8_d, const float* hc_norm,
+                      const uint8_t* __restrict__ down_data, const uint16_t* __restrict__ down_scales,
+                      const uint8_t* __restrict__ inj_data, const uint16_t* __restrict__ inj_scales,
+                      const bf16* __restrict__ inj_bf16, float* __restrict__ act_out, float* __restrict__ inj_out,
+                      int rows, int streams, int W, int rank) {
+  pdl_trigger();
+  const int col = int(blockIdx.x);
+  const int r0 = int(blockIdx.y) * RB;
+  const int nb = min(RB, rows - r0);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5;
+  const bool is_inj = col >= rank;
+  const bool use_bf16_inj = is_inj && inj_bf16 != nullptr;
+
+  float acc[RB];
+#pragma unroll
+  for (int b = 0; b < RB; ++b) acc[b] = 0.f;
+
+  if (use_bf16_inj) {
+    const int n8 = W >> 3;
+    const uint4* w16 = reinterpret_cast<const uint4*>(inj_bf16 + size_t(col - rank) * W);
+    uint4 w_cur = tid < n8 ? w16[tid] : make_uint4(0u, 0u, 0u, 0u);
+    pdl_wait();
+    for (int k8 = tid; k8 < n8; k8 += 256) {
+      const int k8_next = k8 + 256;
+      const uint4 w_next = k8_next < n8 ? w16[k8_next] : make_uint4(0u, 0u, 0u, 0u);
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.y));
+      const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.z));
+      const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.w));
+#pragma unroll
+      for (int b = 0; b < RB; ++b) {
+        if (b >= nb) break;
+        const float4* xr4 = reinterpret_cast<const float4*>(hc_norm + size_t(r0 + b) * W);
+        const float4 x0 = xr4[2 * k8];
+        const float4 x1 = xr4[2 * k8 + 1];
+        acc[b] = __fmaf_rn(x0.x, f0.x, acc[b]);
+        acc[b] = __fmaf_rn(x0.y, f0.y, acc[b]);
+        acc[b] = __fmaf_rn(x0.z, f1.x, acc[b]);
+        acc[b] = __fmaf_rn(x0.w, f1.y, acc[b]);
+        acc[b] = __fmaf_rn(x1.x, f2.x, acc[b]);
+        acc[b] = __fmaf_rn(x1.y, f2.y, acc[b]);
+        acc[b] = __fmaf_rn(x1.z, f3.x, acc[b]);
+        acc[b] = __fmaf_rn(x1.w, f3.y, acc[b]);
+      }
+      w_cur = w_next;
+    }
+  } else {
+    const int nblk = W >> 5;
+    const bool sep_q8_inj = is_inj && inj_data != nullptr;
+    const size_t w_row = sep_q8_inj ? size_t(col - rank) : size_t(col);
+    const uint4* w16 = reinterpret_cast<const uint4*>((sep_q8_inj ? inj_data : down_data) + w_row * W);
+    const uint16_t* wsc = (sep_q8_inj ? inj_scales : down_scales) + w_row * nblk;
+    const int g0 = tid >> 1, h = tid & 1;
+    uint4 w_cur = g0 < nblk ? w16[2 * g0 + h] : make_uint4(0u, 0u, 0u, 0u);
+    uint16_t ws_cur = g0 < nblk ? wsc[g0] : 0;
+    pdl_wait();
+    for (int g = g0; g < nblk; g += 128) {
+      const int g_next = g + 128;
+      const uint4 w_next = g_next < nblk ? w16[2 * g_next + h] : make_uint4(0u, 0u, 0u, 0u);
+      const uint16_t ws_next = g_next < nblk ? wsc[g_next] : 0;
+      const float ws = __half2float(__ushort_as_half(ws_cur));
+      const int q8_off = round_q8_at(g, nblk, h);
+#pragma unroll
+      for (int b = 0; b < RB; ++b) {
+        if (b >= nb) break;
+        const uint4 xv = *reinterpret_cast<const uint4*>(q8_a + size_t(r0 + b) * W + q8_off);
+        int dp = 0;
+        dp = __dp4a(int(w_cur.x), int(xv.x), dp);
+        dp = __dp4a(int(w_cur.y), int(xv.y), dp);
+        dp = __dp4a(int(w_cur.z), int(xv.z), dp);
+        dp = __dp4a(int(w_cur.w), int(xv.w), dp);
+        acc[b] = __fmaf_rn(float(dp), ws * q8_d[size_t(r0 + b) * nblk + g], acc[b]);
+      }
+      w_cur = w_next;
+      ws_cur = ws_next;
+    }
+  }
+
+  __shared__ float sh[RB][8];
+#pragma unroll
+  for (int b = 0; b < RB; ++b) {
+    const float ws = warp_sum(acc[b]);
+    if (lane == 0) sh[b][warp] = ws;
+  }
+  __syncthreads();
+  if (tid < nb) {
+    const float s0 = (sh[tid][0] + sh[tid][1]) + (sh[tid][2] + sh[tid][3]);
+    const float s1 = (sh[tid][4] + sh[tid][5]) + (sh[tid][6] + sh[tid][7]);
+    const float sum = s0 + s1;
+    const int r = r0 + tid;
+    if (is_inj) inj_out[size_t(r) * streams + (col - rank)] = sum;
+    else act_out[size_t(r) * rank + col] = silu(sum / float(streams));
+  }
+}
+
+// 256 threads (8 warps) per block, 32 consecutive output columns i = i0..i0+31 per block, 1 row per blockIdx.y.
+// Each warp handles 4 columns sequentially across all `streams`; warp 0 writes x and optional staged scratch/MoE Q8.
+__global__ void __launch_bounds__(256)
+    k_hc_up_mix_bf16(const float* act, const bf16* up_w, const float* hc_norm, float* x, int streams, int hidden,
+                     int rank, Out o, Out moe_o) {
+  pdl_trigger();
+  extern __shared__ float smem[];
+  float* s_act = smem;
+  float* sx = smem + rank;
+  const int r = blockIdx.y;
+  const int i0 = int(blockIdx.x) * 32;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* ar = act + size_t(r) * rank;
+  for (int k = threadIdx.x; k < rank; k += 256) s_act[k] = ar[k];
+  __syncthreads();
+
+  const int W = streams * hidden;
+  const float* nr = hc_norm + size_t(r) * W;
+  const bool even_rank = (rank & 1) == 0;
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int col = warp * 4 + t;
+    const int i = i0 + col;
+    if (i >= hidden) continue;
+    float sum = 0.f;
+    for (int c = 0; c < streams; ++c) {
+      const bf16* wr = up_w + size_t(c * hidden + i) * rank;
+      float acc = 0.f;
+      if (even_rank) {
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(wr);
+        for (int k2 = lane; k2 < (rank >> 1); k2 += 32) {
+          const float2 wf = __bfloat1622float2(w2[k2]);
+          acc = __fmaf_rn(s_act[2 * k2], wf.x, acc);
+          acc = __fmaf_rn(s_act[2 * k2 + 1], wf.y, acc);
+        }
+      } else {
+        for (int k = lane; k < rank; k += 32) acc = __fmaf_rn(s_act[k], __bfloat162float(wr[k]), acc);
+      }
+      const float gain = warp_sum(acc);
+      if (lane == 0) sum += nr[size_t(c) * hidden + i] / (1.f + expf(-gain));
+    }
+    if (lane == 0) sx[col] = sum / float(streams);
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    const int i = i0 + lane;
+    if (i < hidden) {
+      const float v = sx[lane];
+      const size_t at = size_t(r) * hidden + i;
+      x[at] = v;
+      if (o.q8) {
+        put_q8<false, false>(o, r, i0 >> 5, v);
+      } else if (o.hi || o.f32) {
+        put<false>(o, at, at, v);
+      }
+      if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+    }
+  }
+}
+
+// Q8_0 up-projection fused with sigmoid stream mix + optional next-layer staging (rank % 32 == 0).
+// 1024 threads (32 warps), 1 warp per output column i = blockIdx.x * 32 + warp, 1 row per blockIdx.y.
+// Within each warp, 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte
+// uint4 loads, preloading the first 128 bytes of static weights before pdl_wait(). Warp 0 writes x
+// plus optional linear/MoE Q8 staging in the same kernel (zero extra launch, strictly R-independent, Gate 4).
+__global__ void __launch_bounds__(1024, 1)
+    k_hc_up_mix_q8(const float* act, const uint8_t* __restrict__ up_data, const uint16_t* __restrict__ up_scales,
+                   const float* hc_norm, float* __restrict__ x, int streams, int hidden, int rank, Out o, Out moe_o) {
+  pdl_trigger();
+  extern __shared__ uint4 smem_u4[];
+  const int nblk = rank >> 5;
+  uint4* s_q16 = smem_u4;
+  int8_t* s_q = reinterpret_cast<int8_t*>(s_q16);
+  float* s_d = reinterpret_cast<float*>(smem_u4 + (rank >> 4));
+  float* s_out = s_d + nblk;  // 32 output floats for warp 0 staging
+
+  const int r = int(blockIdx.y);
+  const int i0 = int(blockIdx.x) * 32;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int i = i0 + warp;
+  const bool valid = i < hidden;
+  const int c0 = lane >> 3;   // 0..3
+  const int sub = lane & 7;   // 0..7 (4 blocks x 2 uint4 halves)
+  const int g0 = sub >> 1;    // 0..3
+  const int h = sub & 1;      // 0..1
+
+  // Preload first 128-byte slice of static weights for streams 0..3 while the previous kernel finishes.
+  uint4 w0 = make_uint4(0u, 0u, 0u, 0u);
+  uint16_t ws0 = 0;
+  if (valid && c0 < streams && g0 < nblk) {
+    const size_t row0 = size_t(c0) * hidden + i;
+    w0 = reinterpret_cast<const uint4*>(up_data + row0 * rank)[sub];
+    ws0 = up_scales[row0 * nblk + g0];
+  }
+  pdl_wait();
+
+  const float* ar = act + size_t(r) * rank;
+  for (int g = warp; g < nblk; g += 32) {
+    const float v = ar[32 * g + lane];
+    float m = fabsf(v);
+#pragma unroll
+    for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    const float dg = m / 127.f;
+    s_q[32 * g + lane] = int8_t(q8_of(v, dg));
+    if (lane == 0) s_d[g] = dg;
+  }
+  __syncthreads();
+
+  const int W = streams * hidden;
+  const float* nr = hc_norm + size_t(r) * W;
+  float part = 0.f;
+  for (int c_base = 0; c_base < streams; c_base += 4) {
+    const int c = c_base + c0;
+    const bool active = valid && c < streams;
+    float acc = 0.f;
+    if (active) {
+      const size_t row = size_t(c) * hidden + i;
+      const uint4* w16 = reinterpret_cast<const uint4*>(up_data + row * rank);
+      const uint16_t* sc = up_scales + row * nblk;
+#pragma unroll 4
+      for (int b = 0; b < nblk; b += 4) {
+        const int g = b + g0;
+        if (g < nblk) {
+          const uint4 wv = (c_base == 0 && b == 0) ? w0 : w16[2 * g + h];
+          const uint16_t wsu = (c_base == 0 && b == 0) ? ws0 : sc[g];
+          const uint4 xv = s_q16[2 * g + h];
+          int dp = 0;
+          dp = __dp4a(int(wv.x), int(xv.x), dp);
+          dp = __dp4a(int(wv.y), int(xv.y), dp);
+          dp = __dp4a(int(wv.z), int(xv.z), dp);
+          dp = __dp4a(int(wv.w), int(xv.w), dp);
+          acc = __fmaf_rn(float(dp), __half2float(__ushort_as_half(wsu)) * s_d[g], acc);
+        }
+      }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+    if (sub == 0 && active) part += nr[size_t(c) * hidden + i] / (1.f + expf(-acc));
+  }
+
+  const float p0 = __shfl_sync(0xffffffffu, part, 0);
+  const float p1 = __shfl_sync(0xffffffffu, part, 8);
+  const float p2 = __shfl_sync(0xffffffffu, part, 16);
+  const float p3 = __shfl_sync(0xffffffffu, part, 24);
+  if (lane == 0) s_out[warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
+  __syncthreads();
+
+  if (warp == 0) {
+    const int out_i = i0 + lane;
+    const float v = s_out[lane];
+    if (out_i < hidden) {
+      const size_t at = size_t(r) * hidden + out_i;
+      x[at] = v;
+      if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
+    }
+    // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
+    if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
+    if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+  }
+}
+
+template <bool SPREAD>
+__global__ void __launch_bounds__(512)
+    k_shared_add_vec4(float* x, const float* input, const float* __restrict__ router, const float* expert,
+                      const float* base, int hidden) {
+  pdl_trigger();
+  const int tid = threadIdx.x;
+  const int r = SPREAD ? int(blockIdx.y) : int(blockIdx.x);
+  const int h4 = hidden >> 2;
+  const float4* r4 = reinterpret_cast<const float4*>(router);
+  const float4 r0 = tid < h4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  pdl_wait();
+
+  const size_t row4 = size_t(r) * h4;
+  const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
+  float dot = 0.f;
+  for (int i4 = tid; i4 < h4; i4 += 512) {
+    const float4 iv = in4[i4];
+    const float4 rv = i4 == tid ? r0 : r4[i4];
+    dot = __fmaf_rn(iv.x, rv.x, dot);
+    dot = __fmaf_rn(iv.y, rv.y, dot);
+    dot = __fmaf_rn(iv.z, rv.z, dot);
+    dot = __fmaf_rn(iv.w, rv.w, dot);
+  }
+  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
+  const float4* src4 = reinterpret_cast<const float4*>(base ? base : x) + row4;
+  const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
+  float4* dst4 = reinterpret_cast<float4*>(x) + row4;
+  if constexpr (SPREAD) {
+    const int i4 = int(blockIdx.x) * 512 + tid;
+    if (i4 < h4) {
+      const float4 sv = src4[i4], ev = exp4[i4];
+      dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, sv.x), __fmaf_rn(gate, ev.y, sv.y), __fmaf_rn(gate, ev.z, sv.z),
+                             __fmaf_rn(gate, ev.w, sv.w));
+    }
+  } else {
+    for (int i4 = tid; i4 < h4; i4 += 512) {
+      const float4 sv = src4[i4], ev = exp4[i4];
+      dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, sv.x), __fmaf_rn(gate, ev.y, sv.y), __fmaf_rn(gate, ev.z, sv.z),
+                             __fmaf_rn(gate, ev.w, sv.w));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(512)
+    k_shared_add_scalar(float* x, const float* input, const float* __restrict__ router, const float* expert,
+                        const float* base, int hidden) {
+  pdl_trigger();
+  pdl_wait();
   const size_t row = size_t(blockIdx.x) * hidden;
-  float dot = 0;
-  for (int i = threadIdx.x; i < hidden; i += blockDim.x) dot += input[row + i] * router[i];
-  const float gate = 1.f / (1.f + expf(-block_sum(dot)));
-  for (int i = threadIdx.x; i < hidden; i += blockDim.x) x[row + i] += gate * expert[row + i];
+  float dot = 0.f;
+  for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
+  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
+  const float* src = base ? base : x;
+  for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
 }
 
 }  // namespace
 
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain, int rows,
-             int streams, int hidden, cudaStream_t st) {
-  k_hc_rows<<<dim3((hidden + 255) / 256, rows), 256, 0, st>>>(phase, x, wide, norm, inject, gain, streams, hidden);
+             int streams, int hidden, cudaStream_t st, float* wide_copy) {
+  k_hc_rows<<<dim3((hidden + 255) / 256, rows), 256, 0, st>>>(phase, x, wide, norm, inject, gain, streams, hidden,
+                                                              wide_copy);
 }
 
 void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st) {
   k_hc_down<<<(elements + 255) / 256, 256, 0, st>>>(x, elements, streams);
 }
 
+void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject, int rows, int rank, int streams,
+                        cudaStream_t st) {
+  const int n = inject ? (rank + streams) : rank;
+  k_hc_down_split<<<dim3((n + 255) / 256, rows), 256, 0, st>>>(src, ld_src, act, inject, rank, streams);
+}
+
+void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
+                int streams, int hidden, cudaStream_t st) {
+  k_hc_rmsnorm<<<dim3(streams, rows), 512, 0, st>>>(x, ldx, w, offset, eps, y, ldy, hidden);
+}
+
+void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
+                        float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
+                        bool stage, bool q8) {
+  if (stage && q8 && hidden % 32 != 0)
+    throw std::runtime_error("hc_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
+  Out o{};
+  if (stage) {
+    o = split_out(L, rows, streams * hidden, q8);
+    o.also = hc_norm;
+  } else {
+    o.y = hc_norm;
+  }
+  if (!x_scat && rows <= 16) {
+    launch_dependent(k_hc_rmsnorm_spread, dim3(streams, ceil_div(hidden, 512), rows), dim3(512), L, wide, w, offset,
+                     eps, o, streams, hidden);
+    return;
+  }
+  if (hidden <= 2560) {
+    launch_dependent(k_hc_scatter_rmsnorm<5>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide, wide_copy, w,
+                     offset, eps, o, streams, hidden);
+  } else {
+    launch_dependent(k_hc_scatter_rmsnorm<kHcNormCache>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide,
+                     wide_copy, w, offset, eps, o, streams, hidden);
+  }
+}
+
+void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
+                     float* act, float* inject_out, int rows, int streams, int hidden, int rank, const Launch& L) {
+  if (rows <= 0 || rows > FLYX_MAX_ROWS || streams <= 0 || hidden <= 0 || rank <= 0)
+    throw std::runtime_error("hc_down_silu_q8: invalid dimensions");
+  const int W = streams * hidden;
+  if (W % 32 != 0) throw std::runtime_error("hc_down_silu_q8: streams * hidden must be a multiple of 32");
+  if (!L.scratch || !L.scratch->q8 || !L.scratch->q8_scale || !L.scratch->q8_sums ||
+      size_t(rows) * size_t(W) > L.scratch->q8_round_cap)
+    throw std::runtime_error("hc_down_silu_q8: requires pre-staged round Q8 scratch");
+  if (down_q8.dtype != FLYX_DT_GGML_Q8_0 || !down_q8.q8 || !down_q8.data || !down_q8.scales ||
+      (reinterpret_cast<uintptr_t>(down_q8.data) & 15u) != 0 ||
+      (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) != 0)
+    throw std::runtime_error("hc_down_silu_q8: down weights and Q8 scratch must be 16-byte aligned Q8_0");
+  const uint8_t* inj_data = nullptr;
+  const uint16_t* inj_scales = nullptr;
+  if (inject_out) {
+    if (inject_q8 && inject_bf16)
+      throw std::runtime_error("hc_down_silu_q8: cannot pass both Q8_0 and BF16 inject weights");
+    if (inject_q8) {
+      if (inject_q8->dtype != FLYX_DT_GGML_Q8_0 || !inject_q8->q8 || !inject_q8->data || !inject_q8->scales ||
+          inject_q8->rows < streams || (reinterpret_cast<uintptr_t>(inject_q8->data) & 15u) != 0 ||
+          down_q8.rows < rank)
+        throw std::runtime_error("hc_down_silu_q8: invalid Q8_0 inject weights");
+      inj_data = inject_q8->data;
+      inj_scales = inject_q8->scales;
+    } else if (inject_bf16) {
+      if (!hc_norm || (reinterpret_cast<uintptr_t>(inject_bf16) & 15u) != 0 ||
+          (reinterpret_cast<uintptr_t>(hc_norm) & 15u) != 0 || down_q8.rows < rank)
+        throw std::runtime_error("hc_down_silu_q8: BF16 inject requires 16-byte aligned weights and hc_norm");
+    } else if (down_q8.rows < rank + streams) {
+      throw std::runtime_error("hc_down_silu_q8: stacked down_inject requires rank + streams rows");
+    }
+  } else if (down_q8.rows < rank) {
+    throw std::runtime_error("hc_down_silu_q8: down weights have fewer than rank rows");
+  }
+  const int total_n = inject_out ? (rank + streams) : rank;
+  if (rows == 1) {
+    launch_dependent(k_hc_down_silu_q8<1>, dim3(total_n, 1), dim3(256), L, L.scratch->q8, L.scratch->q8_scale,
+                     hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales, inject_out ? inject_bf16 : nullptr,
+                     act, inject_out, rows, streams, W, rank);
+  } else {
+    launch_dependent(k_hc_down_silu_q8<4>, dim3(total_n, ceil_div(rows, 4)), dim3(256), L, L.scratch->q8,
+                     L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
+                     inject_out ? inject_bf16 : nullptr, act, inject_out, rows, streams, W, rank);
+  }
+}
+
+void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* x, int rows, int streams, int hidden,
+               int rank, const Launch& L, bool stage_lin, bool stage_q8, const MoeScratch* moe_sc, bool moe_mins) {
+  if (((stage_lin && stage_q8) || (moe_sc && moe_sc->q8_a)) && hidden % 32 != 0)
+    throw std::runtime_error("hc_up_mix: Q8 staging requires hidden multiple of 32");
+  Out o{};
+  if (stage_lin) o = split_out(L, rows, hidden, stage_q8);
+  Out moe_o{};
+  if (moe_sc && moe_sc->q8_a) {
+    moe_o.q8 = moe_sc->q8_a;
+    moe_o.q8_d = moe_sc->q8_d;
+    moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
+    moe_o.q8_k = hidden;
+  }
+  const size_t smem = size_t(rank + 32) * sizeof(float);
+  k_hc_up_mix_bf16<<<dim3((hidden + 31) / 32, rows), 256, smem, L.st>>>(act, up_w, hc_norm, x, streams, hidden, rank, o,
+                                                                        moe_o);
+}
+
+void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
+                  int hidden, int rank, const Launch& L, bool stage_lin, bool stage_q8, const MoeScratch* moe_sc,
+                  bool moe_mins) {
+  if (rank <= 0 || rank % 32 != 0)
+    throw std::runtime_error("hc_up_mix_q8: rank must be a positive multiple of 32");
+  if (((stage_lin && stage_q8) || (moe_sc && moe_sc->q8_a)) && hidden % 32 != 0)
+    throw std::runtime_error("hc_up_mix_q8: Q8 staging requires hidden multiple of 32");
+  if (up_q8.dtype != FLYX_DT_GGML_Q8_0 || !up_q8.q8 || !up_q8.data || !up_q8.scales ||
+      (reinterpret_cast<uintptr_t>(up_q8.data) & 15u) != 0)
+    throw std::runtime_error("hc_up_mix_q8: up weights must be 16-byte aligned Q8_0");
+  Out o{};
+  if (stage_lin) o = split_out(L, rows, hidden, stage_q8);
+  Out moe_o{};
+  if (moe_sc && moe_sc->q8_a) {
+    moe_o.q8 = moe_sc->q8_a;
+    moe_o.q8_d = moe_sc->q8_d;
+    moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
+    moe_o.q8_k = hidden;
+  }
+  const size_t smem = size_t(rank) + (size_t(rank / 32) + 32) * sizeof(float);
+  launch_dependent_smem(k_hc_up_mix_q8, dim3(ceil_div(hidden, 32), rows), dim3(1024), smem, L, act, up_q8.data,
+                        up_q8.scales, hc_norm, x, streams, hidden, rank, o, moe_o);
+}
+
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st) {
-  k_shared_add<<<rows, 256, 0, st>>>(x, input, router, expert, hidden);
+                       cudaStream_t st, const float* base, const Launch* L) {
+  if (rows <= 0 || hidden <= 0) return;
+  const uintptr_t px = reinterpret_cast<uintptr_t>(x);
+  const uintptr_t pi = reinterpret_cast<uintptr_t>(input);
+  const uintptr_t pr = reinterpret_cast<uintptr_t>(router);
+  const uintptr_t pe = reinterpret_cast<uintptr_t>(expert);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(base);
+  const bool vec4 = (hidden & 3) == 0 && ((px | pi | pr | pe | pb) & 15u) == 0;
+  const size_t span = size_t(rows) * size_t(hidden) * sizeof(float);
+  const bool disjoint = (px + span <= pi) || (pi + span <= px);
+  auto run = [&](auto kernel, dim3 grid, float* xr, const float* ir, const float* er, const float* br) {
+    if (L) launch_dependent(kernel, grid, dim3(512), *L, xr, ir, router, er, br, hidden);
+    else kernel<<<grid, 512, 0, st>>>(xr, ir, router, er, br, hidden);
+  };
+  if (vec4) {
+    if (disjoint && hidden > 2048) {
+      const int gx = ceil_div(hidden, 2048);
+      for (int at = 0; at < rows;) {
+        const int count = std::min(rows - at, kMaxGridY);
+        const size_t off = size_t(at) * size_t(hidden);
+        run(k_shared_add_vec4<true>, dim3(gx, count), x + off, input + off, expert + off, base ? base + off : nullptr);
+        at += count;
+      }
+    } else {
+      run(k_shared_add_vec4<false>, dim3(rows), x, input, expert, base);
+    }
+    return;
+  }
+  run(k_shared_add_scalar, dim3(rows), x, input, expert, base);
 }
 }  // namespace flyx::cuda

@@ -319,7 +319,7 @@ void test_blocks() {
         expect(tag + "150 rows of a longer row, inputs in 8 bits", y8, want3, 2e-5);
         // Every compiled configuration, its runs of K in turn or side by side (their sums through the scratch, or with
         // no room there folded onto y in order), onto y or not: one set of bits.  For the table's runs (the bits of the
-        // pass above), and for two and a run a window (other bits, by the same rules).
+        // pass above), and for one, two and a run a window (other bits, by the same rules).
         const int windows = (K2 + 255) / 256;
         Scratch no_parts = *TL.scratch;
         no_parts.q8_parts_cap = 0;
@@ -328,7 +328,7 @@ void test_blocks() {
         const Vec y0 = randv(want3.size());
         Vec want_acc(want3.size());
         for (size_t i = 0; i < want3.size(); ++i) want_acc[i] = double(float(y0[i])) + want3[i];
-        for (int want_runs : {0, 2, windows}) {
+        for (int want_runs : {0, 1, 2, windows}) {
           const int runs =
               want_runs ? std::min(want_runs, windows) : gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N2, K2);
           const std::string in_runs = "K in " + std::to_string(runs) + (want_runs ? " runs" : " runs (the table's)");
@@ -353,6 +353,28 @@ void test_blocks() {
               if (acc8.empty()) acc8 = on_y;
               same_acc = same_acc && on_y == acc8;
             }
+          }
+          // Q8_0 with option q8_tma (sm_120a's TMA-fed tiles), where it runs: the same bits, onto y or not.
+          if (W8.dtype == FLYX_DT_GGML_Q8_0 && gemm_q8_0_tma_supported()) {
+            KernelOptions tma = opts(TL);
+            tma.q8_tma = true;
+            Launch Lt = TL;
+            Lt.opt = &tma;
+            int cfg0 = 0;
+            while (cfg0 < kBlocksQ8ConfigCount && !gemm_blocks_q8_cfg_compiled(W8.dtype, cfg0)) ++cfg0;
+            CK(cudaMemset(dy3, 0xFF, want3.size() * sizeof(float)));
+            gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, false, Lt, -1, want_runs);
+            CK(cudaGetLastError());
+            const bool same_tma = down(dy3, want3.size()) == base;
+            CK(cudaMemcpy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
+            gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, true, Lt, -1, want_runs);
+            CK(cudaGetLastError());
+            const bool same_tma_acc = down(dy3, want3.size()) == acc8;
+            std::printf("  %-4s %sq8_tma, %s: the bits of the configured kernels (onto y: %s)\n",
+                        same_tma && same_tma_acc ? "ok" : "FAIL", tag.c_str(), in_runs.c_str(),
+                        same_tma_acc ? "same" : "DIFFER");
+            g_fail += !(same_tma && same_tma_acc);
           }
           std::printf("  %-4s %sinputs in 8 bits, %s: the same bits from every configuration, in turn or side by "
                       "side\n", same8 ? "ok" : "FAIL", tag.c_str(), in_runs.c_str());
@@ -518,7 +540,11 @@ void test_blocks_round_stacks() {
 void test_blocks_round_glu() {
   std::printf("GGML block weights, a round's SwiGLU in its gate|up GEMM\n");
   seed("blocks round glu");
-  const int K = 4 * 256, I = 2560, ld = 2 * I + 64;  // I over 2048: the up run is never stacked after the gate's
+  int dev_id = 0, sm_count = 0;
+  CK(cudaGetDevice(&dev_id));
+  CK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_id));
+  // Wide I fills all device SMs (I / 32 >= sm_count) and exceeds 2048 so up is never stacked after gate.
+  const int K = 4 * 256, I = std::max(2560, ((sm_count + 1) / 2) * 64), ld = 2 * I + 64;
   const Scratch& sc = *TL.scratch;
   const Vec x = randv(size_t(16) * K);
   float* dx = up(x);
@@ -533,25 +559,25 @@ void test_blocks_round_glu() {
              !std::memcmp(y.data(), o.y.data(), y.size() * 4);
     }
   };
-  auto read = [&](const int8_t* q, const float* d, const float* s, int rows) {
+  auto read = [&](const int8_t* q, const float* d, const float* s, int rows, int inter) {
     Bytes b;
-    b.q.resize(size_t(rows) * I);
-    b.d.resize(size_t(rows) * I / 32);
-    b.s.resize(size_t(rows) * I / 16);
+    b.q.resize(size_t(rows) * inter);
+    b.d.resize(size_t(rows) * inter / 32);
+    b.s.resize(size_t(rows) * inter / 16);
     CK(cudaMemcpy(b.q.data(), q, b.q.size(), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(b.d.data(), d, b.d.size() * 4, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(b.s.data(), s, b.s.size() * 4, cudaMemcpyDeviceToHost));
     const Vec all = down(dy, size_t(rows) * ld);
     for (int r = 0; r < rows; ++r)
-      b.y.insert(b.y.end(), all.begin() + size_t(r) * ld, all.begin() + size_t(r) * ld + 2 * I);
+      b.y.insert(b.y.end(), all.begin() + size_t(r) * ld, all.begin() + size_t(r) * ld + 2 * inter);
     return b;
   };
-  auto start = [&](int rows) {  // the round's staged rows, the outputs unwritten
+  auto start = [&](int rows, int inter) {  // the round's staged rows, the outputs unwritten
     blocks_stage(dx, K, K, rows, TL, true);
     CK(cudaMemset(dy, 0xFF, size_t(rows) * ld * 4));
-    CK(cudaMemset(sc.q8_glu, 0x55, size_t(rows) * I));
-    CK(cudaMemset(sc.q8_glu_scale, 0x55, size_t(rows) * I / 32 * 4));
-    CK(cudaMemset(sc.q8_glu_sums, 0x55, size_t(rows) * I / 16 * 4));
+    CK(cudaMemset(sc.q8_glu, 0x55, size_t(rows) * inter));
+    CK(cudaMemset(sc.q8_glu_scale, 0x55, size_t(rows) * inter / 32 * 4));
+    CK(cudaMemset(sc.q8_glu_sums, 0x55, size_t(rows) * inter / 16 * 4));
   };
   const int pairs[][2] = {{FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_XXS},
                           {FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_S},
@@ -572,11 +598,11 @@ void test_blocks_round_glu() {
     bool same = true;
     int ran = 0, engine = 0;
     for (int rows : {1, 2, 3, 4}) {
-      start(rows);
+      start(rows, I);
       gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, TL);
       swiglu_split(dy, ld, I, rows, TL, true);
       CK(cudaGetLastError());
-      const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, rows);
+      const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, rows, I);
       const RoundGlu glu{dy, ld, I};
       Launch L = TL;
       L.glu = &glu;
@@ -587,21 +613,21 @@ void test_blocks_round_glu() {
                                      : (gemm_blocks_round_cfg_compiled(W[0].dtype, c) &&
                                         gemm_blocks_round_glu_compiled(W[1].dtype, c));
         if (!compiled) continue;
-        start(rows);
+        start(rows, I);
         for (int r = 0, n0 = 0; r < n; n0 += W[r].rows, ++r)
           gemm_blocks_round_q8_cfg(c, W[r], K, dy + n0, ld, rows, false, L);
         CK(cudaGetLastError());
         ++ran;
-        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows) == want;
+        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
         if (!ok && same) std::printf("  (first difference: %d rows, configuration %d)\n", rows, c);
         same = same && ok;
       }
       if (gemm_blocks_round_glu_takes(W, n, rows, I, TL)) {
-        start(rows);
+        start(rows, I);
         gemm_blocks_staged_runs(W, n, K, dy, ld, rows, false, L);
         CK(cudaGetLastError());
         ++engine;
-        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows) == want;
+        const bool ok = read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, rows, I) == want;
         if (!ok && same) std::printf("  (first difference: %d rows, as the engine runs it)\n", rows);
         same = same && ok;
       }
@@ -613,6 +639,46 @@ void test_blocks_round_glu() {
     for (int r = 0; r < n; ++r) {
       CK(cudaFree(const_cast<uint8_t*>(W[r].data)));
       CK(cudaFree(const_cast<uint16_t*>(W[r].scales)));
+    }
+  }
+
+  // Narrow intermediate (I = 640, e.g. Flash-Next shared expert): gemm_blocks_round_glu_takes rejects when
+  // I / 32 < sm_count, and the fused RoundGlu vs unfused gemm_blocks_staged_runs + swiglu_split paths remain
+  // bit-identical.
+  {
+    const int I_narrow = 640;
+    for (const int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_Q4_K}) {
+      const BlockType& bt = block_type(dt);
+      BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(2) * I_narrow * K / flyx_block_values(bt.dtype)),
+                             2 * I_narrow);
+      W.q8 = true;
+      const bool takes = gemm_blocks_round_glu_takes(&W, 1, 1, I_narrow, TL);
+      const bool occ_ok = (I_narrow / 32 < sm_count) ? !takes : true;
+      start(1, I_narrow);
+      gemm_blocks_staged_runs(&W, 1, K, dy, ld, 1, false, TL);
+      swiglu_split(dy, ld, I_narrow, 1, TL, true);
+      CK(cudaGetLastError());
+      const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, 1, I_narrow);
+      const RoundGlu glu{dy, ld, I_narrow};
+      Launch L = TL;
+      L.glu = &glu;
+      bool bit_ok = true;
+      int ran = 0;
+      for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+        const BlocksRoundConfig& k = kBlocksRoundConfigs[c];
+        if (k.rows > 4 || k.parts != 1 || k.staged == 2 || !gemm_blocks_round_glu_compiled(W.dtype, c)) continue;
+        start(1, I_narrow);
+        gemm_blocks_round_q8_cfg(c, W, K, dy, ld, 1, false, L);
+        CK(cudaGetLastError());
+        ++ran;
+        bit_ok = bit_ok && (read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, 1, I_narrow) == want);
+      }
+      const bool ok = occ_ok && bit_ok && ran > 0;
+      std::printf("  %-4s %s narrow I=%d occupancy (%s on %d SMs) & bit-identity (%d launches)\n",
+                  ok ? "ok" : "FAIL", bt.name, I_narrow, takes ? "fused" : "unfused", sm_count, ran);
+      g_fail += !ok;
+      CK(cudaFree(const_cast<uint8_t*>(W.data)));
+      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
     }
   }
   CK(cudaFree(dx));

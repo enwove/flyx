@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "backends/cuda/runtime/offload/cpu_budget.h"
+#include "core/resources/cpu_budget.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +22,7 @@
 #include <cpuid.h>
 #endif
 
-namespace flyx::cuda {
+namespace flyx::resources {
 namespace {
 [[maybe_unused]] std::string read_text(const std::string& path) {
   std::ifstream in(path);
@@ -191,4 +191,4 @@ CpuBudget cpu_budget() {
   return b;
 }
 
-}  // namespace flyx::cuda
+}  // namespace flyx::resources

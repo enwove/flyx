@@ -13,7 +13,6 @@
 namespace flyx {
 
 namespace {
-constexpr int kAnchorTokens = 10 * 1024;
 
 int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
@@ -30,8 +29,32 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 
 Generation::~Generation() {
   if (request_started_) api_->request_boundary(s_->seq(), 0);
+  shadow_end();
   e_->generation_ended();
   s_->set_in_use(false);
+}
+
+void Generation::shadow_begin(int reused) {
+  PlanShadow* sh = e_->plan_shadow();
+  if (!sh || req_.prefill_only) return;
+  shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0);
+  shadowed_ = shadow_.ok;
+  // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
+  // begins on another thread while the plan is applied).
+  e_->while_sole_generation([&] { sh->apply_live(api_, e_->bmodel(), &shadow_); });
+  shadow_epoch_ = e_->generation_epoch();
+}
+
+// After the backend's request boundary (the mapped path counts the request's routes there): the record, unless
+// another request shared the device meanwhile (the counters would mix them).
+void Generation::shadow_end() {
+  PlanShadow* sh = e_->plan_shadow();
+  if (!sh || !shadowed_ || failed_ || e_->generation_epoch() != shadow_epoch_) return;
+  shadowed_ = false;
+  const flyx_usage& u = result_.usage;
+  if (finish_ == FLYX_FINISH_CANCEL || u.new_tokens <= 0) return;
+  sh->end(api_, e_->bmodel(), shadow_, u.reused_tokens, u.prompt_tokens - u.reused_tokens, shadow_passes_,
+          u.prefill_ms, u.rounds, emitted_, u.rounds + u.drafted, u.decode_ms);
 }
 
 bool Generation::device_ready() const {
@@ -215,6 +238,7 @@ bool Generation::start() {
     if (replay_ok) {
       result_.usage.prompt_tokens = n_;
       result_.usage.reused_tokens = n_;
+      shadow_begin(n_);
       if (req_.on_prefill) req_.on_prefill(n_, n_);
       end_keep_ = keep_ == n_;
       replayed_first_ = true;
@@ -229,6 +253,7 @@ bool Generation::start() {
   }
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
+  shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
@@ -275,7 +300,7 @@ bool Generation::prefill() {
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
+  int end = e_->prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_, s_->pass_rows());
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
@@ -294,7 +319,7 @@ bool Generation::prefill() {
   // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
   // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
   if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-    if (const int rows = Session::first_long_pass(n_ - pos_, e_->prefill_chunk())) end = pos_ + rows;
+    if (const int rows = Session::first_long_pass(n_ - pos_, s_->pass_rows())) end = pos_ + rows;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;
@@ -360,6 +385,7 @@ bool Generation::prefill() {
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal) {
+    ++shadow_passes_;
     if (api_->prefill(e_->prefill_plan(), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) != 0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
   } else {
@@ -411,6 +437,7 @@ bool Generation::prefill() {
         in.snap_rope_delta = snap_delta;
       }
     }
+    ++shadow_passes_;
     if (api_->prefill_ex(e_->prefill_plan(), s_->seq(), &in, sample ? &g_ : nullptr) != 0)
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }
@@ -539,6 +566,11 @@ bool Generation::finish_prefill() {
   s_->record(r, -2);
   if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
+  const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
+  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+      n_ <= s_->plan().layout.device_positions) {
+    e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
+  }
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
   // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the
   // 27B) stay off the time to the first token.
@@ -570,17 +602,40 @@ bool Generation::finish_prefill() {
   return true;
 }
 
+static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
+  if (vocab <= 0 || mask.empty()) return false;
+  const size_t full = size_t(vocab / 32);
+  const int rem = vocab & 31;
+  const uint32_t tail = rem ? ((1u << rem) - 1u) : 0u;
+  int found = 0;
+  for (size_t i = 0; i < mask.size() && i <= full; ++i) {
+    uint32_t w = mask[i];
+    if (i == full) w &= tail;
+    if (!w) continue;
+    if ((w & (w - 1)) != 0 || ++found > 1) return false;
+  }
+  return found == 1;
+}
+
 void Generation::prepare_round(const RoundChoice& round, bool masked, flyx_gen_params* params, flyx_plan** plan) {
   *params = g_;
   // A token the thinking budget forces is chosen under the mask from the start, not chosen again after: where no round
   // is in flight, so that the budget's state is the reply's.  Behind one in flight it may be stale (that round may
   // write the forced token, or the marker's last), and a mask from it would force the token again: such a round goes
   // unmasked, rejected() checks it when it is read.  No mask once the reply the grammar holds has ended (rejected()):
-  // its matcher has none to give.
+  // its matcher has none to give.  On the reply's opening round with none in flight, also mask when the grammar allows
+  // exactly one token (e.g. a required role/content marker right after prefill), avoiding an unmasked rejection,
+  // rollback, and discarded in-flight round.
   masked = (masked || (thinking_.forced() >= 0 && in_flight_ == 0)) && constrained();
   if (masked) {
     fill_mask();
     params->mask = mask_.data();
+  } else if (result_.usage.rounds == 0 && in_flight_ == 0 && constrained() && req_.grammar) {
+    req_.grammar->allowed(mask_.data());
+    if (single_allowed_token(mask_, e_->model().desc().vocab)) {
+      masked = true;
+      params->mask = mask_.data();
+    }
   }
   if (round.lookup) {
     params->drafts = s_->rounds().drafts().data();
@@ -632,7 +687,8 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
 }
 
 bool Generation::round_ready() const {
-  return in_rounds() && !stage_due_ && in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
+  return in_rounds() && !stage_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
+         in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
 bool Generation::next_round(NextRound* out) {

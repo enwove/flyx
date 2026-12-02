@@ -358,6 +358,7 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   out->queued = queued();
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
   *device_ok = engine_ && engine_->device_stats(device);
+  if (engine_ && engine_->plan_shadow()) out->plan_json = plan_record_json(engine_->plan_shadow()->last(), /*compact=*/true);
 }
 
 bool Scheduler::plan_state(PlanState* out) const {
@@ -966,6 +967,7 @@ void Scheduler::finish(Running& r) {
   rec.plan_epoch = res.plan.epoch;
   rec.plan_experts = res.plan.experts;
   rec.plan_device_positions = std::min(res.plan.layout.device_positions, res.plan.layout.max_ctx);
+  rec.plan_prefill_rows = res.plan.rows;
   rec.plan_copies_host = std::min(res.plan.layout.copy_host, res.plan.copies);
   rec.plan_note = res.plan_note;
   telemetry_->finish(r.telemetry_id, rec);

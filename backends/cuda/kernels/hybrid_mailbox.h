@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid cold experts' mailbox (weight-offload.md): a sequence's mapped host memory through which a round's MoE
 // layer hands some of its host-resident experts' gate|up to the CPU's workers (runtime/offload/hybrid_pool.h).  The
-// GPU writes the jobs and the round's 8-bit inputs, then `doorbell` with the visit's generation; the CPU writes the
+// GPU writes the jobs and the round's inputs (8-bit, or float32 for NVFP4), then `doorbell` with the visit's
+// generation; the CPU writes the
 // jobs' raw gate|up (the GPU kernel's bits: cpu_gate_up.h) into `out`, then `ticket` with the same generation (with
 // kHybridRefused set where it will not compute them).  Plain data for both compilers.
 #pragma once
@@ -32,8 +33,10 @@ FLYX_HYBRID_HD inline uint32_t hybrid_next_gen(uint32_t gen) {
 }
 
 struct HybridJob {
-  uint64_t payload = 0, scales = 0;  // the expert's first gate|up row and its binary16 block scales (host pages)
-  float gain = 1.f;                  // the expert's gain (ExpertMat::rs), 1 without one
+  uint64_t payload = 0, scales = 0;            // gate|up first row and scales (host pages)
+  uint64_t down_payload = 0, down_scales = 0;  // down first row and scales (whole-expert mode; 0: gate|up only)
+  float gain = 1.f;                            // gate|up gain (ExpertMat::rs), 1 without one
+  float down_gain = 1.f;                       // down gain (ExpertMat::rs), 1 without one
   int32_t rows = 0;
   int32_t x_rows[kHybridMaxRows]{};    // the round rows whose inputs it takes
   int32_t out_rows[kHybridMaxRows]{};  // its rows' places in `out`: the visit's CPU pairs (HybridVisit)
@@ -44,6 +47,8 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
+  int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
+  float situ_beta, situ_linear_beta;
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
   // (0: the answer was there; kHybridWaitedLate: late or refused), for the CPU's online take (HybridPool::tune).
   alignas(64) volatile uint32_t waited_gen, waited_ns;
@@ -51,7 +56,7 @@ struct HybridMailbox {
   // mailbox is made for the widest layer it serves.
   uint32_t x_at, dx_at, out_at, ld_out, rows, K_max, N_max;
   HybridJob job[kHybridMaxJobs];
-  // [rows][K]
+  // [rows][K] 8-bit inputs, or float32 ones for a type that takes them (cpu_gate_up_f32)
   FLYX_HYBRID_HD int8_t* x() const { return const_cast<int8_t*>(reinterpret_cast<const int8_t*>(this)) + x_at; }
   FLYX_HYBRID_HD float* dx() const { return reinterpret_cast<float*>(x() - x_at + dx_at); }    // [rows][K / 32]
   FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
@@ -88,10 +93,10 @@ inline bool hybrid_takes_any(const HybridTake& t, int n) {
   return n >= kHybridTakeEntries && t.k[kHybridTakeEntries - 1];
 }
 
-// The bytes of a mailbox for layers of up to K inputs and N gate|up columns, and its layout.
+// The bytes of a mailbox for layers of up to K inputs and N gate|up columns, and its layout: room for float32 inputs.
 inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
   auto align = [](size_t b) { return (b + 63) / 64 * 64; };
-  const size_t x = align(sizeof(HybridMailbox)), dx = align(x + size_t(kHybridMaxRows) * K);
+  const size_t x = align(sizeof(HybridMailbox)), dx = align(x + size_t(kHybridMaxRows) * K * sizeof(float));
   const size_t out = align(dx + size_t(kHybridMaxRows) * (K / 32) * sizeof(float));
   layout->x_at = uint32_t(x), layout->dx_at = uint32_t(dx), layout->out_at = uint32_t(out);
   layout->ld_out = uint32_t(N), layout->rows = kHybridMaxRows, layout->K_max = uint32_t(K), layout->N_max = uint32_t(N);

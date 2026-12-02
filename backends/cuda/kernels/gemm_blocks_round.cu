@@ -235,6 +235,9 @@ bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, cons
   // the kernel takes up to kRoundGluRows.
   if (!opts(L).round_glu || !L.scratch || n < 1 || rows != 1 || I % 64 || size_t(I) > L.scratch->q8_round_cap)
     return false;
+  // Fused RoundGlu launches one CTA per 32-output group (I / 32 CTAs total).  When that leaves SMs idle, unfused
+  // gemm_presplit + swiglu_split launches more CTAs while preserving bit-identical K reduction order and 8-bit rows.
+  if (I / 32 < device_sm_count()) return false;
   int columns = 0;
   for (int i = 0; i < n; ++i) {
     // a run after the first that could share a launch with the one before (gemm_blocks_staged_runs): none

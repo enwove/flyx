@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
@@ -336,6 +337,36 @@ OptionSpec kernel_int_choice_opt(const char* name, int KernelOptions::*ptr, std:
   };
 }
 
+// A kernel option of named values or auto (the default: `given` false, the value the struct's own until a load
+// resolves it); a named value sets `given`, which keeps it at load and in the description.
+OptionSpec auto_name_choice_opt(const char* name, int KernelOptions::*ptr, bool BackendOptions::*given,
+                                std::initializer_list<const char*> names) {
+  std::vector<const char*> choices(names);
+  return {
+      name,
+      [ptr, given, choices](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+        if (val == "auto") {
+          o->kernels.*ptr = KernelOptions{}.*ptr;
+          o->*given = false;
+          return true;
+        }
+        for (size_t i = 0; i < choices.size(); ++i)
+          if (val == choices[i]) {
+            o->kernels.*ptr = int(i);
+            o->*given = true;
+            return true;
+          }
+        *err = "bad value \"" + val + "\" for " + key;
+        return false;
+      },
+      [name, ptr, given, choices](const BackendOptions& o, const BackendOptions& def) -> std::string {
+        const int v = o.kernels.*ptr;
+        if (v == def.kernels.*ptr && !(o.*given)) return "";
+        return std::string(name) + "=" + (v >= 0 && size_t(v) < choices.size() ? choices[size_t(v)] : "?");
+      },
+  };
+}
+
 OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
   return {name,
           [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
@@ -351,9 +382,9 @@ OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
 OptionSpec share_opt(const char* name, int BackendOptions::*field) {
   OptionSpec spec = whole_opt(name, field);
   spec.parse = [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-    int v = value == "-2" ? -2 : -1;
-    if (value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
-      return *error = key + " takes -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
+    int v = value == "-3" ? -3 : value == "-2" ? -2 : -1;
+    if (value != "-3" && value != "-1" && value != "-2" && (!parse_whole_val(key, value, &v, error) || v > 100))
+      return *error = key + " takes -3 (timed per token), -1 (the online share), -2 (the measured take) or a percent from 0 to 100, not \"" +
                       value + "\"", false;
     options->*field = v;
     return true;
@@ -363,17 +394,70 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
+      flag_opt("ddr_probe", &BackendOptions::ddr_probe),
+      whole_opt("bus_bill", &BackendOptions::bus_bill),
+      whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
+      whole_opt("strata_warm", &BackendOptions::strata_warm),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
+      {"prefill_layer_major",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") return o->prefill_layer_major = kLayerMajorAuto, true;
+         return parse_whole_val(key, val, &o->prefill_layer_major, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.prefill_layer_major == def.prefill_layer_major) return "";
+         return "prefill_layer_major=" +
+                (o.prefill_layer_major == kLayerMajorAuto ? std::string("auto") : std::to_string(o.prefill_layer_major));
+       }},
+      whole_opt("expert_bank_experts", &BackendOptions::expert_bank_experts),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
-      flag_opt("expert_hybrid", &BackendOptions::expert_hybrid),
+      {"expert_hybrid",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_hybrid_given = true;
+         return parse_whole_val(key, val, &o->expert_hybrid, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_hybrid != def.expert_hybrid || o.expert_hybrid_given
+                    ? "expert_hybrid=" + std::to_string(o.expert_hybrid)
+                    : "";
+       }},
+      {"expert_path",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu", "exact"}, err)) return false;
+         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : val == "exact" ? 4 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         static const char* names[] = {"auto", "mapped", "hybrid", "cpu"};
+         return o.expert_path ? std::string("expert_path=") + names[o.expert_path & 3] : "";
+       }},
+      {"expert_path_cache",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
+         o->expert_path_cache = val;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_path_cache != def.expert_path_cache ? "expert_path_cache=" + o.expert_path_cache : "";
+       }},
       share_opt("expert_hybrid_share", &BackendOptions::expert_hybrid_share),
+      {"expert_hybrid_mode",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "fixed"}, err)) return false;
+         o->expert_hybrid_mode = val == "fixed" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_hybrid_mode != def.expert_hybrid_mode ? "expert_hybrid_mode=fixed" : "";
+       }},
       whole_opt("expert_hybrid_threads", &BackendOptions::expert_hybrid_threads),
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      flag_opt("expert_split_strict", &BackendOptions::expert_split_strict),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -392,10 +476,39 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_hybrid_cache != def.expert_hybrid_cache ? "expert_hybrid_cache=" + o.expert_hybrid_cache : "";
        }},
-      flag_opt("expert_direct", &BackendOptions::expert_direct),
+      {"expert_direct",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->expert_direct_given = true;
+         return parse_flag_val(key, val, &o->expert_direct, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_direct != def.expert_direct || o.expert_direct_given
+                    ? std::string("expert_direct=") + (o.expert_direct ? "1" : "0")
+                    : "";
+       }},
       flag_opt("expert_ticket", &BackendOptions::expert_ticket),
       flag_opt("expert_mapped_output", &BackendOptions::expert_mapped_output),
       flag_opt("expert_integer", &BackendOptions::expert_integer),
+      flag_opt("expert_cpu_kernels", &BackendOptions::expert_cpu_kernels),
+      // auto (the default): resolve_nvfp4_decode's choice at load (gpu on an NVFP4 expert file under q8x, else ggml).
+      {"expert_cpu_order",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "ggml", "gpu"}, err)) return false;
+         o->expert_cpu_gpu_order = val == "gpu";
+         o->expert_cpu_order_given = val != "auto";
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_cpu_gpu_order != def.expert_cpu_gpu_order || o.expert_cpu_order_given
+                    ? std::string("expert_cpu_order=") + (o.expert_cpu_gpu_order ? "gpu" : "ggml")
+                    : "";
+       }},
+      flag_opt("expert_cpu_planes", &BackendOptions::expert_cpu_planes),
+      whole_opt("expert_cpu_profile", &BackendOptions::expert_cpu_profile),
+      flag_opt("expert_cpu_pool", &BackendOptions::expert_cpu_pool),
+      whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
+      flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
+      flag_opt("expert_cpu_driver", &BackendOptions::expert_cpu_driver),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
@@ -513,6 +626,16 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       bool_choice_opt("draft_kv", &BackendOptions::draft_kv16, "16", "fp8"),
       bool_choice_opt("blocks", &BackendOptions::packed_blocks, "packed", "bf16"),
+      {"hc_quant",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->hc_quant = val == "auto" ? -1 : (val == "1" ? 1 : 0);
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.hc_quant == def.hc_quant) return "";
+         return std::string("hc_quant=") + (o.hc_quant < 0 ? "auto" : (o.hc_quant ? "1" : "0"));
+       }},
       {"embed",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "host", "gpu"}, err)) return false;
@@ -612,6 +735,9 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
+      flag_opt("copy_calendar", &BackendOptions::copy_calendar),
+      whole_opt("copy_lead", &BackendOptions::copy_lead),
+      whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -665,8 +791,55 @@ const std::vector<OptionSpec>& option_specs() {
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
+      // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
+      // fast).
+      auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
+                           {"mma", "vec", "q8"}),
+      auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
+      // moe_nvfp4_rounds' spelling of 2026-11-29: 1 vec, 0 mma (moe_nvfp4_rounds names the choice it makes).
+      {"moe_vec_rounds",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         bool vec = false;
+         if (!parse_flag_val(key, val, &vec, err)) return false;
+         o->kernels.moe_nvfp4_rounds = vec ? kNvfp4RoundsVec : kNvfp4RoundsMma;
+         o->nvfp4_rounds_given = true;
+         return true;
+       },
+       [](const BackendOptions&, const BackendOptions&) -> std::string { return ""; }},
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
+      kernel_flag_opt("moe_stage_once", &KernelOptions::moe_stage_once),
+      kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
+      kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
+      kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
+      kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
+      kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
+      kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
+      kernel_flag_opt("attn_gqa_block", &KernelOptions::attn_gqa_block),
+      kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
+      kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
+      kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
+      kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
+      kernel_flag_opt("loop_ctrl_up_fuse", &KernelOptions::loop_ctrl_up_fuse),
+      kernel_flag_opt("attn_res_lean", &KernelOptions::attn_res_lean),
+      {"moe_pairs_f16",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") {
+           o->kernels.moe_pairs_f16 = false;
+           o->moe_pairs_f16_given = false;
+           return true;
+         }
+         if (!parse_flag_val(key, val, &o->kernels.moe_pairs_f16, err)) return false;
+         o->moe_pairs_f16_given = true;
+         return true;
+       },
+       // auto (not given) is the default whatever resolve_nvfp4_decode made of it: printing the resolved value would
+       // read back as given.
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.moe_pairs_f16_given) return "";
+         return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
+       }},
+      kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;
@@ -785,6 +958,19 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
     if (!found->parse(key, val, o, err)) return false;
   }
   if (o->profile) o->graphs = false;  // a timed node needs its kernels launched one by one
+  // expert_path=exact (the engine's pick beside a named drafter, where auto's CPU path would keep plain decoding's
+  // split): a path whose tokens no split moves, the GPU's bits.  The hybrid under the rounds the options name, or under
+  // the q8 rounds where they name none (the owner's choice of 2026-11-30: of those the nearest to the CPU path's speed),
+  // and the mapped path where they name the tensor cores' (the hybrid hands no gate|up to the CPU under them).  Resolved
+  // here, after every option of the text, so the rest of the backend sees only mapped or hybrid.
+  if (o->expert_path == 4) {
+    const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
+    if (!rounds_given) {
+      o->kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      o->nvfp4_rounds_given = true;
+    }
+    o->expert_path = rounds_given && nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma ? 1 : 2;
+  }
   return true;
 }
 
@@ -865,6 +1051,29 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
+bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+    cudaGetLastError();
+    return *why = "cannot query device 0", false;
+  }
+  const int dev_cc = prop.major * 10 + prop.minor, code_cc = compiled_arch();
+  if (r->tuning_defaults) {
+    r->kernels.tuning = -1;
+  } else if (!r->tuning_table.empty()) {
+    r->kernels.tuning = gemm_tuning_named(r->tuning_table.c_str());
+    if (r->kernels.tuning < 0)
+      return *why = "options: no tuning table named \"" + r->tuning_table + "\" (" + gemm_tuning_names() + ")", false;
+    if (!gemm_tuning_compiled_for(r->kernels.tuning, code_cc))
+      return *why = "options: tuning table \"" + r->tuning_table + "\" is not compiled for loaded sm_" +
+                    std::to_string(code_cc) + " code in this release build",
+             false;
+  } else {
+    r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, arch_cc);
+  }
+  return true;
+}
+
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
@@ -880,26 +1089,11 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay
   // free for the sequences' wider round buffers.
   if (m->opt.wide != 1) {
-    bool nvfp4 = true;
-    std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks run no wide round
-    for (const Block& b : m->blocks)
-      if (const auto* t = std::get_if<MtpBlock>(&b)) {
-        if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-        if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
-      }
-    for (size_t i = 0; i < m->blocks.size(); ++i) {
-      if (mtp_parts[i]) continue;
-      const Block& b = m->blocks[i];
-      if (const auto* g = std::get_if<GdnBlock>(&b)) nvfp4 = nvfp4 && g->w_in.q && g->w_out.q;
-      else if (const auto* a = std::get_if<AttnBlock>(&b)) nvfp4 = nvfp4 && a->w_in.q && a->w_out.q;
-      else if (const auto* f = std::get_if<MlpBlock>(&b)) nvfp4 = nvfp4 && f->w_gu.q && f->w_down.q;
-      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) nvfp4 = false;
-    }
     size_t free_b = 0, total_b = 0;
     const bool have_free =
         free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
     const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
-    if (m->opt.wide == 2 || (nvfp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;
+    if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
   // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
@@ -944,6 +1138,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
+    if (opts) {  // the core's CPU ledger (ABI 69): what the CPU pools take, and the machine's CPU
+      resolved.cpu_cap = opts->cpu_cap;
+      resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
+      resolved.cpu_quota_milli = opts->cpu_quota_milli;
+      resolved.host_room = opts->ple_host_room;
+    }
+    std::string nvfp4_decode, expert_path;
+    resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
+    resolve_expert_path(*desc, &resolved, &expert_path);
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -993,18 +1196,11 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // The GPU's own table, else its architecture's, unless the options name one or none.
     int arch_cc = 0;
-    if (resolved.tuning_defaults) {
-      resolved.kernels.tuning = -1;
-    } else if (!resolved.tuning_table.empty()) {
-      resolved.kernels.tuning = gemm_tuning_named(resolved.tuning_table.c_str());
-      if (resolved.kernels.tuning < 0)
-        return fail("options: no tuning table named \"" + resolved.tuning_table + "\" (" + gemm_tuning_names() + ")");
-      if (!gemm_tuning_compiled_for(resolved.kernels.tuning, code_cc))
-        return fail("options: tuning table \"" + resolved.tuning_table + "\" is not compiled for loaded sm_" +
-                    std::to_string(code_cc) + " code in this release build");
-    } else {
-      resolved.kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &arch_cc);
-    }
+    if (!resolve_tuning(&resolved, &err, &arch_cc)) return fail(err);
+    if (resolved.prefill_layer_major != 0 && resolved.prefill_layer_major != kLayerMajorAuto &&
+        (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
+      return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
+                  std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
     resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
@@ -1028,6 +1224,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (inputs.empty()) inputs = "exact";
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s; inputs %s\n", describe(m->opt).c_str(),
                    table.c_str(), inputs.c_str());
+      if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
+      if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
     }
   }
   // The kernels' hard limits, before anything is allocated for the model.
@@ -1037,6 +1235,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   try {
     CK(cudaSetDevice(0));
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
+    if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
+      m->ddr = machine_ddr_envelope(m->opt, m->verbose);
     t[1] = load_clock();
     bind(m.get(), *desc, &load_times);
     t[2] = load_clock();
@@ -1141,6 +1341,7 @@ void close_model(flyx_bmodel* m) {
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
                  batch->captured);
   if (m->offload) m->offload->report(stderr);
+  if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;
   forget_f32_copies();
 }
@@ -1250,7 +1451,8 @@ const flyx_backend_api kApi = {
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
-    request_boundary, set_expert_residency, measure_link_rate,
+    request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
+    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention,
 };
 
 }  // namespace flyx::cuda

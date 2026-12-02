@@ -26,6 +26,10 @@ inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
 // --kv-method auto's measured switches: the directory their records are kept in ("" or unset: the user's cache's
 // flyx/strata_profile_cache; "off": none kept or read).
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
+inline constexpr const char* kPlanShadow = "FLYX_PLAN_SHADOW";
+inline constexpr const char* kPlan = "FLYX_PLAN";
+inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
+inline constexpr const char* kWidePrefill = "FLYX_WIDE_PREFILL";
 
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";

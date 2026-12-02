@@ -383,8 +383,6 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
   return true;
 }
 
-namespace {
-
 bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   for (const auto& t : tools) {
     const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
@@ -393,13 +391,32 @@ bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   return false;
 }
 
+bool has_function(const std::vector<ojson>& tools) {
+  for (const auto& t : tools) {
+    const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
+    if (f.is_object() && f.contains("name") && f["name"].is_string()) return true;
+  }
+  return false;
+}
+
+namespace {
+
+// A reply that must call a tool (tool_choice "required", Anthropic's "any", or a named tool) and a JSON answer: a reply
+// is one or the other, so asking for both is the request's fault (SGLang's rule), whatever the format could hold.
+// `required`, `format`: the request's names for the choice and the answer's format.
+bool call_or_json(const ReplyRules& r, const char* required, const char* format, std::string* err) {
+  if ((r.tools != ReplyRules::kRequired && r.tools != ReplyRules::kForced) || !r.json) return true;
+  return *err = std::string("tool_choice '") + required + "' or a named tool cannot be combined with " + format, false;
+}
+
 std::string responses_function_name(const std::string& scope, const std::string& name) {
   return scope.empty() ? name : scope + "." + name;
 }
 
-}  // namespace
-
-bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
+// rules_from_openai's reading, the JSON answer's format (the request's response_format) named `format` in what it
+// says (response_format, or the Responses API's text.format).
+bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err,
+                const char* format) {
   *out = {};
   if (const auto ptc = req.find("parallel_tool_calls"); ptc != req.end() && !ptc->is_null()) {
     if (!ptc->is_boolean()) return *err = "parallel_tool_calls must be a boolean", false;
@@ -421,16 +438,19 @@ bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyR
   }
   if (out->tools == ReplyRules::kForced && !has_tool(tools, out->forced))
     return *err = "tool_choice names the function '" + out->forced + "', which is not among the tools", false;
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
   // response_format: a JSON answer (when the reply is not a tool call).
+  const std::string named = format;
   if (const auto rf_it = req.find("response_format"); rf_it != req.end() && !rf_it->is_null()) {
-    if (!rf_it->is_object()) return *err = "response_format must be an object", false;
+    if (!rf_it->is_object()) return *err = named + " must be an object", false;
     const ojson& rf = *rf_it;
     std::string type = "text";
     if (rf.contains("type")) {
       if (!rf["type"].is_string())
-        return *err = "response_format type must be \"text\", \"json_object\" or \"json_schema\"", false;
+        return *err = named + " type must be \"text\", \"json_object\" or \"json_schema\"", false;
       type = rf["type"].get<std::string>();
     }
     if (type == "json_object") {
@@ -440,14 +460,20 @@ bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyR
       out->json = true;
       const auto js_it = rf.find("json_schema");
       if (js_it != rf.end() && !js_it->is_null() && !js_it->is_object())
-        return *err = "response_format.json_schema must be an object", false;
+        return *err = named + ".json_schema must be an object", false;
       const ojson& js = (js_it != rf.end() && js_it->is_object()) ? *js_it : rf;
       out->schema = js.contains("schema") ? js["schema"] : ojson(true);
     } else if (type != "text") {
-      return *err = "response_format type must be \"text\", \"json_object\" or \"json_schema\"", false;
+      return *err = named + " type must be \"text\", \"json_object\" or \"json_schema\"", false;
     }
   }
-  return true;
+  return call_or_json(*out, "required", format, err);
+}
+
+}  // namespace
+
+bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
+  return chat_rules(req, tools, out, err, "response_format");
 }
 
 std::string reasoning_text(const ojson& item) {
@@ -591,7 +617,7 @@ bool rules_from_responses(const ojson& req, const std::vector<ojson>& tools, Rep
       chat["response_format"] = *fmt;
     }
   }
-  return rules_from_openai(chat, tools, out, err);
+  return chat_rules(chat, tools, out, err, "text.format");
 }
 
 bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
@@ -632,9 +658,11 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   } else {
     return *err = "tool_choice type must be auto, any, tool or none", false;
   }
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
-  return true;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
+  return call_or_json(*out, "any", "output_config.format", err);
 }
 
 bool is_billing_line(std::string_view line) {
@@ -803,6 +831,24 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
   return true;
 }
 
+bool parse_anthropic_system_turn(const ojson& m, const ojson& content, const AnthropicCache& cache,
+                                 std::vector<ChatMessage>* out, std::string* err) {
+  // A system turn inside the history, not the request's top-level `system`: Claude Code sends its environment
+  // block (working directory, platform, git state) this way.  A template renders a system turn wherever it
+  // stands (models/formats), so it keeps the place the client gave it.
+  ChatMessage cm{"system", "", std::nullopt, {}, ""};
+  for (const auto& b : content) {
+    const std::string type = str_or(b, "type");
+    if (type != "text") return *err = "system content block of type '" + type + "' is not supported", false;
+    if (!cm.content.empty()) cm.content += "\n";
+    cm.content += str_or(b, "text");
+    cache.mark_end(b, out->size() + 1, cm);
+  }
+  out->push_back(std::move(cm));
+  cache.mark_end(m, out->size(), out->back());
+  return true;
+}
+
 bool parse_anthropic_tools(const ojson& req, const AnthropicCache& cache, std::vector<ojson>* tools, std::string* err) {
   const auto it = req.find("tools");
   if (it == req.end() || it->is_null()) return true;
@@ -838,8 +884,10 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
   if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].empty())
     return *err = "messages must be a non-empty list", false;
   for (const auto& m : req["messages"]) {
-    const std::string role = str_or(m, "role");
-    if (role != "user" && role != "assistant") return *err = "message role must be 'user' or 'assistant'", false;
+    std::string role = str_or(m, "role");
+    if (role == "developer") role = "system";  // OpenAI's name for the same turn
+    if (role != "user" && role != "assistant" && role != "system")
+      return *err = "message role must be 'user', 'assistant' or 'system'", false;
     const auto field = m.find("content");
     if (field == m.end() || (!field->is_string() && !field->is_array()))
       return *err = "message content must be a string or a list of blocks", false;
@@ -847,6 +895,8 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
     if (content.is_string()) {
       out->push_back({role, content.get<std::string>(), std::nullopt, {}, ""});
       cache.mark_end(m, out->size(), out->back());
+    } else if (role == "system") {
+      if (!parse_anthropic_system_turn(m, content, cache, out, err)) return false;
     } else if (role == "assistant") {
       if (!parse_anthropic_assistant(m, content, cache, out, err)) return false;
     } else {

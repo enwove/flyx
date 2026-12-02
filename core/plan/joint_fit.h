@@ -37,6 +37,11 @@ struct JointShape {
   uint64_t copy_bytes = 0;  // one state's low-bit copy, a position (0: no copy, --kv-method exact)
   int states = 0;           // full-attention states with a copy
   uint64_t kv_bytes = 0;    // the exact target K/V a position on the device, every full-attention state
+  // The backend's routing profile (flyx_backend_api::expert_cold_routes): for each count of rows in cold_rows
+  // (ascending), the distinct experts off the device that many rows route to at n experts a layer (cold_touched[i][n],
+  // n = 0 .. experts, every visit's), as the placement ranks the experts; empty: uniform routing.
+  std::vector<int> cold_rows;
+  std::vector<std::vector<double>> cold_touched;
 };
 
 struct JointRequest {

@@ -11,7 +11,7 @@ namespace flyx {
 Session::~Session() {
   if (seq_) {
     e_->api()->seq_free(seq_);
-    e_->release_mapped(plan_.size.host_mapped);
+    e_->release_host_usage(plan_.size.host, plan_.size.host_mapped);
   }
 }
 
@@ -30,7 +30,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
   }
   const auto hk_before = e_->begin_host_keep_measure(plan);
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
-    e_->release_mapped(plan.size.host_mapped);
+    e_->release_host_usage(plan.size.host, plan.size.host_mapped);
     host_lease_.release();
     lease_.release();
     const char* detail = e_->api()->last_error();
@@ -44,8 +44,13 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
   }
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
+  seq_rows_ = e_->prefill_chunk();
   init_error_.clear();
   return true;
+}
+
+int Session::pass_rows() const {
+  return seq_rows_ > 0 ? std::min(seq_rows_, e_->prefill_chunk()) : e_->prefill_chunk();
 }
 
 bool Session::detach(Parked* out, std::string* err) {
@@ -92,7 +97,7 @@ bool Session::detach(Parked* out, std::string* err) {
   // The sequence and its leases go: the next layout may need their room.
   api->seq_free(seq_);
   seq_ = nullptr;
-  e_->release_mapped(plan_.size.host_mapped);
+  e_->release_host_usage(plan_.size.host, plan_.size.host_mapped);
   host_lease_.release();
   lease_.release();
   init_error_ = "the session is between layouts";
@@ -129,7 +134,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
                   : "relayout: the state came back at another position";
       api->seq_free(seq_);
       seq_ = nullptr;
-      e_->release_mapped(to.size.host_mapped);
+      e_->release_host_usage(to.size.host, to.size.host_mapped);
       host_lease_.release();
       lease_.release();
       init_error_ = "the session is between layouts";
@@ -335,7 +340,7 @@ bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const 
   // From before the fresh prefill's last boundary, the passes past it are its own.
   if (fresh.last < 0 || int64_t(n) - fresh.last <= FLYX_MAX_ROWS || pos < fresh.cut || int64_t(pos) >= int64_t(n))
     return true;
-  return first_long_pass(int64_t(n) - pos, e_->prefill_chunk()) > 0;
+  return first_long_pass(int64_t(n) - pos, pass_rows()) > 0;
 }
 
 void Session::prefilled(int from, int to) {

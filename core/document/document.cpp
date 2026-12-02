@@ -9,6 +9,7 @@
 
 #include "core/document/formats.h"
 #include "core/document/text.h"
+#include "core/resources/core_ledger.h"
 #include "core/document/zip.h"
 #include "core/hub/sha256.h"
 #include "core/os/os.h"
@@ -250,9 +251,18 @@ class Turns {
   int busy_ = 0;
 };
 
+// A turn holds a core of the process's ledger as well (core/resources/core_ledger.h): under a CPU quota the backend's
+// CPU pools give one up while a document is read beside them.
 struct Turn {
-  Turn() { turns().take(); }
-  ~Turn() { turns().give(); }
+  Turn() {
+    turns().take();
+    core = resources::CoreLedger::process().lease();
+  }
+  ~Turn() {
+    core.release();
+    turns().give();
+  }
+  resources::CoreLedger::Lease core;
   static Turns& turns() {
     static Turns t;
     return t;

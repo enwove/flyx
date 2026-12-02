@@ -35,11 +35,17 @@ struct TimedGroup {
 // where the failing call gave no status); another round's failure leaves it 0, as one that never ran.  keep_free: the
 // device memory the scratch sequence must leave free (the memory plan's reserve; 0: unchecked), else FLYX_ERR_OOM
 // before any kernel runs, *short_by (where given) the bytes it lacks.
+// prefill_ms (where given): the prompt's prefill once more at the end, its modules loaded and clocks up, timed (0: not
+// timed); a prompt pass's cost beside the rows' (the request plans' price of a prefill pass, Engine::plan_seed_link).
+// layout (where given): the scratch sequence's placement and read method (seq_new_in; its max_ctx set to the prompt's
+// and the rounds' room): the rounds timed reading their keys as it says (the cost fit times plain decoding's round
+// exactly and through the low-bit copy).
 // times (where given): what the scratch sequence times at the end for the request plans (ScratchTimes).
 struct ScratchTimes;
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose,
                 size_t plain = SIZE_MAX, uint64_t keep_free = 0, uint64_t* short_by = nullptr,
+                double* prefill_ms = nullptr, const flyx_seq_layout* layout = nullptr,
                 ScratchTimes* times = nullptr);
 
 // Whether costs of the same rounds timed at two contexts (`at_short`, `at_long`: ms a round, one each) are what a
@@ -56,7 +62,8 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 // round's failure, 0.  keep_free and short_by as time_rounds'.
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX,
-                uint64_t keep_free = 0, uint64_t* short_by = nullptr, ScratchTimes* times = nullptr);
+                uint64_t keep_free = 0, uint64_t* short_by = nullptr, double* prefill_ms = nullptr,
+                ScratchTimes* times = nullptr);
 
 // What the scratch sequence times at the end for the request plans (Engine::setup_request_plans); 0: not timed.
 struct ScratchTimes {
