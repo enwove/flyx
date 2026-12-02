@@ -2909,6 +2909,7 @@ struct LoanMockState {
   };
   std::vector<PrefillCall> prefill_calls;
   std::vector<int> decode_experts;
+  std::atomic<int> route_queries{0};
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
   std::function<int()> on_ready;
   std::function<void()> before_loan_shrink;
@@ -2957,6 +2958,7 @@ struct LoanMockState {
     residency_history.clear();
     prefill_calls.clear();
     decode_experts.clear();
+    route_queries = 0;
     on_prefill = nullptr;
     on_ready = nullptr;
     before_loan_shrink = nullptr;
@@ -3222,6 +3224,11 @@ int loan_mock_ready(flyx_seq* seq) {
   return g_loan_mock.on_ready ? g_loan_mock.on_ready() : g_loan_mock.cpu->ready(seq);
 }
 
+int32_t loan_mock_expert_cold_routes(flyx_bmodel*, int32_t, double*, int32_t) {
+  ++g_loan_mock.route_queries;
+  return 0;  // keep the uniform route estimate
+}
+
 int loan_mock_replay_head(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
   if (!gen && g_loan_mock.on_check_replay) g_loan_mock.on_check_replay(seq);
   return g_loan_mock.cpu->replay_head(plan, seq, gen);
@@ -3314,6 +3321,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.plan_free = loan_mock_plan_free;
   g_loan_mock_api.request_boundary = loan_mock_request_boundary;
   g_loan_mock_api.set_expert_residency = loan_mock_set_expert_residency;
+  g_loan_mock_api.expert_cold_routes = loan_mock_expert_cold_routes;
   g_loan_mock_api.prefill = loan_mock_prefill;
   g_loan_mock_api.ready = loan_mock_ready;
   g_loan_mock_api.replay_head = loan_mock_replay_head;
@@ -3681,17 +3689,21 @@ void test_prefill_loans_exec(const std::string& model_path) {
     std::unique_ptr<Generation> gb;
     std::future<Generation::Progress> attempted;
     bool returned_while_a_lending = false;
+    bool skipped_route_refresh = false;
     g_loan_mock.before_loan_shrink = [&] {
       // A passed the sole-generation check and still holds the loan lock, with no owner published yet.
       if (gb) return;
+      const int routes_before_admission = g_loan_mock.route_queries.load();
       gb = std::make_unique<Generation>(&sb, req_b, TextSink{});
       attempted = std::async(std::launch::async, [&] { return gb->advance(false); });
       returned_while_a_lending = attempted.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+      skipped_route_refresh = routes_before_admission > 0 && g_loan_mock.route_queries == routes_before_admission;
     };
     ga.advance(true);
     g_loan_mock.before_loan_shrink = nullptr;
     check(returned_while_a_lending && attempted.get() == Generation::Progress::kBusy && g_loan_mock.requests == 1,
           "nonblocking admission returns busy while another thread is taking the loan");
+    check(skipped_route_refresh, "nonblocking admission skips the route query during another thread's shrink");
     const int prepared = returned_while_a_lending ? checks_b : 0;
     if (returned_while_a_lending)
       check(gb->advance(false) == Generation::Progress::kBusy && g_loan_mock.requests == 1,

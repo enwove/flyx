@@ -774,8 +774,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     ++dyn_.boundary;
   }
   if (!dyn_.on || !s.seq()) return false;
-  plan_refresh_routes();  // the profile the placement ranks by now: the decode rounds' cold routes at every split
+  // The backend route query can wait for an expert residency move by another generation.
   if (generations() != 1) return *note = "kept: other generations run", false;
+  plan_refresh_routes();  // the profile the placement ranks by now: the decode rounds' cold routes at every split
   const plan::SessionPlan current = s.plan();
   PlanQuery q;
   q.prompt = static_cast<int>(req.prompt.size());
