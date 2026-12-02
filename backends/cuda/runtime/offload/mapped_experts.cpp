@@ -1710,6 +1710,7 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     shapes.push_back(e);
     first_layer.push_back(&layer);
   }
+  if (shapes.empty()) return;
   const auto folder = hybrid_cache_folder(o.expert_hybrid_cache);
   const char* tuning = gemm_tuning_name(o.kernels.tuning);
   const HybridCacheKernel kernel{o.fusion, o.kernels.moe_dp4a, tuning ? tuning : "defaults"};
@@ -1742,8 +1743,9 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
                    file.string().c_str());
   }
   for (auto& layer : pairs_) {
-    if (!layer.cpu_ok) continue;
+    if (!layer.cpu_ok || !layer.gate.mat.packed()) continue;
     const int i = shape_of(layer);
+    if (i < 0) continue;
     for (int wide = 0; wide < 2; ++wide) {
       layer.hybrid_take[wide] = shapes[size_t(i)].take[wide];
       layer.hybrid_value[wide] = shapes[size_t(i)].value[wide];
