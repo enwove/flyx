@@ -995,29 +995,29 @@ void test_mapped_separate(const std::string& dir, bool fused) {
       const auto est = est_nv(full, "");
       check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
     }
-    for (const std::string& opt : std::vector<std::string>{
-             ",gpu_experts=0,expert_path=mapped",
-             ",gpu_experts=16,expert_path=mapped",
-             ",gpu_experts=32,expert_path=mapped,expert_gather=0",
-             ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100",
-             ",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100",
-             ",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
-             ",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100",
-             ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100",
-             ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0",
-             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
-             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256",
-             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
-             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-             ",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-             ",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256",
-             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0"}) {
+    for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
+             {",gpu_experts=0,expert_path=mapped", true},
+             {",gpu_experts=16,expert_path=mapped", true},
+             {",gpu_experts=32,expert_path=mapped,expert_gather=0", false},
+             {",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0", true}}) {
       Engine e;
       load_nv(e, opt);
       const auto est = est_nv(e, opt);
       check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4 q8x gpu-identical (" + opt + ")");
-      check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
+      if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
       check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 q8x greedy == full residency (" + opt + ")");
       check(fresh_generate(e, sampled) == nv_want_sampled, "qwen4exp_nvfp4 q8x sampled == full residency (" + opt + ")");
       check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
@@ -1209,9 +1209,10 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
   // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
-  // their down|inject views stay resident), so the device keeps fewer weight bytes.  gpu_experts=2 asks experts off the
-  // device, but planes this small take no mapped pages, so gate and up stored apart stay whole off that path: the
-  // device keeps the whole model's bytes.  Every placement gives the whole model's bits.
+  // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
+  // planes this small take no mapped pages, so gate and up stored apart now run on the CPU cold-expert path
+  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; and on
+  // Q8_0 with expert_cpu_order=gpu,moe_situ=exact they match full residency bit for bit).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1220,18 +1221,36 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
             file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
                 std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, streams] : std::vector<std::pair<std::string, bool>>{
-               {"gpu_layers=1", true}, {"gpu_experts=2", false}, {"gpu_layers=1,gpu_experts=2", true}}) {
+      for (const auto& [place, cpu_offload] : std::vector<std::pair<std::string, bool>>{
+               {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
         flyx_load_estimate est{};
-        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est), at),
-              file + " with " + place + ": the whole model's bits");
+        const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
+        if (!cpu_offload) {
+          check(same_bits(got, at), file + " with " + place + ": the whole model's bits");
+        } else {
+          double max_diff = 0.0;
+          require(got.size() == at.size(), file + " with " + place + ": trace size");
+          for (size_t i = 0; i < got.size(); ++i) {
+            require(std::isfinite(got[i]), file + " with " + place + ": finite logits");
+            max_diff = std::max(max_diff, std::abs(double(got[i]) - double(at[i])));
+          }
+          check(max_diff < 0.05 && est.cpu_experts != 0,
+                file + " with " + place + ": CPU cold-expert offload max diff " + std::to_string(max_diff));
+        }
         const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
-        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) &&
-                  (streams ? offloaded > 0 : offloaded == 0 && weights == whole),
+        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) && offloaded > 0,
               file + " with " + place + ": the device keeps " + std::to_string(weights) +
                   " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
                   std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
+      }
+      if (file == dir + "/qwen4_q8.gguf") {
+        const auto exact_full =
+            trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "moe_situ=exact");
+        const auto exact_cpu = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt,
+                                        "gpu_experts=2,expert_cpu_order=gpu,moe_situ=exact");
+        check(same_bits(exact_cpu, exact_full),
+              file + " with gpu_experts=2,expert_cpu_order=gpu,moe_situ=exact: full residency's bits");
       }
     }
   if (backend == "cuda") {

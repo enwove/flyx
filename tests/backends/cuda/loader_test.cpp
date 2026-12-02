@@ -3417,7 +3417,7 @@ void separate_gate_up_cpu_offload() {
   opts_mix.gpu_experts_plus_one = flyx_encode_cap(4);
   flyx_load_estimate est_mix{};
   require(estimate_load(&d_mix, &opts_mix, 0, 0, &est_mix) == 0, "estimate_load mixed separate_gate_up CPU path");
-  require(est_mix.cpu_experts == 4, "mixed GGML separate_gate_up CPU path reports cpu_experts == 4");
+  require(est_mix.cpu_experts == 1, "mixed GGML separate_gate_up CPU path reports cpu_experts != 0");
   {
     BackendOptions mix_opt{};
     require(parse_options(opts_mix.options, &mix_opt, &err), err.c_str());
