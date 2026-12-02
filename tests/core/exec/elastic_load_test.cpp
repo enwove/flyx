@@ -6787,6 +6787,73 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
+void test_offload_policy_m4(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  ScopedFakeClock fake_clock;
+  auto run_m4 = [&](int64_t kv_ram, int kv_gpu, bool want_lookup, int want_kept, const char* label) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_strata = true;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 350ull << 20;
+    g_seq_fixed_bytes = 128ull << 20;
+    g_est_session = g_seq_fixed_bytes;
+    g_est_gather_row = 12ull << 20;  // 16 rows = 192 MiB; disabling lookup saves 15*12 = 180 MiB/sess
+    g_size_add_gather = true;
+    g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;  // 4096 ctx = 1024 MiB -> whole_bytes = 1344 MiB
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;  // slow cold reads so +1 expert reclaim beats 19.5 ms/tok blended lookup
+    // After 6 experts (2100 MiB) + 32 MiB ws, 660 MiB remains: fits 2 tiered sessions (2 * 320 = 640 MiB)
+    // but < 1 all-GPU session (whole_bytes = 1344 MiB), and cannot fit expert #7 (7*350 + 320 = 2770 > 2760).
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  256 * g_ws_per_row + (660ull << 20);
+    // Plain = 20 ms; lookup hit rate improves with width (w=3: 16.9, w=7: 15.6, w=15: 15.0 ms/tok -> blended 19.5 ms/tok).
+    // 1 session saves 180 MiB (< 350 MiB, 0 experts) -> keeps uncapped lookup at 6 experts; 2 sessions save 360 MiB
+    // (+1 expert, est ~11 ms) -> disables lookup and loads 7 experts.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk == 0 && w == 0) return 20000;
+      return 10000 + (w + 1) * 14375;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_gpu = kv_gpu;
+    eo.kv_ram = kv_ram;
+    eo.speculative = true;
+    eo.drafter = "none";
+    eo.lookup = true;
+    eo.lookup_given = false;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(tiny_base, eo, &err, /*session_limit=*/2);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool has_lookup = !e.lookup_widths().empty();
+    check(loaded && has_lookup == want_lookup && kept == want_kept,
+          std::string("m4 ") + label + " (has_lookup=" + std::to_string(has_lookup) +
+              ", kept=" + std::to_string(kept) + "): " + err);
+  };
+  // (a) 8 GiB host RAM: 2 tiered sessions fit -> 2*180 = 360 MiB reclaimed >= 350 MiB -> disables lookup, loads 7 exp.
+  run_m4(/*kv_ram=*/int64_t(8ull << 30), /*kv_gpu=*/-1, /*want_lookup=*/false, /*want_kept=*/7,
+         "two tiered sessions reclaim expert");
+  // (b) 1500 MiB host RAM with kv_gpu=0: device fits 2 (660/320), host fits 1 (1500/1024) -> 1*180 < 350 -> keeps lookup.
+  run_m4(/*kv_ram=*/int64_t(1500ull << 20), /*kv_gpu=*/0, /*want_lookup=*/true, /*want_kept=*/6,
+         "host budget caps eval_sessions to 1");
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
   auto list_pc_files = [](const std::string& d) {
     std::vector<std::filesystem::path> out;
@@ -10625,6 +10692,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_offload_policy_reopen_invariants(model, &delegated);
     test_offload_policy_reclaim_h2(model);
     test_offload_policy_m1(model);
+    test_offload_policy_m4(model);
     test_pr129_review_fixes(model, delegated);
   }
 

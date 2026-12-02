@@ -4977,12 +4977,20 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               plain_idx < round_ms_se_.size() && round_ms_se_[plain_idx] > 0.0 ? round_ms_se_[plain_idx] : 0.0;
           const auto eval_oo = make_open_options();
           const uint64_t one_sess =
-              budget_.whole_bytes ? budget_.whole_bytes
-                                  : uint64_t(std::max<int64_t>(0, session_at(cur_est, prefill_chunk_)));
-          const int eval_sessions =
-              (one_sess > 0 && budget_.sessions_room > 0)
-                  ? std::clamp<int>(int(budget_.sessions_room / one_sess), 1, std::max(1, keep_sessions))
-                  : std::max(1, keep_sessions);
+              budget_.session_bytes ? budget_.session_bytes
+                                    : uint64_t(std::max<int64_t>(0, session_at(cur_est, prefill_chunk_)));
+          uint64_t max_sess = (one_sess > 0 && budget_.sessions_room > 0)
+                                  ? (budget_.sessions_room / one_sess)
+                                  : uint64_t(std::max(1, keep_sessions));
+          if (budget_.session_host_bytes > 0)
+            max_sess = std::min(max_sess, budget_.host_budget / budget_.session_host_bytes);
+          const uint64_t one_pageable =
+              budget_.session_host_bytes > budget_.session_host_mapped
+                  ? budget_.session_host_bytes - budget_.session_host_mapped
+                  : 0;
+          if (one_pageable > 0 && budget_.host_pageable_budget != UINT64_MAX)
+            max_sess = std::min(max_sess, budget_.host_pageable_budget / one_pageable);
+          const int eval_sessions = int(std::clamp<uint64_t>(max_sess, 1, uint64_t(std::max(1, keep_sessions))));
           auto gpu_footprint = [&](const flyx_load_estimate& e, int gather_rows) -> uint64_t {
             uint64_t rt = e.min_runtime_bytes;
             if (e.session_bytes) {
