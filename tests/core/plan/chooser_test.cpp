@@ -290,12 +290,20 @@ void calibration_text() {
                           "flyx plan calibration 1\npass_fixed_ms -2\n",
                           "flyx plan calibration 1\npass_ms 0 nan 0 0\n",
                           "flyx plan calibration 1\nmapped_eff 0.8 trailing\n",
+                          "flyx plan calibration 1\nmapped_eff 1_0\n",
+                          "flyx plan calibration 1\nswitch_ms 1 3 1_0\n",
+                          "flyx plan calibration 1\nmeasured_rounds 1 1_0\n",
                           "flyx plan calibration 1\nmachine\n",
                           "flyx plan calibration 1\nmachine xyz\n",
                           "flyx plan calibration 1\nmachine 0\n",
+                          "flyx plan calibration 1\nmachine 0x0\n",
+                          "flyx plan calibration 1\nmachine 0x\n",
                           "flyx plan calibration 1\nmachine -1\n",
+                          "flyx plan calibration 1\nmachine 1_f\n",
                           "flyx plan calibration 1\nmachine 1234 extra\n"})
     check(!plan::decode_calibration(bad, &d), std::string("malformed calibration rejected: ") + bad);
+  check(plan::decode_calibration("flyx plan calibration 1\nmachine 0x1f\n", &d) && d.machine == 0x1full,
+        "0x-prefixed hex machine id accepted");
   check(plan::decode_calibration("flyx plan calibration 1\nhybrid_rows -0.2\ngpu_rows_mpos -0.1\n"
                                  "pass_ms 0 0 0 -40\npass_row_extra_ms 0 0 0 -0.05\n",
                                  &d) &&

@@ -614,6 +614,7 @@ flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMA
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
+flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)

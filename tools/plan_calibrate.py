@@ -19,6 +19,7 @@ import argparse
 import itertools
 import json
 import math
+import re
 import statistics
 import sys
 
@@ -36,7 +37,29 @@ DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 
 # any finite value, else at least 0.  A calibration this tool writes or checks must also load there.
 POSITIVE = {"mapped_eff", "scan_eff", "cpu_eff", "cpu_miss", "hybrid_eff"}
 ANY_SIGN = {"hybrid_rows", "gpu_rows_mpos"}
-HEX = set("0123456789abcdefABCDEF")
+# Strict ASCII token grammars matching core/plan/chooser.cpp's strtoull(..., 16) and istringstream >> int/double
+# (unlike Python's int()/float(), which accept underscore digit separators and non-ASCII digits).
+_HEX_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+$")
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
+
+def _parse_int(tok, label):
+    if not _INT_RE.match(tok):
+        raise ValueError("bad " + label)
+    v = int(tok, 10)
+    if not -(1 << 31) <= v < (1 << 31):
+        raise ValueError("bad " + label)
+    return v
+
+
+def _parse_float(tok, label):
+    if not _FLOAT_RE.match(tok):
+        raise ValueError("bad " + label)
+    v = float(tok)
+    if not math.isfinite(v):
+        raise ValueError("non-finite " + label)
+    return v
 
 
 def new_calibration():
@@ -59,8 +82,8 @@ def decode_calibration(text):
         if not f or f[0].startswith("#"):
             continue
         if f[0] == "machine":
-            # As the engine reads it: plain hex digits (no sign or 0x), not 0, within 64 bits.
-            if len(f) != 2 or not set(f[1]) <= HEX:
+            # As the engine reads it (strtoull base 16): unsigned hex (optional 0x), not 0, within 64 bits.
+            if len(f) != 2 or not _HEX_RE.match(f[1]):
                 raise ValueError("bad machine line")
             c["machine"] = int(f[1], 16)
             if not 0 < c["machine"] < 1 << 64:
@@ -68,30 +91,28 @@ def decode_calibration(text):
         elif f[0] in ("pass_ms", "pass_row_extra_ms"):
             if len(f) != 5:
                 raise ValueError("bad " + f[0] + " line")
-            vals = [float(v) for v in f[1:5]]
-            if not all(math.isfinite(v) for v in vals):
-                raise ValueError("non-finite " + f[0])
-            c[f[0]] = vals
+            c[f[0]] = [_parse_float(v, f[0]) for v in f[1:5]]
         elif f[0] == "switch_ms":
             if len(f) != 4:
                 raise ValueError("bad switch_ms line")
-            a, b, v = int(f[1]), int(f[2]), float(f[3])
-            if not (0 <= a < 4 and 0 <= b < 4 and math.isfinite(v) and v >= 0):
+            a = _parse_int(f[1], "switch_ms entry")
+            b = _parse_int(f[2], "switch_ms entry")
+            v = _parse_float(f[3], "switch_ms entry")
+            if not (0 <= a < 4 and 0 <= b < 4 and v >= 0):
                 raise ValueError("bad switch_ms entry")
             c["switch_ms"][a][b] = v
         elif f[0] == "measured_rounds":
             if len(f) != 3:
                 raise ValueError("bad measured_rounds line")
-            p, n = int(f[1]), int(f[2])
+            p = _parse_int(f[1], "measured_rounds entry")
+            n = _parse_int(f[2], "measured_rounds entry")
             if not (0 <= p < 4 and n >= 0):
                 raise ValueError("bad measured_rounds entry")
             c["measured_rounds"][p] = n
         elif f[0] in DEFAULTS:
             if len(f) != 2:
                 raise ValueError("bad " + f[0] + " line")
-            v = float(f[1])
-            if not math.isfinite(v):
-                raise ValueError("non-finite " + f[0])
+            v = _parse_float(f[1], f[0])
             if (f[0] in POSITIVE and not v > 0) or (f[0] not in POSITIVE | ANY_SIGN and not v >= 0):
                 raise ValueError("out-of-range " + f[0])
             c[f[0]] = v
