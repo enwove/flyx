@@ -1,13 +1,17 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""bench/tiers/host_ram.py on a /proc and /sys/fs/cgroup made up here: the machine's MemAvailable less CmaFree, the
-tightest memory.max or memory.high of the process's cgroup v2 and its ancestors (file pages and reclaimable slab not
-held; anonymous, shared and unreclaimable kernel memory held where the cgroup has kernel memory), cgroup v1's
-hierarchical limit, byte counts past 32 bits, and the --ram-reserve leaving half of a RAM size or none.
+"""bench/tiers/host_ram.py on a /proc and /sys/fs/cgroup made up here: the machine's MemAvailable less the larger of
+CmaTotal and CmaFree, the tightest memory.max or memory.high of the process's cgroup v2 and its ancestors (file pages
+and reclaimable slab not held; anonymous, shared and unreclaimable kernel memory held where the tightest level has
+kernel memory), a limit of 2^62 or more as none (v2 then v1's), cgroup v1's hierarchical limit, byte counts past 32
+bits, the --ram-reserve leaving half of a RAM size, and its exit status: 3 where there is not half, 1 where /proc gives
+no MemAvailable.
 
     python tests/bench/tiers/host_ram_test.py
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -28,21 +32,39 @@ def write(path, text):
         f.write(text)
 
 
-def machine(root, avail_gib, cma_gib=0, cgroup="0::/\n"):
+def machine(root, avail_gib, cma_total_gib=0, cma_free_gib=0, cgroup="0::/\n"):
     proc, cg = os.path.join(root, "proc"), os.path.join(root, "cg")
     write(os.path.join(proc, "meminfo"), f"MemTotal: {256 * GIB // 1024} kB\nMemAvailable: {avail_gib * GIB // 1024} "
-          f"kB\nCmaFree: {cma_gib * GIB // 1024} kB\n")
+          f"kB\nCmaTotal: {cma_total_gib * GIB // 1024} kB\nCmaFree: {cma_free_gib * GIB // 1024} kB\n")
     write(os.path.join(proc, "self", "cgroup"), cgroup)
     return proc, cg
 
 
 with tempfile.TemporaryDirectory() as root:
-    proc, cg = machine(root, 100, cma_gib=4)
-    check(host_ram.available(proc, cg) == 96 * GIB, "no cgroup limit: MemAvailable less CmaFree",
-          host_ram.available(proc, cg))
+    proc, cg = machine(root, 100, cma_total_gib=8, cma_free_gib=2)
+    check(host_ram.available(proc, cg) == 92 * GIB, "no cgroup limit: MemAvailable less the larger of CmaTotal and "
+          "CmaFree (8, not CmaFree's 2)", host_ram.available(proc, cg) / GIB)
+    proc, cg = machine(root, 100, cma_total_gib=0, cma_free_gib=4)
+    check(host_ram.available(proc, cg) == 96 * GIB, "CmaFree where it is the larger (hugetlb CMA, CmaTotal 0)",
+          host_ram.available(proc, cg) / GIB)
     check(abs(host_ram.ram_reserve(32, proc, cg) - 80 * GIB / 1e9) < 1e-9, "--ram-reserve leaves R/2 GiB",
           host_ram.ram_reserve(32, proc, cg))
     check(host_ram.ram_reserve(256, proc, cg) is None, "a RAM size of which this machine has not half: none", None)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = host_ram.main(["256", proc, cg])
+    check(code == host_ram.SHORT == 3 and out.getvalue() == "", "exit 3, nothing printed, where there is not half",
+          code)
+    with contextlib.redirect_stdout(out):
+        code = host_ram.main(["32", proc, cg])
+    check(code == 0 and out.getvalue() == "--ram-reserve 85.90\n", "exit 0, --ram-reserve printed", out.getvalue())
+    write(os.path.join(proc, "meminfo"), "MemTotal: 1 kB\n")
+    try:
+        host_ram.main(["32", proc, cg])
+        raised = False
+    except OSError:
+        raised = True
+    check(raised, "no MemAvailable: an error (exit 1), not a machine with too little RAM", raised)
 
 with tempfile.TemporaryDirectory() as root:
     # a container's cgroup under a parent with memory.high 24 GiB: 4 GiB used there, 1 GiB of it file pages
@@ -68,13 +90,24 @@ with tempfile.TemporaryDirectory() as root:
           host_ram.ram_reserve(32, proc, cg))
 
 with tempfile.TemporaryDirectory() as root:
+    # v2 limits of 2^62 and more are none (a page-rounded LONG_MAX): v1's then
+    proc, cg = machine(root, 64, cgroup="0::/svc\n5:memory:/svc\n")
+    write(os.path.join(cg, "svc", "memory.current"), f"{GIB}\n")
+    write(os.path.join(cg, "svc", "memory.max"), f"{(1 << 63) - 4096}\n")
+    write(os.path.join(cg, "memory", "svc", "memory.limit_in_bytes"), f"{20 * GIB}\n")
+    write(os.path.join(cg, "memory", "svc", "memory.usage_in_bytes"), f"{2 * GIB}\n")
+    check(host_ram.available(proc, cg) == 18 * GIB, "a v2 limit of 2^62 or more is none: v1's limit",
+          host_ram.available(proc, cg) / GIB)
+
+with tempfile.TemporaryDirectory() as root:
     proc, cg = machine(root, 64, cgroup="5:memory:/docker/abc\n")
     v1 = os.path.join(cg, "memory", "docker", "abc")
-    write(os.path.join(v1, "memory.limit_in_bytes"), f"{48 * GIB}\n")
+    write(os.path.join(v1, "memory.limit_in_bytes"), f"{(1 << 63) - 4096}\n")  # none here; the hierarchy's below
     write(os.path.join(v1, "memory.usage_in_bytes"), f"{6 * GIB}\n")
     write(os.path.join(v1, "memory.stat"), f"hierarchical_memory_limit {30 * GIB}\ntotal_active_file {GIB}\n"
           f"total_inactive_file {GIB}\n")
-    check(host_ram.available(proc, cg) == 26 * GIB, "cgroup v1: the hierarchical limit, file pages not held",
+    check(host_ram.available(proc, cg) == 26 * GIB, "cgroup v1: the hierarchical limit (under a LONG_MAX one), file "
+          "pages not held",
           host_ram.available(proc, cg) / GIB)
 
 sys.exit(finish("host_ram_test"))

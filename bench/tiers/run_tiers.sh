@@ -23,7 +23,7 @@
 #                                 tiers to publish it with, for flyx run to pick from (README step 7)
 #   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
 #                                 max, VRAM_OTHERS held, half of RANK_RAM for flyx), its drafter and context against
-#                                 fit's for the card of this size
+#                                 the card table's pick on the card of this size ($OUT/cards.json: table first)
 #
 # A tier is one GGUF file (a split GGUF is not one).
 #
@@ -164,13 +164,23 @@ speed() {
   # The timing GPU's run: its tier directories in $OUT/speed, the rest in $OUT. A real card's (CARD): all of it in
   # $OUT/speed.<CARD>G, the directory the table reads that card's speeds from, so that a timing run in the same $OUT
   # stays.
-  local card_flags=() total ram root=$OUT/speed meta=$OUT
+  local card_flags=() total ram st root=$OUT/speed meta=$OUT
   if [ -n "${CARD:-}" ]; then  # a real card, each configuration loaded as fit loads it
     if ! [[ $CARD =~ ^[0-9]+h?$ ]] || ! printf '%s\n' "${VRAM_SIZES[@]}" | grep -qx "${CARD%h}"; then
       echo "speed: CARD=$CARD is no card of VRAM_SIZES (${VRAM_SIZES[*]}): <V> or <V>h (headless), as 16 or 16h" >&2
       return 2
     fi
     total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+    local m
+    st=0
+    m=$(card_mib "${CARD%h}")
+    if [ $(( (m - total) * (m - total) )) -gt $((1024 * 1024)) ]; then  # as verify: a real card of that size
+      echo "speed: this GPU ($total MiB) is no ${CARD%h} GB card ($m MiB, within 1 GiB): CARD times a real card" >&2
+      return 2
+    fi
+    ram=$(ram_flags "$RANK_RAM") || st=$?
+    ram_status "$st" speed "$RANK_RAM" ||
+      { [ "$st" != 3 ] || echo "speed: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
     root=$OUT/speed.${CARD}G meta=$root
   fi
   # An earlier run's results would enter this one's medians and exclusions under this run's header.
@@ -197,8 +207,10 @@ speed() {
         res=$(reserve "$total" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" \
           "$(card_mib "${CARD%h}")" "$others")
         [ -n "$res" ] || { echo "speed: this GPU has less free memory than a ${CARD}G card" >&2; return 1; }
-        ram=$(ram_flags "$RANK_RAM")
-        [ -n "$ram" ] || { echo "speed: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
+        st=0
+        ram=$(ram_flags "$RANK_RAM") || st=$?
+        ram_status "$st" speed "$RANK_RAM" ||
+          { [ "$st" != 3 ] || echo "speed: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
         # shellcheck disable=SC2206  # ram_flags' words
         card_flags=(--ctx max --vram-reserve "$res" $ram)
       fi
@@ -208,7 +220,7 @@ speed() {
         for wl in code cache list reason; do
           set_workload_args "$wl"
           # shellcheck disable=SC2086  # flags are words
-          run "$dir" "$d" "$wl" "$rep" $flags "${card_flags[@]}" ||
+          run "$dir" "$d" "$wl" "$rep" $flags ${card_flags[@]+"${card_flags[@]}"} ||
             echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$meta/failures.txt"
         done
       done
@@ -368,25 +380,34 @@ pack() {
   [ -n "$ok" ]
 }
 
-# manifest: $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit), published beside the packed files
-# (README step 7)
-manifest() {
-  local files=() mibs=() words=() t v d flags
-  for t in "${TIERS[@]}"; do
-    split_tier "$t"
-    files+=("$name=$(basename "${file%.gguf}").flyx")
-  done
-  for d in "${DRAFTERS[@]}"; do  # each configuration's --drafter word, which flyx-tiers.json names
+# drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
+# names a pick's drafter and flyx run takes it (a configuration with other flags has none)
+drafter_words() {
+  local d flags
+  for d in "${DRAFTERS[@]}"; do
     flags=$(drafter_flags "$d") || continue
     # shellcheck disable=SC2086  # flags are words
     set -- $flags
-    [ "${1:-}" != --drafter ] || words+=("$d=$2")
+    case ${1:-} in
+      --drafter) printf ' %s=%s' "$d" "$2" ;;
+      --no-spec) printf ' %s=none' "$d" ;;
+    esac
+  done
+}
+
+# manifest: $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit), published beside the packed files
+# (README step 7)
+manifest() {
+  local files=() mibs=() t v
+  for t in "${TIERS[@]}"; do
+    split_tier "$t"
+    files+=("$name=$(basename "${file%.gguf}").flyx")
   done
   for v in "${VRAM_SIZES[@]}"; do mibs+=("$v=$(card_mib "$v")"); done
   mkdir -p "$OUT/pack"
   # written whole or not at all: a refused manifest leaves an earlier one as it was
   python3 "$HERE/tiers_table.py" --manifest "$OUT" --mib "${mibs[*]}" --others "$VRAM_OTHERS" \
-    ${SMALLER:+--smaller "$SMALLER"} --words "${words[*]}" -- "${files[@]}" > "$OUT/pack/flyx-tiers.json.tmp" &&
+    ${SMALLER:+--smaller "$SMALLER"} --words "$(drafter_words)" -- "${files[@]}" > "$OUT/pack/flyx-tiers.json.tmp" &&
     mv "$OUT/pack/flyx-tiers.json.tmp" "$OUT/pack/flyx-tiers.json" ||
     { rm -f "$OUT/pack/flyx-tiers.json.tmp"; return 1; }
 }
@@ -395,8 +416,17 @@ manifest() {
 # programs), for the layers it streams from RAM and its K/V together: --ram-reserve keeps the rest of this machine's
 # available memory free (host_ram.py, available as flyx reads it, a cgroup's limits included), and --kv-ram is left
 # auto, so that the K/V takes what the streamed layers leave of that half (an explicit --kv-ram is granted beside
-# them: core/plan/budget.cpp host_budget). Nothing when this machine has less than half of R available.
+# them: core/plan/budget.cpp host_budget). Exit 3, nothing printed, where this machine has less than half of R
+# available; another status where its memory could not be read (ram_status).
 ram_flags() { python3 "$HERE/host_ram.py" "$1"; }
+# ram_status STATUS PHASE R: what a ram_flags exit status means for PHASE: 0 measured, 3 (host_ram.py SHORT) this
+# machine has less than half of R available, any other an error reading its memory (said here, the phase to stop)
+ram_status() {
+  case $1 in
+    0 | 3) return "$1" ;;
+    *) echo "$2: this machine's available RAM could not be read (bench/tiers/host_ram.py $3 exited $1)" >&2; return 1 ;;
+  esac
+}
 
 # reserve TOTAL USED CARD_MIB OTHERS: the GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond
 # what a card of CARD_MIB with OTHERS GiB held leaves flyx (MiB in), plus what flyx keeps free of that card by default
@@ -410,9 +440,10 @@ reserve() {
                                                      r = ((f < 0 ? 0 : f) + a) * 1048576 / 1e9; printf "%.2f", r }'
 }
 
-# verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
+# verify: the packed files on this real card, loaded as fit loaded the tiers, against the card table's picks for the
+# card of this size ($OUT/cards.json)
 verify() {
-  local dir=$OUT/verify t total used res card= v best= m ram tiers=("$@") known
+  local dir=$OUT/verify t total used res card= v best= m ram st tiers=("$@") known
   total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
   for v in "${VRAM_SIZES[@]}"; do  # the card of VRAM_SIZES this one is: the nearest memory.total
     m=$(card_mib "$v")
@@ -441,20 +472,23 @@ verify() {
     used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
     res=$(reserve "$total" "$used" "$(card_mib "$card")" "$VRAM_OTHERS")
     [ -n "$res" ] || { echo "verify: $used MiB of this GPU in use: less free than the card fit loaded" >&2; return 1; }
-    ram=$(ram_flags "$RANK_RAM")
-    [ -n "$ram" ] || { echo "verify: this machine has less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
+    st=0
+    ram=$(ram_flags "$RANK_RAM") || st=$?
+    ram_status "$st" verify "$RANK_RAM" ||
+      { [ "$st" != 3 ] || echo "verify: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
     # shellcheck disable=SC2086  # ram_flags' words
     if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram \
          > "$dir/$t.out" 2> "$dir/$t.err"; then
       : > "$dir/$t.ok"
     fi
   done
-  python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" "${tiers[@]}" | tee "$dir/verify.md"
+  python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" "${tiers[@]}" |
+    tee "$dir/verify.md"
 }
 
 # fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
 fit() {
-  local dir=$OUT/fit t d v r flags res ram run_dir total used others
+  local dir=$OUT/fit t d v r flags res ram st run_dir total used others
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
   mkdir -p "$dir"
   header | tee "$dir/header.txt"
@@ -478,12 +512,15 @@ fit() {
         for r in "${RAM_SIZES[@]}"; do
           run_dir=$dir/${v}G.${r}G
           mkdir -p "$run_dir"
-          ram=$(ram_flags "$r")
-          if [ -z "$ram" ]; then  # not measured (the tables say so), which is not "does not load"
+          st=0
+          ram=$(ram_flags "$r") || st=$?
+          ram_status "$st" fit "$r" || st=$?
+          if [ "$st" = 3 ]; then  # not measured (the tables say so), which is not "does not load"
             echo "$tier $d ${v}G ${r}G: half of it larger than this machine's available RAM, skipped" |
               tee -a "$dir/failures.txt" "$run_dir/$tier.$d.skipped"
             continue
           fi
+          [ "$st" = 0 ] || return 1
           # shellcheck disable=SC2086  # flags and ram_flags' are words
           if "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$res" \
                $ram > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
@@ -504,7 +541,7 @@ case $PHASE in
   oneoff) oneoff ;;
   kl) kl ;;
   table)
-    python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
+    python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" || exit 1
     if [ -d "$OUT/fit" ]; then
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
