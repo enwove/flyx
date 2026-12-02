@@ -7,6 +7,7 @@
 // keeps the prompt's time; hysteresis keeps the incumbent for small or switch-dominated gains; a calibration file
 // reads back what it wrote.
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -280,6 +281,38 @@ void calibration_text() {
         "the prompt model adds a path's per-row extra beside its per-pass one");
   check(!plan::decode_calibration("not a calibration\n", &d), "another file is refused");
   check(!plan::decode_calibration("flyx plan calibration 1\nunknown_key 3\n", &d), "an unknown key is refused");
+  for (const char* bad : {"flyx plan calibration 1\nmapped_eff nan\n",
+                          "flyx plan calibration 1\nmapped_eff inf\n",
+                          "flyx plan calibration 1\nmapped_eff -0.5\n",
+                          "flyx plan calibration 1\ncpu_miss 0\n",
+                          "flyx plan calibration 1\nswitch_ms 1 3 -1\n",
+                          "flyx plan calibration 1\nswitch_ms 1 3 nan\n",
+                          "flyx plan calibration 1\npass_fixed_ms -2\n",
+                          "flyx plan calibration 1\npass_ms 0 nan 0 0\n",
+                          "flyx plan calibration 1\nmapped_eff 0.8 trailing\n",
+                          "flyx plan calibration 1\nmachine\n",
+                          "flyx plan calibration 1\nmachine xyz\n",
+                          "flyx plan calibration 1\nmachine 0\n",
+                          "flyx plan calibration 1\nmachine -1\n",
+                          "flyx plan calibration 1\nmachine 1234 extra\n"})
+    check(!plan::decode_calibration(bad, &d), std::string("malformed calibration rejected: ") + bad);
+  check(plan::decode_calibration("flyx plan calibration 1\nhybrid_rows -0.2\ngpu_rows_mpos -0.1\n"
+                                 "pass_ms 0 0 0 -40\npass_row_extra_ms 0 0 0 -0.05\n",
+                                 &d) &&
+            near(d.hybrid_rows, -0.2) && near(d.gpu_rows_mpos, -0.1) && near(d.pass_ms[3], -40) &&
+            near(d.pass_row_extra_ms[3], -0.05),
+        "signed finite delta/exponent calibration fields are still accepted");
+  check(plan::prompt_ms(in, none, plan::kMapped, 0, 0, 4096) == 0 &&
+            plan::prompt_ms(in, none, plan::kMapped, -16, 0, 4096) == 0,
+        "modelled_prompt_ms returns 0 on non-positive pass_rows instead of looping forever");
+  {
+    std::vector<plan::Forecast> nf(2);
+    nf[0].feasible = true, nf[0].prefill_ms = 100, nf[0].round_ms = 50, nf[0].whole_ms = 1000;
+    nf[1].feasible = true, nf[1].prefill_ms = std::numeric_limits<double>::quiet_NaN(), nf[1].round_ms = 50,
+    nf[1].whole_ms = 500;
+    check(plan::choose(&nf, 0) == 0 && !nf[1].feasible,
+          "non-finite forecast cannot bypass TTFT/inter-token guardrails");
+  }
   check(plan::candidate_name(cand(plan::kMapped, plan::kCpuPath)) == "mapped>cpu-ggml mma 1024 w",
         "a per-phase plan's name");
 }
