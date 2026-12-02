@@ -2721,7 +2721,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int ctx = budget_.layout.max_ctx;
     const int have = resident < 0 ? now.experts_per_layer : resident;
     const uint64_t ws_now = budget_.workspace.bytes();
-    plan::JointShape shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+    plan::JointShape shape =
+        joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
     if (shape.moe_visits == 0 || shape.experts <= 0 || !ws_now || prefill_chunk_ <= 0 || ctx <= 0) return keep;
     // The placement's routing profile at a decoded token's rows to a wide pass's (uniform routing where none).
     if (api_->expert_cold_routes) {
@@ -3708,7 +3709,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       pass_compute_measured = true;
       flyx_load_estimate now{};
       if (api_->estimate_load && query_estimate(attempt_free, attempt_total, &now) && !now.cpu_experts) {
-        const plan::JointShape shape = joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg);
+        const plan::JointShape shape =
+            joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
         double streamed_bytes = 0;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
           auto every = make_open_options();
@@ -4888,7 +4890,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       query_vram(&free, &total);
       flyx_load_estimate now{};
       if (query_estimate(free, total, &now) && !now.cpu_experts) {
-        pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+        pass_compute_shape_ =
+            joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
         pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
           auto every = make_open_options();
