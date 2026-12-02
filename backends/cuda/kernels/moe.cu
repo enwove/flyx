@@ -1879,7 +1879,7 @@ __global__ void k_moe_sum_mapped(const float* slots, const float* cold, const in
   if (published) {
     if (threadIdx.x == 0) {
       ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> word(*const_cast<uint32_t*>(published));
-      while (word.load(::cuda::memory_order_acquire) != generation) __nanosleep(64);
+      while (int32_t(word.load(::cuda::memory_order_acquire) - generation) < 0) __nanosleep(64);
     }
     __syncthreads();
   }

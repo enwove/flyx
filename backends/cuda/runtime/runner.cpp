@@ -291,6 +291,7 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
 void reset_state(flyx_seq* s, int anchor) {
   sync_stream(s);
+  if (s->m->offload) s->m->offload->reset_cold_driver(s);
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
@@ -442,6 +443,7 @@ void check_idle(flyx_seq* s, bool recover = false) {
   }
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
+  if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
   if (!recover) check_ple_io(s);
 }
 

@@ -2368,6 +2368,19 @@ void test_inkling2_moe() {
       auto* merged = up(residual);
       moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, merged, accumulate, 0);
       expect_bits("mixed CPU and GPU slot reduction", down(merged, rows * hidden), down(out, rows * hidden));
+      // Wrap-safe monotonic wait: published already ahead of generation (including uint32 wraparound) must not hang.
+      uint32_t *pub_h = nullptr, *pub_d = nullptr;
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&pub_h), sizeof(uint32_t), cudaHostAllocMapped));
+      CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&pub_d), pub_h, 0));
+      for (const auto& [pub_val, gen_val] : {std::pair{uint32_t(10), uint32_t(9)},
+                                             std::pair{uint32_t(0), uint32_t(0xFFFFFFFFu)}}) {
+        *pub_h = pub_val;
+        auto* mono = up(residual);
+        moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, mono, accumulate, 0, pub_d, gen_val);
+        expect_bits("moe_sum_mapped monotonic published wait", down(mono, rows * hidden), down(out, rows * hidden));
+        cudaFree(mono);
+      }
+      CK(cudaFreeHost(pub_h));
       cudaFree(merged);
       cudaFree(host_values);
       cudaFree(hot);

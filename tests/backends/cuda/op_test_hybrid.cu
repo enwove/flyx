@@ -1245,6 +1245,27 @@ void cold_driver_case() {
     finish();
     driver.drain();
     check(!timed_out && ran.back() == 8 && *published == 8, "cold driver: a sequence computes again once its failure is taken");
+    // Missed-ticket recovery: visit 9 is posted without any kernel writing ticket=9 on the idle stream.
+    // drain() must detect cudaSuccess with *ticket < 9, mark dead_ to abort wait_ticket(), and publish 9.
+    const size_t before_miss = ran.size();
+    driver.post({nullptr, a, st, 1, 9});
+    driver.drain();
+    check(driver.idle() && *published == 9 && ran.size() == before_miss,
+          "cold driver: drain aborts missed-ticket wait on idle stream without deadlocking");
+    // reset() clears dead_ and the sequence's failure so subsequent visits wait normally and execute run_.
+    driver.reset(a);
+    driver.post({nullptr, a, st, 1, 10});
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 10, 1);
+    finish();
+    driver.drain();
+    bool clean_after_reset = true;
+    try {
+      driver.take_error(a);
+    } catch (const std::exception&) {
+      clean_after_reset = false;
+    }
+    check(!timed_out && clean_after_reset && ran.back() == 10 && *published == 10,
+          "cold driver: reset clears dead_ so subsequent visits wait for tickets and compute");
   }
   CK(cudaStreamDestroy(st));
   CK(cudaFreeHost(ticket));

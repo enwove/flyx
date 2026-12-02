@@ -213,6 +213,12 @@ void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
   if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
 }
 
+void OffloadRuntime::reset_cold_driver(const flyx_seq* sequence) {
+  if (!cold_ || !cold_->driver) return;
+  std::lock_guard submit(cold_->submit_mutex);
+  cold_->driver->reset(sequence);
+}
+
 int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
   if (mapped_) return mapped_->cold_routes(rows, out, n_out);
   if (!cold_ || n_out <= 0 || rows <= 0) return 0;
