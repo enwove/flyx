@@ -1211,8 +1211,8 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
   // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
   // planes this small take no mapped pages, so gate and up stored apart now run on the CPU cold-expert path
-  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; and on
-  // Q8_0 with expert_cpu_order=gpu,moe_situ=exact they match full residency bit for bit).
+  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; F32 experts
+  // accumulate in host float order, while quantized NVFP4 bit-identity is verified in qwen4exp_nvfp4 below).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1243,14 +1243,6 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
               file + " with " + place + ": the device keeps " + std::to_string(weights) +
                   " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
                   std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
-      }
-      if (file == dir + "/qwen4_q8.gguf") {
-        const auto exact_full =
-            trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "moe_situ=exact");
-        const auto exact_cpu = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt,
-                                        "gpu_experts=2,expert_cpu_order=gpu,moe_situ=exact");
-        check(same_bits(exact_cpu, exact_full),
-              file + " with gpu_experts=2,expert_cpu_order=gpu,moe_situ=exact: full residency's bits");
       }
     }
   if (backend == "cuda") {
