@@ -713,6 +713,8 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     const size_t held = slab->held();
     std::vector<unsigned long long> tail(slab->handles.begin() + std::ptrdiff_t(want), slab->handles.end());
     tail.insert(tail.end(), slab->kept.begin(), slab->kept.end());
+    // Wait for any in-flight default-stream memset or kernel reading the slab before unmapping its tail pages.
+    CK(cudaDeviceSynchronize());
     for (size_t i = want; i < have; ++i) v.unmap(va + i * g, g);
     slab->handles.resize(want);
     slab->kept.clear();
