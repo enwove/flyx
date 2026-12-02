@@ -61,6 +61,8 @@ class ColdDriver {
   void take_error(const flyx_seq* seq);
   // Clears dead_ (and any latched failure for seq, or all failures if seq is null) once drained and idle.
   void reset(const flyx_seq* seq = nullptr);
+  // Drops any untaken failure recorded for a closed sequence so heap address reuse cannot poison a later session.
+  void forget(const flyx_seq* seq);
   bool idle();
 
  private:

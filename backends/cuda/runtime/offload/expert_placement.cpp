@@ -347,7 +347,10 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
   if (!cold_) return;
   auto& ws = *cold_;
   std::lock_guard submit(ws.submit_mutex);
-  if (ws.driver) ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
+  if (ws.driver) {
+    ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
+    ws.driver->forget(sequence);
+  }
   std::lock_guard lock(ws.mutex);
   if (sequence && ws.owner_sequence == sequence) {
     if (cudaEventRecord(ws.ready, ws.owner) != cudaSuccess) {

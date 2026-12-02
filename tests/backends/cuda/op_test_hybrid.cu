@@ -1218,7 +1218,7 @@ void cold_driver_case() {
         std::lock_guard lock(mu);
         ran.push_back(v.generation);
       }
-      if (v.generation == 3) throw std::runtime_error("visit 3 failed");
+      if (v.generation == 3 || v.generation == 11) throw std::runtime_error("visit failed");
     });
     // The stream's end, or the words a broken driver left unwritten (so a failure here does not hang the suite).
     auto finish = [&] {
@@ -1253,7 +1253,7 @@ void cold_driver_case() {
     try {
       driver.take_error(a);
     } catch (const std::exception& e) {
-      a_thrown = std::string(e.what()) == "visit 3 failed";
+      a_thrown = std::string(e.what()) == "visit failed";
     }
     try {
       driver.take_error(a);
@@ -1288,6 +1288,28 @@ void cold_driver_case() {
     }
     check(!timed_out && clean_after_reset && ran.back() == 10 && *published == 10,
           "cold driver: reset clears dead_ so subsequent visits wait for tickets and compute");
+    // Session close with an untaken failure and destroyed stream: forget(a) clears the stale entry so reusing
+    // the same flyx_seq* address computes normally and drain() never queries the destroyed stream.
+    cudaStream_t tmp_st = nullptr;
+    CK(cudaStreamCreateWithFlags(&tmp_st, cudaStreamNonBlocking));
+    driver.post({nullptr, a, tmp_st, 1, 11});
+    k_driver_visits<<<1, 1, 0, tmp_st>>>(d_ticket, d_published, 11, 1);
+    driver.drain();
+    driver.forget(a);
+    CK(cudaStreamSynchronize(tmp_st));
+    CK(cudaStreamDestroy(tmp_st));
+    driver.post({nullptr, a, st, 1, 12});
+    k_driver_visits<<<1, 1, 0, st>>>(d_ticket, d_published, 12, 1);
+    finish();
+    driver.drain();
+    bool clean_after_reuse = true;
+    try {
+      driver.take_error(a);
+    } catch (const std::exception&) {
+      clean_after_reuse = false;
+    }
+    check(!timed_out && clean_after_reuse && ran.back() == 12 && *published == 12,
+          "cold driver: forget clears untaken failure and cleared waiting_ avoids querying a closed session's stream");
   }
   CK(cudaStreamDestroy(st));
   CK(cudaFreeHost(ticket));
