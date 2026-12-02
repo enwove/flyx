@@ -2,7 +2,8 @@
 """bench/tiers/tiers_table.py on an output directory made up here: the table's medians and geometric mean, a drafter
 whose text differed from plain decoding excluded from the best, a workload that timed no decode (0.0 tok/s) failed
 and not a crash, --recommended's JSON for a list of measured drafters (refused for a mismatched or unmeasured one),
---order's drafters (the fastest, then a slower one only on less VRAM), --cards' table of several models, --verify's
+--order's drafters (the fastest, then a slower one only on less VRAM; of --files the one cards.json names),
+--cards' table of several models, --verify's
 comparison of packed files loaded on a real card with fit's loads; --fit's
 two tiers per card: the lowest KL above --min-ctx and the lowest KL that gets the model's own context (one row when
 they are one tier), a tier's drafter the longest context then the fastest, a drafter flyx kept in 4 bits a candidate
@@ -402,6 +403,39 @@ with tempfile.TemporaryDirectory() as out:
     os.rmdir(os.path.join(out, "speed.12G", "speed"))
 
 with tempfile.TemporaryDirectory() as out:
+    # --files: a packed file holds one of the drafters with a file of their own (df, ds).  T's is the one of the
+    # fastest card's pick (the 32 GB card's ds), and the 24 GB card, df's own fastest, picks among T's file: ds.  U,
+    # which no card picks, takes the fastest on the timing GPU (df).
+    timing = {("T", "plain"): 100, ("T", "mtp"): 300, ("T", "df"): 400, ("T", "ds"): 420,
+              ("U", "plain"): 110, ("U", "mtp"): 290, ("U", "df"): 320, ("U", "ds"): 310}
+    on_card = {24: {"plain": 90, "mtp": 200, "df": 240, "ds": 230}, 16: {"plain": 80, "mtp": 160, "df": 150, "ds": 120}}
+    for (t, d), v in timing.items():
+        for w in WORKLOADS:
+            write(os.path.join(out, "speed", t, f"{d}.{w}.1.err"), report(float(v)))
+            for c, own_speeds in on_card.items():
+                write(os.path.join(out, f"speed.{c}G", t, f"{d}.{w}.1.err"), report(float(own_speeds[d])))
+        for c in (16, 24, 32):
+            fit_load(out, c, 32, t, d, 262144)
+    for t, kl in (("T", "0.0100"), ("U", "0.0500")):
+        write(os.path.join(out, "kl", f"{t}.txt"), f"all  3072 positions  KL mean {kl}  p90 0.1  p99 0.2  same top-1"
+              "  95.00%  ppl 4.1 (ref 4.1)\n")
+
+    def file_picks(*extra):
+        code, text, _ = run("--fit", out, "--cards", "16 24 32", "--ram", "32", "--json",
+                            os.path.join(out, "cards.json"), *extra, "T", "U", "--", "plain", "mtp", "df", "ds")
+        return code, {f[0]: f[3] for line in text.splitlines()
+                      if len(f := [x.strip() for x in line.strip("|").split("|")]) == 8 and f[0].isdigit()}, text
+    code, drafted, _ = file_picks()
+    check(code == 0 and drafted == {"16": "mtp", "24": "df", "32": "ds"}, "fit: without --files, each card's fastest",
+          drafted)
+    code, drafted, text = file_picks("--files", "df ds")
+    files = json.load(open(os.path.join(out, "cards.json"))).get("files")
+    check(code == 0 and drafted == {"16": "mtp", "24": "ds", "32": "ds"} and files == {"T": "ds", "U": "df"}
+          and "a tier's file holds one drafter of df, ds (T ds, U df)" in text,
+          "fit --files: a tier's file holds the fastest card's; every card picks among what it holds; a tier no card "
+          "picks the timing GPU's fastest", (drafted, files))
+
+with tempfile.TemporaryDirectory() as out:
     # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
     for d, v, vram in (("plain", 100, 900), ("df", 400, 4000), ("dspine", 390, 4100), ("mtp", 300, 3000),
                        ("eagle", 350, 3500), ("bad", 500, 100), ("auto", 450, 1000), ("lean", 200, 2000)):
@@ -414,6 +448,14 @@ with tempfile.TemporaryDirectory() as out:
                         "bad", "auto", "lean")
     check(text.split() == ["df", "eagle", "mtp", "lean"], "--order: fastest first, a slower one only on less VRAM; "
           "not plain decoding, a mismatched drafter or a chooser", text)
+    # --files: a packed file holds one of them, the tier's in cards.json (--fit's choice), else the fastest
+    order_args = ("--order", out, "T", "--choosers", "auto", "--files", "df dspine eagle", "--", "plain", "df",
+                  "dspine", "mtp", "eagle", "bad", "auto", "lean")
+    code, text, _ = run(*order_args)
+    check(text.split() == ["df", "mtp", "lean"], "--order --files: the fastest of them alone, no cards.json", text)
+    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": "dspine"}}))
+    code, text, _ = run(*order_args)
+    check(text.split() == ["dspine", "mtp", "lean"], "--order --files: the one cards.json names for the tier", text)
 
     # --verify: the card table's pick on the card (cards.json) against the packed file loaded on the real card
     write(os.path.join(out, "cards.json"), json.dumps({"incomplete": [], "cards": {"16": [

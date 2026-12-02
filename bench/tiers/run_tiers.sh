@@ -290,6 +290,16 @@ choosers() {
     esac
   done
 }
+# file_drafters: the configurations whose drafter is a file of its own (--drafter-file), of which a packed file holds
+# one (flyx takes one block drafter a model: DFlash2's, DSpine's, ...); tiers_table.py --files
+file_drafters() {
+  local d
+  for d in "${DRAFTERS[@]}"; do
+    case " $(drafter_flags "$d") " in
+      *" --drafter-file "*) printf ' %s' "$d" ;;
+    esac
+  done
+}
 
 pack() {
   local usage="usage: run_tiers.sh pack CONFIG TIER [DRAFTER...]"
@@ -303,7 +313,8 @@ pack() {
   [ -n "$found" ] || { echo "pack: no tier $tier in $CONFIG" >&2; return 2; }
   if [ $# -eq 0 ]; then  # the measured order
     local measured
-    measured=$(python3 "$HERE/tiers_table.py" --order "$OUT" "$tier" --choosers "$(choosers)" -- "${DRAFTERS[@]}") ||
+    measured=$(python3 "$HERE/tiers_table.py" --order "$OUT" "$tier" --choosers "$(choosers)" \
+                 --files "$(file_drafters)" -- "${DRAFTERS[@]}") ||
       { echo "pack: $tier: tiers_table.py --order failed" >&2; return 1; }
     # shellcheck disable=SC2086  # words
     set -- $measured
@@ -546,7 +557,7 @@ case $PHASE in
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
         --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} \
-        ${MIN_TOK_S:+--min-tok-s "$MIN_TOK_S"} --choosers "$(choosers)" \
+        ${MIN_TOK_S:+--min-tok-s "$MIN_TOK_S"} --choosers "$(choosers)" --files "$(file_drafters)" \
         --model "$MODEL" --json "$OUT/cards.json" \
         --ppl-basis "${PPL_BASIS:+$PPL_BASIS:$(cat "${KL_TEXTS[@]}" | sha256sum | cut -c1-12):$KL_TOKENS}" \
         "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"
