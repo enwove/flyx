@@ -88,6 +88,11 @@ struct Collected {
   std::vector<ToolCall> calls;
   GenerateResult result;
 };
+// Per-thread CoreLedger lease held while an HTTP worker reads, parses, and submits a large request body.
+// Released before blocking on scheduler start/collection, on post-routing, and when the connection task exits.
+void acquire_request_core();
+void release_request_core();
+
 // Consume a nonstreaming job, checking for disconnects both during prefill and while tokens are arriving.
 // Nonterminal events go to consume; the finished or failed event is returned. The recording sees all of them.
 JobEvent collect_events(const std::shared_ptr<Job>& job, const httplib::Request& req, Recording* rec,

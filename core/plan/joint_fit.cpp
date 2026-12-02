@@ -55,7 +55,7 @@ double joint_bytes(const JointShape& shape, const JointRequest& req, int experts
   int lengths[3];
   joint_lengths(std::max(1, req.ctx), lengths);
   const double qsa = qsa_prior_row_bytes(shape, device_positions, std::max(1, req.ctx));
-  const PlanPoint p{experts, device_positions, hosted, strata_from, qsa, qsa};
+  const PlanPoint p{experts, device_positions, hosted, strata_from, 0, qsa, qsa};
   double sum = 0;
   for (int i = 0; i < 3; ++i) sum += bytes[i] = round_link_bytes(shape, req.rows, p, lengths[i]);
   return sum / 3;

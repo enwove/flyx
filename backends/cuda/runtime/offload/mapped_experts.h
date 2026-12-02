@@ -56,6 +56,9 @@ struct MappedExpertPair {
   // four or more (hybrid_take_for): every candidate (the default), a share (option expert_hybrid_share) or measured at
   // load (-2); the online share takes part of it.
   const uint8_t* cpu_ok = nullptr;
+  // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): [n_experts] by slot where
+  // both gate|up and down pages are host-readable (so granule-boundary slots can still hand off gate|up via cpu_ok).
+  const uint8_t* cpu_ok_down = nullptr;
   HybridTake hybrid_take[2];
   const HybridTake& hybrid_take_for(int rows) const { return hybrid_take[rows >= kHybridTakeWideRows]; }
   // What its tables save, measured with them, and whether a round of each class takes the hybrid's kernels at all:
@@ -71,9 +74,12 @@ struct MappedExpertPair {
   const volatile uint8_t* hybrid_share = nullptr;
   int hybrid_index = 0;
   int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
-  // The gate|up block scales the CPU reads: the mapped plane, or a host copy of a plane small enough to sit in device
-  // memory (ExpertAddressSpace::allocate; scales never change).
-  const uint16_t* cpu_scales = nullptr;
+  // The gate|up block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the mapped plane, or a host copy of a plane
+  // small enough to sit in device memory (ExpertAddressSpace::allocate; scales never change).
+  const void* cpu_scales = nullptr;
+  // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
+  const void* down_cpu_scales = nullptr;
+  bool hybrid_down = false;
 };
 
 class ExpertAddressSpace {
@@ -99,6 +105,12 @@ public:
   // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
+  // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
+  // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
+  // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
+  // no mapped layer).
+  int cold_routes(int rows, double* out, int n_out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);
@@ -106,7 +118,28 @@ public:
   uint64_t gather_gen() const { return gather_gen_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);
+  // A user request's routed decode slots recorded so far (each window's when a boundary or a prompt end reads the
+  // device's counts) and the resident ones among them, as the placement served them; the plan chooser reads them.
+  // cpu_cold: of the same routes, those the CPU path's placement would have missed (each layer's planned residents,
+  // the experts first by the decode heat, else the shipped prior: the placement the CPU path loads with).
+  void decode_counts(uint64_t* slots, uint64_t* hits, uint64_t* cpu_cold = nullptr) {
+    std::lock_guard lock(mutex_);
+    *slots = decode_routes_;
+    *hits = decode_routes_ - decode_cold_;
+    if (cpu_cold) *cpu_cold = decode_cpu_cold_;
+  }
+  // The page redistributions since load past the load's own (prompt ends, between requests): seconds and pages.
+  void switch_counts(double* seconds, uint64_t* pages) {
+    std::lock_guard lock(mutex_);
+    *seconds = redistribute_seconds_;
+    *pages = redistributed_;
+  }
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
+  // A layer-major pass's MoE node (plan.cpp, LayerMajor): both projections' cold pages staged to the prompt slots once
+  // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
+  // use (or here, at the latest).
+  void hold_prefill(const MoeBlock& block, cudaStream_t stream);
+  void release_prefill();
   void open();
   // A sole request's prompt has run (its last pass): rank the experts by the mixture of its routes and the prior its
   // kind of request was fitted to (PromptMixture), and price the moves the decode after it repays, `decode_limit`
@@ -128,6 +161,7 @@ public:
   double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
   double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
+  bool has_hybrid_down() const { return hybrid_down_; }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
@@ -166,13 +200,16 @@ private:
     std::vector<uint32_t> decode, recorded;
     std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
     std::vector<uint16_t> prior;
+    int planned = 0;  // the plan's resident experts of the layer (what the CPU path would keep: decode_counts)
+    bool lifetime_scores = false;
     size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
-    uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
-    uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
+    uint8_t* resident = nullptr;     // resident() by physical slot on the device, for the round gathers
+    uint8_t* cpu_ok = nullptr;       // cpu_readable(layer, slot, false): gate|up host-readable (hybrid layers)
+    uint8_t* cpu_ok_down = nullptr;  // cpu_readable(layer, slot, true): gate|up and down host-readable (hybrid_down)
     // The hybrid's kernels in rounds of fewer than kHybridTakeWideRows rows and of more (select_gather), and a layer of
     // these weights, whose tables they take (start_hybrid).
     std::atomic<bool> hybrid[2] = {true, true};
@@ -181,7 +218,7 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
-  bool cpu_readable(const MappedExpertPair& layer, size_t slot) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
@@ -190,7 +227,7 @@ private:
   // expert_hybrid_share=-2: every hybrid layer's tables measured, or this machine's from the cache (start_hybrid).
   void measured_takes(flyx_bmodel* model, CpuIsa isa);
   void publish_residency(std::pair<int, int> pair, Histogram& h) const;
-  bool record_decode(Histogram& h);
+  bool record_decode(std::pair<int, int> pair, Histogram& h);
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
   void save_profile();
@@ -238,10 +275,18 @@ private:
   std::deque<Plane> planes_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<2> prefill_ring_;  // drains before the views or their backing are released
+  struct PrefillHold {
+    const MappedExpertPair* pair = nullptr;
+    std::unique_ptr<StagingRing<2>::Pipeline> pipe;
+    bool waited[2] = {};
+  } hold_;  // hold_prefill's
   std::map<std::pair<int, int>, Histogram> histograms_;
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
+  uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
+  double redistribute_seconds_ = 0;               // switch_counts
+  uint64_t redistributed_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
@@ -264,6 +309,7 @@ private:
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
   int hybrid_K_ = 0, hybrid_N_ = 0;
+  bool hybrid_down_ = false;
   int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report
   int gathering_ = -1;     // the layers whose multirow rounds gather, at the last choice, for the verbose report
   int gathering_r1_ = -1;  // the layers whose single-row rounds gather, at the last choice, for the verbose report

@@ -48,6 +48,11 @@ struct JointShape {
   // `qsa_group` positions were drawn at random from the context's: qsa_layers of them, qsa_group_bytes a group.
   int qsa_layers = 0;
   double qsa_group_bytes = 0;
+  // The backend's routing profile (flyx_backend_api::expert_cold_routes): for each count of rows in cold_rows
+  // (ascending), the distinct experts off the device that many rows route to at n experts a layer (cold_touched[i][n],
+  // n = 0 .. experts, every visit's), as the placement ranks the experts; empty: uniform routing.
+  std::vector<int> cold_rows;
+  std::vector<std::vector<double>> cold_touched;
 };
 
 // That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.

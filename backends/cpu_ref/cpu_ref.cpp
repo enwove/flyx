@@ -3226,6 +3226,13 @@ const flyx_backend_api kApi = {
     nullptr,  // request_boundary
     nullptr,  // set_expert_residency: it maps no experts
     nullptr,  // link_rate: CPU reference has no host-to-device bus
+    nullptr,  // plan_facts: no offloaded experts
+    nullptr,  // plan_apply
+    nullptr,  // prefill_rows_like: every pass runs as one
+    nullptr,  // expert_cold_routes: it maps no experts
+    nullptr,  // host_copy_rate: no device link
+    nullptr,  // estimate_cold_routes: no CPU path
+    nullptr,  // measure_attention: no copy to measure
 };
 
 }  // namespace

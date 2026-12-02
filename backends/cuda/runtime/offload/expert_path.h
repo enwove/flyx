@@ -1,0 +1,151 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Where NVFP4 expert offload computes its cold experts (option expert_path, weight-offload.md): the mapped path (the
+// GPU reads their host pages over the link: the GPU's bits), the mapped path with part of each round's host gate|up
+// on the CPU (the hybrid cold experts, plan A: the GPU's bits too), or the CPU cold-expert path (the CPU computes
+// them: its own arithmetic, so the output depends on the placement and on the machine).  auto, the default, chooses
+// for a model whose offloaded experts are mostly NVFP4 from this machine's measured rates: the link's (pinned host
+// to device copies), the CPU path's NVFP4 dots on its threads over host memory, and the hybrid's exact NVFP4 gate|up
+// on its workers.  They are measured once a machine (about 0.3 s) and kept in a versioned, checksummed file keyed by
+// the GPU, its PCI slot and driver, the CPU and the thread counts (option expert_path_cache), so every load on the
+// machine, every estimate and the load itself, takes the same choice: it holds for the model's lifetime.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+#include "flyx/backend_abi.h"
+
+namespace flyx::cuda {
+
+struct BackendOptions;
+
+enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2, cpu = 3 };
+const char* expert_path_name(ExpertPath path);
+
+// A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe.
+struct PathRates {
+  double link = 0;   // pinned host memory to the device
+  double cpu = 0;    // the CPU path's NVFP4 dots (its kernels, one input row) on cpu_threads over host memory, in the
+                     // order the options give (cpu_ggml or cpu_gpu)
+  double exact = 0;  // the hybrid's exact NVFP4 gate|up (cpu_gate_up, one row) on hybrid_threads, for the options'
+                     // rounds (exact_vec or exact_q8; 0 under the tensor-core rounds, which it cannot pair with)
+  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order, and in the GPU's q8 order
+  double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector and the q8 rounds
+  int cpu_threads = 0, hybrid_threads = 0;
+};
+
+// One choice of NVFP4 offload arithmetic (weight-offload.md, numerics.md), what a chooser picks per request
+// (unified-planner A3): where the cold experts compute, the NVFP4 rounds' kernels, the CPU path's order and the 8-bit
+// rounds' SiTU.  Each combination is its own arithmetic contract: spec == plain holds within one; tokens change between
+// two except mapped against hybrid (the hybrid gives the GPU's bits).  Switching rounds or SiTU rebuilds the rounds'
+// graphs; switching the path also moves the placement (the CPU path ranks residents its own way).
+struct ExpertChoice {
+  ExpertPath path = ExpertPath::mapped;  // mapped, hybrid or cpu (not automatic)
+  int rounds = 0;                        // moe_nvfp4_rounds: 0 mma (tensor cores), 1 vec, 2 q8 (kNvfp4Rounds*)
+  bool cpu_gpu_order = false;            // expert_cpu_order=gpu (the CPU path only)
+  bool exact_situ = false;               // moe_situ=exact (the 8-bit rounds' kernels only)
+};
+// The backend options that pin c (comma-separated, for --backend-opt or a /v1/load field).
+std::string expert_choice_options(const ExpertChoice& c);
+// Whether c's output is the same at every placement of the resident experts: the mapped path and the hybrid always
+// (the GPU's bits); the CPU path in the GPU's q8 order under the q8 rounds and the exact SiTU.
+bool expert_choice_placement_invariant(const ExpertChoice& c);
+// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds; the GPU
+// order is the CPU path's; the exact SiTU acts only on 8-bit rounds (GGML blocks, NVFP4 under q8).
+std::string expert_choice_caveat(const ExpertChoice& c);
+// The predicted seconds per byte of a round's cold experts under c, from the rates (expert_path_times with c's own
+// CPU-side rates); infinity where a rate it needs is not measured.
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c);
+
+// The CPU path where its dots read host memory at kCpuPathRatio of the link's rate or more.  It does better than its
+// rate says: its cold dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves
+// it fewer cold bytes (88-89% hits against 85%).  Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4 at 71/128, warm
+// profile, town prompt): at 0.48 (PCIe 5.0 x16, 6 cores) it ties the mapped path (-6% plain, +5% DSpark w3); at 1.44
+// (PCIe 5.0 x8 at 19 GB/s, 12 threads) it decodes 2.3 times as fast; at 2.0 (x8 at 29 GB/s, 7 threads, round 1)
+// 1.2 to 1.5 times.  0.7 leaves the tie to the mapped path, whose output is the GPU's on every machine.  The hybrid
+// takes the rest only where its predicted cold reads beat the mapped path's by kHybridPathMargin: on both hosts it
+// lost to the faster of the other two (x16: -3 to -6% against mapped; x8: +30% against mapped, -42% against the CPU
+// path).
+constexpr double kCpuPathRatio = 0.7, kHybridPathMargin = 1.25;
+// The choice from the rates.  Per byte of a round's cold experts (a SwiGLU expert's gate|up two thirds of its bytes,
+// down one third): mapped 1 / link; the hybrid the CPU's share s of gate|up at `exact` beside the rest over the link,
+// s balancing the two, and never faster than the CPU reads memory (`cpu`); the CPU path 1 / cpu.  No link measured:
+// mapped, today's default.  cpu false: the faster of the other two (the CPU path refused, cpu_path_fits_host).
+ExpertPath choose_expert_path(const PathRates& r, bool cpu = true);
+// Whether the CPU path's host bytes (its pinned bank planes, and the CPU kernels' own copy of the cold experts in the
+// file's blocks, pageable: twice the mapped path's pages) fit in kCpuPathHostShare of the host room the core gives
+// (BackendOptions::host_room; 0: not given, no limit).  Past it auto takes the faster of the other two paths.  At
+// 71/128 the copy is some 7 GiB (Linux: 6.97 GiB anonymous beside 7.26 GiB of pinned planes; Windows: 7.1 GiB more in
+// RAM than the mapped path).  The rest of the room is left to the sessions' host K/V and to what a first request
+// allocates past its plan.
+constexpr double kCpuPathHostShare = 0.75;
+bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room);
+// Windows also charges the process's device allocations to its commit (WDDM: cudaMalloc and cuMemCreate device
+// memory, some 11 GiB at 71/128 on a 16 GB card), so system commit is host memory and VRAM together: on a 31 GB host
+// with a 59 GiB commit limit it reached the limit, the pagefile grew, and the CPU path's pageable copy was paged out
+// (45-53 tok/s against the mapped path's 87-89).  There the CPU path's host bytes and the device memory the load may
+// take must fit in kCpuPathHostShare of the commit headroom (the commit limit less the commit charge; 0: not
+// measured, no limit).
+bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64_t commit_headroom);
+// The predicted seconds per byte of each path, for the report.
+void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
+
+// Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
+// and down, and some experts are left past the residency cap.
+bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
+
+// Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
+// GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of
+// other GGML blocks beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor
+// flyx's own NVFP4 planes (FLYX_DT_NVFP4, which the CPU path's GPU order does not read).
+bool nvfp4_expert_file(const flyx_model_desc& d);
+// The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
+// expert_path_rates.cpp sets them): on an NVFP4 expert file q8x, the q8 rounds, the exact SiTU and the CPU path in the
+// GPU's order, under which the mapped path, the hybrid and the CPU path give the same output at every placement (the
+// file's Q8_0 experts too: they take the exact SiTU and the GPU order with the rest, or a placement would move their
+// bits); elsewhere the tensor-core rounds, the fast SiTU and ggml's order, the defaults before q8x.  An option given
+// keeps its value; one left to auto follows q8x only where q8x still holds (the exact SiTU under q8 rounds, the GPU
+// order under both).
+struct Nvfp4Decode {
+  int rounds;          // moe_nvfp4_rounds (kNvfp4Rounds*)
+  bool exact_situ;     // moe_situ=exact
+  bool cpu_gpu_order;  // expert_cpu_order=gpu
+};
+// The choice for a file (q8x or not) from the options given (-1: left to auto; rounds kNvfp4Rounds*).
+Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given, int gpu_order_given);
+
+// "0": none; "auto": beside the decode profiles; else that folder.
+std::filesystem::path expert_path_folder(const std::string& option);
+// The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
+// The rest of this header is CUDA-free (tests run it on the CPU); the last two need the device (expert_path_rates.cpp).
+uint64_t expert_path_key(const std::string& machine);
+std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key);
+std::string encode_path_rates(uint64_t key, const PathRates& r);
+bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
+
+// This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
+// there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
+PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+// The machine identity the rates' file is keyed by (needs the device): keys a plan chooser's calibration too.
+uint64_t expert_path_machine_key(const BackendOptions& o);
+
+// o's choice, and o set to c (expert_path, moe_nvfp4_rounds, expert_cpu_order, moe_situ): the same as the options
+// expert_choice_options(c) give (expert_path_rates.cpp).
+ExpertChoice expert_choice_of(const BackendOptions& o);
+void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
+
+// o's NVFP4 decode options where left to auto (nvfp4_decode_for over nvfp4_expert_file(d)); the given ones as they
+// are.  Before resolve_expert_path, whose auto reads the CPU-side rates of the order and rounds this gives.  why: what
+// auto chose, for the verbose report ("" where nothing was left to auto).
+void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
+
+// o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
+// model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
+// chosen and from what, for the verbose report ("" where auto left the options as they were).  held_pinned: pinned
+// bytes held by already-open models that will close before this load; device_vram: hypothetical VRAM budget for
+// estimate_load (0 queries live free VRAM).
+void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr,
+                         size_t held_pinned = 0, uint64_t device_vram = 0);
+
+}  // namespace flyx::cuda
