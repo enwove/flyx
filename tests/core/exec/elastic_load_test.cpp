@@ -162,9 +162,28 @@ int g_remap_refusals = 0;
 int g_query_errors = 0;
 // Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
 int g_shrink_refusals = 0;
-// A residency change's driver work: it takes this much more of the wall clock, its reported time the whole call's
-// (as the CUDA backend's).  And a session's sequence made this much slower (seq_new_in).
-int g_residency_sleep_ms = 0, g_seq_sleep_ms = 0, g_snapshot_sleep_ms = 0;
+// Deterministic virtual clock for request_plans timing tests: hooks advance g_fake_clock_ms instead of sleeping or
+// measuring wall-clock time, so OS scheduling jitter under parallel CI load cannot perturb rolling-window checks.
+bool g_fake_clock = false;
+double g_fake_clock_ms = 1000.0;
+double g_residency_ms = 0.0, g_seq_ms = 0.0, g_snapshot_ms = 0.0;
+uint64_t g_last_snapshot_bytes = 0;
+
+double fake_now_ms() { return g_fake_clock_ms; }
+
+struct ScopedFakeClock {
+  os::ScopedNowMsForTest guard;
+  explicit ScopedFakeClock(double start_ms = 1000.0) : guard(&fake_now_ms) {
+    g_fake_clock = true;
+    g_fake_clock_ms = start_ms;
+  }
+  ~ScopedFakeClock() {
+    g_fake_clock = false;
+    g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
+  }
+  ScopedFakeClock(const ScopedFakeClock&) = delete;
+  ScopedFakeClock& operator=(const ScopedFakeClock&) = delete;
+};
 std::vector<int> g_pass_rows;  // the rows of every prefill pass since the last clear
 // The estimate sizes the runtime (ABI 63) as the device here takes it: a session g_session_bytes, a prefill pass
 // g_ws_per_row bytes a row.  False: it leaves them to min_runtime_bytes.
@@ -589,7 +608,7 @@ uint64_t hook_trim(flyx_bmodel*, uint64_t bytes) {
 }
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
-  if (g_seq_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g_seq_sleep_ms));
+  if (g_fake_clock && g_seq_ms > 0.0) g_fake_clock_ms += g_seq_ms;
   ++g_seq_new_calls;
   if (g_seq_failures > 0) {
     --g_seq_failures;
@@ -644,15 +663,20 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
-  // The call's whole time, measured, as the CUDA backend reports it: a millisecond of copies (spun, so no timer's
-  // resolution stretches it) and the driver's work beside them.
-  const auto started = std::chrono::steady_clock::now();
-  while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1)) {
+  // The call's whole time, as the CUDA backend reports it: when g_fake_clock is active, advance the virtual clock by
+  // the configured duration directly (zero wall-clock jitter); otherwise spin 1 ms as a fallback.
+  if (g_fake_clock) {
+    const double ms = (to != now && g_residency_ms > 0.0) ? g_residency_ms : 1.0;
+    g_fake_clock_ms += ms;
+    if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
+    out->ms = ms;
+  } else {
+    const auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1)) {
+    }
+    if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
+    out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   }
-  if (g_residency_sleep_ms > 0 && to != now) std::this_thread::sleep_for(std::chrono::milliseconds(g_residency_sleep_ms));
-  // The device as memory (g_ws_per_row): the open's weights follow the experts moved.
-  if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
-  out->ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
   g_used_experts = uint32_t(to + 1);
   for (int& l : g_layer_experts) l = std::clamp(l + to - now, 0, g_model_experts);
   g_weights_extra = to > now ? g_sticky_bytes : to < now ? 0 : g_weights_extra;
@@ -768,7 +792,8 @@ int hook_snapshot_save(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host
     g_err = "snapshot_save: no host memory (the test's)";
     return -1;
   }
-  if (g_snapshot_sleep_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g_snapshot_sleep_ms));
+  g_last_snapshot_bytes = bytes;
+  if (g_fake_clock && g_snapshot_ms > 0.0) g_fake_clock_ms += g_snapshot_ms;
   return g_backend->snapshot_save(s, slot, begin, dst, bytes);
 }
 int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
@@ -893,7 +918,8 @@ void reset_hooks() {
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
-  g_residency_sleep_ms = g_seq_sleep_ms = g_snapshot_sleep_ms = 0;
+  g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
+  g_last_snapshot_bytes = 0;
   g_shrink_refusals = 0;
   g_pass_rows.clear();
 }
@@ -1644,6 +1670,7 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 void request_plans(const std::string& model, flyx_backend_api* delegated) {
+  ScopedFakeClock fake_clock;
   auto setup = [] {
     reset_hooks();
     g_expert_caps = g_mapped_experts = g_split_memory = true;
@@ -2206,7 +2233,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
      // every later one at it, and plans stopped moving).  At the copy rate alone a 104 -> 105 move was priced 7 ms and
      // took 1.90 s.
     setup();
-    g_residency_sleep_ms = 40;
+    g_residency_ms = 40.0;
     Engine m;
     if (!m.load(model, options(""), &err)) {
       check(false, "request plans: priced: load: " + err);
@@ -2225,8 +2252,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     const int at = m.plan_facts(ps.plan()).experts, moved_experts = std::abs(go.experts - at);
     // Forced moves between the load's split and the long request's, `n` of them, each `ms` of driver work.
     std::string why;
-    auto moves = [&](int n, int ms) {
-      g_residency_sleep_ms = ms;
+    auto moves = [&](int n, double ms) {
+      g_residency_ms = ms;
       for (int k = 0; k < n; ++k) {
         Engine::PlanEstimate t = m.plan_estimate(lq, ps.plan());
         t.experts = m.plan_facts(ps.plan()).experts == at ? go.experts : at;
@@ -2235,18 +2262,19 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
         m.plan_move(ps, t, long_prompt, "test: a move", &c);
         why = c.why;
       }
-      g_residency_sleep_ms = 40;
+      g_residency_ms = 40.0;
     };
     auto price = [&] {  // an expert move's price from the load's split to the long request's
-      if (m.plan_facts(ps.plan()).experts != at) moves(1, 40);
+      if (m.plan_facts(ps.plan()).experts != at) moves(1, 40.0);
       return m.plan_estimate(lq, ps.plan()).switch_ms;
     };
-    moves(2, 1200);  // slower: out and back
+    moves(2, 1200.0);  // slower: out and back
     const double slowed = price();
-    moves(4, 40);  // normal: out, back, out, back
+    moves(4, 40.0);  // normal: out, back, out, back
     const double again = price();
-    check(go.ok && moved_experts > 0 && seeded >= 35.0 && seeded < 40.0 * moved_experts + 200 && slowed > 4 * seeded &&
-              again < 2 * seeded,
+    const double expected_seeded = 40.0 * moved_experts;
+    check(go.ok && moved_experts > 0 && std::abs(seeded - expected_seeded) < 1e-6 &&
+              std::abs(slowed - 1200.0) < 1e-6 && std::abs(again - expected_seeded) < 1e-6,
           "a move's price from the seed (" + std::to_string(int(seeded)) + " ms for " + std::to_string(moved_experts) +
               " experts a layer), raised by moves ten times slower (" + std::to_string(int(slowed)) +
               " ms), back with normal ones (" + std::to_string(int(again)) + " ms; " + why + ")");
@@ -2287,7 +2315,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
      // made 150 ms slower) is a move's relayout time, not the residency's overrun.  It drove the scale to its cap of 8
      // before (priced against the seed's fixed time, a call's overhead), every later page priced eight times over.
     setup();
-    g_residency_sleep_ms = 40;
+    g_residency_ms = 40.0;
     Engine lo;
     if (!lo.load(model, options(""), &err)) {
       check(false, "request plans: placement alone: load: " + err);
@@ -2305,39 +2333,43 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     Engine::PlanEstimate placement = pages;
     placement.experts = lo.plan_facts(ls.plan()).experts;  // the split it is at: the placement alone moves
     placement.request_ms = 1e300;
-    g_seq_sleep_ms = 150;
+    g_seq_ms = 150.0;
     Engine::PlanChange pc;
     const bool moved = lo.plan_move(ls, placement, long_prompt, "test: the placement alone", &pc);
-    g_seq_sleep_ms = 0;
+    g_seq_ms = 0.0;
     const Engine::PlanEstimate after = lo.plan_estimate(lq, ls.plan());
     check(pages.ok && pages.experts != placement.experts && moved && pc.pages == 0 && after.experts == pages.experts &&
-              after.switch_ms < 3 * pages.switch_ms && after.switch_ms >= pages.switch_ms + 100,
+              std::abs(after.switch_ms - (pages.switch_ms + 150.0)) < 1e-6,
           "a move of the placement alone prices no page: the expert move's " + std::to_string(int(pages.switch_ms)) +
               " ms before it, " + std::to_string(int(after.switch_ms)) + " ms after (its relayout time added; " +
               pc.why + ")");
     // The first move's relayout time apart (it may carry a first capture): two moves of the placement alone at a
     // normal pace after it bring the price back.
+    g_seq_ms = 5.0;
     for (int k = 0; k < 2; ++k) {
       Engine::PlanEstimate again = lo.plan_estimate(lq, ls.plan());
       again.experts = lo.plan_facts(ls.plan()).experts;
       again.request_ms = 1e300;
       lo.plan_move(ls, again, long_prompt, "test: the placement alone again", &pc);
     }
+    g_seq_ms = 0.0;
     const Engine::PlanEstimate settled = lo.plan_estimate(lq, ls.plan());
-    check(settled.switch_ms < pages.switch_ms + 75,
+    check(std::abs(settled.switch_ms - (pages.switch_ms + 5.0)) < 1e-6,
           "the relayout time back with normal moves (" + std::to_string(int(settled.switch_ms)) + " ms, " +
               std::to_string(int(pages.switch_ms)) + " before the slow one)");
   }
-  {  // A session's state transfer rate (state_bytes_per_ms) follows the recent moves' lower median rather than keeping
-     // the slowest move forever: two slow state snapshots raise the state part of switch_ms, and normal moves after
-     // them bring it back down.
+  {  // A session's state transfer rate (state_bytes_per_ms) follows the recent moves' lower median (window size 8)
+     // rather than keeping the slowest move forever: two slow state snapshots raise the state part of switch_ms,
+     // four normal moves bring it back down, and later moves age out the oldest slow samples from the 8-move window.
     setup();
-    g_residency_sleep_ms = 10;
+    g_residency_ms = 10.0;
+    g_snapshot_ms = 2.0;  // deterministic calibration state_ms during load
     Engine st;
     if (!st.load(model, options(""), &err)) {
       check(false, "request plans: state rate window: load: " + err);
       return;
     }
+    const uint64_t calib_bytes = g_last_snapshot_bytes;
     Session ss(&st);
     if (!ss.init(&err)) {
       check(false, "request plans: state rate window: session: " + err);
@@ -2350,8 +2382,8 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     lq_state.reused = int(ss.resident_tokens());
     const int at = st.plan_facts(ss.plan()).experts;
     const int target = st.plan_estimate(lq_state, ss.plan()).experts;
-    auto do_moves = [&](int n, int snap_ms) {
-      g_snapshot_sleep_ms = snap_ms;
+    auto do_moves = [&](int n, double snap_ms) {
+      g_snapshot_ms = snap_ms;
       for (int k = 0; k < n; ++k) {
         Engine::PlanEstimate t = st.plan_estimate(lq_state, ss.plan());
         t.experts = st.plan_facts(ss.plan()).experts == at ? target : at;
@@ -2359,25 +2391,46 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
         Engine::PlanChange c;
         st.plan_move(ss, t, short_prompt, "test: state rate move", &c);
       }
-      g_snapshot_sleep_ms = 0;
+      g_snapshot_ms = 0.0;
     };
+    uint64_t state_bytes = 0;
     auto state_part_ms = [&] {
-      if (st.plan_facts(ss.plan()).experts != at) do_moves(1, 0);
+      if (st.plan_facts(ss.plan()).experts != at) do_moves(1, 2.0);
       const Engine::PlanEstimate a = st.plan_estimate(lq_no_state, ss.plan());
       const Engine::PlanEstimate b = st.plan_estimate(lq_state, ss.plan());
       check(a.ok && b.ok && a.experts == b.experts && b.state_bytes > 0,
             "state rate window: state query matches split and prices state bytes");
+      state_bytes = b.state_bytes;
       return b.switch_ms - a.switch_ms;
     };
+    // Initial window: [F0] (calib at 2 ms).
     const double before_state = state_part_ms();
-    do_moves(2, 200);
+    // Window [F0, S, S] (size 3): lower_median index 1 -> S (200 ms).
+    do_moves(2, 200.0);
+    const uint64_t move_bytes = g_last_snapshot_bytes;
     const double slowed_state = state_part_ms();
-    do_moves(4, 0);
+    // Window [F0, S, S, N, N, N, N] (size 7): lower_median index 3 -> N (2 ms).
+    do_moves(4, 2.0);
     const double recovered_state = state_part_ms();
-    check(target != at && slowed_state > std::max(50.0, 5.0 * before_state) && recovered_state < slowed_state / 4.0,
-          "state_bytes_per_ms rolling window: before " + std::to_string(int(before_state)) + " ms, after 2 slow moves " +
-              std::to_string(int(slowed_state)) + " ms, recovered after 4 normal moves to " +
-              std::to_string(int(recovered_state)) + " ms");
+    // Window [S, S, N, N, N, N, S, S] (size 8, F0 evicted): lower_median index 3 -> S (200 ms).
+    do_moves(2, 200.0);
+    const double re_slowed_state = state_part_ms();
+    // Window [N, N, N, N, S, S, N, N] (size 8, oldest 2 slow evicted): lower_median index 3 -> N (2 ms).
+    do_moves(2, 2.0);
+    const double evicted_state = state_part_ms();
+    const double expected_before = calib_bytes ? 2.0 * double(state_bytes) / double(calib_bytes) : 0.0;
+    const double expected_slow = move_bytes ? 200.0 * double(state_bytes) / double(move_bytes) : 0.0;
+    const double expected_normal = move_bytes ? 2.0 * double(state_bytes) / double(move_bytes) : 0.0;
+    auto near = [](double got, double want) { return std::abs(got - want) <= 1e-6 * std::max(1.0, want); };
+    check(target != at && calib_bytes > 0 && move_bytes > 0 && near(before_state, expected_before) &&
+              near(slowed_state, expected_slow) && near(recovered_state, expected_normal) &&
+              near(re_slowed_state, expected_slow) && near(evicted_state, expected_normal),
+          "state_bytes_per_ms rolling window: before " + std::to_string(int(before_state)) + " ms (want " +
+              std::to_string(int(expected_before)) + "), after 2 slow moves " + std::to_string(int(slowed_state)) +
+              " ms (want " + std::to_string(int(expected_slow)) + "), recovered after 4 normal moves to " +
+              std::to_string(int(recovered_state)) + " ms (want " + std::to_string(int(expected_normal)) +
+              "), re-slowed " + std::to_string(int(re_slowed_state)) + " ms, evicted " +
+              std::to_string(int(evicted_state)) + " ms");
   }
   {  // The seed's way back refused for a moment (the driver's remap): the same count again, the load's split recorded
      // where the pages are.  Refused every time: plans off, the weights' lease following what the device holds (one
@@ -2597,7 +2650,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     Engine::PlanEstimate est_slow, est_fast;
     {
       setup();
-      g_residency_sleep_ms = 80;
+      g_residency_ms = 80.0;
       g_link_rate_bytes_per_ms = 16e6;
       Engine es;
       check(es.load(model, options(""), &err), "link_rate Policy A slow: load: " + err);
@@ -2607,7 +2660,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     }
     {
       setup();
-      g_residency_sleep_ms = 80;
+      g_residency_ms = 80.0;
       g_link_rate_bytes_per_ms = 512e6;
       Engine ef;
       check(ef.load(model, options(""), &err), "link_rate Policy A fast: load: " + err);
@@ -2615,7 +2668,7 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
       check(sf.init(&err), "link_rate Policy A fast: session: " + err);
       est_fast = ef.plan_estimate(lq, sf.plan());
     }
-    check(est_slow.switch_pays && !est_fast.switch_pays,
+    check(est_slow.switch_pays && !est_fast.switch_pays && std::abs(est_slow.switch_ms - est_fast.switch_ms) < 1e-6,
           "link_rate Policy A: switch pays on 16 GB/s (" + std::to_string(int(est_slow.request_ms)) +
               " ms, switch " + std::to_string(int(est_slow.switch_ms)) + " ms) and stops paying on 512 GB/s (" +
               std::to_string(int(est_fast.request_ms)) + " ms, switch " + std::to_string(int(est_fast.switch_ms)) +

@@ -22,6 +22,7 @@
 #include <fstream>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -442,7 +443,14 @@ std::string getenv_str(const char* name, const std::string& fallback) {
 
 bool env_exists(const char* name) { return std::getenv(name) != nullptr; }
 
+namespace {
+std::atomic<NowMsFn> g_now_ms_override{nullptr};
+}  // namespace
+
+NowMsFn set_now_ms_for_test(NowMsFn fn) { return g_now_ms_override.exchange(fn, std::memory_order_acq_rel); }
+
 double now_ms() {
+  if (const NowMsFn fn = g_now_ms_override.load(std::memory_order_acquire)) return fn();
   using namespace std::chrono;
   return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }

@@ -171,6 +171,18 @@ std::string executable_dir();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);
 double now_ms();
+// Test hook: overrides now_ms() so timing-sensitive unit tests do not depend on wall-clock scheduling jitter.
+// Returns the previous override; pass nullptr to restore the real monotonic clock.
+using NowMsFn = double (*)();
+NowMsFn set_now_ms_for_test(NowMsFn fn);
+
+struct ScopedNowMsForTest {
+  NowMsFn prev;
+  explicit ScopedNowMsForTest(NowMsFn fn) : prev(set_now_ms_for_test(fn)) {}
+  ~ScopedNowMsForTest() { set_now_ms_for_test(prev); }
+  ScopedNowMsForTest(const ScopedNowMsForTest&) = delete;
+  ScopedNowMsForTest& operator=(const ScopedNowMsForTest&) = delete;
+};
 double unix_seconds();  // wall clock
 
 // This process: CPU time used (user + system) and resident memory.
