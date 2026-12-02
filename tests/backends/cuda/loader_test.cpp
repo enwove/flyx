@@ -2274,6 +2274,7 @@ void expert_estimates() {
       options.packed_blocks = c.packed;
       options.gpu_experts = hot;
       options.expert_path_cache = "0";
+      resolve_nvfp4_decode(d, &options);
       resolve_expert_path(d, &options);  // as the load does (expert_path=auto: NVFP4 experts on this machine's path)
       flyx_bmodel m(options);
       m.packing = true;
@@ -3257,7 +3258,8 @@ void resolve_expert_path_guards() {
 
 void separate_gate_up_cpu_offload() {
   // Verify separate_gate_up (Qwen4Exp) planning, host-memory accounting, estimate_load, bind(), and
-  // expert_path=auto host-room guard on the CPU cold-expert path for both NVFP4 and GGML block types.
+  // expert_path=auto host-room guard on the CPU cold-expert path for both NVFP4 (with and without
+  // expert_cpu_planes) and GGML block types.
   constexpr int H = 256, I = 128, E = 8, V = 32;
   const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
   const std::vector<float> norm_w(H, 1.f);
@@ -3327,47 +3329,64 @@ void separate_gate_up_cpu_offload() {
   d_stacked.n_weights = 6;
   d_stacked.blocks = blocks_stacked;
 
-  BackendOptions cpu_opt{};
   std::string err;
-  require(parse_options("head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0", &cpu_opt, &err),
-          err.c_str());
-  cpu_opt.gpu_experts = 4;
-  cpu_opt.keep_expert_archive = true;
-  resolve_nvfp4_decode(d, &cpu_opt);
-  require(nvfp4_expert_offload(d, cpu_opt.gpu_experts), "nvfp4_expert_offload recognizes separate_gate_up NVFP4 model");
+  flyx_load_estimate est_copy{}, est_planes{};
+  for (int planes : {0, 1}) {
+    const std::string opt_str = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0,"
+                                "expert_cpu_planes=" +
+                                std::to_string(planes);
+    BackendOptions cpu_opt{};
+    require(parse_options(opt_str.c_str(), &cpu_opt, &err), err.c_str());
+    cpu_opt.gpu_experts = 4;
+    cpu_opt.keep_expert_archive = true;
+    resolve_nvfp4_decode(d, &cpu_opt);
+    require(nvfp4_expert_offload(d, cpu_opt.gpu_experts),
+            "nvfp4_expert_offload recognizes separate_gate_up NVFP4 model");
 
-  const OffloadPlan sep_plan = plan_offload(d, cpu_opt);
-  const OffloadPlan stk_plan = plan_offload(d_stacked, cpu_opt);
-  require(!sep_plan.direct && sep_plan.cold.pairs > 0, "separate_gate_up CPU plan offloads cold experts");
-  require(sep_plan.hot[3] == 4 && sep_plan.hot[4] == 4 && sep_plan.hot[5] == 4,
-          "separate_gate_up CPU plan respects gpu_experts=4");
-  require(sep_plan.pinned_bytes >= stk_plan.pinned_bytes && sep_plan.pageable_bytes >= stk_plan.pageable_bytes,
-          "separate_gate_up CPU host-memory estimate accounts for all three projections");
-  require(sep_plan.cold.layer_bytes[0] == 0 && sep_plan.cold.layer_bytes[1] == 0,
-          "separate_gate_up CPU plan skips incompatible 2-projection layer_bytes");
+    const OffloadPlan sep_plan = plan_offload(d, cpu_opt);
+    const OffloadPlan stk_plan = plan_offload(d_stacked, cpu_opt);
+    require(!sep_plan.direct && sep_plan.cold.pairs > 0, "separate_gate_up CPU plan offloads cold experts");
+    require(sep_plan.hot[3] == 4 && sep_plan.hot[4] == 4 && sep_plan.hot[5] == 4,
+            "separate_gate_up CPU plan respects gpu_experts=4");
+    require(sep_plan.pinned_bytes >= stk_plan.pinned_bytes && sep_plan.pageable_bytes >= stk_plan.pageable_bytes,
+            "separate_gate_up CPU host-memory estimate accounts for all three projections");
+    require(sep_plan.cold.layer_bytes[0] == 0 && sep_plan.cold.layer_bytes[1] == 0,
+            "separate_gate_up CPU plan skips incompatible 2-projection layer_bytes");
 
-  // estimate_load matches bind() device, pinned, and pageable bytes for separate_gate_up CPU offload.
-  flyx_open_options opts{};
-  opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0";
-  opts.gpu_experts_plus_one = flyx_encode_cap(4);
-  flyx_load_estimate est{};
-  require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
-  require(est.experts_per_layer == E && est.cpu_experts == 0,
-          "NVFP4 separate_gate_up under q8x reports cpu_experts == 0 (GPU-identical)");
-  {
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(4);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
+    require(est.experts_per_layer == E && est.cpu_experts == 0,
+            "NVFP4 separate_gate_up under q8x reports cpu_experts == 0 (GPU-identical)");
+    if (planes == 0)
+      est_copy = est;
+    else
+      est_planes = est;
+
     flyx_bmodel m(cpu_opt);
     bind(&m, d);
     const auto& f = std::get<MoeBlock>(m.blocks[1]);
     require(f.separate_gate_up && !f.mapped && f.cold_gu && f.cold_up && f.cold_down,
             "bind() populates cold_gu, cold_up, and cold_down for separate_gate_up CPU path");
+    for (const auto& mat : {f.cold_gu, f.cold_up, f.cold_down}) {
+      require(mat->uses_planes == (planes != 0) && mat->data.empty() == (planes != 0),
+              "separate_gate_up cold matrices honor expert_cpu_planes");
+    }
     require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
                 m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
-            ("separate_gate_up CPU estimate matches bind() bytes (dev=" + std::to_string(m.bytes) + "/" +
-             std::to_string(est.weights_bytes) + " pin=" + std::to_string(m.pinned_bytes) + "/" +
-             std::to_string(est.offload_pinned_bytes) + " page=" + std::to_string(m.host_bytes - m.pinned_bytes) +
-             "/" + std::to_string(est.offload_pageable_bytes) + ")")
+            ("separate_gate_up CPU estimate matches bind() bytes (planes=" + std::to_string(planes) +
+             " dev=" + std::to_string(m.bytes) + "/" + std::to_string(est.weights_bytes) +
+             " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est.offload_pinned_bytes) +
+             " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
+             std::to_string(est.offload_pageable_bytes) + ")")
                 .c_str());
   }
+  const size_t dropped_3 = size_t(E - 4) * ((tv_gate.nbytes + tv_up.nbytes + tv_down.nbytes) / size_t(E));
+  require(est_copy.offload_pageable_bytes - est_planes.offload_pageable_bytes == dropped_3 &&
+              est_copy.offload_pinned_bytes == est_planes.offload_pinned_bytes,
+          "expert_cpu_planes=1 drops exact 3-projection pageable copy for separate_gate_up");
 
   // With a tight host_room, resolve_expert_path rejects the CPU path for separate_gate_up.
   if (expert_pages_supported()) {
@@ -3393,12 +3412,15 @@ void separate_gate_up_cpu_offload() {
   weights_mix[3].activations = weights_mix[4].activations = weights_mix[5].activations = FLYX_ACT_Q8;
   flyx_model_desc d_mix = d;
   d_mix.weights = weights_mix;
+  flyx_open_options opts_mix{};
+  opts_mix.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_direct=0";
+  opts_mix.gpu_experts_plus_one = flyx_encode_cap(4);
   flyx_load_estimate est_mix{};
-  require(estimate_load(&d_mix, &opts, 0, 0, &est_mix) == 0, "estimate_load mixed separate_gate_up CPU path");
+  require(estimate_load(&d_mix, &opts_mix, 0, 0, &est_mix) == 0, "estimate_load mixed separate_gate_up CPU path");
   require(est_mix.cpu_experts == 4, "mixed GGML separate_gate_up CPU path reports cpu_experts == 4");
   {
     BackendOptions mix_opt{};
-    require(parse_options(opts.options, &mix_opt, &err), err.c_str());
+    require(parse_options(opts_mix.options, &mix_opt, &err), err.c_str());
     mix_opt.gpu_experts = 4;
     mix_opt.keep_expert_archive = true;
     resolve_nvfp4_decode(d_mix, &mix_opt);
@@ -3472,49 +3494,64 @@ void separate_gate_up_cold_visit() {
     flyx_tensor_view tv_dn{"dn", dtype, 3, {E, H, I}, dn_raw.data(), dn_raw.size()};
     flyx_weight w_gate{&tv_gate}, w_up{&tv_up}, w_stk{&tv_stk}, w_dn{&tv_dn};
     if (dtype == FLYX_DT_GGML_Q8_0) w_gate.activations = w_up.activations = w_stk.activations = w_dn.activations = FLYX_ACT_Q8;
+    const auto lay_g = expert_layout(w_gate, true), lay_u = expert_layout(w_up, true);
+    const auto lay_s = expert_layout(w_stk, true), lay_d = expert_layout(w_dn, true);
     for (bool gpu_order : {false, true}) {
       const bool exact = gpu_order;
       const float beta = gpu_order ? 0.f : 6.f, lbeta = gpu_order ? 0.f : 8.f;
       std::vector<float> ref_visit;
-      for (int simd : {0, 256, 512}) {
-        ColdMatrix cm_gate(w_gate, 2, expert_layout(w_gate, true)), cm_up(w_up, 2, expert_layout(w_up, true)),
-            cm_stk(w_stk, 2, expert_layout(w_stk, true)), cm_dn(w_dn, 2, expert_layout(w_dn, true));
-        cm_gate.resolve(simd, true, true, gpu_order, exact);
-        cm_up.resolve(simd, true, true, gpu_order, exact);
-        cm_stk.resolve(simd, true, true, gpu_order, exact);
-        cm_dn.resolve(simd, true, true, gpu_order, exact);
+      for (bool planes : {false, true}) {
+        if (planes && !gpu_order) continue;
+        for (int simd : {0, 256, 512}) {
+          ColdMatrix cm_gate(w_gate, 2, lay_g, !planes), cm_up(w_up, 2, lay_u, !planes),
+              cm_stk(w_stk, 2, lay_s, !planes), cm_dn(w_dn, 2, lay_d, !planes);
+          cm_gate.resolve(simd, true, true, gpu_order, exact, planes);
+          cm_up.resolve(simd, true, true, gpu_order, exact, planes);
+          cm_stk.resolve(simd, true, true, gpu_order, exact, planes);
+          cm_dn.resolve(simd, true, true, gpu_order, exact, planes);
+          if (planes) {
+            cm_gate.pack_banks(w_gate, lay_g, E, nullptr, E);
+            cm_up.pack_banks(w_up, lay_u, E, nullptr, E);
+            cm_stk.pack_banks(w_stk, lay_s, E, nullptr, E);
+            cm_dn.pack_banks(w_dn, lay_d, E, nullptr, E);
+            require(cm_gate.uses_planes && cm_up.uses_planes && cm_dn.uses_planes && cm_gate.data.empty() &&
+                        cm_up.data.empty() && cm_dn.data.empty(),
+                    "separate cold_visit plane mode uses bank planes without ColdMatrix::data");
+          }
 
-        std::vector<float> x_in = x_raw;
-        std::vector<ColdQ8> q_in(size_t(n_rows) * (H / 32));
-        for (int r = 0; r < n_rows; ++r) {
-          cm_gate.prepare(x_in.data() + size_t(r) * H, false);
-          cm_gate.quantize(x_in.data() + size_t(r) * H, q_in.data() + size_t(r) * (H / 32));
+          std::vector<float> x_in = x_raw;
+          std::vector<ColdQ8> q_in(size_t(n_rows) * (H / 32));
+          for (int r = 0; r < n_rows; ++r) {
+            cm_gate.prepare(x_in.data() + size_t(r) * H, false);
+            cm_gate.quantize(x_in.data() + size_t(r) * H, q_in.data() + size_t(r) * (H / 32));
+          }
+          std::vector<float> act_stk(size_t(pairs) * I, -1.f), act_sep(size_t(pairs) * I, -2.f);
+          cm_stk.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_stk.data());
+          cm_gate.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_sep.data(), &cm_up);
+          const std::string tag = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") +
+                                  (gpu_order ? " gpu" : " ggml") + (planes ? " planes" : " copy") +
+                                  " simd=" + std::to_string(simd);
+          require(act_stk == act_sep, ("separate ColdMatrix::project == stacked: " + tag).c_str());
+
+          std::vector<float> act_v_stk(size_t(pairs) * I, 0.f), out_v_stk(size_t(pairs) * H, 0.f);
+          std::vector<float> act_v_sep(size_t(pairs) * I, 0.f), out_v_sep(size_t(pairs) * H, 0.f);
+          std::vector<ColdQ8> q_dn_stk(size_t(pairs) * (I / 32)), q_dn_sep(size_t(pairs) * (I / 32));
+          auto prep_stk = [&](int slot) {
+            cm_dn.prepare(act_v_stk.data() + size_t(slot) * I, false);
+            cm_dn.quantize(act_v_stk.data() + size_t(slot) * I, q_dn_stk.data() + size_t(slot) * (I / 32));
+          };
+          auto prep_sep = [&](int slot) {
+            cm_dn.prepare(act_v_sep.data() + size_t(slot) * I, false);
+            cm_dn.quantize(act_v_sep.data() + size_t(slot) * I, q_dn_sep.data() + size_t(slot) * (I / 32));
+          };
+          cold_visit(cpool, {&cm_stk, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_stk.data(),
+                             q_dn_stk.data(), out_v_stk.data(), prep_stk});
+          cold_visit(cpool, {&cm_gate, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_sep.data(),
+                             q_dn_sep.data(), out_v_sep.data(), prep_sep, &cm_up});
+          require(out_v_stk == out_v_sep, ("separate cold_visit == stacked cold_visit: " + tag).c_str());
+          if (ref_visit.empty()) ref_visit = out_v_sep;
+          require(out_v_sep == ref_visit, ("separate cold_visit ISA/planes-invariant: " + tag).c_str());
         }
-        std::vector<float> act_stk(size_t(pairs) * I, -1.f), act_sep(size_t(pairs) * I, -2.f);
-        cm_stk.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_stk.data());
-        cm_gate.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_sep.data(), &cm_up);
-        const std::string tag = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") +
-                                (gpu_order ? " gpu" : " ggml") + " simd=" + std::to_string(simd);
-        require(act_stk == act_sep, ("separate ColdMatrix::project == stacked: " + tag).c_str());
-
-        std::vector<float> act_v_stk(size_t(pairs) * I, 0.f), out_v_stk(size_t(pairs) * H, 0.f);
-        std::vector<float> act_v_sep(size_t(pairs) * I, 0.f), out_v_sep(size_t(pairs) * H, 0.f);
-        std::vector<ColdQ8> q_dn_stk(size_t(pairs) * (I / 32)), q_dn_sep(size_t(pairs) * (I / 32));
-        auto prep_stk = [&](int slot) {
-          cm_dn.prepare(act_v_stk.data() + size_t(slot) * I, false);
-          cm_dn.quantize(act_v_stk.data() + size_t(slot) * I, q_dn_stk.data() + size_t(slot) * (I / 32));
-        };
-        auto prep_sep = [&](int slot) {
-          cm_dn.prepare(act_v_sep.data() + size_t(slot) * I, false);
-          cm_dn.quantize(act_v_sep.data() + size_t(slot) * I, q_dn_sep.data() + size_t(slot) * (I / 32));
-        };
-        cold_visit(cpool, {&cm_stk, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_stk.data(),
-                           q_dn_stk.data(), out_v_stk.data(), prep_stk});
-        cold_visit(cpool, {&cm_gate, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_sep.data(),
-                           q_dn_sep.data(), out_v_sep.data(), prep_sep, &cm_up});
-        require(out_v_stk == out_v_sep, ("separate cold_visit == stacked cold_visit: " + tag).c_str());
-        if (ref_visit.empty()) ref_visit = out_v_sep;
-        require(out_v_sep == ref_visit, ("separate cold_visit ISA-invariant: " + tag).c_str());
       }
     }
   }
@@ -3549,23 +3586,24 @@ void separate_gate_up_cold_visit() {
     std::vector<float> act_ref(size_t(pairs) * I, 0.f), out_ref(size_t(pairs) * H, 0.f);
     std::vector<ColdQ8> q_dn_ref(size_t(pairs) * (I / 32));
     for (int g = 0; g < groups.count; ++g) {
-      const int off = groups.offsets[g], cnt = groups.offsets[g + 1] - off, expert = groups.ids[groups.slots[off]];
+      const int off = groups.offsets[g], cnt = groups.offsets[g + 1] - off;
+      const int cold_idx = groups.ids[groups.slots[off]] - cm_g.first;
       std::vector<float> g_out(size_t(cnt) * I), u_out(size_t(cnt) * I);
-      cm_g.project_tile(expert, 0, I, groups.slots + off, cnt, top_k, x_g.data(), q_g.data(), g_out.data(), I);
-      cm_u.project_tile(expert, 0, I, groups.slots + off, cnt, top_k, x_u.data(),
+      cm_g.project_tile(cold_idx, 0, I, groups.slots + off, cnt, top_k, x_g.data(), q_g.data(), g_out.data(), I);
+      cm_u.project_tile(cold_idx, 0, I, groups.slots + off, cnt, top_k, x_u.data(),
                         cm_u.uses_quant() ? q_u.data() : nullptr, u_out.data(), I);
       for (int r = 0; r < cnt; ++r) {
         const int slot = groups.slots[off + r];
         float* dst = act_ref.data() + size_t(slot) * I;
         for (int c = 0; c < I; ++c) {
           const float gv = g_out[size_t(r) * I + c], uv = u_out[size_t(r) * I + c];
-          dst[c] = (gv / (1.f + std::exp(-gv))) * uv;
+          dst[c] = float((double(gv) / (1.0 + std::exp(-double(gv)))) * uv);
         }
         cm_d.prepare(dst, false);
         cm_d.quantize(dst, q_dn_ref.data() + size_t(slot) * (I / 32));
       }
       std::vector<float> d_out(size_t(cnt) * H);
-      cm_d.project_tile(expert, 0, H, groups.slots + off, cnt, 1, act_ref.data(), q_dn_ref.data(), d_out.data(), H);
+      cm_d.project_tile(cold_idx, 0, H, groups.slots + off, cnt, 1, act_ref.data(), q_dn_ref.data(), d_out.data(), H);
       for (int r = 0; r < cnt; ++r)
         std::memcpy(out_ref.data() + size_t(groups.slots[off + r]) * H, d_out.data() + size_t(r) * H,
                     size_t(H) * sizeof(float));
@@ -3583,6 +3621,141 @@ void separate_gate_up_cold_visit() {
             (std::string("mixed separate cold_visit (Q8_0 + ") +
              (up_dtype == FLYX_DT_GGML_Q4_0 ? "Q4_0" : "IQ3_XXS") + ")")
                 .c_str());
+  }
+}
+
+void cold_planes_drop_copy() {
+  constexpr int layers = 3, e = 2, k = 256;
+  struct Case {
+    int dtype;
+    size_t file_row;
+    bool scale;
+  };
+  for (const auto& c : {Case{FLYX_DT_GGML_NVFP4, 144, true}, Case{FLYX_DT_GGML_Q8_0, 272, false}}) {
+    std::vector<uint8_t> data(e * 2 * k * c.file_row);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
+    float scales[e] = {1.f, 2.f};
+    flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
+    std::vector<flyx_tensor_view> views;
+    views.reserve(layers * 3);
+    for (int l = 0; l < layers; ++l) {
+      views.push_back({"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()});
+      views.push_back({"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2});
+      views.push_back({"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2});
+    }
+    std::vector<flyx_weight> weights;
+    weights.reserve(views.size());
+    for (int l = 0; l < layers; ++l) {
+      flyx_weight gu{&views[3 * l], nullptr, c.scale ? &s : nullptr};
+      flyx_weight dn{&views[3 * l + 1], nullptr, c.scale ? &s : nullptr};
+      if (c.dtype == FLYX_DT_GGML_Q8_0) gu.activations = dn.activations = FLYX_ACT_Q8;
+      weights.push_back(gu);
+      weights.push_back(dn);
+      weights.push_back({&views[3 * l + 2]});
+    }
+    std::vector<flyx_block> blocks(layers);
+    for (int l = 0; l < layers; ++l) {
+      auto& b = blocks[l];
+      b.kind = FLYX_BLOCK_MOE;
+      b.moe.hidden = b.moe.inter = k;
+      b.moe.n_experts = e;
+      b.moe.top_k = 2;
+      b.moe.gate_up = 3 * l;
+      b.moe.down = 3 * l + 1;
+      b.moe.router = 3 * l + 2;
+      b.moe.router_bias = -1;
+    }
+    flyx_model_desc d{};
+    d.weights = weights.data();
+    d.n_weights = int(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int(blocks.size());
+
+    auto run = [&](const char* opt_str, bool want_planes, bool want_pinned, bool force_bounce = false)
+        -> flyx_load_estimate {
+      flyx_open_options opts{};
+      opts.options = opt_str;
+      opts.gpu_experts_plus_one = flyx_encode_cap(1);
+      flyx_load_estimate est{};
+      require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load for cold_planes_drop_copy");
+      BackendOptions options;
+      std::string err;
+      require(resolve_options(opt_str, &options, &err), err.c_str());
+      options.gpu_experts = 1;
+      options.keep_expert_archive = options.expert_prefill_min != 0;
+      resolve_nvfp4_decode(d, &options);
+      resolve_expert_path(d, &options);
+      flyx_bmodel m(options);
+      m.packing = true;
+      auto plan = plan_offload(d, m.opt);
+      require(!plan.direct, "CPU path must not be direct");
+      if (force_bounce) {
+        plan.fit_pinned(plan.pinned_bytes - 1);
+        require(plan.cold.bounce, "tight pinned budget switches cold archive to bounce");
+      }
+      WeightLoader loader(&m, d);
+      for (int l = 0; l < layers; ++l) {
+        MoeBlock f{};
+        f.hidden = f.inter = k;
+        f.n_experts = e;
+        f.top_k = 2;
+        f.gate_up = loader.expert_mat(3 * l, plan.hot[3 * l], plan.direct, f.cold_gu, !plan.cold.bounce);
+        f.down = loader.expert_mat(3 * l + 1, plan.hot[3 * l + 1], plan.direct, f.cold_down, !plan.cold.bounce);
+        loader.lin(3 * l + 2);
+        m.blocks.emplace_back(f);
+      }
+      loader.finish();
+      m.packing = false;
+      if (plan.cold.pairs) {
+        m.offload = std::make_unique<OffloadRuntime>();
+        m.offload->init_experts(&m, plan);
+      }
+      if (!force_bounce) {
+        require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
+                    m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+                "plane-reading CPU path host/pinned estimates match loaded bytes");
+      } else {
+        require(m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
+                "plane-reading CPU path bounce host/pinned bytes match plan");
+      }
+      const auto& f0 = std::get<MoeBlock>(m.blocks.front());
+      for (const auto& mat : {f0.cold_gu, f0.cold_down}) {
+        require(mat->uses_planes == want_planes, "uses_planes matches expected mode");
+        require(mat->data.empty() == want_planes && mat->scales.empty() == (want_planes || !c.scale),
+                "ColdMatrix::data and scales dropped iff uses_planes");
+        if (want_planes) {
+          require(mat->uses_quant() && mat->plane_quant_dot && mat->plane_shared_kernel && !mat->quant_dot,
+                  "plane-reading ColdMatrix resolves plane kernels");
+          require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
+                  "plane-reading ColdMatrix respects pinned vs bounce archive");
+          const std::vector<uint8_t> packed(mat->archive_data(), mat->archive_data() + mat->archive_bytes());
+          mat->exchange(0, 1, e, nullptr);
+          mat->exchange(0, 1, e, nullptr);
+          const std::vector<uint8_t> after(mat->archive_data(), mat->archive_data() + mat->archive_bytes());
+          require(packed == after && mat->data.empty(),
+                  "exchange round-trips bank planes without ColdMatrix::data");
+        }
+      }
+      return est;
+    };
+
+    const auto with_copy =
+        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=0,expert_path_cache=0", false, true);
+    const auto with_planes =
+        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, true);
+    const size_t dropped = size_t(layers) * ((views[0].nbytes + views[1].nbytes) / e + (c.scale ? 2 * sizeof(float) : 0));
+    require(with_copy.offload_pageable_bytes - with_planes.offload_pageable_bytes == dropped &&
+                with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
+            "expert_cpu_planes=1 drops exact ColdMatrix::data + scales from pageable estimate");
+    const uint64_t copy_host = with_copy.offload_pinned_bytes + with_copy.offload_pageable_bytes;
+    const uint64_t planes_host = with_planes.offload_pinned_bytes + with_planes.offload_pageable_bytes;
+    const uint64_t tight_room = uint64_t(double(planes_host) / kCpuPathHostShare) + 1024;
+    require(cpu_path_fits_host(planes_host, tight_room) && !cpu_path_fits_host(copy_host, tight_room),
+            "expert_path=auto host guard counts only remaining bytes under expert_cpu_planes=1");
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true, false, true);
+    run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", false, true);
+    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false,
+        false);
   }
 }
 }  // namespace
@@ -3629,6 +3802,7 @@ int main(int argc, char** argv) {
     expert_estimates();
     cold_archive_bounce();
     router_f32_estimates();
+    cold_planes_drop_copy();
     ple_beside_offload();
     layer_estimates();
     staging_rollover();

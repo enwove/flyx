@@ -1005,12 +1005,14 @@ void test_mapped_separate(const std::string& dir, bool fused) {
              ",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100",
              ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100",
              ",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0",
-             ",gpu_experts=0,expert_direct=0,expert_simd=512",
-             ",gpu_experts=0,expert_direct=0,expert_simd=256",
-             ",gpu_experts=16,expert_direct=0,expert_simd=512",
-             ",gpu_experts=32,expert_direct=0,expert_simd=512",
-             ",gpu_experts=32,expert_direct=0,expert_simd=256",
-             ",gpu_experts=16,expert_direct=0,expert_cpu_driver=0"}) {
+             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
+             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
+             ",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
+             ",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
+             ",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0"}) {
       Engine e;
       load_nv(e, opt);
       const auto est = est_nv(e, opt);

@@ -1077,15 +1077,17 @@ int main() {
     // layouts.
     for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
       const bool nv = dtype == FLYX_DT_GGML_NVFP4;
-      for (int cols : nv ? std::vector<int>{64, 256, 1152, 1408, 2304, 4352} : std::vector<int>{32, 256, 1152, 1408, 2304}) {
+      for (int cols : nv ? std::vector<int>{64, 192, 256, 384, 1152, 1408, 2304, 4352}
+                         : std::vector<int>{32, 96, 160, 256, 384, 1152, 1408, 2304}) {
         const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
         constexpr int kRows = 11, kInputs = 12;
         std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
         for (auto& b : data) b = uint8_t(rng());
         for (size_t i = 0; i < data.size(); i += bytes) {
           if (nv) {
-            // Scales as the CPU path holds them (ColdMatrix: bit 7 cleared, 0x7F zero): e4m3 normals and subnormals.
-            for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 3 ? 40 + rng() % 40 : rng() % 0x7F);
+            // Scales as the CPU path holds them (ColdMatrix: bit 7 cleared, 0x7F zero): e4m3 normals, subnormals and 0.
+            for (int g = 0; g < 4; ++g)
+              data[i + g] = uint8_t(rng() % 11 == 0 ? (rng() % 8) : rng() % 3 ? 40 + rng() % 40 : rng() % 0x7F);
           } else {
             data[i] = uint8_t(rng());
             data[i + 1] = uint8_t(36 | ((i / bytes) % 2) << 7);
@@ -1120,6 +1122,7 @@ int main() {
             bounded = bounded && std::fabs(double(got) - exact) <= bound;
           }
         test::check(bounded, "GPU-order cold dot vs float64 of its 8-bit inputs: " + name);
+        const int slots[kInputs * 2] = {22, 3, 14, 0, 9, 17, 6, 20, 1, 12, 19, 4, 7, 15, 10, 23, 2, 8, 11, 5, 21, 13, 16, 18};
         for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
           cuda::ExpertKernel shared = nullptr;
           const cuda::QuantDot dot = cuda::cold_gpu_q8_kernel(dtype, cols, isas[std::min(kind, 2)], &shared, kind == 3);
@@ -1134,7 +1137,6 @@ int main() {
               const cuda::ColdQ8* input = q.data() + size_t(r) * units;
               same = same && dot(weights, input, cols) == cuda::cold_gpu_q8_dot_scalar(dtype, weights, input, cols);
             }
-          const int slots[kInputs * 2] = {22, 3, 14, 0, 9, 17, 6, 20, 1, 12, 19, 4, 7, 15, 10, 23, 2, 8, 11, 5, 21, 13, 16, 18};
           for (int n = 1; n <= kInputs; ++n) {
             cuda::ActRows rows{slots, n, 2, cols, dtype, nullptr, q.data(), 0.375f, nullptr, dot};
             std::vector<float> out(size_t(n) * kRows, -1.f);
@@ -1148,25 +1150,71 @@ int main() {
           test::check(same, "GPU-order cold dot: the scalar form's bits (kernel " + std::to_string(kind) + ") " + name);
           test::check(tiled, "GPU-order cold dot tiles keep each row's bits (kernel " + std::to_string(kind) + ") " + name);
         }
-        if (cols % 256) continue;  // cpu_gate_up takes whole 256-value spans
         // The planes the GPU reads (the loader's packing): NVFP4 codes two a byte in value order and the scale bytes;
         // Q8_0 the signed bytes and each block's binary16 scale.
-        std::vector<uint8_t> payload(size_t(kRows) * cols * (nv ? 1 : 2) / 2), scales(size_t(kRows) * (nv ? cols / 16 : cols / 16));
+        const size_t p_stride = nv ? size_t(cols) / 2 : size_t(cols), s_stride = size_t(cols) / 16;
+        std::vector<uint8_t> payload(size_t(kRows) * p_stride), scales(size_t(kRows) * s_stride);
         for (int w = 0; w < kRows; ++w)
           for (int b = 0; b < blocks; ++b) {
             const uint8_t* in = data.data() + (size_t(w) * blocks + b) * bytes;
             if (nv) {
               for (int g = 0; g < 4; ++g) {
-                scales[size_t(w) * (cols / 16) + 4 * b + g] = in[g];
+                scales[size_t(w) * s_stride + 4 * b + g] = in[g];
                 auto code = [&](int l) { return l < 8 ? in[4 + 8 * g + l] & 15 : in[4 + 8 * g + l - 8] >> 4; };
                 for (int i = 0; i < 8; ++i)
-                  payload[size_t(w) * (cols / 2) + 32 * b + 8 * g + i] = uint8_t(code(2 * i) | code(2 * i + 1) << 4);
+                  payload[size_t(w) * p_stride + 32 * b + 8 * g + i] = uint8_t(code(2 * i) | code(2 * i + 1) << 4);
               }
             } else {
-              std::memcpy(payload.data() + size_t(w) * cols + 32 * b, in + 2, 32);
-              std::memcpy(scales.data() + (size_t(w) * blocks + b) * 2, in, 2);
+              std::memcpy(payload.data() + size_t(w) * p_stride + 32 * b, in + 2, 32);
+              std::memcpy(scales.data() + size_t(w) * s_stride + 2 * b, in, 2);
             }
           }
+        // Plane-reading GPU-order kernels (expert_cpu_planes): scalar, AVX2, AVX-VNNI, AVX-512 BW, AVX-512 VNNI — every
+        // bit identical to cold_gpu_q8_dot_scalar on the file blocks, for direct dots and tiled shared projections.
+        {
+          const std::pair<CpuIsa, bool> variants[] = {{CpuIsa::scalar, false},
+                                                      {CpuIsa::avx2, false},
+                                                      {CpuIsa::avx2, true},
+                                                      {CpuIsa::avx512, false},
+                                                      {CpuIsa::avx512, true}};
+          for (int v = 0; v < 5; ++v) {
+            cuda::PlaneExpertKernel pshared = nullptr;
+            const cuda::PlaneQuantDot pdot =
+                cuda::cold_gpu_q8_plane_kernel(dtype, cols, variants[v].first, &pshared, variants[v].second);
+            if (!pdot || !pshared) {
+              test::check(false, "GPU-order plane dot for every instruction set: " + name);
+              continue;
+            }
+            bool same = true, tiled = true;
+            for (int w = 0; w < kRows; ++w)
+              for (int r = 0; r < kInputs; ++r) {
+                const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
+                const uint8_t* pw = payload.data() + size_t(w) * p_stride;
+                const uint8_t* sw = scales.data() + size_t(w) * s_stride;
+                const cuda::ColdQ8* input = q.data() + size_t(r) * units;
+                const float ref = cuda::cold_gpu_q8_dot_scalar(dtype, weights, input, cols);
+                same = same && pdot(pw, sw, input, cols) == ref &&
+                       cuda::cold_gpu_q8_plane_dot_scalar(dtype, pw, sw, input, cols) == ref;
+              }
+            for (int end_row : {5, kRows}) {  // exercises both n==1 R1 (<8 rows) and n==1 prep (>=8 rows)
+              for (int n = 1; n <= kInputs; ++n) {
+                cuda::ActRows rows{slots, n, 2, cols, dtype, nullptr, q.data(), 0.375f, nullptr, nullptr};
+                std::vector<float> out(size_t(n) * kRows, -1.f);
+                pshared(payload.data(), p_stride, scales.data(), s_stride, 1, end_row, rows, out.data(), kRows);
+                for (int r = 0; r < n; ++r)
+                  for (int w = 1; w < end_row; ++w)
+                    tiled = tiled && out[size_t(r) * kRows + w - 1] ==
+                                         0.375f * cuda::cold_gpu_q8_dot_scalar(
+                                                      dtype, data.data() + size_t(w) * blocks * bytes,
+                                                      q.data() + size_t(slots[r] / 2) * units, cols);
+              }
+            }
+            test::check(same, "GPU-order plane dot == file-block scalar (variant " + std::to_string(v) + ") " + name);
+            test::check(tiled,
+                        "GPU-order plane dot tiles keep each row's bits (variant " + std::to_string(v) + ") " + name);
+          }
+        }
+        if (cols % 256) continue;  // cpu_gate_up takes whole 256-value spans
         std::vector<int8_t> x8(q.size() * 32);
         std::vector<float> dx(q.size());
         for (size_t g = 0; g < q.size(); ++g) {

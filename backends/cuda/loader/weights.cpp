@@ -784,17 +784,20 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
         m_->offload->mapped_experts().allocate(m_, w, bytes, all, size_t(hot), layer_max_stride));
   };
   if (E < all) {
-    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout);
+    const bool use_planes = cold_uses_planes(weights_[w], layout, m_->opt.expert_cpu_planes,
+                                             m_->opt.keep_expert_archive, m_->opt.expert_cpu_kernels,
+                                             m_->opt.expert_cpu_gpu_order);
+    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, !use_planes);
     matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
                     m_->opt.expert_cpu_kernels && m_->opt.expert_cpu_gpu_order,
-                    m_->opt.kernels.moe_situ == kSituExact);
+                    m_->opt.kernels.moe_situ == kSituExact, use_planes);
     if (m_->opt.keep_expert_archive) {
       uint8_t* pinned = nullptr;
       if (pinned_archive) {
         const auto bank = ExpertBankLayout::from(layout, all, all - E, size_t(m_->opt.expert_bank_experts));
         pinned = m_->host_pinned<uint8_t>(bank.archive_bytes(all - E));
       }
-      matrix->pack_banks(layout, all, pinned, size_t(m_->opt.expert_bank_experts));
+      matrix->pack_banks(weights_[w], layout, all, pinned, size_t(m_->opt.expert_bank_experts));
     }
     cold = cold_experts_[w] = std::move(matrix);
     m_->host_bytes += cold->bytes();
