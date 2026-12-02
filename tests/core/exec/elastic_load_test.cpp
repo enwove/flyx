@@ -164,21 +164,30 @@ int g_query_errors = 0;
 int g_shrink_refusals = 0;
 // Deterministic virtual clock for request_plans timing tests: hooks advance g_fake_clock_ms instead of sleeping or
 // measuring wall-clock time, so OS scheduling jitter under parallel CI load cannot perturb rolling-window checks.
-bool g_fake_clock = false;
-double g_fake_clock_ms = 1000.0;
+std::atomic<bool> g_fake_clock{false};
+std::atomic<double> g_fake_clock_ms{1000.0};
 double g_residency_ms = 0.0, g_seq_ms = 0.0, g_snapshot_ms = 0.0;
 uint64_t g_last_snapshot_bytes = 0;
 
-double fake_now_ms() { return g_fake_clock_ms; }
+double fake_now_ms() { return g_fake_clock_ms.load(std::memory_order_acquire); }
+
+void advance_fake_clock(double delta_ms) {
+  double cur = g_fake_clock_ms.load(std::memory_order_acquire);
+  while (!g_fake_clock_ms.compare_exchange_weak(cur, cur + delta_ms, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+  }
+}
 
 struct ScopedFakeClock {
-  os::ScopedNowMsForTest guard;
-  explicit ScopedFakeClock(double start_ms = 1000.0) : guard(&fake_now_ms) {
-    g_fake_clock = true;
-    g_fake_clock_ms = start_ms;
+  os::NowMsFn prev = nullptr;
+  explicit ScopedFakeClock(double start_ms = 1000.0) {
+    g_fake_clock_ms.store(start_ms, std::memory_order_release);
+    g_fake_clock.store(true, std::memory_order_release);
+    prev = os::set_now_ms_for_test(&fake_now_ms);
   }
   ~ScopedFakeClock() {
-    g_fake_clock = false;
+    os::set_now_ms_for_test(prev);
+    g_fake_clock.store(false, std::memory_order_release);
     g_residency_ms = g_seq_ms = g_snapshot_ms = 0.0;
   }
   ScopedFakeClock(const ScopedFakeClock&) = delete;
@@ -608,7 +617,7 @@ uint64_t hook_trim(flyx_bmodel*, uint64_t bytes) {
 }
 
 int hook_seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
-  if (g_fake_clock && g_seq_ms > 0.0) g_fake_clock_ms += g_seq_ms;
+  if (g_fake_clock.load(std::memory_order_acquire) && g_seq_ms > 0.0) advance_fake_clock(g_seq_ms);
   ++g_seq_new_calls;
   if (g_seq_failures > 0) {
     --g_seq_failures;
@@ -665,9 +674,9 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   out->pages = uint32_t(out->bytes >> 21);
   // The call's whole time, as the CUDA backend reports it: when g_fake_clock is active, advance the virtual clock by
   // the configured duration directly (zero wall-clock jitter); otherwise spin 1 ms as a fallback.
-  if (g_fake_clock) {
+  if (g_fake_clock.load(std::memory_order_acquire)) {
     const double ms = (to != now && g_residency_ms > 0.0) ? g_residency_ms : 1.0;
-    g_fake_clock_ms += ms;
+    advance_fake_clock(ms);
     if (g_ws_per_row) g_open_weights = uint64_t(int64_t(g_open_weights) + int64_t(to - now) * int64_t(g_expert_bytes));
     out->ms = ms;
   } else {
@@ -729,15 +738,22 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
   }
   if (g_seq_alloc_on_prefill && g_seq_alloc_live == 0) g_seq_alloc_live = g_seq_alloc_on_prefill;
   g_pass_rows.push_back(n);
+  auto wait_or_advance_ms = [](int ms) {
+    if (ms <= 0) return;
+    if (g_fake_clock.load(std::memory_order_acquire)) {
+      advance_fake_clock(double(ms));
+      return;
+    }
+    // Avoid Windows' 15.6 ms sleep quantum skewing mocked linear compute curves.
+    const double target = os::now_ms() + double(ms);
+    while (os::now_ms() < target) {
+      if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
   if (g_pass_ms_fn) {
     const int ms = g_pass_ms_fn(n, g_pass_call_idx++);
     if (ms >= 0) {
-      if (ms > 0) {
-        const double target = os::now_ms() + double(ms);
-        while (os::now_ms() < target) {
-          if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-      }
+      wait_or_advance_ms(ms);
       if (g_pass_ms_mock) {
         g_mock_read_seq = s;
         return 0;
@@ -746,13 +762,7 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
   }
   for (const auto& [rows, ms] : g_pass_ms) {
     if (rows == n) {
-      if (ms > 0) {
-        // Avoid Windows' 15.6 ms sleep quantum skewing mocked linear compute curves.
-        const double target = os::now_ms() + double(ms);
-        while (os::now_ms() < target) {
-          if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-      }
+      wait_or_advance_ms(ms);
       if (g_pass_ms_mock) {
         g_mock_read_seq = s;
         return 0;
@@ -793,7 +803,7 @@ int hook_snapshot_save(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host
     return -1;
   }
   g_last_snapshot_bytes = bytes;
-  if (g_fake_clock && g_snapshot_ms > 0.0) g_fake_clock_ms += g_snapshot_ms;
+  if (g_fake_clock.load(std::memory_order_acquire) && g_snapshot_ms > 0.0) advance_fake_clock(g_snapshot_ms);
   return g_backend->snapshot_save(s, slot, begin, dst, bytes);
 }
 int hook_snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
