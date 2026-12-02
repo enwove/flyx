@@ -189,6 +189,8 @@ void OffloadRuntime::start_rounds(cudaStream_t stream) {
   if (mapped_) mapped_->start_rounds(stream);
 }
 
+uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
+
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
 
 bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }

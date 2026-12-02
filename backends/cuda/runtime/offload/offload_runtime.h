@@ -60,6 +60,7 @@ class OffloadRuntime {
                      uint64_t* pages) const;
   ExpertAddressSpace& mapped_experts();
   bool maps_experts() const { return bool(mapped_); }
+  uint64_t gather_gen() const;
   bool wraps_node(size_t block) const;
   auto lease_node(int block, bool round, cudaStream_t compute);
   LayerRing& init_layers(size_t blocks, bool bounce);
