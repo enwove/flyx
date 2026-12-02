@@ -1828,16 +1828,31 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
   }
   {
-    EngineOptions mo = opts(small + ",head_cert=0", "mtp");
+    // qwen4_moe's separate gate/up BF16 expert planes (0.06 MiB) are below the 2 MiB VMM mapping granularity, so
+    // gpu_experts=1 forces the CPU cold-expert path (split-dependent BF16 CPU dots, non-GPU order). Compare
+    // qsa_host=1 + MTP against qsa_host=0 on the same fixed expert split (expert_adapt=0 so check_rounds on aliased
+    // does not promote a different hot expert between sessions) so post-round logits match bit for bit.
+    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0", "mtp");
     mo.gpu_experts = 1;
     Engine aliased;
-    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + mapped experts + MTP");
-    check(fresh_generate(aliased, greedy) == want && fresh_generate(aliased, sampled) == want_sampled,
-          "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
-    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-    EngineOptions fo = opts(",qsa_host=0,head_cert=0");
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + CPU cold experts (<2 MiB fallback) + MTP");
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0");
+    fo.gpu_experts = 1;
     Engine ref_logits;
-    load_or_throw(ref_logits, moe, fo, "qwen4_moe, full residency head_cert=0");
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, CPU cold experts (<2 MiB fallback) head_cert=0");
+    {
+      flyx_open_options oo{};
+      oo.gpu_experts_plus_one = 2;
+      oo.options = mo.backend_options.c_str();
+      flyx_load_estimate est{};
+      require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
+      check(est.cpu_experts != 0,
+            "QSA host + CPU cold experts (<2 MiB fallback) + MTP: estimate reports split-dependent CPU path");
+    }
+    check(fresh_generate(aliased, greedy) == fresh_generate(ref_logits, greedy) &&
+              fresh_generate(aliased, sampled) == fresh_generate(ref_logits, sampled),
+          "QSA host + CPU cold experts (<2 MiB fallback) + MTP: same-split greedy and sampled tokens");
+    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
     start(aliased, sa);
@@ -1849,7 +1864,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     std::vector<float> lr(V), la(V);
     require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
     require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
-    check(lr == la, "QSA host + mapped cold experts + MTP: post-round logits intact bit for bit");
+    check(lr == la, "QSA host + CPU cold experts (<2 MiB fallback) + MTP: post-round logits intact bit for bit");
   }
   // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
   // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),
