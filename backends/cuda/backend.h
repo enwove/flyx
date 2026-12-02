@@ -466,6 +466,10 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
+  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
+  // (wide=auto)
+  bool fp4 = false;
   bool dspark = false;
 };
 
@@ -1073,7 +1077,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 4096;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
 // A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
 // at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
@@ -1889,6 +1893,11 @@ int layer_major_sub_rows(const flyx_bmodel* m);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
+// (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
+// architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
+// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);

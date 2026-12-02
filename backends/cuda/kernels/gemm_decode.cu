@@ -1117,16 +1117,16 @@ bool skinny_fits(const float* x, int ldx, const bf16* W, int K) {
 }
 
 namespace {
-// The scratch's three planes (split_out writes the same ones).
-Parts parts_of(const Scratch& sc) { return {sc.split, sc.split + sc.split_cap, sc.split + 2 * sc.split_cap}; }
+// The scratch's three planes for rows x K (split_out gives a producer the same ones).
+Parts parts_of(const Scratch& sc, int rows, int K) {
+  constexpr const char* what = "a 1..16-row GEMM";
+  return {sc.plane(0, rows, K, what), sc.plane(1, rows, K, what), sc.plane(2, rows, K, what)};
+}
 
 // Splits rows x K of x into the scratch; the three planes, stride K.
 Parts split_rows(const Launch& L, const float* x, int ldx, int rows, int K) {
-  const Scratch& sc = scratch(L);
-  const size_t n = size_t(rows) * K;
-  check_fits(n, sc.split_cap, "a 1..16-row GEMM");
-  const int total = int(n / 2);
-  const Parts p = parts_of(sc);
+  const Parts p = parts_of(scratch(L), rows, K);
+  const int total = int(size_t(rows) * K / 2);
   k_split<<<ceil_div(total, 256), 256, 0, L.st>>>(
       x, ldx, K, total, reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.hi)),
       reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.mid)), reinterpret_cast<uint32_t*>(const_cast<bf16*>(p.lo)));
@@ -1134,7 +1134,7 @@ Parts split_rows(const Launch& L, const float* x, int ldx, int rows, int K) {
 }
 
 // The input a fused producer left for x == nullptr.
-Parts presplit(const Launch& L) { return parts_of(scratch(L)); }
+Parts presplit(const Launch& L, int rows, int K) { return parts_of(scratch(L), rows, K); }
 
 // Rows of a round of more than 16 (gemm_fp4_rows) as bf16 in abuf: the high part split_rows() gives them (the same
 // rounding), without the two parts after it, for as many rows as the prefill rows the scratch holds.
@@ -1149,7 +1149,7 @@ const bf16* rows_hi(const Launch& L, const float* x, int ldx, int rows, int K) {
 template <int NT, int WARPS, int UNROLL>
 void launch_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                    const Launch& L) {
-  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L);  // x == nullptr: a producer split it
+  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);  // x == nullptr: a producer split it
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
@@ -1253,7 +1253,7 @@ void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, 
 template <int NT, int WARPS, int UNROLL>
 void launch_skinny_w12(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
                        bool accumulate, const Launch& L) {
-  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L);
+  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, true>(0))
@@ -1364,7 +1364,7 @@ bool gemm_mt_cfg_compiled(int cfg) {
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL>
 void launch_skinny_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                        float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L)).hi;  // only the high part is used
+  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (fp4_skinny_active<SPAN, CH, NT, false, WARPS, UNROLL>(0))

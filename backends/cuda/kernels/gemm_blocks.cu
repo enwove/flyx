@@ -497,7 +497,7 @@ void blocks_stage_presplit(int K, int rows, const Launch& L, bool q8) {
   const Scratch& sc = scratch(L);
   // A pass's rows in float32 where the scratch keeps them so (a model with NVFP4 inputs; split_out).
   if (rows > 16 && sc.af32) return stage<true>(sc.af32, K, K, rows, q8, L);
-  stage<false>(rows <= 16 ? sc.split : sc.abuf, K, K, rows, q8, L);
+  stage<false>(rows <= 16 ? sc.plane(0, rows, K, "a GEMM on block weights") : sc.abuf, K, K, rows, q8, L);
 }
 
 void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {

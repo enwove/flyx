@@ -170,6 +170,21 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   }
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
+  std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
+  for (const Block& b : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
+      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+    }
+  n.fp4 = true;
+  for (size_t i = 0; i < m->blocks.size(); ++i) {
+    if (mtp_parts[i]) continue;
+    const Block& b = m->blocks[i];
+    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
+    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+  }
   return n;
 }
 
@@ -234,6 +249,21 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t res_depth = lm ? size_t(std::max(lm->res_depth, 1)) : size_t(n.max_bank);
   const size_t prelude_depth = lm ? size_t(std::max(lm->prelude_depth, 1)) : size_t(n.max_bank);
   const size_t loop_depth = lm ? size_t(std::max(lm->loop_depth, 1)) : size_t(n.max_bank);
+  // Both allocators give zeroed memory (the tiles' counters too), so carving is all; it does no device work, so
+  // seq_bytes' dry run carves too.
+  // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
+  const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
+  const bool need_glu = prefill && n.glu;
+  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
+  const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
+  auto carve_scratch = [&] {
+    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+    b->scratch =
+        scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+  };
+  // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
+  // (build_seq), which puts them at the same places in the arena whatever the context and the passes.
+  if (!prefill) carve_scratch();
   b->tokens = static_cast<int*>(alloc(slots * size_t(R) * sizeof(int)));
   b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
   if (n.mtp && !prefill) {  // a batched MTP step's candidates (mtp_choose)
@@ -413,15 +443,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->mhn = f(size_t(R) * H);
     }
   }
-  // Both allocators give zeroed memory (the tiles' counters too), so carving is all; it does no device work, so
-  // seq_bytes' dry run carves too.
-  // A prefill set's rows in float32 too when NVFP4 weights take NVFP4 inputs.
-  const bool f32_rows = prefill && m->opt.kernels.prefill_fp4;
-  const bool need_glu = prefill && n.glu;
-  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
-  const size_t scratch_size = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
-  b->scratch =
-      scratch_carve(alloc(scratch_size), scratch_size, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows);
+  if (prefill) carve_scratch();
 }
 
 template <class Alloc>
@@ -2132,6 +2154,18 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ring_host = s->pinned_alloc<flyx_round_result>(size_t(kRing));
   if (!s->dry) CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->ring_host_dev), s->ring_host, 0));
   s->tok_host = s->pinned_alloc<int>(size_t(prefill_rows));
+  // The round buffers first in the arena, their scratch at its start (alloc_rows): their GEMMs' planes the same
+  // offsets into the arena whatever the context and the prefill passes, and the same places in a 2 MiB page where the
+  // arena is mapped in pieces (device_pieces: from a boundary of the granularity; device_malloc's has none).
+  s->ld_proj = n.proj;
+  s->ld_act = n.act;
+  auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
+  // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them.
+  if (s->own.gather_rows < 0)
+    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
+                             ? m->offload->mapped_experts().planned_rows()
+                             : 0;
+  alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->P = s->alloc<DevParams>(1);
   if (m->offload && m->offload->experts()) s->route_error = s->alloc<int>(1);
   s->G = s->alloc<DevGen>(1);
@@ -2144,14 +2178,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
-  s->ld_proj = n.proj;
-  s->ld_act = n.act;
-  auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
-  if (s->own.gather_rows < 0)
-    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
-                             ? m->offload->mapped_experts().planned_rows()
-                             : 0;
-  alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
     // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
     auto& experts = m->offload->mapped_experts();
