@@ -3684,10 +3684,12 @@ void test_prefill_loans_exec(const std::string& model_path) {
                 std::abs(link.shrink.bytes_per_ms / link.grow.bytes_per_ms - 4.0) < 0.01,
             "loan subtest H: shrink and grow timed apart (the mock's 2 and 8 ms an expert)");
       const plan::WorkspaceCost ws = e.loan_workspace_cost();
-      check(ws.measured && ws.alloc.at(double(g_loan_mock.ws_for(256))) >= 25 &&
-                ws.alloc.at(double(g_loan_mock.ws_for(256))) < 120,
+      // Read at the probe's first temporary plan (512 rows, past the load's 256): below its points the line is an
+      // extrapolation, which one lowering slowed by a busy host tilts.
+      const double at_512 = ws.alloc.at(double(g_loan_mock.ws_for(512)));
+      check(ws.measured && at_512 >= 25 && at_512 < 120,
             "loan subtest H: the workspace's lowering timed on the probe's temporary plans (~30 ms each, " +
-                std::to_string(ws.alloc.at(double(g_loan_mock.ws_for(256)))) + " ms at 256 rows)");
+                std::to_string(at_512) + " ms at 512 rows)");
       GenerateResult r{};
       check(same_tokens(run_gen(e, prompt_1024, 12, &r), want_1024) && g_loan_mock.current_experts == 2,
             "loan subtest H: a loan priced from them gives the no-loan tokens");
