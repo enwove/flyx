@@ -3714,6 +3714,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
 
   int asked_ctx = 0;
+  flyx_open_options opened_options{};
+  std::string opened_backend_opts;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -3792,6 +3794,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
     const os::HostMemory before_open = os::host_memory();
+    opened_backend_opts = clean_backend_opts;
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -4744,6 +4747,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok) {
       loaded_tiers = attempt_tiers;
+      opened_options = oo;
+      opened_options.options = opened_backend_opts.c_str();
       break;
     }
 
@@ -4961,7 +4966,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     measure_link_rate();
   }
   if (!layer_major_passes(err)) return false;
-  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), opened_options,
                       session_limit);
   {
     double load_streamed_bytes = 0;
@@ -5090,7 +5095,7 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& open, const std::string& open_text, int session_limit) {
+                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
@@ -5105,12 +5110,12 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (!fit_experts) return off("--gpu-experts gives the split");
   if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
   if (!opt_.elastic_load) return off("the elastic load is off");
-  dyn_.open = open;
-  dyn_.open_text = open_text;
+  dyn_.open = estimate;
+  dyn_.open_text = estimate.options;
+  dyn_.open.options = dyn_.open_text.c_str();
   dyn_.estimate_free = device_.mem_free;
   dyn_.estimate_total = device_.mem_total;
-  flyx_open_options o = open;
-  o.options = dyn_.open_text.c_str();
+  flyx_open_options o = dyn_.open;
   flyx_load_estimate est{}, whole{};
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &est) != 0 ||
       est.experts_per_layer <= 0)
@@ -5168,7 +5173,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (const uint64_t stride = expert_plane_stride(*model_); held.granularity > 0 && stride > 0)
     seed_step = int(std::min<uint64_t>(uint64_t(std::max(1, dyn_.shape.experts)), (held.granularity + stride - 1) / stride));
   std::string seed_err;
-  if (!plan_seed_link(seed_step, &seed_err)) return off(seed_err.c_str());
+  if (!plan_seed_link(seed_step, opened, &seed_err)) return off(seed_err.c_str());
   dyn_.on = true;
   if (opt_.verbose) {
     const double rate_gb_s =

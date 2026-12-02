@@ -48,8 +48,9 @@ constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's pric
 // The load's pass probe's measurements (Engine::time_loan_passes), kept between loads of a configuration in the strata
 // profile cache's directory as the pass compute probe's are: a file a configuration, named by its key's hash, holding
 // the key, then a line a timed pass ("pass rows experts ms") and one a temporary plan ("ws rows bytes alloc_ms
-// free_ms").  A key that is not the file's, or a line that does not read, is none, and the probe runs.  A load that
-// reads one times no pass: requests' own passes (note_pass_time) and loans' workspaces (note_workspace) still add theirs.
+// free_ms"), with an end marker after the last measurement. The probe runs again if the key differs or the record is
+// invalid or incomplete. On a cache hit, only requests and loans contribute new timings (note_pass_time,
+// note_workspace).
 struct LoanProbeRecord {
   struct Workspace {
     int rows = 0;
@@ -91,8 +92,13 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
   if (line != key) return std::nullopt;
   LoanProbeRecord out;
   size_t lines = 0;
+  bool complete = false;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == "end") {
+      complete = true;
+      break;
+    }
     if (line.empty()) continue;
     if (++lines > kMaxLoanProbeLines) return std::nullopt;
     std::istringstream ls(line);
@@ -114,7 +120,7 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
       return std::nullopt;
     }
   }
-  if (out.passes.empty()) return std::nullopt;
+  if (!complete || out.passes.empty() || in.peek() != std::char_traits<char>::eof()) return std::nullopt;
   return out;
 }
 
@@ -134,6 +140,7 @@ void write_loan_probe(const std::string& dir, const std::string& key, const Loan
                   w.alloc_ms, w.free_ms);
     body += buf;
   }
+  body += "end\n";
   interfaces::write_file_atomic(os::to_path(loan_probe_path(dir, key)), body);
 }
 
@@ -653,7 +660,7 @@ void Engine::plan_refresh_routes() {
   dyn_.shape.cold_touched = std::move(touched);
 }
 
-bool Engine::plan_seed_link(int seed_step, std::string* err) {
+bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err) {
   const double t0 = os::now_ms();
   double rate = 0;
   if (api_->host_copy_rate && api_->host_copy_rate(bm_, &rate) == 0 && rate > 0) {
@@ -745,7 +752,7 @@ bool Engine::plan_seed_link(int seed_step, std::string* err) {
   }
   // A prefill loan's passes and temporary plans, timed as a loan runs them (PassTimes, WorkspaceCost); none where no
   // loan widens the passes (dyn_.widths: begin_prefill_loan).
-  if (dyn_.widths && !time_loan_passes()) {
+  if (dyn_.widths && !time_loan_passes(opened)) {
     if (err) *err = "the prefill loans' pass probe did not come back to the load's split";
     return false;
   }
@@ -1281,9 +1288,8 @@ uint64_t Engine::prefill_loan_host_room() const {
   return std::min(host_ledger_.available(), os_room);
 }
 
-bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note) {
+bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string* note) {
   if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return false;
-  std::lock_guard<std::mutex> loan_lock(loan_mu_);
   if (loan_.return_due) {  // a return the backend refused before: it comes first (no request is open here)
     int landed = loan_.current_experts;
     flyx_residency_cost back{};
@@ -1508,17 +1514,18 @@ int Engine::return_lent_experts(int base, int from, int* landed, flyx_residency_
   return result;
 }
 
-int Engine::open_request(Session& s) {
-  // The early check in advance() lets the scheduler keep running the owner. A loan on another thread can begin
-  // after that check. Hold the loan lock across this check and the backend boundary so admission and return agree.
-  for (;;) {
-    {
-      std::lock_guard<std::mutex> loan_lock(loan_mu_);
-      if (!loan_held_elsewhere(s)) return api_->request_boundary(s.seq(), 1);
-      request_loan_yield();
-    }
-    os::sleep_us(1000);
+std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note) {
+  // Hold the lock through both the potential lend and the boundary. Another thread can be lending or returning
+  // pages before this request reaches admission, even when the scheduler's earlier owner check passed.
+  std::unique_lock lock(loan_mu_, std::defer_lock);
+  if (wait) lock.lock();
+  else if (!lock.try_lock()) return std::nullopt;
+  if (loan_held_elsewhere(s)) {
+    request_loan_yield();
+    return std::nullopt;
   }
+  *loaned = from < to && begin_prefill_loan_locked(s, from, to, note);
+  return api_->request_boundary ? api_->request_boundary(s.seq(), 1) : 0;
 }
 
 void Engine::end_prefill_loan(Session& s, bool inside_request) {
@@ -1614,6 +1621,13 @@ void Engine::note_pass_time(int rows, double ms) {
   dyn_.pass_times.add({rows, dyn_.experts, ms}, /*at_load=*/false);
 }
 
+bool Engine::can_time_loan_pass(const Session& s, int rows) const {
+  // PassPrice adds the host K/V reads separately. The load's samples come from position zero with device K/V.
+  if (rows <= FLYX_MAX_ROWS || prefill_base() <= FLYX_MAX_ROWS || rows > s.plan().layout.device_positions) return false;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  return dyn_.on && dyn_.widths && dyn_.experts >= 0;
+}
+
 void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   std::lock_guard<std::mutex> lock(plan_mu_);
   auto add = [](std::deque<std::pair<double, double>>& q, double x, double y) {
@@ -1632,7 +1646,7 @@ void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   dyn_.workspace.measured = !dyn_.ws_alloc_load.empty() || !dyn_.ws_alloc_recent.empty();
 }
 
-bool Engine::time_loan_passes() {
+bool Engine::time_loan_passes(const flyx_open_options& opened) {
   // Prompt passes timed from position 0 as a loan runs them, now, before any session.  One sequence first, as a
   // request's session is there before its loan: for the widest pass the probe may take (the backend's cap and the
   // context), else half as many rows while that stays above the load's pass.  Then the load's pass on its own plan, and
@@ -1663,12 +1677,12 @@ bool Engine::time_loan_passes() {
   };
   // The configuration: what a pass's time follows (the files, the device and its driver, the backend and its options,
   // the K/V's placement, the activations) and the ladder's own start (the load's pass, the request plans' widest).
-  const std::string cache_dir = interfaces::strata_cache_enabled(os::strata_profile_dir(), opt_.backend_options)
-                                    ? os::strata_profile_dir()
-                                    : std::string();
+  const std::string opened_text = opened.options;
+  const std::string profile_dir = os::strata_profile_dir();
+  const std::string cache_dir = interfaces::strata_cache_enabled(profile_dir, opened_text) ? profile_dir : std::string();
   const auto& layout = budget_.layout;
   const std::string cache_key =
-      "flyx loan passes 2|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
+      "flyx loan passes 3|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
       key_field(device_.name) + " " + std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) +
       "." + std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
       key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
@@ -1676,10 +1690,11 @@ bool Engine::time_loan_passes() {
       std::to_string(layout.method) + "/" + std::to_string(layout.method_arg) + "/" +
       std::to_string(layout.device_positions) + "/" + std::to_string(layout.copy_host) + "/" +
       std::to_string(layout.strata_from) + "|placement " + std::to_string(load_experts) + " " +
-      std::to_string(dyn_.open.gpu_layers_plus_one) + " " + std::to_string(dyn_.open.ple_placement) + " " +
-      std::to_string(dyn_.open.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " +
-      key_field(opt_.drafter) + " " + std::to_string(dyn_.open.draft_weights) + "|passes " + std::to_string(base) + " " +
-      std::to_string(widest_base) + "|opts " + key_field(opt_.backend_options);
+      std::to_string(opened.gpu_layers_plus_one) + " " + std::to_string(opened.ple_placement) + " " +
+      std::to_string(opened.ple_hot_bytes) + "|auto " + std::to_string(opened.lock_auto_from) + "/" +
+      std::to_string(opened.auto_from) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
+      " " + std::to_string(opened.draft_weights) + " " + key_field(active_draft_weights_) + "|passes " +
+      std::to_string(base) + " " + std::to_string(widest_base) + "|opts " + key_field(opened_text);
   if (const auto cached = read_loan_probe(cache_dir, cache_key)) {
     std::string timed;
     {
@@ -1781,14 +1796,14 @@ bool Engine::time_loan_passes() {
         api_->memory(bm_, &before);
         flyx_residency_cost cost{};
         const int rc = api_->set_expert_residency(bm_, want, &cost);
-        api_->memory(bm_, &after);
+        if (rc == 0) experts = want;
         if (cost.pages) moved = true;
+        api_->memory(bm_, &after);
         if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
         if (rc != 0) {
           stopped = std::to_string(rows) + " rows: " + why("the lend was refused");
           break;
         }
-        experts = want;
       }
       flyx_plan* plan = plans_.prefill;
       flyx_plan* temporary = nullptr;

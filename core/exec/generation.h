@@ -212,10 +212,11 @@ class Generation {
   void launch_failed(const std::string& why) { fail("launch: " + why, true); }
 
  private:
-  enum class Phase { kStart, kPrefill, kFinishPrefill, kRounds, kDone };
+  enum class Phase { kStart, kAdmission, kPrefill, kFinishPrefill, kRounds, kDone };
 
   bool start();
-  bool prefill();
+  bool admit(bool wait);
+  bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an

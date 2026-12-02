@@ -12,6 +12,7 @@
 //   * Multi-sequence concurrent batch (`launch_batch` fallback) and Inkling-2 chat template / format / grammar.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <new>
 #include <random>
@@ -2882,6 +2884,7 @@ struct LoanMockState {
   int refuse_seq_rows = 0;
   bool refuse_seq_limits = false;
   bool fail_after_temporary_lower = false;
+  bool fail_after_probe_shrink = false;
   int opened_dense_layers = -1;
   uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
@@ -2907,6 +2910,9 @@ struct LoanMockState {
   std::vector<PrefillCall> prefill_calls;
   std::vector<int> decode_experts;
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
+  std::function<int()> on_ready;
+  std::function<void()> before_loan_shrink;
+  std::function<void(flyx_seq*)> on_check_replay;
   std::function<void()> before_prefill_barrier;
   std::string last_err;
   // keep_lent_pages' state, and the loan's moves in order, each with it: s shrink, g grow, l a temporary plan lowered,
@@ -2931,6 +2937,7 @@ struct LoanMockState {
     refuse_seq_rows = 0;
     refuse_seq_limits = false;
     fail_after_temporary_lower = false;
+    fail_after_probe_shrink = false;
     opened_dense_layers = -1;
     granularity = 0;
     temporary_lower_ms = 0;
@@ -2951,6 +2958,9 @@ struct LoanMockState {
     prefill_calls.clear();
     decode_experts.clear();
     on_prefill = nullptr;
+    on_ready = nullptr;
+    before_loan_shrink = nullptr;
+    on_check_replay = nullptr;
     before_prefill_barrier = nullptr;
     last_err.clear();
     keeping = false;
@@ -3040,6 +3050,10 @@ int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
   if (g_loan_mock.fail_after_temporary_lower && g_loan_mock.loan_plans_live > 0) {
     g_loan_mock.fail_after_temporary_lower = false;
     throw std::bad_alloc();  // simulate a host allocation failure in the probe after lowering the temporary plan
+  }
+  if (g_loan_mock.fail_after_probe_shrink && g_loan_mock.keeping && g_loan_mock.current_experts < 2) {
+    g_loan_mock.fail_after_probe_shrink = false;
+    throw std::bad_alloc();
   }
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
@@ -3178,6 +3192,8 @@ int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
 }
 
 int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) {
+  if (g_loan_mock.before_loan_shrink && g_loan_mock.keeping && experts >= 0 && experts < g_loan_mock.current_experts)
+    g_loan_mock.before_loan_shrink();
   if (out) std::memset(out, 0, sizeof(*out));
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
   // Enforce the exact CUDA ABI contract: residency moves only at quiescence or request_boundary(2) sole barrier.
@@ -3200,6 +3216,15 @@ int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency
     out->ms = diff > 0 ? (shrink ? 2.0 * diff : 8.0 * diff) : 0.0;
   }
   return 0;
+}
+
+int loan_mock_ready(flyx_seq* seq) {
+  return g_loan_mock.on_ready ? g_loan_mock.on_ready() : g_loan_mock.cpu->ready(seq);
+}
+
+int loan_mock_replay_head(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
+  if (!gen && g_loan_mock.on_check_replay) g_loan_mock.on_check_replay(seq);
+  return g_loan_mock.cpu->replay_head(plan, seq, gen);
 }
 
 int loan_mock_seq_limits(flyx_seq*, flyx_seq_limits* out) {
@@ -3290,6 +3315,8 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.request_boundary = loan_mock_request_boundary;
   g_loan_mock_api.set_expert_residency = loan_mock_set_expert_residency;
   g_loan_mock_api.prefill = loan_mock_prefill;
+  g_loan_mock_api.ready = loan_mock_ready;
+  g_loan_mock_api.replay_head = loan_mock_replay_head;
   g_loan_mock_api.launch = loan_mock_launch;
   g_loan_mock_api.launch_batch = loan_mock_launch_batch;
   g_loan_mock_api.seq_limits = loan_mock_seq_limits;
@@ -3628,6 +3655,55 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "loan subtest E: both generations give the no-loan tokens");
   }
 
+  {
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "load for nonblocking loan admission: " + err);
+    price_lifecycle_loan(e);
+    Session sa(&e), sb(&e);
+    check(sa.init(&err) && sb.init(&err), "initialize nonblocking loan admission sessions: " + err);
+    GenerateRequest req_a, req_b;
+    req_a.prompt = prompt_1536;
+    req_a.max_new_tokens = 1;
+    req_b.prompt = prompt_64;
+    req_b.max_new_tokens = 1;
+    req_b.keep_checkpoint = int(prompt_64.size());
+    {
+      Generation warm(&sb, req_b, {});
+      while (!warm.done()) warm.advance(true);
+    }
+    int checks_b = 0;
+    g_loan_mock.on_check_replay = [&](flyx_seq* seq) {
+      if (seq == sb.seq()) ++checks_b;
+    };
+    Generation ga(&sa, req_a, {});
+    std::unique_ptr<Generation> gb;
+    std::future<Generation::Progress> attempted;
+    bool returned_while_a_lending = false;
+    g_loan_mock.before_loan_shrink = [&] {
+      // A passed the sole-generation check and still holds the loan lock, with no owner published yet.
+      if (gb) return;
+      gb = std::make_unique<Generation>(&sb, req_b, TextSink{});
+      attempted = std::async(std::launch::async, [&] { return gb->advance(false); });
+      returned_while_a_lending = attempted.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    };
+    ga.advance(true);
+    g_loan_mock.before_loan_shrink = nullptr;
+    check(returned_while_a_lending && attempted.get() == Generation::Progress::kBusy && g_loan_mock.requests == 1,
+          "nonblocking admission returns busy while another thread is taking the loan");
+    const int prepared = returned_while_a_lending ? checks_b : 0;
+    if (returned_while_a_lending)
+      check(gb->advance(false) == Generation::Progress::kBusy && g_loan_mock.requests == 1,
+            "prepared admission retries without opening while the loan is held");
+    while (!ga.done()) ga.advance(true);
+    if (attempted.valid()) attempted.get();
+    while (gb && !gb->done()) gb->advance(true);
+    g_loan_mock.on_check_replay = nullptr;
+    check(gb && prepared > 0 && checks_b == prepared && gb->result().usage.reused_tokens == int(prompt_64.size()),
+          "request resumes admission with its prepared prompt and reply head");
+  }
+
   // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's loan
   // began (raw request_boundary here) is open when A ends its loan: the barrier is not set (1) and the experts stay
   // lent through A's decode (its tokens unchanged), the boundary closing A's request still finds the other open, and
@@ -3717,28 +3793,57 @@ void test_prefill_loans_exec(const std::string& model_path) {
     std::string err;
     Engine e;
     check(e.load(model_path, make_opts("auto"), &err), "load for first-pass timing: " + err);
-    Session sa(&e), sb(&e);
-    check(sa.init(&err) && sb.init(&err), "initialize first-pass timing sessions: " + err);
     GenerateRequest req;
     req.prompt.assign(prompt_1024.begin(), prompt_1024.begin() + 256);
     req.max_new_tokens = 1;
     size_t samples_at_callback = 0;
     req.on_prefill = [&](int, int) { samples_at_callback = e.loan_pass_times().at(256).size(); };
     const size_t before = e.loan_pass_times().at(256).size();
-    auto generate = [&] {
+    {
+      Session sa(&e), sb(&e);
+      check(sa.init(&err) && sb.init(&err), "initialize first-pass timing sessions: " + err);
+      auto generate = [&] {
+        {
+          Generation ga(&sa, req, {});
+          while (!ga.done()) ga.advance(true);
+        }
+        sa.reset_after_error();  // each pass starts at position zero
+      };
+      generate();
+      check(samples_at_callback == before + 1, "first-pass sample is recorded before the progress callback");
+      g_loan_mock.on_prefill = [&](int, bool, int) { Generation gb(&sb, req, {}); };
+      generate();
+      g_loan_mock.on_prefill = nullptr;
+      check(e.loan_pass_times().at(256).size() == before + 1,
+            "first-pass timing rejects a generation that starts and finishes within the pass");
+
+      int post_submit_polls = 0;
+      g_loan_mock.on_prefill = [&](int, bool, int) {
+        g_loan_mock.on_ready = [&] { return ++post_submit_polls > 1; };
+      };
       {
         Generation ga(&sa, req, {});
+        ga.advance(false);
+        ga.advance(false);
+        check(post_submit_polls == 0 && e.loan_pass_times().at(256).size() == before + 1,
+              "nonblocking first-pass submission neither polls completion nor adds a timing sample");
+        g_loan_mock.on_ready = nullptr;
         while (!ga.done()) ga.advance(true);
       }
-      sa.reset_after_error();  // each pass starts at position zero
-    };
-    generate();
-    check(samples_at_callback == before + 1, "first-pass sample is recorded before the progress callback");
-    g_loan_mock.on_prefill = [&](int, bool, int) { Generation gb(&sb, req, {}); };
-    generate();
-    g_loan_mock.on_prefill = nullptr;
-    check(e.loan_pass_times().at(256).size() == before + 1,
-          "first-pass timing rejects a generation that starts and finishes within the pass");
+      g_loan_mock.on_prefill = nullptr;
+    }
+
+    auto hosted_plan = e.full_session();
+    hosted_plan.layout.device_positions = hosted_plan.size.device_positions = 128;
+    Session hosted(&e);
+    check(hosted.init(hosted_plan, &err), "initialize partially hosted K/V timing session: " + err);
+    {
+      Generation gh(&hosted, req, {});
+      while (!gh.done()) gh.advance(true);
+      check(!gh.failed() && hosted.plan().layout.device_positions == 128 &&
+                e.loan_pass_times().at(256).size() == before + 1,
+            "first-pass timing skips a full-width pass that reaches host K/V");
+    }
   }
 
   {
@@ -3762,12 +3867,13 @@ void test_prefill_loans_exec(const std::string& model_path) {
     set_profile_dir(dir.string().c_str());
     const std::vector<int> base{256}, wide{256, 512};
     auto load_probe = [&](int dense, bool scratch_fails, bool limits_fail, const std::vector<int>& widths,
-                          bool ran_wide) {
+                          bool ran_wide, bool legacy_option = false) {
       g_loan_mock.reset(512);
       g_loan_mock.refuse_seq_rows = scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
       g_loan_mock.refuse_seq_limits = limits_fail;
       auto opts = make_opts("auto");
-      opts.gpu_layers = dense;
+      if (legacy_option) opts.backend_options = "gpu_layers=" + std::to_string(dense);
+      else opts.gpu_layers = dense;
       Engine e;
       std::string err;
       check(e.load(model_path, opts, &err), "load for loan probe cache: " + err);
@@ -3779,14 +3885,27 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(load_probe(0, true, false, base, false) && load_probe(0, false, false, wide, true),
           "loan probe cache retries a scratch sequence fallback on the next load");
     check(load_probe(0, false, false, wide, false), "loan probe cache reuses a complete probe at the same placement");
+    check(load_probe(0, false, false, wide, false, true), "loan probe cache uses the opened backend options");
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
+      std::ifstream in(entry.path());
+      std::string key, first_pass;
+      std::getline(in, key);
+      std::getline(in, first_pass);
+      in.close();
+      check(first_pass.starts_with("pass "), "loan probe cache has a valid first pass to retain");
+      std::ofstream(entry.path()) << key << '\n' << first_pass << '\n';
+    }
+    check(load_probe(0, false, false, wide, true), "loan probe cache retries a record truncated after a valid pass");
     check(load_probe(1, false, true, base, false), "loan probe cache misses for a different dense-layer split");
     check(load_probe(1, false, false, wide, true), "loan probe cache retries a failed sequence limits query");
     set_profile_dir(saved_dir.c_str());
   }
 
-  {
+  for (bool after_shrink : {false, true}) {
     g_loan_mock.reset(512);
-    g_loan_mock.fail_after_temporary_lower = true;
+    g_loan_mock.fail_after_temporary_lower = !after_shrink;
+    g_loan_mock.fail_after_probe_shrink = after_shrink;
     auto opts = make_opts("auto");
     opts.backend_options = "strata_profile=nocache";
     Engine e;
@@ -3798,8 +3917,10 @@ void test_prefill_loans_exec(const std::string& model_path) {
       threw = true;
     }
     check(threw && g_loan_mock.live_sessions == 0 && g_loan_mock.loan_plans_live == 0 &&
-              g_loan_mock.current_experts == 2 && !g_loan_mock.keeping && g_loan_mock.moves.ends_with("s+l+f+g+"),
-          "loan probe frees the temporary plan and scratch sequence and returns the lend on allocation failure");
+              g_loan_mock.current_experts == 2 && !g_loan_mock.keeping &&
+              g_loan_mock.moves.ends_with(after_shrink ? "s+g+" : "s+l+f+g+"),
+          after_shrink ? "loan probe returns the first shrink when its memory query throws"
+                       : "loan probe frees the temporary plan and scratch sequence and returns the lend on allocation failure");
   }
 
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every

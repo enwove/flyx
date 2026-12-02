@@ -368,9 +368,8 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  bool begin_prefill_loan(Session& s, int from, int to, std::string* note = nullptr);
-  // Open a backend request boundary after any other session's loan has finished returning.
-  int open_request(Session& s);
+  // Admit a prepared request, optionally taking a loan. No result means the caller should retry admission.
+  std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* loaned, std::string* note);
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
@@ -396,6 +395,7 @@ class Engine {
   // submission until the device finished it (`ms`): a sample of that width's pass time at the split the device holds
   // now (plan::PassTimes; the loans' price follows the recent ones beside the load's, their lower median).
   void note_pass_time(int rows, double ms);
+  bool can_time_loan_pass(const Session& s, int rows) const;
   bool owns_prefill_loan(const Session& s) const { return loan_.owner.load(std::memory_order_acquire) == &s; }
   // Another session's generation holds a loan: a request starting on `s` waits for its next pass boundary.
   bool loan_held_elsewhere(const Session& s) const {
@@ -658,7 +658,8 @@ class Engine {
   // as wide on temporary plans, lending what each needs, through the widths request plans take and on while a row
   // gets cheaper; their lowerings and frees are the workspace's first cost points.  Without them no loan is priced.
   // False where the lent pages did not come back to the load's split.
-  bool time_loan_passes();
+  bool time_loan_passes(const flyx_open_options& opened);
+  bool begin_prefill_loan_locked(Session& s, int from, int to, std::string* note);
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;
@@ -676,7 +677,7 @@ class Engine {
   void plan_remember_refused(const PlanEstimate& target, int from_experts, int from_rows,
                              const plan::SessionPlan& session, bool short_of_room = false);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& open, const std::string& open_text, int session_limit);
+                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it).  keep: the session stays
@@ -704,7 +705,7 @@ class Engine {
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
   // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
   // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, std::string* err);
+  bool plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;

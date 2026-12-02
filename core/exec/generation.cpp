@@ -75,12 +75,15 @@ Generation::Progress Generation::advance(bool wait) {
         busy = true;
         break;
       }
-      start();
+      if (start()) busy = !admit(wait);
+      break;
+    case Phase::kAdmission:
+      busy = !admit(wait);
       break;
     case Phase::kPrefill:  // the pass before must have run: prefill() and checkpoint() wait for it
     case Phase::kFinishPrefill:
       if (!wait && !device_ready()) return Progress::kBusy;
-      if (phase_ == Phase::kPrefill) prefill();
+      if (phase_ == Phase::kPrefill) prefill(wait);
       else finish_prefill();
       break;
     case Phase::kRounds:
@@ -209,23 +212,27 @@ bool Generation::start() {
     if (reused < 0) return fail(err, true);
   }
   result_.plan = e_->plan_facts(s_->plan());
-  // Temporarily lend cold resident experts for wider prefill passes (when sole generation and profitable), before
-  // opening the request boundary while the backend is still at quiescence.
-  if (reused < n_) {
-    std::string loan_note;
-    if (e_->begin_prefill_loan(*s_, reused, n_, &loan_note)) {
-      prefill_loaned_ = true;
-      if (!loan_note.empty()) {
-        if (!result_.plan_note.empty()) result_.plan_note += "; ";
-        result_.plan_note += loan_note;
-      }
-    }
+  pos_ = reused;
+  phase_ = Phase::kAdmission;
+  return true;
+}
+
+bool Generation::admit(bool wait) {
+  std::string loan_note;
+  const auto opened = e_->open_request(*s_, pos_, n_, wait, &prefill_loaned_, &loan_note);
+  if (!opened) {
+    if (wait) os::sleep_us(1000);
+    return false;
   }
-  // From here prompt passes' routes move experts (request_boundary).
-  if (api_->request_boundary) {
-    if (e_->open_request(*s_) != 0) return fail(api_->last_error(), false);
-    request_started_ = true;
+  if (*opened != 0) return fail(api_->last_error(), false);
+  request_started_ = api_->request_boundary != nullptr;
+  if (!loan_note.empty()) {
+    if (!result_.plan_note.empty()) result_.plan_note += "; ";
+    result_.plan_note += loan_note;
   }
+  int reused = pos_;
+  const auto& prompt = req_.prompt;
+  const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   // Penalties count the reply's tokens, and a reply starts here with none.
   if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
     return fail(std::string("set_reply: ") + api_->last_error(), true);
@@ -269,6 +276,7 @@ bool Generation::start() {
       phase_ = Phase::kFinishPrefill;
       return true;
     }
+    std::string err;
     reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
     if (reused < 0) return fail(err, true);
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
@@ -305,7 +313,7 @@ FreshPasses Generation::fresh_passes() const {
   return fresh;
 }
 
-bool Generation::prefill() {
+bool Generation::prefill(bool wait) {
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
@@ -420,21 +428,24 @@ bool Generation::prefill() {
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   // Time a fresh prompt's first full-width pass before reporting progress or yielding to the scheduler.
-  const uint64_t epoch = e_->generation_epoch();
-  const bool timed = pos_ == 0 && !multimodal && end > FLYX_MAX_ROWS && end == e_->active_prefill_chunk(*s_) &&
-                     api_->ready && e_->generations() == 1 && e_->plan_dynamic();
-  const double submitted = os::now_ms();
+  std::optional<uint64_t> epoch;
+  if (wait && pos_ == 0 && !multimodal && api_->ready && end == e_->active_prefill_chunk(*s_)) {
+    e_->while_sole_generation([&] {
+      if (e_->can_time_loan_pass(*s_, end)) epoch = e_->generation_epoch();
+    });
+  }
+  const double submitted = epoch ? os::now_ms() : 0;
   if (!multimodal) {
     ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
-    if (timed) {
+    if (epoch) {
       int ready = 0;
       while ((ready = api_->ready(s_->seq())) == 0) os::sleep_us(50);
       const double elapsed = os::now_ms() - submitted;
       if (ready > 0) e_->while_sole_generation([&] {
-        if (e_->generation_epoch() == epoch) e_->note_pass_time(end - pos_, elapsed);
+        if (e_->generation_epoch() == *epoch) e_->note_pass_time(end - pos_, elapsed);
       });
     }
   } else {
