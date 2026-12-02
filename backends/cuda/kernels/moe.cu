@@ -1142,7 +1142,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
     float* oc = out + size_t(r0) * top_k * ld_out;
     if (vec) {
       const int gx = ceil_div(N_work, kVecWarps * (fuse_act ? kVecRows / 2 : kVecRows));
-      if (rc == 1 || !has_sc) {
+      if ((rc == 1 && first < 0) || !has_sc) {
         if (fuse_act)
           launch_dependent(k_moe_nvfp4_vec<true, false, 1>, dim3(gx, rc * top_k), dim3(32 * kVecWarps), L,
                            xc, ldx, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k, situ_beta,
@@ -1172,7 +1172,7 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       launch_dependent(k_moe_stage_bf16, dim3(rc), dim3(256), L, xc, ldx, K, sc->bf16_a);
       bf_a = sc->bf16_a;
     }
-    if (rc == 1) {
+    if (rc == 1 && first < 0) {
       if (fuse_act)
         launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1>, dim3(ceil_div(N_work, 16), top_k),
                          dim3(64), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
@@ -1264,7 +1264,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                          ec, ew + size_t(r0) * top_k, top_k, H, K, out + size_t(r0) * ld_out, ld_out, accumulate);
         continue;
       }
-      if (rc == 1) {
+      if (rc == 1 && first < 0) {
         launch_dependent(k_moe_nvfp4_vec<false, true, 1>, dim3(gx, top_k), dim3(32 * kVecWarps), L,
                          ac, ld_act, W.q, W.s, W.rs, H, H, K, ec, nullptr, nullptr, nullptr, top_k, 0.f, 0.f,
                          sc->down_buf, H);
@@ -1286,7 +1286,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
       bf_a = sc->bf16_a;
     }
     bool fused_sum = false;
-    if (rc == 1) {
+    if (rc == 1 && first < 0) {
       const int tiles = ceil_div(H, 32);
       const bool on_side = L.side && L.st == L.side->st;
       int* counts = (!defer_reduce && !on_side && L.scratch && L.scratch->round_count_cap >= size_t(tiles))
@@ -1936,10 +1936,11 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
-// Bank calls operate on one grouped tile. Direct kernels index the complete expert table.
+// Bank calls operate on one grouped tile (or a single-row direct dp4a pass with bank bounds). Direct unbanked kernels
+// index the complete expert table.
 void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const MoeScratch* sc, const Launch& L) {
   if (bank.first < 0 && bank.count == 0) return;
-  if (bank.first < 0 || bank.count != weights.n_experts || rows < 2 || !sc || !sc->tasks || !sc->pairs ||
+  if (bank.first < 0 || bank.count != weights.n_experts || rows < 1 || !sc || !sc->tasks || !sc->pairs ||
       !sc->n_tasks || rows > sc->chunk_rows || k > sc->max_top_k || bank.count > sc->max_experts ||
       (weights.q && opts(L).moe_vec && rows > FLYX_MAX_ROWS))
     throw std::runtime_error("MoE bank requires grouped projection scratch for the entire tile");
@@ -1998,14 +1999,14 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
       const int mma = (!W_up && can_q8 && has_sc) ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
-      if ((rc > 1 || mma) && has_sc) {
+      if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         group_tasks(ec, M, W.n_experts, bm, sc, st, first);
         grouped = rc == rows ? bm : 0;
       }
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, situ_beta, situ_linear_beta, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, W_up);
+              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), st, act_bf16, bank, W_up);
     }
     return grouped;
   }
@@ -2018,7 +2019,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
                                  ld_out, sc, L, first);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
-  const bool tiled = rows > 1 && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
+  const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                      top_k <= sc->max_top_k;
   if (!tiled) {
     const dim3 grid(ceil_div(N_work, kMoeWarps), top_k, rows);
@@ -2085,13 +2086,13 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (can_q8 && !q8_ready) moe_stage_q8(ac, ld_act, K, M, *sc, ops->mins, st);
       const int mma = can_q8 && has_sc ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
-      if ((rc > 1 || mma) && has_sc) {
+      if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
         if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);
       }
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, sc, mt,
-                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), st);
+                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), st, dispatch.range);
       if (wrote_buf && !dispatch.defer_reduce)
         k_moe_weighted_sum<<<dim3(ceil_div(H, 256), rc), 256, 0, st>>>(sc->down_buf, ewc, top_k, H, oc, ld_out,
                                                                        int(accumulate));
@@ -2109,8 +2110,8 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
       throw std::runtime_error("moe_down: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
     return;
   }
-  const bool tiled = rows > 1 && sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts &&
-                     top_k <= sc->max_top_k;
+  const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && sc->down_buf &&
+                     W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
   if (!tiled) {
     k_moe_bf16_down_decode<<<dim3(ceil_div(H, kMoeWarps), rows), 32 * kMoeWarps, 0, st>>>(
         act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate));

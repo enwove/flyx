@@ -40,13 +40,16 @@ struct MappedExpertPair {
   // gate: the stacked gate|up, or the gate where gate and up are stored apart (separate: up then holds the up).
   Projection gate, up, down;
   bool separate = false;
+  // [2]: [0] single-row rounds (R == 1, measured at load), [1] multi-row rounds (R > 1).
   const std::atomic<bool>* gather = nullptr;
+  bool gather_for(int rows) const { return gather && gather[rows > 1].load(std::memory_order_relaxed); }
   // [n_experts] by physical slot: every page of its projections on the device (ExpertAddressSpace::resident).
   const uint8_t* resident = nullptr;
   int stage_min_rows = INT_MAX;
   class ExpertAddressSpace* owner = nullptr;
   std::pair<int, int> weights{-1, -1};  // the gate|up (or gate) and down weights
   int hidden = 0, top_k = 0;  // the block's; the hybrid's calibration routes its visits
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
   // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of
@@ -75,7 +78,8 @@ struct MappedExpertPair {
 
 class ExpertAddressSpace {
 public:
-  void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot);
+  void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
+                 size_t layer_max_stride = 0);
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
@@ -86,19 +90,20 @@ public:
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
-  // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each of its planes
-  // floor(hot x stride) bytes of pages, as the load sizes them, a layer the load gave no host pages keeping all of
-  // them and its share of the cold ones spread evenly over the group's layers that have host pages), so a warm
-  // start's placement across layers stays.  Within each plane the coldest device pages move to host memory, the
-  // hottest host pages to the device, addresses kept; planes giving pages back go first.  The same count again moves
-  // no page; a count and back restores every plane's page count (the bytes exactly).  1, refused, while a request is
-  // open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would move);
-  // FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
+  // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each plane covering the
+  // layer's aligned resident slots mapped_layer_resident_slots / mapped_plane_device_pages, a layer the load gave no
+  // host pages keeping all of them and its share of the cold ones spread evenly over the group's layers that have host
+  // pages), so a warm start's placement across layers stays.  Within each plane the coldest device pages move to host
+  // memory, the hottest host pages to the device, addresses kept; planes giving pages back go first.  The same count
+  // again moves no page; a count and back restores every plane's page count (the bytes exactly).  1, refused, while a
+  // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
+  // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows);
   int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
+  uint64_t gather_gen() const { return gather_gen_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
@@ -117,8 +122,11 @@ public:
   // experts they take, where option expert_hybrid asks for them and a layer's gate|up type has the CPU kernel.
   void start_hybrid(flyx_bmodel* model);
   // After the load's placement: what decode's in-place reads of host expert pages cost on this machine, timed with
-  // the GEMM a round runs (a one-row gate|up visit with and without host experts), for pricing moves.
+  // the GEMM a round runs (a one-row visit, direct and gathered, with and without host experts), for pricing moves
+  // and choosing single-row gather.
   void measure_reads(flyx_bmodel* model);
+  double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
+  double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
@@ -129,6 +137,9 @@ private:
     DevicePieces memory;
     int weight = 0;
     size_t stride = 0;
+    size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
+    size_t payload_stride = 0;    // paired payload plane stride for scale planes (priced residency protection)
+    bool is_scale = false;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
@@ -156,10 +167,10 @@ private:
     std::vector<uint64_t> heat, unsaved;  // lifetime decode counts and the increments awaiting a cache merge
     std::vector<uint16_t> prior;
     size_t desired = 0;
-    std::atomic<bool> gather{false};
+    std::atomic<bool> gather[2] = {false, false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
-    // The layer's recent decode rows and those of them with a host expert (halved as new ones come), for its gather.
-    double observed_rows = 0, observed_host_rows = 0;
+    // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
+    double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
     uint8_t* resident = nullptr;  // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;    // cpu_readable() by physical slot on the device (hybrid layers)
     // The hybrid's kernels in rounds of fewer than kHybridTakeWideRows rows and of more (select_gather), and a layer of
@@ -183,7 +194,7 @@ private:
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
   void save_profile();
-  void select_gather();
+  void select_gather(bool r1_only = false);
   enum class Placement { ColdPrompt, Load, BetweenRequests };
   // Load moves every page the scores ask for; the others the moves that `rows` decode rows are expected to repay
   // (moves_that_pay: each move's saving a row against its measured cost).  Throws PageMoveRefused where the driver
@@ -253,8 +264,10 @@ private:
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
   int hybrid_K_ = 0, hybrid_N_ = 0;
-  int hybrid_kept_ = -1;  // the row classes with the hybrid's kernels at the last placement, for the verbose report
-  int gathering_ = -1;    // the layers whose multirow rounds gather, at the last choice, for the verbose report
+  int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report
+  int gathering_ = -1;     // the layers whose multirow rounds gather, at the last choice, for the verbose report
+  int gathering_r1_ = -1;  // the layers whose single-row rounds gather, at the last choice, for the verbose report
+  std::atomic<uint64_t> gather_gen_{0};  // bumped whenever select_gather() changes a layer's gather or hybrid choice
   // What the requests taught: the prompt-end ranking's weight by prompt length (fitted at each sole request's end)
   // and the decode rows a request has had (decaying; negative before the first): this machine's (learned_, kept
   // between loads; learned_due_: changed since written) and each session's, by its stream.  The prompt rows of the
@@ -267,9 +280,11 @@ private:
   std::atomic<bool> move_due_{false};
   double move_rows_ = 0;
   // Measured on this machine: ms a host page byte takes decode to read in place (measure_reads) and a kernel to copy
-  // (measure_copies), a swapped expert byte (the swaps' copies, decaying) and a page pair (copies and remaps: every
-  // exchange's time over its pairs since the load, pair_time_ / pairs_timed_); 0 until measured.
-  double read_ms_per_byte_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  // (measure_copies), single-row gather fixed overhead and per-cold-route saving (measure_reads), a swapped expert
+  // byte (the swaps' copies, decaying) and a page pair (copies and remaps: every exchange's time over its pairs since
+  // the load, pair_time_ / pairs_timed_); 0 until measured.
+  double read_ms_per_byte_ = 0, measured_host_bytes_ = 0, copy_ms_per_byte_ = 0, swap_ms_per_byte_ = 0, pair_ms_ = 0;
+  double r1_gather_overhead_ = 0, r1_gather_save_per_cold_ = 0;
   double pair_time_ = 0, pairs_timed_ = 0;
 };
 } // namespace flyx::cuda

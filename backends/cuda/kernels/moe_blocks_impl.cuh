@@ -214,7 +214,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps)
                          const float* __restrict__ RS_up, int N_exp, int I_or_H, int K,
                          const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
                          const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
-                         float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16) {
+                         float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
+                         int bank_first, int bank_count) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -235,6 +236,10 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps)
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
     if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
+    if (bank_count > 0) {
+      e -= bank_first;
+      if (e < 0 || e >= bank_count) return;
+    }
     nb = 1;
     if (threadIdx.x == 0) {
       s_pids[0] = int(blockIdx.y);
@@ -1148,12 +1153,14 @@ struct MoeDp4aTile {
 template <class F, bool FUSE_ACT, bool IS_DOWN>
 void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
                     int top_k, float situ_beta, float situ_linear_beta, float* out, int ld_out, const MoeScratch* sc,
-                    int max_tiles, cudaStream_t st, bf16* act_bf16, const ExpertMat* W_up = nullptr) {
+                    int max_tiles, cudaStream_t st, bf16* act_bf16, BankRange bank, const ExpertMat* W_up = nullptr) {
   const int N_exp = IS_DOWN ? I_or_H : W.N;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const uint8_t* w_up_d = W_up ? W_up->blk.data : nullptr;
   const uint16_t* d_up_d = W_up ? W_up->blk.scales : nullptr;
   const float* rs_up_d = W_up ? W_up->rs : nullptr;
+  const int bank_first = bank.first >= 0 ? bank.first : 0;
+  const int bank_count = bank.first >= 0 ? bank.count : 0;
   auto run = [&](auto tile, auto direct) {
     constexpr bool DIRECT_R1 = decltype(direct)::value;
     constexpr int CFG = decltype(tile)::cfg;
@@ -1168,7 +1175,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
           <<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
                                                 w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks,
                                                 sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out,
-                                                act_bf16);
+                                                act_bf16, bank_first, bank_count);
       return true;
     } else {
       return false;
@@ -1192,7 +1199,7 @@ template <class F>
 void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                    float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
                    const MoeScratch* sc, int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16,
-                   const ExpertMat* W_up) {
+                   BankRange bank, const ExpertMat* W_up) {
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
   const bool has_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rows) * size_t(K);
@@ -1215,15 +1222,15 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
         launch_mma_q8<F, false, false>(W, I, K, top_k, situ_beta, situ_linear_beta, out, ld_out, sc, max_tiles, st);
     } else if (fuse_act) {
       launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out,
-                                      sc, max_tiles, st, act_bf16, W_up);
+                                      sc, max_tiles, st, act_bf16, bank, W_up);
     } else {
       launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out,
-                                       sc, max_tiles, st, nullptr, nullptr);
+                                       sc, max_tiles, st, nullptr, bank, nullptr);
     }
     return;
   }
   if (W_up) throw std::runtime_error("moe_gate_up: separate W_up requires Q8 staging scratch");
-  if (!W.blk.q8 && rows > 1 && sc && sc->tasks && max_tiles > 0) {
+  if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
     if (fuse_act)
       k_moe_blocks_a16h_grouped<F, true, false><<<grid, 128, 0, st>>>(
@@ -1256,7 +1263,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
 template <class F>
 bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                      int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                     int max_tiles, int mma, int dp4a, cudaStream_t st) {
+                     int max_tiles, int mma, int dp4a, cudaStream_t st, BankRange bank) {
   const Tables T = block_tables();
   const bool has_q8 =
       W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(rows) * size_t(top_k) * size_t(K);
@@ -1270,11 +1277,11 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
       launch_mma_q8<F, false, true>(W, H, K, top_k, 0.f, 0.f, sc->down_buf, H, sc, max_tiles, st);
     } else {
       launch_dp4a_q8<F, false, true>(dp4a, T, W, H, K, eidx, rows, top_k, 0.f, 0.f, sc->down_buf, H, sc, max_tiles,
-                                      st, nullptr, nullptr);
+                                      st, nullptr, bank, nullptr);
     }
     return true;
   }
-  if (!W.blk.q8 && rows > 1 && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
+  if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
     k_moe_blocks_a16h_grouped<F, false, true><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
         T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f, 0.f,
         sc->down_buf, H);

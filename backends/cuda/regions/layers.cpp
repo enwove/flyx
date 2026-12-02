@@ -2370,9 +2370,9 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
 static bool gathers_beside(const Pass& ps, const MoeBlock& f) {
   const auto* s = ps.s;
   const int R = ps.rows, K = f.top_k;
-  return ps.round && R > 1 && R <= ps.v.b.gather_rows && f.mapped && f.mapped->resident && ps.v.b.gather_slot &&
+  return ps.round && R >= 1 && R <= ps.v.b.gather_rows && f.mapped && f.mapped->resident && ps.v.b.gather_slot &&
          s->m->opt.expert_overlap && s->gather_side.st && ps.v.L.st == s->st && R * K <= f.n_experts &&
-         R * K <= kGatherPlanPairs && f.mapped->gather->load(std::memory_order_relaxed);
+         R * K <= kGatherPlanPairs && f.mapped->gather_for(R);
 }
 
 // The projections take the gather scratch in turn: gate|up's copies cross the bus beside the resident gate|up GEMM,
@@ -2421,18 +2421,22 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
     // dtype into one half of [R, K, 2I] (moe_layer's), then SwiGLU.
     GatherPlanes up_planes;
     const ExpertMat up_copies = f.mapped->up.copies(rv.b.gathered, M, &up_planes);
-    auto half = [&](const ExpertMat& w, BankRange bank, int column) {
-      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, false,
+    const bool gate_q8 = moe_round_q8(f.gate_up, R, K, H, msc);
+    const bool up_q8 = moe_round_q8(f.up, R, K, H, msc);
+    auto half = [&](const ExpertMat& w, BankRange bank, int column, bool q8_ready) {
+      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, q8_ready,
                        nullptr, bank);
     };
     copy_beside(gate_planes, rv.b.gather_slot, s->gather_gate);
-    half(f.gate_up, in_place, 0);
+    if (gate_q8 || up_q8)
+      moe_stage_q8(rv.b.h, H, H, R, *msc, (gate_q8 && moe_q8_mins(f.gate_up)) || (up_q8 && moe_q8_mins(f.up)), st);
+    half(f.gate_up, in_place, 0, gate_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-    half(gate_copies, copied, 0);
+    half(gate_copies, copied, 0, gate_q8);
     copy_beside(up_planes, rv.b.gather_slot, s->gather_gate);
-    half(f.up, in_place, I);
+    half(f.up, in_place, I, up_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-    half(up_copies, copied, I);
+    half(up_copies, copied, I, up_q8);
     copy_beside(down_planes, rv.b.gather_slot, gs.join);
     swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, M, st);
   } else {
@@ -2580,8 +2584,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else if (beside) {
     gathered_experts(ps, f, msc, down_out, fused, round_q8);
   } else {
-    const bool gather = ps.round && R > 1 && R <= rv.b.gather_rows && f.mapped &&
-                        f.mapped->gather->load(std::memory_order_relaxed) && R * K <= E;
+    const bool gather = ps.round && R >= 1 && R <= rv.b.gather_rows && f.mapped &&
+                        f.mapped->gather_for(R) && R * K <= E;
     ExpertMat staged;
     // which: 0 gate|up (or gate), 1 a separately stored up, 2 down.  Each gathers into the one scratch once the GEMM
     // before it is done with it (stream order).
