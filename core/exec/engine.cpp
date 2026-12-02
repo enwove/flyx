@@ -5105,10 +5105,25 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
               saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * max_reclaim_ms);
             }
-            if (cand_lay > resident_layers && after_exp.offload_pageable_bytes > best_e.offload_pageable_bytes) {
-              const double lay_saved_bytes = double(after_exp.offload_pageable_bytes - best_e.offload_pageable_bytes);
+            const uint64_t after_exp_off = after_exp.offload_pinned_bytes + after_exp.offload_pageable_bytes;
+            const uint64_t best_off = best_e.offload_pinned_bytes + best_e.offload_pageable_bytes;
+            if (cand_lay > resident_layers && after_exp_off > best_off) {
+              const double lay_saved_bytes = double(after_exp_off - best_off);
               const double lay_saved_ms = lay_saved_bytes / dma_rate;
-              const double lay_frac = lay_saved_bytes / double(after_exp.offload_pageable_bytes);
+              double lay_frac = 1.0;
+              if (cand_lay < cur_est.dense_layers) {
+                auto all_lay_opts = base_oo;
+                if (cand_exp >= 0) all_lay_opts.gpu_experts_plus_one = flyx_encode_cap(cand_exp);
+                all_lay_opts.gpu_layers_plus_one = flyx_encode_cap(cur_est.dense_layers);
+                flyx_load_estimate all_lay_e{};
+                if (api_->estimate_load(&target_m.desc(), &all_lay_opts, eval_free, eval_total, &all_lay_e) == 0) {
+                  const uint64_t all_lay_off = all_lay_e.offload_pinned_bytes + all_lay_e.offload_pageable_bytes;
+                  const uint64_t lay_total = after_exp_off > all_lay_off ? after_exp_off - all_lay_off : 0;
+                  lay_frac = lay_total > 0 ? lay_saved_bytes / double(lay_total) : 1.0;
+                } else if (cur_est.dense_layers > resident_layers) {
+                  lay_frac = double(cand_lay - resident_layers) / double(cur_est.dense_layers - resident_layers);
+                }
+              }
               saved_ms += std::min(lay_saved_ms, std::clamp(lay_frac, 0.0, 1.0) * max_reclaim_ms);
             }
             saved_ms = std::min(saved_ms, max_reclaim_ms);

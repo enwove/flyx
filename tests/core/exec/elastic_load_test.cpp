@@ -6496,6 +6496,74 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
+void test_offload_policy_reclaim_h2(const std::string& model) {
+  const auto assets = std::filesystem::path(model).parent_path();
+  const std::string tiny_base = (assets / "tiny_gguf.gguf").string();
+  const std::string tiny_draft = (assets / "tiny_draft_q8.gguf").string();
+  ScopedFakeClock fake_clock;
+  const std::string packed_dflash =
+      (std::filesystem::temp_directory_path() / ("elastic_load_h2_df-" + std::to_string(os::process_id()) + ".flyx"))
+          .string();
+  {
+    ModelFile mf;
+    std::string werr;
+    check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2"}}}}}, packed_dflash, &werr),
+          "h2 write packed_dflash: " + werr);
+  }
+  auto run_dense_reclaim = [&](bool pinned_only, const char* label) {
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_expert_caps = false;
+    g_pinned_only_offload = pinned_only;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 256ull << 20;  // 8 dense layers = 2 GiB (256 MiB each)
+    g_dflash_bytes = 512ull << 20;  // displaces 2 dense layers (6 of 8 resident with drafter, 8 of 8 without)
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    // Room for target (2 GiB) + 8 dense layers (2 GiB) + session (256 MiB) + ws (32 MiB) + 64 MiB slack:
+    // With 512 MiB dflash2, 6 dense layers fit; reclaiming dflash2 promotes layers 6 -> 8 (512 MiB saved, ~26.8 ms at
+    // default 20 GB/s DMA rate). Plain takes 30 ms, dflash2 w=4 takes 75 ms (~22.1 ms/tok at 60% accept): faster than
+    // 30 ms without reclaim credit, much slower than 3.2 ms once pinned dense reclaim is priced!
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 30000 : 75000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.lookup_given = true;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_dflash, eo, &err);
+    const int kept_layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept_layers == 8 && g_open_calls == 2,
+          std::string("h2 ") + label + " dense-layer reclaim disables slow drafter and promotes 6->8 layers (drafter=" +
+              std::string(e.drafter()) + ", layers=" + std::to_string(kept_layers) +
+              ", opens=" + std::to_string(g_open_calls) + "): " + err);
+  };
+  run_dense_reclaim(/*pinned_only=*/false, "pageable");
+  run_dense_reclaim(/*pinned_only=*/true, "pinned-only");
+  {
+    std::error_code ec;
+    std::filesystem::remove(packed_dflash, ec);
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
   auto list_pc_files = [](const std::string& d) {
     std::vector<std::filesystem::path> out;
@@ -10332,6 +10400,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_graph_room_and_open_options(model);
     test_offload_drafter_policy(model, &delegated);
     test_offload_policy_reopen_invariants(model, &delegated);
+    test_offload_policy_reclaim_h2(model);
     test_pr129_review_fixes(model, delegated);
   }
 
