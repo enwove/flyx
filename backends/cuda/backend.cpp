@@ -833,8 +833,10 @@ const std::vector<OptionSpec>& option_specs() {
          o->moe_pairs_f16_given = true;
          return true;
        },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         if (!o.moe_pairs_f16_given && o.kernels.moe_pairs_f16 == def.kernels.moe_pairs_f16) return "";
+       // auto (not given) is the default whatever resolve_nvfp4_decode made of it: printing the resolved value would
+       // read back as given.
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.moe_pairs_f16_given) return "";
          return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
        }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
