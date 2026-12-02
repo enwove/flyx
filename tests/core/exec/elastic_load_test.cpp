@@ -1598,6 +1598,8 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
             return generate(s, rq, {}, &res, &run_err) == 0;
           };
           const int prompt_len = e.prefill_chunk();
+          g_pass_ms = {{prompt_len, 5}};
+          g_pass_ms_mock = true;
           bool ok_moved = true;
           for (int i = 0; i < 4; ++i) ok_moved = ok_moved && run_clean(prompt_len);
           check(ok_moved && std::filesystem::exists(rfiles[0], ec),
@@ -1608,6 +1610,8 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
           check(e.plan_facts(e.full_session()).experts == load_exp, "residency-guard restored dyn_.experts to load");
           bool ok_back = true;
           for (int i = 0; i < 3; ++i) ok_back = ok_back && run_clean(prompt_len);
+          g_pass_ms_mock = false;
+          g_pass_ms.clear();
           check(ok_back && !std::filesystem::exists(rfiles[0], ec),
                 "observe_prefill_compute resumes invalidation once dyn_.experts returns to load split (ok=" +
                     std::to_string(ok_back) + ", exists=" + std::to_string(std::filesystem::exists(rfiles[0], ec)) +
@@ -3896,6 +3900,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
       check(loaded && g_open_calls == 1, "stale self-heal warm load hits seeded cache in 1 open: " + err);
       if (loaded) {
         const int prompt_len = e.prefill_chunk();
+        g_pass_ms = {{prompt_len, 5}};
+        g_pass_ms_mock = true;
         auto run_clean = [&]() {
           Session s(&e);
           std::string gerr;
@@ -3913,6 +3919,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
         const bool exists2 = std::filesystem::exists(files[0], ec);
         const bool p3 = run_clean();
         const bool exists3 = std::filesystem::exists(files[0], ec);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
         check(p1 && p2 && p3 && exists1 && exists2 && !exists3,
               "observe_prefill_compute keeps stale cache for 2 prompts and deletes on 3rd (exists: " +
                   std::to_string(exists1) + ", " + std::to_string(exists2) + ", " + std::to_string(exists3) + ")");
@@ -4119,6 +4127,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
       check(loaded && g_open_calls == 1 && e.prefill_chunk() == 1024 && e.kv_layout().device_positions >= 2048,
             "depth-bound warm load hits cache with >=2048 GPU K/V positions: " + err);
       if (loaded) {
+        g_pass_ms = {{1024, 5}};
+        g_pass_ms_mock = true;
         auto run_prompt = [&](int len) {
           Session s(&e);
           std::string gerr;
@@ -4137,6 +4147,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               "observe_prefill_compute ignores prompts longer than probed max_rows (2048 > 1024)");
         bool ok_short = true;
         for (int i = 0; i < 3; ++i) ok_short = ok_short && run_prompt(1024);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
         const bool deleted_after_probed = !std::filesystem::exists(files[0], ec);
         check(ok_short && deleted_after_probed,
               "observe_prefill_compute still invalidates on 3 comparable-depth (1024-token) prompts");
@@ -4148,7 +4160,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
   }
 
   // PR #129 re-review Item B2: observe_prefill_compute must NOT invalidate downward (diff < 0) when cached compute
-  // is clamped to 0 ms (overlapped DMA hiding compute).
+  // is clamped to 0 ms (overlapped DMA hiding compute), while still allowing upward invalidation (diff > 0).
   {
     const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pc-zero-test").string();
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
@@ -4169,8 +4181,8 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
       g_strata = true;
       g_total_vram = 16ull << 30;
       // Fits 6 of 8 dense layers (2 layers = 2 GiB streamed per pass) + 1024r ws + >=1024 GPU K/V positions.
-      // At 5 GB/s link rate, 2 GiB streamed = ~429 ms expected_ms even with 0 ms cached compute, while mock
-      // prefill finishes in a few ms (diff ~ -425 ms < -thresh).
+      // At 5 GB/s link rate, 2 GiB streamed = ~429 ms expected_ms even with 0 ms cached compute; mock prefill
+      // deterministically drives both downward (5 ms, diff ~ -424 ms < -thresh) and upward (900 ms, diff ~ +470 ms).
       g_free_vram = reserve16 + g_target_bytes + 6 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
                     (560ull << 20);
       g_link_rate_bytes_per_ms = 5e6;
@@ -4216,23 +4228,34 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
                 ", chunk=" + std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
       if (loaded) {
         const int prompt_len = e.prefill_chunk();
-        bool ok_runs = true;
-        for (int i = 0; i < 4; ++i) {
-          Session s(&e);
-          std::string gerr;
-          if (!s.init(&gerr)) {
-            ok_runs = false;
-            break;
+        auto run_mocked = [&](int mock_ms, int count) {
+          g_pass_ms = {{prompt_len, mock_ms}};
+          g_pass_ms_mock = true;
+          bool ok = true;
+          for (int i = 0; i < count; ++i) {
+            Session s(&e);
+            std::string gerr;
+            if (!s.init(&gerr)) {
+              ok = false;
+              break;
+            }
+            GenerateRequest rq;
+            rq.prompt.assign(size_t(prompt_len), 1);
+            rq.max_new_tokens = 1;
+            rq.sampling.temperature = 0;
+            GenerateResult res;
+            if (generate(s, rq, {}, &res, &gerr) != 0) ok = false;
           }
-          GenerateRequest rq;
-          rq.prompt.assign(size_t(prompt_len), 1);
-          rq.max_new_tokens = 1;
-          rq.sampling.temperature = 0;
-          GenerateResult res;
-          if (generate(s, rq, {}, &res, &gerr) != 0) ok_runs = false;
-        }
-        check(ok_runs && std::filesystem::exists(files[0], ec),
+          g_pass_ms_mock = false;
+          g_pass_ms.clear();
+          return ok;
+        };
+        const bool ok_down = run_mocked(5, 4);
+        check(ok_down && std::filesystem::exists(files[0], ec),
               "observe_prefill_compute skips downward invalidation when cached compute is clamped to 0 ms");
+        const bool ok_up = run_mocked(900, 3);
+        check(ok_up && !std::filesystem::exists(files[0], ec),
+              "observe_prefill_compute still allows upward invalidation when cached compute is clamped to 0 ms");
       }
     }
     delegated.link_rate = nullptr;
