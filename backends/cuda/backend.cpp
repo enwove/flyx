@@ -1065,7 +1065,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     const bool allows_graphs = !m->offload || m->offload->allows_graphs();
     const uint64_t graph_room =
         allows_graphs ? estimate_graph_room(*desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(),
-                                            m->batch != nullptr)
+                                            m->batch != nullptr, opts ? opts->lookup_plans : 0)
                       : 0;
     make_draft_weights(m.get(), opts, graph_room);
     t[4] = load_clock();

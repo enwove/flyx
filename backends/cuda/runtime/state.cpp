@@ -1057,6 +1057,7 @@ int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
 
 int memory(flyx_bmodel* m, flyx_memory_info* out) {
   *out = {};
+  out->mapped_cold_host_share = -1.0;
   if (device_lost()) return fail_device_lost();  // an engine asks after a failure (FLYX_ERR_DEVICE)
   out->weights = m->bytes;
   out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
@@ -1934,7 +1935,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
   if (s->own.gather_rows < 0)
     s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
-                             ? m->offload->mapped_experts().planned_rows()
+                             ? m->offload->mapped_experts().gather_rows()
                              : 0;
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {

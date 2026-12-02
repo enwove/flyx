@@ -188,7 +188,8 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       // When grp.se is requested, keep the median across repetitions (resistant to scheduling outliers) and compute
       // the sample standard error; otherwise keep the fastest repetition as before.
       const int warm = 1, timed = std::max(1, grp.timed_rounds);
-      const int reps = std::max(1, grp.repeats);
+      int reps = std::max(1, grp.repeats);
+      const bool extend_fast = !grp.se && reps == 1;
       const bool use_given_drafts = grp.draft_tokens && !grp.draft_tokens->empty() && grp.widths &&
                                     i < grp.widths->size() && (*grp.widths)[i] > 0;
       const int seq_cap = static_cast<int>(prompt.size()) + Scratch::kRoom;
@@ -232,10 +233,14 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
           ok = call(api->read(seq, &r));
           if (ok) --in_flight;
         }
-        const double t = (os::now_ms() - t0) / timed;
+        const double elapsed = os::now_ms() - t0;
+        const double t = elapsed / timed;
         if (ok) {
           if (rep == 0 || t < best) best = t;
           if (grp.se) rep_samples.push_back(t);
+          // A single-rep burst shorter than ~30 ms is vulnerable to one OS scheduling quantum under parallel CPU load;
+          // run two extra reps and keep the fastest so one preemption spike cannot invert relative round costs.
+          if (extend_fast && rep == 0 && elapsed < 30.0) reps = 3;
         }
       }
       if (ok) {
@@ -618,18 +623,20 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
   const double t_crit = offload_t_crit(timing_reps);
   const double t_plain_0 = std::clamp(plain_ms_no_lookup, 0.0, plain_ms);
 
-  // First pass: evaluate narrow widths (<= FLYX_MAX_ROWS - 1) to find the widest narrow cap that beats disabling
-  // lookup (accounting for both per-hit speed and the permanent gather-buffer displacement penalty on misses).
-  size_t max_narrow_idx = n;
+  // First pass: evaluate narrow widths (<= FLYX_MAX_ROWS - 1) to find the passing narrow cap with the lowest
+  // blended cost per token (accounting for both per-hit speed and permanent gather/graph VRAM displacement on misses).
+  size_t best_narrow_idx = n;
+  double best_passing_blend = std::numeric_limits<double>::infinity();
+  bool have_timed_winner = false;
   for (size_t i = 0; i < n; ++i) {
     const int w = given_widths[i];
     if (w <= 0 || w > FLYX_MAX_ROWS - 1) continue;
     const bool timed = i < lookup_timed.size() && lookup_timed[i] && i < lookup_ms.size() && lookup_ms[i] > 0.0;
     if (!timed) {
-      // Untimed width cannot be proven slower; keep conservatively.
-      if (w > ev.max_narrow_width) {
+      // Untimed width cannot be proven slower; keep conservatively only if no timed narrow width won.
+      if (!have_timed_winner && w > ev.max_narrow_width) {
         ev.max_narrow_width = w;
-        max_narrow_idx = i;
+        best_narrow_idx = i;
       }
       continue;
     }
@@ -656,9 +663,16 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
     if (ev.best_blended_ms_per_tok == 0.0 || blend_ms_tok < ev.best_blended_ms_per_tok)
       ev.best_blended_ms_per_tok = blend_ms_tok;
 
-    if (!slower_on_hit && !slower_than_disabled && w > ev.max_narrow_width) {
-      ev.max_narrow_width = w;
-      max_narrow_idx = i;
+    if (!slower_on_hit && !slower_than_disabled) {
+      const bool strictly_better = !have_timed_winner || blend_ms_tok + 1e-6 < best_passing_blend;
+      const bool tie_narrower =
+          have_timed_winner && std::abs(blend_ms_tok - best_passing_blend) <= 1e-6 && w < ev.max_narrow_width;
+      if (strictly_better || tie_narrower) {
+        have_timed_winner = true;
+        best_passing_blend = blend_ms_tok;
+        ev.max_narrow_width = w;
+        best_narrow_idx = i;
+      }
     }
   }
 
@@ -672,8 +686,8 @@ OffloadLookupEval evaluate_offload_lookup(const std::vector<int>& given_widths, 
   // that is not proven slower than plain decoding on a hit (narrower widths add zero extra gather rows), and keep
   // wide widths (> FLYX_MAX_ROWS - 1) only if FLYX_MAX_ROWS - 1 survived and they beat plain decoding at kWidePrior.
   const double t_plain_kept =
-      (max_narrow_idx < plain_ms_at_cap.size() && plain_ms_at_cap[max_narrow_idx] > 0.0)
-          ? std::min(plain_ms, plain_ms_at_cap[max_narrow_idx])
+      (best_narrow_idx < plain_ms_at_cap.size() && plain_ms_at_cap[best_narrow_idx] > 0.0)
+          ? std::min(plain_ms, plain_ms_at_cap[best_narrow_idx])
           : plain_ms;
   const double scale_kept = t_plain_kept / plain_ms;
 

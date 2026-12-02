@@ -2971,6 +2971,7 @@ const char* last_error() { return g_error.c_str(); }
 
 int memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};  // host memory: no device budget to check
+  out->mapped_cold_host_share = -1.0;
   return 0;
 }
 

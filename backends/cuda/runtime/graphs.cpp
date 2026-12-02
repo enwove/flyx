@@ -245,11 +245,14 @@ void load_graph_kernels(cudaGraph_t g) {
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
-      g.mtp_steps += std::max(0, p->nodes[i].arg0);
+    if (p->nodes[i].kind == FLYX_NODE_DRAFT) {
+      g.drafted = true;
+      if (p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
+        g.mtp_steps += std::max(0, p->nodes[i].arg0);
+    }
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
-  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1);
+  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1, g.drafted);
 }
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
@@ -264,13 +267,15 @@ void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs.erase(p);
   if (m->offload && m->offload->maps_experts()) {
-    int rows = 0;
+    int gather = 0, planned = 0;
     for (const auto& [plan, g] : m->round_graphs) {
-      (void)g;
       const int r = plan->width + 1;
-      if (r > 1 && r <= FLYX_MAX_ROWS && r > rows) rows = r;
+      if (r > 1 && r <= FLYX_MAX_ROWS) {
+        if (r > gather) gather = r;
+        if (g.drafted && r > planned) planned = r;
+      }
     }
-    m->offload->mapped_experts().set_planned_rows(rows);
+    m->offload->mapped_experts().set_rows(gather, planned);
   }
 }
 

@@ -19,7 +19,10 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   lookup_widths_ = lookup_widths;
   lookup_cost_ = lookup_cost_ms;
   lookup_costs_ = lookup_costs;
-  lookup_accept_ = 0.75;
+  lookup_accept_ = kLookAcceptInit;
+  lookup_accept_sum_ = kLookAcceptPrior * kLookAcceptInit;
+  lookup_accept_n_ = kLookAcceptPrior;
+  lookup_tried_ = false;
   int n_drafters = 0;
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
   priced_.engine = costs;
@@ -63,6 +66,10 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
 void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   lookup_on_ = lookup && lookup_widths_ && !lookup_widths_->empty();
   lookup_mode_ = false;
+  lookup_tried_ = false;
+  lookup_accept_ = kLookAcceptInit;
+  lookup_accept_sum_ = kLookAcceptPrior * kLookAcceptInit;
+  lookup_accept_n_ = kLookAcceptPrior;
   rests_until_ = 0;
   wide_ok_ = wide;
   adaptive_on_ = adaptive;
@@ -97,6 +104,80 @@ double RoundChooser::lookup_cost(size_t k) const {
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
 }
 
+double RoundChooser::lookup_baseline_rate(int context) const {
+  if (!lookup_cost_ && !lookup_costs_) return 0.0;
+  double best = 0.0;
+  if (widths_ && drafters_) {
+    for (size_t i = 0; i < widths_->size(); ++i) {
+      if ((*drafters_)[i] < 0) {
+        const double c = spec_.cost(i, context);
+        if (c > 0.0) best = std::max(best, 1.0 / c);
+        break;
+      }
+    }
+    bool forced = false, untried = false;
+    const size_t alt = static_cast<size_t>(spec_.preview(context, FLYX_MAX_ROWS - 1, true, &forced, &untried));
+    if (!untried && alt < widths_->size()) {
+      const double c = spec_.cost(alt, context);
+      if (c > 0.0) best = std::max(best, spec_.round_tokens(alt) / c);
+    }
+  }
+  return best;
+}
+
+void RoundChooser::best_lookup_candidate(int max_lookup, int* out_pref, double* out_rate) const {
+  int narrow = -1;
+  double narrow_rate = -1.0;
+  if (!lookup_tried_) {
+    // Before any lookup observation in this reply, probe the widest narrow width as long as a full hit can beat
+    // baseline (falling back to the highest full-hit-rate narrow width if not). This keeps untried probing invariant
+    // to sub-millisecond timing jitter across linear-cost backends like cpu_ref while skipping lookup immediately
+    // when even 100% acceptance cannot beat plain.
+    const double base_rate = lookup_baseline_rate(context_);
+    int widest = -1;
+    double widest_rate = -1.0;
+    for (int k = 0; k <= max_lookup; ++k) {
+      const int w = (*lookup_widths_)[size_t(k)];
+      if (w > FLYX_MAX_ROWS - 1) continue;
+      const double rate = (1.0 + double(w)) / lookup_cost(size_t(k));
+      widest = k;
+      widest_rate = rate;
+      if (narrow < 0 || rate >= narrow_rate) {
+        narrow = k;
+        narrow_rate = rate;
+      }
+    }
+    if (widest >= 0 && (base_rate <= 0.0 || widest_rate > base_rate)) {
+      narrow = widest;
+      narrow_rate = widest_rate;
+    }
+  } else {
+    for (int k = 0; k <= max_lookup; ++k) {
+      const int w = (*lookup_widths_)[size_t(k)];
+      if (w > FLYX_MAX_ROWS - 1) continue;
+      const double rate = (1.0 + lookup_accept_ * double(w)) / lookup_cost(size_t(k));
+      if (narrow < 0 || rate >= narrow_rate) {
+        narrow = k;
+        narrow_rate = rate;
+      }
+    }
+  }
+  int pref = narrow < 0 ? max_lookup : narrow;
+  const int pw0 = (*lookup_widths_)[size_t(pref)];
+  double best_rate = pw0 > FLYX_MAX_ROWS - 1 ? lookup_rate(size_t(pref)) : narrow_rate;
+  if (wide_ready())  // the best narrow round or a wide one, whichever is expected to give the most tokens a millisecond
+    for (int k = std::max(narrow, 0); k <= max_lookup; ++k) {
+      if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) continue;
+      const double r = lookup_rate(size_t(k));
+      if (r > lookup_rate(size_t(pref))) {
+        pref = k;
+        best_rate = r;
+      }
+    }
+  *out_pref = pref;
+  *out_rate = best_rate;
+}
+
 double RoundChooser::Priced::unscaled(size_t round, int context) const {
   if (engine) return engine->cost(round, context);
   const double more = per_token ? (*per_token)[round] * std::max(0, context - at) : 0.0;
@@ -124,21 +205,19 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
   }
   if (max_lookup >= 0) {
-    // the widest a round of FLYX_MAX_ROWS rows takes, or a wider one once a copy has been accepted whole (solo)
-    int narrow = -1;
-    for (int k = 0; k <= max_lookup; ++k)
-      if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) narrow = k;
-    int pref = narrow < 0 ? max_lookup : narrow;
-    if (wide_ready())  // the narrow round or a wide one, whichever is expected to give the most tokens a millisecond
-      for (int k = std::max(narrow, 0); k <= max_lookup; ++k)
-        if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
-    for (int k = 0; k <= max_lookup; ++k) {
-      const int w = (*lookup_widths_)[size_t(k)];
-      const bool wide = w > FLYX_MAX_ROWS - 1;
-      if (wide && k != pref) continue;
-      out->push_back({{true, size_t(k), w, -1}, 1.0 + lookup_accept_ * w, lookup_cost(size_t(k)), !wide, k == pref});
+    int pref = 0;
+    double best_rate = 0.0;
+    best_lookup_candidate(max_lookup, &pref, &best_rate);
+    const double base_rate = lookup_baseline_rate(context_);
+    if (base_rate <= 0.0 || best_rate > base_rate) {
+      for (int k = 0; k <= max_lookup; ++k) {
+        const int w = (*lookup_widths_)[size_t(k)];
+        const bool wide = w > FLYX_MAX_ROWS - 1;
+        if (wide && k != pref) continue;
+        out->push_back({{true, size_t(k), w, -1}, 1.0 + lookup_accept_ * w, lookup_cost(size_t(k)), !wide, k == pref});
+      }
+      return;
     }
-    return;
   }
   // A round that runs alone: a tree's (launch_batch), or one of more rows than a round of several sessions holds.  (A
   // drafter's warm-up is no tree: it may go out with other sessions' rounds, its canvas pass a sequence at a time.)
@@ -273,10 +352,16 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       }
       if (round.width > 0) {
         const double frac = static_cast<double>(std::min(accepted, round.width)) / round.width;
-        lookup_accept_ = 0.9 * lookup_accept_ + 0.1 * frac;
+        lookup_accept_sum_ = kLookAcceptDecay * lookup_accept_sum_ + frac;
+        lookup_accept_n_ = kLookAcceptDecay * lookup_accept_n_ + 1.0;
+        lookup_accept_ = lookup_accept_sum_ / lookup_accept_n_;
+        lookup_tried_ = true;
       }
       const int worth = std::min(kLookupWorth, round.width);
-      if (accepted < worth) {  // a rest: the drafter's rounds, two in flight
+      const double base_rate = lookup_baseline_rate(static_cast<int>(tokens.size()));
+      const bool cost_unprofitable =
+          base_rate > 0.0 && (double(accepted) + 1.0) / lookup_cost(round.index) < base_rate;
+      if (accepted < worth || cost_unprofitable) {  // a rest: the drafter's/plain rounds, two in flight
         rests_until_ = tokens.size() + kLookupRest;
         lookup_mode_ = false;
       }
@@ -336,11 +421,22 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     run_drafter_ = run ? round.drafter : -1;
     run_width_ = run ? eff_w : 0;
   }
-  // Text that also appears earlier: launch nothing more until the round
-  // ahead is read, then draft by lookup from where it ends.
+  // Text that also appears earlier: launch nothing more until the round ahead is read, then draft by lookup from
+  // where it ends, provided lookup is expected to beat the baseline (plain / tried drafter) rate.
   if (learn && in_flight > 0 && !lookup_mode_ && looks_up(tokens.size())) {
     lookup_.sync(tokens);
-    lookup_mode_ = lookup_.propose(tokens, 1, &proposal_) > 0;
+    if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0) {
+      int max_lookup = -1;
+      for (size_t k = 0; k < lookup_widths_->size(); ++k)
+        if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
+      if (max_lookup >= 0) {
+        int pref = 0;
+        double best_rate = 0.0;
+        best_lookup_candidate(max_lookup, &pref, &best_rate);
+        const double base_rate = lookup_baseline_rate(static_cast<int>(tokens.size()));
+        lookup_mode_ = base_rate <= 0.0 || best_rate > base_rate;
+      }
+    }
   }
 }
 

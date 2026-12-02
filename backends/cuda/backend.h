@@ -462,6 +462,7 @@ struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
   int mtp_steps = 0;      // its MTP draft steps
   bool counted = false;
+  bool drafted = false;   // lowers a neural drafter (FLYX_NODE_DRAFT), not prompt lookup (FLYX_NODE_GIVEN)
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
@@ -1595,9 +1596,9 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
-// Pre-open estimate of a session's round CUDA graph room from graph_prices(cc) and model blocks/drafters.
+// Pre-open estimate of a session's round CUDA graph room from graph_prices(cc) and model blocks/drafters/lookup plans.
 uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
-                             bool allows_batch);
+                             bool allows_batch, int lookup_plans = 0);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
 void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the

@@ -2789,7 +2789,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       cc = prop.major * 10 + prop.minor;
     else
       (void)cudaGetLastError();
-    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.mapped_expert_bytes > 0, allows_graphs);
+    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.mapped_expert_bytes > 0, allows_graphs,
+                                                opts ? opts->lookup_plans : 0);
   }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =
@@ -2801,7 +2802,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 }
 
 uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
-                             bool allows_batch) {
+                             bool allows_batch, int lookup_plans) {
   if (!bo.graphs || bo.profile) return 0;
   const GraphPrices price = graph_prices(cc);
   auto graph_bytes = [&](size_t kernels, size_t forks) -> uint64_t {
@@ -2833,6 +2834,7 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
     if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft)
       target_kv_visits += std::max(1, desc.states[i].layers);
   int target_attn_blocks = 0;
+  size_t target_moe_blocks = 0;
   size_t layer_kernels = 0, layer_forks = 0;
   bool has_mtp = false, has_dflash = false, has_dspark = false, has_eagle4 = false, has_dv = false;
   int dspark_layers = 0, dspark_block = 0, dflash_layers = 0, dv_layers = 0;
@@ -2878,6 +2880,7 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
         layer_forks += 1;
         break;
       case FLYX_BLOCK_MOE:
+        ++target_moe_blocks;
         layer_kernels += mapped_experts ? 14 : 10;
         layer_forks += mapped_experts ? 4 : 2;
         break;
@@ -2897,30 +2900,38 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
   const size_t target_kernels = 24 + kGraphHeadNodes + layer_kernels * size_t(loop_factor);
   const size_t target_forks = layer_forks * size_t(loop_factor);
   const uint64_t plain_graph = graph_bytes(target_kernels, target_forks);
+  // Multi-row verification rounds on mapped MoE models add per-visit gather/overlap kernels and forks beyond 1-row plain.
+  const size_t moe_visits = target_moe_blocks * size_t(loop_factor);
+  const size_t gather_k = (mapped_experts && bo.expert_gather) ? moe_visits * 9 : 0;
+  const size_t gather_f = (mapped_experts && bo.expert_gather) ? moe_visits * 4 : 0;
+  const uint64_t lookup_graph = graph_bytes(target_kernels + gather_k, target_forks + gather_f);
 
-  // Sum the round plans lowered by the engine: 1 plain plan plus drafter fixed/adaptive plans (or lookup plans when
-  // no neural drafter is active), and 1 batch-graph share of the largest fixed non-tree plan (graph_keep).
+  // Sum the round plans lowered by the engine: 1 plain plan plus drafter fixed/adaptive plans and any active lookup
+  // plans, plus 1 batch-graph share of the largest fixed non-tree plan (graph_keep).
   uint64_t keep = plain_graph;
   uint64_t largest_fixed = plain_graph;
   const bool has_drafter = has_mtp || has_dflash || has_dspark || has_eagle4 || has_dv;
-  if (!has_drafter) {
-    // Plain + prompt lookup fixed plans (typically 2-3 lookup widths; each reuses target pass without draft steps).
-    keep += 2 * plain_graph;
-  } else {
+  const int n_lookup = lookup_plans < 0 ? 0 : (lookup_plans > 0 ? lookup_plans : (has_drafter ? 0 : 3));
+  if (n_lookup > 0) {
+    keep += uint64_t(n_lookup) * lookup_graph;
+    largest_fixed = std::max(largest_fixed, lookup_graph);
+  }
+  if (has_drafter) {
     auto add_sequential = [&](int draft_layers, int max_steps, int n_fixed, int adaptive_bodies) {
       const size_t step_k = size_t(draft_layers) * 18 + 20;
       const size_t step_f = size_t(draft_layers) * 4 + 4;
       const size_t avg_steps = size_t(std::max(1, (max_steps + 1) / 2));
-      const uint64_t avg_fixed = graph_bytes(target_kernels + avg_steps * step_k, target_forks + avg_steps * step_f);
-      const uint64_t max_fixed =
-          graph_bytes(target_kernels + size_t(max_steps) * step_k, target_forks + size_t(max_steps) * step_f);
+      const uint64_t avg_fixed =
+          graph_bytes(target_kernels + gather_k + avg_steps * step_k, target_forks + gather_f + avg_steps * step_f);
+      const uint64_t max_fixed = graph_bytes(target_kernels + gather_k + size_t(max_steps) * step_k,
+                                             target_forks + gather_f + size_t(max_steps) * step_f);
       keep += uint64_t(n_fixed) * avg_fixed;
       largest_fixed = std::max(largest_fixed, max_fixed);
       if (adaptive_bodies > 1) {
         // Adaptive conditional round graph: outer draft steps plus one conditional verify body per checkpoint.
         const uint64_t draft_outer = graph_bytes(size_t(max_steps) * step_k + size_t(adaptive_bodies) * 4,
                                                  size_t(max_steps) * step_f);
-        keep += draft_outer + uint64_t(adaptive_bodies) * plain_graph;
+        keep += draft_outer + uint64_t(adaptive_bodies) * lookup_graph;
       }
     };
     if (has_dspark) {
@@ -2934,13 +2945,14 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
     if (has_dflash) {
       const size_t block_k = size_t(dflash_layers) * 16 + 24;
       const size_t block_f = size_t(dflash_layers) * 3 + 4;
-      const uint64_t df_graph = graph_bytes(target_kernels + block_k, target_forks + block_f);
+      const uint64_t df_graph = graph_bytes(target_kernels + gather_k + block_k, target_forks + gather_f + block_f);
       keep += 3 * df_graph;
       largest_fixed = std::max(largest_fixed, df_graph);
     }
     if (has_dv) {
       const size_t dv_k = size_t(dv_layers) * 16 + 32;
-      const uint64_t dv_graph = graph_bytes(target_kernels + dv_k, target_forks + size_t(dv_layers) * 2);
+      const uint64_t dv_graph =
+          graph_bytes(target_kernels + gather_k + dv_k, target_forks + gather_f + size_t(dv_layers) * 2);
       keep += 6 * dv_graph;
       largest_fixed = std::max(largest_fixed, dv_graph);
     }

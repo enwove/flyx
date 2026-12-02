@@ -1338,9 +1338,14 @@ void graph_room_estimate_and_keep() {
   const uint64_t plain_86 = estimate_graph_room(desc, bo, 86, false, true);
   const uint64_t plain_nobatch = estimate_graph_room(desc, bo, 120, false, false);
   const uint64_t plain_mapped = estimate_graph_room(desc, bo, 120, true, true);
+  const uint64_t plain_no_lk = estimate_graph_room(desc, bo, 120, true, true, -1);
+  const uint64_t plain_lk1 = estimate_graph_room(desc, bo, 120, true, true, 1);
+  const uint64_t plain_lk3 = estimate_graph_room(desc, bo, 120, true, true, 3);
   require(plain_120 > 0 && plain_86 > 2 * plain_120, "sm_86 graph room scales above 2x sm_120 via graph_prices(cc)");
   require(plain_nobatch < plain_120, "disabling batching reduces estimated graph room");
   require(plain_mapped > plain_120, "mapped experts add kernel/fork nodes to estimated graph room");
+  require(plain_no_lk > 0 && plain_no_lk < plain_lk1 && plain_lk1 < plain_lk3 && plain_lk3 == plain_mapped,
+          "lookup_plans monotonically scales estimated graph room (-1 < 1 < 3 == default)");
 
   // Looped architecture: 2x KV visits over the same physical attention blocks increases estimated graph room.
   kv.layers = 8;
@@ -1361,11 +1366,13 @@ void graph_room_estimate_and_keep() {
 
   // estimate_load populates graph_room_bytes independently of session_bytes and min_runtime_bytes.
   const flyx_backend_api* api = flyx_backend_get_api();
-  flyx_open_options oo_on{}, oo_off{};
-  oo_on.max_ctx = oo_off.max_ctx = 512;
+  flyx_open_options oo_on{}, oo_off{}, oo_no_lk{};
+  oo_on.max_ctx = oo_off.max_ctx = oo_no_lk.max_ctx = 512;
   oo_on.options = "graphs=1";
+  oo_no_lk.options = "graphs=1";
+  oo_no_lk.lookup_plans = -1;
   oo_off.options = "graphs=0";
-  flyx_load_estimate est_on{}, est_off{};
+  flyx_load_estimate est_on{}, est_off{}, est_no_lk{};
   flyx_model_desc min_desc{};
   flyx_block min_blocks[2]{};
   min_blocks[0].kind = FLYX_BLOCK_ATTN;
@@ -1375,10 +1382,12 @@ void graph_room_estimate_and_keep() {
   min_desc.n_states = 1;
   min_desc.states = &kv;
   require(api->estimate_load(&min_desc, &oo_on, 8ull << 30, 8ull << 30, &est_on) == 0 &&
+              api->estimate_load(&min_desc, &oo_no_lk, 8ull << 30, 8ull << 30, &est_no_lk) == 0 &&
               api->estimate_load(&min_desc, &oo_off, 8ull << 30, 8ull << 30, &est_off) == 0,
-          "estimate_load succeeds with graphs=1 and graphs=0");
-  require(est_on.graph_room_bytes > 0 && est_off.graph_room_bytes == 0,
-          "estimate_load sets graph_room_bytes when graphs are enabled and 0 when disabled");
+          "estimate_load succeeds with graphs=1, lookup_plans=-1, and graphs=0");
+  require(est_on.graph_room_bytes > est_no_lk.graph_room_bytes && est_no_lk.graph_room_bytes > 0 &&
+              est_off.graph_room_bytes == 0,
+          "estimate_load prices lookup_plans in graph_room_bytes (default > lookup_plans=-1 > graphs=0)");
   require(est_on.session_bytes == est_off.session_bytes && est_on.min_runtime_bytes == est_off.min_runtime_bytes,
           "graph_room_bytes does not mutate session_bytes or min_runtime_bytes");
 
@@ -2698,33 +2707,180 @@ void gather_rows_shrink_on_plan_free() {
     require(api->lower(m, &rd0_prog, &rd0) == 0, "lower w=0 round");
     flyx_seq_size sz0{};
     require(api->seq_size(m, &layout, &sz0) == 0, "seq_size with w=0 only");
-    require(m->offload->mapped_experts().planned_rows() == 0, "w=0 only plans 0 gather rows");
+    require(m->offload->mapped_experts().gather_rows() == 0 && m->offload->mapped_experts().planned_rows() == 0,
+            "w=0 only plans 0 gather and planned rows");
 
     require(api->lower(m, &rd3_prog, &rd3) == 0 && api->lower(m, &rd15_prog, &rd15) == 0,
             "lower w=3 and w=15 given rounds");
     flyx_seq_size sz16{};
     require(api->seq_size(m, &layout, &sz16) == 0, "seq_size with w=15");
-    require(m->offload->mapped_experts().planned_rows() == 16 && sz16.device > sz0.device,
-            "w=15 plans 16 gather rows and increases seq_size");
+    require(m->offload->mapped_experts().gather_rows() == 16 && m->offload->mapped_experts().planned_rows() == 0 &&
+                sz16.device > sz0.device,
+            "w=15 given plan sets gather_rows=16, keeps planned_rows=0, and increases seq_size");
 
     api->plan_free(rd15);
     rd15 = nullptr;
     flyx_seq_size sz4{};
     require(api->seq_size(m, &layout, &sz4) == 0, "seq_size after freeing w=15");
-    require(m->offload->mapped_experts().planned_rows() == 4 && sz4.device < sz16.device && sz4.device > sz0.device,
-            "freeing w=15 shrinks planned_rows to 4 and reduces seq_size");
+    require(m->offload->mapped_experts().gather_rows() == 4 && m->offload->mapped_experts().planned_rows() == 0 &&
+                sz4.device < sz16.device && sz4.device > sz0.device,
+            "freeing w=15 shrinks gather_rows to 4 (planned_rows stays 0) and reduces seq_size");
 
     api->plan_free(rd3);
     rd3 = nullptr;
     flyx_seq_size sz_back{};
     require(api->seq_size(m, &layout, &sz_back) == 0, "seq_size after freeing w=3");
-    require(m->offload->mapped_experts().planned_rows() == 0 && sz_back.device == sz0.device,
-            "freeing w=3 shrinks planned_rows back to 0 and restores plain seq_size");
+    require(m->offload->mapped_experts().gather_rows() == 0 && m->offload->mapped_experts().planned_rows() == 0 &&
+                sz_back.device == sz0.device,
+            "freeing w=3 shrinks gather_rows back to 0 and restores plain seq_size");
     cleanup();
   } catch (...) {
     cleanup();
     throw;
   }
+}
+
+// ABI 67 real-CUDA mapped-expert offload metrics:
+// 1) estimate_load::graph_room_bytes reflects flyx_open_options::lookup_plans (-1 < 3).
+// 2) memory() on a fresh mapped open without profile reports mapped_read_bytes_per_ms > 0,
+//    mapped_resident_visit_ms > 0, and mapped_cold_host_share == -1.0 (unmeasured sentinel).
+// 3) memory() with an expert_prior whose cold experts all have score 0 reports mapped_cold_host_share == 0.0 (true 0).
+// 4) memory() with partial cold scores across a looped layer (2 visits) and an unlooped layer (1 visit) weights
+//    per-layer cold share linearly by visits * top_k rather than visits^2 pooling.
+void mapped_offload_abi_metrics() {
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > (4u << 20)) {
+    std::printf("  skip mapped_offload_abi_metrics: the driver maps no expert pages at <= 4 MiB granularity\n");
+    return;
+  }
+  constexpr int H = 256, I = 512, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint16_t> gu0_w(size_t(E) * 2 * I * H, 0);
+  const std::vector<uint16_t> down0_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> gu1_w(size_t(E) * 2 * I * H, 0);
+  const std::vector<uint16_t> down1_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+
+  std::array<uint16_t, E> prior0{}, prior1{};
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu0{"gate_up0", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu0_w.data(), gu0_w.size() * 2};
+  flyx_tensor_view tv_down0{"down0", FLYX_DT_BF16, 3, {E, H, I}, down0_w.data(), down0_w.size() * 2};
+  flyx_tensor_view tv_gu1{"gate_up1", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu1_w.data(), gu1_w.size() * 2};
+  flyx_tensor_view tv_down1{"down1", FLYX_DT_BF16, 3, {E, H, I}, down1_w.data(), down1_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm},  {&tv_router}, {&tv_gu0},
+                           {&tv_down0}, {&tv_gu1},   {&tv_down1},  {&tv_head}};
+
+  auto make_moe = [&](int gu_idx, int down_idx, const uint16_t* prior) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    auto& mb = b.moe;
+    mb.hidden = H;
+    mb.inter = I;
+    mb.n_experts = E;
+    mb.top_k = 4;
+    mb.gating = 1;
+    mb.norm_weights = 1;
+    mb.route_scale = 1.f;
+    mb.norm_eps = 1e-20f;
+    mb.norm = {1, 0, 0.0, 1e-6};
+    mb.router = 2;
+    mb.router_bias = -1;
+    mb.gate_up = gu_idx;
+    mb.down = down_idx;
+    mb.post_conv = mb.res_query = mb.sconv = -1;
+    mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+    mb.expert_prior = prior;
+    return b;
+  };
+
+  flyx_block blocks[5]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  // Layer 0 (weights 3,4) is visited twice (blocks 1 and 3); Layer 1 (weights 5,6) is visited once (block 2).
+  blocks[1] = make_moe(3, 4, prior0.data());
+  blocks[2] = make_moe(5, 6, prior1.data());
+  blocks[3] = make_moe(3, 4, prior0.data());
+  blocks[4].kind = FLYX_BLOCK_HEAD;
+  blocks[4].head = {H, V, {1, 0, 0.0, 1e-6}, 7, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 8;
+  d.blocks = blocks;
+  d.n_blocks = 5;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  // 1) estimate_load prices lookup_plans (-1 vs 3) into graph_room_bytes on a mapped MoE model.
+  {
+    flyx_open_options oo_no_lk{}, oo_lk3{};
+    oo_no_lk.options = oo_lk3.options = "head_cert=0,blocks=bf16,graphs=1";
+    oo_no_lk.gpu_experts_plus_one = oo_lk3.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    oo_no_lk.lookup_plans = -1;
+    oo_lk3.lookup_plans = 3;
+    flyx_load_estimate est_no_lk{}, est_lk3{};
+    require(api->estimate_load(&d, &oo_no_lk, 8ull << 30, 8ull << 30, &est_no_lk) == 0 &&
+                api->estimate_load(&d, &oo_lk3, 8ull << 30, 8ull << 30, &est_lk3) == 0,
+            "mapped_offload_abi_metrics: estimate_load succeeds");
+    require(est_no_lk.graph_room_bytes > 0 && est_lk3.graph_room_bytes > est_no_lk.graph_room_bytes,
+            "mapped_offload_abi_metrics: lookup_plans=3 increases graph_room_bytes over lookup_plans=-1");
+  }
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-abi67-metrics";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  auto query_mem = [&](const std::string& opt_str) {
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_offload_abi_metrics: open mapped MoE model");
+    flyx_memory_info mi{};
+    require(api->memory(m, &mi) == 0, "mapped_offload_abi_metrics: memory() succeeds");
+    api->close(m);
+    return mi;
+  };
+
+  // 2) Unmeasured (expert_profile=0): mapped_cold_host_share == -1.0, read rate and resident visit time > 0.
+  {
+    const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=0");
+    require(mi.mapped_read_bytes_per_ms > 0.0,
+            "mapped_offload_abi_metrics: measure_reads() reports positive mapped_read_bytes_per_ms");
+    require(mi.mapped_resident_visit_ms > 0.0,
+            "mapped_offload_abi_metrics: measure_reads() reports positive mapped_resident_visit_ms");
+    require(mi.mapped_cold_host_share == -1.0,
+            "mapped_offload_abi_metrics: unmeasured mapped_cold_host_share returns -1.0 sentinel");
+  }
+
+  // 3) True measured zero cold share: hot half has score 1000, cold half has score 0 -> mapped_cold_host_share == 0.0.
+  for (int e = 0; e < E; ++e) {
+    prior0[size_t(e)] = e < E / 2 ? 0 : 1000;
+    prior1[size_t(e)] = e < E / 2 ? 0 : 1000;
+  }
+  {
+    const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
+    require(mi.mapped_cold_host_share == 0.0,
+            "mapped_offload_abi_metrics: all-resident scored prior reports true 0.0 (not -1.0)");
+  }
+
+  // 4) Looped (visits=2, cold share 0.25) + unlooped (visits=1, cold share 0.0):
+  //    Linear weighting by visits*top_k gives (2*0.25 + 1*0.0) / (2 + 1) = 1/6 (~0.1667),
+  //    distinct from visits^2 weighting (0.20) and unweighted average (0.125).
+  for (int e = 0; e < E; ++e) {
+    prior0[size_t(e)] = e < E / 2 ? 100 : 300;
+    prior1[size_t(e)] = e < E / 2 ? 0 : 400;
+  }
+  {
+    const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
+    require(std::abs(mi.mapped_cold_host_share - (1.0 / 6.0)) < 1e-4,
+            "mapped_offload_abi_metrics: looped layer cold_host_share weighted linearly by visits (expected 1/6)");
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
 }
 }  // namespace
 
@@ -2796,6 +2952,7 @@ int main(int argc, char** argv) {
     page_move_faults();
     refused_page_moves();
     gather_rows_shrink_on_plan_free();
+    mapped_offload_abi_metrics();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

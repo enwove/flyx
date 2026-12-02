@@ -1556,6 +1556,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   host_keep_profile_.cgroup_kernel_accounted ? 1 : 0);
     }
   }
+  auto planned_lookup_count = [&](bool lookup_on, int lookup_cap) -> int32_t {
+    if (!opt_.speculative || !lookup_on || lookup_cap == 0) return -1;
+    int32_t count = 0;
+    for (int w : plan::given_widths())
+      if (w > 0 && w <= FLYX_MAX_ROWS - 1 && (lookup_cap < 0 || w <= lookup_cap)) ++count;
+    return count > 0 ? count : -1;
+  };
   auto make_open_options = [&]() {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
@@ -1577,6 +1584,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.vision_quant = to_abi_vision_quant(vquant);
     oo.draft_weights = to_abi_draft_weights(cur_dw);
     oo.device_reserve = device_reserve(device_.mem_total);
+    oo.lookup_plans = planned_lookup_count(opt_.lookup, lookup_max_width_);
     return oo;
   };
 
@@ -1866,7 +1874,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const std::string room_dir =
       interfaces::strata_cache_enabled(strata_dir, clean_backend_opts) ? strata_dir : std::string();
   // Active gather-buffer row count (<= FLYX_MAX_ROWS, or 0 when only 1-row plain decoding is lowered): exact
-  // counterpart of CUDA ExpertAddressSpace::planned_rows() for the current model, drafter, and lookup width cap.
+  // counterpart of CUDA ExpertAddressSpace::gather_rows() for the current model, drafter, and lookup width cap.
   auto needed_gather_rows = [&](const interfaces::Model& m, bool lookup_on, int lookup_cap) -> int {
     if (!opt_.speculative) return 0;
     int rows = 0;
@@ -3888,6 +3896,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const double plain_se =
               plain_idx < round_ms_se_.size() && round_ms_se_[plain_idx] > 0.0 ? round_ms_se_[plain_idx] : 0.0;
           const auto eval_oo = make_open_options();
+          const uint64_t one_sess =
+              budget_.whole_bytes ? budget_.whole_bytes
+                                  : uint64_t(std::max<int64_t>(0, session_at(cur_est, prefill_chunk_)));
+          const int eval_sessions =
+              (one_sess > 0 && budget_.sessions_room > 0)
+                  ? std::clamp<int>(int(budget_.sessions_room / one_sess), 1, std::max(1, keep_sessions))
+                  : std::max(1, keep_sessions);
           auto gpu_footprint = [&](const flyx_load_estimate& e, int gather_rows) -> uint64_t {
             uint64_t rt = e.min_runtime_bytes;
             if (e.session_bytes) {
@@ -3896,19 +3911,22 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   std::max<int64_t>(0, int64_t(e.session_bytes) +
                                            int64_t(prefill_chunk_ - 256) * int64_t(e.session_row_bytes)) +
                   gather;
-              rt = uint64_t(sess) + e.graph_room_bytes + e.prefill_fixed_bytes +
+              rt = uint64_t(eval_sessions) * (uint64_t(sess) + e.graph_room_bytes) + e.prefill_fixed_bytes +
                    uint64_t(std::max(prefill_chunk_, 0)) * e.prefill_row_bytes;
             }
             return e.weights_bytes + rt;
           };
-          // Estimate plain decoding latency on `target_m` after reclaiming VRAM down to `cand_gather_rows`
-          // relative to `target_fp` (symmetric footprint comparison without one-sided session_extra).
+          // Estimate plain decoding latency on `target_m` after reclaiming VRAM down to `cand_gather_rows` and
+          // `cand_lookup_plans` relative to `target_fp` (symmetric footprint comparison without one-sided extra).
           auto estimate_reclaimed_plain = [&](const interfaces::Model& target_m, uint64_t target_fp,
-                                              int cand_gather_rows, int* out_exp, int* out_lay) -> double {
+                                              int cand_gather_rows, int32_t cand_lookup_plans, int* out_exp,
+                                              int* out_lay) -> double {
             int cand_exp = resident_experts;
             int cand_lay = resident_layers;
+            auto base_oo = eval_oo;
+            base_oo.lookup_plans = cand_lookup_plans;
             flyx_load_estimate base_cur{};
-            if (api_->estimate_load(&target_m.desc(), &eval_oo, eval_free, eval_total, &base_cur) != 0) {
+            if (api_->estimate_load(&target_m.desc(), &base_oo, eval_free, eval_total, &base_cur) != 0) {
               if (out_exp) *out_exp = cand_exp;
               if (out_lay) *out_lay = cand_lay;
               return plain_ms;
@@ -3918,7 +3936,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               int lo = resident_experts, hi = cur_est.experts_per_layer;
               while (lo <= hi) {
                 const int mid = lo + (hi - lo) / 2;
-                auto opts = eval_oo;
+                auto opts = base_oo;
                 opts.gpu_experts_plus_one = flyx_encode_cap(mid);
                 flyx_load_estimate e{};
                 if (api_->estimate_load(&target_m.desc(), &opts, eval_free, eval_total, &e) == 0 &&
@@ -3936,7 +3954,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               int lo = resident_layers, hi = cur_est.dense_layers;
               while (lo <= hi) {
                 const int mid = lo + (hi - lo) / 2;
-                auto opts = eval_oo;
+                auto opts = base_oo;
                 if (cand_exp >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(cand_exp);
                 opts.gpu_layers_plus_one = flyx_encode_cap(mid);
                 flyx_load_estimate e{};
@@ -3954,7 +3972,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (out_lay) *out_lay = cand_lay;
             if (cand_exp <= resident_experts && cand_lay <= resident_layers) return plain_ms;
             double mapped_rate = 0.0;
-            double cold_host_share = 0.0;
+            double cold_host_share = -1.0;
             double resident_visit_ms = 0.0;
             if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0) {
               mapped_rate = mi.mapped_read_bytes_per_ms;
@@ -3983,8 +4001,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
                 if (shape.experts > resident_experts)
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
-                if (cold_host_share > 0.0 && cold_host_share <= 1.0) {
-                  // Price actual warm-placed cold traffic from placement histograms instead of uniform routing.
+                if (cold_host_share >= 0.0 && cold_host_share <= 1.0) {
+                  // Price actual warm-placed cold traffic from placement histograms / observed decode hits instead
+                  // of uniform routing (0.0 is a measured zero cold share; < 0 is unmeasured).
                   const double cold_total_bytes = double(shape.moe_visits) * cold_host_share * double(shape.topk) *
                                                   double(shape.expert_bytes);
                   exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / mapped_rate);
@@ -4027,31 +4046,35 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               std::string why;
               if (auto plain_m = interfaces::open_model(file_, mo_plain, &why)) {
                 int plain_gather_rows = 0;
+                int32_t plain_lookup_plans = -1;
                 if (opt_.speculative && opt_.lookup) {
                   if (opt_.lookup_given) {
                     plain_gather_rows = needed_gather_rows(*plain_m, true, lookup_max_width_);
-                  } else if (cur_est.gather_row_bytes > 0 && !plans_.given.empty()) {
+                    plain_lookup_plans = planned_lookup_count(true, lookup_max_width_);
+                  } else if ((cur_est.gather_row_bytes > 0 || cur_est.graph_room_bytes > 0) && !plans_.given.empty()) {
                     // Check what lookup width cap (if any) would survive without the neural drafter so
-                    // disabling a slow drafter gets credit for reclaiming gather buffers when lookup also loses.
-                    const double t0 = estimate_reclaimed_plain(*plain_m, target_fp, 0, nullptr, nullptr);
+                    // disabling a slow drafter gets credit for reclaiming gather/graph VRAM when lookup also loses.
+                    const double t0 = estimate_reclaimed_plain(*plain_m, target_fp, 0, -1, nullptr, nullptr);
                     std::vector<double> t_cap(plans_.given_widths.size(), plain_ms);
                     for (size_t k = 0; k < plans_.given_widths.size(); ++k) {
                       const int w = plans_.given_widths[k];
                       if (w > 0 && w <= FLYX_MAX_ROWS - 1) {
-                        t_cap[k] = estimate_reclaimed_plain(
-                            *plain_m, target_fp, needed_gather_rows(*plain_m, true, w), nullptr, nullptr);
+                        t_cap[k] = estimate_reclaimed_plain(*plain_m, target_fp, needed_gather_rows(*plain_m, true, w),
+                                                            planned_lookup_count(true, w), nullptr, nullptr);
                       }
                     }
                     const auto lv = spec::evaluate_offload_lookup(plans_.given_widths, lookup_ms_, lookup_ms_se_,
                                                                   lookup_timed_, plain_ms, plain_se, true, t0, t_cap);
                     plain_gather_rows =
                         lv.keep_any ? needed_gather_rows(*plain_m, true, lv.max_narrow_width) : 0;
+                    plain_lookup_plans = lv.keep_any ? planned_lookup_count(true, lv.max_narrow_width) : -1;
                   } else {
                     plain_gather_rows = needed_gather_rows(*plain_m, true, lookup_max_width_);
+                    plain_lookup_plans = planned_lookup_count(true, lookup_max_width_);
                   }
                 }
-                plain_ms_est =
-                    estimate_reclaimed_plain(*plain_m, target_fp, plain_gather_rows, nullptr, nullptr);
+                plain_ms_est = estimate_reclaimed_plain(*plain_m, target_fp, plain_gather_rows, plain_lookup_plans,
+                                                        nullptr, nullptr);
               }
             }
 
@@ -4269,7 +4292,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const int no_lookup_rows = needed_gather_rows(*model_, false, 0);
             int no_lookup_exp = resident_experts, no_lookup_lay = resident_layers;
             const double plain_ms_no_lookup =
-                estimate_reclaimed_plain(*model_, target_fp, no_lookup_rows, &no_lookup_exp, &no_lookup_lay);
+                estimate_reclaimed_plain(*model_, target_fp, no_lookup_rows, -1, &no_lookup_exp, &no_lookup_lay);
             std::vector<double> plain_ms_at_cap(plans_.given_widths.size(), plain_ms);
             std::vector<int> cap_exp(plans_.given_widths.size(), resident_experts);
             std::vector<int> cap_lay(plans_.given_widths.size(), resident_layers);
@@ -4277,7 +4300,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               const int w = plans_.given_widths[k];
               if (w > 0 && w <= FLYX_MAX_ROWS - 1) {
                 const int rows = needed_gather_rows(*model_, true, w);
-                plain_ms_at_cap[k] = estimate_reclaimed_plain(*model_, target_fp, rows, &cap_exp[k], &cap_lay[k]);
+                plain_ms_at_cap[k] = estimate_reclaimed_plain(*model_, target_fp, rows, planned_lookup_count(true, w),
+                                                              &cap_exp[k], &cap_lay[k]);
               }
             }
             const spec::OffloadLookupEval lev =
@@ -4316,8 +4340,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 upsert_adj("lookup", "on", "off",
                            "Prompt lookup disabled while offloading weights (" + std::string(rate_buf) + ")");
                 if (reclaims_vram) {
+                  save_pending_room();
+                  init_room_cache();
                   tear_down();
-                  restart_fit(/*drafter_changed=*/true);
+                  restart_fit();
                   continue;
                 }
                 for (flyx_plan* p : plans_.given)
@@ -4354,8 +4380,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                            "Prompt lookup capped to width " + std::to_string(lev.max_narrow_width) +
                                " while offloading weights");
                 restore_pruned_drafter_adj();
+                save_pending_room();
+                init_room_cache();
                 tear_down();
-                restart_fit(/*drafter_changed=*/true);
+                restart_fit();
                 continue;
               }
               // Prune slow lookup widths in-place without reopening.

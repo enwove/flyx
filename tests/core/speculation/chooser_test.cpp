@@ -1213,5 +1213,95 @@ int main() {
                            std::to_string(pays) + " of 400)");
   }
 
+  // Cost-aware prompt lookup under expensive multi-row verification (e.g., offloaded MoE):
+  // 1) Picks the narrow width with the highest expected tok/ms rather than always preferring the widest narrow width.
+  // 2) Falls back to plain decoding (and keeps in_flight_limit() == 2) when no lookup width beats plain tok/ms.
+  // 3) Triggers kLookupRest when realized (accepted + 1) / lookup_cost trails plain tok/ms even if accepted >= 4.
+  {
+    const std::vector<int> plain_only_w = {0};
+    const std::vector<int> plain_only_d = {-1};
+    const std::vector<double> plain_only_cost = {10.0};  // plain rate = 0.100 tok/ms
+    const std::vector<int> lk_w = {3, 7, 15};
+
+    // Case 1: w=3 (20 ms -> 4/20 = 0.200) beats w=7 (50 ms -> 0.160) while w=15 (170 ms -> 16/170 = 0.094 <= 0.100)
+    // cannot even beat plain on a full hit -> picks w=3 directly, and stays on w=3 once observed.
+    {
+      const std::vector<double> lk_ms = {20.0, 50.0, 170.0};
+      RoundChooser c;
+      c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
+      c.begin(true);
+      const RoundChoice r = c.next(text, 0);
+      check(r.lookup && r.width == 3,
+            "cost-aware lookup picks highest-rate narrow width (w=3 over slower w=7/15, got w=" +
+                std::to_string(r.width) + ")");
+      std::vector<int32_t> after = text;
+      append(&after, passage, 8, 4);
+      c.result(r, true, 3, after, 0, true);
+      const RoundChoice r2 = c.next(after, 0);
+      check(r2.lookup && r2.width == 3,
+            "cost-aware lookup stays on highest-rate narrow width after observation (got w=" +
+                std::to_string(r2.width) + ")");
+    }
+
+    // Case 2: Even at 100% acceptance, no lookup width beats plain (w=3: 4/40=0.100, w=7: 8/80=0.100,
+    // w=15: 16/160=0.100 vs plain 0.100 tok/ms) -> skips lookup immediately AND keeps in_flight_limit() == 2.
+    {
+      const std::vector<double> lk_ms = {40.0, 80.0, 160.0};
+      RoundChooser c;
+      c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
+      c.begin(true);
+      const RoundChoice r0 = c.next(text, 0);
+      check(!r0.lookup && r0.drafter < 0 && c.in_flight_limit() == 2,
+            "cost-aware lookup falls back to plain when even full-hit rate <= plain rate");
+      std::vector<int32_t> t = passage;
+      append(&t, filler);
+      const RoundChoice r1 = c.next(t, 0);
+      append(&t, passage, 0, 8);
+      c.result(r1, true, 0, t, 1, true);
+      check(c.in_flight_limit() == 2,
+            "unprofitable lookup does not drop in_flight_limit from 2 to 1 on in-flight repeat");
+    }
+
+    // Case 2b: Lookup can beat plain on full hits (w=15: 60 ms -> 16/60=0.267 > 0.100), so it probes once; after two
+    // low-acceptance rounds (1/15 accepted each), observed lookup_accept_ drops below plain and chooser falls back to
+    // plain while keeping in_flight_limit() == 2.
+    {
+      const std::vector<double> lk_ms = {25.0, 40.0, 60.0};
+      RoundChooser c;
+      c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
+      c.begin(true);
+      std::vector<int32_t> t = text;
+      for (int probe = 0; probe < 2; ++probe) {
+        const RoundChoice r = c.next(t, 0);
+        check(r.lookup && r.width == 15, "adaptive lookup probes profitable width before observing low acceptance");
+        append(&t, range(8000 + probe * 100, 2));
+        c.result(r, true, 1, t, 0, true);
+        append(&t, range(8100 + probe * 100, RoundChooser::kLookupRest));
+        append(&t, passage, 0, 8);
+      }
+      const RoundChoice after = c.next(t, 0);
+      check(!after.lookup && after.drafter < 0 && c.in_flight_limit() == 2,
+            "cost-aware lookup falls back to plain after observed acceptance drops below plain rate");
+    }
+
+    // Case 3: Lookup initially beats plain at prior 0.75 (w=15: 60 ms -> 12.25/60 = 0.204 > 0.100), but realized
+    // round only accepts 4 drafts: (4 + 1) / 60 = 0.0833 < 0.100 -> triggers kLookupRest despite accepted == 4.
+    {
+      const std::vector<double> lk_ms = {25.0, 40.0, 60.0};
+      RoundChooser c;
+      c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
+      c.begin(true);
+      const RoundChoice r = c.next(text, 0);
+      check(r.lookup && r.width == 15, "cost-aware lookup initially picks profitable w=15");
+      std::vector<int32_t> after = text;
+      append(&after, passage, 8, 5);
+      c.result(r, true, 4, after, 0, true);
+      append(&after, passage, 0, 8);
+      const RoundChoice after_rest = c.next(after, 0);
+      check(!after_rest.lookup && c.in_flight_limit() == 2,
+            "cost-aware lookup rests when realized (accepted+1)/cost < plain rate even if accepted >= kLookupWorth");
+    }
+  }
+
   return flyx::test::finish("chooser_test");
 }

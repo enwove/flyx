@@ -97,9 +97,14 @@ public:
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
-  void note_rows(int rows);
-  void set_planned_rows(int rows);
-  int planned_rows() const { return max_rows_.load(std::memory_order_relaxed); }
+  void note_rows(int rows, bool drafted = true);
+  void set_rows(int gather_rows, int planned_rows);
+  // Widest lowered round (<= FLYX_MAX_ROWS, 0 for 1-row plain): sizes a session's expert gather buffers.
+  int gather_rows() const { return gather_rows_.load(std::memory_order_relaxed); }
+  // Widest lowered drafted round (<= FLYX_MAX_ROWS, 0 when only plain or prompt-lookup plans are lowered):
+  // prices expected decode rows and per-layer gather vs in-place read cost without letting rare lookup rounds
+  // scale plain-decode swap budgets by FLYX_MAX_ROWS.
+  int planned_rows() const { return planned_rows_.load(std::memory_order_relaxed); }
   void init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots);
   void count_resident(size_t routes);
   void prefill(const Pass& ps, const MoeBlock& block, const MoeScratch* sc, float* out, bool accumulate, bool fused);
@@ -122,7 +127,8 @@ public:
   void measure_reads(flyx_bmodel* model);
   double read_ms_per_byte() const { return read_ms_per_byte_; }
   double resident_visit_ms() const { return resident_visit_ms_; }
-  // Fraction of routed MoE visits hitting host experts across mapped layers from current placement histograms (0 if none).
+  // Fraction [0, 1] of routed MoE visits hitting host experts across mapped layers from current placement histograms
+  // (weighted linearly by program visits) and observed decode hits at current residency (-1.0 if unmeasured).
   double cold_host_share() const;
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
@@ -236,6 +242,9 @@ private:
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
+  // Decode routed hits/slots observed under the current placement (reset on placement moves), so cold_host_share()
+  // does not under-price real decode misses when a warm profile is optimistic in-sample.
+  uint64_t observed_hits_ = 0, observed_slots_ = 0;
   bool failed_ = false, pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
@@ -246,7 +255,7 @@ private:
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
-  std::atomic<int> max_rows_{0};
+  std::atomic<int> gather_rows_{0}, planned_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;
   // Host copies of small scale planes in device memory, for the CPU's workers: rank_experts moves experts between
   // slots in them too, so promote takes them again before the workers resume.

@@ -274,11 +274,12 @@ uint64_t g_est_session_capped_delta = 0;
 int32_t g_max_prefill_rows = 0;
 // Optional pre-open round-graph room reported by hook_estimate_load (ABI 67) and open options observed in hook_open.
 uint64_t g_est_graph_room = 0;
+uint64_t g_est_lookup_graph_bytes = 0;
 uint64_t g_seen_device_reserve = 0;
 int32_t g_seen_prefill_rows = 0;
 // Offload drafter evaluation test hooks (ABI 67 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
-double g_mapped_cold_host_share = 0.0;
+double g_mapped_cold_host_share = -1.0;
 double g_mapped_resident_visit_ms = 0.0;
 struct HookPlanMeta {
   int width = 0;
@@ -401,7 +402,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->prefill_row_bytes = g_ws_per_row;
     out->session_row_bytes = g_seq_row_bytes;
   }
-  out->graph_room_bytes = g_est_graph_room;
+  const int32_t lk_plans = opts ? (opts->lookup_plans < 0 ? 0 : (opts->lookup_plans > 0 ? opts->lookup_plans : 3)) : 0;
+  out->graph_room_bytes = g_est_graph_room + uint64_t(lk_plans) * g_est_lookup_graph_bytes;
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   return 0;
 }
@@ -745,7 +747,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     const int rc = g_backend->memory(m, out);
     if (rc == 0) {
       if (g_mapped_read_bytes_per_ms > 0.0) out->mapped_read_bytes_per_ms = g_mapped_read_bytes_per_ms;
-      if (g_mapped_cold_host_share > 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
+      if (g_mapped_cold_host_share >= 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
       if (g_mapped_resident_visit_ms > 0.0) out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     }
     return rc;
@@ -1055,10 +1057,11 @@ void reset_hooks() {
   g_est_session_capped_delta = 0;
   g_max_prefill_rows = 0;
   g_est_graph_room = 0;
+  g_est_lookup_graph_bytes = 0;
   g_seen_device_reserve = 0;
   g_seen_prefill_rows = 0;
   g_mapped_read_bytes_per_ms = 0.0;
-  g_mapped_cold_host_share = 0.0;
+  g_mapped_cold_host_share = -1.0;
   g_mapped_resident_visit_ms = 0.0;
   g_open_block_kinds.clear();
   g_plan_meta.clear();
@@ -3392,6 +3395,20 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload prices warm-placed cold_host_share instead of uniform routing (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
+  {  // Measured cold_host_share == 0.0 (all routed experts resident): MUST NOT fall back to uniform routing (only
+     // negative values mean unmeasured), so reclaimed cold traffic is 0 ms and the drafter stays enabled in 1 open.
+    setup_moe(1e3, 20000, 15000);
+    g_mapped_cold_host_share = 0.0;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && g_open_calls == 1 &&
+              tokens(e) == plain_ref,
+          "real MoE offload treats measured cold_host_share=0.0 as zero cold traffic, not unmeasured (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) +
+              "): " + err);
+  }
   {  // Fallback 90% floor when resident_visit_ms == 0: even with cand_exp == shape.experts (exp_cold_frac == 1.0) and
      // tiny mapped_rate (1.0 B/ms, raw exp_saved_ms >> plain_ms), 90% fallback keeps plain_ms_est >= 0.1 * plain_ms
      // (~4.0 ms/tok) so a fast drafter (< 2.5 ms/tok) stays enabled instead of losing to a bogus 0.0 ms/tok floor.
@@ -5367,6 +5384,20 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
       check(!ev.keep_any && ev.dropped_any && ev.max_narrow_width == 0,
             "evaluate_offload_lookup: blends by token share so wide w=15 does not inflate hit share vs displacement");
     }
+    {
+      // Lowest blended cost wins among passing narrow widths: all of w=3, 7, 15 beat disabled plain (19.6 ms),
+      // yet w=3 has the lowest blend_ms_tok (17.575 vs 18.13 vs 18.5) because it reclaims more resident experts ->
+      // picks max_narrow_width == 3 rather than the widest passing width (15).
+      const std::vector<int> gw = {3, 7, 15, 31};
+      const std::vector<double> lms = {16.25, 31.25, 61.25, 100.0};
+      const std::vector<double> lse = {0.1, 0.1, 0.1, 0.1};
+      const std::vector<bool> ltimed = {true, true, true, true};
+      const std::vector<double> t_cap = {19.0, 19.6, 20.0, 20.0};
+      const auto ev = spec::evaluate_offload_lookup(gw, lms, lse, ltimed, 20.0, 0.1, true, 19.6, t_cap, 0.10);
+      check(ev.keep_any && ev.dropped_any && ev.max_narrow_width == 3 && ev.keep_width[0] && !ev.keep_width[1] &&
+                !ev.keep_width[2] && !ev.keep_width[3],
+            "evaluate_offload_lookup: picks passing narrow width with lowest blend_ms_tok (w=3 over passing w=7/15)");
+    }
 
     // 8b) End-to-end mapped MoE offload with gather-buffer displacement (32 MiB/row -> 16 rows = 512 MiB = 4 experts).
     auto setup_lookup = [&](double mapped_rate, std::function<int(int, int, bool)> delay_fn) {
@@ -5487,6 +5518,26 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
             "explicit --no-lookup allocates 0 gather buffers and fits all 8 experts in 1 open (kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
+    {  // Lookup round graphs (lookup_plans -> graph_room_bytes) alone displace resident experts even with 0 gather
+       // buffers: disabling default lookup credits graph_room_bytes reclamation and reopens with all 8 experts.
+      setup_lookup(35e6, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 40000; });
+      g_est_gather_row = 0;
+      g_size_add_gather = false;
+      g_est_lookup_graph_bytes = 96ull << 20;  // 3 narrow lookup plans = 288 MiB -> displaces 2 experts (6 vs 8)
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                    g_session_bytes + 3 * g_est_lookup_graph_bytes + 256 * g_ws_per_row + (32ull << 20);
+      EngineOptions eo = base_opts();
+      eo.drafter = "none";
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      const bool loaded = e.load(tiny_base, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+      check(loaded && kept == 8 && e.lookup_widths().empty() && g_open_calls == 2 && find_adj(e, "lookup") &&
+                tokens(e) == plain_ref_tokens,
+            "lookup_plans graph_room_bytes displacement disables default lookup and reclaims experts (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
     {  // 8c) Combined slow recommended DFlash2 + slow default lookup -> both disabled, all 8 experts reclaimed,
        //     and drafter adjustment text updated from "running with prompt lookup" to "running plain decoding".
       setup_lookup(35e6, [](int dk, int w, bool) {
@@ -5550,15 +5601,15 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
         setup_rec_lk(
             640ull << 20, 128ull << 20,
             [&](int dk, int w, bool) {
-              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0 && w == 0) return 4000;
               if (dk == 0) {
                 if (g_opened_dflash) {
                   ++dflash_lookup_timed;
                   return 50000;  // slow lookup on dflash2 -> disables lookup on Trial 1
                 }
-                return 100;  // fast lookup on mtp -> stays enabled on Trial 2
+                return 1000;  // fast lookup on mtp -> stays enabled (all widths) on Trial 2
               }
-              return 100;
+              return 1000;
             });
         EngineOptions eo = base_opts();
         eo.max_ctx = 8192;

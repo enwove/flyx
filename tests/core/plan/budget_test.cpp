@@ -2441,6 +2441,49 @@ int main() {
     check(plan::closable(plan::held_of(win_other)),
           "0.5 GiB with process accounting is reported as other apps");
   }
+  {
+    // A tiered layout (dev < ctx) adds GPU host-K/V staging buffers, so seq_size(dev=3072) can exceed
+    // seq_size(INT32_MAX).  tiered() must try INT32_MAX before binary-searching dev so all 4096 positions stay on
+    // the GPU when 360 MiB fits inside 460 MiB of session room despite dev=3072 needing 470 MiB.
+    flyx_backend_api nonmono = api;
+    nonmono.memory = [](flyx_bmodel*, flyx_memory_info* out) -> int {
+      *out = {};
+      out->weights = 14140 * kMiB;
+      out->workspace = 0;
+      out->free = 460 * kMiB;
+      out->total = 16 * kGiB;
+      return 0;
+    };
+    nonmono.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+      *out = {};
+      const int dev = std::clamp(l->device_positions, 0, l->max_ctx);
+      out->device_positions = dev;
+      out->strata_from = l->max_ctx;
+      if (l->device_positions == INT32_MAX) {
+        out->device = 360 * kMiB;
+        out->host = 0;
+      } else {
+        const uint64_t staging = 150 * kMiB;
+        const uint64_t kv_per_k = 40 * kMiB;
+        out->device = 200 * kMiB + staging + uint64_t(dev / 1024) * kv_per_k;
+        out->host = uint64_t((l->max_ctx - dev) / 1024) * kv_per_k;
+      }
+      return 0;
+    };
+    ResourceLedger l;
+    plan::Budget b;
+    std::string err;
+    int ctx = 4096;
+    plan::KvTiers t{-1, -1};
+    t.vram_reserve = 0;
+    t.method = FLYX_KV_AUTO;
+    t.method_arg = 2;
+    check(plan::account(&nonmono, nullptr, false, false, &ctx, 0, t, &l, &b, &err) &&
+              b.layout.device_positions == INT32_MAX && b.session_bytes == 360 * kMiB && b.session_host_bytes == 0,
+          "tiered() picks whole-on-GPU layout when intermediate tiered dev exceeds session room due to staging (" +
+              err + ", dev=" + std::to_string(b.layout.device_positions) + ", bytes=" +
+              std::to_string(b.session_bytes) + ")");
+  }
 
   return flyx::test::finish("budget_test");
 }

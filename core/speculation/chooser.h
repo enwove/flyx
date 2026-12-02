@@ -158,8 +158,12 @@ class RoundChooser {
   const std::vector<int>* lookup_widths_ = nullptr;
   const std::vector<double>* lookup_cost_ = nullptr;
   const RoundCostModel* lookup_costs_ = nullptr;
-  double lookup_accept_ = 0.75;  // EMA of accepted / width on lookup rounds
-  bool lookup_on_ = false;       // this reply may use lookup rounds
+  static constexpr double kLookAcceptInit = 0.75, kLookAcceptPrior = 1.0, kLookAcceptDecay = 0.85;
+  double lookup_accept_ = kLookAcceptInit;
+  double lookup_accept_sum_ = kLookAcceptPrior * kLookAcceptInit;
+  double lookup_accept_n_ = kLookAcceptPrior;
+  bool lookup_tried_ = false;
+  bool lookup_on_ = false;  // this reply may use lookup rounds
   // The text just written appears earlier: the next round is to be a lookup
   // round.  Looked at again whenever nothing is in flight (where no round may
   // be looked up, as while a drafter that keeps a state drafts, it is cleared);
@@ -184,6 +188,10 @@ class RoundChooser {
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
+  // Baseline rate (tok/ms) that lookup must beat when lookup costs are measured (0 when unmeasured).
+  double lookup_baseline_rate(int context) const;
+  // Best lookup plan in [0, max_lookup] by expected tok/ms and its rate.
+  void best_lookup_candidate(int max_lookup, int* out_pref, double* out_rate) const;
   // A drafter round that kept almost all of a long chain (at least kRunWidth drafts, all but one accepted): the next
   // round of that drafter goes one width wider (a DFlash2 block of 8 drafting 15: basalt's wide block after a window
   // that kept most of a block).  Its drafts past the chain are accepted far more often after such a round than on

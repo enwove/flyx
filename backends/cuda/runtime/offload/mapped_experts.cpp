@@ -303,12 +303,15 @@ bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot
 
 // plan_lowered and forget_graphs serialize writers with the model graph mutex. A sequence freezes its row capacity
 // before sizing its arena and uses ordinary mapped loads for a wider plan lowered later.
-void ExpertAddressSpace::note_rows(int rows) {
-  if (rows > 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
+void ExpertAddressSpace::note_rows(int rows, bool drafted) {
+  if (rows <= 1 || rows > FLYX_MAX_ROWS) return;
+  if (rows > gather_rows()) gather_rows_.store(rows, std::memory_order_relaxed);
+  if (drafted && rows > planned_rows()) planned_rows_.store(rows, std::memory_order_relaxed);
 }
 
-void ExpertAddressSpace::set_planned_rows(int rows) {
-  max_rows_.store((rows > 1 && rows <= FLYX_MAX_ROWS) ? rows : 0, std::memory_order_relaxed);
+void ExpertAddressSpace::set_rows(int gather, int planned) {
+  gather_rows_.store((gather > 1 && gather <= FLYX_MAX_ROWS) ? gather : 0, std::memory_order_relaxed);
+  planned_rows_.store((planned > 1 && planned <= FLYX_MAX_ROWS) ? planned : 0, std::memory_order_relaxed);
 }
 
 bool ExpertAddressSpace::holds(std::pair<int, int> layer, int weight) const {
@@ -444,6 +447,8 @@ void ExpertAddressSpace::observe(bool between_requests) {
   if (sampled_rows && (user_started_ || !warm_start_)) observed_rows_ = 0.5 * observed_rows_ + sampled_rows;
   hits_ += resident;
   slots_ += visited;
+  observed_hits_ += resident;
+  observed_slots_ += visited;
   if (verbose_ && visited)
     std::fprintf(stderr, "flyx-cuda: session decode expert cache hit rate %.2f%% (%llu/%llu routed slots)\n",
                  100. * resident / visited, static_cast<unsigned long long>(resident),
@@ -663,6 +668,10 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   if (exchanged) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
+  }
+  if (exchanged || swapped || mode == Placement::Load) {
+    observed_hits_ = 0;
+    observed_slots_ = 0;
   }
   // Neither a cached slot frequency nor a startup calibration round describes verification of
   // a user reply. Keep the loader's gather choice until the warm placement has served real rows.
@@ -1029,6 +1038,8 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             int64_t(std::count(planes_[i].hot.begin(), planes_[i].hot.end(), uint8_t(1))) - int64_t(had[i]);
   }
   if (moved) {
+    observed_hits_ = 0;
+    observed_slots_ = 0;
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
     // promote's rule: on a warm start the loader's gather (and hybrid) choice stands until real rows were served;
@@ -1794,18 +1805,31 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
 double ExpertAddressSpace::cold_host_share() const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
-  double total = 0.0, cold = 0.0;
-  for (const auto& pair : pairs_) {
-    const auto it = histograms_.find(pair.weights);
-    if (it == histograms_.end()) continue;
-    const auto& order = it->second.order;
+  double weighted_cold = 0.0, weight_sum = 0.0;
+  for (const auto& [pair, h] : histograms_) {
+    const auto& order = h.order;
+    double total = 0.0, cold = 0.0;
     for (size_t e = 0; e < order.scores.size(); ++e) {
       const double s = double(order.scores[e]);
       total += s;
-      if (!resident(pair.weights, size_t(order.slot[e]))) cold += s;
+      if (!resident(pair, size_t(order.slot[e]))) cold += s;
+    }
+    if (total > 0.0) {
+      // Weight each physical layer linearly by routed slots per token (visits * top_k); iterating pairs_ and summing
+      // raw scores would double-count visits on looped layers (visits^2).
+      const double w = double(std::max(1, h.visits)) * double(std::max(1, h.top_k));
+      weighted_cold += w * (cold / total);
+      weight_sum += w;
     }
   }
-  return total > 0.0 ? std::clamp(cold / total, 0.0, 1.0) : 0.0;
+  const double hist_cold = weight_sum > 0.0 ? std::clamp(weighted_cold / weight_sum, 0.0, 1.0) : -1.0;
+  const double obs_cold =
+      observed_slots_ > 0
+          ? std::clamp(double(observed_slots_ - std::min(observed_hits_, observed_slots_)) / double(observed_slots_),
+                       0.0, 1.0)
+          : -1.0;
+  if (hist_cold >= 0.0 && obs_cold >= 0.0) return std::max(hist_cold, obs_cold);
+  return hist_cold >= 0.0 ? hist_cold : obs_cold;
 }
 
 HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,

@@ -34,11 +34,12 @@ extern "C" {
  * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
  *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
  *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
- * ABI 67: flyx_open_options::device_reserve and prefill_rows (0 = unset); flyx_load_estimate::graph_room_bytes
- *         (estimated round-graph headroom from graph_prices(cc) and model blocks/drafters);
- *         flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none),
- *         mapped_cold_host_share (actual cold-route share from placement histograms, 0 = unmeasured), and
- *         mapped_resident_visit_ms (measured 1-row all-device MoE visit time in ms, 0 = unmeasured). */
+ * ABI 67: flyx_open_options::device_reserve, prefill_rows, and lookup_plans (0 = default, < 0 = off);
+ *         flyx_load_estimate::graph_room_bytes (estimated round-graph headroom from graph_prices(cc) and model
+ *         blocks/drafters/lookup plans); flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read
+ *         rate in bytes/ms, 0 = none), mapped_cold_host_share (actual cold-route share in [0, 1] from placement
+ *         histograms / decode observations, < 0 = unmeasured), and mapped_resident_visit_ms (measured 1-row all-device
+ *         MoE visit time in ms, 0 = unmeasured). */
 #define FLYX_BACKEND_ABI_VERSION 67u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1105,6 +1106,10 @@ typedef struct {
    * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  0 = unset. */
   uint64_t device_reserve;
   int32_t prefill_rows;
+  /* ABI 67: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
+   * 0 = default (3 narrow lookup plans when no neural drafter is active), < 0 = lookup off (0 lookup plans),
+   * > 0 = that many narrow lookup plans. */
+  int32_t lookup_plans;
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
@@ -1181,8 +1186,9 @@ typedef struct {
   /* ABI 67: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
    * millisecond (0 when unmeasured or no mapped experts). */
   double mapped_read_bytes_per_ms;
-  /* ABI 67: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted by
-   * placement histograms across mapped layers (0 when no placement histogram is available). */
+  /* ABI 67: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
+   * linearly across mapped layers by program visits and bounded below by observed decode hits (< 0 when unmeasured
+   * or no mapped experts; 0.0 means all scored/observed routes are resident). */
   double mapped_cold_host_share;
   /* ABI 67: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
    * measure_reads() (0 when unmeasured). */
