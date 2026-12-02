@@ -2956,8 +2956,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // (fused, one gate|up matrix, both GEMMs' experts so and in one of the two formats, else each GEMM stages its own:
     // the same bits as staging them; values and scales under a third of moe_act)
     const auto mxfp8_pass = [](const ExpertMat& w) { return w.blk.mxfp8 || w.blk.mxfp8_q8; };  // MXFP8 in a pass
-    uint8_t* act8 = fused && !f.separate_gate_up && moe_mxfp4_act8_staged(f.gate_up, R, L) &&
-                            moe_mxfp4_act8_staged(f.down, R, L) && mxfp8_pass(f.gate_up) == mxfp8_pass(f.down)
+    uint8_t* act8 = fused && !f.separate_gate_up && moe_mxfp4_act8_staged(f.gate_up, R, L, msc) &&
+                            moe_mxfp4_act8_staged(f.down, R, L, msc) && mxfp8_pass(f.gate_up) == mxfp8_pass(f.down)
                         ? reinterpret_cast<uint8_t*>(rv.b.moe_act)
                         : nullptr;
     // The hybrid cold experts through the mapped pages (not with the gathered copies of every expert): the gate|up

@@ -47,6 +47,7 @@ MoeScratch moe_scratch(int R, int top_k, int E, int H, int I) {
   msc.chunk_rows = R;
   msc.max_experts = E;
   msc.max_top_k = top_k;
+  msc.mxfp4_passes = true;  // a model of MXFP4 experts alone: its passes' pass kernels (state.cpp)
   return msc;
 }
 void free_scratch(const MoeScratch& msc) {  // q8_a: the staging buffer's start
@@ -272,7 +273,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   }
   // The activations staged for the down GEMM by the gate|up GEMM (a pass's: bf16, or MXFP8 and 8 bits with their
   // scales) give the bits staging them gives; the float32 activations they stand in for NaN, never read.
-  const bool staged16 = moe_mxfp4_bf16_act_staged(w_gu, R, TL), staged8 = moe_mxfp4_act8_staged(w_gu, R, TL);
+  const bool staged16 = moe_mxfp4_bf16_act_staged(w_gu, R, TL), staged8 = moe_mxfp4_act8_staged(w_gu, R, TL, &msc);
   if (staged16 || staged8) {
     // values and scales (at most 1 1/8 bytes a value), and past them the bytes the MXFP8 down pass's scale words reach
     const size_t as_bytes = size_t(R) * top_k * I * 2 + 64;
@@ -448,7 +449,7 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   expect_bits("gpt-oss experts' activation as passes of 17 rows " + tag, d_act, d_act1, n_act);
   expect_bits("gpt-oss experts' output as passes of 17 rows " + tag, d_y, d_y1, n_y);
   expect_bits("gpt-oss experts' activation as moe_act_rows' " + tag, d_act, d_act2, n_act);
-  if (moe_mxfp4_act8_staged(w_gu, R, TL)) {
+  if (moe_mxfp4_act8_staged(w_gu, R, TL, &msc)) {
     uint8_t* d_as = dev<uint8_t>(n_act * 2 + 64);  // values, scales, and the words the down pass reads past them
     CK(cudaMemset(d_act2, 0xFF, n_act * sizeof(float)));  // NaN: never read
     const int gs =

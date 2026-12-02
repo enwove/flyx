@@ -2913,6 +2913,19 @@ void test_inkling2_moe() {
       expect_bits(pk + "down 17 + 20 rows == 37 " + label, down(y_split, size_t(R) * H), down(y_full, size_t(R) * H));
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_split, I, &msc, TL);
       expect_bits(pk + "gate|up again " + label, down(act_split, size_t(R) * top_k * I), got_act_f);
+      // MXFP4 experts with 8-bit inputs on the scratch of a model whose MoE layers are all MXFP4 (gpt-oss:
+      // MoeScratch::mxfp4_passes, moe_mxfp4_q8_pass): this kernel's bits, gate|up and down.
+      if (w_gu.packed() && w_gu.blk.dtype == FLYX_DT_GGML_MXFP4 && w_gu.blk.q8) {
+        MoeScratch alone = msc;
+        alone.mxfp4_passes = true;
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_split, I, &alone,
+                    TL);
+        moe_down(d_act_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_split, H, false, &alone, TL);
+        expect_bits("moe_mxfp4_q8_pass gate|up == the 64-row kernel " + label, down(act_split, size_t(R) * top_k * I),
+                    got_act_f);
+        expect_bits("moe_mxfp4_q8_pass down == the 64-row kernel " + label, down(y_split, size_t(R) * H),
+                    down(y_full, size_t(R) * H));
+      }
       // A caller's split of the pass into calls of 33 and 4 rows (the CPU path's staged prompt pass): the calls name
       // the pass (Launch::pass_rows), so the call of 4 rows takes the prompt kernel too and keeps the pass's bits.
       {
@@ -2986,9 +2999,7 @@ void test_inkling2_moe() {
         big.q8_s = reinterpret_cast<float*>(stage + a_b + d_b);
         big.bf16_a = nullptr;
         big.chunk_rows = chunk;
-        // (MXFP4 experts with 8-bit inputs take the pass kernels instead, in the scratch's chunks: moe_mxfp4_q8_pass)
-        const bool q8_pass = w_gu.packed() && w_gu.blk.dtype == FLYX_DT_GGML_MXFP4 && w_gu.blk.q8;
-        if (w_gu.packed() && moe_mmq_type(w_gu.blk.dtype) && !q8_pass && RR == 300) {
+        if (w_gu.packed() && moe_mmq_type(w_gu.blk.dtype) && RR == 300) {
           big.chunk_rows = 256;
           big.group_rows = RR;
           big.prompt_q8_elems = big.stage_elems;
@@ -3141,10 +3152,6 @@ void test_inkling2_moe() {
       cudaFree(untouched);
       cudaFree(zero_ids);
     }
-    // The bank calls split the pass into calls of 8 rows that name it (Launch::pass_rows), as a streamed prefill's do
-    // (hybrid_moe.cpp): each takes the pass's kernels (MXFP4 experts with 8-bit inputs: moe_mxfp4_q8_pass) and bits.
-    Launch bank = TL;
-    bank.pass_rows = R;
     for (int base = 0; base < R;) {
       const int rows = std::min(8, R - base);
       const size_t pair = size_t(base) * top_k;
@@ -3156,10 +3163,10 @@ void test_inkling2_moe() {
           auto gu = slice_bank(w_gu, at, count, H);
           moe_bank_gate_up(d_x + size_t(base) * H, H, gu, d_eidx + pair, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                                                                                                    beta, lb}, true,
-                           d_act_unfused + pair * I, I, &scratch, bank, false, nullptr, {at, count});
+                           d_act_unfused + pair * I, I, &scratch, TL, false, nullptr, {at, count});
           auto dn = slice_bank(w_dn, at, count, I);
           moe_bank_down(d_act_fused + pair * I, I, dn, d_eidx + pair, d_ew + pair, rows, top_k, H, I,
-                        d_y_direct + size_t(base) * H, H, false, &scratch, bank, nullptr, 0, {{at, count}, true});
+                        d_y_direct + size_t(base) * H, H, false, &scratch, TL, nullptr, 0, {{at, count}, true});
         }
       }
       base += rows;
@@ -3248,25 +3255,7 @@ void test_inkling2_moe() {
              nullptr, TL);
     Vec got_y1 = down(d_y_1, size_t(H));
     Vec got_ygrp_rr(got_y_grp.begin() + ptrdiff_t(rr) * H, got_y_grp.begin() + ptrdiff_t(rr + 1) * H);
-    // MXFP4 experts with 8-bit inputs take the pass kernels in a pass (moe_mxfp4_q8_pass: within float32 sums of a
-    // round's): there a pass's row is that of another pass holding it (17 rows from 16: rr at 3), not a round's
-    const bool pass_kernels = w_gu.packed() && w_gu.blk.dtype == FLYX_DT_GGML_MXFP4 && w_gu.blk.q8;
-    if (pass_kernels) {
-      float* d_act_p = dev<float>(size_t(17) * top_k * I);
-      float* d_y_p = dev<float>(size_t(17) * H);
-      const int g = moe_gate_up(d_x + size_t(16) * H, H, w_gu, d_eidx + size_t(16) * top_k, 17, top_k, I, H,
-                                MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_p, I, &msc, TL);
-      moe_down(d_act_p, I, w_dn, d_eidx + size_t(16) * top_k, d_ew + size_t(16) * top_k, 17, top_k, H, I, d_y_p, H,
-               false, &msc, TL, nullptr, g);
-      const Vec y17 = down(d_y_p, size_t(17) * H);
-      expect_bits("moe a pass of 17 rows == R=37 grouped " + label,
-                  Vec(y17.begin() + ptrdiff_t(rr - 16) * H, y17.begin() + ptrdiff_t(rr - 15) * H), got_ygrp_rr);
-      expect("moe R=1 direct ~ R=37 grouped " + label, got_y1, got_ygrp_rr, tol);
-      cudaFree(d_act_p);
-      cudaFree(d_y_p);
-    } else {
-      expect_bits("moe R=1 direct == R=37 grouped " + label, got_y1, got_ygrp_rr);
-    }
+    expect_bits("moe R=1 direct == R=37 grouped " + label, got_y1, got_ygrp_rr);
 
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                 beta, lb}, true, d_act_1, I,
@@ -3274,7 +3263,7 @@ void test_inkling2_moe() {
     moe_down(d_act_1, I, w_dn, d_eidx + size_t(rr) * top_k, d_ew + size_t(rr) * top_k, 1, top_k, H, I, d_y_1, H, false,
              &msc, TL);
     const Vec got_y1_staged = down(d_y_1, size_t(H));
-    if (!pass_kernels) expect_bits("moe R=1 staged == R=37 grouped " + label, got_y1_staged, got_ygrp_rr);
+    expect_bits("moe R=1 staged == R=37 grouped " + label, got_y1_staged, got_ygrp_rr);
 
     const int r8_0 = 16;  // covers rr = 19 at offset 3
     float* d_act_8 = dev<float>(size_t(16) * top_k * I);  // 16 rows: the grouping checks below
@@ -3292,7 +3281,7 @@ void test_inkling2_moe() {
       expect("NVFP4 R=8 down vs float64", got_y8, Vec(y, y + 8 * H), 1.5e-4);
     }
     Vec got_y8_rr(got_y8.begin() + ptrdiff_t(rr - r8_0) * H, got_y8.begin() + ptrdiff_t(rr - r8_0 + 1) * H);
-    if (!pass_kernels) expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
+    expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
     expect_bits("moe R=8 grouped == R=1 staged " + label, got_y8_rr, got_y1_staged);
 
     if (w_gu.q && !w_gu.packed() && vec_nvfp4) {

@@ -2389,6 +2389,10 @@ struct MoeScratch {
   int chunk_rows = 0;
   int max_experts = 0;
   int max_top_k = 0;
+  // Every MoE layer's down experts MXFP4 (flyx_bmodel's need.moe_mxfp4: gpt-oss; chunk_rows the whole pass): a pass of
+  // more than FLYX_MAX_ROWS rows on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (option moe_mmq=1).  The
+  // MXFP4 layers of other models take the 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the 16-row one.
+  bool mxfp4_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
   int group_rows = 0;
@@ -2588,8 +2592,8 @@ void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, c
 // Whether a pass of `rows` on these MXFP4 experts with bf16 inputs takes its gate|up's activations in bf16 straight
 // into the down GEMM (moe_gate_up's and moe_down's act_bf16; the same bits as staging them).
 bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
-// MXFP4 experts with 8-bit inputs (FLYX_ACT_Q8) in a prefill pass (moe_mxfp4_q8.cu): the rows as moe_stage_q8 stages
-// them (xa int8 [rows][K], xs a float32 scale a block of 32), the GGML values in int8 on mma.sync s8, a unit's exact
+// MXFP4 experts with 8-bit inputs (FLYX_ACT_Q8) in a prefill pass on a scratch of MoeScratch::mxfp4_passes
+// (moe_mxfp4_q8.cu): the rows as moe_stage_q8 stages them (xa int8 [rows][K], xs a float32 scale a block of 32), the GGML values in int8 on mma.sync s8, a unit's exact
 // sum times both scales added unit after unit in K's order: every tile shape the same bits; the rows a task
 // (moe_mxfp4_q8_pass_rows: 32, 64 or 128 by the rows an expert averages for the down pass and a gate|up pass staging
 // its activations, 32 or 64 for a gate|up pass writing float32: f32_gate_up), the tasks grouped so.
@@ -2601,9 +2605,10 @@ int moe_mxfp4_q8_pass_rows(int pairs, int n_experts, bool f32_gate_up);
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
                        int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
                        float* out, int ld_out, const Launch& L, int8_t* oq = nullptr, float* os = nullptr);
-// Whether a pass of `rows` on these MXFP4 experts with MXFP8 or 8-bit inputs takes its gate|up's activations staged
-// for the down GEMM by the gate|up pass kernel (moe_gate_up's and moe_down's act8; the same bits as staging them).
-bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L);
+// Whether a pass of `rows` on these MXFP4 experts with MXFP8 or 8-bit inputs (8-bit: the pass kernel's, sc's
+// mxfp4_passes and option moe_mmq) takes its gate|up's activations staged for the down GEMM by the gate|up pass kernel
+// (moe_gate_up's and moe_down's act8; the same bits as staging them).
+bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L, const MoeScratch* sc);
 // The tasks of the MXFP4 pass kernels for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows:
 // moe_mxfp4_bf16_pass's by the rows each expert has (passes of 1,024 rows or more whose experts average 192 rows or
 // fewer: experts of up to 112 rows in tasks of 32, the others in tasks of 128; other passes one class, 32, 64 or 128 by

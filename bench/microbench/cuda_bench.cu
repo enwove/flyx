@@ -597,6 +597,7 @@ void bench_moe_pass(int argc, char** argv) {
   sc.chunk_rows = R_max;
   sc.max_experts = E;
   sc.max_top_k = top_k;
+  sc.mxfp4_passes = true;  // gpt-oss's scratch (state.cpp): its passes' pass kernels
   auto* x = static_cast<float*>(alloc(size_t(R_max) * H * 4));
   k_fill_f<<<64, 256>>>(x, size_t(R_max) * H, 31u, -1.f, 2.f);
   auto* staged = static_cast<uint8_t*>(alloc(size_t(M_max) * I * 2 + 64));  // the down pass's inputs

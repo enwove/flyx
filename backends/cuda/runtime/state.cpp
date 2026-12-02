@@ -381,6 +381,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_sc.stage_elems = stage.elems;
     b->moe_sc.prompt_q8_elems = stage.q8_elems;
     b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
+    b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
     b->moe_sc.group_rows = R;
     if (stage.a4) {
       b->moe_sc.a4 = stage_base;

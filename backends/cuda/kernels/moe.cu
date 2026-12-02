@@ -2935,11 +2935,19 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
          sc->down_buf && sc->bf16_a && sc->stage_elems >= size_t(rows) * top_k * K;
 }
 
+namespace {
+// Whether a pass on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (MoeScratch::mxfp4_passes, option
+// moe_mmq), not the blocks kernels every other GGML type takes
+bool moe_mxfp4_q8_passes(const Launch& L, const MoeScratch* sc) { return sc && sc->mxfp4_passes && opts(L).moe_mmq; }
+}  // namespace
+
 // A pass (moe_gate_up and moe_down) on MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8, and FLYX_ACT_MXFP8_Q8's passes)
-// or 8-bit ones: the gate|up pass kernel writes the activations staged for the down pass kernel.
-bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L) {
+// or 8-bit ones where the pass kernel takes them (moe_mxfp4_q8_passes): the gate|up pass kernel writes the activations
+// staged for the down pass kernel.
+bool moe_mxfp4_act8_staged(const ExpertMat& W, int rows, const Launch& L, const MoeScratch* sc) {
   return W.packed() && W.blk.dtype == FLYX_DT_GGML_MXFP4 && !W.blk.bf16 &&
-         (W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.q8) && rows > FLYX_MAX_ROWS && !L.round_rows;
+         (W.blk.mxfp8 || W.blk.mxfp8_q8 || (W.blk.q8 && moe_mxfp4_q8_passes(L, sc))) && rows > FLYX_MAX_ROWS &&
+         !L.round_rows;
 }
 
 namespace {
@@ -3002,7 +3010,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     throw std::runtime_error("moe_gate_up: BF16 output requires a staged Q8 round or a pass on MXFP4 bf16 experts");
   if (act_bf16 && (!fuse_act || ld_out != I))
     throw std::runtime_error("moe_gate_up: BF16 output requires contiguous fused activations");
-  if (act8 && (!fuse_act || q8_ready || act_bf16 || !moe_mxfp4_act8_staged(W, rows, L)))
+  if (act8 && (!fuse_act || q8_ready || act_bf16 || !moe_mxfp4_act8_staged(W, rows, L, sc)))
     throw std::runtime_error("moe_gate_up: staged 8-bit output requires fused activations in a pass on MXFP4 experts");
   if (W_up && (!fuse_act || !W.packed() || !W_up->packed() || W.blk.dtype != W_up->blk.dtype || !W.blk.q8 ||
                !W_up->blk.q8 || W.N != I || W_up->N != I || W.n_experts != W_up->n_experts))
@@ -3075,8 +3083,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     }
     return grouped;
   }
-  // MXFP4 experts with 8-bit inputs in a prefill pass: the pass kernels (one sum an output in K's order, any tile)
-  if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !q8_ready && !act_bf16) {
+  // MXFP4 experts with 8-bit inputs in a prefill pass of a scratch of mxfp4_passes: the pass kernels (one sum an output
+  // in K's order, any tile)
+  if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !q8_ready && !act_bf16 &&
+      moe_mxfp4_q8_passes(L, sc)) {
     if (!sc || !sc->tasks || !sc->pairs || !sc->q8_a || !sc->q8_d || W.n_experts > sc->max_experts ||
         top_k > sc->max_top_k)
       throw std::runtime_error("moe_gate_up: 8-bit inputs on MXFP4 experts in a pass with the MoE scratch alone");
@@ -3213,7 +3223,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
   };
   if (act_bf16 && !moe_round_bf16_down(W, rows, top_k, K, sc, L) && !moe_mxfp4_bf16_act_staged(W, rows, L))
     throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round or a pass on MXFP4 bf16 experts");
-  if (act8 && !moe_mxfp4_act8_staged(W, rows, L))
+  if (act8 && !moe_mxfp4_act8_staged(W, rows, L, sc))
     throw std::runtime_error("moe_down: pre-staged 8-bit input requires a pass on MXFP4 experts");
   const bool pass = (L.pass_rows ? L.pass_rows : rows) > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
   if (W.packed() && (W.blk.mxfp8 || (W.blk.mxfp8_q8 && pass))) {  // MXFP8 inputs (moe_gate_up)
@@ -3278,7 +3288,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     }
     return sum_norm;
   }
-  if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !act_bf16) {  // as moe_gate_up
+  if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !act_bf16 &&
+      moe_mxfp4_q8_passes(L, sc)) {  // as moe_gate_up
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->q8_a && sc->q8_d &&
                           W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     if (!has_down)
