@@ -1100,7 +1100,7 @@ struct PleWindow {
   size_t w_stride, r_stride;
 };
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st);
+void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st, float scale = 1.f);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y, cudaStream_t st);
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,

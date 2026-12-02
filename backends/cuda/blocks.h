@@ -95,6 +95,7 @@ struct HcBlock {
 struct PleBlock {
   flyx_ple_block dims{};
   int state = -1, dtype = 0;
+  float scale = 1.f;
   size_t stride = 0;
   const uint8_t* table = nullptr;
   std::shared_ptr<backends::PackedRows> store;

@@ -51,6 +51,7 @@ struct RefModel {
   // ops read doubles instead of decoding each element again in every call.
   std::vector<const flyx_tensor_view*> W;
   std::unordered_map<int, std::unique_ptr<flyx::backends::PackedRows>> packed;
+  std::unordered_map<int, double> packed_scale;
   std::vector<std::unique_ptr<std::vector<double>>> owned;
   std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
   std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights)
@@ -405,7 +406,8 @@ void ple_layer(RefSeq* s, const flyx_ple_block& b, bool verify) {
       store.gather(indices.data(), size_t(count) * heads, packed.data());
     }
     table.data = packed.data() + size_t(r % tile) * table.nbytes;
-    for (int i = 0; i < Z; ++i) z[i] = load(&table, i);
+    const double pscale = s->m->packed_scale.count(b.table) ? s->m->packed_scale.at(b.table) : 1.0;
+    for (int i = 0; i < Z; ++i) z[i] = load(&table, i) * pscale;
     lin(s->m, b.key, z.data(), 1, Z, W, key.data(), s->rows);
     lin(s->m, b.value, z.data(), 1, Z, H, value.data(), s->rows);
     auto* wide = s->streams.data() + size_t(r) * W;
@@ -2017,6 +2019,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->packed[i] = std::make_unique<flyx::backends::PackedRows>(*w.t, opts ? opts->ple_placement : FLYX_PLE_AUTO,
                                                                     opts ? opts->ple_hot_bytes : 0,
                                                                     opts ? opts->ple_host_room : 0, ple_opts);
+        if (w.t->dtype == FLYX_DT_F8E4M3 && w.scale2) m->packed_scale[i] = load(w.scale2, 0);
         m->W.push_back(w.t);  // Decode only the selected rows of the packed table.
         continue;
       }

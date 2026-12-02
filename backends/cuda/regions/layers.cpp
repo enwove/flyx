@@ -2040,7 +2040,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   cudaStream_t st = rv.L.st;
   if (b.table) {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
-    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st);
+    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
   } else if (ps.res && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
       if (ps.res->ple_prefetched) ple_prefetch_discard(ps);
@@ -2065,7 +2065,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
       }
 
       CK(cudaStreamWaitEvent(st, cur.ready_ev, 0));
-      ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+      ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
 
       if (c + 2 < n_chunks) {
         const int r2 = (c + 2) * kPleStage;
@@ -2092,7 +2092,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
       CK(cudaLaunchHostFunc(st, ple_issue_cb, &b0.ops[rows]));
       CK(cudaLaunchHostFunc(st, ple_collect_cb, &b0.ops[rows]));
       CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
-      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
     }
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
