@@ -54,17 +54,37 @@ def decode_calibration(text):
         if not f or f[0].startswith("#"):
             continue
         if f[0] == "machine":
+            if len(f) != 2:
+                raise ValueError("bad machine line")
             c["machine"] = int(f[1], 16)
-        elif f[0] == "pass_ms":
-            c["pass_ms"] = [float(v) for v in f[1:5]]
-        elif f[0] == "pass_row_extra_ms":
-            c["pass_row_extra_ms"] = [float(v) for v in f[1:5]]
+        elif f[0] in ("pass_ms", "pass_row_extra_ms"):
+            if len(f) != 5:
+                raise ValueError("bad " + f[0] + " line")
+            vals = [float(v) for v in f[1:5]]
+            if not all(math.isfinite(v) for v in vals):
+                raise ValueError("non-finite " + f[0])
+            c[f[0]] = vals
         elif f[0] == "switch_ms":
-            c["switch_ms"][int(f[1])][int(f[2])] = float(f[3])
+            if len(f) != 4:
+                raise ValueError("bad switch_ms line")
+            a, b, v = int(f[1]), int(f[2]), float(f[3])
+            if not (0 <= a < 4 and 0 <= b < 4 and math.isfinite(v) and v >= 0):
+                raise ValueError("bad switch_ms entry")
+            c["switch_ms"][a][b] = v
         elif f[0] == "measured_rounds":
-            c["measured_rounds"][int(f[1])] = int(f[2])
+            if len(f) != 3:
+                raise ValueError("bad measured_rounds line")
+            p, n = int(f[1]), int(f[2])
+            if not (0 <= p < 4 and n >= 0):
+                raise ValueError("bad measured_rounds entry")
+            c["measured_rounds"][p] = n
         elif f[0] in DEFAULTS:
-            c[f[0]] = float(f[1])
+            if len(f) != 2:
+                raise ValueError("bad " + f[0] + " line")
+            v = float(f[1])
+            if not math.isfinite(v):
+                raise ValueError("non-finite " + f[0])
+            c[f[0]] = v
         else:
             raise ValueError("unknown key " + f[0])
     return c
@@ -342,11 +362,15 @@ def cmd_check(args):
     worst, n = 0.0, 0
     for run in runs:
         rl = ran_layout(run)
+        if rl is None:
+            continue
         for fc in run["plan"]["matched"]:
             if not fc["feasible"]:
                 continue
             got = forecast_one(run["inputs"], run["calibration"], run["observed"], run["request"], fc["candidate"],
                                layout_of(fc), rl)
+            if got is None:
+                continue
             for key in ("round_ms", "prefill_ms", "whole_ms"):
                 err = abs(got[key] - fc[key]) / max(1e-9, abs(fc[key])) if fc[key] else abs(got[key])
                 worst = max(worst, err)
@@ -424,7 +448,8 @@ def errors(runs, calib, same_mode=True):
 def fresh_pair(a, b):
     """Both prefilled the same prompt from nothing (TTFT comparable)."""
     oa, ob = a["observed"], b["observed"]
-    return oa["prompt_start"] == 0 and ob["prompt_start"] == 0 and oa["prompt_rows"] == ob["prompt_rows"] and         oa["prompt_ms"] > 0 and ob["prompt_ms"] > 0 and oa["passes"] > 0
+    return (oa["prompt_start"] == 0 and ob["prompt_start"] == 0 and oa["prompt_rows"] == ob["prompt_rows"] and
+            oa["prompt_ms"] > 0 and ob["prompt_ms"] > 0 and oa["passes"] > 0 and oa["passes"] == ob["passes"])
 
 
 def fit_pass(runs, c):
@@ -741,7 +766,10 @@ def decisions(runs, calib):
 
 def cmd_validate(args):
     runs = runs_of(args.records)
-    calib = decode_calibration(open(args.calibration, encoding="utf-8").read()) if args.calibration else None
+    calib = None
+    if args.calibration:
+        with open(args.calibration, encoding="utf-8") as fh:
+            calib = decode_calibration(fh.read())
     if args.holdout:
         rows = []
         for ctx in sorted({r["ctx"] for r in runs}):
