@@ -442,9 +442,11 @@ void check_idle(flyx_seq* s, bool recover = false) {
     s->pending.clear();
     s->read_no = s->seq_no;
     s->unread_dropped = true;
-    if (s->hybrid_timing)
-      for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   }
+  // A round that failed after marking its hybrid timing slot but before it was queued in pending leaves the slot
+  // marked with pending empty: recovery clears every slot either way.
+  if (recover && s->hybrid_timing)
+    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
   if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
