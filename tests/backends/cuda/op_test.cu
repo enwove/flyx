@@ -23,6 +23,23 @@ void test_rel_attention() {
   test_inkling2_rel_attn();
 }
 
+void test_qsa_all() {
+  test_sparse_index();
+  for (bool rotary : {false, true}) {
+    test_sparse_index_wide(false, rotary);
+    test_sparse_index_wide(true, rotary);
+  }
+  test_sparse_index_indirection();
+  test_sparse_index_prefill_tc();
+  test_sparse_index_rollback_and_prec();
+  test_qsa_store_bits();
+  test_qsa_fetch_probe();
+  for (bool overflow : {false, true}) {
+    test_qsa_cache(false, overflow);
+    test_qsa_cache(true, overflow);
+  }
+}
+
 int report_result() {
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
@@ -42,6 +59,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
   }
@@ -49,7 +67,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|blocks|hc]\n");
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -200,11 +218,7 @@ int main(int argc, char** argv) {
   test_lora();
   test_lora_kernels();
   test_hc();
-  test_sparse_index();
-  for (bool rotary : {false, true}) {
-    test_sparse_index_wide(false, rotary);
-    test_sparse_index_wide(true, rotary);
-  }
+  test_qsa_all();
   test_ple();
   test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
   test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model

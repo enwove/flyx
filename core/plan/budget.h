@@ -97,6 +97,9 @@ struct KvTiers {
   // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
   // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
   int strata_from = FLYX_STRATA_INHERIT;
+  // Minimum prefill workspace to reserve even if a backend released prefill-only buffers (e.g. QSA staging) during
+  // round calibration before account() ran.
+  uint64_t min_workspace = 0;
   // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
   HostKeepProfile host_keep_profile;
   // True when host K/V or mandatory host checkpoints do not allocate via cuMemCreate(HOST) (CPU backend or --kv-ram 0

@@ -290,9 +290,14 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       const bool flash = m->opt.kernels.attention != kAttnSplit;
+      // A QSA layer's split-K selected attention (qsa_selected_attention) takes FLYX_MAX_ROWS rows a launch in a
+      // prompt pass, a round's rows at once within a round's splits.
+      static_assert(kQsaDecodeSplits <= kRoundSplits, "a round's partials hold the QSA layers' splits");
       part = std::max(part, prefill ? attention_partial_floats(flash ? std::min(R, FLYX_MAX_ROWS) : R, a->nh, a->hd,
                                                                kPrefillSplits)
                                     : attention_partial_floats(R, a->nh, a->hd, kRoundSplits));
+      if (prefill && a->index_state >= 0)
+        part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, prefill ? kPrefillSplits : kRoundSplits));
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !prefill) {
@@ -334,7 +339,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (!prefill && b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
-      b->gathered = static_cast<uint8_t*>(alloc(m->offload->mapped_experts().gather_bytes(pairs)));
+      b->gather_buf_bytes = m->offload->mapped_experts().gather_bytes(pairs);
       b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
       b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
     }
@@ -429,7 +434,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     float* oq = f(std::max(size_t(R) * n.gdn_o, size_t(R) * n.q));
     b->gdn_o = oq;
     b->qbuf = oq;
-    b->part = f(part);
+    b->part_floats = part;
     if (n.max_rel_nh > 0 && n.max_rel_extent > 0)
       b->rel_btab = f(size_t(std::min(R, FLYX_MAX_ROWS)) * n.max_rel_nh * n.max_rel_extent);
     if (n.feats) {
@@ -564,6 +569,34 @@ size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
   return total;
 }
 
+size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
+  if (!m || m->qsa_stage_positions <= 0 || m->qsa_stage_slots <= 0 || m->qsa_stage_row <= 0) return 0;
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  size_t total = 0;
+  const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
+  const size_t sc_bytes =
+      m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+                       : 0;
+  const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
+                                 ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
+                                 : 0;
+  const size_t enc_v_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_v_row > 0
+                                 ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_v_row))
+                                 : 0;
+  for (int i = 0; i < m->qsa_stage_slots; ++i) {
+    total += align256(kv_bytes);
+    total += align256(kv_bytes);
+    if (sc_bytes) {
+      total += align256(sc_bytes);
+      total += align256(sc_bytes);
+    }
+    if (enc_k_bytes) total += align256(enc_k_bytes);
+    if (enc_v_bytes) total += align256(enc_v_bytes);
+  }
+  total += align256(size_mul(size_t(m->qsa_stage_groups), sizeof(int)));
+  return total;
+}
+
 LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows) {
   LayerMajor lm = m->layer_major;
   lm.sub_rows = lm.slots = 0;
@@ -683,9 +716,131 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
 }
 }  // namespace
 
+void init_qsa_stage_shape(flyx_bmodel* m) {
+  m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
+  m->qsa_stage_enc_k_row = m->qsa_stage_enc_v_row = m->qsa_stage_chunk = 0;
+  m->qsa_stage_fp8 = false;
+  m->qsa_stage_cap_bytes = 0;
+  if (!m || m->opt.qsa_stage != 1 || m->opt.qsa_host == 0 || m->max_ctx <= 0) return;
+  int layers = 0, min_sink = INT_MAX, min_group = INT_MAX, max_row = 0, max_nkv = 0;
+  int max_enc_k_row = 0, max_enc_v_row = 0;
+  bool any_fp8 = false, any_packed = false;
+  for (const Block& blk : m->blocks) {
+    const auto* a = std::get_if<AttnBlock>(&blk);
+    if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
+        size_t(a->kv) >= m->states.kv.size())
+      continue;
+    const KvSpec& k = m->states.kv[size_t(a->kv)];
+    if (!k.sparse) continue;
+    const int keep = a->budget / a->group;
+    if (keep <= 0) continue;
+    const int sink = (keep + 1) * a->group;
+    ++layers;
+    min_sink = std::min(min_sink, sink);
+    min_group = std::min(min_group, a->group);
+    max_row = std::max(max_row, k.nkv * k.hd * (k.fp8 ? 1 : 2));
+    max_nkv = std::max(max_nkv, k.nkv);
+    any_fp8 = any_fp8 || k.fp8;
+    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
+    if (qsa_store_packed(mode)) {
+      any_packed = true;
+      if (!(mode == kQsaStoreK8V4 && k.fp8))
+        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fp8));
+      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fp8));
+    }
+  }
+  if (layers == 0 || m->max_ctx <= min_sink) return;
+  m->qsa_stage_positions = m->max_ctx - min_sink;
+  m->qsa_stage_groups = (m->max_ctx + min_group - 1) / min_group + 1;
+  m->qsa_stage_row = max_row;
+  m->qsa_stage_nkv = max_nkv;
+  m->qsa_stage_fp8 = any_fp8;
+  m->qsa_stage_slots = layers >= 2 ? 2 : 1;
+  if (any_packed) {
+    m->qsa_stage_chunk = std::min(m->qsa_stage_positions, 8192);
+    m->qsa_stage_enc_k_row = max_enc_k_row;
+    m->qsa_stage_enc_v_row = max_enc_v_row;
+  }
+  const size_t raw = qsa_stage_layout_bytes(m);
+  const size_t gran = vmm_granularity();
+  m->qsa_stage_cap_bytes = raw ? (raw + gran - 1) / gran * gran : 0;
+}
+
+void release_qsa_stage(flyx_bmodel* m) {
+  if (!m) return;
+  if (m->qsa_stage_held.load(std::memory_order_acquire) == 0 && !m->qsa_stage_raw && !m->qsa_stage_pieces.va) return;
+  if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
+  m->qsa_stage_pieces.release();
+  if (m->qsa_stage_raw) {
+    cudaFree(m->qsa_stage_raw);
+    m->qsa_stage_raw = nullptr;
+  }
+  m->qsa_stage_kv[0] = {};
+  m->qsa_stage_kv[1] = {};
+  m->qsa_stage_enc_k[0] = m->qsa_stage_enc_k[1] = nullptr;
+  m->qsa_stage_enc_v[0] = m->qsa_stage_enc_v[1] = nullptr;
+  m->qsa_stage_map = nullptr;
+  m->qsa_stage_held.store(0, std::memory_order_release);
+}
+
+bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
+  if (!m || m->qsa_stage_cap_bytes == 0) return false;
+  if (m->qsa_stage_held.load(std::memory_order_acquire) > 0 && m->qsa_stage_map) return true;
+  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  try {
+    const size_t raw = qsa_stage_layout_bytes(m);
+    size_t actual = 0;
+    void* base = device_pieces(m->qsa_stage_cap_bytes, &m->qsa_stage_pieces);
+    if (base) {
+      actual = m->qsa_stage_pieces.mapped;
+    } else {
+      base = device_malloc(raw);
+      m->qsa_stage_raw = base;
+      actual = raw;
+    }
+    unsigned char* cur = static_cast<unsigned char*>(base);
+    auto take = [&](size_t bytes) -> void* {
+      void* p = bytes ? cur : nullptr;
+      cur += align256(bytes);
+      return p;
+    };
+    const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
+    const size_t sc_bytes =
+        m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+                         : 0;
+    const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
+                                   ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
+                                   : 0;
+    const size_t enc_v_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_v_row > 0
+                                   ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_v_row))
+                                   : 0;
+    m->qsa_stage_kv[0] = {};
+    m->qsa_stage_kv[1] = {};
+    m->qsa_stage_enc_k[0] = m->qsa_stage_enc_k[1] = nullptr;
+    m->qsa_stage_enc_v[0] = m->qsa_stage_enc_v[1] = nullptr;
+    for (int i = 0; i < m->qsa_stage_slots; ++i) {
+      m->qsa_stage_kv[i].k = take(kv_bytes);
+      m->qsa_stage_kv[i].v = take(kv_bytes);
+      if (sc_bytes) {
+        m->qsa_stage_kv[i].ks = static_cast<float*>(take(sc_bytes));
+        m->qsa_stage_kv[i].vs = static_cast<float*>(take(sc_bytes));
+      }
+      if (enc_k_bytes) m->qsa_stage_enc_k[i] = take(enc_k_bytes);
+      if (enc_v_bytes) m->qsa_stage_enc_v[i] = take(enc_v_bytes);
+    }
+    m->qsa_stage_map = static_cast<int*>(take(size_mul(size_t(m->qsa_stage_groups), sizeof(int))));
+    m->qsa_stage_held.store(actual, std::memory_order_release);
+    return true;
+  } catch (const OutOfDeviceMemory&) {
+    release_qsa_stage(m);
+    if (allow_oom) return false;
+    throw;
+  }
+}
+
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   const size_t gran = vmm_granularity();
-  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran;
+  return (prefill_set_bytes(m, rows, 0) + gran - 1) / gran * gran + m->qsa_stage_cap_bytes;
 }
 
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
@@ -733,7 +888,9 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   const int had = m->prefill_rows;
   try {
     make_prefill_rows(m, rows);
+    if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
   } catch (const std::exception& e) {
+    release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
@@ -760,6 +917,26 @@ bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
   for (const KvSpec& o : m->states.kv)
     n += o.layers == 1 && !o.draft && !o.sparse && o.window == 0 && kv_row_bytes(o) == kv_row_bytes(k);
   return n >= 2;
+}
+
+// A QSA layer's cache (KvSpec::sparse): its group and the groups its rows keep, from the attention block that reads it.
+struct QsaShape {
+  int group = 0, keep = 0;
+};
+QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->index_state >= 0 && a->group > 0)
+      return {a->group, a->budget / a->group};
+  return {};
+}
+
+// Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
+// positions in host memory, for a context past the positions below sink.  The layout's device part sets nothing
+// else: a QSA layer's device cells are as many at any split (KvBuf::qsa).
+bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
+  if (q.group <= 0 || q.keep <= 0 || m->opt.qsa_host == 0) return false;
+  if (s->cap <= (q.keep + 1) * q.group) return false;
+  return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
 }
 
 // Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits.
@@ -1253,7 +1430,63 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
   return new_seq(m, &all, true, out);
 }
 
-int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+namespace {
+
+// The groups a row (a round's, or a prompt pass's) fetches into a QSA layer's cache of `slots` groups, from the
+// reuse distances measured on the model's tiles of that kind: the cache holds about the groups selected in the last
+// T tiles, T where their count (n x the sum over t < T of P(distance > t), Denning's working set) reaches the slots,
+// and a tile of n groups misses n x P(distance > T), shared by its rows.  Before any tile of the kind was measured, as
+// if each row's `keep` groups were drawn at random from the context's `groups`.
+double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int groups) {
+  if (r.n == 0 || r.tiles == 0 || r.rows == 0)
+    return keep * std::max(0.0, 1.0 - double(slots) / double(std::max(1, groups)));
+  const double per_row = double(r.tiles) / double(r.rows);  // a tile's misses, a row's share
+  const double n = double(r.n) / double(r.tiles), total = double(r.n);
+  auto survival = [&](double t) {  // P(distance > t): integer distances uniform within a bucket [2^b, 2^(b+1))
+    double above = double(r.cold);
+    for (int b = 0; b < kQsaReuseBuckets; ++b) {
+      const double lo = std::ldexp(1.0, b), hi = std::ldexp(1.0, b + 1);
+      if (t < lo) above += double(r.hist[b]);
+      else if (t < hi - 1) above += double(r.hist[b]) * (hi - 1 - t) / (hi - lo);
+    }
+    return above / total;
+  };
+  const double end = std::ldexp(1.0, kQsaReuseBuckets);
+  double w = 0, t = 0, s = survival(0);
+  while (t < end) {
+    const double next = t < 16 ? t + 1 : t * 1.0905077326652577;  // 2^(1/8)
+    const double s_next = survival(next), add = n * (s + s_next) / 2 * (next - t);
+    if (w + add >= slots) return per_row * n * (s + (s_next - s) * (slots - w) / add);
+    w += add, t = next, s = s_next;
+  }
+  return per_row * n * s;  // the cache outlasts every distance measured: the cold groups alone
+}
+
+// What a row of a decode round, and of a prompt pass, reads into the caches of the QSA layers in host memory
+// (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes).
+void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t* prompt) {
+  flyx_bmodel::QsaReuse r, p;
+  {
+    std::lock_guard<std::mutex> lock(m->qsa_mu);
+    r = m->qsa_reuse, p = m->qsa_prompt_reuse;
+  }
+  double a = 0, b = 0;
+  for (const KvBuf& kb : s.kv) {
+    if (!kb.qsa_host()) continue;
+    const QsaCache& c = kb.qsa;
+    const double group =
+        double(c.group) * (double(c.host_k_row) + double(c.host_v_row) + (kb.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
+    const int groups = std::max(1, s.max_ctx / c.group);
+    a += qsa_fetched(r, c.slots, c.keep, groups) * group;
+    b += qsa_fetched(p, c.slots, c.keep, groups) * group;
+  }
+  *round = uint64_t(a + 0.5), *prompt = uint64_t(b + 0.5);
+}
+
+}  // namespace
+
+int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                        size_t* gather_lse) {
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
@@ -1278,7 +1511,14 @@ int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) 
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
+  qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
+  if (gather_pool) *gather_pool = s.transient_pool_bytes;
+  if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
   return 0;
+}
+
+int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  return seq_size_with_reuse(m, layout, out, nullptr, nullptr);
 }
 
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
@@ -1295,7 +1535,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->weights = m->bytes;
   {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
-    out->workspace = m->prefill_bytes + m->prefill_embeds_cap * sizeof(float) +
+    out->workspace = m->prefill_bytes + m->qsa_stage_held.load(std::memory_order_acquire) +
+                     m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
                      m->prefill_pos3d_cap * sizeof(int32_t);
     if (m->prefill_slab) out->workspace_kept = m->prefill_slab->held() * m->prefill_slab->gran;
@@ -1410,13 +1651,27 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   }
   for (const ShortConvSpec& sc : m->states.sconv)
     add(size_mul(size_mul(sc.conv - 1, sc.channels), sizeof(float)));
-  for (size_t i = 0; i < m->states.kv.size(); ++i)
+  for (const IndexSpec& ix : m->states.index) {
+    const int g = std::max(1, ix.group);
+    add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
+  }
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
     if (const int ring = swa_ring_slots(m, s, i)) {
       const KvSpec& k = m->states.kv[i];
       const size_t heads = size_mul(ring, k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
+    } else if (m->states.kv[i].sparse) {
+      const KvSpec& k = m->states.kv[i];
+      const QsaShape qs = qsa_shape(m, int(i));
+      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
+      if (qsa_hosted(m, s, qs) && qsa_store_packed(mode)) {
+        const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
+        add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16)), 2);
+        if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
+      }
     }
+  }
   if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
   if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
   return n;
@@ -1605,12 +1860,42 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
   if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
-  for (int width : m->states.index_width) s->index_keys.push_back(s->alloc<float>(size_t(s->cap) * width));
+  const int index_prec = m->opt.kernels.index_prec;
+  for (const IndexSpec& ix : m->states.index) {
+    IndexBuf ib;
+    ib.dim = ix.dim;
+    ib.group = std::max(1, ix.group);
+    ib.prec = index_prec;
+    ib.max_groups = s->cap / ib.group + 1;
+    // The raw ring: the rows of the rounds a rewind reaches back across, a pass's rows, and the incomplete group
+    // before them (rewind_floor: no rewind past what it holds).
+    const int round_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
+    const int need_raw = FLYX_ROUND_SLOTS * round_rows + std::max(s->rows_cap, round_rows) + 2 * ib.group;
+    ib.raw_ring = ((need_raw + ib.group - 1) / ib.group) * ib.group;
+    if (ib.prec == kIndexFp8) {
+      ib.groups = s->alloc<uint8_t>(size_t(ib.max_groups) * ib.dim);
+      ib.group_scales = s->alloc<float>(size_t(ib.max_groups));
+    } else if (ib.prec == kIndexFp16) {
+      ib.groups = s->alloc<kv16>(size_t(ib.max_groups) * ib.dim);
+    } else {
+      ib.groups = s->alloc<float>(size_t(ib.max_groups) * ib.dim);
+    }
+    ib.raw = s->alloc<float>(size_t(ib.raw_ring) * (ib.dim + 3));
+    s->index_bufs.push_back(ib);
+  }
   if (m->need.index_group) {
-    s->index_scores = s->alloc<float>(size_t(kIndexTile) * (s->cap / m->need.index_group + 1));
-    s->index_selected = s->alloc<int>(size_t(kIndexTile) * m->need.index_keep);
+    const int stride = s->cap / m->need.index_group + 1;
+    constexpr size_t kScoreBudget = 32ull << 20;
+    int tile = kIndexTileMax;
+    while (tile > 16 && size_t(tile) * size_t(stride) * sizeof(float) > kScoreBudget) tile >>= 1;
+    s->index_tile = tile;
+    s->index_scores_bytes = size_t(s->index_tile) * stride * sizeof(float);
+    s->index_selected = s->alloc<int>(size_t(s->index_tile) * m->need.index_keep);
+    if (stride > kQsaSelectSplitMin)
+      s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
+  int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
   for (const KvSpec& k : m->states.kv) {
@@ -1661,6 +1946,43 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.ring = positions = ring;
         }
       }
+    }
+    // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
+    // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:
+    // one is always free), and the ring: the window before a pass, its rows, and a group.
+    const QsaShape qs = k.sparse ? qsa_shape(m, int(s->kv.size())) : QsaShape{};
+    const bool qsa = qsa_hosted(m, s, qs);
+    if (qsa) {
+      QsaCache& c = b.qsa;
+      c.group = qs.group;
+      c.keep = qs.keep;
+      c.sink = (qs.keep + 1) * qs.group;
+      // The ring: the most rows a pass writes and two groups (the one before the pass's first position, and one
+      // the rows of a round before it may have reached past it); in a round it holds the positions before the round
+      // that a prompt pass's rows would take.  The slots: the cells the layout gives the device past sink and the
+      // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
+      // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
+      // (ablation).
+      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
+      if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
+        throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
+      c.exact_window = c.host_store ? qs.keep * qs.group : 0;
+      const int rows = std::max({s->rows_cap, FLYX_ROUND_SLOTS * m->wide_rows, m->wide_rows, FLYX_MAX_ROWS,
+                                 m->eagle4_block >= 0 ? kEagleSlots : 0});
+      c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;
+      c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
+      c.window = m->opt.qsa_window;
+      const long long given = s->device_positions >= 0 && s->device_positions < s->max_ctx
+                                  ? ((long long)s->device_positions - c.sink - c.tail) / qs.group
+                                  : 0;
+      c.slots = m->opt.qsa_slots > 0 ? m->opt.qsa_slots : int(std::min<long long>(given, s->cap / qs.group + 1));
+      c.slots = std::max(c.slots, qs.keep);
+      c.protect = m->opt.qsa_protect;
+      c.nkv = k.nkv;
+      c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
+      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fp8);
+      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fp8);
+      positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
     const size_t n = size_t(k.layers) * b.layer_stride;
@@ -1754,6 +2076,48 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
       b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
     }
+    if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
+      QsaCache& c = b.qsa;
+      c.host_k = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_k_row));
+      c.host_v = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_v_row));
+      if (k.fp8) {
+        c.host_ks = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+        c.host_vs = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+      }
+      if (c.packed_host()) {
+        if (!(c.host_store == kQsaStoreK8V4 && k.fp8))
+          max_qsa_enc_k_row = std::max(max_qsa_enc_k_row, c.host_k_row);
+        max_qsa_enc_v_row = std::max(max_qsa_enc_v_row, c.host_v_row);
+      }
+      const int groups = s->cap / c.group + 1;
+      c.map = s->alloc<int>(size_t(groups));
+      c.owner = s->alloc<int>(size_t(c.slots));
+      c.stamp = s->alloc<int>(size_t(c.slots));
+      c.misses = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
+      c.placed = s->alloc<int>(size_t(kQsaCacheTile) * c.keep);
+      c.ctl = s->alloc<QsaCtl>(1);
+      if (m->opt.qsa_reuse) c.last = s->alloc<int>(size_t(groups));
+      // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
+      const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
+      s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));
+      if (k.fp8) s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
+      if (m->opt.qsa_trace > 0) {
+        c.trace_cap = m->opt.qsa_trace;
+        c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
+      }
+      if (!s->dry && !s->capture_only) {
+        qsa_init(c, groups, s->st);
+        if (!s->qsa_side.st) create_side(&s->qsa_side);
+        if (!s->qsa_stage_side.st) {
+          create_side(&s->qsa_stage_side);
+          for (int i = 0; i < 2; ++i) {
+            CK(cudaEventCreateWithFlags(&s->qsa_stage_ready[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&s->qsa_stage_free[i], cudaEventDisableTiming));
+          }
+        }
+      }
+      s->qsa_layers.push_back(int(s->kv.size()));
+    }
     if (mtp.copy) {  // every position's copy (strata's layout), read by strata attention
       const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->mtp_block).attn);
       b.bits = m->opt.kernels.mtp_copy;
@@ -1779,6 +2143,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->P_window = s->alloc<DevParams>(1);
     }
     s->kv.push_back(b);
+  }
+  if (max_qsa_enc_k_row > 0 || max_qsa_enc_v_row > 0) {
+    s->qsa_enc_cap = std::min(std::max(s->rows_cap, 1), 2048);
+    if (max_qsa_enc_k_row > 0)
+      s->qsa_enc_k = s->alloc<uint8_t>(size_t(s->qsa_enc_cap) * size_t(max_qsa_enc_k_row));
+    if (max_qsa_enc_v_row > 0)
+      s->qsa_enc_v = s->alloc<uint8_t>(size_t(s->qsa_enc_cap) * size_t(max_qsa_enc_v_row));
   }
   if (copy_streamed > 0) copy_ring_geometry(m, s);  // the copy ring: chunks of the scan's splits
   s->pool_finish();  // the stagings and the copy's device home
@@ -1959,6 +2330,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_spill_vram = extra_vram;
     s->page_spill_host = worst_host > cur_host ? worst_host - cur_host : 0;
   }
+  size_t gdn_qn_floats = 0;
+  for (const GdnDims& gd : m->states.gdn)
+    gdn_qn_floats = std::max(gdn_qn_floats, size_t(m->wide_rows) * gd.nk * gd.dk);
+  if (gdn_qn_floats) s->gdn_qn = s->alloc<float>(gdn_qn_floats);
   for (const GdnDims& gd : m->states.gdn) {
     GdnBuf b;
     b.s_stride = size_t(gd.nv) * gd.dv * gd.dk;
@@ -1967,6 +2342,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
     b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: 64 where lookup rounds may be wide
     b.replay.base = s->alloc<float>(kGdnReplaySlots * b.replay.slot_stride);
+    b.replay.qn = s->gdn_qn;
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
     s->gdn.push_back(b);
   }
@@ -2209,30 +2585,83 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->top_rows = head_rows;
   s->topv = s->alloc<float>(size_t(head_rows) * kTopkParts * 16);
   s->topi = s->alloc<int>(size_t(head_rows) * kTopkParts * 16);
-  // Target strata.lse is only live inside attention_strata(); head logits and sampling sort buffers (cz, ci) are only
-  // live before (drafting) or after (head / choose_rows) all target layers, so carve them from strata.lse when it fits.
-  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+  // Disjoint transient session scratch carved from strata.lse (where it fits) and one shared pool:
+  //   1. head / draft head: logits + cz + ci (live in *_draft, head, choose_rows, and post-round read_logits)
+  //   2. QSA indexer: index_scores + index_select_scratch (live only in qsa_score_and_select)
+  //   3. attention: qsa_spill + own.part (live together inside qsa_selected_attention; own.part stays outside the pool
+  //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
+  //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
+  auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
   const size_t logits_b = align256(size_t(head_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
+  const size_t head_b = logits_b + cz_b + ci_b;
+
+  const size_t idx_scores_b = align256(s->index_scores_bytes);
+  const size_t idx_scratch_b = align256(s->index_select_scratch_bytes);
+  const size_t idx_b = idx_scores_b + idx_scratch_b;
+
+  const size_t spill_kv_b = align256(s->qsa_spill_kv_bytes);
+  const size_t spill_sc_b = align256(s->qsa_spill_scale_bytes);
+  const size_t spill_b = 2 * spill_kv_b + 2 * spill_sc_b;
+  const size_t part_b = align256(s->own.part_floats * sizeof(float));
+  const size_t gather_b = align256(s->own.gather_buf_bytes);
+
   unsigned char* lse_base = reinterpret_cast<unsigned char*>(s->strata.lse);
-  if (lse_base && s->strata_lse_bytes >= logits_b + cz_b + ci_b) {
+  const size_t lse_b = lse_base ? s->strata_lse_bytes : 0;
+  if (lse_base && s->own.part_floats) s->own.part = s->alloc<float>(s->own.part_floats);
+
+  const bool head_all_lse = lse_base && lse_b >= head_b;
+  const bool head_czci_lse = !head_all_lse && lse_base && lse_b >= cz_b + ci_b;
+  const bool head_logits_lse = !head_all_lse && !head_czci_lse && lse_base && lse_b >= logits_b;
+  const size_t head_pool_b = head_all_lse ? 0 : head_czci_lse ? logits_b : head_logits_lse ? (cz_b + ci_b) : head_b;
+  const bool idx_in_lse = idx_b > 0 && lse_base && lse_b >= idx_b;
+  const bool spill_in_lse = spill_b > 0 && lse_base && lse_b >= spill_b;
+  const bool gather_in_lse = gather_b > 0 && lse_base && lse_b >= gather_b;
+
+  const size_t idx_pool_b = idx_in_lse ? 0 : idx_b;
+  const size_t attn_pool_b = lse_base ? (spill_in_lse ? 0 : spill_b) : (spill_b + part_b);
+  const size_t gather_pool_b = gather_in_lse ? 0 : gather_b;
+
+  const size_t pool_no_gather = std::max({head_pool_b, idx_pool_b, attn_pool_b});
+  const size_t pool_b = std::max(pool_no_gather, gather_pool_b);
+  s->transient_pool_bytes = pool_no_gather;
+  unsigned char* pool = pool_b ? s->alloc<unsigned char>(pool_b) : nullptr;
+
+  if (head_all_lse) {
     s->logits = reinterpret_cast<float*>(lse_base);
     s->cz = reinterpret_cast<float*>(lse_base + logits_b);
     s->ci = reinterpret_cast<int*>(lse_base + logits_b + cz_b);
-  } else if (lse_base && s->strata_lse_bytes >= cz_b + ci_b) {
-    s->logits = s->alloc<float>(size_t(head_rows) * logit_cols);
+  } else if (head_czci_lse) {
+    s->logits = reinterpret_cast<float*>(pool);
     s->cz = reinterpret_cast<float*>(lse_base);
     s->ci = reinterpret_cast<int*>(lse_base + cz_b);
-  } else if (lse_base && s->strata_lse_bytes >= logits_b) {
+  } else if (head_logits_lse) {
     s->logits = reinterpret_cast<float*>(lse_base);
-    s->cz = s->alloc<float>(size_t(head_rows) * V);
-    s->ci = s->alloc<int>(size_t(head_rows) * V);
+    s->cz = reinterpret_cast<float*>(pool);
+    s->ci = reinterpret_cast<int*>(pool + cz_b);
   } else {
-    s->logits = s->alloc<float>(size_t(head_rows) * logit_cols);
-    s->cz = s->alloc<float>(size_t(head_rows) * V);
-    s->ci = s->alloc<int>(size_t(head_rows) * V);
+    s->logits = reinterpret_cast<float*>(pool);
+    s->cz = reinterpret_cast<float*>(pool + logits_b);
+    s->ci = reinterpret_cast<int*>(pool + logits_b + cz_b);
   }
+  if (idx_b > 0) {
+    unsigned char* base = idx_in_lse ? lse_base : pool;
+    if (idx_scores_b) s->index_scores = reinterpret_cast<float*>(base);
+    if (idx_scratch_b) s->index_select_scratch = base + idx_scores_b;
+  }
+  if (spill_b > 0) {
+    unsigned char* base = spill_in_lse ? lse_base : pool;
+    s->qsa_spill.k = base;
+    s->qsa_spill.v = base + spill_kv_b;
+    if (spill_sc_b) {
+      s->qsa_spill.ks = reinterpret_cast<float*>(base + 2 * spill_kv_b);
+      s->qsa_spill.vs = reinterpret_cast<float*>(base + 2 * spill_kv_b + spill_sc_b);
+    }
+    for (int qi : s->qsa_layers) s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+  }
+  if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
+  if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
   if (d) {
     const int B = std::max(d->block, FLYX_MAX_ROWS), DH = d->hidden;  // a wide block's rows
     s->ld_feats = n.feats;
@@ -2289,9 +2718,14 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
   // Drafts by position: the test oracle's and the given drafts of a round
-  // (gen.drafts), which a model with no drafter takes too.
+  // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
+  // only read when a round carries given drafts or the test oracle.
   s->oracle_cap = s->cap;
-  s->oracle = s->alloc<int>(s->cap);
+  int* oracle_host = s->host_alloc<int>(s->cap);
+  if (!s->dry && oracle_host)
+    CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->oracle), oracle_host, 0));
+  else
+    s->oracle = oracle_host;
   if (m->eagle4_block >= 0) {
     s->ld_feats = n.feats;
     const auto& e = block<Eagle4Block>(m, m->eagle4_block);
@@ -2324,6 +2758,44 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 }
 
 void seq_free(flyx_seq* s) {
+  // qsa_stats=1: each QSA layer's cache, what it found, fetched and copied to host memory over the session.
+  // qsa_trace=N: its last N tiles' selections, qsa-trace-kvK.bin in the working directory (int32: keep, group, tiles,
+  // the first tile's index; then a tile's position and its first row's keep groups, in the order they ran).
+  if (s && s->m && !s->dry && s->st && !s->qsa_layers.empty()) s->qsa_collect();
+  if (s && s->m && (s->m->opt.qsa_stats || s->m->opt.qsa_trace > 0) && !s->dry && s->st && !s->qsa_layers.empty()) {
+    cudaStreamSynchronize(s->st);
+    for (int idx : s->qsa_layers) {
+      const QsaCache& c = s->kv[size_t(idx)].qsa;
+      QsaCtl ctl{};
+      if (cudaMemcpy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost) != cudaSuccess) break;
+      const double group_mib = double(c.group) * c.row * 2 / 1048576.0;  // a group's K and V
+      if (s->m->opt.qsa_stats)
+        std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %d tiles: %llu "
+                             "groups found, %llu missed (%llu of them into spill; %.1f MiB), %llu positions to host "
+                             "memory (%.1f MiB); rounds: %llu tiles, %llu missed (%llu into spill), %.3f MiB a round\n",
+                     idx, c.slots, c.group, c.host_store ? c.exact_window : c.ring_window(1), c.tail, ctl.now, ctl.hits,
+                     ctl.missed, ctl.overflow,
+                     double(ctl.missed) * group_mib, ctl.flushed, double(ctl.flushed) * c.row * 2 / 1048576.0,
+                     ctl.round_tiles, ctl.round_missed, ctl.round_overflow,
+                     ctl.round_tiles ? double(ctl.round_missed) * group_mib / double(ctl.round_tiles) : 0.0);
+      if (!c.trace) continue;
+      const int tiles = ctl.now, kept = std::min(tiles, c.trace_cap), first = tiles - kept;
+      std::vector<int> rows(size_t(c.trace_cap) * (c.keep + 1));
+      if (cudaMemcpy(rows.data(), c.trace, rows.size() * sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) break;
+      const std::string name = "qsa-trace-kv" + std::to_string(idx) + ".bin";
+      if (FILE* f = std::fopen(name.c_str(), "wb")) {
+        const int head[4] = {c.keep, c.group, kept, first};
+        std::fwrite(head, sizeof head, 1, f);
+        for (int i = first; i < tiles; ++i)
+          std::fwrite(rows.data() + size_t(i % c.trace_cap) * (c.keep + 1), sizeof(int), size_t(c.keep + 1), f);
+        std::fclose(f);
+      }
+    }
+    if (s->m->opt.qsa_stats && s->qsa_staged_passes)
+      std::fprintf(stderr, "flyx-cuda: qsa stage: %llu layer passes, %.1f MiB staged (%d slots, %.1f MiB cap)\n",
+                   s->qsa_staged_passes, double(s->qsa_staged_bytes) / 1048576.0, s->m->qsa_stage_slots,
+                   double(s->m->qsa_stage_cap_bytes) / 1048576.0);
+  }
   // -v: what its rounds ran from (a run's rounds without a graph: the sum of these lines).
   if (s && s->m && s->m->verbose && s->m->allows_graphs() &&
       (s->graph_stats.from_graph || s->graph_stats.without_graph))

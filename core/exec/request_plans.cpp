@@ -84,7 +84,8 @@ std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts
 plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts) const {
   const flyx_seq_layout& l = session.layout;
   return {experts, std::min(l.device_positions, l.max_ctx), std::min(l.copy_host, session.size.copies),
-          session.size.strata_from, prefill_chunk_};
+          session.size.strata_from, prefill_chunk_, double(session.size.qsa_round_bytes),
+          double(session.size.qsa_prompt_bytes)};
 }
 
 std::vector<int> Engine::plan_widths() const {
@@ -187,6 +188,8 @@ Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
   f.experts = dyn_.experts;
   f.layout = session.layout;
   f.copies = session.size.copies;
+  f.qsa_round = double(session.size.qsa_round_bytes);
+  f.qsa_prompt = double(session.size.qsa_prompt_bytes);
   f.strata_from = session.size.strata_from;
   f.rows = prefill_chunk_;
   return f;
@@ -423,6 +426,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   e.copies_gpu = std::max(0, best_session.size.copies - best_point.hosted);
   e.device_positions = best_point.device_positions;
   e.strata_from = best_point.strata_from;
+  e.qsa_round = best_point.qsa_round;
+  e.qsa_prompt = best_point.qsa_prompt;
   e.room_left = best_room;
   e.gate4 = true;  // mapped experts: every split and placement gives the same tokens
   e.session = best_session;
@@ -653,7 +658,8 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     span.tokens_per_round = dyn_.tokens_per_round;
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
-  const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows};
+  const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows,
+                             est.qsa_round, est.qsa_prompt};
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
@@ -1044,7 +1050,8 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   if (usage.rounds < kLeastLearnRounds || usage.decode_ms <= 0 || ran.experts < 0) return;
   const double rate = dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs;
   const plan::PlanPoint point{ran.experts, std::min(ran.layout.device_positions, ran.layout.max_ctx),
-                              std::min(ran.layout.copy_host, ran.copies), ran.strata_from};
+                              std::min(ran.layout.copy_host, ran.copies), ran.strata_from, ran.rows, ran.qsa_round,
+                              ran.qsa_prompt};
   const int at = prompt + std::max(0, output) / 2;
   const int r = std::max(1, int(std::lround(rows)));
   const plan::RoundSample sample{usage.decode_ms / usage.rounds,

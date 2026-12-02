@@ -63,7 +63,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (!a->q_norm.w != !a->k_norm.w) return no("the attention prep takes q and k norms both or neither");
     if (a->q_norm.w && (a->q_norm.offset != a->k_norm.offset || a->q_norm.eps != a->k_norm.eps))
       return no("the attention prep takes one offset and eps for the q and k norms");
-    if (m->states.kv[size_t(a->kv)].fp8 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).
+    if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs 1, 2 or 4 query heads per KV head, or 6 or 8 at head dim 128 or 256 "
@@ -393,6 +394,23 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // (audited) visit keeps its transfers with the consumer too; ordinary launches retain their staged overlap.
   if (ps.split || ps.audit) staged.clear();
   s->stage_begin(std::move(staged), ps.v.L.st);
+  std::vector<int> qsa_staged;
+  if (!ps.round && !ps.split && !s->qsa_layers.empty() && s->m->qsa_stage_ready() && ps.rows > FLYX_MAX_ROWS) {
+    for (size_t i = begin; i < end; ++i) {
+      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) continue;
+      const auto* a = std::get_if<AttnBlock>(ps.p->block[i]);
+      if (!a || a->index_state < 0 || a->kv < 0) continue;
+      const KvBuf& kb = s->kv[size_t(a->kv)];
+      if (!kb.qsa_host()) continue;
+      const QsaCache& c = kb.qsa;
+      if (s->position <= c.sink || s->position - c.sink > s->m->qsa_stage_positions) continue;
+      if (c.row != s->m->qsa_stage_row || c.nkv != s->m->qsa_stage_nkv ||
+          (kb.ks != nullptr) != s->m->qsa_stage_fp8)
+        continue;
+      qsa_staged.push_back(a->kv);
+    }
+  }
+  s->qsa_stage_begin(std::move(qsa_staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
   if (!ps.split) {
@@ -465,6 +483,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
+  s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   if (!prof) return;
@@ -1036,7 +1055,14 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       most = max_drafts(*b);
     }
     p->block.push_back(b);
-    p->impl.push_back(wide ? &kGeneric : resolve(m, n, b, p->max_rows));
+    // A wide round runs generic regions (each GEMM via Launch::round_rows), except Hyper-Connection layers whose
+    // fused up-mix kernel (hc_up_mix / hc_up_mix_q8) uses warp-level float32/dp4a dots rather than the generic
+    // 3-plane GEMM and handles L.round_rows (R > FLYX_MAX_ROWS) without staging so wide and narrow rounds stay
+    // bit-identical under fusion=1 (Gate 4).
+    const bool wide_hc = wide && ((n.kind == FLYX_NODE_RUN && b && std::holds_alternative<HcBlock>(*b)) ||
+                                  (n.kind == FLYX_NODE_CONTEXT && b && std::holds_alternative<MtpBlock>(*b) &&
+                                   std::get<MtpBlock>(*b).has_hc));
+    p->impl.push_back(wide && !wide_hc ? &kGeneric : resolve(m, n, b, p->max_rows));
     if (p->impl.back() != &kGeneric) ++used[node_name(n, b) + ": " + p->impl.back()->name];
   }
   if (prog->phase == FLYX_PHASE_ROUND && prog->width > most)

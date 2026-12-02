@@ -107,8 +107,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         break;
       case FLYX_STATE_INDEXER:
         expect(s.head_dim > 0 && s.head_dim <= 256, "indexer key width");
-        sm.index.back() = int(m->states.index_width.size());
-        m->states.index_width.push_back(s.head_dim + 3);
+        sm.index.back() = int(m->states.index.size());
+        m->states.index.push_back({s.head_dim, 0});
         break;
       case FLYX_STATE_GDN:
         sm.gdn.back() = int(m->states.gdn.size());
@@ -368,9 +368,12 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
                b.token_budget % b.group_size == 0 && b.index_dim >= a.rot,
            "sparse attention dimensions");
     expect(index_fits(b.index_heads, b.index_dim),
-           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 1408 at "
-           "128 dims)");
+           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 4096)");
     a.index_state = state_of(sm.index, b.index_state, "indexer");
+    IndexSpec& is = L.model()->states.index.at(size_t(a.index_state));
+    expect(is.dim == b.index_dim && (is.group == 0 || is.group == b.group_size),
+           "sparse attention block and its indexer state differ in shape");
+    is.group = b.group_size;
     a.index_dim = b.index_dim;
     a.index_heads = b.index_heads;
     a.group = b.group_size;
@@ -1449,6 +1452,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           a.group = x.group_size;
           a.budget = x.token_budget;
           a.index_in = shape_lin(d, o, {x.index_q, x.index_k});
+          m->states.index.at(size_t(a.index_state)).group = a.group;
         }
         m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
         put_block(m, i, std::move(a));
@@ -1753,6 +1757,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 
 struct RuntimeShape {
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
+  size_t gather_pool = 0, gather_lse = 0;
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
@@ -1771,21 +1776,24 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   m.hidden = d.hidden;
   m.vocab = d.vocab;
   m.kv_fp8 = opts->kv_fp8 != 0;
+  m.max_ctx = opts->max_ctx;
   m.auto_from = opts->lock_auto_from ? std::max(0, opts->auto_from) : -1;
   m.ple_placement = ple_placement;
   const StateMap sm = bind_states(&m, d);
   m.blocks.resize(size_t(d.n_blocks));
   if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk)) return std::nullopt;
   settle_rows(&m, d, free_after_weights);
+  init_qsa_stage_shape(&m);
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
   const int ctx = opts->max_ctx;
   const flyx_seq_layout least{ctx, 0, opts->lock_auto_from ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
                               FLYX_STRATA_INHERIT};
+  size_t gather_pool = 0, gather_lse = 0;
   auto session_at = [&](int rows) -> std::optional<uint64_t> {
     m.prefill_rows = rows;
     flyx_seq_size size{};
-    if (seq_size(&m, &least, &size) != 0) return std::nullopt;
+    if (seq_size_with_reuse(&m, &least, &size, &gather_pool, &gather_lse) != 0) return std::nullopt;
     return size.device;
   };
   const auto at_narrow = session_at(256), at_wide = session_at(1024);
@@ -1794,6 +1802,8 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   RuntimeShape r;
   r.session = *at_narrow;
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
+  r.gather_pool = gather_pool;
+  r.gather_lse = gather_lse;
   const uint64_t narrow = prefill_rows_bytes(&m, 256), wide = prefill_rows_bytes(&m, 1024);
   r.prefill_row = wide > narrow ? (wide - narrow) / 768 : 0;
   r.prefill_fixed = narrow - std::min<uint64_t>(narrow, 256 * r.prefill_row);
@@ -1844,7 +1854,8 @@ bool keeps_f32_copy(const flyx_weight& w) {
 // the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
 // ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
 // row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0).
-uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo) {
+uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, const BackendOptions& bo,
+                          size_t gather_pool, size_t gather_lse) {
   if (!plan.direct || !bo.expert_gather) return 0;
   int topk = 0;
   for (int i = 0; i < d.n_blocks; ++i)
@@ -1867,7 +1878,9 @@ uint64_t gather_row_bytes(const flyx_model_desc& d, const OffloadPlan& plan, con
     }
   }
   if (!most) return 0;
-  const size_t total = checkpoint_align(most) + 2 * checkpoint_align(pairs * sizeof(int));
+  const size_t buf = checkpoint_align(most);
+  const size_t extra = gather_lse >= buf ? 0 : (buf > gather_pool ? buf - gather_pool : 0);
+  const size_t total = extra + 2 * checkpoint_align(pairs * sizeof(int));
   return (total + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
 }
 
@@ -2742,9 +2755,29 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       nvfp4_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, DraftQuant::kNvfp4, true);
     }
   }
+  std::vector<int> index_group(size_t(desc->n_states), 0);
+  std::vector<bool> qsa_kv(size_t(desc->n_states), false);
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
+      if (b.attn.index_state >= 0 && b.attn.index_state < desc->n_states)
+        index_group[size_t(b.attn.index_state)] = b.attn.group_size;
+      if (b.attn.group_size > 0 && b.attn.token_budget > 0 && b.attn.kv >= 0 && b.attn.kv < desc->n_states)
+        qsa_kv[size_t(b.attn.kv)] = true;
+    }
+  }
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
-    if (state.kind == FLYX_STATE_INDEXER) out->target_kv_bytes_per_position += uint64_t(state.head_dim+3) * sizeof(float);
+    if (state.kind == FLYX_STATE_INDEXER) {
+      const int g = std::max(1, index_group[size_t(i)]);
+      const uint64_t gbytes = bo.kernels.index_prec == kIndexFp8
+                                  ? uint64_t(state.head_dim) + sizeof(float)
+                                  : uint64_t(state.head_dim) *
+                                        (bo.kernels.index_prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
+      const uint64_t per_pos = (gbytes + uint64_t(g) - 1) / uint64_t(g);
+      out->target_kv_bytes_per_position += per_pos;
+      out->qsa_index_bytes_per_position += per_pos;
+    }
     if (state.kind != FLYX_STATE_KV || state.draft) continue;
     const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
     const uint64_t head_bytes = fp8 ? state.head_dim + sizeof(float) : state.head_dim * sizeof(uint16_t);
@@ -2753,6 +2786,14 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     // AUTO's compatibility switch counts it as the estimate did before ABI 60 (window_kv_bytes_per_position).
     (state.window > 0 ? out->window_kv_bytes_per_position : out->target_kv_bytes_per_position) +=
         2ull * state.layers * state.n_kv * head_bytes;
+    if (qsa_kv[size_t(i)] && bo.qsa_host != 0) {
+      const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
+      const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
+      const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
+      const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
+      out->qsa_host_bytes_per_position += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
+      out->qsa_tile_rows = kQsaCacheTile;
+    }
   }
   target_bytes = size_add(target_bytes, ple_bytes);
   out->draft_weights_bytes = cur_draft_bytes + dv_bytes + block_extra;
@@ -2816,7 +2857,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
     out->prefill_row_bytes = r->prefill_row;
-    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo);
+    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
   // ABI 72: the path these options take and, where auto chose it from the machine's rates (kept: no probe here), them.
   out->cold_path = !bo.expert_direct ? int32_t(ExpertPath::cpu) : bo.expert_hybrid ? int32_t(ExpertPath::hybrid)
@@ -2832,6 +2873,34 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   return 0;
 } catch (const std::exception& error) {
   g_error = error.what();
+  return -1;
+}
+
+int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
+  if (!desc || !bytes_per_ms) return fail("qsa_fetch_rate: null argument");
+  *bytes_per_ms = 0;
+  BackendOptions bo{};
+  if (estimate_options(*desc, opts, &bo, open_models_pinned()) != 0) return -1;
+  if (bo.qsa_host == 0) return fail("qsa_fetch_rate: QSA host memory off (qsa_host=0)");
+  // The widest QSA layer's tile: its kept groups, each its positions of every KV head (K's and V's rows apart).
+  int group = 0, keep = 0, kv = -1;
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer || b.attn.group_size <= 0 || b.attn.token_budget <= 0 ||
+        b.attn.kv < 0 || b.attn.kv >= desc->n_states)
+      continue;
+    const int k = b.attn.token_budget / b.attn.group_size;
+    if (k * b.attn.group_size > keep * group) group = b.attn.group_size, keep = k, kv = b.attn.kv;
+  }
+  if (kv < 0) return fail("qsa_fetch_rate: no QSA layer");
+  const flyx_state& state = desc->states[kv];
+  const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
+  const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
+  const int k_row = qsa_host_k_row(mode, 1, state.head_dim, fp8), v_row = qsa_host_v_row(mode, 1, state.head_dim, fp8);
+  const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
+  return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
+} catch (const std::exception& error) {
+  g_error = std::string("qsa_fetch_rate: ") + error.what();
   return -1;
 }
 
