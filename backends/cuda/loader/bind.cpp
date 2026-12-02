@@ -2893,9 +2893,9 @@ int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, d
   const flyx_state& state = desc->states[kv];
   const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
   const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
-  const int row_bytes = qsa_host_v_row(mode, 1, state.head_dim, fp8);
+  const int k_row = qsa_host_k_row(mode, 1, state.head_dim, fp8), v_row = qsa_host_v_row(mode, 1, state.head_dim, fp8);
   const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
-  return measure_qsa_fetch(row_bytes, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
+  return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
 } catch (const std::exception& error) {
   g_error = std::string("qsa_fetch_rate: ") + error.what();
   return -1;

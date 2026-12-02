@@ -1493,16 +1493,19 @@ int measure_link_rate(double* bytes_per_ms) {
 }
 
 // The unstaged QSA fetch's rate (qsa_fetch_rate, loader/bind.cpp gives the shape): `groups` groups of `group_rows`
-// rows (a group's positions times the KV heads) of K and as many of V, each row_bytes read lane_bytes a lane, at
-// scattered places of a 64 MiB mapped page-locked buffer (16 MiB where memory is tight), into device memory: one
-// warmup launch, then the median of five event-timed launches, each a scoring tile's fetch.  Kept a process for each
+// rows (a group's positions times the KV heads) of K, each k_row_bytes, and as many of V, each v_row_bytes (a k8v4
+// store's K row is 66 bytes per 64 values, its V row 36), read lane_bytes a lane, at scattered places of a 64 MiB
+// mapped page-locked buffer (16 MiB where memory is tight), into device memory: one warmup launch, then the median of
+// five event-timed launches, each a scoring tile's fetch (its K rows, then its V rows).  Kept a process for each
 // shape: the planner asks once a load.
-int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups, double* bytes_per_ms) {
-  if (!bytes_per_ms || row_bytes <= 0 || group_rows <= 0 || groups <= 0) return fail("qsa_fetch_rate: no shape");
+int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
+                      double* bytes_per_ms) {
+  if (!bytes_per_ms || k_row_bytes <= 0 || v_row_bytes <= 0 || group_rows <= 0 || groups <= 0)
+    return fail("qsa_fetch_rate: no shape");
   *bytes_per_ms = 0;
   static std::mutex mu;
-  static std::map<std::tuple<int, int, int, int>, double> kept;
-  const auto key = std::make_tuple(row_bytes, lane_bytes, group_rows, groups);
+  static std::map<std::tuple<int, int, int, int, int>, double> kept;
+  const auto key = std::make_tuple(k_row_bytes, v_row_bytes, lane_bytes, group_rows, groups);
   std::lock_guard<std::mutex> lock(mu);
   if (const auto it = kept.find(key); it != kept.end()) return *bytes_per_ms = it->second, 0;
   if (device_lost()) return fail_device_lost();
@@ -1532,6 +1535,7 @@ int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups,
       if (host) (void)cudaFreeHost(host);
     }
   } guard{host, dev, rows_dev, stream, t0, t1};
+  const int row_bytes = std::max(k_row_bytes, v_row_bytes);
   const size_t group_bytes = size_t(group_rows) * size_t(row_bytes);
   size_t held = 0;
   for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
@@ -1544,7 +1548,8 @@ int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups,
     host = nullptr;
   }
   if (!held) return fail("qsa_fetch_rate: no page-locked memory for the probe");
-  // K's groups in the first half, V's in the second; the tile's groups spread over them (an LCG's distinct picks).
+  // K's groups in the first half (rows of k_row_bytes), V's in the second (rows of v_row_bytes); the tile's groups
+  // spread over them (an LCG's distinct picks), the same groups of each.
   const int cap = int(held / 2 / group_bytes);
   const int take = std::min(groups, cap);
   std::vector<int> picked, rows;
@@ -1556,32 +1561,38 @@ int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups,
     if (!used[size_t(g)]) used[size_t(g)] = 1, picked.push_back(g);
   }
   for (int g : picked)
-    for (int part = 0; part < 2; ++part)
-      for (int r = 0; r < group_rows; ++r) rows.push_back((part * cap + g) * group_rows + r);
+    for (int r = 0; r < group_rows; ++r) rows.push_back(g * group_rows + r);
   std::memset(host, 0x5a, held);
   try {
     void* mapped = nullptr;
     CK(cudaHostGetDevicePointer(&mapped, host, 0));
-    dev = device_malloc(rows.size() * size_t(row_bytes));
+    const int n = int(rows.size());
+    uint8_t* const v_host = static_cast<uint8_t*>(mapped) + held / 2;
+    dev = device_malloc(size_t(n) * size_t(k_row_bytes + v_row_bytes));
+    uint8_t* const v_dev = static_cast<uint8_t*>(dev) + size_t(n) * size_t(k_row_bytes);
+    auto fetch = [&] {
+      qsa_fetch_probe(mapped, dev, rows_dev, n, k_row_bytes, lane_bytes, stream);
+      qsa_fetch_probe(v_host, v_dev, rows_dev, n, v_row_bytes, lane_bytes, stream);
+    };
     rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
     CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(create_stream_flags(&stream, cudaStreamNonBlocking));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
-    qsa_fetch_probe(mapped, dev, rows_dev, int(rows.size()), row_bytes, lane_bytes, stream);
+    fetch();
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(stream));
     float ms[5] = {0, 0, 0, 0, 0};
     for (float& m : ms) {
       CK(cudaEventRecord(t0, stream));
-      qsa_fetch_probe(mapped, dev, rows_dev, int(rows.size()), row_bytes, lane_bytes, stream);
+      fetch();
       CK(cudaEventRecord(t1, stream));
       CK(cudaEventSynchronize(t1));
       CK(cudaEventElapsedTime(&m, t0, t1));
     }
     std::sort(ms, ms + 5);
     if (!(ms[2] > 0.0f)) return fail("qsa_fetch_rate: zero elapsed time");
-    *bytes_per_ms = double(rows.size()) * double(row_bytes) / double(ms[2]);
+    *bytes_per_ms = double(n) * double(k_row_bytes + v_row_bytes) / double(ms[2]);
     kept[key] = *bytes_per_ms;
     return 0;
   } catch (const OutOfDeviceMemory& e) {
