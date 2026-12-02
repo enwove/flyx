@@ -190,6 +190,26 @@ int main(int argc, char** argv) {
     expect(g, tok, "schema and a named tool: a JSON answer alone", tag, think + valid, false);
   }
 
+  // Tools none of which a call can name (none of them a function: a server tool's shape): under tool_choice auto the
+  // reply is held as without tools, to the JSON answer where one is asked; a call required of them has no grammar.
+  {
+    const std::vector<ojson> server = {ojson::parse(R"({"type": "web_search"})")};
+    Rules required = rules(Rules::kRequired);
+    for (bool xml : {true, false}) {
+      const TagSyntax& syntax = xml ? kXml : kJson;
+      const std::string tag = reply_grammar(syntax, server, json, true);
+      expect(g, tok, "no tool a call can name, a JSON answer", tag, think + R"({"name": "Ada", "age": 36})", true);
+      expect(g, tok, "no tool a call can name, a JSON answer: text", tag, think + "hello", false);
+      if (tag != reply_grammar(syntax, {}, json, true) ||
+          !reply_grammar(syntax, server, rules(Rules::kAuto), true).empty() ||
+          !reply_grammar(syntax, server, required, true).empty()) {
+        ++failures;
+        std::printf("FAIL tools none of which a call can name: not as without tools under tool_choice auto, or a "
+                    "grammar for a call required of them\n");
+      }
+    }
+  }
+
   // XML zero-parameter tool call (matches Qwen3.5 template spelling without an extra blank line),
   // <tool_call> grammar bypass prevention, and JSON-escaped tool names.
   {

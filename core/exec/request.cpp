@@ -353,8 +353,16 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
   const bool must = call || rq.rules.json;
-  if (tag.empty() && must) {  // the format writes no grammar for it (harmony's replies)
+  // No grammar for what the request needs: the format writes none (harmony's replies), or a call is required of tools
+  // none of which a reply in it can call (a name its calls cannot hold), forced to one it cannot call.
+  if (tag.empty() && must) {
     out->invalid = true;
+    if (e.chat().writes_reply_grammars())
+      return *err = rq.rules.tools == ReplyRules::kForced
+                        ? "tool_choice names the function '" + rq.rules.forced +
+                              "', which this model's reply format cannot call"
+                        : std::string("none of the tools can be called in this model's reply format"),
+             false;
     return *err = rq.rules.json ? "this model's reply format cannot constrain a JSON answer"
                                 : "this model's reply format cannot constrain a required tool call",
            false;

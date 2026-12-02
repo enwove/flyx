@@ -101,6 +101,7 @@ class Chat : public interfaces::Chat {
     if (harmony_) return {};  // no reply grammar for harmony's channels yet: replies unconstrained
     return formats::reply_grammar(syntax_, tools, rules, in_reasoning);
   }
+  bool writes_reply_grammars() const override { return !harmony_; }
 
   // The tags a tagged format writes replies with.  Where the vocabulary marks one special (Qwen4's tokenizer marks
   // <think>, </think>, <tool_call> and </tool_call> so; Qwen3.x's are ordinary text) the engine takes it as a reply

@@ -723,6 +723,10 @@ int main(int argc, char** argv) {
   either.rules.json = true;
   either.rules.schema = ojson{{"type", "object"}};
   check(ready(e, s, either, &rc, &p, &err) && p.grammar, "tool_choice auto with a JSON answer: a grammar " + err);
+  Request server = either;  // none of the tools a function (a server tool's shape): the JSON answer's grammar
+  server.tools = {ojson::parse(R"({"type": "web_search"})")};
+  check(ready(e, s, server, &rc, &p, &err) && !p.invalid && p.grammar,
+        "tool_choice auto with a JSON answer, none of the tools a function: the answer's grammar " + err);
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.

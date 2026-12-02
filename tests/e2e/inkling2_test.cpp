@@ -2943,6 +2943,33 @@ void test_chat_and_format(const std::string& model_path) {
     // A name that holds a reply marker would put the marker in its call's header: no grammar offers that call.
     check(e->chat().reply_grammar(marked_tools, rules, rc).empty(),
           "tools whose names all hold a reply marker leave no call a grammar could offer");
+    // Under tool_choice auto they leave the reply as without tools: a JSON answer's grammar where one is asked.  A call
+    // required of them, or forced to one, is refused for them (none can be called), not for the format.
+    check(e->chat().reply_grammar(marked_tools, json_answer, rc) == e->chat().reply_grammar({}, json_answer, rc),
+          "tools whose names all hold a reply marker, tool_choice auto with a JSON answer: the answer's grammar");
+    for (const auto choice : {ReplyRules::kRequired, ReplyRules::kForced}) {
+      Session session(e.get());
+      Request request;
+      ChatMessage user;
+      user.role = "user";
+      user.content = "hello";
+      request.messages.push_back(std::move(user));
+      request.tools = marked_tools;
+      request.rules.tools = choice;
+      request.rules.forced = marked_tools.front()["function"]["name"].get<std::string>();
+      RenderedChat rendered;
+      PreparedRequest prepared;
+      std::string why;
+      const bool ok = session.init(&why) && render_request(e->chat(), tok, request, &rendered, &why) &&
+                      prepare_request(*e, session, request, rendered, &prepared, &why);
+      const std::string want = choice == ReplyRules::kRequired
+                                   ? "none of the tools can be called in this model's reply format"
+                                   : "tool_choice names the function '" + request.rules.forced +
+                                         "', which this model's reply format cannot call";
+      check(!ok && prepared.invalid && why == want,
+            std::string("a call ") + (choice == ReplyRules::kRequired ? "required of" : "forced to one of") +
+                " tools whose names all hold a reply marker: refused for the tools (" + why + ")");
+    }
     marked_tools.push_back(tools.front());
     check(e->chat().reply_grammar(marked_tools, rules, rc) == grm,
           "a tool whose name holds a reply marker is left out beside a callable one");

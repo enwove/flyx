@@ -898,6 +898,8 @@ std::string ChatTemplate::reply_grammar(const std::vector<ojson>& tools, const R
   return impl_ ? impl_->chat->reply_grammar(tools, rules, r.in_reasoning) : std::string();
 }
 
+bool ChatTemplate::writes_reply_grammars() const { return impl_ && impl_->chat->writes_reply_grammars(); }
+
 std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }

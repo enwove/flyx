@@ -70,7 +70,9 @@ std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& too
       if (!fn || (rules.tools == Rules::kForced && fname != rules.forced)) continue;
       tags.push_back(call_tag(w, *fn));
     }
-    if (tags.empty()) return "";
+    // None of the tools a call can name (none of them a function): a call required or forced has nothing to hold the
+    // reply to; under tool_choice auto the reply is held as without tools (a JSON answer where one is asked).
+    if (tags.empty()) return rules.tools == Rules::kAuto ? reply_grammar(syntax, {}, rules, in_reasoning) : "";
     if (rules.tools == Rules::kForced) {
       answer = tags[0];  // exactly the one call
     } else if (rules.json) {

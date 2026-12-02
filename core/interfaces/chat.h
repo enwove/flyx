@@ -201,13 +201,18 @@ class Chat {
   // text): an optional thinking block, then text and tool calls in this
   // format's syntax, each call's arguments fitting its tool's schema, as
   // `rules` allow.  "" when nothing constrains the reply (no tools and no
-  // JSON answer, tool_choice none, or a format without tool calls); a format
+  // JSON answer, tool_choice none, or a format without tool calls) or nothing
+  // can (a call required of tools no call can name; under tool_choice auto
+  // those hold the reply as no tools do); a format
   // that can only keep thinking out of a reply with a grammar gives one for
   // rules.thinking false whatever else is asked (Inkling-2's).
   virtual std::string reply_grammar(const std::vector<ojson>& tools, const ReplyRules& rules,
                                     bool in_reasoning) const {
     return "";
   }
+  // Whether reply_grammar holds replies at all: false for a format whose replies have no grammar (harmony's), so that
+  // a request that needs one (a JSON answer, a call required) is refused for the format rather than for its tools.
+  virtual bool writes_reply_grammars() const { return false; }
   // The special tokens a reply in this format is written with, by their text: a format whose section and call
   // markers are control tokens (Inkling-2's <|message_model|>, <|content_text|>, <|end_message|>).  Where a reply
   // grammar's delimiter, separator or constant holds that text it takes the token and nothing else, and the token
