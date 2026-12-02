@@ -215,8 +215,7 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       // When grp.se is requested, keep the median across repetitions (resistant to scheduling outliers) and compute
       // the sample standard error; otherwise keep the fastest repetition as before.
       const int warm = 1, timed = std::max(1, grp.timed_rounds);
-      int reps = std::max(1, grp.repeats);
-      const bool extend_fast = !grp.se && reps == 1;
+      const int reps = std::max(1, grp.repeats);
       const bool use_given_drafts = grp.draft_tokens && !grp.draft_tokens->empty() && grp.widths &&
                                     i < grp.widths->size() && (*grp.widths)[i] > 0;
       const int seq_cap = static_cast<int>(prompt.size()) + Scratch::kRoom;
@@ -260,14 +259,10 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
           ok = call(api->read(seq, &r));
           if (ok) --in_flight;
         }
-        const double elapsed = os::now_ms() - t0;
-        const double t = elapsed / timed;
+        const double t = (os::now_ms() - t0) / timed;
         if (ok) {
           if (rep == 0 || t < best) best = t;
           if (grp.se) rep_samples.push_back(t);
-          // A single-rep burst shorter than ~30 ms is vulnerable to one OS scheduling quantum under parallel CPU load;
-          // run two extra reps and keep the fastest so one preemption spike cannot invert relative round costs.
-          if (extend_fast && rep == 0 && elapsed < 30.0) reps = 3;
         }
       }
       if (ok) {
