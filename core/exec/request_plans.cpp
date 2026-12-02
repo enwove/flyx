@@ -1659,14 +1659,19 @@ bool Engine::time_loan_passes() {
   const std::string cache_dir = interfaces::strata_cache_enabled(os::strata_profile_dir(), opt_.backend_options)
                                     ? os::strata_profile_dir()
                                     : std::string();
+  const auto& layout = budget_.layout;
   const std::string cache_key =
-      "flyx loan passes 1|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
+      "flyx loan passes 2|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
       key_field(device_.name) + " " + std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) +
       "." + std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
       key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
       key_field(backend_build_) + "|ctx " + std::to_string(opt_.max_ctx) + "|kv " + std::to_string(opt_.kv) + " " +
-      std::to_string(budget_.layout.method) + "/" + std::to_string(budget_.layout.method_arg) + "|act " +
-      key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) + "|passes " + std::to_string(base) + " " +
+      std::to_string(layout.method) + "/" + std::to_string(layout.method_arg) + "/" +
+      std::to_string(layout.device_positions) + "/" + std::to_string(layout.copy_host) + "/" +
+      std::to_string(layout.strata_from) + "|placement " + std::to_string(load_experts) + " " +
+      std::to_string(dyn_.open.gpu_layers_plus_one) + " " + std::to_string(dyn_.open.ple_placement) + " " +
+      std::to_string(dyn_.open.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " +
+      key_field(opt_.drafter) + " " + std::to_string(dyn_.open.draft_weights) + "|passes " + std::to_string(base) + " " +
       std::to_string(widest_base) + "|opts " + key_field(opt_.backend_options);
   if (const auto cached = read_loan_probe(cache_dir, cache_key)) {
     std::string timed;
@@ -1695,6 +1700,7 @@ bool Engine::time_loan_passes() {
   const double t_all = os::now_ms();
   std::string timed, stopped;
   LoanProbeRecord record;
+  bool complete = true;
   bool measured_stop = false;
   int experts = load_experts;
   bool moved = false;
@@ -1705,12 +1711,18 @@ bool Engine::time_loan_passes() {
     int widest = std::min(opt_.max_ctx, backend_max_prefill_rows());
     for (; widest >= base; widest /= 2) {
       if (api_->seq_new(bm_, widest + FLYX_MAX_ROWS, &seq) == 0 && seq) break;
+      complete = false;
+      if (seq) api_->seq_free(seq);
       seq = nullptr;
     }
     if (!seq) stopped = why("no sequence for the load's pass");
     // The sequence's own pass cap (seq_limits: a pageable or host-stored K/V layer's ring), as a loan's width is.
     if (flyx_seq_limits lim{INT32_MAX, INT32_MAX}; seq && api_->seq_limits) {
-      if (api_->seq_limits(seq, &lim) != 0) lim.max_rows = base;
+      if (api_->seq_limits(seq, &lim) != 0) {
+        complete = false;
+        stopped = why("could not query the sequence's pass limits");
+        lim.max_rows = base;
+      }
       widest = std::min(widest, int(lim.max_rows));
     }
     api_->memory(bm_, &after_seq);
@@ -1831,7 +1843,7 @@ bool Engine::time_loan_passes() {
   note_workspace(0, -1, -1);  // fit
   // Kept where the ladder settled: its measurements stopped it, or it timed every width up to its widest.  A refusal or
   // a failed pass may not repeat on the next load, which times again.
-  if (measured_stop || stopped.empty()) write_loan_probe(cache_dir, cache_key, record);
+  if (complete && (measured_stop || stopped.empty())) write_loan_probe(cache_dir, cache_key, record);
   if (opt_.verbose) {
     char took[64];
     std::snprintf(took, sizeof(took), " (timed in %.0f ms", os::now_ms() - t_all);

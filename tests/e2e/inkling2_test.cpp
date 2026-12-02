@@ -2878,6 +2878,9 @@ struct LoanMockState {
   int current_experts = 2;
   int max_prefill_rows = 2048;
   int seq_max_rows = 0;  // seq_limits' max_rows (0: INT32_MAX), above which prefill fails as CUDA's does
+  int refuse_seq_rows = 0;
+  bool refuse_seq_limits = false;
+  int opened_dense_layers = -1;
   uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
   int base_prefill_rows = 0;
@@ -2923,6 +2926,9 @@ struct LoanMockState {
     current_experts = 2;
     max_prefill_rows = max_rows;
     seq_max_rows = 0;
+    refuse_seq_rows = 0;
+    refuse_seq_limits = false;
+    opened_dense_layers = -1;
     granularity = 0;
     temporary_lower_ms = 0;
     base_prefill_rows = 0;
@@ -3011,6 +3017,7 @@ int loan_mock_open(const flyx_model_desc* desc, const flyx_open_options* opts, f
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
   const int cap = opts ? flyx_decode_cap(opts->gpu_experts_plus_one) : -1;
   g_loan_mock.current_experts = cap >= 0 ? std::min(cap, g_loan_mock.total_experts) : 2;
+  g_loan_mock.opened_dense_layers = opts ? flyx_decode_cap(opts->gpu_layers_plus_one) : -1;
   g_loan_mock.base_prefill_rows = 0;
   g_loan_mock.base_ws = 0;
   g_loan_mock.loan_ws = 0;
@@ -3047,6 +3054,7 @@ int loan_mock_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* ou
 }
 
 int loan_mock_seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out) {
+  if (max_ctx == g_loan_mock.refuse_seq_rows) return FLYX_ERR_OOM;
   const int rc = g_loan_mock.cpu->seq_new(m, max_ctx, out);
   if (rc == 0) {
     std::lock_guard<std::mutex> lock(g_loan_mock.mu);
@@ -3189,6 +3197,7 @@ int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency
 
 int loan_mock_seq_limits(flyx_seq*, flyx_seq_limits* out) {
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  if (g_loan_mock.refuse_seq_limits) return -1;
   out->max_rows = g_loan_mock.seq_max_rows > 0 ? g_loan_mock.seq_max_rows : INT32_MAX;
   out->max_snap_lag = INT32_MAX;
   return 0;
@@ -3286,6 +3295,14 @@ void test_prefill_loans_exec(const std::string& model_path) {
     eo.drafter = "none";
     eo.plan_switch = plan_switch;
     return eo;
+  };
+  auto set_profile_dir = [](const char* value) {
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, value);
+#else
+    if (*value) setenv(env::kStrataProfileDir, value, 1);
+    else unsetenv(env::kStrataProfileDir);
+#endif
   };
 
   std::vector<int32_t> prompt_1024(1024);
@@ -3710,6 +3727,35 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "loan probe tests cumulative host room before shrinking: 512 rows fit, 1024 would lend two experts");
   }
 
+  {
+    namespace fs = std::filesystem;
+    const auto dir = fs::path(model_path).parent_path() / ("loan-probes-" + std::to_string(os::process_id()));
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    set_profile_dir(dir.string().c_str());
+    const std::vector<int> base{256}, wide{256, 512};
+    auto load_probe = [&](int dense, bool scratch_fails, bool limits_fail, const std::vector<int>& widths,
+                          bool ran_wide) {
+      g_loan_mock.reset(512);
+      g_loan_mock.refuse_seq_rows = scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
+      g_loan_mock.refuse_seq_limits = limits_fail;
+      auto opts = make_opts("auto");
+      opts.gpu_layers = dense;
+      Engine e;
+      std::string err;
+      check(e.load(model_path, opts, &err), "load for loan probe cache: " + err);
+      const bool timed_wide = std::any_of(g_loan_mock.prefill_calls.begin(), g_loan_mock.prefill_calls.end(),
+                                          [](const auto& call) { return call.is_loan; });
+      return e.loan_pass_times().widths() == widths && timed_wide == ran_wide &&
+             g_loan_mock.opened_dense_layers == dense;
+    };
+    check(load_probe(0, true, false, base, false) && load_probe(0, false, false, wide, true),
+          "loan probe cache retries a scratch sequence fallback on the next load");
+    check(load_probe(0, false, false, wide, false), "loan probe cache reuses a complete probe at the same placement");
+    check(load_probe(1, false, true, base, false), "loan probe cache misses for a different dense-layer split");
+    check(load_probe(1, false, false, wide, true), "loan probe cache retries a failed sequence limits query");
+    set_profile_dir(saved_dir.c_str());
+  }
+
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every
   // expert plane (granularity over the smallest plane's bytes an expert, here more than the two resident: all of
   // them), each leg timed apart (the mock's shrink 2 ms and grow 8 ms an expert: asymmetric); the temporary
@@ -3722,14 +3768,6 @@ void test_prefill_loans_exec(const std::string& model_path) {
     g_loan_mock.granularity = 1ull << 30;
     g_loan_mock.temporary_lower_ms = 30;
     std::string err;
-    auto set_profile_dir = [](const char* value) {
-#if defined(_WIN32)
-      _putenv_s(env::kStrataProfileDir, value);
-#else
-      if (*value) setenv(env::kStrataProfileDir, value, 1);
-      else unsetenv(env::kStrataProfileDir);
-#endif
-    };
     {
       const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
       set_profile_dir("off");
