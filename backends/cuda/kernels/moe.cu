@@ -2240,6 +2240,8 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
   Launch pass = L;
   pass.pass_rows = pass_rows;
   if (nvfp4) {  // launch_nvfp4_down's W4A4 path for every group of the pass
+    // moe_vec (a measurement option) keeps float32 pairs even where moe_nvfp4=2's W4A4 takes the pass's groups: under
+    // it a streamed pass's calls take at most 16 rows (hybrid_moe.cpp), which this predicate does not follow.
     if ((H & 1) != 0) return false;
     const int group = std::min(pass_rows, nvfp4_group_rows(sc, top_k));
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
