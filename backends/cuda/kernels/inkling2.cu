@@ -3680,6 +3680,7 @@ __global__ void __launch_bounds__(128)
       static_cast<kv16*>(kv.v)[at + 32 * j] = __float2half_rn(vo[j]);
     }
   }
+  if (kv.host_writes) host_writes_done();
 }
 
 }  // namespace

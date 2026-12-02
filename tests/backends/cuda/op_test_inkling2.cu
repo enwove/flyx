@@ -1125,6 +1125,36 @@ void test_inkling2_rel_attn() {
       std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s): q, r, K/V cache%s\n", same ? "ok" : "FAIL",
                   c.name, c.fp8 ? " and scales" : "");
       g_fail += !same;
+      // Host-tiered KV cache (kv.host_writes = true): verify warp prep writes and fences to host-pinned memory.
+      void *hk_p = nullptr, *hv_p = nullptr;
+      float *hks_p = nullptr, *hvs_p = nullptr;
+      CK(cudaHostAlloc(&hk_p, kv_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&hv_p, kv_bytes, cudaHostAllocMapped));
+      std::memcpy(hk_p, kp.data(), kv_bytes);
+      std::memcpy(hv_p, vp.data(), kv_bytes);
+      if (c.fp8) {
+        CK(cudaHostAlloc(&hks_p, cells * sizeof(float), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&hvs_p, cells * sizeof(float), cudaHostAllocMapped));
+        std::memcpy(hks_p, ksp.data(), cells * sizeof(float));
+        std::memcpy(hvs_p, vsp.data(), cells * sizeof(float));
+      }
+      KvRef kv_host{hk_p, hv_p, hks_p, hvs_p};
+      kv_host.ring = c.ring;
+      kv_host.host_writes = true;
+      rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip,
+                    rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, c.rows, P, kPosPosition, is_swa,
+                    d_qout, d_rout, kv_host, 0, 0, 0, nullptr, true);
+      CK(cudaDeviceSynchronize());
+      const bool host_same =
+          std::memcmp(hk_p, k0.data(), kv_bytes) == 0 && std::memcmp(hv_p, v0.data(), kv_bytes) == 0 &&
+          (!c.fp8 || (std::memcmp(hks_p, ks0.data(), cells * sizeof(float)) == 0 &&
+                      std::memcmp(hvs_p, vs0.data(), cells * sizeof(float)) == 0));
+      cudaFreeHost(hk_p);
+      cudaFreeHost(hv_p);
+      if (hks_p) cudaFreeHost(hks_p);
+      if (hvs_p) cudaFreeHost(hvs_p);
+      std::printf("  %-4s rel_attn_prep attn_prep_warp host-tiered KV (%s)\n", host_same ? "ok" : "FAIL", c.name);
+      g_fail += !host_same;
     }
     // The attention's reference reads what the kernels read (gate 1: the same rounding first): with a binary16 cache,
     // the q and r the prep wrote and the new rows' K/V as the cache holds them.  The prep rounds its float32 values
