@@ -5063,9 +5063,32 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               cold_bytes_per_token = mi.mapped_cold_bytes_per_token;
               resident_ms_per_token = mi.mapped_resident_ms_per_token;
             }
-            if (mapped_rate <= 0.0 || cand_lay > resident_layers) measure_link_rate();
+            flyx_plan_facts pf{};
+            const bool have_pf = api_->plan_facts && api_->plan_facts(bm_, &pf) == 0 && pf.path > 0;
+            const int cold_path = have_pf ? pf.path : cur_est.cold_path;
+            const double cpu_dot_rate = [&]() -> double {
+              if (have_pf) {
+                const double r = pf.cpu_dot[pf.cpu_gpu_order ? 1 : 0];
+                if (r > 0.0) return r / 1e3;
+              }
+              return cur_est.cold_dot_rate > 0.0 ? cur_est.cold_dot_rate / 1e3 : 0.0;
+            }();
+            const bool need_dma =
+                cand_lay > resident_layers || (cand_exp > resident_experts && cold_path <= 1 && mapped_rate <= 0.0);
+            if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
-            if (mapped_rate <= 0.0) mapped_rate = dma_rate;
+            // Choose the rate matching the active cold-expert path: CPU cold experts (path == 3, including bit-exact
+            // q8x where cpu_experts == 0) use the measured CPU dot rate (abstain if unmeasured); hybrid (path == 2)
+            // uses measured mapped/CPU rates without falling back to raw PCIe DMA; mapped (path <= 1) uses measured
+            // mapped reads with PCIe DMA fallback.
+            double exp_rate = 0.0;
+            if (cold_path == 3) {
+              exp_rate = cpu_dot_rate;
+            } else if (cold_path == 2) {
+              if (mapped_rate > 0.0 || cpu_dot_rate > 0.0) exp_rate = std::max(mapped_rate, cpu_dot_rate);
+            } else {
+              exp_rate = mapped_rate > 0.0 ? mapped_rate : dma_rate;
+            }
             const plan::JointShape shape =
                 joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
             auto moe_routed_bytes_per_token = [&]() -> double {
@@ -5101,14 +5124,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if (cand_exp > resident_experts) {
+            if (cand_exp > resident_experts && exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
                 if (shape.experts > resident_experts)
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
+                bool used_cold_routes = false;
+                if (cold_path == 3 && api_->expert_cold_routes && cand_exp <= shape.experts) {
+                  std::vector<double> routes(size_t(shape.experts) + 1, 0.0);
+                  const int nr = api_->expert_cold_routes(bm_, 1, routes.data(), int(routes.size()));
+                  if (nr > cand_exp && resident_experts < nr) {
+                    const double cur_r = std::max(0.0, routes[size_t(resident_experts)]);
+                    const double cand_r = std::max(0.0, routes[size_t(cand_exp)]);
+                    const double saved_r = std::max(0.0, cur_r - cand_r);
+                    exp_cold_frac = cur_r > 0.0 ? std::clamp(saved_r / cur_r, 0.0, 1.0) : 0.0;
+                    exp_saved_ms = (saved_r * double(shape.expert_bytes)) / exp_rate;
+                    used_cold_routes = true;
+                  }
+                }
                 const bool have_measured_cold =
-                    cold_bytes_per_token >= 0.0 || (cold_host_share >= 0.0 && cold_host_share <= 1.0);
+                    !used_cold_routes &&
+                    (cold_bytes_per_token >= 0.0 || (cold_host_share >= 0.0 && cold_host_share <= 1.0));
                 if (have_measured_cold) {
                   // Price actual warm-placed cold traffic from placement histograms / observed decode hits instead
                   // of uniform routing (0.0 is a measured zero cold traffic; < 0 is unmeasured). When the model
@@ -5125,19 +5162,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                            : double(shape.moe_visits) * double(shape.topk) * double(shape.expert_bytes);
                     cold_total_bytes = cold_host_share * base_routed;
                   }
-                  exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / mapped_rate);
-                } else {
+                  exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / exp_rate);
+                } else if (!used_cold_routes) {
                   const double routed_bytes = moe_routed_bytes_per_token();
                   const double base_routed =
                       routed_bytes > 0.0 ? routed_bytes
                                          : double(shape.moe_visits) * double(shape.topk) * double(shape.expert_bytes);
                   const double exp_saved_bytes =
                       base_routed * (double(cand_exp - resident_experts) / double(shape.experts));
-                  exp_saved_ms = exp_saved_bytes / mapped_rate;
+                  exp_saved_ms = exp_saved_bytes / exp_rate;
                 }
               } else if (base_cur.offload_pinned_bytes > after_exp.offload_pinned_bytes) {
                 const double exp_saved_bytes = double(base_cur.offload_pinned_bytes - after_exp.offload_pinned_bytes);
-                exp_saved_ms = exp_saved_bytes / mapped_rate;
+                exp_saved_ms = exp_saved_bytes / exp_rate;
                 exp_cold_frac = exp_saved_bytes / double(base_cur.offload_pinned_bytes);
               }
               saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * max_reclaim_ms);

@@ -3676,6 +3676,95 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::vector<int32_t>& plain_ref,
+                                 flyx_backend_api* delegated) {
+  static int s_path = 3;
+  static double s_cpu_dot_bps = 0.0;
+  static bool s_use_routes = false;
+  auto* orig_pf = delegated->plan_facts;
+  auto* orig_routes = delegated->expert_cold_routes;
+  auto* orig_link = delegated->link_rate;
+  delegated->link_rate = hook_link_rate;
+  delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) -> int {
+    if (!out) return -1;
+    *out = {};
+    out->path = s_path;
+    out->cpu_gpu_order = 1;
+    out->cpu_dot[1] = s_cpu_dot_bps;
+    return 0;
+  };
+  delegated->expert_cold_routes = [](flyx_bmodel*, int rows, double* out, int n) -> int {
+    if (!s_use_routes || rows != 1 || !out || n < 5) return 0;
+    out[0] = 4.0;
+    out[1] = 3.0;
+    out[2] = 2.0;
+    out[3] = 1.0;
+    out[4] = 0.0;
+    return 5;
+  };
+  auto run_m3 = [&](int path, double cpu_dot_bps, double dma_bpms, bool use_routes, bool want_drop, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = path;
+    s_cpu_dot_bps = cpu_dot_bps;
+    s_use_routes = use_routes;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 256ull << 20;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 0.0;  // unmeasured mapped reads (e.g. CPU-only q8x cold path)
+    g_link_rate_bytes_per_ms = dma_bpms;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 4 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    const int want_kept = want_drop ? 4 : 2;
+    check(loaded && dropped == want_drop && kept == want_kept && tokens(e) == plain_ref,
+          std::string("m3 ") + label + " (drafter=" + std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
+              "): " + err);
+  };
+  // (a) Fast PCIe DMA (20 GB/s) + slow CPU cold dots (1e6 B/s = 1e3 B/ms): prices CPU dots, drops 15 ms drafter.
+  run_m3(/*path=*/3, /*cpu_dot_bps=*/1e6, /*dma_bpms=*/20e6, /*use_routes=*/true, /*want_drop=*/true,
+         "cpu cold path slow cpu_dot vs fast dma");
+  // (b) Slow PCIe DMA (1e3 B/ms) + fast CPU cold dots (1e15 B/s): prices CPU dots, keeps 15 ms drafter.
+  run_m3(/*path=*/3, /*cpu_dot_bps=*/1e15, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+         "cpu cold path fast cpu_dot vs slow dma");
+  // (c) CPU cold path with unmeasured cpu_dot + slow DMA: abstains instead of substituting DMA, keeps drafter.
+  run_m3(/*path=*/3, /*cpu_dot_bps=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+         "cpu cold path unmeasured cpu_dot abstains");
+  // (d) Hybrid path with unmeasured mapped_rate and cpu_dot + slow DMA: abstains, keeps drafter.
+  run_m3(/*path=*/2, /*cpu_dot_bps=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid path unmeasured rates abstains");
+  delegated->plan_facts = orig_pf;
+  delegated->expert_cold_routes = orig_routes;
+  delegated->link_rate = orig_link;
+}
+
 // Real MoE block (shape.moe_visits > 0) expert reclamation pricing & plain_ms_est non-zero floor check:
 // exercises estimate_reclaimed_plain()'s MoE path on tiny_inkling2_bf16.gguf beside companion dflash2-tiny-q8.gguf.
 void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegated) {
@@ -3859,6 +3948,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "m2 mapped_resident_ms_per_token overrides single-layer resident_visit_ms extrapolation (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
+  test_moe_offload_reclaim_m3(packed_moe_df, plain_ref, delegated);
   const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";
   if (std::filesystem::exists(dspark_path)) {
     // Issue #1 regression: DSpark (block=8 -> max_drafts=7 -> 8 gather rows) vs uncapped lookup (16 gather rows).
