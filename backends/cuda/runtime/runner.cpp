@@ -308,6 +308,8 @@ void reset_state(flyx_seq* s, int anchor) {
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
   s->unread_dropped = false;
+  if (s->hybrid_timing)
+    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
 }
 
 namespace {
@@ -440,6 +442,8 @@ void check_idle(flyx_seq* s, bool recover = false) {
     s->pending.clear();
     s->read_no = s->seq_no;
     s->unread_dropped = true;
+    if (s->hybrid_timing)
+      for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   }
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
