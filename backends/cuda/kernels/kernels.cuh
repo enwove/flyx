@@ -1294,10 +1294,35 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cu
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st);
 void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st);
 
+struct MoeScratch;
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
-             int rows, int streams, int hidden, cudaStream_t st);
+             int rows, int streams, int hidden, cudaStream_t st, float* wide_copy = nullptr);
 void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st);
-void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden, cudaStream_t st);
+// Split stacked [down (rank) | inject (streams)] rows [rows, ld_src] into act[r, k] = silu(src[r, k] / streams)
+// and inject[r, c] = src[r, rank + c] (inject may be null to discard it in FLYX_HC_COLLAPSE).
+void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject, int rows, int rank, int streams,
+                        cudaStream_t st);
+// Per-stream RMSNorm over [rows, streams, hidden] in one launch (bit-identical to `streams` rmsnorm calls).
+void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
+                int streams, int hidden, cudaStream_t st);
+// Optional HC scatter (wide += (2 / (1 + exp(-inject / streams))) * x_scat; wide_copy if non-null) fused with
+// per-stream RMSNorm -> hc_norm [rows, streams * hidden], optionally staging into L.scratch (stage, q8) beside it.
+void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
+                        float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
+                        bool stage = false, bool q8 = false);
+// Fused HC up-projection + sigmoid mix + optional next-layer input staging for 1..16 rows (rank <= 1024):
+//   x[r, i] = (1 / streams) * sum_c hc_norm[r, c*H + i] / (1 + exp(-dot(up_w[c*H + i], act[r]))).
+// Optionally stages x into L.scratch (stage_lin, stage_q8) and/or moe_sc (contiguous Q8 for experts).
+void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* x, int rows, int streams, int hidden,
+               int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
+               const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+// Q8_0 variant of hc_up_mix (up_q8.dtype == FLYX_DT_GGML_Q8_0, rank % 32 == 0): quantizes act rows to Q8_0 in shared
+// memory and evaluates up-projection via dp4a before sigmoid stream mixing and optional next-layer input staging.
+void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
+                  int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
+                  const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
+                       cudaStream_t st, const float* base = nullptr);
 
 // ---- gated delta net ------------------------------------------------------------
 struct GdnDims {
@@ -2174,6 +2199,7 @@ ExpertMat nvfp4_q8_view(const ExpertMat& W);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
 // The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
+bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
 // fuse_act=true applies SiTU/SwiGLU in registers and writes [rows*top_k, I] (bit-identical to unfused + situ_rows).
@@ -2181,13 +2207,17 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // rounds it, not in out; storage of its own, as sc->bf16_a lies over the 8-bit rows this GEMM is reading.
 // Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
 // what moe_down takes as `grouped` for the same eidx and rows.
+// SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
+// (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
+void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                const Launch& L, bool q8_ready = false, bf16* act_bf16 = nullptr);
+                const Launch& L, bool q8_ready = false, bf16* act_bf16 = nullptr, const ExpertMat* W_up = nullptr);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * down_{eidx[r, k]}(act[r * top_k + k])[n].
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
 // the ones this GEMM would group (0: group them here).
+// q8_ready: sc->q8_a/q8_d/q8_s already holds the staged 8-bit activations (e.g. from swiglu_moe_q8).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 // pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
@@ -2199,7 +2229,7 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
                       const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-              const bf16* act_bf16 = nullptr, int grouped = 0);
+              const bf16* act_bf16 = nullptr, int grouped = 0, bool q8_ready = false);
 
 // Cold slots use a valid temporary expert until the CPU result replaces them.
 struct ResidentRoutes {
@@ -2332,10 +2362,11 @@ struct BankDispatch {
 };
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out,
-                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank);
+                     const MoeScratch* sc, const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank,
+                     const ExpertMat* W_up = nullptr);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch);
+                   const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, bool q8_ready = false);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Weighted sum of n_taps tapped features [rows, ld_feats] -> RMSNorm -> out [rows, H].

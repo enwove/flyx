@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <set>
 #include <string>
@@ -276,6 +277,7 @@ struct BackendOptions {
   bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
+  int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
   int vision = FLYX_VISION_DEV_DISK;         // vision=disk (0: temp file, 0 VRAM/RAM), host (1), gpu (2), auto (3)
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
@@ -1728,6 +1730,14 @@ struct ResState {
   bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
   int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
   int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
+  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
+  bool pending_hc_scatter = false;
+  int pending_hc_streams = 0, pending_hc_hidden = 0;
+  float* pending_hc_wide_copy = nullptr;
+  bool x_staged = false;        // L.scratch holds rv.b.x staged for the immediate next body block
+  bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
+  bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
+  bool x_staged_moe_mins = false;
 };
 
 struct Pass {
@@ -1753,6 +1763,8 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
+  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
+  bool next_fused = false;                  // whether that next node uses a fused override
   SplitRound* split = nullptr;  // records host boundaries during split capture
   BusBill* audit = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs

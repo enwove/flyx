@@ -68,14 +68,15 @@ using F = FNvfp4Planes;
 // groups two or more rows into the dp4a tile's tasks, never into the tensor cores' (MoeBlockOps::rounds_only).
 void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                  float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-                 int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ) {
+                 int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ,
+                 const ExpertMat* W_up) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
   const Tables T = block_tables();
   if (fuse_act)
     launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out, sc,
-                                   max_tiles, L, act_bf16, exact_situ);
+                                   max_tiles, L, act_bf16, exact_situ, W_up);
   else
     launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, situ_beta, situ_linear_beta, out, ld_out, sc,
                                     max_tiles, L, nullptr);

@@ -91,7 +91,8 @@ struct MoeBlockOps {
   // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact).
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
              float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-             int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ);
+             int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ,
+             const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
                int dp4a, const Launch& L);
