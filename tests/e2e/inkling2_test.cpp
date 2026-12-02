@@ -3228,8 +3228,6 @@ int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int
     cb = g_loan_mock.on_prefill;
   }
   if (cb) cb(n, is_loan, call_idx);
-  // Model the fixed work per pass so timing jitter in the reference backend cannot price out the fixture's loans.
-  if (n >= 256) os::sleep_us(60000);
   return g_loan_mock.cpu->prefill(plan, seq, tokens, n, gen);
 }
 
@@ -3313,6 +3311,12 @@ void test_prefill_loans_exec(const std::string& model_path) {
     else unsetenv(env::kStrataProfileDir);
 #endif
   };
+  // Lifecycle cases need profitable loans at the widths the probe reached. Supply repeatable feedback samples
+  // with a fixed dispatch cost so the host's load cannot change which loan these cases exercise.
+  auto price_lifecycle_loan = [](Engine& e) {
+    for (int width : e.loan_pass_times().widths())
+      for (size_t i = 0; i < plan::kRecentPasses; ++i) e.note_pass_time(width, 200.0 + width / 32.0);
+  };
 
   std::vector<int32_t> prompt_1024(1024);
   for (size_t i = 0; i < prompt_1024.size(); ++i) prompt_1024[i] = 10 + int32_t((i * 13 + 7) % 230);
@@ -3371,6 +3375,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest A load: " + err);
+    price_lifecycle_loan(e);
     check(e.plan_dynamic() && e.prefill_chunk() == 256,
           "loan subtest A: dynamic on, base prefill_chunk=256 (chunk=" + std::to_string(e.prefill_chunk()) +
               " dyn=" + std::to_string(e.plan_dynamic()) + ")");
@@ -3408,6 +3413,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest B load: " + err);
+    price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.oom_above_rows = 512;  // 1024 fails OOM -> must back off to 512!
     g_loan_mock.moves.clear();
@@ -3431,6 +3437,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest C load: " + err);
+    price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     GenerateResult r{};
     (void)run_gen(e, prompt_1024, 0, &r, /*prefill_only=*/true);
@@ -3462,6 +3469,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Scheduler sched(model_path, make_opts("auto"), so);
     std::string err;
     check(sched.ok(&err), "loan subtest D Scheduler init: " + err);
+    if (sched.engine()) price_lifecycle_loan(*sched.engine());
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.refused_residency_calls = 0;
 
@@ -3554,6 +3562,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest E load: " + err);
+    price_lifecycle_loan(e);
     Session sa(&e), sb(&e), sc(&e);  // sc's generation never starts: it needs no sequence
     check(sa.init(&err) && sb.init(&err), "loan subtest E: Session::init: " + err);
     auto request = [](const std::vector<int32_t>& prompt, int n_new) {
@@ -3622,6 +3631,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest F load: " + err);
+    price_lifecycle_loan(e);
     Session sa(&e), sb(&e);
     check(sa.init(&err) && sb.init(&err), "loan subtest F: Session::init: " + err);
     GenerateRequest rq;
@@ -3682,6 +3692,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Engine e;
     std::string err;
     check(e.load(model_path, make_opts("auto"), &err), "loan subtest G load: " + err);
+    price_lifecycle_loan(e);
     g_loan_mock.prefill_calls.clear();
     GenerateResult r{};
     const auto got = run_gen(e, prompt_1024, 12, &r);
