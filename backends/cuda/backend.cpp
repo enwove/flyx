@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <vector>
 
 namespace flyx::cuda {
@@ -558,6 +560,17 @@ const std::vector<OptionSpec>& option_specs() {
                     ? (o.kernels.attention == kAttnSplit ? "attention=split" : "attention=head")
                     : "";
        }},
+      {"index_prec",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"fp32", "fp16", "fp8"}, err)) return false;
+         o->kernels.index_prec = val == "fp16" ? kIndexFp16 : val == "fp8" ? kIndexFp8 : kIndexFp32;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.index_prec == def.kernels.index_prec) return "";
+         return std::string("index_prec=") +
+                (o.kernels.index_prec == kIndexFp16 ? "fp16" : o.kernels.index_prec == kIndexFp8 ? "fp8" : "fp32");
+       }},
       kernel_bool_choice_opt("gemm", &KernelOptions::row_gemms, "rows", "auto"),
       kernel_bool_choice_opt("rows_attention", &KernelOptions::rows_mma, "mma", "cores"),
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),
@@ -870,6 +883,53 @@ const std::vector<OptionSpec>& option_specs() {
                 : o.pageable_kv == PageableKvMode::off ? "pageable_kv=off"
                                                        : "pageable_kv=auto";
        }},
+      {"qsa_host",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->qsa_host = val == "auto" ? -1 : val == "1" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_host == def.qsa_host ? "" : std::string("qsa_host=") + (o.qsa_host < 0 ? "auto" : o.qsa_host ? "1" : "0");
+       }},
+      {"qsa_stage",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->qsa_stage = val == "auto" ? -1 : val == "1" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.qsa_stage == def.qsa_stage
+                    ? ""
+                    : std::string("qsa_stage=") + (o.qsa_stage < 0 ? "auto" : o.qsa_stage ? "1" : "0");
+       }},
+      whole_opt("qsa_slots", &BackendOptions::qsa_slots),
+      whole_opt("qsa_window", &BackendOptions::qsa_window),
+      whole_opt("qsa_protect", &BackendOptions::qsa_protect),
+      flag_opt("qsa_stats", &BackendOptions::qsa_stats),
+      whole_opt("qsa_trace", &BackendOptions::qsa_trace),
+      {"qsa_host_store",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") {
+           o->qsa_host_store = kQsaStoreAuto;
+           return true;
+         }
+         if (val == "0") {
+           o->qsa_host_store = kQsaStoreExact;
+           return true;
+         }
+         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2], names[3], names[4]}, err)) return false;
+         o->qsa_host_store = int(std::find(std::begin(names), std::end(names), val) - std::begin(names));
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+         if (o.qsa_host_store == def.qsa_host_store) return "";
+         return std::string("qsa_host_store=") +
+                (o.qsa_host_store == kQsaStoreAuto ? "auto" : names[o.qsa_host_store]);
+       }},
+      flag_opt("qsa_reuse", &BackendOptions::qsa_reuse),
       {"strata_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;
@@ -1210,6 +1270,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     m->kv_fp8 = opts && opts->kv_fp8;
+    m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
     if (m->verbose) {
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
@@ -1248,6 +1309,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     make_draft_weights(m.get());
     t[3] = load_clock();
     settle_rows(m.get(), *desc);
+    init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences
@@ -1443,6 +1505,116 @@ int measure_link_rate(double* bytes_per_ms) {
   }
 }
 
+// The unstaged QSA fetch's rate (qsa_fetch_rate, loader/bind.cpp gives the shape): `groups` groups of `group_rows`
+// rows (a group's positions times the KV heads) of K, each k_row_bytes, and as many of V, each v_row_bytes (a k8v4
+// store's K row is 66 bytes per 64 values, its V row 36), read lane_bytes a lane, at scattered places of a 64 MiB
+// mapped page-locked buffer (16 MiB where memory is tight), into device memory: one warmup launch, then the median of
+// five event-timed launches, each a scoring tile's fetch (its K rows, then its V rows).  Kept a process for each
+// shape: the planner asks once a load.
+int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
+                      double* bytes_per_ms) {
+  if (!bytes_per_ms || k_row_bytes <= 0 || v_row_bytes <= 0 || group_rows <= 0 || groups <= 0)
+    return fail("qsa_fetch_rate: no shape");
+  *bytes_per_ms = 0;
+  static std::mutex mu;
+  static std::map<std::tuple<int, int, int, int, int>, double> kept;
+  const auto key = std::make_tuple(k_row_bytes, v_row_bytes, lane_bytes, group_rows, groups);
+  std::lock_guard<std::mutex> lock(mu);
+  if (const auto it = kept.find(key); it != kept.end()) return *bytes_per_ms = it->second, 0;
+  if (device_lost()) return fail_device_lost();
+  if (cudaSetDevice(0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return fail("qsa_fetch_rate: no CUDA device");
+  }
+  void* host = nullptr;
+  void* dev = nullptr;
+  int* rows_dev = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  struct Guard {
+    void*& host;
+    void*& dev;
+    int*& rows;
+    cudaStream_t& stream;
+    cudaEvent_t& t0;
+    cudaEvent_t& t1;
+    ~Guard() {
+      if (stream && !device_lost()) (void)cudaStreamSynchronize(stream);
+      if (t0) (void)cudaEventDestroy(t0);
+      if (t1) (void)cudaEventDestroy(t1);
+      if (stream) (void)cudaStreamDestroy(stream);
+      if (rows) (void)cudaFree(rows);
+      if (dev) (void)cudaFree(dev);
+      if (host) (void)cudaFreeHost(host);
+    }
+  } guard{host, dev, rows_dev, stream, t0, t1};
+  const int row_bytes = std::max(k_row_bytes, v_row_bytes);
+  const size_t group_bytes = size_t(group_rows) * size_t(row_bytes);
+  size_t held = 0;
+  for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
+    if (try_bytes < 4 * group_bytes) continue;
+    if (cudaHostAlloc(&host, try_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+      held = try_bytes;
+      break;
+    }
+    (void)cudaGetLastError();
+    host = nullptr;
+  }
+  if (!held) return fail("qsa_fetch_rate: no page-locked memory for the probe");
+  // K's groups in the first half (rows of k_row_bytes), V's in the second (rows of v_row_bytes); the tile's groups
+  // spread over them (an LCG's distinct picks), the same groups of each.
+  const int cap = int(held / 2 / group_bytes);
+  const int take = std::min(groups, cap);
+  std::vector<int> picked, rows;
+  std::vector<char> used(size_t(cap), 0);
+  uint32_t lcg = 12345u;
+  while (int(picked.size()) < take) {
+    lcg = lcg * 1664525u + 1013904223u;
+    const int g = int((lcg >> 8) % uint32_t(cap));
+    if (!used[size_t(g)]) used[size_t(g)] = 1, picked.push_back(g);
+  }
+  for (int g : picked)
+    for (int r = 0; r < group_rows; ++r) rows.push_back(g * group_rows + r);
+  std::memset(host, 0x5a, held);
+  try {
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, host, 0));
+    const int n = int(rows.size());
+    uint8_t* const v_host = static_cast<uint8_t*>(mapped) + held / 2;
+    dev = device_malloc(size_t(n) * size_t(k_row_bytes + v_row_bytes));
+    uint8_t* const v_dev = static_cast<uint8_t*>(dev) + size_t(n) * size_t(k_row_bytes);
+    auto fetch = [&] {
+      qsa_fetch_probe(mapped, dev, rows_dev, n, k_row_bytes, lane_bytes, stream);
+      qsa_fetch_probe(v_host, v_dev, rows_dev, n, v_row_bytes, lane_bytes, stream);
+    };
+    rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
+    CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    CK(create_event_flags(&t0, cudaEventDefault));
+    CK(create_event_flags(&t1, cudaEventDefault));
+    fetch();
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(stream));
+    float ms[5] = {0, 0, 0, 0, 0};
+    for (float& m : ms) {
+      CK(cudaEventRecord(t0, stream));
+      fetch();
+      CK(cudaEventRecord(t1, stream));
+      CK(cudaEventSynchronize(t1));
+      CK(cudaEventElapsedTime(&m, t0, t1));
+    }
+    std::sort(ms, ms + 5);
+    if (!(ms[2] > 0.0f)) return fail("qsa_fetch_rate: zero elapsed time");
+    *bytes_per_ms = double(n) * double(k_row_bytes + v_row_bytes) / double(ms[2]);
+    kept[key] = *bytes_per_ms;
+    return 0;
+  } catch (const OutOfDeviceMemory& e) {
+    return fail_exception(e, "qsa_fetch_rate: ");
+  } catch (const CudaError& e) {
+    return fail_exception(e, "qsa_fetch_rate: ");
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1451,7 +1623,7 @@ const flyx_backend_api kApi = {
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
-    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention,
+    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate,
 };
 
 }  // namespace flyx::cuda

@@ -129,16 +129,19 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     g.ckp_win[c] = take(size_mul(g.w_stride, sizeof(float)));
   }
   for (auto& sc : s->sconv) sc.ckp_win[c] = take(size_mul(sc.w_stride, sizeof(float)));
+  for (auto& ib : s->index_bufs)
+    ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
-    if (!kb.swa_ring) continue;
+    const int rows = kb.swa_ring ? kb.ring : kb.qsa_ckp_rows();
+    if (rows <= 0) continue;
     const KvSpec& ks = s->m->states.kv[i];
     const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-    const size_t bytes = size_mul(size_mul(size_mul(kb.ring, ks.nkv), ks.hd), elem);
+    const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
     kb.ckp_k[c] = take_raw(bytes);
     kb.ckp_v[c] = take_raw(bytes);
     if (ks.fp8) {
-      const size_t sbytes = size_mul(size_mul(kb.ring, ks.nkv), sizeof(float));
+      const size_t sbytes = size_mul(size_mul(rows, ks.nkv), sizeof(float));
       kb.ckp_ks[c] = take(sbytes);
       kb.ckp_vs[c] = take(sbytes);
     }
@@ -164,20 +167,56 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
   for (auto& sc : s->sconv) move(sc.ckp_win[c], sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  for (auto& ib : s->index_bufs) {
+    const int tail = pos % ib.group;
+    if (tail <= 0) continue;
+    const int slot0 = ((pos / ib.group) * ib.group) % ib.raw_ring;
+    const size_t w = size_t(ib.dim + 3);
+    move(ib.ckp_tail[c], ib.raw + size_t(slot0) * w, size_t(tail) * w * sizeof(float));
+  }
   for (size_t i = 0; i < s->kv.size(); ++i) {
     auto& kb = s->kv[i];
-    if (!kb.swa_ring) continue;
-    const int n_slots = std::min(pos, kb.ring);
-    if (n_slots <= 0) continue;
-    const KvSpec& ks = s->m->states.kv[i];
-    const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-    const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
-    move(kb.ckp_k[c], kb.k, bytes);
-    move(kb.ckp_v[c], kb.v, bytes);
-    if (ks.fp8) {
-      const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
-      move(kb.ckp_ks[c], kb.ks, sbytes);
-      move(kb.ckp_vs[c], kb.vs, sbytes);
+    if (kb.swa_ring) {
+      const int n_slots = std::min(pos, kb.ring);
+      if (n_slots <= 0) continue;
+      const KvSpec& ks = s->m->states.kv[i];
+      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
+      const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
+      move(kb.ckp_k[c], kb.k, bytes);
+      move(kb.ckp_v[c], kb.v, bytes);
+      if (ks.fp8) {
+        const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
+        move(kb.ckp_ks[c], kb.ks, sbytes);
+        move(kb.ckp_vs[c], kb.vs, sbytes);
+      }
+    } else if (kb.qsa_ckp_rows() > 0) {
+      const QsaCache& qc = kb.qsa;
+      const int win_lo = std::max(qc.sink, pos - qc.exact_window);
+      const int win_n = std::max(0, pos - win_lo);
+      if (win_n <= 0) continue;
+      const KvSpec& ks = s->m->states.kv[i];
+      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
+      const size_t row_bytes = size_t(ks.nkv) * size_t(ks.hd) * elem;
+      const size_t sc_bytes = size_t(ks.nkv) * sizeof(float);
+      const int ring_base = qc.sink + qc.slots * qc.group;
+      auto move_ring = [&](void* host_ptr, void* dev_ptr, size_t unit) {
+        int done = 0;
+        while (done < win_n) {
+          const int p = win_lo + done;
+          const int off = (p - qc.sink) % qc.tail;
+          const int chunk = std::min(win_n - done, qc.tail - off);
+          const int slot = ring_base + off;
+          move(static_cast<uint8_t*>(host_ptr) + size_t(done) * unit,
+               static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
+          done += chunk;
+        }
+      };
+      move_ring(kb.ckp_k[c], kb.k, row_bytes);
+      move_ring(kb.ckp_v[c], kb.v, row_bytes);
+      if (ks.fp8) {
+        move_ring(kb.ckp_ks[c], kb.ks, sc_bytes);
+        move_ring(kb.ckp_vs[c], kb.vs, sc_bytes);
+      }
     }
   }
   const size_t w = size_t(s->m->states.ring_width);
@@ -304,6 +343,7 @@ void reset_state(flyx_seq* s, int anchor) {
   s->head_pos = -1;
   s->ring_hi = 0;  // the rings are written again from position 0, in order
   s->dring.reset();
+  s->qsa_resync(0, 0, 0);  // QSA layers' K/V in host memory: no cached group, none there yet
   set_params(s, 0, anchor, 0);
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
@@ -365,7 +405,7 @@ void set_drafts(flyx_seq* s, const flyx_gen_params* g) {
   if (given) {
     const int n = std::min(g->n_drafts, s->m->wide_rows - 1);
     std::memcpy(slot, g->drafts, sizeof(int) * size_t(n));
-    CK(cudaMemcpyAsync(s->oracle + g->drafts_at, slot, sizeof(int) * size_t(n), cudaMemcpyHostToDevice, s->st));
+    CK(cudaMemcpyAsync(s->oracle + g->drafts_at, slot, sizeof(int) * size_t(n), cudaMemcpyDefault, s->st));
     len = g->drafts_at + n;
   }
   slot[FLYX_MAX_WIDE_ROWS] = len;
@@ -561,7 +601,24 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     ring_wrote(s, s->position, s->position + n);  // its context rows, counted first: a pass that fails wrote some
     s->head_pos = -1;
     s->head_captured = false;
-    forward(ps);
+    if (!s->qsa_layers.empty() && m->qsa_stage_cap_bytes > 0 && n > FLYX_MAX_ROWS && !m->qsa_stage_ready()) {
+      for (int idx : s->qsa_layers) {
+        if (s->position > s->kv[size_t(idx)].qsa.sink) {
+          ensure_qsa_stage(m, /*allow_oom=*/true);
+          break;
+        }
+      }
+    }
+    {
+      struct QsaJoin {  // the pass's QSA copies before what the stream does next, the pass thrown or not
+        flyx_seq* s;
+        ~QsaJoin() {
+          s->qsa_stage_end(s->st);
+          s->qsa_join();
+        }
+      } qsa_join{s};
+      forward(ps);
+    }
     if (s->route_error) {
       int invalid = 0;
       CK(cudaMemcpyAsync(&invalid, s->route_error, sizeof(invalid), cudaMemcpyDeviceToHost, s->st));
@@ -629,6 +686,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return 0;
+  if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
   return guarded([&] {
     if (begin && s->m->opt.bus_bill) {
       const auto* o = s->m->offload.get();
@@ -1461,10 +1519,16 @@ int flyx_seq::rewind_floor() const {
   int64_t first = 0;
   for (size_t i = 0; i < kv.size(); ++i) {
     const flyx::cuda::KvBuf& b = kv[i];
-    if (!b.swa_ring) continue;
-    const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
-    first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window));
+    if (b.swa_ring) {
+      const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
+      first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window));
+    } else if (b.qsa_ckp_rows() > 0) {
+      const flyx::cuda::QsaCache& qc = b.qsa;
+      first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, qc.sink + qc.tail, qc.sink, qc.exact_window + 1));
+    }
   }
+  for (const flyx::cuda::IndexBuf& ib : index_bufs)
+    first = std::max(first, flyx::cuda::window_ring_floor(ring_hi, ib.raw_ring, 0, ib.group));
   return int(std::min<int64_t>(first, INT32_MAX));
 }
 
@@ -1839,6 +1903,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const bool shared = s->uses_shared_prefill();
     std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
     if (shared) prefill_lock.lock();
+    if (!s->qsa_layers.empty()) {
+      s->qsa_round_dirty = true;
+      if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
+        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        release_qsa_stage(s->m);
+        if (!shared) prefill_lock.unlock();
+      }
+    }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
     RoundPass r = round_pass(p, s, g, shared);
     if (audit) r.ps.audit = s->bus_bill.get();
@@ -2061,9 +2133,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     return validate_round(plans[i], seqs[i], gens[i]);
   };
   // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer, MoE or PLE: such models' rounds run one after the other.
+  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
+  // models' rounds run one after the other.
   if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
-      m->need.moe_experts > 0 || m->need.ple_embed > 0)
+      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
@@ -2080,14 +2153,26 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
 
   BatchRounds& B = *m->batch;
-  bool any_shared = false;
-  for (int i = 0; i < n; ++i) any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
+  bool any_shared = false, any_qsa = false;
+  for (int i = 0; i < n; ++i) {
+    any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
+    any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
+  }
   return guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
     // hold prefill_mu).
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
     if (any_shared) prefill_lock.lock();
+    if (any_qsa) {
+      for (int i = 0; i < n; ++i)
+        if (!seqs[ord[i]]->qsa_layers.empty()) seqs[ord[i]]->qsa_round_dirty = true;
+      if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
+        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        release_qsa_stage(m);
+        if (!any_shared) prefill_lock.unlock();
+      }
+    }
     std::lock_guard<std::mutex> lock(B.mu);
     flyx_seq* lead = seqs[ord[0]];
     BatchPass bp;
@@ -2395,6 +2480,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       s->rope_delta = mt.rope_delta;
       s->prev_pos3d_at = -1;
       if (pos < s->head_pos) s->head_pos = -1;
+      s->qsa_resync(s->position, pos, pos);
       set_params(s, pos, anchor, r + 1);
       s->reload_page_ring(pos);
       CK(cudaGetLastError());
@@ -2420,6 +2506,17 @@ int checkpoint(flyx_seq* s, int32_t c) {
       s->ckp[c].valid = false;
       s->ckp[c].has_head = false;
       return fail("checkpoint: the drafter's window at " + std::to_string(pos) + " is no longer in its ring");
+    }
+    if (!s->qsa_layers.empty()) {
+      if (!snap && s->qsa_round_dirty) {
+        for (int idx : s->qsa_layers) {
+          const KvBuf& b = s->kv[size_t(idx)];
+          qsa_flush(b.qsa, b.ref(), s->P, 0, 0, s->st);
+        }
+        s->qsa_round_dirty = false;
+      } else if (snap) {
+        s->qsa_join();
+      }
     }
     copy_checkpoint_state(s, c, sl, pos, true, snap);
     s->dring.keep(c, pos);
@@ -2449,6 +2546,9 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
       return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
+    // Flush any uncommitted round rows to host memory and drop stale cached groups before restoring the
+    // checkpoint's exact-window ring slots.
+    s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
     copy_checkpoint_state(s, c, flyx_round_slot(s->round), s->ckp[c].pos, false);
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = s->ckp[c].rope_delta;
@@ -2500,6 +2600,8 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
     const KvBuf& b = s->kv[i];
     if (k.window) mix(uint64_t(k.window) << 32 | 79);
     if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
+    if (b.qsa_host() && b.qsa.packed_host())
+      mix((uint64_t(b.qsa.host_store) << 32) | (uint64_t(b.qsa.exact_window) << 8) | 0x515350ull);
     if (b.kq) {  // the strata copy, saved with the cache: its format too
       mix(uint64_t(b.bits));
       mix(uint64_t(strata_words(k.hd, b.bits)));
@@ -2522,7 +2624,8 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
       mix(uint64_t(sc.channels));
     }
   }
-  for (int w : m->states.index_width) mix((uint64_t(w) << 32) | 0x515341);
+  for (const IndexBuf& ib : s->index_bufs)
+    mix((uint64_t(ib.dim) << 32) | (uint64_t(ib.group) << 16) | (uint64_t(ib.prec) << 8) | 0x515342ull);
   mix(uint64_t(m->states.ring_width));
   mix(0x5357ull << 48 | uint64_t(snapshot_exact_rows(s->kv_method != FLYX_KV_STRATA, s->strata_from, pos)));
   return h;
@@ -2530,12 +2633,33 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
 
 uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   uint64_t n = sizeof(SnapshotHeader);
-  for (int w : s->m->states.index_width) n += uint64_t(pos - begin) * w * sizeof(float);
+  for (const IndexBuf& ib : s->index_bufs) {
+    const int g_begin = begin / ib.group, g_end = pos / ib.group;
+    const int tail = pos % ib.group;
+    const uint64_t ng = g_end > g_begin ? uint64_t(g_end - g_begin) : 0;
+    n += ng * ib.group_bytes();
+    if (ib.prec == kIndexFp8) n += ng * sizeof(float);
+    n += uint64_t(tail) * uint64_t(ib.dim + 3) * sizeof(float);
+  }
   for (size_t i = 0; i < s->m->states.kv.size(); ++i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
     const uint64_t per_pos = uint64_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)) + (k.fp8 ? k.nkv * sizeof(float) : 0);
-    n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
+    if (b.qsa_host() && b.qsa.packed_host()) {
+      const QsaCache& qc = b.qsa;
+      const uint64_t exact_per_pos = 2 * per_pos;
+      const int sink_lo = std::min(begin, qc.sink), sink_hi = std::min(pos, qc.sink);
+      const uint64_t sink_n = sink_hi > sink_lo ? uint64_t(sink_hi - sink_lo) : 0;
+      const int host_lo = std::max(begin, qc.sink);
+      const uint64_t host_n = pos > host_lo ? uint64_t(pos - host_lo) : 0;
+      const uint64_t host_per_pos =
+          uint64_t(qc.host_k_row) + uint64_t(qc.host_v_row) + (k.fp8 ? 2ull * uint64_t(k.nkv) * sizeof(float) : 0);
+      const int win_lo = std::max(qc.sink, pos - qc.exact_window);
+      const uint64_t win_n = pos > win_lo ? uint64_t(pos - win_lo) : 0;
+      n += sink_n * exact_per_pos + host_n * host_per_pos + win_n * exact_per_pos;
+    } else {
+      n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
+    }
     if (b.kq) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
       n += 2 * uint64_t(strata_span(pos) - begin / 16 * 16) * k.nkv * strata_words(k.hd, b.bits) * sizeof(uint32_t);
       n += 2 * uint64_t(pos - begin) * k.nkv * sizeof(__half2);
@@ -2559,9 +2683,19 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
                          len, cudaMemcpyDefault, s->st));
     });
   };
-  for (size_t i = 0; i < s->index_keys.size(); ++i) {
-    const size_t w = s->m->states.index_width[i];
-    copy(s->index_keys[i] + size_t(begin) * w, size_t(pos - begin) * w * sizeof(float));
+  for (const IndexBuf& ib : s->index_bufs) {
+    const int g_begin = begin / ib.group, g_end = pos / ib.group;
+    const int tail = pos % ib.group;
+    if (g_end > g_begin) {
+      const size_t gb = ib.group_bytes();
+      copy(static_cast<uint8_t*>(ib.groups) + size_t(g_begin) * gb, size_t(g_end - g_begin) * gb);
+      if (ib.prec == kIndexFp8) copy(ib.group_scales + size_t(g_begin), size_t(g_end - g_begin) * sizeof(float));
+    }
+    if (tail > 0) {
+      const size_t w = size_t(ib.dim + 3);
+      const int slot0 = (g_end * ib.group) % ib.raw_ring;
+      copy(save ? ib.ckp_tail[c] : (ib.raw + size_t(slot0) * w), size_t(tail) * w * sizeof(float));
+    }
   }
   bool host_synced = false;
   for (size_t i = 0; i < s->kv.size(); ++i) {
@@ -2582,6 +2716,77 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
                     save ? static_cast<const void*>(p) : static_cast<const void*>(h), len);
       });
     };
+    if (b.qsa_host()) {  // in host memory (qsa_settle before a save; qsa_resync after a load), in a cache's layout
+      const QsaCache& qc = b.qsa;
+      if (qc.packed_host()) {
+        const size_t row_bytes = width * elem;
+        const size_t sc_bytes = size_t(k.nkv) * sizeof(float);
+        const int sink_lo = std::min(first, qc.sink), sink_hi = std::min(end, qc.sink);
+        if (sink_hi > sink_lo) {
+          const size_t cnt = size_t(sink_hi - sink_lo);
+          copy(static_cast<uint8_t*>(b.k) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
+          copy(static_cast<uint8_t*>(b.v) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
+          if (k.fp8) {
+            copy(b.ks + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
+            copy(b.vs + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
+          }
+        }
+        const int host_lo = std::max(first, qc.sink);
+        if (end > host_lo) {
+          const size_t cnt = size_t(end - host_lo);
+          copy_page(static_cast<uint8_t*>(qc.host_k) + size_t(host_lo) * size_t(qc.host_k_row),
+                    cnt * size_t(qc.host_k_row));
+          copy_page(static_cast<uint8_t*>(qc.host_v) + size_t(host_lo) * size_t(qc.host_v_row),
+                    cnt * size_t(qc.host_v_row));
+          if (k.fp8) {
+            copy_page(qc.host_ks + size_t(host_lo) * k.nkv, cnt * sc_bytes);
+            copy_page(qc.host_vs + size_t(host_lo) * k.nkv, cnt * sc_bytes);
+          }
+        }
+        const int win_lo = std::max(qc.sink, end - qc.exact_window);
+        const int win_n = std::max(0, end - win_lo);
+        if (win_n > 0) {
+          if (save) {
+            copy(b.ckp_k[c], size_t(win_n) * row_bytes);
+            copy(b.ckp_v[c], size_t(win_n) * row_bytes);
+            if (k.fp8) {
+              copy(b.ckp_ks[c], size_t(win_n) * sc_bytes);
+              copy(b.ckp_vs[c], size_t(win_n) * sc_bytes);
+            }
+          } else {
+            const int ring_base = qc.sink + qc.slots * qc.group;
+            auto load_ring = [&](void* dev_ptr, size_t unit) {
+              int done = 0;
+              while (done < win_n) {
+                const int p = win_lo + done;
+                const int off = (p - qc.sink) % qc.tail;
+                const int chunk = std::min(win_n - done, qc.tail - off);
+                const int slot = ring_base + off;
+                copy(static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
+                done += chunk;
+              }
+            };
+            load_ring(b.k, row_bytes);
+            load_ring(b.v, row_bytes);
+            if (k.fp8) {
+              load_ring(b.ks, sc_bytes);
+              load_ring(b.vs, sc_bytes);
+            }
+          }
+        }
+        continue;
+      }
+      auto part = [&](void* base, size_t unit) {
+        copy_page(static_cast<uint8_t*>(base) + size_t(first) * unit, size_t(end - first) * unit);
+      };
+      part(qc.host_k, width * elem);
+      part(qc.host_v, width * elem);
+      if (k.fp8) {
+        part(qc.host_ks, k.nkv * sizeof(float));
+        part(qc.host_vs, k.nkv * sizeof(float));
+      }
+      continue;
+    }
     if (b.swa_ring && save) {
       const size_t bytes = size_t(end - first) * width * elem;
       copy(b.ckp_k[c], bytes);
@@ -2702,6 +2907,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     HostCursor host{dst};
     host.put(&h, sizeof h);
     s->copy_home(false);  // the copy saved from its host home
+    s->qsa_settle(s->position);  // QSA layers' K/V saved from host memory
     snapshot_parts(s, c, begin, pos, flags, host, true);
     sync_stream(s);
     return pos;
@@ -2728,7 +2934,12 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot
+    if (!s->qsa_layers.empty()) {  // QSA layers' K/V loaded to host memory: what it holds before begin final first
+      s->qsa_resync(s->position, h.begin, INT_MAX);
+      sync_stream(s);
+    }
     snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
+    s->qsa_resync(h.begin, h.pos, h.begin);
     s->reload_page_ring(h.pos);
     s->copy_written(h.begin);
     for (auto& mt : s->meta) mt = {};
@@ -2796,7 +3007,7 @@ int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n) {
     n = std::min(n, s->oracle_cap);
     s->test_oracle_len = std::max(n, 0);
     // Through the session's stream (set_params), and waited for: the sources are the caller's.
-    if (n > 0) CK(cudaMemcpyAsync(s->oracle, tokens, sizeof(int) * n, cudaMemcpyHostToDevice, s->st));
+    if (n > 0) CK(cudaMemcpyAsync(s->oracle, tokens, sizeof(int) * n, cudaMemcpyDefault, s->st));
     CK(cudaMemcpyAsync(&s->P->oracle_len, &n, sizeof(int), cudaMemcpyHostToDevice, s->st));
     sync_stream(s);
     return 0;

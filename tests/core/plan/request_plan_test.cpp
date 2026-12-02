@@ -71,6 +71,18 @@ int main() {
     const double exact = plan::round_link_bytes(shape, 1, {105, 4096, 0, 1 << 30}, 10000);
     check(near(exact - cold, (10000.0 - 4096) * 16896), "exact attention reads the positions past the device's part");
   }
+  {  // QSA layers (qsa_bytes of kv_bytes): their positions past the device's part are not read whole each round, the
+     // layout's cache reads (qsa_round) are, once the round is past the device's part
+    plan::JointShape qsa = shape;
+    qsa.qsa_bytes = 10000;
+    const plan::PlanPoint at{105, 4096, 0, 1 << 30, 0, 3.0e6};
+    const double cold = plan::round_link_bytes(qsa, 1, {105, 1 << 30, 0, 1 << 30}, 10000);
+    check(near(plan::round_link_bytes(qsa, 1, at, 10000) - cold, (10000.0 - 4096) * (16896 - 10000) + 3.0e6),
+          "QSA layers: the other K/V's positions past the device's part, and the cache's reads");
+    check(near(plan::round_link_bytes(qsa, 1, at, 4000), cold), "... none while the round is within the device's part");
+    qsa.qsa_bytes = qsa.kv_bytes;
+    check(near(plan::round_link_bytes(qsa, 1, at, 10000) - cold, 3.0e6), "a model of QSA layers alone: the cache's");
+  }
   {  // prefill: a pass's cold experts (nearly all of them at 1,024 rows) and the exact host positions before its end
     check(plan::prefill_link_bytes(shape, 1024, kJoint, 5000, 5000) == 0, "no prompt rows: no bytes");
     const double one = plan::prefill_link_bytes(shape, 1024, kJoint, 0, 1024);
