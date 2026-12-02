@@ -22,6 +22,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
 #include "backends/cuda/runtime/row_pool.h"
+#include "core/interfaces/atomic_file.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -226,25 +227,12 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   const auto file = folder.empty() ? folder : expert_path_file(folder, key);
   bool cached = false;
   if (!file.empty()) {
-    std::ifstream in(file, std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    cached = in.good() || in.eof() ? decode_path_rates(text.str(), key, &r) : false;
+    if (const auto text = interfaces::read_small_file(file, 64u << 10))
+      cached = decode_path_rates(*text, key, &r);
   }
   if (!cached) {
     r = measure_rates(o);
-    if (!file.empty() && r.link > 0) {
-      std::error_code ec;
-      std::filesystem::create_directories(folder, ec);
-      auto tmp = file;
-      tmp += ".tmp" + std::to_string(uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()));
-      {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        out << encode_path_rates(key, r);
-      }
-      std::filesystem::rename(tmp, file, ec);
-      if (ec) std::filesystem::remove(tmp, ec);
-    }
+    if (!file.empty() && r.link > 0) (void)interfaces::write_file_atomic(file, encode_path_rates(key, r));
   }
   if (source) *source = cached ? "cached" : "measured";
   if (r.link > 0) kept.emplace_back(key, r);
