@@ -131,6 +131,141 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
   }
 }
 
+// Fast 1-pass routing for E <= 512 (1..16 warps, 1 thread per expert): exact register bitonic sort per warp
+// (descending by score_better) followed by a warp-0 nw-way merge over top_k.  Preserves exact tie-breaking,
+// NaN ordering (valid experts use id < E, sentinels use id >= E), and Gate 4 row independence.
+__global__ void __launch_bounds__(512)
+    k_moe_route_512(const float* logits, const float* __restrict__ bias, int E, int top_k, int gating_sigmoid,
+                    int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
+                    float* __restrict__ w_out) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.x, tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+  const bool valid = tid < E;
+  const float* lr = logits + size_t(r) * E;
+
+  __shared__ float s_mx[16], s_z[16];
+  __shared__ float s_v[16][32], s_p[16][32];
+  __shared__ int s_id[16][32];
+  __shared__ int s_top_i[kRouteTop];
+  __shared__ float s_top_w[kRouteTop];
+
+  float p, v;
+  if (gating_sigmoid) {
+    p = valid ? sigm(lr[tid]) : 0.f;
+    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
+  } else {
+    const float raw = valid ? lr[tid] : -INFINITY;
+    float wmx = fmaxf(-INFINITY, raw);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) wmx = fmaxf(wmx, __shfl_xor_sync(0xffffffffu, wmx, o));
+    if (lane == 0) s_mx[warp] = wmx;
+    __syncthreads();
+    float mx = lane < nw ? s_mx[lane] : -INFINITY;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float ex = valid ? expf(raw - mx) : 0.f;
+    // Match k_moe_route's exact 128-thread strided accumulation and 4-warp block_sum order so softmax gating
+    // is bit-for-bit identical to k_moe_route across all E <= 512.
+    s_p[warp][lane] = ex;
+    __syncthreads();
+    if (tid < kRouteThreads) {
+      float zt = 0.f;
+      for (int e = tid; e < E; e += kRouteThreads) zt += s_p[e >> 5][e & 31];
+      zt = warp_sum(zt);
+      if (lane == 0) s_z[warp] = zt;
+    }
+    __syncthreads();
+    if (warp == 0) {
+      const int active_w = nw < 4 ? nw : 4;
+      float t = lane < active_w ? s_z[lane] : 0.f;
+      t = warp_sum(t);
+      if (lane == 0) s_z[0] = t;
+    }
+    __syncthreads();
+    const float z = s_z[0];
+    p = valid ? (ex * (1.f / z)) : 0.f;
+    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
+  }
+
+  int id = valid ? tid : (E + tid);
+  // 32-lane warp bitonic sort descending by score_better (lane 0 = best).
+#pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+    const bool dir = (lane & size) == 0;
+#pragma unroll
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, v, stride);
+      const int oid = __shfl_xor_sync(0xffffffffu, id, stride);
+      const float op = __shfl_xor_sync(0xffffffffu, p, stride);
+      const bool want_better = (((lane & stride) == 0) == dir);
+      if (want_better == score_better(ov, oid, v, id)) {
+        v = ov;
+        id = oid;
+        p = op;
+      }
+    }
+  }
+
+  s_v[warp][lane] = v;
+  s_id[warp][lane] = id;
+  s_p[warp][lane] = p;
+  __syncthreads();
+
+  if (warp == 0) {
+    float cv = lane < nw ? s_v[lane][0] : -INFINITY;
+    int cid = lane < nw ? s_id[lane][0] : (E + 1024 + lane);
+    float cp = lane < nw ? s_p[lane][0] : 0.f;
+    int pos = 0;
+    float sum_w = 0.f;
+    for (int k = 0; k < top_k; ++k) {
+      float bv = cv, bp = cp;
+      int bid = cid, bsrc = lane;
+#pragma unroll
+      for (int o = 8; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oid = __shfl_xor_sync(0xffffffffu, bid, o);
+        const float op = __shfl_xor_sync(0xffffffffu, bp, o);
+        const int osrc = __shfl_xor_sync(0xffffffffu, bsrc, o);
+        if (score_better(ov, oid, bv, bid)) {
+          bv = ov;
+          bid = oid;
+          bp = op;
+          bsrc = osrc;
+        }
+      }
+      if (lane == 0) {
+        s_top_i[k] = bid;
+        s_top_w[k] = bp;
+        sum_w += bp;
+      }
+      if (lane == bsrc && lane < nw) {
+        ++pos;
+        if (pos < 32) {
+          cv = s_v[lane][pos];
+          cid = s_id[lane][pos];
+          cp = s_p[lane][pos];
+        } else {
+          cv = -INFINITY;
+          cid = E + 1024 + lane;
+          cp = 0.f;
+        }
+      }
+    }
+    const float norm = norm_weights ? (route_scale / (__shfl_sync(0xffffffffu, sum_w, 0) + norm_eps)) : route_scale;
+    __syncwarp();
+    int* out_i = idx_out + size_t(r) * top_k;
+    float* out_w = w_out + size_t(r) * top_k;
+    for (int k = lane; k < top_k; k += 32) {
+      out_i[k] = s_top_i[k];
+      out_w[k] = s_top_w[k] * norm;
+    }
+  }
+}
+
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
                             float* __restrict__ out, int ld_out) {
   pdl_trigger();
@@ -1525,10 +1660,17 @@ void l2_warm(const L2Ranges& r, cudaStream_t st) {
 }
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
-               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L) {
+               bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
+               bool force_generic) {
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
+  if (!force_generic && n_experts <= 512) {
+    const int threads = ceil_div(n_experts, 32) * 32;
+    launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
+                     int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+    return;
+  }
   const size_t smem = size_t(2) * size_t(n_experts) * sizeof(float);
   launch_dependent_smem(k_moe_route, dim3(rows), dim3(kRouteThreads), smem, L, logits, bias, n_experts, top_k,
                         int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);

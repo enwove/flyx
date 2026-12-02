@@ -121,11 +121,11 @@ def check_compat(url):
     # 4. /v1/messages + /v1/messages/count_tokens: output_config.effort and malformed thinking -> 400
     st, c_low = cl.post("/v1/messages/count_tokens", {
         "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
-        "thinking": {"type": "enabled"}, "output_config": {"effort": "low"},
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
     })
     st2, c_max = cl.post("/v1/messages/count_tokens", {
         "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
-        "thinking": {"type": "enabled"}, "output_config": {"effort": "max"},
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
     })
     assert st == 200 and st2 == 200 and c_max["input_tokens"] > c_low["input_tokens"], (st, c_low, st2, c_max)
     # No "thinking": none, as Anthropic's API gives (the template's think markers left out); "adaptive" (Claude
@@ -138,6 +138,49 @@ def check_compat(url):
         assert st == 200, (name, st, c)
         counted[name] = c["input_tokens"]
     assert counted["absent"] == counted["disabled"] < counted["adaptive"], counted
+
+    # This template writes no thinking markers: "enabled" asks for thinking its replies cannot have, refused before
+    # anything streams (streamed too, a real 400), counted tokens alike, with or without a budget; "adaptive" (Claude
+    # Code's, with every request) and "disabled" are taken, as is "enabled" whose chat_template_kwargs turn thinking
+    # off. reasoning_effort and enable_thinking, template variables, are taken above.
+    ask = {"model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0}
+    for thinking in ({"type": "enabled"}, {"type": "enabled", "budget_tokens": 2048}, {"budget_tokens": 2048}):
+        for path, extra in (("/v1/messages", {}), ("/v1/messages", {"stream": True}), ("/v1/messages/count_tokens", {})):
+            st, r = cl.post(path, {**ask, "thinking": thinking, **extra})
+            assert st == 400 and r["error"]["type"] == "invalid_request_error" and \
+                r["error"]["message"].startswith("thinking: ") and "no thinking" in r["error"]["message"], \
+                (path, thinking, extra, st, r)
+    for thinking in ({"type": "adaptive"}, {"type": "disabled"}, {"type": "adaptive", "budget_tokens": 2048}):
+        st, r = cl.post("/v1/messages", {**ask, "thinking": thinking})
+        assert st == 200 and r["type"] == "message", (thinking, st, r)
+        events = [name for name, _ in cl.stream("/v1/messages", {**ask, "thinking": thinking, "stream": True})]
+        assert "http_error" not in events and events[-1] == "message_stop", (thinking, events)
+    st, r = cl.post("/v1/messages", {**ask, "thinking": {"type": "enabled"},
+                                     "chat_template_kwargs": {"enable_thinking": False}})
+    assert st == 200 and r["type"] == "message", (st, r)
+    # count_tokens reads and renders a payload as /v1/messages does, with its 400s (an assistant prefill with
+    # output_config.format among them); stream, which it does not take, and a prewarm's rules (max_tokens 0 with
+    # streaming) it does not check.
+    prefill = {**ask, "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{"}],
+               "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        st, r = cl.post(path, prefill)
+        assert st == 400 and r["error"]["message"] == \
+            "output_config.format cannot be combined with an assistant message prefill", (path, st, r)
+    for extra in ({"stream": "yes"}, {"max_tokens": 0, "stream": True}):
+        st, r = cl.post("/v1/messages", {**ask, **extra})
+        assert st == 400 and r["error"]["type"] == "invalid_request_error", (extra, st, r)
+        st, r = cl.post("/v1/messages/count_tokens", {**ask, **extra})
+        assert st == 200 and r["input_tokens"] > 0, ("count_tokens", extra, st, r)
+    # chat_template_kwargs whose enable_thinking is no boolean: the request's fault, refused before thinking is
+    # resolved from it, on /v1/messages (streamed too) and count_tokens as on chat completions.
+    for kwargs in ({"enable_thinking": "no"}, {"enable_thinking": None}):
+        for path, extra in (("/v1/messages", {}), ("/v1/messages", {"stream": True}), ("/v1/messages/count_tokens", {}),
+                            ("/v1/chat/completions", {})):
+            st, r = cl.post(path, {**ask, "chat_template_kwargs": kwargs, **extra})
+            assert st == 400 and r["error"]["type"] == "invalid_request_error" and \
+                r["error"]["message"] == "chat_template_kwargs enable_thinking must be true or false", \
+                (path, kwargs, extra, st, r)
 
     for bad in ({"thinking": "enabled"}, {"thinking": {"type": 123}},
                 {"output_config": {"effort": "turbo"}}, {"output_config": {"effort": 42}},

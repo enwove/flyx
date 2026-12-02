@@ -257,6 +257,37 @@ void special_spelling_across_modes(Engine& e) {
 
 }  // namespace
 
+// A reply asked to think (Request::thinking_required: Anthropic's thinking.type "enabled"): rendered where the format
+// has thinking (Qwen3.5's template), refused where its replies have none (a template that writes no thinking markers),
+// the request's fault, before anything runs: render_request is the step the server takes as a request arrives, and
+// count_tokens takes it too.  Not asked: rendered either way.
+void thinking_required(Engine& thinks, const std::string& model) {
+  EngineOptions o;
+  o.backend = "cpu_ref";
+  o.max_ctx = 512;
+  o.speculative = false;
+  o.chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+                    "{% if add_generation_prompt %}assistant:{% endif %}";
+  Engine plain;
+  std::string err;
+  if (!plain.load(model, o, &err)) return check(false, "load " + model + " with a template without thinking: " + err);
+  check(std::string(plain.chat().format()) == "plain", "a template without thinking markers: the plain format");
+  Request rq;
+  rq.messages = {msg("user", "Think it over.")};
+  rq.thinking_required = true;
+  RenderedChat rc;
+  check(render_request(thinks.chat(), thinks.tokenizer(), rq, &rc, &err) && !rc.text.empty(),
+        "thinking asked of Qwen3.5's template: rendered " + err);
+  std::string why;
+  const bool refused = !render_request(plain.chat(), plain.tokenizer(), rq, &rc, &why);
+  check(refused && why == "thinking: this model's chat template has no thinking markers this build reads (plain): "
+                          "thinking cannot be enabled",
+        "thinking asked of a template without thinking: refused before anything runs (" + why + ")");
+  rq.thinking_required = false;
+  check(render_request(plain.chat(), plain.tokenizer(), rq, &rc, &err) && !rc.text.empty(),
+        "  not asked: rendered " + err);
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
@@ -347,6 +378,53 @@ int main(int argc, char** argv) {
   must.split_output = false;
   check(ready(e, s, must, &rc, &p, &err) && p.grammar && !p.parser,
         "tool_choice required: a grammar; output not split: no parser " + err);
+  // A call forced to a function the request does not offer, or required of a request with no tools, on a format
+  // whose grammars hold tool calls: the request's own fault, refused as that.
+  Request unknown = must;
+  unknown.rules.tools = ReplyRules::kForced;
+  unknown.rules.forced = "get_time";
+  const bool refused_unknown = !ready(e, s, unknown, &rc, &p, &err);  // before the message reads err
+  check(refused_unknown && p.invalid && !p.grammar &&
+            err == "tool_choice names the function 'get_time', which is not among the tools",
+        "a call forced to a function not among the tools: refused, the request's fault (" + err + ")");
+  Request toolless = must;
+  toolless.tools.clear();
+  const bool refused_toolless = !ready(e, s, toolless, &rc, &p, &err);
+  check(refused_toolless && p.invalid && !p.grammar &&
+            err == "tool_choice requires a tool call, but no tools are given",
+        "a call required with no tools: refused, the request's fault (" + err + ")");
+  Request forced_toolless = unknown;  // the forced function checked first, as rules_from_openai checks it
+  forced_toolless.tools.clear();
+  const bool refused_forced_toolless = !ready(e, s, forced_toolless, &rc, &p, &err);
+  check(refused_forced_toolless && p.invalid &&
+            err == "tool_choice names the function 'get_time', which is not among the tools",
+        "a call forced with no tools: refused for the function it names (" + err + ")");
+  Request no_function = must;  // tools, none of them a function
+  no_function.tools = {ojson::parse(R"({"type": "web_search"})")};
+  const bool refused_no_function = !ready(e, s, no_function, &rc, &p, &err);
+  check(refused_no_function && p.invalid && !p.grammar &&
+            err == "tool_choice requires a tool call, but none of the tools is a function",
+        "a call required of tools none of which is a function: refused, the request's fault (" + err + ")");
+  // A call required, or forced, together with a JSON answer: a reply is one or the other, refused, the request's
+  // fault, before the format is asked; tool_choice auto with a JSON answer has the grammar of either.
+  for (const auto choice : {ReplyRules::kRequired, ReplyRules::kForced}) {
+    Request both = must;
+    both.rules.tools = choice;
+    both.rules.forced = "get_weather";
+    both.rules.json = true;
+    both.rules.schema = ojson{{"type", "object"}};
+    std::string why;
+    const bool refused_both = !ready(e, s, both, &rc, &p, &why);
+    check(refused_both && p.invalid && !p.grammar &&
+              why == "a tool call required by tool_choice cannot be combined with a JSON answer",
+          std::string("a call ") + (choice == ReplyRules::kRequired ? "required" : "forced") +
+              " with a JSON answer: refused, the request's fault (" + why + ")");
+  }
+  Request either = must;
+  either.rules.tools = ReplyRules::kAuto;
+  either.rules.json = true;
+  either.rules.schema = ojson{{"type", "object"}};
+  check(ready(e, s, either, &rc, &p, &err) && p.grammar, "tool_choice auto with a JSON answer: a grammar " + err);
 
   // The grammar compiled ahead (warm_request, the server's HTTP thread): the session's step finds it kept.  A tool
   // set not seen before compiles there.
@@ -427,6 +505,7 @@ int main(int argc, char** argv) {
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
+  thinking_required(e, argv[1]);
   special_spelling_across_modes(e);
 
   // Rewriting an early block invalidates its suffix, but we can resume from the natural prefill pass
