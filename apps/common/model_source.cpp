@@ -761,7 +761,7 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   const auto refuse = [&](const std::string& why) {
     std::vector<hub::RepoFile> ignored;
     std::string listing;
-    hub::select(r, {r.id}, &ignored, &listing);
+    hub::select(r, {r.id, "", r.revision}, &ignored, &listing);
     return *err = r.id + ": " + why + ". " + listing, false;
   };
   // The card before the manifest: with no GPU (cpu_ref) no entry is this machine's, and nothing is fetched.

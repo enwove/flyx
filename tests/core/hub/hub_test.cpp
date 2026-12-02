@@ -326,6 +326,17 @@ void choices() {
               err.find("Other-NVFP4.flyx") != std::string::npos,
           ".flyx files: a quantization two files carry is ambiguous (" + err + ")");
     check(picked("Other-NVFP4.flyx") == "Other-NVFP4.flyx", ".flyx files: then named by its file name");
+    {  // the names a refusal lists load: a quantization two files carry by its file name, the revision asked kept
+      flyx::hub::select(tiers, {tiers.id, "", "v2"}, &files, &err);
+      check(err.find("name one (" + tiers.id + ":QUANT@v2)") != std::string::npos &&
+                err.find(tiers.id + ":IQ4_XS@v2  (") != std::string::npos &&
+                err.find(tiers.id + ":Qwen3.8-27B-NVFP4.flyx@v2  (") != std::string::npos &&
+                err.find(tiers.id + ":NVFP4  (") == std::string::npos,
+            ".flyx files: the listing's names, @v2 kept (" + err + ")");
+      flyx::hub::select(tiers, {tiers.id}, &files, &err);
+      check(err.find(tiers.id + ":IQ4_XS  (") != std::string::npos && err.find('@') == std::string::npos,
+            ".flyx files: no @ for main (" + err + ")");
+    }
     {  // the tiers the dashboard lists, each by the name that loads it: its quantization, else its file name
       const auto listed = flyx::hub::flyx_tiers(tiers);
       std::string got;

@@ -427,12 +427,14 @@ std::vector<CompanionFile> companion_files(const Repo& r) {
 bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::string* err) {
   files->clear();
   const std::vector<GgufChoice> choices = gguf_choices(r);
+  // The names a refusal lists keep the revision asked for (flyx serve's model list writes them so too).
+  const std::string rev = name.revision.empty() || name.revision == "main" ? "" : "@" + name.revision;
   auto listing = [&] {
     std::string s;
     for (const GgufChoice& c : choices) {
       std::string note;
       if (c.split) note = c.complete ? ", " + std::to_string(c.parts.size()) + " parts" : ", split: incomplete";
-      s += "\n  " + r.id + ":" + c.quant + "  (" + detail::format_gb(c.total_size) + note + ")";
+      s += "\n  " + r.id + ":" + c.quant + rev + "  (" + detail::format_gb(c.total_size) + note + ")";
     }
     return s;
   };
@@ -489,7 +491,8 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   if (choices.size() == 1 && choices[0].split && !choices[0].complete)
     return *err = r.id + ":" + choices[0].quant + " is an incomplete split GGUF (" +
                   std::to_string(choices[0].parts.size()) + " parts found)", false;
-  if (choices.size() > 1) return *err = r.id + " holds several models: name one (" + r.id + ":QUANT):" + listing(), false;
+  if (choices.size() > 1)
+    return *err = r.id + " holds several models: name one (" + r.id + ":QUANT" + rev + "):" + listing(), false;
   // No GGUF: a drafter's config and safetensors, or a .flyx file.
   bool safetensors = false;
   const RepoFile* config = nullptr;
@@ -521,11 +524,15 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   for (const RepoFile* f : flyx)
     if (f->path.find('/') == std::string::npos) tiers.push_back(f);
   const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
+  const std::vector<FlyxTier> named = flyx_tiers(r);  // a tier's selector: its file name where two share a quantization
   auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
     std::string s;
     for (const RepoFile* f : listed) {
+      const auto t =
+          std::find_if(named.begin(), named.end(), [&](const FlyxTier& n) { return n.file.path == f->path; });
       const std::string q = quant_in_name(f->path);
-      s += "\n  " + r.id + ":" + (q.empty() ? detail::base_name(f->path) : q) + "  (" + detail::format_gb(f->size) + ")";
+      s += "\n  " + r.id + ":" + (t != named.end() ? t->selector : q.empty() ? detail::base_name(f->path) : q) + rev +
+           "  (" + detail::format_gb(f->size) + ")";
     }
     return s;
   };
@@ -552,7 +559,7 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
              false;
     if (pick.size() > 1) {
       std::string which;
-      for (const RepoFile* f : pick) which += "\n  " + r.id + ":" + f->path;
+      for (const RepoFile* f : pick) which += "\n  " + r.id + ":" + f->path + rev;
       return *err = r.id + ":" + name.quant + " names several .flyx files: name one by its file name:" + which, false;
     }
     files->push_back(*pick[0]);
@@ -563,7 +570,9 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     return true;
   }
   if (unnamed.size() > 1)
-    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT):" + flyx_listing(unnamed), false;
+    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT" + rev +
+                  "):" + flyx_listing(unnamed),
+           false;
   return *err = r.id + ": no model flyx reads there (a GGUF file, a drafter's config.json and safetensors, a .flyx file)",
          false;
 }
