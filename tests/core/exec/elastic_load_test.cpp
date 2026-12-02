@@ -684,7 +684,9 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->total = g_total_vram;
     out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes;
     out->workspace = 512ull << 20;
-    out->free = g_free_vram - out->weights - out->workspace;
+    // As a device reports it: no free memory past what it holds (an open past it wrapped around to the overflow
+    // error, not the VRAM shortfall).
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     return 0;
   }
   if (!g_custom_memory) return g_backend->memory(m, out);
@@ -6208,7 +6210,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
   }
 
   // Where host memory, not the GPU, stops the elastic fit (no RAM left beside --ram-reserve for the experts that would
-  // leave the device), the error says so.
+  // leave the device), the error leads with host memory (it led with the failed open's "Not enough VRAM while loading
+  // weights").
   {
     reset_hooks();
     g_expert_caps = true;
@@ -6225,8 +6228,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.ram_reserve = int64_t(os::system_memory().available);  // nothing left for weights off the GPU
     Engine e;
     err.clear();
-    check(!e.load(model, eo, &err) && err.find("Host memory limits it too") != std::string::npos,
-          "where host memory stops the fit, the error names it: " + err);
+    const bool loaded = e.load(model, eo, &err);  // before the check: MSVC builds its message first
+    check(!loaded && err.find("Not enough host memory for 128-token context: ") == 0 &&
+              err.find("The last attempt: backend open: Not enough VRAM") != std::string::npos,
+          "where host memory stops the fit, the error leads with host memory: " + err);
   }
 
   // The host memory the error names is the split's the host room stopped, the one with the most on the GPU that fits
@@ -6251,9 +6256,54 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     Engine e;
     err.clear();
     const bool loaded = e.load(model, eo, &err);  // before the check: MSVC builds its message first
-    check(!loaded && err.find("Host memory limits it too: the split with the most on the GPU that fits it (4 resident "
-                              "experts a layer) needs 4096 MiB of host memory") != std::string::npos,
+    check(!loaded && err.find("Not enough host memory for 128-token context: the split with the most on the GPU that "
+                              "fits it (4 resident experts a layer) needs 4096 MiB of host memory") == 0,
           "the host memory error names the split it stopped and that split's bytes: " + err);
+  }
+
+  // Where host memory stops the split and the GPU keeps a part of the session that grows with the context more slowly
+  // than K/V (QSA's group index keys beside its host store: not GPU-only K/V), the split host memory takes is the
+  // open's where the GPU holds it beside the least context (Flash-Next UD-IQ1_S at --ctx 1048576 on a 16 GB GPU with
+  // 11.6 GiB of host room opened the whole weights and said only "Not enough VRAM while loading weights").  Experts of
+  // 1 GiB, host room for three off the GPU (3.5 GiB), so five stay resident; a session of 64 MiB + 4 KiB a token (half
+  // a K/V row of 16 KiB is GPU-only K/V's threshold), 320 MiB at the 65,536 asked.  Where the GPU holds four beside
+  // any context, the load fails leading with host memory; where it holds five beside the least context, the open takes
+  // five, and the session's placement decides the context.
+  if (const uint64_t avail = os::system_memory().available; avail > (8ull << 30)) {
+    for (const int gpu_experts : {4, 5}) {
+      reset_hooks();
+      g_expert_caps = true;
+      g_expert_bytes = 1ull << 30;
+      g_est_runtime = true;
+      g_session_bytes = 64ull << 20;
+      g_est_oracle_per_tok = 4096;
+      g_kv_row_bytes = 16ull << 10;
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + (512ull << 20) + uint64_t(gpu_experts) * g_expert_bytes + (224ull << 20) +
+                    plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      EngineOptions eo;
+      eo.prefill_chunk = 128;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 65536;
+      eo.ctx_given = true;
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.ram_reserve = int64_t(os::system_memory().available - (3584ull << 20));
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      if (gpu_experts == 4)
+        check(!loaded && err.find("Not enough host memory for 65536-token context: the split with the most on the "
+                                  "GPU that fits it (4 resident experts a layer) needs 4096 MiB") == 0,
+              "a host-limited split the GPU holds beside no context fails leading with host memory: " + err);
+      else
+        check(g_open_calls >= 1 && err.find("while loading weights") == std::string::npos,
+              "a host-limited split the GPU holds beside the least context opens at it, not the whole weights "
+              "(opens " + std::to_string(g_open_calls) + "): " + err);
+    }
+  } else {
+    std::printf("elastic_load_test: the host-limited split cases need 8 GiB of available memory (%llu MiB)\n",
+                (unsigned long long)(avail >> 20));
   }
 
   // The fit leaves a session's own host memory (its checkpoints) room beside the experts it moves off the GPU, from
@@ -6296,7 +6346,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         const size_t at = err.find(" MiB a session keeps there");
         const size_t from = at == std::string::npos ? at : err.rfind(' ', at - 1);
         const long share = at == std::string::npos ? 0 : std::atol(err.c_str() + from + 1);
-        check(!loaded && err.find("Host memory limits it too") != std::string::npos && share >= 768,
+        check(!loaded && err.find("Not enough host memory for 128-token context: ") == 0 && share >= 768,
               "where no split leaves the session its host memory, the fit fails naming it (" +
                   std::to_string(share) + " MiB): " + err);
       } else

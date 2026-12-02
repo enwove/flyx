@@ -2256,6 +2256,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // its K/V on the GPU), from the first attempt whose weights opened: the fit leaves it room beside the weights it
   // moves off the GPU, so it does not pick a split whose session then finds no host memory at the end of the load.
   uint64_t session_host_least = 0;
+  // Where the last fit found no split because host memory held none of those the GPU holds (fitter.host_limited()):
+  // the split it stopped and its bytes, against the room the available memory left them.
+  auto host_short_note = [&] {
+    const auto& h = fitter.host_short();
+    std::string split;
+    if (h.axes[0]) split = std::to_string(h.split[0]) + " resident experts a layer";
+    if (h.axes[1]) split += (split.empty() ? "" : " and ") + std::to_string(h.split[1]) + " resident layers";
+    if (h.cpu_path) split += ", the CPU computing the other experts";
+    return "the split with the most on the GPU that fits it (" + split + ") needs " + std::to_string(h.bytes >> 20) +
+           " MiB of host memory for the weights off the GPU, more than the " +
+           std::to_string(fitter.last_host_room() >> 20) + " MiB the available RAM leaves them (less --ram-reserve" +
+           (session_host_least ? ", the host reservation and the " + std::to_string(session_host_least >> 20) +
+                                     " MiB a session keeps there)"
+                               : " and the host reservation)");
+  };
   // Where a split leaves cold experts to the CPU's own arithmetic (flyx_load_estimate::cpu_experts) the tokens depend
   // on the split, so beside a neural drafter the target keeps the split plain decoding fits from its own weights
   // (AGENTS.md rule 4, numerics.md), as it keeps plain decoding's K/V precision: the drafter fits beside it or goes
@@ -3187,9 +3202,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   std::max<uint64_t>(128, e_min_full ? e_min_full->target_kv_bytes_per_position / 2 : 0);
               const bool gpu_only_kv =
                   e_min_least && e_min_full && e_probe_lo && e_probe_hi && per_tok >= kv_thresh;
-              if (gpu_only_kv) {
+              // Also where host memory held none of the splits the GPU holds (the fit above: host_limited) with K/V
+              // the GPU keeps only part of (QSA's host store, tiered K/V): the split the open takes, below.
+              const bool host_split_only = !gpu_only_kv && fitter.host_limited() && e_min_least && e_min_full;
+              if (gpu_only_kv || host_split_only) {
                 int max_fit_ctx = 0;
-                if (fits_est(*e_min_least)) {
+                if (gpu_only_kv && fits_est(*e_min_least)) {
                   int lo = 1, hi = (fit_ctx - 1) / plan::kLeastCtx;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
@@ -3272,6 +3290,35 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   }
                   return msg;
                 };
+                if (host_split_only) {
+                  // K/V the GPU keeps only part of: after the open the placement trades its GPU positions for host
+                  // memory, so the context's estimate refuses nothing here, nor does host memory read before the
+                  // model's pages are (it can grow during the read: #132).  Where the least split host memory takes
+                  // fits the GPU beside the least context, the open takes it, and the session's placement decides the
+                  // context; the whole weights failed on the GPU first (Flash-Next UD-IQ1_S at --ctx 1048576 on a 16 GB
+                  // GPU: "Not enough VRAM while loading weights (16.61 GB GPU)").
+                  const uint64_t need_least = e_min_least->weights_bytes + runtime_at(*e_min_least, min_rows);
+                  const uint64_t least_deficit = need_least > room ? need_least - room : 0;
+                  const uint64_t est_slack =
+                      std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
+                  if (least_deficit <= est_slack) {
+                    if (fit_experts && min_exp >= 0 && min_exp < e_min_least->experts_per_layer &&
+                        min_exp != resident_experts) {
+                      resident_experts = min_exp;
+                      const auto n = std::to_string(resident_experts);
+                      upsert_adj("gpu_experts", "all", n,
+                                 n + " resident experts per layer on average, remaining weights in host memory");
+                    }
+                    if (fit_layers && min_lay >= 0 && min_lay < e_min_least->dense_layers &&
+                        min_lay != resident_layers) {
+                      resident_layers = min_lay;
+                      const auto n = std::to_string(resident_layers);
+                      upsert_adj("gpu_layers", "all", n,
+                                 n + " target layers resident on GPU, remaining linear weights streamed from RAM");
+                    }
+                  }
+                  break;
+                }
                 if (opt_.ctx_given && !opt_.ctx_max) {
                   if (fits_est(*e_min_full)) continue;  // reclaimed host pages made fit_ctx feasible
                   const uint64_t need_min = e_min_full->weights_bytes + runtime_at(*e_min_full, min_rows);
@@ -4827,27 +4874,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   opt_.drafter.c_str());
         continue;
       }
-      *err = attempt_err;
+      // Where host memory, not the GPU, stopped the fit (fitter.host_limited(): splits the GPU holds, none that host
+      // memory takes), the error leads with it, naming the split it stopped with its own bytes; the last attempt's
+      // own shortfall follows (an open of weights the fit could not lower: Flash-Next UD-IQ1_S at --ctx 1048576 on a
+      // 16 GB GPU with 11.6 GiB of host room said only "Not enough VRAM while loading weights (16.61 GB GPU)" first).
+      *err = fitter.host_limited() ? "Not enough host memory for " + std::to_string(initial_max_ctx) +
+                                         "-token context: " + host_short_note() + ". The last attempt: " + attempt_err
+                                   : attempt_err;
       if (kept_for_drafter)
         *err += " Beside --drafter " + opt_.drafter + ", prefill passes stay " + std::to_string(prefill_chunk_) +
                 " rows: shorter ones could make its tokens differ from plain decoding's.";
       if ((kept_split_for_drafter && plain_experts) || probe == Probe::plain)  // plain decoding's own load failed too
         *err += split_for_drafter(-1);
-      if (fitter.host_limited()) {
-        // The split the host room stopped, named with its own bytes: the GPU's shortfall above is the load's.
-        const auto& h = fitter.host_short();
-        std::string split;
-        if (h.axes[0]) split = std::to_string(h.split[0]) + " resident experts a layer";
-        if (h.axes[1]) split += (split.empty() ? "" : " and ") + std::to_string(h.split[1]) + " resident layers";
-        if (h.cpu_path) split += ", the CPU computing the other experts";
-        *err += " Host memory limits it too: the split with the most on the GPU that fits it (" + split +
-                ") needs " + std::to_string(h.bytes >> 20) + " MiB of host memory for the weights off the GPU, more " +
-                "than the " + std::to_string(fitter.last_host_room() >> 20) +
-                " MiB the available RAM leaves them (less --ram-reserve" +
-                (session_host_least ? ", the host reservation and the " + std::to_string(session_host_least >> 20) +
-                                          " MiB a session keeps there)."
-                                    : " and the host reservation).");
-      }
       return false;
     }
     log::warn("flyx: tight VRAM during load (%s); retrying with: %s", attempt_err.c_str(),
