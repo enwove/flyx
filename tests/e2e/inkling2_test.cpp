@@ -1961,6 +1961,15 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
+// The mapped experts' model (tiny_inkling2_mapped.gguf): the base's, wider, with 8 experts.
+void write_mapped_inkling2(const std::filesystem::path& path, const TinySpec& base) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  write_tiny_inkling2(path, wide, false, 2004);
+}
+
 // set_expert_residency (ABI 62): the mapped path's resident experts change at quiescence, pages moving between the
 // device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
 // resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
@@ -2048,29 +2057,6 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     check(measured && rate > 1e6 && rate < 1e9 && again == rate,
           "host_copy_rate: " + std::to_string(rate / 1e6) + " GB/s, again " + std::to_string(again / 1e6));
   }
-  {  // The shared prefill buffers resize at their own addresses (VMM): a wider plan widens them, and once it is gone a
-     // narrower plan's lowering gives the device its memory back (a new narrower slab beside an old one a session's
-     // pool kept took new room); no session's pool maps them here, so nothing is kept; the tokens stay the same.
-    const int rows = e->prefill_chunk(), wider = std::min(4096, rows * 4);
-    flyx_memory_info at{}, wide{}, back{};
-    api->memory(e->bmodel(), &at);
-    flyx_plan* w = nullptr;
-    const bool widened = plan::lower_prefill(api, e->bmodel(), e->model(), wider, &w) == 0;
-    api->memory(e->bmodel(), &wide);
-    if (w) api->plan_free(w);
-    flyx_plan* n = nullptr;
-    const bool narrowed = plan::lower_prefill(api, e->bmodel(), e->model(), rows, &n) == 0;
-    api->memory(e->bmodel(), &back);
-    if (n) api->plan_free(n);
-    const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
-    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
-              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
-          "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
-              " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
-              " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
-              " -> " + std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
-    check(fresh_gen(*e, prompt, 12) == want, "after the buffers widened and narrowed again: full residency's tokens");
-  }
   // Each plane moves by the load formula's change between the counts: every expert takes every page, four gives them
   // back, and two (where the formula keeps these small planes' paged layers at none either way) may move none.
   for (int n : {8, 4, 2}) {
@@ -2136,6 +2122,42 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
   check(fresh_gen(*e, prompt, 12) == want, "after the refusal and barrier round trip: full residency's tokens");
 }
 
+// The shared prefill buffers resize at their own addresses (VMM): a wider plan widens them, and once it is gone a
+// narrower plan's lowering gives the device its memory back (a new narrower slab beside an old one a session's pool
+// kept took new room); no session's pool maps them here, so nothing is kept; the tokens stay the same.  Measured by the
+// device's free memory, which is the whole GPU's: a test of its own that runs alone (inkling2_cuda_device_memory).
+void test_prefill_in_place(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  write_mapped_inkling2(path, base);
+  const std::string options = "head_cert=0,blocks=packed,expert_profile=0";
+  std::vector<int32_t> want;
+  {
+    auto full = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options});
+    want = fresh_gen(*full, prompt, 12);
+  }
+  auto e = load_engine(path.string(), "cuda", {.speculative = false, .backend_opts = options + ",gpu_experts=4"});
+  const auto* api = e->api();
+  const int rows = e->prefill_chunk(), wider = std::min(4096, rows * 4);
+  flyx_memory_info at{}, wide{}, back{};
+  api->memory(e->bmodel(), &at);
+  flyx_plan* w = nullptr;
+  const bool widened = plan::lower_prefill(api, e->bmodel(), e->model(), wider, &w) == 0;
+  api->memory(e->bmodel(), &wide);
+  if (w) api->plan_free(w);
+  flyx_plan* n = nullptr;
+  const bool narrowed = plan::lower_prefill(api, e->bmodel(), e->model(), rows, &n) == 0;
+  api->memory(e->bmodel(), &back);
+  if (n) api->plan_free(n);
+  const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
+  check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
+            back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+        "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
+            " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
+            " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
+            " -> " + std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
+  check(fresh_gen(*e, prompt, 12) == want, "after the buffers widened and narrowed again: full residency's tokens");
+}
+
 // The mapped expert path: experts past the split stay in host pages behind the GPU addresses the resident ones have,
 // and the same kernels read them, so every split gives the fully resident bits.  The tiny models' expert planes are
 // smaller than the VMM granule (2 MiB), which sends them to the CPU path; this one is wider (8 experts of 256 x 512:
@@ -2146,12 +2168,8 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
 // a decode profile written by one load and placing the next one's experts (page exchange at load and between
 // requests).
 void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base, const std::vector<int32_t>& prompt) {
-  TinySpec wide = base;
-  wide.H = 256;
-  wide.inter = 512;
-  wide.n_experts = 8;
   const auto path = dir / "tiny_inkling2_mapped.gguf";
-  write_tiny_inkling2(path, wide, false, 2004);
+  write_mapped_inkling2(path, base);
   const auto profile = dir / "mapped_expert_profile";
   std::error_code ec;
   std::filesystem::remove_all(profile, ec);
@@ -4183,6 +4201,13 @@ void test_prefill_loans_exec(const std::string& model_path) {
   }
 }
 
+// The prompt the tests decode from: 20 tokens.
+std::vector<int32_t> tiny_prompt() {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
+  return prompt;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4197,6 +4222,11 @@ int main(int argc, char** argv) {
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
       test_unresolved_layer_major_limit(dir);
       return flyx::test::finish("inkling2_layer_major_limit");
+    }
+    // --device-memory: the checks that read the device's free memory, alone (inkling2_cuda_device_memory, RUN_SERIAL).
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--device-memory") {
+      test_prefill_in_place(dir, TinySpec{}, tiny_prompt());
+      return flyx::test::finish("inkling2_test (cuda, device memory)");
     }
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
@@ -4266,8 +4296,7 @@ int main(int argc, char** argv) {
     test_images(dir, spec, backend);
     if (backend == "cpu_ref") test_prefill_loans_exec(mixed_gguf.string());
 
-    std::vector<int32_t> prompt;
-    for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
+    const std::vector<int32_t> prompt = tiny_prompt();
 
     // ---- 1. Float64 cpu_ref baseline + cpu_ref DSpark + cpu_ref DFlash2 (GGUF & HF dir) + all ----
     std::printf("Inkling-2 bf16+nvfp4 target (%s vs cpu_ref)\n", backend.c_str());
