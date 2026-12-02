@@ -1129,8 +1129,9 @@ typedef struct {
    * where not sized (min_runtime_bytes, a coarser figure the AUTO switch's rule keeps reading, stands in). */
   uint64_t session_bytes, session_row_bytes, prefill_fixed_bytes, prefill_row_bytes;
   /* ABI 64: where the split maps experts, the expert gather buffers a session keeps for each row of the widest round
-   * the load lowers (its verification rounds gather the cold experts their rows route to): a session whose rounds
-   * reach R rows (R > 1) takes R * gather_row_bytes more.  Zero where no expert is mapped. */
+   * the load lowers (single-row decode and multi-row verification rounds can gather the cold experts their rows route
+   * to): a session whose rounds reach R rows (R >= 1) takes R * gather_row_bytes more.  Zero where no expert is
+   * mapped. */
   uint64_t gather_row_bytes;
 } flyx_load_estimate;
 

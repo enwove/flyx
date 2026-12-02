@@ -1,7 +1,7 @@
-# Inkling-2-Mini routing corpus
+# Default expert routing corpus
 
 The flyx authors wrote the 20 short requests and three synthetic workshop logs in
-`corpus.py` for this profile. Each category has its own stable IDs. The project
+`corpus.py` for these profiles. Each category has its own stable IDs. The project
 releases the prompt text, document generator and resulting routing table under
 Apache-2.0. The generator uses no external text or model responses as inputs.
 `corpus.sha256` hashes each UTF-8 JSONL record including its newline, then the
@@ -47,7 +47,11 @@ python bench/expert_profiles/generate.py --preset flash-next \
 This runs plain greedy decoding (`--no-spec --no-vision --gpu-experts 148`,
 context 4096, 1024-row prefill chunks, 128 output tokens per prompt) and embeds
 the resulting 48×512 counts in `models/qwen4exp/default_expert_scores.inc`,
-matched by each layer's router fingerprint (`ffn_gate_inp.weight`).
+matched by each layer's router fingerprint (`ffn_gate_inp.weight`). Only the
+pinned `UD-IQ1_S` checkpoint has been verified so far; whether other Flash-Next
+quantizations share identical router fingerprints has not yet been checked
+(any checkpoint whose router tensor matches byte-for-byte inherits the prior
+automatically, and any other falls back cleanly to local profiling).
 
 ## Transfer across quantizations
 

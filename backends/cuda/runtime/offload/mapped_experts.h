@@ -49,6 +49,7 @@ struct MappedExpertPair {
   class ExpertAddressSpace* owner = nullptr;
   std::pair<int, int> weights{-1, -1};  // the gate|up (or gate) and down weights
   int hidden = 0, top_k = 0;  // the block's; the hybrid's calibration routes its visits
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
   // The hybrid cold experts (expert_hybrid, weight-offload.md): [n_experts] by physical slot, the CPU's workers can
   // read every page of the expert's gate|up (ExpertAddressSpace::cpu_readable); null where this layer hands the CPU
   // none.  How many of a visit's candidates the CPU takes, by their count: for rounds of fewer than four rows and of
@@ -124,6 +125,7 @@ public:
   // the GEMM a round runs (a one-row visit, direct and gathered, with and without host experts), for pricing moves
   // and choosing single-row gather.
   void measure_reads(flyx_bmodel* model);
+  double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }

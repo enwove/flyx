@@ -274,6 +274,8 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     mapped.weights = {gate, down};
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
+    mapped.situ_beta = block.situ_beta;
+    mapped.situ_linear_beta = block.situ_linear_beta;
     mapped.owner = this;
     mapped.gather = h.gather;
     mapped.resident = h.resident;
@@ -401,7 +403,7 @@ void ExpertAddressSpace::select_gather(bool r1_only) {
       }
     }
     if (!r1_only && share >= 0) set_flag(h.gather[1], share >= kGatherRowShare);
-    const bool r1 = r1_gather_save_per_cold_ > 0 && cold_routes * r1_gather_save_per_cold_ > r1_gather_overhead_;
+    const bool r1 = r1_gather_save_per_cold_ > 0 && cold_routes * r1_gather_save_per_cold_ >= r1_gather_overhead_;
     set_flag(h.gather[0], r1);
   }
   if (changed) gather_gen_.fetch_add(1, std::memory_order_relaxed);
@@ -1779,6 +1781,14 @@ double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::s
   std::nth_element(ms.begin(), ms.begin() + ms.size() / 2, ms.end());
   return ms[ms.size() / 2];
 }
+
+// Minimum timing difference that load-time graph replays treat as real signal (measure_reads and calibrate_take):
+// at least 3 us and 1% of the baseline visit time.
+constexpr double kMeasureNoiseFloorMs = 0.003;
+constexpr double kMeasureNoiseFloorRel = 0.01;
+double measure_noise_floor(double baseline_ms) {
+  return std::max(kMeasureNoiseFloorMs, kMeasureNoiseFloorRel * baseline_ms);
+}
 }  // namespace
 
 // How many of a visit's candidates the CPU takes on this layer's gate|up for rounds of `rows` rows, by their count:
@@ -1792,10 +1802,17 @@ double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::s
 void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   if ((!scratch_ && !model->opt.expert_gather) || pairs_.empty()) return;
   // A layer with experts whose pages (gate|up, or separate gate and up, and down) are all on the device and others
-  // whose are all in host memory: decode reads a routed expert's every projection, and the down GEMM reads its host
-  // bytes at its own rate (timing the gate|up GEMM alone priced NVFP4's host reads at about half what a decoded token
-  // paid for them).  Where no layer has enough resident experts for an all-device reference (e.g. ge=0), fall back to
-  // an all-host layer so single-row gather can still be compared against direct reads.
+  // whose paging payload planes are all in host memory: decode reads a routed expert's every projection, and the down
+  // GEMM reads its host bytes at its own rate (timing the gate|up GEMM alone priced NVFP4's host reads at about half
+  // what a decoded token paid for them).  Where no layer has enough resident experts for an all-device reference
+  // (e.g. ge=0), fall back to an all-host layer so single-row gather can still be compared against direct reads.
+  // Classify slots and host_bytes by payload planes that actually page per expert (at least one host page): small
+  // scale planes (1..3 granules) reach 100% device residency while payload planes still hold cold experts, which would
+  // otherwise count on >= 1 for every slot and hide every host expert.
+  auto pages_on_host = [&](const Plane& plane, std::pair<int, int> weights) {
+    if (!holds(weights, plane.weight) || plane.hot.empty() || plane.is_scale) return false;
+    return std::any_of(plane.hot.begin(), plane.hot.end(), [](uint8_t h) { return !h; });
+  };
   const MappedExpertPair* layer = nullptr;
   const MappedExpertPair* host_only_layer = nullptr;
   std::vector<int> host, device, fallback_host;
@@ -1808,12 +1825,12 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     for (int slot = 0; slot < g.n_experts; ++slot) {
       int on = 0, off = 0;
       for (const auto& plane : planes_) {
-        if (!holds(candidate.weights, plane.weight) || plane.hot.empty()) continue;
+        if (!pages_on_host(plane, candidate.weights)) continue;
         const size_t first = size_t(slot) * plane.stride / granule_, last = (size_t(slot + 1) * plane.stride - 1) / granule_;
         for (size_t p = first; p <= last; ++p) (plane.hot[p] ? on : off) += 1;
       }
       if (off && !on) host.push_back(slot);
-      if (on && !off) device.push_back(slot);
+      if (on && !off && resident(candidate.weights, size_t(slot))) device.push_back(slot);
     }
     if (int(host.size()) >= candidate.top_k && int(device.size()) >= candidate.top_k) {
       layer = &candidate;
@@ -1846,9 +1863,9 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   // The visit decode runs: one row, its top_k routes, as many of them on host experts as the placement's scores send
   // there (at least one), against the same visit with all on device experts: gate/up with activation, then down.
   const int n = have_both ? std::clamp(int(std::lround(top_k * host_share)), 1, top_k) : top_k;
-  size_t host_bytes = 0;  // an expert's bytes in host pages: its paged planes', gate/up and down
+  size_t host_bytes = 0;  // an expert's bytes in paging host payload planes (gate/up and down)
   for (const auto& plane : planes_)
-    if (holds(layer->weights, plane.weight) && !plane.hot.empty()) host_bytes += plane.stride;
+    if (pages_on_host(plane, layer->weights)) host_bytes += plane.stride;
   const bool can_gather = model->opt.expert_gather && top_k <= E;
   const bool use_overlap = can_gather && model->opt.expert_overlap && layer->resident && top_k <= kGatherPlanPairs;
   std::vector<void*> buffers;
@@ -1907,6 +1924,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     }
     Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
     L.round_rows = true;
+    const bool fused = model->opt.fusion;
     auto route_for = [&](int on_host, int i) {
       std::vector<int> route(static_cast<size_t>(top_k));
       for (int p = 0; p < top_k; ++p)
@@ -1919,14 +1937,45 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       before(0);
       return replay_ms(st, [&] {
         int grouped = 0;
+        bool down_q8_ready = false;
+        bf16* act_bf16 = nullptr;
         if (layer->separate) {
-          moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
-          grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
-          swiglu(gu, 2 * I, I, act, I, top_k, st);
+          const bool sep_q8 = fused && moe_round_q8(g, 1, top_k, K, &sc) &&
+                              moe_round_q8(layer->up.mat, 1, top_k, K, &sc);
+          const bool sep_fuse = sep_q8 && g.blk.dtype == layer->up.mat.blk.dtype && g.N == I &&
+                                layer->up.mat.N == I && layer->situ_beta == 0.f && layer->situ_linear_beta == 0.f;
+          if (sep_fuse) {
+            act_bf16 = moe_round_bf16_down(d, 1, top_k, I, &sc, L) ? reinterpret_cast<bf16*>(act) : nullptr;
+            grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, false, act_bf16,
+                                  &layer->up.mat);
+          } else if (sep_q8) {
+            moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g) || moe_q8_mins(layer->up.mat), st);
+            moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L, true);
+            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+                                  true);
+            if (moe_round_q8_down(d, 1, top_k, I, &sc, L)) {
+              swiglu_moe_q8(gu, 2 * I, I, top_k, sc, moe_q8_mins(d), st);
+              down_q8_ready = true;
+            } else {
+              swiglu(gu, 2 * I, I, act, I, top_k, st);
+            }
+          } else {
+            moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
+            grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
+            swiglu(gu, 2 * I, I, act, I, top_k, st);
+          }
+        } else if (fused) {
+          act_bf16 = moe_round_q8(g, 1, top_k, K, &sc) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
+                         ? reinterpret_cast<bf16*>(act)
+                         : nullptr;
+          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, true, act, I,
+                                &sc, L, false, act_bf16);
         } else {
-          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L);
+          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, false, gu,
+                                2 * I, &sc, L);
+          situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
         }
-        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, grouped);
+        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped, down_q8_ready);
       }, before, 9);
     };
     auto gather_ms = [&](int on_host) {
@@ -1945,6 +1994,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             CK(cudaEventRecord(copied, gs.st));
           };
           const BankRange in_place{0, E}, copied{E, top_k};
+          bf16* act_bf16 = nullptr;
           if (layer->separate) {
             GatherPlanes up_planes;
             const ExpertMat up_copies = layer->up.copies(gathered, top_k, &up_planes);
@@ -1968,34 +2018,54 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
             swiglu(gu, 2 * I, I, act, I, top_k, st);
           } else {
             const bool g_q8 = moe_round_q8(g, 1, top_k, K, &sc);
+            if (fused && g_q8 && moe_round_bf16_down(d, 1, top_k, I, &sc, L))
+              act_bf16 = reinterpret_cast<bf16*>(act);
             copy_beside(gate_planes, gather_gate);
             if (g_q8) moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g), st);
-            moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, g_q8, nullptr,
-                             in_place);
-            CK(cudaStreamWaitEvent(st, gather_gate, 0));
-            moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, g_q8,
-                             nullptr, copied);
+            if (fused) {
+              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, true,
+                               act, I, &sc, L, g_q8, act_bf16, in_place);
+              CK(cudaStreamWaitEvent(st, gather_gate, 0));
+              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
+                               true, act, I, &sc, L, g_q8, act_bf16, copied);
+            } else {
+              moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta, false,
+                               gu, 2 * I, &sc, L, g_q8, nullptr, in_place);
+              CK(cudaStreamWaitEvent(st, gather_gate, 0));
+              moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
+                               false, gu, 2 * I, &sc, L, g_q8, nullptr, copied);
+            }
             copy_beside(down_planes, gs.join);
+            if (!fused) situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
           }
-          moe_bank_down(act, I, d, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, 0,
+          moe_bank_down(act, I, d, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, 0,
                         {in_place, true});
           CK(cudaStreamWaitEvent(st, gs.join, 0));
-          moe_bank_down(act, I, down_copies, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, 0,
+          moe_bank_down(act, I, down_copies, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, 0,
                         {copied, true});
           moe_sum_slots(sc.down_buf, weights, 1, top_k, K, y, false, st);
         } else {
           const ExpertMat gate_s = layer->gate.gather(gathered, ids, gather_ids, top_k, st);
           int grouped = 0;
+          bf16* act_bf16 = nullptr;
           if (layer->separate) {
             moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
             const ExpertMat up_s = layer->up.gather(gathered, ids, gather_ids, top_k, st);
             grouped = moe_gate_up(x, K, up_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
             swiglu(gu, 2 * I, I, act, I, top_k, st);
+          } else if (fused) {
+            act_bf16 = moe_round_q8(gate_s, 1, top_k, K, &sc) && moe_round_bf16_down(d, 1, top_k, I, &sc, L)
+                           ? reinterpret_cast<bf16*>(act)
+                           : nullptr;
+            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
+                                  true, act, I, &sc, L, false, act_bf16);
           } else {
-            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L);
+            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, layer->situ_beta, layer->situ_linear_beta,
+                                  false, gu, 2 * I, &sc, L);
+            situ_rows(gu, 2 * I, I, layer->situ_beta, layer->situ_linear_beta, act, I, top_k, st);
           }
           const ExpertMat down_s = layer->down.gather(gathered, ids, gather_ids, top_k, st);
-          moe_down(act, I, down_s, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, grouped);
+          moe_down(act, I, down_s, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, act_bf16, grouped);
         }
       }, before, 9);
     };
@@ -2008,11 +2078,11 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
         g_none = gather_ms(0);
         g_some = gather_ms(n);
         if (none > 0 && some > 0 && g_none > 0 && g_some > 0) {
-          const double overhead = std::max(0.003, g_none - none);
-          const double save = ((some - none) - (g_some - g_none)) / double(n);
-          if (save > 0) {
+          const double overhead = std::max(measure_noise_floor(none), g_none - none);
+          const double slope_save = (some - none) - (g_some - g_none);
+          if (slope_save >= measure_noise_floor(some)) {
             r1_gather_overhead_ = overhead;
-            r1_gather_save_per_cold_ = save;
+            r1_gather_save_per_cold_ = slope_save / double(n);
           }
         }
       }
@@ -2029,15 +2099,17 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }
     } else if (can_gather) {
       const double some = direct_ms(top_k), g_some = gather_ms(top_k);
-      if (some > 0 && g_some > 0 && some > g_some + 0.003) {
-        r1_gather_overhead_ = 0.003;
+      const double floor = measure_noise_floor(some);
+      if (some > 0 && g_some > 0 && some - g_some >= floor) {
+        // Without an all-device layer to time, fixed gather overhead is unmeasured and falls back to the noise floor.
+        r1_gather_overhead_ = floor;
         r1_gather_save_per_cold_ = (some - g_some) / double(top_k);
       }
       if (verbose_ && some > 0 && g_some > 0)
         std::fprintf(stderr, "flyx-cuda: single-row gather %s (all-host): %.1f us against %.1f us at %d/%d host routes "
-                             "(save %.1f us/cold)\n",
+                             "(save %.1f us/cold, overhead unmeasured, floor %.1f us)\n",
                      r1_gather_save_per_cold_ > 0 ? "measured" : "slower than direct", 1e3 * g_some, 1e3 * some, top_k,
-                     top_k, 1e3 * r1_gather_save_per_cold_);
+                     top_k, 1e3 * r1_gather_save_per_cold_, 1e3 * floor);
     }
   } catch (const std::exception& e) {
     read_ms_per_byte_ = 0;  // priced at the copy rate instead
@@ -2220,7 +2292,7 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
         if (handed > 0 && handed < best) best = handed, best_k = k;
         each += (k > 1 ? "/" : "") + (handed > 0 ? std::to_string(int(handed * 1e3 + 0.5)) : std::string("-"));
       }
-      const bool pays = best_k && alone - best >= std::max(0.003, 0.01 * alone);
+      const bool pays = best_k && alone - best >= measure_noise_floor(alone);
       chosen.emplace_back(n, pays ? best_k : 0);
       saved.push_back(pays ? float((alone - best) * 1e3) : 0.f);
       char buf[96];

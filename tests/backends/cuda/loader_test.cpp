@@ -730,6 +730,35 @@ void mapped_plane_alignment() {
     api->close(m);
   }
 
+  {  // Fully-resident small scale plane beside cold payload pages: at hot = gran / 128 KiB + 1 (17 at 2 MiB), both
+     // 2-page NVFP4 scale planes sit 100% on the device while gate/up/down payload planes still hold cold slots.
+     // measure_reads() must classify slots by paging payload planes rather than bailing out with read_ms_per_byte_==0.
+    const size_t scale_stride = size_t(I) * (H / 64) * 4;
+    const size_t scale_pages = (size_t(E) * scale_stride + gran - 1) / gran;
+    const size_t hot_full_scale = std::min<size_t>(E - 4, gran / scale_stride + 1);
+    const size_t r_full_scale = mapped_layer_resident_slots(max_stride, E, hot_full_scale, gran);
+    require(mapped_plane_device_pages(scale_pages, scale_stride, E, r_full_scale, gran) == scale_pages,
+            "hot_full_scale places every page of the 2-page scale plane on the device");
+    const size_t down_pages = (size_t(E) * max_stride + gran - 1) / gran;
+    require(mapped_plane_device_pages(down_pages, max_stride, E, r_full_scale, gran) < down_pages,
+            "hot_full_scale keeps cold payload pages on the host");
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    opts.gpu_experts_plus_one = flyx_encode_cap(int(hot_full_scale));
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open model with fully-resident 2-page scale plane");
+    const auto res = read_resident(m, nullptr);
+    size_t count = 0;
+    for (size_t s = 0; s < E; ++s) {
+      require((res[s] != 0) == (s < r_full_scale), "fully-resident scale plane preserves prefix slot residency");
+      count += res[s] != 0;
+    }
+    require(count == r_full_scale, "fully-resident scale plane matches expected resident slot count");
+    require(m->offload->mapped_experts().measured_read_ms_per_byte() > 0.0,
+            "measure_reads() still measures host payload reads when small scale planes are 100% resident");
+    api->close(m);
+  }
+
   {  // With a prior favoring upper half (e >= 16): promoted slots are complete across all planes, and a subsequent
      // BetweenRequests promotion does not evict scale pages backing hot payload slots.
     mb.expert_prior = prior.data();
