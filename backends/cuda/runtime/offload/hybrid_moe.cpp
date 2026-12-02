@@ -87,6 +87,16 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     if (bank.gains) mat.rs = reinterpret_cast<float*>(dev + bank.gain_offset(job.count));
     return mat;
   };
+  ExpertMat gu_format = f.gate_up;
+  if (!gu_format.n_experts && f.cold_gu) {
+    static uint8_t kFormatTag = 0;
+    if (f.cold_gu->nvfp4) {
+      gu_format.q = &kFormatTag;
+    } else if (f.cold_gu->q8 || f.cold_gu->a16h) {
+      gu_format.blk = {&kFormatTag, nullptr, f.cold_gu->dtype, 0, f.cold_gu->q8};
+    }
+  }
+  const bool exact_situ = moe_situ_exact(L, ps.rows, gu_format);
   // A layer-major pass's sub-pass (hybrid_hold_prefill): each projection's cold experts already in its slot as one
   // bank, launched once in the order staging them a bank at a time takes.
   if (auto& hold = ws.layer_hold; hold.f == &f && hold.pipe && ps.sub >= 0) {
@@ -104,8 +114,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     held(false);
     staged = MoeStaged::none;  // down reads the activations, not the normed rows (as begin_down below)
     if (!fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
-                moe_situ_exact(L, ps.rows, f.gate_up));
+      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
     if (f.down.n_experts) launch(true, f.down, 0);
     held(true);
     moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
@@ -132,8 +141,7 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     started_down = true;
     staged = MoeStaged::none;  // down reads the activations, not the normed rows
     if (!fused)
-      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st,
-                moe_situ_exact(L, ps.rows, f.gate_up));
+      situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
     if (f.down.n_experts) launch(true, f.down, 0);
   };
   for (size_t i = 0; i < jobs.size(); ++i) {
