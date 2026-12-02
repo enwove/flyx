@@ -90,6 +90,20 @@ bool set_kv_method(const EngineOptions& opt, plan::KvTiers* tiers, std::string* 
   return true;
 }
 
+std::mutex g_open_model_mu;
+OpenModelFn g_open_model_override;
+
+std::unique_ptr<interfaces::Model> open_model_desc(const ModelFile& file, const interfaces::ModelOptions& mo,
+                                                   std::string* err) {
+  OpenModelFn fn;
+  {
+    std::lock_guard<std::mutex> lock(g_open_model_mu);
+    fn = g_open_model_override;
+  }
+  if (fn) return fn(file, mo, err);
+  return interfaces::open_model(file, mo, err);
+}
+
 // A model file read from disk on a thread of its own while the load runs (ModelFile::read_ahead): the backend's
 // upload then finds its bytes in memory instead of reading each page as it first touches it (the 27B's 2-bit file
 // from an uncached NVMe disk: 2.6 GB/s by page faults, 6 GB/s read ahead). Only for files that fit
@@ -3732,12 +3746,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ledger_.set_budget(0);
   };
   auto draft_with = [&](const std::string& drafter, interfaces::DraftWeightsMode dw,
-                        const std::vector<LoadAdjustment>& adjustments) {
+                        const std::vector<LoadAdjustment>& adjustments, std::string* why_out = nullptr) {
     interfaces::ModelOptions with = mo;
     with.drafter = drafter;
     std::string why;
-    auto next = interfaces::open_model(file_, with, &why);
-    if (!next) return false;
+    auto next = open_model_desc(file_, with, &why);
+    if (!next) {
+      if (why_out) *why_out = std::move(why);
+      return false;
+    }
     model_ = std::move(next);
     opt_.drafter = drafter;
     cur_dw = dw;
@@ -5176,28 +5193,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     std::erase_if(kept, [](const LoadAdjustment& a) {
                       return a.kind == "draft_weights" || a.kind == "lookup";
                     });
-                    if (draft_with("none", req_dw, kept)) {
-                      opt_.lookup = req_lookup;
-                      lookup_max_width_ = req_lookup_max_width;
-                      drafter_named = false;
-                      settled = true;
-                      upsert_adj("drafter", prev, "none",
-                                 "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
-                                     ")");
-                      on_drafter_changed();
-                      restart_fit();
-                      restarted_from_drafter = true;
+                    std::string why;
+                    if (!draft_with("none", req_dw, kept, &why)) {
+                      *err = why.empty() ? "failed to open plain model descriptor while disabling slow drafter" : why;
+                      return false;
                     }
-                  }
-                } else {
-                  const std::string prev = drafter_;
-                  log::info("flyx: disabling drafter %s while offloading weights (%s)", prev.c_str(), rate_buf);
-                  tear_down();
-                  std::vector<LoadAdjustment> kept = load_adjustments_;
-                  std::erase_if(kept, [](const LoadAdjustment& a) {
-                    return a.kind == "draft_weights" || a.kind == "lookup";
-                  });
-                  if (draft_with("none", req_dw, kept)) {
                     opt_.lookup = req_lookup;
                     lookup_max_width_ = req_lookup_max_width;
                     drafter_named = false;
@@ -5209,6 +5209,29 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     restart_fit();
                     restarted_from_drafter = true;
                   }
+                } else {
+                  const std::string prev = drafter_;
+                  log::info("flyx: disabling drafter %s while offloading weights (%s)", prev.c_str(), rate_buf);
+                  tear_down();
+                  std::vector<LoadAdjustment> kept = load_adjustments_;
+                  std::erase_if(kept, [](const LoadAdjustment& a) {
+                    return a.kind == "draft_weights" || a.kind == "lookup";
+                  });
+                  std::string why;
+                  if (!draft_with("none", req_dw, kept, &why)) {
+                    *err = why.empty() ? "failed to open plain model descriptor while disabling slow drafter" : why;
+                    return false;
+                  }
+                  opt_.lookup = req_lookup;
+                  lookup_max_width_ = req_lookup_max_width;
+                  drafter_named = false;
+                  settled = true;
+                  upsert_adj("drafter", prev, "none",
+                             "Speculative drafter (" + prev + ") disabled while offloading weights (" + rate_buf +
+                                 ")");
+                  on_drafter_changed();
+                  restart_fit();
+                  restarted_from_drafter = true;
                 }
               } else if (!user_named_drafter && ev.dropped_any) {
                 // Keep only rounds not proven slower than plain decoding at the current split; free dropped plans
@@ -6248,6 +6271,13 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
     pass_compute_stale_streak_ = 0;
     pass_compute_stale_dir_ = 0;
   }
+}
+
+OpenModelFn set_open_model_for_test(OpenModelFn fn) {
+  std::lock_guard<std::mutex> lock(g_open_model_mu);
+  OpenModelFn prev = std::move(g_open_model_override);
+  g_open_model_override = std::move(fn);
+  return prev;
 }
 
 }  // namespace flyx

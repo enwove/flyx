@@ -655,7 +655,14 @@ int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   return rc;
 }
 
+int g_null_model_size_calls = 0;
+
 int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  if (!m) {
+    ++g_null_model_size_calls;
+    g_err = "null backend model handle passed to seq_size";
+    return -1;
+  }
   if (g_refusal == Refusal::size && (g_size_max_rows > 0 ? g_prefill_rows > g_size_max_rows : g_open_calls == 1)) {
     g_err = "round graph scratch allocation refused";
     return FLYX_ERR_OOM;
@@ -6172,6 +6179,90 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
             "in-place set_expert_residency refreshes Engine::round_ms() to post-move residency (moves=" +
                 std::to_string(g_residency_calls) + ", opens=" + std::to_string(g_open_calls) +
                 ", max_draft_ms=" + std::to_string(max_draft_ms) + "): " + err);
+    }
+  }
+  // 10) B1: Failed plain-model descriptor open during slow-drafter fallback after tear_down() must return false with
+  //     the descriptor error rather than exiting the loop with ok == true and passing bm_ == nullptr to seq_size().
+  {
+    auto setup_slow_drafter = [&] {
+      reset_hooks();
+      g_null_model_size_calls = 0;
+      g_total_vram = 16ull << 30;
+      g_expert_caps = true;
+      g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 2ull << 30;
+      g_expert_bytes = 128ull << 20;
+      g_dflash_bytes = 384ull << 20;
+      g_dflash_savings = 0;
+      g_mtp_bytes = 256ull << 20;
+      g_session_bytes = 256ull << 20;
+      g_ws_per_row = 128ull << 10;
+      g_est_runtime = true;
+      g_mapped_read_bytes_per_ms = 1e12;
+      g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                    g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 25000; };
+    };
+    {  // Settled single recommended drafter fallback to "none" fails descriptor open.
+      setup_slow_drafter();
+      int none_fails = 0;
+      ScopedOpenModelForTest hook(
+          [&](const ModelFile& f, const interfaces::ModelOptions& mo, std::string* e) -> std::unique_ptr<interfaces::Model> {
+            if (g_open_calls >= 1 && mo.drafter == "none") {
+              ++none_fails;
+              if (e) *e = "injected plain fallback failure";
+              return nullptr;
+            }
+            return interfaces::open_model(f, mo, e);
+          });
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      check(!loaded && none_fails >= 1 && g_null_model_size_calls == 0 &&
+                err.find("injected plain fallback failure") != std::string::npos,
+            "settled slow-drafter fallback descriptor failure returns error without calling seq_size(nullptr) "
+            "(loaded=" +
+                std::to_string(loaded) + ", none_fails=" + std::to_string(none_fails) +
+                ", null_size=" + std::to_string(g_null_model_size_calls) + "): " + err);
+    }
+    {  // Unsettled recommended list [dflash2, mtp]: advance() fails to open mtp and fallback "none" fails too.
+      const std::string packed_two_fail =
+          (std::filesystem::temp_directory_path() /
+           ("elastic_load_b1_two-" + std::to_string(os::process_id()) + ".flyx"))
+              .string();
+      {
+        ModelFile mf;
+        std::string werr;
+        check(mf.open(tiny_base, &werr) && mf.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                  modelfile::write_packed(mf, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_two_fail,
+                                          &werr),
+              "b1 write recommended list: " + werr);
+      }
+      setup_slow_drafter();
+      int injected = 0;
+      ScopedOpenModelForTest hook(
+          [&](const ModelFile& f, const interfaces::ModelOptions& mo, std::string* e) -> std::unique_ptr<interfaces::Model> {
+            if (g_open_calls >= 1 && (mo.drafter == "mtp" || mo.drafter == "none")) {
+              ++injected;
+              if (e) *e = "injected alt fallback failure";
+              return nullptr;
+            }
+            return interfaces::open_model(f, mo, e);
+          });
+      EngineOptions eo = base_opts();
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(packed_two_fail, eo, &err);
+      check(!loaded && injected >= 2 && g_null_model_size_calls == 0 &&
+                err.find("injected alt fallback failure") != std::string::npos,
+            "unsettled slow-drafter fallback descriptor failure returns error without calling seq_size(nullptr) "
+            "(loaded=" +
+                std::to_string(loaded) + ", injected=" + std::to_string(injected) +
+                ", null_size=" + std::to_string(g_null_model_size_calls) + "): " + err);
+      std::error_code ec;
+      std::filesystem::remove(packed_two_fail, ec);
     }
   }
   {

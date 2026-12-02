@@ -763,4 +763,16 @@ class Engine {
 // Looked up before dynamic libraries unless --backend-dir / FLYX_BACKEND_DIR is explicitly set.
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
 
+// Test hook overriding interfaces::open_model during Engine::load() for descriptor fault injection.
+using OpenModelFn = std::function<std::unique_ptr<interfaces::Model>(
+    const ModelFile&, const interfaces::ModelOptions&, std::string*)>;
+OpenModelFn set_open_model_for_test(OpenModelFn fn);
+struct ScopedOpenModelForTest {
+  OpenModelFn prev;
+  explicit ScopedOpenModelForTest(OpenModelFn fn) : prev(set_open_model_for_test(std::move(fn))) {}
+  ~ScopedOpenModelForTest() { set_open_model_for_test(std::move(prev)); }
+  ScopedOpenModelForTest(const ScopedOpenModelForTest&) = delete;
+  ScopedOpenModelForTest& operator=(const ScopedOpenModelForTest&) = delete;
+};
+
 }  // namespace flyx
