@@ -598,6 +598,62 @@ void test_hc() {
           verify_moe_staging(d_mix, got_ma, got_md, got_ms_bytes, mins, "hc_up_mix");
         }
 
+        // Q8_0 hc_up_mix_q8: mins = false and mins = true, Gate 1 + Gate 2 unfused blocks_stage + gemm_blocks_staged + hc_rows.
+        auto* d_up_pay = dev<uint8_t>(size_t(wide) * rank);
+        auto* d_up_sc = dev<uint16_t>(size_t(wide) * (rank / 32));
+        quantize_q8_0(d_upw, wide, rank, d_up_pay, d_up_sc, 0);
+        const BlockMat up_q8{d_up_pay, d_up_sc, FLYX_DT_GGML_Q8_0, wide, true};
+        auto* d_mix_q8 = dev<float>(size_t(r_rows) * hidden);
+        for (bool mins : {false, true}) {
+          poison_moe_q8(msc, 0x5a, stage_elems);
+          hc_up_mix_q8(d_sact, up_q8, d_srms, d_mix_q8, r_rows, streams, hidden, rank, L, true, true, &msc, mins);
+          const Q8Rows got_q8_staged = read_q8(sc, r_rows, hidden);
+          std::vector<int8_t> got_ma(stage_elems);
+          std::vector<float> got_md(stage_elems / 32);
+          std::vector<uint8_t> got_ms_bytes((stage_elems / 16) * 4);
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(got_ma.data(), msc.q8_a, got_ma.size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(got_md.data(), msc.q8_d, got_md.size() * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(got_ms_bytes.data(), msc.q8_s, got_ms_bytes.size(), cudaMemcpyDeviceToHost));
+          if (!mins) {
+            const Vec got_q8_out = down(d_mix_q8, size_t(r_rows) * hidden);
+            if (check_f64_up) {
+              std::vector<int8_t> h_pay(size_t(wide) * rank);
+              std::vector<uint16_t> h_sc(size_t(wide) * (rank / 32));
+              CK(cudaMemcpy(h_pay.data(), d_up_pay, h_pay.size(), cudaMemcpyDeviceToHost));
+              CK(cudaMemcpy(h_sc.data(), d_up_sc, h_sc.size() * 2, cudaMemcpyDeviceToHost));
+              Vec act_q8(size_t(r_rows) * rank, 0.0);
+              for (int r = 0; r < r_rows; ++r) {
+                std::vector<int8_t> aq(rank);
+                std::vector<float> ad(rank / 32);
+                ops::round_q8(&s_act[size_t(r) * rank], rank, aq.data(), ad.data());
+                for (int k = 0; k < rank; ++k) act_q8[size_t(r) * rank + k] = double(aq[k]) * double(ad[k / 32]);
+              }
+              Vec mix_q8_ref(size_t(r_rows) * hidden, 0.0);
+              for (int r = 0; r < r_rows; ++r)
+                for (int c = 0; c < streams; ++c)
+                  for (int i = 0; i < hidden; ++i) {
+                    double dot = 0.0;
+                    const int row = c * hidden + i;
+                    for (int k = 0; k < rank; ++k) {
+                      const double w = double(h_pay[size_t(row) * rank + k]) *
+                                       ops::ggml::half(h_sc[size_t(row) * (rank / 32) + k / 32]);
+                      dot += w * act_q8[size_t(r) * rank + k];
+                    }
+                    mix_q8_ref[size_t(r) * hidden + i] += srms_ref[size_t(r) * wide + row] * ops::sigmoid(dot) / streams;
+                  }
+              expect(tag + " hc_up_mix_q8 vs float64", got_q8_out, mix_q8_ref, 1e-5);
+            }
+            blocks_stage(d_sact, rank, rank, r_rows, L, true);
+            gemm_blocks_staged(up_q8, rank, d_alpha_u, wide, r_rows, false, L);
+            hc_rows(FLYX_HC_MIX, d_mix_u, nullptr, d_srms, nullptr, d_alpha_u, r_rows, streams, hidden, 0);
+            expect(tag + " hc_up_mix_q8 vs unfused", got_q8_out, down(d_mix_u, size_t(r_rows) * hidden), 1e-5);
+            blocks_stage(d_mix_q8, hidden, hidden, r_rows, L, true);
+            check_flag(got_q8_staged == read_q8(sc, r_rows, hidden), tag + " hc_up_mix_q8 q8 == blocks_stage");
+          }
+          verify_moe_staging(d_mix_q8, got_ma, got_md, got_ms_bytes, mins, "hc_up_mix_q8");
+        }
+
         CK(cudaFree(d_sact));
         CK(cudaFree(d_upw));
         CK(cudaFree(d_mix));
@@ -606,6 +662,9 @@ void test_hc() {
         CK(cudaFree(msc.q8_a));
         CK(cudaFree(msc.q8_d));
         CK(cudaFree(msc.q8_s));
+        CK(cudaFree(d_up_pay));
+        CK(cudaFree(d_up_sc));
+        CK(cudaFree(d_mix_q8));
       }
 
       CK(cudaFree(d_rmsw));
@@ -630,7 +689,7 @@ void test_hc() {
     run_hc_shape(3, 4, 2048, 512, true, "hc qwen4(R=3,H=2048)");
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
 
-    // Precondition checks: non-multiple-of-32 hidden rejected cleanly before kernel launch.
+    // Precondition checks: non-multiple-of-32 hidden or rank rejected cleanly before kernel launch.
     {
       auto expect_throws = [&](auto fn, const std::string& label) {
         bool threw = false;
@@ -643,12 +702,17 @@ void test_hc() {
       };
       MoeScratch dummy_msc{};
       dummy_msc.q8_a = reinterpret_cast<int8_t*>(1);
+      BlockMat dummy_bm{};
       expect_throws([&] { hc_scatter_rmsnorm(nullptr, nullptr, nullptr, nullptr, nullptr, 0.f, 1e-6f, nullptr, 1, 4, 48, TL, true, true); },
                     "hc_scatter_rmsnorm rejects hidden%32!=0 for q8");
       expect_throws([&] { hc_up_mix(nullptr, nullptr, nullptr, nullptr, 1, 4, 48, 32, TL, true, true, nullptr, false); },
                     "hc_up_mix rejects hidden%32!=0 for stage_q8");
       expect_throws([&] { hc_up_mix(nullptr, nullptr, nullptr, nullptr, 1, 4, 48, 32, TL, false, false, &dummy_msc, false); },
                     "hc_up_mix rejects hidden%32!=0 for moe_q8");
+      expect_throws([&] { hc_up_mix_q8(nullptr, dummy_bm, nullptr, nullptr, 1, 4, 32, 48, TL, false, false, nullptr, false); },
+                    "hc_up_mix_q8 rejects rank%32!=0");
+      expect_throws([&] { hc_up_mix_q8(nullptr, dummy_bm, nullptr, nullptr, 1, 4, 48, 32, TL, true, true, nullptr, false); },
+                    "hc_up_mix_q8 rejects hidden%32!=0 for stage_q8");
     }
 
     // shared_expert_add with separate base and dst == input (MoE body_only zero-copy path).

@@ -1263,6 +1263,11 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
 void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* x, int rows, int streams, int hidden,
                int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+// Q8_0 variant of hc_up_mix (up_q8.dtype == FLYX_DT_GGML_Q8_0, rank % 32 == 0): quantizes act rows to Q8_0 in shared
+// memory and evaluates up-projection via dp4a before sigmoid stream mixing and optional next-layer input staging.
+void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
+                  int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
+                  const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr);
 

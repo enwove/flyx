@@ -718,8 +718,12 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     const bool stacked_di = lin_present(hc_attn.down_inject);
     const Lin& down_w = stacked_di ? hc_attn.down_inject : hc_attn.down;
     const int down_n = stacked_di ? (hc_attn.rank + C) : hc_attn.rank;
+    const bool up_bf16 = !hc_attn.up.packed() && !hc_attn.up.q && hc_attn.up.w;
+    const bool up_q8 = hc_attn.up.packed() && hc_attn.up.blk.size() == 1 &&
+                       hc_attn.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc_attn.up.blk[0].q8 && hc_attn.rank > 0 &&
+                       hc_attn.rank % 32 == 0;
     const bool use_up_mix = fused && (R <= FLYX_MAX_ROWS || L.round_rows) && rv.b.mx != rv.b.act &&
-                            !hc_attn.up.packed() && !hc_attn.up.q && hc_attn.up.w && hc_attn.rank <= 1024;
+                            (up_bf16 || up_q8) && hc_attn.rank <= 1024;
     if (fused) {
       hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H, st);
     } else {
@@ -736,7 +740,12 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     }
     if (use_up_mix) {
       const bool stage_in = can_stage_lin(a.w_in, H, R, L);
-      hc_up_mix(rv.b.act, hc_attn.up.w, rv.b.hc_wide, rv.b.mx, R, C, H, hc_attn.rank, L, stage_in, a.w_in.q8_inputs());
+      if (up_bf16)
+        hc_up_mix(rv.b.act, hc_attn.up.w, rv.b.hc_wide, rv.b.mx, R, C, H, hc_attn.rank, L, stage_in,
+                  a.w_in.q8_inputs());
+      else
+        hc_up_mix_q8(rv.b.act, hc_attn.up.blk[0], rv.b.hc_wide, rv.b.mx, R, C, H, hc_attn.rank, L, stage_in,
+                     a.w_in.q8_inputs());
       if (stage_in) gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
       else gemm(rv.b.mx, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
     } else {
@@ -2112,8 +2121,10 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
           gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
       }
     }
-    const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && !hc.up.packed() && !hc.up.q && hc.up.w &&
-                            hc.rank <= 1024;
+    const bool up_bf16 = !hc.up.packed() && !hc.up.q && hc.up.w;
+    const bool up_q8 = hc.up.packed() && hc.up.blk.size() == 1 && hc.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
+                       hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0;
+    const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && (up_bf16 || up_q8) && hc.rank <= 1024;
     if (use_up_mix) {
       bool stage_lin = false, stage_q8 = false;
       const MoeScratch* stage_moe_sc = nullptr;
@@ -2148,7 +2159,12 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
           }
         }
       }
-      hc_up_mix(b.act, hc.up.w, b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin, stage_q8, stage_moe_sc, stage_moe_mins);
+      if (up_bf16)
+        hc_up_mix(b.act, hc.up.w, b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin, stage_q8, stage_moe_sc,
+                  stage_moe_mins);
+      else
+        hc_up_mix_q8(b.act, hc.up.blk[0], b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin, stage_q8, stage_moe_sc,
+                     stage_moe_mins);
       if (ps.res) {
         ps.res->x_staged = stage_lin;
         ps.res->x_staged_q8 = stage_q8;
