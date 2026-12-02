@@ -110,7 +110,10 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   `<V>hG` directories, "headless" rows);
 - the machine: half its RAM for flyx's K/V (`--kv-ram`), the other half for other programs;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
-  is on the GPU, and whether flyx kept the drafter with 4-bit layers or dropped it to fit.
+  is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
+  the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
+  where the card cannot hold the context (`--gpu-layers`, #70), most tiers that load get the model's own context
+  where there is RAM for it: what a larger tier costs on a small card is then speed more than context.
 
 **Run it on a real card of each size**: a copy of the configuration with `VRAM_SIZES` that one size and its tiers
 those near the card's memory, on a machine whose free RAM is at least half the largest RAM size, then the `fit/`
@@ -123,6 +126,9 @@ tier costs is context, and which matters is the user's to choose:
 
 - **quality:** the lowest KL of the tiers that get `MIN_CTX` tokens (32,768, below which flyx itself warns);
 - **long context:** the lowest KL of the tiers that get the model's own context (one row when it is the same tier);
+- both at `MIN_TOK_S` (100 tok/s) or faster on that card: a tier that streams so many layers that it decodes slower
+  is not offered. It is a floor, not a share of the fastest tier's speed, which would leave out a larger tier for
+  being larger (Qwen3.8-27B on a headless 16 GB card, 2026-11-30: UD-IQ4_XS 169 tok/s, UD-IQ3_S 227).
 - **no drafter:** a tier of lower KL than the long-context one that gets the model's own context only decoding plainly
   (`--drafter none`), where its drafters cost context: the user trades speed (about a third of the drafters' on
   Qwen3.8-27B) for quality at full context.
@@ -153,10 +159,13 @@ offers one, and its long-context tier the first model's that gets that model's o
 the first is the order given and `MAX_KL` (set it in the larger model's configuration where its smallest tiers are too
 far from it).
 
-The speeds are the timing GPU's unless the card's own were measured: run `speed` on the real card too (`REPS=1` is
-enough: the drafters' order is the timing GPU's), and copy its `speed/` into the timing machine's `$OUT` as
-`speed.<V>G/` (its tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its `mismatches.txt`
-and `speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
+The speeds are the timing GPU's unless the card's own were measured. Measure them: a tier flyx streams layers of
+decodes slower on that card whatever the prompt, and `MIN_TOK_S` reads the card's speed. Run `speed` on the real card
+with `CARD=<V>` (and again with `CARD=<V>h` for its headless rows; `REPS=1` is enough), which loads every
+configuration as `fit` loads that card (`--ctx max`, the card's memory less `VRAM_OTHERS` or nothing, half of
+`RANK_RAM` for K/V), and copy its `speed/` into the timing machine's `$OUT` as `speed.<V>G/` or `speed.<V>hG/` (its
+tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its `mismatches.txt` and
+`speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
 names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
 smaller card has less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds
 is a fixed number, `VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and

@@ -13,16 +13,18 @@ SMALLER=Enwove/Qwen3.5-9B-flyx
 #
 # TIERS: one line per quantization tier, "name repo file". The file is fetched into $MODELS/<repo>/<file>. Every
 # tier is timed with every configuration in DRAFTERS and compared with the reference for KL. unsloth's tiers from 2 to
-# 6 bits, the 2026-11-30 run's: GSQ-RCO's IQ3 tiers (IQ3_XXS: KL 0.095 against unsloth's 0.061) and cdiamond's NVFP4
-# were measured on 2026-11-29 and left out.
+# 4 bits for 12 and 16 GB cards (IQ2_XXS and IQ2_XS for a 12 GB card with a desktop), and akopytko's NVFP4 (with its
+# MTP layer, Apache-2.0) for 24 GB and up: the 2026-11-30 run's Q4_K_M, Q5_K_M and Q6_K were for 20 and 24 GB cards,
+# which NVFP4 replaces. GSQ-RCO's IQ3 tiers (IQ3_XXS: KL 0.095 against unsloth's 0.061) and cdiamond's NVFP4 were
+# measured on 2026-11-29 and left out.
 TIERS=(
+  "IQ2_XXS        unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ2_XXS.gguf"
+  "IQ2_XS         unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ2_XS.gguf"
   "IQ2_S          unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ2_S.gguf"
   "IQ3_XXS        unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ3_XXS.gguf"
   "IQ3_S          unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ3_S.gguf"
   "IQ4_XS         unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ4_XS.gguf"
-  "Q4_K_M         unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-Q4_K_M.gguf"
-  "Q5_K_M         unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-Q5_K_M.gguf"
-  "Q6_K           unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-Q6_K.gguf"
+  "NVFP4          akopytko/Qwen3.8-27B-NVFP4-GGUF             Qwen3.8-27B-NVFP4-MTP-N4_0.gguf"
 )
 
 # The KL reference: the unquantized weights (a split GGUF: every part listed, the first one loaded).
@@ -48,9 +50,11 @@ drafter_flags() {
   esac
 }
 
-# The cards and machines fit loads every tier for: run_tiers.sh's defaults (VRAM_SIZES 8 12 16 20 24 32 GB,
-# RAM_SIZES 16 32 48 64 GiB ranked at RANK_RAM 32, MIN_CTX 32768, VRAM_OTHERS 2.5 GiB held by Windows and other
-# programs, no MAX_KL); set them here to change them.
+# The cards fit loads every tier for: 12 GB and up (an 8 GB card is Qwen3.5-9B's, SMALLER), no 20 GB card (none is
+# common: the 2026-11-30 run's was a workstation card). The rest are run_tiers.sh's defaults (RAM_SIZES 16 32 48 64
+# GiB ranked at RANK_RAM 32, MIN_CTX 32768, MIN_TOK_S 100, VRAM_OTHERS 2.5 GiB held by Windows and other programs, no
+# MAX_KL); set them here to change them.
+VRAM_SIZES=(12 16 24 32)
 
 # Load checks, not timed: "name repo file", one short greedy prompt each, the output kept for reading (PrismML's
 # Bonsai stores its weights in a Hadamard-rotated basis: read the text, not only the exit status).

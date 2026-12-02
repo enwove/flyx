@@ -5,7 +5,8 @@
 # against the unquantized model. What to measure (tiers, drafters, reference) is a config file: models/*.sh.
 #
 #   run_tiers.sh fetch  CONFIG [tiers|ref|drafters|oneoff]...  download into $MODELS and the Hugging Face cache
-#   run_tiers.sh speed  CONFIG    every tier x drafter on the four drafter workloads, $REPS reps (the timing GPU)
+#   run_tiers.sh speed  CONFIG    every tier x drafter on the four drafter workloads, $REPS reps (the timing GPU;
+#                                 CARD=<V> or <V>h on a real card: each loaded as fit loads that card)
 #   run_tiers.sh oneoff CONFIG    one short greedy prompt per ONEOFF file, output kept for reading
 #   run_tiers.sh kl     CONFIG    KL / top-1 / ppl of every tier against the reference (a GPU that holds it)
 #   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (this GPU,
@@ -39,12 +40,16 @@
 # VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is this GPU with --vram-reserve
 # holding back the rest; a machine of R GiB of RAM gives flyx half of it for K/V (--kv-ram R/2, the other half for
 # other programs). Each load is `flyx run --ctx max` with a short prompt: the context the model gets, how much of it
-# stays on the GPU, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read from its log.
-# Speed is the speed phase's: a short prompt decodes the same whatever context is reserved. The GPU must be at least
+# stays on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it, and whether flyx dropped the
+# drafter or kept it with 4-bit layers to fit are read from its log. Speed is each card's own: flyx streams layers to
+# hold the context where the card cannot, which slows every token whatever the prompt, so run_tiers.sh speed with
+# CARD=<V> (a desktop card) or <V>h (headless) loads each configuration as fit loads that card (--ctx max, the card's
+# memory, half of RANK_RAM for K/V; README step 6), and the timing GPU's speeds (marked *) stand in for a card not
+# timed so. A tier slower than MIN_TOK_S on a card is not offered for it. The GPU must be at least
 # the largest card, the machine's free RAM at least half the largest RAM size; a larger GPU does not model the runtime
 # flyx takes on a smaller one, so the card table's loads are each card's own (README step 6). table offers two tiers
 # per card, ranked at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own
-# context.
+# context, each at MIN_TOK_S or more.
 #
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both
 # machines' $OUT into one directory (speed/, sizes.tsv, mismatches.txt, kl/) and run the table phase there.
@@ -65,6 +70,7 @@ VRAM_SIZES=(8 12 16 20 24 32)  # GB as sold: the cards to fit (the configuration
 RAM_SIZES=(16 32 48 64)        # GiB of the machine's RAM
 RANK_RAM=32                    # the RAM size (one of RAM_SIZES) the tiers offered for a card are ranked at
 MIN_CTX=32768                  # the fewest tokens of context a tier offered for a card gets
+MIN_TOK_S=100                  # the slowest decode (tok/s, the card's own) a tier offered for a card has
 VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold (a desktop: Windows', a browser)
 HEADLESS=1                     # fit also loads each card headless (nothing else holds its memory: <V>hG in fit/)
 PPL_BASIS=                     # models with the same (one tokenizer) are ranked against each other by ppl (--cards)
@@ -153,7 +159,14 @@ trap 'stop_sampler; exit 130' INT TERM
 
 speed() {
   source "$FLYX_SRC/bench/drafters_27b_common.sh"  # set_workload_args: the drafter benchmark's workloads
+  local card_flags=() total kv
+  if [ -n "${CARD:-}" ]; then  # a real card, each configuration loaded as fit loads it
+    total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+    kv=$(awk -v r="$RANK_RAM" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')
+  fi
   header | tee "$OUT/speed-header.txt"
+  [ -n "${CARD:-}" ] && echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" |
+    tee -a "$OUT/speed-header.txt"
   : > "$OUT/sizes.tsv"
   # An earlier run's results would enter this one's medians and exclusions under this run's header.
   rm -rf "$OUT/speed" "$OUT/failures.txt" "$OUT/mismatches.txt"
@@ -168,13 +181,21 @@ speed() {
     cat "$tier_path" > /dev/null  # into the page cache: every timed load reads it from memory
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
+      if [ -n "${CARD:-}" ]; then
+        local others=$VRAM_OTHERS res
+        case $CARD in *h) others=0 ;; esac
+        res=$(reserve "$total" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" \
+          "$(card_mib "${CARD%h}")" "$others")
+        [ -n "$res" ] || { echo "speed: this GPU has less free memory than a ${CARD}G card" >&2; return 1; }
+        card_flags=(--ctx max --vram-reserve "$res" --kv-ram "$kv")
+      fi
       nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$dir/$d.vram" &
       sampler=$!
       for rep in $(seq 1 "$REPS"); do
         for wl in code cache list reason; do
           set_workload_args "$wl"
           # shellcheck disable=SC2086  # flags are words
-          run "$dir" "$d" "$wl" "$rep" $flags ||
+          run "$dir" "$d" "$wl" "$rep" $flags "${card_flags[@]}" ||
             echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$OUT/failures.txt"
         done
       done
@@ -437,8 +458,7 @@ fit() {
             : > "$run_dir/$tier.$d.ok"
             echo "$tier $d ${v}G ${r}G: $(grep -o 'context [0-9]* tokens' "$run_dir/$tier.$d.err" | tail -1)"
           else
-            echo "$tier $d ${v}G ${r}G: did not load" >&2
-            break  # more RAM does not help: weights and a session's fixed state stay on the GPU
+            echo "$tier $d ${v}G ${r}G: did not load" >&2  # more RAM may: flyx streams layers from it
           fi
         done
       done
@@ -456,7 +476,8 @@ case $PHASE in
     if [ -d "$OUT/fit" ]; then
       echo
       python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
-        --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} --choosers "$(choosers)" \
+        --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} \
+        ${MIN_TOK_S:+--min-tok-s "$MIN_TOK_S"} --choosers "$(choosers)" \
         --model "$MODEL" --json "$OUT/cards.json" \
         --ppl-basis "${PPL_BASIS:+$PPL_BASIS:$(cat "${KL_TEXTS[@]}" | sha256sum | cut -c1-12):$KL_TOKENS}" \
         "${TIERS[@]%% *}" -- "${DRAFTERS[@]}"

@@ -6,8 +6,9 @@ and not a crash, --recommended's JSON for a list of measured drafters (refused f
 comparison of packed files loaded on a real card with fit's loads; --fit's
 two tiers per card: the lowest KL above --min-ctx and the lowest KL that gets the model's own context (one row when
 they are one tier), a tier's drafter the longest context then the fastest, a drafter flyx kept in 4 bits a candidate
-and one it dropped, plain decoding, a chooser or a tier above --max-kl none, a card larger than the GPU not
-measured.
+and one it dropped, plain decoding, a chooser, a tier above --max-kl or one slower than --min-tok-s on the card (its
+own speed, a headless card's speed.<V>hG) none, the layers flyx kept on the GPU where it streamed the rest, a card
+larger than the GPU not measured.
 
     python tests/bench/tiers/tiers_table_test.py
 """
@@ -120,7 +121,7 @@ with tempfile.TemporaryDirectory() as out:
 
 
 
-def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, nvfp4=False, dropped=False):
+def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, nvfp4=False, dropped=False, layers=None):
     d = os.path.join(out, "fit", f"{card}G.{ram}G")
     log = (f"flyx: --ctx max: context {ctx} tokens, the model's own\n" if ctx == 262144 else
            f"flyx: --ctx max: context {ctx} tokens, the longest the GPU and host memory hold "
@@ -132,6 +133,8 @@ def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, nvfp4=False, dropped=
         log += "flyx: adjusted load for available VRAM:\n"
         log += ("flyx:   - Speculative drafter (df) skipped due to tight VRAM; running plain decoding\n" if dropped
                 else "flyx:   - DFlash2 drafter weights quantized to NVFP4 (4-bit) to save VRAM\n")
+    if layers is not None:
+        log += f"flyx:   - {layers} target layers resident on GPU, remaining linear weights streamed from RAM\n"
     write(os.path.join(d, f"{tier}.{drafter}.err"), log + report(1.0))
     write(os.path.join(d, f"{tier}.{drafter}.ok"), "")
 
@@ -167,7 +170,7 @@ with tempfile.TemporaryDirectory() as out:
     # 20 GB: A gets 256K only decoding plainly (MTP 100K), B (higher KL) with MTP: a no-drafter row for A
     fit_load(out, 20, 32, "A", "plain", own, 2048)
     fit_load(out, 20, 32, "A", "mtp", 102400, 2048)
-    fit_load(out, 20, 32, "B", "mtp", own, 2048)
+    fit_load(out, 20, 32, "B", "mtp", own, 2048, layers=40)
     # 12 GB headless: B's MTP gets all of it
     fit_load(out, "12h", 32, "B", "mtp", own, 2048)
     # the 12 GB card's own speeds (run_tiers.sh speed on it): B's MTP 150 tok/s there
@@ -231,6 +234,28 @@ with tempfile.TemporaryDirectory() as out:
     code, rows, _ = picks("--min-ctx", "200000")
     check([r[1:4] for r in rows.get(16, [])] == [["both", "B", "df"]], "fit: --min-ctx raises the floor",
           rows.get(16))
+    code, rows, text = picks()
+    check(rows.get(20, [[""] * 9] * 2)[1][5] == "256K (2K on the GPU, 40 layers)"
+          and "| 20 | B | mtp | no | 256K (2K, 40 layers) |" in text,
+          "fit: the layers flyx kept on the GPU where it streamed the rest from RAM", (rows.get(20), text))
+    # --min-tok-s: the 12 GB card's own 150 tok/s is under 200, its headless twin its own 90 (speed.12hG, not the
+    # desktop card's speed.12G)
+    for w in WORKLOADS:
+        write(os.path.join(out, "speed.12hG", "B", f"mtp.{w}.1.err"), report(90.0))
+    write(os.path.join(out, "speed.12hG", "speed-header.txt"),
+          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n")
+    code, rows, text = picks()
+    check(rows.get("12 headless", [[""] * 9])[0][6] == "90.0", "fit: a headless card's own speeds (speed.<V>hG)",
+          rows.get("12 headless"))
+    code, rows, text = picks("--min-tok-s", "200")
+    check(code == 0 and "nothing gets 32K at 200 tok/s" in rows.get(12, [[""] * 9])[0][7]
+          and "nothing gets 32K at 200 tok/s" in rows.get("12 headless", [[""] * 9])[0][7]
+          and [r[1:4] for r in rows.get(24, [])] == [["both", "A", "df"]] and "| 12 | B | mtp (slow) |" in text,
+          "fit: --min-tok-s leaves out what decodes slower on the card (its own speed), marked slow",
+          (rows.get(12), rows.get("12 headless"), text))
+    code, rows, _ = picks("--min-tok-s", "342")
+    check([r[1:4] for r in rows.get(24, [])] == [["both", "B", "df"]],
+          "fit: --min-tok-s on the timing GPU's speeds where the card has none (A's 340 under 342)", rows.get(24))
 
     # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit
     picks()
