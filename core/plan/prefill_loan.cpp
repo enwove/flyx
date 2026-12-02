@@ -12,24 +12,114 @@ namespace {
 
 double link_rate_of(const LinkModel& link) { return link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs; }
 
-double prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, double link_rate) {
+double lower_median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v.empty() ? 0.0 : v[(v.size() - 1) / 2];
+}
+
+// The passes of [req.from, req.to) in `chunk` rows at split `p`, each priced by `pass(rows, extra_ms)` (extra_ms: its
+// K/V reads in host memory at the link's rate).  nullopt where a pass is not priced.
+template <class Pass>
+std::optional<double> prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, double link_rate,
+                                      Pass pass) {
   const int c = std::max(1, chunk);
-  double ms = prefill_link_bytes(req.shape, c, p, req.from, req.to) / link_rate;
-  if (req.streamed_bytes > 0) {
-    const int passes = (req.to - req.from + c - 1) / c;
-    ms += double(passes) * req.streamed_bytes / link_rate;
-  }
-  if (req.pass_compute && !req.pass_compute->empty()) {
-    for (int at = req.from; at < req.to;) {
-      const int end = std::min(req.to, at + c);
-      ms += req.pass_compute->at(end - at);
-      at = end;
-    }
+  double ms = 0;
+  for (int at = req.from; at < req.to;) {
+    const int end = std::min(req.to, at + c);
+    const double kv = prefill_link_bytes(req.shape, c, p, at, end) - round_cold_bytes(req.shape, end - at, p.experts);
+    const std::optional<double> t = pass(end - at, std::max(0.0, kv) / link_rate);
+    if (!t) return std::nullopt;
+    ms += *t;
+    at = end;
   }
   return ms;
 }
 
 }  // namespace
+
+void PassTimes::add(const PassSample& s, bool at_load) {
+  if (s.rows <= 0 || !(s.ms > 0)) return;
+  if (at_load) {
+    load[s.rows].push_back(s);
+    return;
+  }
+  auto& q = recent[s.rows];
+  q.push_back(s);
+  while (q.size() > kRecentPasses) q.pop_front();
+}
+
+std::vector<int> PassTimes::widths() const {
+  std::vector<int> w;
+  for (const auto& [rows, v] : load)
+    if (!v.empty()) w.push_back(rows);
+  for (const auto& [rows, q] : recent)
+    if (!q.empty()) w.push_back(rows);
+  std::sort(w.begin(), w.end());
+  w.erase(std::unique(w.begin(), w.end()), w.end());
+  return w;
+}
+
+std::vector<PassSample> PassTimes::at(int rows) const {
+  std::vector<PassSample> v;
+  if (const auto it = load.find(rows); it != load.end()) v.insert(v.end(), it->second.begin(), it->second.end());
+  if (const auto it = recent.find(rows); it != recent.end()) v.insert(v.end(), it->second.begin(), it->second.end());
+  return v;
+}
+
+double PassPrice::lower_at(int width, int experts, double extra_ms) const {
+  const double link = link_(width, experts) + extra_ms;
+  std::vector<double> v;
+  for (const PassSample& s : times_.at(width))
+    v.push_back(std::max(link, s.ms - std::max(0.0, link_(width, s.experts) - link_(width, experts))));
+  return v.empty() ? link : lower_median(std::move(v));
+}
+
+double PassPrice::upper_at(int width, int experts, double extra_ms) const {
+  const double link = link_(width, experts) + extra_ms;
+  std::vector<double> v;
+  for (const PassSample& s : times_.at(width)) v.push_back(s.ms + std::max(0.0, link - link_(width, s.experts)));
+  return v.empty() ? link : lower_median(std::move(v));
+}
+
+double PassPrice::lower(int rows, int experts, double extra_ms) const {
+  const double link = link_(rows, experts) + extra_ms;
+  const auto above = std::upper_bound(widths_.begin(), widths_.end(), rows);
+  if (above == widths_.begin()) return link;
+  return std::max(link, lower_at(*std::prev(above), experts, extra_ms));
+}
+
+std::optional<double> PassPrice::upper(int rows, int experts, double extra_ms) const {
+  if (widths_.empty() || rows > widths_.back()) return std::nullopt;
+  const double link = link_(rows, experts) + extra_ms;
+  const auto hi = std::lower_bound(widths_.begin(), widths_.end(), rows);
+  const double u_hi = upper_at(*hi, experts, extra_ms);
+  if (*hi == rows || hi == widths_.begin()) return std::max(link, u_hi);
+  const int r_lo = *std::prev(hi), r_hi = *hi;
+  const double u_lo = upper_at(r_lo, experts, extra_ms);
+  const double f = double(rows - r_lo) / double(r_hi - r_lo);
+  return std::max(link, u_lo + f * (u_hi - u_lo));
+}
+
+std::optional<LendFit> lend_to_fit(int base, uint64_t need,
+                                   const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at) {
+  if (base <= 0) return std::nullopt;
+  const auto base_w = weights_at(base), zero_w = weights_at(0);
+  if (!base_w || !zero_w || base_w->first <= zero_w->first || base_w->first - zero_w->first < need) return std::nullopt;
+  // The largest count in [0, base - 1] that frees at least need.
+  LendFit fit{0, base_w->first - zero_w->first, zero_w->second > base_w->second ? zero_w->second - base_w->second : 0};
+  int lo = 0, hi = base - 1;
+  while (lo <= hi) {
+    const int mid = lo + (hi - lo) / 2;
+    const auto mw = weights_at(mid);
+    if (mw && base_w->first >= mw->first && base_w->first - mw->first >= need) {
+      fit = {mid, base_w->first - mw->first, mw->second > base_w->second ? mw->second - base_w->second : 0};
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return fit;
+}
 
 CostLine fit_cost_line(const std::vector<std::pair<double, double>>& points) {
   CostLine line;
@@ -103,17 +193,24 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     out.why = "the temporary workspace's lowering was never timed";
     return out;
   }
-
-  const double link_rate = link_rate_of(req.link);
-  out.base_ms = prefill_time_ms(req, req.base_chunk, req.base_point, link_rate);
-  if (out.base_ms <= 0.0) {
-    out.why = "base prefill moves no bytes over the link";
+  if (!req.pass_times || req.pass_times->empty()) {
+    out.why = "no prompt pass was timed";
     return out;
   }
 
-  const std::vector<int> widths = loan_widths(rem, req.base_chunk, req.align, req.max_rows);
+  const double link_rate = link_rate_of(req.link);
+  const PassPrice price(*req.pass_times, [&](int rows, int experts) {
+    return (round_cold_bytes(req.shape, rows, experts) + std::max(0.0, req.streamed_bytes)) / link_rate;
+  });
+  const int base_experts = std::max(0, req.base_point.experts);
+  out.base_ms = *prefill_time_ms(req, req.base_chunk, req.base_point, link_rate, [&](int rows, double extra) {
+    return std::optional<double>(price.lower(rows, base_experts, extra));
+  });
+
+  const std::vector<int> widths = loan_widths(rem, req.base_chunk, req.align, std::min(req.max_rows, price.widest()));
   if (widths.empty()) {
-    out.why = "no wider aligned pass width fits within the pass cap";
+    out.why = price.widest() <= req.base_chunk ? "no pass wider than the base was timed"
+                                                : "no wider aligned pass width fits within the pass cap";
     return out;
   }
 
@@ -124,7 +221,6 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return it->second;
   };
 
-  const int base_experts = std::max(0, req.base_point.experts);
   const auto& base_w = weights_at(base_experts);
   if (!base_w) {
     out.why = "cannot estimate weights at base expert residency";
@@ -149,30 +245,14 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
         saw_vram_short = true;
         continue;
       }
-      const auto& zero_w = weights_at(0);
-      if (!zero_w || base_w->first <= zero_w->first || base_w->first - zero_w->first < need_vram) {
+      const auto fit = lend_to_fit(base_experts, need_vram, weights_at);
+      if (!fit) {
         saw_vram_short = true;
         continue;
       }
-      // Binary search for the largest expert count in [0, base_experts - 1] that frees at least need_vram.
-      int lo = 0, hi = base_experts - 1, best_e = 0;
-      uint64_t best_freed = base_w->first - zero_w->first;
-      uint64_t best_host = zero_w->second > base_w->second ? zero_w->second - base_w->second : 0;
-      while (lo <= hi) {
-        const int mid = lo + (hi - lo) / 2;
-        const auto& mw = weights_at(mid);
-        if (mw && base_w->first >= mw->first && base_w->first - mw->first >= need_vram) {
-          best_e = mid;
-          best_freed = base_w->first - mw->first;
-          best_host = mw->second > base_w->second ? mw->second - base_w->second : 0;
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      loan_experts = best_e;
-      lend_bytes = best_freed;
-      host_bytes = best_host;
+      loan_experts = fit->experts;
+      lend_bytes = fit->lend_bytes;
+      host_bytes = fit->host_bytes;
       if (host_bytes > req.host_free) {
         saw_host_short = true;
         continue;
@@ -188,7 +268,11 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     c.lend_bytes = lend_bytes;
     c.host_bytes = host_bytes;
     c.ws_bytes = ws_bytes;
-    c.prefill_ms = prefill_time_ms(req, w, loan_point, link_rate);
+    const std::optional<double> wide = prefill_time_ms(req, w, loan_point, link_rate, [&](int rows, double extra) {
+      return price.upper(rows, loan_experts, extra);
+    });
+    if (!wide) continue;
+    c.prefill_ms = *wide;
     c.lend_ms = loan_lend_ms(lend_bytes, req.link);
     c.return_ms = loan_return_ms(lend_bytes, req.link);
     c.alloc_free_ms = req.workspace.ms(ws_bytes);

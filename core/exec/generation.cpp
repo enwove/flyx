@@ -304,7 +304,17 @@ FreshPasses Generation::fresh_passes() const {
   return fresh;
 }
 
+void Generation::note_timed_pass() {
+  if (!timed_rows_) return;
+  const int rows = timed_rows_;
+  timed_rows_ = 0;
+  int ready = 0;
+  while ((ready = api_->ready(s_->seq())) == 0) os::sleep_us(50);
+  if (ready > 0 && e_->generations() == 1) e_->note_pass_time(rows, os::now_ms() - timed_from_);
+}
+
 bool Generation::prefill() {
+  note_timed_pass();
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
@@ -418,11 +428,20 @@ bool Generation::prefill() {
   if (align > 1 && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), snap_pos) != 0)
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
+  // A fresh prompt's first pass, its plan's whole width, on the device alone: timed until the device finishes it
+  // (note_timed_pass, before the next pass is submitted), as the load timed its passes (Engine::time_loan_passes).
+  const bool timed = pos_ == 0 && !multimodal && end - pos_ == e_->active_prefill_chunk(*s_) && api_->ready &&
+                     e_->generations() == 1;
+  const double submitted = os::now_ms();
   if (!multimodal) {
     ++shadow_passes_;
     if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
+    if (timed) {
+      timed_rows_ = end - pos_;
+      timed_from_ = submitted;
+    }
   } else {
     if (!api_->prefill_ex) return fail("backend does not support multimodal prefill", true);
     flyx_prefill_input in{};
@@ -585,6 +604,7 @@ bool Generation::checkpoint_prompt_end() {
 }
 
 bool Generation::finish_prefill() {
+  note_timed_pass();
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);

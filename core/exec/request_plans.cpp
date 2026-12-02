@@ -17,10 +17,19 @@
 #include <limits>
 #include <cmath>
 #include <cstdio>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
+#include "core/interfaces/atomic_file.h"
+#include "core/interfaces/options.h"
+#include "core/os/env.h"
 #include "core/os/log.h"
+#include "core/os/os.h"
+#include "core/os/path.h"
 #include "core/plan/residency_fitter.h"
 #include "core/session/session.h"
 
@@ -34,6 +43,98 @@ constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
 constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
+
+// The load's pass probe's measurements (Engine::time_loan_passes), kept between loads of a configuration in the strata
+// profile cache's directory as the pass compute probe's are: a file a configuration, named by its key's hash, holding
+// the key, then a line a timed pass ("pass rows experts ms") and one a temporary plan ("ws rows bytes alloc_ms
+// free_ms").  A key that is not the file's, or a line that does not read, is none, and the probe runs.  A load that
+// reads one times no pass: requests' own passes (note_pass_time) and loans' workspaces (note_workspace) still add theirs.
+struct LoanProbeRecord {
+  struct Workspace {
+    int rows = 0;
+    uint64_t bytes = 0;
+    double alloc_ms = 0, free_ms = 0;
+  };
+  std::vector<plan::PassSample> passes;
+  std::vector<Workspace> workspaces;
+};
+constexpr size_t kMaxLoanProbeLines = 64;  // a ladder doubles from the load's pass: tens of widths at most
+constexpr size_t kMaxLoanProbeFileBytes = 64u << 10;
+constexpr int kMaxLoanProbeRows = 1 << 20;
+constexpr double kMaxLoanProbeMs = 600000.0;
+
+std::string key_field(std::string s) {
+  for (char& c : s)
+    if (c == '\r' || c == '\n' || c == '|') c = ' ';
+  return s;
+}
+
+std::string loan_probe_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/loan-passes-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+bool loan_probe_ms(double ms) { return std::isfinite(ms) && ms >= 0 && ms <= kMaxLoanProbeMs; }
+
+std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  const auto text = interfaces::read_small_file(os::to_path(loan_probe_path(dir, key)), kMaxLoanProbeFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
+  std::string line;
+  if (!std::getline(in, line)) return std::nullopt;
+  if (!line.empty() && line.back() == '\r') line.pop_back();
+  if (line != key) return std::nullopt;
+  LoanProbeRecord out;
+  size_t lines = 0;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    if (++lines > kMaxLoanProbeLines) return std::nullopt;
+    std::istringstream ls(line);
+    std::string kind, extra;
+    if (!(ls >> kind)) return std::nullopt;
+    if (kind == "pass") {
+      plan::PassSample p;
+      if (!(ls >> p.rows >> p.experts >> p.ms) || (ls >> extra)) return std::nullopt;
+      if (p.rows <= 0 || p.rows > kMaxLoanProbeRows || p.experts < 0 || !loan_probe_ms(p.ms) || !(p.ms > 0))
+        return std::nullopt;
+      out.passes.push_back(p);
+    } else if (kind == "ws") {
+      LoanProbeRecord::Workspace w;
+      if (!(ls >> w.rows >> w.bytes >> w.alloc_ms >> w.free_ms) || (ls >> extra)) return std::nullopt;
+      if (w.rows <= 0 || w.rows > kMaxLoanProbeRows || !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms))
+        return std::nullopt;
+      out.workspaces.push_back(w);
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (out.passes.empty()) return std::nullopt;
+  return out;
+}
+
+void write_loan_probe(const std::string& dir, const std::string& key, const LoanProbeRecord& r) {
+  if (dir.empty() || key.empty() || r.passes.empty() || r.passes.size() + r.workspaces.size() > kMaxLoanProbeLines)
+    return;
+  std::string body = key + "\n";
+  char buf[160];
+  for (const auto& p : r.passes) {
+    if (p.rows <= 0 || p.rows > kMaxLoanProbeRows || p.experts < 0 || !loan_probe_ms(p.ms)) return;
+    std::snprintf(buf, sizeof(buf), "pass %d %d %.17g\n", p.rows, p.experts, p.ms);
+    body += buf;
+  }
+  for (const auto& w : r.workspaces) {
+    if (w.rows <= 0 || w.rows > kMaxLoanProbeRows || !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms)) return;
+    std::snprintf(buf, sizeof(buf), "ws %d %llu %.17g %.17g\n", w.rows, static_cast<unsigned long long>(w.bytes),
+                  w.alloc_ms, w.free_ms);
+    body += buf;
+  }
+  interfaces::write_file_atomic(os::to_path(loan_probe_path(dir, key)), body);
+}
 
 // The lower median of `samples` (none: 0): one measurement far off, a move another program slowed, does not set it;
 // as many as half of the recent ones do.
@@ -630,9 +731,12 @@ bool Engine::plan_seed_link(int seed_step, std::string* err) {
       if (flyx_plan* p = nullptr; plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &p) == 0) api_->plan_free(p);
     dyn_.link.width_ms = os::now_ms() - w0;
   }
-  // The temporary plans of a prefill loan: their lowering and freeing against their workspace (WorkspaceCost); none
-  // where no loan widens the passes (dyn_.widths: begin_prefill_loan).
-  if (dyn_.widths) time_loan_workspace();
+  // A prefill loan's passes and temporary plans, timed as a loan runs them (PassTimes, WorkspaceCost); none where no
+  // loan widens the passes (dyn_.widths: begin_prefill_loan).
+  if (dyn_.widths && !time_loan_passes()) {
+    if (err) *err = "the prefill loans' pass probe did not come back to the load's split";
+    return false;
+  }
   if (opt_.verbose)
     log::info("flyx: request plans' link: copies %.1f GB/s (measured in %.0f ms), a move's pages %.1f GB/s and %.0f ms "
               "beside them out, %.1f GB/s and %.0f ms back (a step of %d experts a layer down and back in %.0f ms, up "
@@ -1101,17 +1205,23 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
 }
 
 uint64_t Engine::loan_workspace_at(int rows) const {
+  // A temporary plan's own buffers, in the order widen_prefill takes a width's workspace in: as a temporary plan of
+  // these rows took them (the load's pass probe, a loan's lowering), else on the line through the widths that were
+  // measured, else the load estimate's line, else the load's shared workspace scaled to the rows.
   if (rows <= 0) return 0;
-  if (dyn_.prefill_row_bytes > 0)
-    return dyn_.prefill_fixed_bytes + uint64_t(rows) * dyn_.prefill_row_bytes;
-  if (const auto it = workspace_at_.find(rows); it != workspace_at_.end()) return it->second;
+  std::vector<std::pair<double, double>> measured;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    if (const auto it = dyn_.loan_ws_at.find(rows); it != dyn_.loan_ws_at.end()) return it->second;
+    for (const auto& [r, b] : dyn_.loan_ws_at) measured.emplace_back(double(r), double(b));
+  }
+  if (!measured.empty()) {
+    const plan::CostLine line = plan::fit_cost_line(measured);
+    if (const double b = line.at(double(rows)); b > 0) return uint64_t(b);
+  }
+  if (dyn_.prefill_row_bytes > 0) return dyn_.prefill_fixed_bytes + uint64_t(rows) * dyn_.prefill_row_bytes;
   const uint64_t ws = budget_.workspace.bytes();
   const int base = std::max(1, prefill_chunk_);
-  if (!workspace_at_.empty()) {
-    const auto widest = std::prev(workspace_at_.end());
-    if (widest->first > base && widest->second > ws)
-      return ws + (widest->second - ws) / uint64_t(widest->first - base) * uint64_t(std::max(0, rows - base));
-  }
   return ws > 0 ? ws / uint64_t(base) * uint64_t(rows) : 0;
 }
 
@@ -1182,7 +1292,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   }
 
   plan::LoanRequest req;
-  plan::PassCompute pass_compute;
+  plan::PassTimes pass_times;
   int base_experts = -1;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
@@ -1190,7 +1300,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
     req.shape = dyn_.shape;
     req.link = dyn_.link;
     req.workspace = dyn_.workspace;
-    pass_compute = dyn_.pass_compute;
+    pass_times = dyn_.pass_times;
     req.streamed_bytes = dyn_.streamed_bytes;
   }
   if (base_experts < 0) return false;
@@ -1208,7 +1318,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   req.host_free = std::min(host_ledger_.available(), os_host_room);
   req.weights_at = [this](int e) { return plan_weights_at(e); };
   req.workspace_at = [this](int r) { return loan_workspace_at(r); };
-  req.pass_compute = pass_compute.empty() ? nullptr : &pass_compute;
+  req.pass_times = &pass_times;
 
   const plan::LoanChoice choice = plan::plan_prefill_loan(req);
   if (!choice.go || choice.candidates.empty()) {
@@ -1258,6 +1368,10 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
       const uint64_t actual_ws =
           ws_after.workspace > ws_before.workspace ? ws_after.workspace - ws_before.workspace : cand.ws_bytes;
       note_workspace(double(actual_ws), wall_alloc, -1);
+      if (actual_ws > 0) {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.loan_ws_at[cand.rows] = actual_ws;
+      }
       Lease ws_lease;
       if (actual_ws > 0) {
         std::string lease_err;
@@ -1464,6 +1578,13 @@ void Engine::note_page_price_locked(uint64_t planned, double ms, plan::PageWay w
   dyn_.link.switch_scale = std::max(1.0, lower_median(dyn_.scale_samples));
 }
 
+void Engine::note_pass_time(int rows, double ms) {
+  if (rows <= FLYX_MAX_ROWS || !(ms > 0)) return;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  if (!dyn_.on || !dyn_.widths || dyn_.experts < 0) return;
+  dyn_.pass_times.add({rows, dyn_.experts, ms}, /*at_load=*/false);
+}
+
 void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   std::lock_guard<std::mutex> lock(plan_mu_);
   auto add = [](std::deque<std::pair<double, double>>& q, double x, double y) {
@@ -1482,44 +1603,210 @@ void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   dyn_.workspace.measured = !dyn_.ws_alloc_load.empty() || !dyn_.ws_alloc_recent.empty();
 }
 
-void Engine::time_loan_workspace() {
-  // Two temporary plans (flyx_program::temporary: their own row buffers, allocated and zeroed): the alignment's rows
-  // and the load's pass, each lowered and freed now, before any session, as a loan's is.  The line through them (and
-  // the loans' own timings after) prices a loan's workspace.  The device's memory after the load may not hold a second
-  // pass's buffers beside the shared ones: a lowering that fails gives no point, and the wider one is tried again at
-  // half its rows (aligned) while that stays above the alignment's.
-  auto time_one = [&](int rows) {
-    flyx_memory_info before{}, after{};
-    api_->memory(bm_, &before);
-    flyx_plan* p = nullptr;
-    const double t0 = os::now_ms();
-    const int rc = plan::lower_prefill(api_, bm_, *model_, rows, &p, /*temporary=*/true);
-    const double alloc_ms = os::now_ms() - t0;
-    if (rc != 0 || !p) {
-      if (p) api_->plan_free(p);
-      return false;
-    }
-    api_->memory(bm_, &after);
-    const double t1 = os::now_ms();
-    api_->plan_free(p);
-    const double free_ms = os::now_ms() - t1;
-    const double bytes = after.workspace > before.workspace ? double(after.workspace - before.workspace) : 0.0;
+bool Engine::time_loan_passes() {
+  // Prompt passes timed from position 0 as a loan runs them, now, before any session.  One sequence first, as a
+  // request's session is there before its loan: for the widest pass the probe may take (the backend's cap and the
+  // context), else half as many rows while that stays above the load's pass.  Then the load's pass on its own plan, and
+  // twice as wide on a temporary plan each (flyx_program::temporary), lowered after lending what the estimate says its
+  // workspace needs beside the room the sequence leaves (plan::lend_to_fit, a loan's own rule), the lent pages kept for
+  // it (KeepLentPages), and freed after; one pass each, timed from its submission until the device finished it (a
+  // loan's first pass runs on a plan as freshly lowered).  Their times price a loan's passes and its base's
+  // (plan::PassTimes); their lowerings and frees are the workspace's first cost points (WorkspaceCost).  Every width a
+  // request plan takes (plan_widths: a request's base passes) is timed, then wider ones while a row costs less than at
+  // the width before: a loan gains only where its rows cost less than the base's, and past the width where a row
+  // stopped getting cheaper its fixed work's share shrinks no more than its own attention grows (a wider pass also
+  // needs more lent, so more cold experts copied); plan_prefill_loan prices no width past the widest timed.  The
+  // pages come back last taken first (set_expert_residency's grow), as the seed's: false where they did not.  A
+  // ladder that ended on its measurements or its widest width is kept for the next load of this configuration
+  // (read_loan_probe), which then times nothing.
+  if (!api_->ready || !api_->seq_new || !api_->rewind || !api_->set_expert_residency) return true;
+  const int base = prefill_chunk_;
+  if (base <= FLYX_MAX_ROWS) return true;  // loans take passes past a round's rows only (begin_prefill_loan)
+  const int widest_base = plan_widths().back();
+  const int load_experts = dyn_.experts;
+  auto describe_workspace = [this](const char* what) {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    dyn_.ws_alloc_load.emplace_back(bytes, alloc_ms);
-    dyn_.ws_free_load.emplace_back(bytes, free_ms);
-    return true;
+    log::info("flyx: a prefill loan's passes: %s; its workspace lowered in %.2f ms + %.3f ms/MB, freed in %.2f ms + "
+              "%.3f ms/MB%s",
+              what, dyn_.workspace.alloc.fixed_ms, dyn_.workspace.alloc.ms_per_byte * 1e6,
+              dyn_.workspace.free.fixed_ms, dyn_.workspace.free.ms_per_byte * 1e6,
+              dyn_.workspace.measured && dyn_.pass_times.widths().size() > 1 ? "" : " (no loan is priced)");
   };
-  const int lo = std::max(1, prefill_align_);
-  time_one(lo);
-  for (int rows = prefill_chunk_; rows > lo; rows = std::max(lo, rows / 2 / lo * lo))
-    if (time_one(rows)) break;
-  note_workspace(0, -1, -1);  // fit
-  if (opt_.verbose) {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    log::info("flyx: a prefill loan's workspace: lowered in %.2f ms + %.3f ms/MB, freed in %.2f ms + %.3f ms/MB%s",
-              dyn_.workspace.alloc.fixed_ms, dyn_.workspace.alloc.ms_per_byte * 1e6, dyn_.workspace.free.fixed_ms,
-              dyn_.workspace.free.ms_per_byte * 1e6, dyn_.workspace.measured ? "" : " (not timed: no loan is priced)");
+  // The configuration: what a pass's time follows (the files, the device and its driver, the backend and its options,
+  // the K/V's placement, the activations) and the ladder's own start (the load's pass, the request plans' widest).
+  const std::string cache_dir = interfaces::strata_cache_enabled(os::strata_profile_dir(), opt_.backend_options)
+                                    ? os::strata_profile_dir()
+                                    : std::string();
+  const std::string cache_key =
+      "flyx loan passes 1|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
+      key_field(device_.name) + " " + std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) +
+      "." + std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
+      key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+      key_field(backend_build_) + "|ctx " + std::to_string(opt_.max_ctx) + "|kv " + std::to_string(opt_.kv) + " " +
+      std::to_string(budget_.layout.method) + "/" + std::to_string(budget_.layout.method_arg) + "|act " +
+      key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) + "|passes " + std::to_string(base) + " " +
+      std::to_string(widest_base) + "|opts " + key_field(opt_.backend_options);
+  if (const auto cached = read_loan_probe(cache_dir, cache_key)) {
+    std::string timed;
+    {
+      std::lock_guard<std::mutex> lock(plan_mu_);
+      for (const auto& p : cached->passes) {
+        dyn_.pass_times.add(p, /*at_load=*/true);
+        timed += (timed.empty() ? "" : ", ") + std::to_string(p.rows) + " rows at " + std::to_string(p.experts) +
+                 " experts " + std::to_string(int(std::lround(p.ms))) + " ms";
+      }
+      for (const auto& w : cached->workspaces) {
+        dyn_.ws_alloc_load.emplace_back(double(w.bytes), w.alloc_ms);
+        dyn_.ws_free_load.emplace_back(double(w.bytes), w.free_ms);
+        if (w.bytes > 0) dyn_.loan_ws_at[w.rows] = w.bytes;
+      }
+    }
+    note_workspace(0, -1, -1);  // fit
+    if (opt_.verbose) describe_workspace((timed + " (from the cache in " + cache_dir + ")").c_str());
+    return true;
   }
+  auto weights_at = [this](int e) { return plan_weights_at(e); };
+  auto why = [this](const char* what) {
+    const char* e = api_->last_error();
+    return std::string(what) + (e && *e ? std::string(" (") + e + ")" : std::string());
+  };
+  const double t_all = os::now_ms();
+  std::string timed, stopped;
+  LoanProbeRecord record;
+  bool measured_stop = false;
+  int experts = load_experts;
+  bool moved = false;
+  {
+    flyx_memory_info before_seq{}, after_seq{};
+    api_->memory(bm_, &before_seq);
+    flyx_seq* seq = nullptr;
+    int widest = std::min(opt_.max_ctx, backend_max_prefill_rows());
+    for (; widest >= base; widest /= 2) {
+      if (api_->seq_new(bm_, widest + FLYX_MAX_ROWS, &seq) == 0 && seq) break;
+      seq = nullptr;
+    }
+    if (!seq) stopped = why("no sequence for the load's pass");
+    api_->memory(bm_, &after_seq);
+    const uint64_t seq_bytes = before_seq.free > after_seq.free ? before_seq.free - after_seq.free : 0;
+    const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
+    const KeepLentPages keep(api_, bm_);
+    std::vector<int32_t> tokens;
+    double last_row_ms = 0;
+    for (int rows = base; seq && rows <= widest; rows *= 2) {
+      int want = experts;
+      if (rows > base) {
+        const uint64_t ws = loan_workspace_at(rows);
+        if (ws > room) {
+          const auto fit = plan::lend_to_fit(load_experts, ws - room, weights_at);
+          if (!fit) {
+            stopped = std::to_string(rows) + " rows: no split leaves room for their workspace";
+            break;
+          }
+          want = std::min(experts, fit->experts);
+        }
+      }
+      if (want != experts) {
+        flyx_memory_info before{}, after{};
+        api_->memory(bm_, &before);
+        flyx_residency_cost cost{};
+        const int rc = api_->set_expert_residency(bm_, want, &cost);
+        api_->memory(bm_, &after);
+        if (cost.pages) moved = true;
+        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+        if (rc != 0) {
+          stopped = std::to_string(rows) + " rows: " + why("the lend was refused");
+          break;
+        }
+        experts = want;
+      }
+      flyx_plan* plan = plans_.prefill;
+      flyx_plan* temporary = nullptr;
+      uint64_t ws_bytes = 0;
+      double alloc_ms = -1;
+      if (rows > base) {
+        flyx_memory_info before{}, after{};
+        api_->memory(bm_, &before);
+        const double t0 = os::now_ms();
+        const int rc = plan::lower_prefill(api_, bm_, *model_, rows, &temporary, /*temporary=*/true);
+        alloc_ms = os::now_ms() - t0;
+        if (rc != 0 || !temporary) {
+          if (temporary) api_->plan_free(temporary);
+          stopped = std::to_string(rows) + " rows: " + why("their temporary plan was refused");
+          break;
+        }
+        api_->memory(bm_, &after);
+        ws_bytes = after.workspace > before.workspace ? after.workspace - before.workspace : 0;
+        plan = temporary;
+      }
+      if (int(tokens.size()) < rows) tokens = probe_pass_tokens(rows);
+      double ms = -1;
+      if (api_->rewind(seq, 0, 0) >= 0) {
+        const double t0 = os::now_ms();
+        if (api_->prefill(plan, seq, tokens.data(), rows, nullptr) == 0) {
+          int ready = 0;
+          while ((ready = api_->ready(seq)) == 0) os::sleep_us(50);
+          if (ready > 0) ms = os::now_ms() - t0;
+        }
+      }
+      if (!(ms > 0)) stopped = std::to_string(rows) + " rows: " + why("the pass failed");
+      if (temporary) {
+        const double t0 = os::now_ms();
+        api_->plan_free(temporary);
+        const double free_ms = os::now_ms() - t0;
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.ws_alloc_load.emplace_back(double(ws_bytes), alloc_ms);
+        dyn_.ws_free_load.emplace_back(double(ws_bytes), free_ms);
+        if (ws_bytes > 0) dyn_.loan_ws_at[rows] = ws_bytes;
+        record.workspaces.push_back({rows, ws_bytes, alloc_ms, free_ms});
+      }
+      if (!(ms > 0)) break;
+      {
+        std::lock_guard<std::mutex> lock(plan_mu_);
+        dyn_.pass_times.add({rows, experts, ms}, /*at_load=*/true);
+      }
+      record.passes.push_back({rows, experts, ms});
+      timed += (timed.empty() ? "" : ", ") + std::to_string(rows) + " rows at " + std::to_string(experts) +
+               " experts " + std::to_string(int(std::lround(ms))) + " ms";
+      const double row_ms = ms / rows;
+      if (rows > base && rows >= widest_base && !(row_ms < last_row_ms)) {
+        stopped = std::to_string(rows) + " rows cost no less a row than " + std::to_string(rows / 2);
+        measured_stop = true;
+        break;
+      }
+      last_row_ms = row_ms;
+    }
+    if (seq) api_->seq_free(seq);
+    // Back at the load's split, the pages the lends took first (the seed's way back: a refusal for a moment tries
+    // the same count again, three times).
+    if (experts != load_experts || moved) {
+      int rc = -1;
+      for (int tries = 0; tries < 3 && rc != 0; ++tries) {
+        flyx_memory_info before{}, after{};
+        api_->memory(bm_, &before);
+        flyx_residency_cost cost{};
+        rc = api_->set_expert_residency(bm_, load_experts, &cost);
+        api_->memory(bm_, &after);
+        if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+      }
+      if (rc != 0) {
+        log::warn("flyx: the prefill loans' pass probe did not come back to %d experts a layer: %s", load_experts,
+                  api_->last_error() ? api_->last_error() : "refused");
+        return false;
+      }
+    }
+  }
+  note_workspace(0, -1, -1);  // fit
+  // Kept where the ladder settled: its measurements stopped it, or it timed every width up to its widest.  A refusal or
+  // a failed pass may not repeat on the next load, which times again.
+  if (measured_stop || stopped.empty()) write_loan_probe(cache_dir, cache_key, record);
+  if (opt_.verbose) {
+    char took[64];
+    std::snprintf(took, sizeof(took), " (timed in %.0f ms", os::now_ms() - t_all);
+    describe_workspace(((timed.empty() ? std::string("none timed") : timed) + took +
+                        (stopped.empty() ? std::string() : "; stopped: " + stopped) + ")")
+                           .c_str());
+  }
+  return true;
 }
 
 }  // namespace flyx

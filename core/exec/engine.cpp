@@ -3613,37 +3613,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
         const int active_experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         int temp_experts = active_experts;
-        std::vector<int32_t> seed = tok_.encode(
-            "In numerical linear algebra, dense matrix multiplication achieves peak throughput when tile "
-            "dimensions align with tensor-core warp shapes and shared memory bank layouts. Consider a "
-            "sparse mixture-of-experts transformer layer routing each token to k=8 of 128 specialists "
-            "across 48 blocks: at batch width 256, 512, or 1024 rows, grouped GEMM launch overhead and "
-            "quantization scale unpacking amortize differently across FP4 and BF16 kernels. "
-            "Meanwhile, PCIe Gen5 x16 pinned host-to-device DMA sustains roughly 50.6 GB/s, whereas a "
-            "Gen4 x8 link delivers closer to 24 GB/s. For a long-context session holding 32,768 tokens "
-            "in paged key-value cache slabs, placing hot positions in VRAM while streaming cold weights "
-            "requires balancing transfer latency against per-pass compute. "
-            "def schedule_passes(tokens: int, width: int, cold_bytes: float, rate_gbps: float) -> float:\n"
-            "    passes = (tokens + width - 1) // width\n"
-            "    return passes * (cold_bytes / (rate_gbps * 1e6))\n"
-            "Historians studying medieval trade routes noted how Venetian merchants reconciled silver "
-            "florins, Florentine ledgers, and Baltic amber shipments across seasonal convoys. In "
-            "contrast, modern oceanic telemetry buoys log salinity, barometric pressure (1013.25 hPa), "
-            "thermocline depth, and dissolved oxygen every ninety seconds via low-orbit satellites. "
-            "Botanists classifying alpine lichens along granite ridges above 3,400 meters catalog "
-            "crustose colonies thriving under intense ultraviolet radiation and freeze-thaw cycles. "
-            "Architects restoring timber-framed guildhalls combine mortise-and-tenon joinery with "
-            "ultrasonic tomography to detect hidden heartwood decay without disturbing painted plaster. "
-            "SELECT region, COUNT(*) AS active_nodes, AVG(latency_ms) FROM telemetry_2026 "
-            "WHERE status = 'healthy' AND packet_loss < 0.002 GROUP BY region ORDER BY 3 ASC; "
-            "Finally, acoustic engineers tuning concert halls measure reverberation decay RT60 across "
-            "octave bands from 63 Hz to 8 kHz, adjusting suspended oak canopies and pleated velvet "
-            "draperies so orchestral strings remain warm while percussion stays crisp and articulate.");
-        if (seed.empty()) seed.push_back(0);
-        std::vector<int32_t> tok_buf;
-        tok_buf.reserve(static_cast<size_t>(compute_wide) + seed.size());
-        while (static_cast<int>(tok_buf.size()) < compute_wide) tok_buf.insert(tok_buf.end(), seed.begin(), seed.end());
-        tok_buf.resize(static_cast<size_t>(compute_wide));
+        const std::vector<int32_t> tok_buf = probe_pass_tokens(compute_wide);
         plan::PassCompute probed;
         bool grew_workspace = false;
         bool probe_failed = false;
@@ -4780,7 +4750,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     {
       std::lock_guard<std::mutex> plan_lock(plan_mu_);
-      dyn_.pass_compute = pass_compute;
       dyn_.streamed_bytes = load_streamed_bytes;
     }
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
@@ -5223,6 +5192,41 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   return true;
 }
 
+std::vector<int32_t> Engine::probe_pass_tokens(int n) const {
+  std::vector<int32_t> seed = tok_.encode(
+      "In numerical linear algebra, dense matrix multiplication achieves peak throughput when tile "
+      "dimensions align with tensor-core warp shapes and shared memory bank layouts. Consider a "
+      "sparse mixture-of-experts transformer layer routing each token to k=8 of 128 specialists "
+      "across 48 blocks: at batch width 256, 512, or 1024 rows, grouped GEMM launch overhead and "
+      "quantization scale unpacking amortize differently across FP4 and BF16 kernels. "
+      "Meanwhile, PCIe Gen5 x16 pinned host-to-device DMA sustains roughly 50.6 GB/s, whereas a "
+      "Gen4 x8 link delivers closer to 24 GB/s. For a long-context session holding 32,768 tokens "
+      "in paged key-value cache slabs, placing hot positions in VRAM while streaming cold weights "
+      "requires balancing transfer latency against per-pass compute. "
+      "def schedule_passes(tokens: int, width: int, cold_bytes: float, rate_gbps: float) -> float:\n"
+      "    passes = (tokens + width - 1) // width\n"
+      "    return passes * (cold_bytes / (rate_gbps * 1e6))\n"
+      "Historians studying medieval trade routes noted how Venetian merchants reconciled silver "
+      "florins, Florentine ledgers, and Baltic amber shipments across seasonal convoys. In "
+      "contrast, modern oceanic telemetry buoys log salinity, barometric pressure (1013.25 hPa), "
+      "thermocline depth, and dissolved oxygen every ninety seconds via low-orbit satellites. "
+      "Botanists classifying alpine lichens along granite ridges above 3,400 meters catalog "
+      "crustose colonies thriving under intense ultraviolet radiation and freeze-thaw cycles. "
+      "Architects restoring timber-framed guildhalls combine mortise-and-tenon joinery with "
+      "ultrasonic tomography to detect hidden heartwood decay without disturbing painted plaster. "
+      "SELECT region, COUNT(*) AS active_nodes, AVG(latency_ms) FROM telemetry_2026 "
+      "WHERE status = 'healthy' AND packet_loss < 0.002 GROUP BY region ORDER BY 3 ASC; "
+      "Finally, acoustic engineers tuning concert halls measure reverberation decay RT60 across "
+      "octave bands from 63 Hz to 8 kHz, adjusting suspended oak canopies and pleated velvet "
+      "draperies so orchestral strings remain warm while percussion stays crisp and articulate.");
+  if (seed.empty()) seed.push_back(0);
+  std::vector<int32_t> tokens;
+  tokens.reserve(size_t(std::max(0, n)) + seed.size());
+  while (int(tokens.size()) < n) tokens.insert(tokens.end(), seed.begin(), seed.end());
+  tokens.resize(size_t(std::max(0, n)));
+  return tokens;
+}
+
 void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
   if (prompt_tokens <= 0 || !std::isfinite(prefill_ms) || prefill_ms <= 0 || prefill_chunk_ <= 0) return;
   int active_experts = -1;
@@ -5230,70 +5234,62 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
     std::lock_guard<std::mutex> plan_lock(plan_mu_);
     active_experts = dyn_.experts;
   }
-  bool invalidated = false;
-  {
-    std::lock_guard<std::mutex> lock(pass_compute_mu_);
-    if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
-        pass_compute_cached_.empty())
-      return;
-    // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
-    if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
-    // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
-    // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
-    // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
-    const int min_probed = pass_compute_cached_.points.front().rows;
-    const int max_probed = pass_compute_cached_.points.back().rows;
-    if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
-    const int width = prefill_chunk_;
-    const int full_passes = prompt_tokens / width;
-    const int rem = prompt_tokens % width;
-    double expected_ms = 0;
-    bool any_clamped_zero = false;
-    auto pass_ms = [&](int rows) {
-      const double compute_ms = pass_compute_cached_.at(rows);
-      if (compute_ms <= 0) any_clamped_zero = true;
-      const double link_bytes =
-          plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
-      return compute_ms + link_bytes / pass_compute_rate_;
-    };
-    if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
-    if (rem > 0) expected_ms += pass_ms(rem);
-    if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
-    const double diff = prefill_ms - expected_ms;
-    const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
-    if (std::abs(diff) <= thresh) {
-      pass_compute_stale_streak_ = 0;
-      pass_compute_stale_dir_ = 0;
-      return;
-    }
-    // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
-    // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
-    if (diff < 0 && any_clamped_zero) {
-      pass_compute_stale_streak_ = 0;
-      pass_compute_stale_dir_ = 0;
-      return;
-    }
-    const int dir = diff > 0 ? 1 : -1;
-    if (dir == pass_compute_stale_dir_) {
-      ++pass_compute_stale_streak_;
-    } else {
-      pass_compute_stale_dir_ = dir;
-      pass_compute_stale_streak_ = 1;
-    }
-    if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
-      std::error_code ec;
-      std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
-      log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
-                pass_compute_stale_streak_, expected_ms, prefill_ms);
-      pass_compute_from_cache_ = false;
-      pass_compute_stale_streak_ = 0;
-      pass_compute_stale_dir_ = 0;
-      invalidated = true;
-    }
+  std::lock_guard<std::mutex> lock(pass_compute_mu_);
+  if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
+      pass_compute_cached_.empty())
+    return;
+  // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
+  if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
+  // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
+  // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
+  // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
+  const int min_probed = pass_compute_cached_.points.front().rows;
+  const int max_probed = pass_compute_cached_.points.back().rows;
+  if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
+  const int width = prefill_chunk_;
+  const int full_passes = prompt_tokens / width;
+  const int rem = prompt_tokens % width;
+  double expected_ms = 0;
+  bool any_clamped_zero = false;
+  auto pass_ms = [&](int rows) {
+    const double compute_ms = pass_compute_cached_.at(rows);
+    if (compute_ms <= 0) any_clamped_zero = true;
+    const double link_bytes =
+        plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
+    return compute_ms + link_bytes / pass_compute_rate_;
+  };
+  if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
+  if (rem > 0) expected_ms += pass_ms(rem);
+  if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
+  const double diff = prefill_ms - expected_ms;
+  const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
+  if (std::abs(diff) <= thresh) {
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+    return;
   }
-  if (invalidated) {
-    std::lock_guard<std::mutex> plan_lock(plan_mu_);
-    dyn_.pass_compute.points.clear();
+  // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
+  // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
+  if (diff < 0 && any_clamped_zero) {
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+    return;
+  }
+  const int dir = diff > 0 ? 1 : -1;
+  if (dir == pass_compute_stale_dir_) {
+    ++pass_compute_stale_streak_;
+  } else {
+    pass_compute_stale_dir_ = dir;
+    pass_compute_stale_streak_ = 1;
+  }
+  if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
+    std::error_code ec;
+    std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
+    log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
+              pass_compute_stale_streak_, expected_ms, prefill_ms);
+    pass_compute_from_cache_ = false;
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
   }
 }
 

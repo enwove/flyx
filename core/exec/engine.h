@@ -373,6 +373,14 @@ class Engine {
     std::lock_guard<std::mutex> lock(plan_mu_);
     return dyn_.workspace;
   }
+  plan::PassTimes loan_pass_times() const {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    return dyn_.pass_times;
+  }
+  // A request's first prompt pass from position 0, `rows` rows the whole width its plan takes, timed from its
+  // submission until the device finished it (`ms`): a sample of that width's pass time at the split the device holds
+  // now (plan::PassTimes; the loans' price follows the recent ones beside the load's, their lower median).
+  void note_pass_time(int rows, double ms);
   bool owns_prefill_loan(const Session& s) const { return loan_.owner.load(std::memory_order_acquire) == &s; }
   // Another session's generation holds a loan: a request starting on `s` waits for its next pass boundary.
   bool loan_held_elsewhere(const Session& s) const {
@@ -563,11 +571,13 @@ class Engine {
     uint64_t estimate_free = 0, estimate_total = 0;
     uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary loan workspaces
     plan::LinkModel link;
-    plan::PassCompute pass_compute;  // load-time measured/cached C(rows) curve (from pass_width.h)
-    double streamed_bytes = 0;       // per-pass streamed dense-layer bytes when dense layers are offloaded
+    // Prompt passes timed from position 0 (time_loan_passes at load, then each fresh prompt's first: note_pass_time).
+    plan::PassTimes pass_times;
+    double streamed_bytes = 0;  // per-pass streamed dense-layer bytes when dense layers are offloaded
     // A prefill loan's temporary workspace: its lowering and its free, each a line in its bytes through the load's
-    // timed temporary plans (time_loan_workspace) and the recent loans' own (bytes, ms).
+    // timed temporary plans (time_loan_passes) and the recent loans' own (bytes, ms); the bytes each width's took.
     plan::WorkspaceCost workspace;
+    std::map<int, uint64_t> loan_ws_at;
     std::vector<std::pair<double, double>> ws_alloc_load, ws_free_load;
     std::deque<std::pair<double, double>> ws_alloc_recent, ws_free_recent;
     plan::SwitchPolicy policy;
@@ -625,9 +635,13 @@ class Engine {
   // against its pages' price (the estimates' difference, the way's rate and fixed time), as a request plan's move.
   void note_page_price(int from, int to, double ms);
   void note_page_price_locked(uint64_t planned, double ms, plan::PageWay way);  // under plan_mu_
-  // Times two temporary prefill plans (the alignment's rows and the load's pass) lowered and freed at load: the first
-  // points of the workspace's cost lines (without them no loan is priced).
-  void time_loan_workspace();
+  // Times prompt passes at load, before any session, as a loan runs them (plan::PassTimes): the load's pass, then twice
+  // as wide on temporary plans, lending what each needs, through the widths request plans take and on while a row
+  // gets cheaper; their lowerings and frees are the workspace's first cost points.  Without them no loan is priced.
+  // False where the lent pages did not come back to the load's split.
+  bool time_loan_passes();
+  // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
+  std::vector<int32_t> probe_pass_tokens(int n) const;
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
@@ -668,8 +682,8 @@ class Engine {
   void plan_refresh_routes();
   // The request plans' link at load, measured: the backend's copy rate (host_copy_rate, ABI 71, else link_rate) for the
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
-  // move's rate and fixed time each way, and the temporary plans a prefill loan lowers (time_loan_workspace).  False
-  // (*err) if the residency seed failed to return to the load's split.
+  // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
+  // False (*err) if the residency seed failed to return to the load's split.
   bool plan_seed_link(int seed_step, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread

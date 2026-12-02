@@ -2,18 +2,35 @@
 // Unit tests for core/plan/prefill_loan.{h,cpp}: lend/return priced as the request plans' moves (each way's rate and
 // fixed time, scaled by switch_scale), the temporary workspace's fitted alloc/free lines (none: no loan), every
 // multiple of the pass grid's step as a width, 2 MiB VMM plateau binary search, host RAM budget, kJointTie margin,
-// PassCompute C(rows), and OOM backoff.
+// measured pass times (PassTimes, PassPrice's bounds: the base's least, the loan's most), and OOM backoff.
 #include "core/plan/prefill_loan.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <list>
 
 using namespace flyx::plan;
 
 namespace {
 
 int fails = 0;
+std::list<PassTimes> g_times;  // the requests' pass times (LoanRequest holds a pointer)
+
+bool same_ms(double a, double b) { return std::fabs(a - b) < 1e-9; }
+
+double link_ms(const LoanRequest& req, int rows, int experts) {
+  return (round_cold_bytes(req.shape, rows, experts) + req.streamed_bytes) / req.link.bytes_per_ms;
+}
+
+// Passes timed at `experts` resident experts a layer: each width's link time or `ms_per_row` a row, the larger (copies
+// overlap compute).
+const PassTimes* timed(const LoanRequest& req, int experts, std::vector<int> widths, double ms_per_row) {
+  PassTimes t;
+  for (const int r : widths) t.add({r, experts, std::max(link_ms(req, r, experts), ms_per_row * r)}, true);
+  g_times.push_back(t);
+  return &g_times.back();
+}
 
 #define CHECK(cond, msg)                                                                           \
   do {                                                                                             \
@@ -68,6 +85,9 @@ LoanRequest flash_next_request(int prompt_tokens) {
   req.workspace_at = [](int rows) -> uint64_t {
     return (32ull << 20) + uint64_t(rows) * 350000ull;  // 32 MiB fixed + 350 KB/row
   };
+  // Passes timed at load from 256 to 16,384 rows at the base split, link-bound (744 ms) up to 8,192 rows (0.05 ms a
+  // row: 819 ms at 16,384).
+  req.pass_times = timed(req, req.base_point.experts, {256, 512, 1024, 2048, 4096, 8192, 16384}, 0.05);
   return req;
 }
 
@@ -290,71 +310,169 @@ void test_k_joint_tie_boundary() {
   CHECK(c_above.go, "net gain above kJointTie (0.5%) must be accepted");
 }
 
-void test_pass_compute_curve() {
-  // Verify #129 PassCompute C(rows) is priced on both base and loan candidates, including interpolation and
-  // extrapolation past the widest probed point.
+void test_pass_times_and_bounds() {
+  // PassTimes: the load's samples stay, a width's recent ones are its last kRecentPasses; widths ascending.
+  PassTimes t;
+  t.add({1024, 10, 100.0}, true);
+  for (int i = 0; i < int(kRecentPasses) + 3; ++i) t.add({1024, 10, 200.0 + i}, false);
+  t.add({512, 10, 0.0}, true);  // no time: not a sample
+  t.add({256, 10, 50.0}, false);
+  CHECK(t.widths() == std::vector<int>({256, 1024}), "widths are those with samples, ascending");
+  const std::vector<PassSample> at = t.at(1024);
+  CHECK(at.size() == 1 + kRecentPasses && at.front().ms == 100.0 && at[1].ms == 203.0 && at.back().ms == 200.0 + 10,
+        "the load's sample, then the last kRecentPasses of the requests'");
 
-  // 1) Superlinear compute curve (e.g. quadratic attention past 512 rows): PassCompute::at extrapolates the steep
-  // slope past 512 and steers the planner away from >512.
+  // PassPrice: copies overlap compute.  A sample of 300 ms where its link took 100 (compute-bound): 50 ms more link
+  // at fewer experts adds at most 50 (upper 350) and takes nothing off (lower 300); 50 less (more experts) saves at
+  // most 50 (lower 250), never more than the link's own, and adds nothing (upper 300).
   {
-    LoanRequest req = flash_next_request(4096);
-    PassCompute pc;
-    pc.set(256, 10.0);
-    pc.set(512, 20.0);
-    pc.set(1024, 50000.0);
-    req.pass_compute = &pc;
-    const LoanChoice c = plan_prefill_loan(req);
-    CHECK(!c.go || c.rows <= 512, "steep PassCompute C(rows) penalty must steer planner away from >512");
+    PassTimes s1;
+    s1.add({1000, 20, 300.0}, true);
+    const PassPrice price(s1, [](int rows, int experts) { return 100.0 + (20 - experts) * 10.0 + 0 * rows; });
+    CHECK(same_ms(price.upper_at(1000, 15, 0), 350.0) && same_ms(price.lower_at(1000, 15, 0), 300.0),
+          "more link: at most itself more, at least the measured time");
+    CHECK(same_ms(price.upper_at(1000, 25, 0), 300.0) && same_ms(price.lower_at(1000, 25, 0), 250.0),
+          "less link: at most the measured time, at least it less the link spared");
+    CHECK(same_ms(price.upper_at(1000, 20, 40), 340.0) && same_ms(price.lower_at(1000, 20, 40), 300.0),
+          "K/V reads past position 0: link added to the upper bound");
+    CHECK(std::fabs(price.lower_at(1000, -100, 0) - 1300.0) < 1e-9, "never below the link's own time");
   }
+  // A link-bound sample (its time its link's): both bounds are the link at fewer experts.
+  {
+    PassTimes s2;
+    s2.add({1000, 20, 100.0}, true);
+    const PassPrice price(s2, [](int, int experts) { return 100.0 + (20 - experts) * 10.0; });
+    CHECK(same_ms(price.upper_at(1000, 10, 0), 200.0) && same_ms(price.lower_at(1000, 10, 0), 200.0),
+          "link-bound: the link decides both bounds at fewer experts");
+  }
+  // Rows between measured widths: the upper bound on the line between theirs, the lower the narrower's; none past
+  // the widest; below the narrowest, the narrowest's upper bound and the link's lower.
+  {
+    PassTimes s3;
+    s3.add({1000, 20, 300.0}, true);
+    s3.add({2000, 20, 500.0}, true);
+    const PassPrice price(s3, [](int, int) { return 10.0; });
+    CHECK(price.upper(1500, 20, 0) && std::fabs(*price.upper(1500, 20, 0) - 400.0) < 1e-9, "upper on the line");
+    CHECK(std::fabs(price.lower(1500, 20, 0) - 300.0) < 1e-9, "lower: the measured width below");
+    CHECK(!price.upper(2001, 20, 0), "no upper bound past the widest measured");
+    CHECK(std::fabs(price.lower(4000, 20, 0) - 500.0) < 1e-9, "lower past the widest: the widest's");
+    CHECK(price.upper(500, 20, 0) && std::fabs(*price.upper(500, 20, 0) - 300.0) < 1e-9 &&
+              std::fabs(price.lower(500, 20, 0) - 10.0) < 1e-9,
+          "below the narrowest: its upper bound, the link's lower");
+  }
+  // A width's samples price it by their lower median, as switch_scale's.
+  {
+    PassTimes s4;
+    s4.add({1000, 20, 300.0}, true);
+    s4.add({1000, 20, 360.0}, false);
+    s4.add({1000, 20, 330.0}, false);
+    const PassPrice price(s4, [](int, int) { return 10.0; });
+    CHECK(std::fabs(price.upper_at(1000, 20, 0) - 330.0) < 1e-9, "three samples: the middle one");
+    s4.add({1000, 20, 400.0}, false);
+    const PassPrice four(s4, [](int, int) { return 10.0; });
+    CHECK(std::fabs(four.upper_at(1000, 20, 0) - 330.0) < 1e-9, "four samples: the lower middle one");
+  }
+}
 
-  // 2) Sublinear compute curve (fixed per-pass compute overhead amortized by wider passes) can justify a loan even
-  // when all experts are resident (zero link bytes) and free VRAM covers the wider workspace.
-  {
-    LoanRequest req = flash_next_request(4096);
-    req.base_point.experts = 512;  // 0 cold experts -> 0 link bytes
-    req.free_vram = 2ull << 30;    // enough free VRAM for 4096 rows without lending experts
-    PassCompute pc;
-    pc.set(256, 40.0);    // 16 passes * 40 ms = 640 ms
-    pc.set(512, 55.0);
-    pc.set(1024, 85.0);
-    pc.set(2048, 145.0);
-    pc.set(4096, 265.0);  // 1 pass * 265 ms = 265 ms (saves 375 ms!)
-    req.pass_compute = &pc;
-    const LoanChoice c = plan_prefill_loan(req);
-    CHECK(c.go && c.rows == 4096, "sublinear PassCompute C(rows) should widen even with 0 link bytes");
-    CHECK(c.experts == 512 && c.lend_bytes == 0, "no experts need lending when free_vram covers workspace");
-    CHECK(std::fabs(c.base_ms - 640.0) < 1e-6, "base_ms should match summed PassCompute C(256) * 16");
-  }
+// Qwen3.8 Flash-Next UD-IQ2_XS, 31,078-token prompt, RTX 5070 Ti on PCIe 5 (54.5 GB/s): the request plan's 4,096-row
+// passes at 86 experts a layer, measured from position 0 at 2,066 ms (compute: the link is 375 ms), an 8,192-row pass
+// at 40 experts at 4,505 ms.  A row costs more in the wider pass, so no loan, however cheap its moves (PR #142 round
+// 4: loans of 8,192 rows were 1.9-3.0% slower there).  Where the wider pass cost less a row, the loan is taken.
+void test_compute_bound_base() {
+  LoanRequest req = flash_next_request(31078);
+  req.link.bytes_per_ms = 54.5e6;
+  req.base_point.experts = 86;
+  req.base_chunk = 4096;
+  req.max_rows = 16384;
+  req.free_vram = 64ull << 20;
+  req.workspace_at = [](int rows) -> uint64_t { return uint64_t(rows) * 486000ull; };  // 3.98 GB at 8,192
+  PassTimes t;
+  t.add({1024, 104, link_ms(req, 1024, 104) + 37.0}, true);
+  t.add({2048, 104, 1000.0}, true);
+  t.add({4096, 86, 2066.0}, true);
+  t.add({8192, 40, 4505.0}, true);
+  req.pass_times = &t;
+  CHECK(std::fabs(link_ms(req, 4096, 86) - 375.0) < 1.0, "the fixture's link at 86 experts is Flash-Next's");
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(!c.go, "a compute-bound base whose wider pass costs more a row takes no loan");
+  CHECK(c.base_ms > 7 * 2066.0, "the base is priced at its measured passes, not its link");
+  t.load[8192] = {{8192, 40, 3600.0}};
+  const LoanChoice faster = plan_prefill_loan(req);
+  CHECK(faster.go && faster.rows > 4096, "a wider pass measured cheaper a row is taken");
+  // The base wider than every timed pass: no loan is priced.
+  PassTimes narrow;
+  narrow.add({1024, 104, 400.0}, true);
+  narrow.add({2048, 104, 1000.0}, true);
+  req.pass_times = &narrow;
+  const LoanChoice none = plan_prefill_loan(req);
+  CHECK(!none.go && none.why.find("no pass wider than the base was timed") != std::string::npos,
+        "no width past the widest timed is priced");
+  req.pass_times = nullptr;
+  const LoanChoice untimed = plan_prefill_loan(req);
+  CHECK(!untimed.go && untimed.why.find("no prompt pass was timed") != std::string::npos, "untimed: no loan");
+}
 
-  // 3) Extrapolation past max probed width (probed 256..4096, prompt 32768 -> loan widens past 4096 using linear
-  // slope from [2048, 4096]).
-  {
-    LoanRequest req = flash_next_request(32768);
-    PassCompute pc;
-    pc.set(256, 50.0);
-    pc.set(1024, 125.0);
-    pc.set(2048, 225.0);
-    pc.set(4096, 425.0);  // 25 ms fixed + 0.09765625 ms/row
-    req.pass_compute = &pc;
-    const LoanChoice c = plan_prefill_loan(req);
-    CHECK(c.go && c.rows > 4096, "32K prompt with linear-slope PassCompute should widen past 4096");
-    // Exact check on base_ms: link + 128 * C(256).
-    const double link_only = prefill_link_bytes(req.shape, req.base_chunk, req.base_point, 0, 32768) /
-                             req.link.bytes_per_ms;
-    CHECK(std::fabs(c.base_ms - (link_only + 128.0 * 50.0)) < 1e-3,
-          "base_ms must equal link time plus 128 * PassCompute::at(256)");
-  }
+// Inkling-2-Mini NVFP4, 32,516-token prompt, the same card (Vast 9950X3D): 512-row passes at 103 experts a layer are
+// link-bound (112 ms, the link 106), the load's probe timed 1,024 to 8,192 rows each at the split its workspace left.
+// Every timed width shows the measured passes; a loan of 2,048 to 4,096 rows wins (the round-6 run took 3,072 rows at
+// 89 experts: 9,580 -> 6,812 ms).
+void test_link_bound_base() {
+  LoanRequest req;
+  req.shape.experts = 128;
+  req.shape.topk = 8;
+  req.shape.moe_visits = 40;
+  req.shape.expert_bytes = 230.9e6 / 40;
+  req.base_point.experts = 103;
+  req.base_point.device_positions = 65536;
+  req.base_point.strata_from = 65536;
+  req.from = 0;
+  req.to = 32516;
+  req.base_chunk = 512;
+  req.align = 1;
+  req.max_rows = 16384;
+  req.free_vram = 50ull << 20;
+  req.host_free = 16ull << 30;
+  req.link.bytes_per_ms = 54.5e6;
+  req.link.shrink = {4.8e6, 0.0};
+  req.link.grow = {8.7e6, 0.0};
+  req.workspace.measured = true;
+  req.workspace.alloc = {1.0, 0.0};
+  req.workspace.free = {1.0, 0.0};
+  req.weights_at = [](int e) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    if (e < 0 || e > 128) return std::nullopt;
+    return std::make_pair((2ull << 30) + uint64_t(e) * 131000000ull, uint64_t(128 - e) * 131000000ull);
+  };
+  req.workspace_at = [](int rows) -> uint64_t { return uint64_t(rows) * 615000ull; };
+  PassTimes t;
+  t.add({512, 103, 112.4}, true);
+  t.add({1024, 102, 155.4}, true);
+  t.add({2048, 95, 271.4}, true);
+  t.add({4096, 83, 531.9}, true);
+  t.add({8192, 55, 1099.9}, true);
+  req.pass_times = &t;
+  CHECK(std::fabs(link_ms(req, 512, 103) - 105.9) < 0.5, "the fixture's link at 103 experts is Inkling's");
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(c.go && c.rows >= 2048 && c.rows <= 4096, "a link-bound base widens to 2,048-4,096 rows");
+  CHECK(c.loan_ms < c.base_ms * 0.8, "the measured passes promise at least a fifth less time");
+  CHECK(std::fabs(c.base_ms - (63 * 112.4 + link_ms(req, 260, 103))) < 1e-6,
+        "the base: 63 measured passes and a last one of 260 rows at its link's time");
+}
 
-  // 4) Streamed dense-layer bytes per pass are added alongside cold-expert link bytes and PassCompute.
-  {
-    LoanRequest req = flash_next_request(4096);
-    req.base_point.experts = 512;  // 0 cold experts
-    req.free_vram = 2ull << 30;
-    req.streamed_bytes = 240e6;  // 240 MB/pass -> 10 ms/pass at 24 GB/s (160 ms at 256 vs 10 ms at 4096)
-    const LoanChoice c = plan_prefill_loan(req);
-    CHECK(c.go && c.rows == 4096, "streamed dense-layer bytes per pass should drive widening");
-    CHECK(std::fabs(c.base_ms - 160.0) < 1e-6, "base_ms should equal 16 passes * streamed_bytes / link_rate");
-  }
+void test_streamed_layers() {
+  // Streamed dense-layer bytes are each pass's link: every expert resident, 240 MB a pass (10 ms at 24 GB/s), the
+  // passes timed at that split with next to no compute; the base's 16 passes cost 160 ms, one 4,096-row pass 10.
+  LoanRequest req = flash_next_request(4096);
+  req.base_point.experts = 512;  // 0 cold experts
+  req.free_vram = 2ull << 30;
+  req.streamed_bytes = 240e6;
+  req.pass_times = timed(req, 512, {256, 512, 1024, 2048, 4096}, 0.0001);
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(c.go && c.rows == 4096, "streamed dense-layer bytes per pass should drive widening");
+  CHECK(std::fabs(c.base_ms - 160.0) < 1e-6, "base_ms should equal 16 passes * streamed_bytes / link_rate");
+  // Timed at fewer experts (link-bound there), the passes say nothing of the compute at every expert resident: no loan.
+  req.pass_times = timed(req, 140, {256, 512, 1024, 2048, 4096}, 0.0001);
+  const LoanChoice unknown = plan_prefill_loan(req);
+  CHECK(!unknown.go, "a pass timed link-bound bounds no compute at more experts");
 }
 
 void test_max_rows_cap() {
@@ -376,7 +494,10 @@ int main() {
   test_alloc_free_overhead_rejects_unprofitable_loan();
   test_host_budget_and_vmm_plateau();
   test_k_joint_tie_boundary();
-  test_pass_compute_curve();
+  test_pass_times_and_bounds();
+  test_compute_bound_base();
+  test_link_bound_base();
+  test_streamed_layers();
   test_max_rows_cap();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
