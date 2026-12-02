@@ -34,10 +34,12 @@ extern "C" {
  * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
  *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
  *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
- * Placeholder ABI 68 on pmzzs/prefill-loans-r2 (67 is queued ahead): request_boundary begin=2 prefill
- * quiescence barrier, optional flyx_backend_api::seq_limits (flyx_seq_limits) (takes the next unused ABI number on
- * merge). */
-#define FLYX_BACKEND_ABI_VERSION 68u
+ * Placeholder ABI 74 (prefill loans): request_boundary begin = 2 (the sole open request's prefill quiescence
+ *         barrier), optional flyx_backend_api::seq_limits (flyx_seq_limits), flyx_program::temporary, and
+ *         set_expert_residency's grow bringing back first the pages its shrinks took, last first.  74 is a
+ *         placeholder: 67 to 73 are held by changes ahead of it, and it takes the next free number when it merges
+ *         (every "placeholder ABI 74" below with it). */
+#define FLYX_BACKEND_ABI_VERSION 74u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -920,7 +922,7 @@ typedef struct {
    * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
    * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
   int32_t earlier_checkpoints;
-  /* Placeholder ABI 68: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
+  /* Placeholder ABI 74: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
   int32_t temporary;
@@ -1149,7 +1151,7 @@ typedef struct {
   double ms;
 } flyx_residency_cost;
 
-/* Placeholder ABI 68 (see the version note): what a session's own state lets one prefill pass take
+/* Placeholder ABI 74 (see the version note): what a session's own state lets one prefill pass take
  * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
  * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
  * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
@@ -1489,7 +1491,7 @@ typedef struct flyx_backend_api {
                                flyx_strata_report* out);
   /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences.
-   * Prefill quiescence barrier (begin = 2, placeholder ABI 68): when this request is the sole open request and its
+   * Prefill quiescence barrier (begin = 2, placeholder ABI 74): when this request is the sole open request and its
    * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
    * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
    * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's
@@ -1498,8 +1500,12 @@ typedef struct flyx_backend_api {
   int (*request_boundary)(flyx_seq* s, int32_t begin);
   /* ABI 62: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
    * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with
-   * their addresses kept, the coldest leaving and the hottest coming first, and memory() reports the device bytes
-   * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) unless the
+   * their addresses kept, and memory() reports the device bytes after.  A shrink takes each plane's coldest device
+   * pages (by the routes the backend ranks experts by; ties the highest page first, so a layer's low slots stay) and
+   * remembers them; a grow brings back first the pages shrinks took since the last page exchange, the last taken
+   * first (a prefill loan's return lands the split it lent from, as a request plan's way back does), then the hottest
+   * other host pages (ties the lowest page first).  Placeholder ABI 74: before, a grow took the hottest host pages
+   * and ties went by page order either way.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) unless the
    * sole open request entered the prefill quiescence barrier (begin = 2); 2 (refused,
    * nothing moved, and never otherwise for this load) where it maps no expert whose residency moves (every expert
    * resident, cold experts computed on the CPU or exchanged, residency changes off, or its pages failed before); 0
@@ -1512,7 +1518,7 @@ typedef struct flyx_backend_api {
    * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
    * which case the planner falls back to kDefaultLinkBytesPerMs. */
   int (*link_rate)(double* bytes_per_ms);
-  /* Placeholder ABI 68: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
+  /* Placeholder ABI 74: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
   int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
 } flyx_backend_api;
