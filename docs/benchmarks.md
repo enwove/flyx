@@ -294,9 +294,11 @@ EAGLE-4 against their authors' own implementations in SGLang.
 
 ### Block drafters on Qwen3.8-27B and Qwen3-8B: DSpine, DFlash2, DFlash, MTP
 
-One RTX PRO 6000 Blackwell Server Edition (96 GB, driver `595.112.07`; flyx Release,
+An RTX PRO 6000 Blackwell Server Edition for each table (96 GB; flyx Release,
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real` with CUDA 13.0's `nvcc`), greedy, thinking off unless said, up to 1024
-new tokens a prompt, each prompt in a fresh session, every row of both tables from one run of this build:
+new tokens a prompt, each prompt in a fresh session, each table from one run of one build: the Qwen3.8-27B table flyx
+at #9 (74fb8e61) on driver `595.112.07`, the Qwen3-8B table #95's series as it was on 9329c480, on a Modal instance
+(driver `620.70.06`):
 
 - **Qwen3.8-27B**: `QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4` (`4a22293a`, its MTP layer kept; `a07bf63e` changes its README
   alone), converted once with `z-lab/Qwen3.8-27B-DFlash2` (`50307d4c`, block 8) and once with
@@ -373,20 +375,20 @@ Decode `tok/s` (tokens a round). Every drafted answer is plain decoding's, token
 
 | Qwen3-8B | plain | DFlash | DSpine | DFlash, 15 drafts | DSpine, 15 drafts | Tencent's plugin (SGLang), 15 drafts |
 |---|---:|---:|---:|---:|---:|---:|
-| GSM8K | 87.7 | 417.5 (5.86) | 649.5 (9.16) | 428.8 (6.12) | **684.4** (9.92) | 659.2 (10.00) |
-| MATH-500 | 87.9 | 483.5 (6.87) | 581.3 (8.25) | 494.7 (7.06) | **601.1** (8.63) | 592.3 (8.81) |
-| HumanEval | 87.9 | 424.8 (5.98) | 514.0 (7.19) | 434.9 (6.18) | **543.8** (7.81) | 531.3 (7.85) |
-| MBPP | 87.8 | 418.5 (5.89) | 487.1 (6.79) | 431.4 (6.15) | **520.9** (7.50) | 513.5 (7.58) |
-| MT-Bench | 87.6 | 195.8 (2.67) | **262.2** (3.51) | 190.7 (2.71) | 253.1 (3.61) | 242.1 (3.58) |
-| chat | 87.8 | 233.9 (3.20) | 322.9 (4.37) | 230.5 (3.26) | **324.7** (4.62) | 306.1 (4.57) |
-| GSM8K, thinking | 88.2 | 234.4 (3.18) | 301.5 (4.03) | 232.8 (3.28) | **305.0** (4.34) | 294.5 (4.39) |
-| MBPP, thinking | 87.7 | 225.1 (3.06) | **270.2** (3.56) | 221.5 (3.13) | 262.6 (3.73) | 248.5 (3.76) |
+| GSM8K | 96.3 | 470.3 (5.88) | 703.5 (8.73) | 481.6 (6.10) | **768.2** (9.82) | 659.2 (10.00) |
+| MATH-500 | 96.5 | 560.5 (7.11) | 667.7 (8.41) | 570.7 (7.24) | **692.5** (8.77) | 592.3 (8.81) |
+| HumanEval | 96.4 | 480.9 (6.11) | 579.6 (7.27) | 488.7 (6.18) | **611.5** (7.73) | 531.3 (7.85) |
+| MBPP | 96.4 | 474.6 (5.99) | 558.4 (6.95) | 487.2 (6.17) | **596.9** (7.56) | 513.5 (7.58) |
+| MT-Bench | 96.3 | 220.1 (2.67) | **294.9** (3.50) | 214.5 (2.71) | 285.3 (3.58) | 242.1 (3.58) |
+| chat | 96.5 | 262.5 (3.20) | 364.1 (4.37) | 259.4 (3.27) | **365.8** (4.58) | 306.1 (4.57) |
+| GSM8K, thinking | 96.6 | 261.0 (3.17) | 340.3 (4.06) | 260.3 (3.27) | **345.1** (4.32) | 294.5 (4.39) |
+| MBPP, thinking | 96.6 | 249.4 (3.01) | **298.4** (3.50) | 246.2 (3.09) | 293.0 (3.67) | 248.5 (3.76) |
 
-- DFlash's round costs what DSpine's does (the load-time timings: 13.65 / 13.91 / 14.75 ms for 3 / 7 / 15 drafts
-  against 13.06 / 13.30 / 14.55; plain decoding's 11.54), and DSpine accepts 1.2 to 1.6 times as many tokens a round
-  and is that much faster: GSM8K at 15 drafts 9.92 against 6.12 tokens a round, 684.4 against 428.8 tok/s.
-- On GSM8K DSpine accepts about what its authors report (at 15 drafts 9.92 tokens a round from its NVFP4 layer copies,
-  10.03 from its exact weights; theirs 10.55), DFlash too (6.12; theirs 6.32); on MT-Bench both less (3.61 and 2.71
+- DFlash's round costs about what DSpine's does (the load-time timings: 12.36 / 12.63 / 13.34 ms for 3 / 7 / 15 drafts
+  against 11.56 / 11.89 / 13.35; plain decoding's 10.56), and DSpine accepts 1.2 to 1.6 times as many tokens a round
+  and is that much faster: GSM8K at 15 drafts 9.82 against 6.10 tokens a round, 768.2 against 481.6 tok/s.
+- On GSM8K DSpine accepts about what its authors report (at 15 drafts 9.82 tokens a round from its NVFP4 layer copies,
+  9.99 from its exact weights; theirs 10.55), DFlash too (6.10; theirs 6.32); on MT-Bench both less (3.58 and 2.71
   against 5.63 and 4.26), in the same ratio.
 
 **Against Tencent's own implementation.** Their SGLang plugin (`Tencent/DSpine` at `d037a9b`; Python 3.12, CUDA 13.0)
@@ -404,11 +406,11 @@ python -m sglang.launch_server --model-path Qwen3-8B --speculative-algorithm DSP
 python -I bench/ab/sglang_bench.py plain_gsm8k.json --json sglang_gsm8k.json
 ```
 
-Its column was measured on another RTX PRO 6000 Blackwell Server Edition (driver `620.70.06`). flyx on that host,
-DSpine at 15 drafts: GSM8K 682.5, MATH-500 604.2, HumanEval 545.8, MBPP 523.5, MT-Bench 254.4, chat 326.2 tok/s,
-within 0.5% of this table's. Against the plugin at 15 drafts flyx is 1.4-6.1% faster on every set (8.3% on MT-Bench
-with widths chosen every round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's speculative answers were
-its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server without `--speculative-*`).
+Its column was measured on another RTX PRO 6000 Blackwell Server Edition (driver `620.70.06`, as the flyx rows').
+Against the plugin at 15 drafts flyx is 15.1-19.5% faster on every set (21.8% on MT-Bench with widths chosen every
+round), at about the same tokens a round: its round is shorter. Every flyx answer is plain decoding's; SGLang's
+speculative answers were its own plain decoding's in 8 of the 30 GSM8K prompts (`--same-as` a run of the server
+without `--speculative-*`).
 
 This GPU's table (`backends/cuda/variants/sm120/tables/rtxpro6000.toml`, `cuda_bench tune gemm` on the four bf16
 GEMMs Qwen3-8B runs, on bf16 inputs, driver `620.70.06`) gives them rules of their own at 1..16 rows, bit-identical

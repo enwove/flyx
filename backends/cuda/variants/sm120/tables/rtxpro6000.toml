@@ -9,8 +9,8 @@
 # 2026-11-29, and this GPU's own bf16_fold, 2026-11-30; its head's, the three-part kernels of its W12 and bf16
 # copies, from `cuda_bench head`, GB/s of the copy's bytes); every other shape and family the RTX 5090's but the
 # prefill GEMMs' (its own prefill_tc rules, below).
-# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3's files, every answer plain
-# decoding's): GSM8K 750.1 tok/s, HumanEval 596.9, MT-Bench 278.5 (three bf16 parts: 695.0, 556.9, 259.3).
+# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts: docs/benchmarks.md section 3's Qwen3-8B table (GSM8K 768.2
+# tok/s, HumanEval 611.5, MT-Bench 285.3, every answer plain decoding's).
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
