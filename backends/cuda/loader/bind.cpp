@@ -73,17 +73,18 @@ void say_cpu_path(const std::string& why) {
                why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
-// MoE layers kept whole: every expert on the device (OffloadPlan::kept_whole).
-void say_kept_whole(int layers, const std::string& why) {
+// MoE layers kept whole: every expert on the device (OffloadPlan::kept_whole), `layers` of them for `refusal`
+// (cpu_refusal: what the CPU path's kernels do not compute).
+void say_kept_whole(int layers, const std::string& refusal, const std::string& why) {
   static std::mutex mu;
   static std::set<std::string> said;
   std::lock_guard<std::mutex> lock(mu);
-  if (!said.insert(std::to_string(layers) + why).second) return;
+  if (!said.insert(std::to_string(layers) + refusal + why).second) return;
   std::fprintf(stderr,
-               "flyx-cuda: %d MoE layers keep every expert on the GPU: their cold experts take mapped expert pages "
-               "only, the CPU path's kernels computing a stored gate|up, or gate and up run apart, of SiTU or SwiGLU "
-               "with no expert bias, on its format's or 8-bit inputs (%s)\n",
-               layers, why.empty() ? "mapped expert pages unavailable" : why.c_str());
+               "flyx-cuda: %d MoE layers keep every expert on the GPU (%s): their cold experts take mapped expert "
+               "pages only, the CPU path's kernels computing a stored gate|up, or gate and up run apart, of SiTU or "
+               "SwiGLU with no expert bias, on its format's or 8-bit inputs (%s)\n",
+               layers, refusal.c_str(), why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
 // The state indices of the description -> this backend's tables.
@@ -2114,7 +2115,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->layer_major_model_refusal = offload.layer_major_refusal;
   m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
   if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
-  if (offload.kept_whole) say_kept_whole(offload.kept_whole, offload.cpu_why);
+  for (const auto& [refusal, layers] : offload.kept_whole_why) say_kept_whole(layers, refusal, offload.cpu_why);
   // Pre-grow the page file once for the load's planned page-locked bytes (offload plan, host embedding, and any
   // pinned PLE table) before the first page-locked allocation, matching the growth-inclusive budget they were planned
   // against so WDDM does not refuse an allocation mid-load before Windows extends the page file.

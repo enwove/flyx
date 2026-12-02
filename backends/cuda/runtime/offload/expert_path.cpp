@@ -256,7 +256,7 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
   auto layer_bytes = [&](const flyx_moe_block& f) -> size_t {
     return (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up)) + wbytes(f.down);
   };
-  // Mirror offload_plan.cpp:433-469: group distinct MoE layers by (n_experts, top_k), sort descending by total
+  // Mirror offload_plan.cpp:440-479: group distinct MoE layers by (n_experts, top_k), sort descending by total
   // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;

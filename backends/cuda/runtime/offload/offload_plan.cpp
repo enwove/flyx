@@ -302,17 +302,24 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
     for (int w : projections(*layers.at(trained[l].weights))) plan.hot[w] = keep[l];
 }
 
-bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f) {
+std::string cpu_refusal(const flyx_model_desc& d, const flyx_moe_block& f) {
   // The inputs the GPU's kernels give the experts' resident part and staged banks: their format's or 8 bits (bf16 and
   // MXFP8 inputs take planes the CPU path's banks do not hold)
   auto inputs = [&](int w) {
     const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
     return a == FLYX_ACT_FORMAT || a == FLYX_ACT_Q8;
   };
-  return (f.gate_up >= 0 || f.separate_gate_up) && (f.act == FLYX_MOE_SITU || f.act == FLYX_MOE_SWIGLU) &&
-         f.gate_b < 0 && f.up_b < 0 && f.down_b < 0 && inputs(f.gate_up < 0 ? f.gate : f.gate_up) &&
-         (f.gate_up >= 0 || inputs(f.up)) && inputs(f.down);
+  std::string why;
+  auto add = [&](const char* what) { why += (why.empty() ? "" : ", ") + std::string(what); };
+  if (f.gate_up < 0 && !f.separate_gate_up) add("gate and up stacked at load");
+  if (f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_SWIGLU) add("the clamped SwiGLU");
+  if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) add("expert biases");
+  if (!inputs(f.gate_up < 0 ? f.gate : f.gate_up) || (f.gate_up < 0 && !inputs(f.up)) || !inputs(f.down))
+    add("bf16 or MXFP8 inputs");
+  return why;
 }
+
+bool cpu_computes_experts(const flyx_model_desc& d, const flyx_moe_block& f) { return cpu_refusal(d, f).empty(); }
 
 std::vector<BoundExperts> bound_experts(const flyx_model_desc& d, const flyx_moe_block& f, bool packed) {
   auto layout = [&](int w) {
@@ -448,9 +455,12 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (!mapped && !cpu_computes_experts(d, f)) {
+    if (const std::string refusal = mapped ? std::string() : cpu_refusal(d, f); !refusal.empty()) {
       // Every expert stays on the device: off the mapped path where the CPU path does not compute the layer.
-      if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) ++plan.kept_whole;
+      if (o.gpu_experts < f.n_experts && seen.insert(first(f)).second) {
+        ++plan.kept_whole;
+        ++plan.kept_whole_why[refusal];
+      }
       for (int w : projections(f)) plan.hot[w] = f.n_experts;
       continue;
     }
