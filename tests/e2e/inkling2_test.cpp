@@ -3263,6 +3263,12 @@ const flyx_backend_api* loan_mock_entry() { return &g_loan_mock_api; }
 
 void test_prefill_loans_exec(const std::string& model_path) {
   std::printf("\n-- Prefill loans execution & multi-session yield tests --\n");
+  const os::ScopedHostMemoryForTest host_memory([] {
+    os::HostMemory m;
+    m.total = m.host_total = 32ull << 30;
+    m.available = m.host_available = 24ull << 30;
+    return m;
+  });
   // Keep cpu_ref backend alive while mock delegates to it.
   auto cpu_eng = load_engine(model_path, "cpu_ref", {.max_ctx = 2048, .prefill_chunk = 256});
   g_loan_mock.cpu = cpu_eng->api();
@@ -3812,7 +3818,9 @@ void test_prefill_loans_exec(const std::string& model_path) {
       const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
       set_profile_dir("off");
       Engine e;
-      check(e.load(model_path, make_opts("auto"), &err), "loan subtest H load: " + err);
+      auto opts = make_opts("auto");
+      opts.verbose = true;
+      check(e.load(model_path, opts, &err), "loan subtest H load: " + err);
       set_profile_dir(saved_dir.c_str());
       const std::vector<int> seed(g_loan_mock.residency_history.begin(), g_loan_mock.residency_history.end());
       check(seed.size() >= 2 && seed[0] == 0 && seed[1] == 2,
