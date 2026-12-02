@@ -2223,11 +2223,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     return s;
   };
   // Where the backend picked the CPU path itself (cold_path_auto) and a named drafter's load would fail on plain
-  // decoding's split (above), the load takes a path whose tokens no split moves (the GPU's bits): the hybrid under the
-  // q8 rounds (the owner's choice of 2026-11-30: of those the nearest to the CPU path's speed), or under the rounds the
-  // options name, and the mapped path where those are the tensor cores' (mma: the hybrid hands no gate|up to the CPU
-  // under them).  Plain decoding gives the same tokens with the same options (Gate 4 per path; the plan is
-  // drafter-aware, RFC 3.8).  It starts over from the state the first attempt had.
+  // decoding's split (above), the load takes a path whose tokens no split moves (expert_path=exact: the GPU's bits;
+  // the backend picks which, from the kernels the options name).  Plain decoding gives the same tokens with the same
+  // options (Gate 4 per path; the plan is drafter-aware, RFC 3.8).  It starts over from the state the first attempt had.
   struct StartState {
     int resident_experts, resident_layers, prefill_cap, ple_placement;
     interfaces::VisionDeviceMode vdev;
@@ -2255,15 +2253,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     plain_experts.reset();
     fitter = plan::ResidencyFitter{};
     session_host_least = 0;
-    const std::string rounds = interfaces::backend_opt_get(clean_backend_opts, "moe_nvfp4_rounds"),
-                      vec = interfaces::backend_opt_get(clean_backend_opts, "moe_vec");
-    const bool mma = rounds == "mma" || (rounds.empty() && vec == "0");
-    const std::string path = mma ? "mapped" : "hybrid";
-    const std::string extra =
-        "expert_path=" + path + (mma || !rounds.empty() || !vec.empty() ? "" : ",moe_nvfp4_rounds=q8");
+    const std::string extra = "expert_path=exact";
     clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + extra;
-    upsert_adj("expert_path", "auto", path,
-               "Cold experts on the " + path + " path (" + extra + ", the GPU's bits) beside --drafter " +
+    upsert_adj("expert_path", "auto", "exact",
+               "Cold experts on a path whose tokens no split moves (" + extra + ", the GPU's bits) beside --drafter " +
                    opt_.drafter + ": the CPU path would keep plain decoding's split, " + why +
                    " (plain decoding gives these tokens with " + extra + ")");
     log::info("flyx: %s beside --drafter %s, not auto's CPU path: plain decoding's split %s", extra.c_str(),

@@ -272,7 +272,8 @@ struct BackendOptions {
   int expert_hybrid_mode = 0;
   // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
   // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
-  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path); the option's
+  // exact is 1 or 2 once parsed (parse_options: the GPU's bits under the rounds the options name).  Under auto,
   // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
   // between loads (auto, 0 or a folder).
   int expert_path = 0;

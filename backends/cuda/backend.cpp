@@ -426,8 +426,8 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       {"expert_path",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu"}, err)) return false;
-         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : 0;
+         if (!check_choice(key, val, {"auto", "mapped", "hybrid", "cpu", "exact"}, err)) return false;
+         o->expert_path = val == "mapped" ? 1 : val == "hybrid" ? 2 : val == "cpu" ? 3 : val == "exact" ? 4 : 0;
          return true;
        },
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
@@ -958,6 +958,19 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
     if (!found->parse(key, val, o, err)) return false;
   }
   if (o->profile) o->graphs = false;  // a timed node needs its kernels launched one by one
+  // expert_path=exact (the engine's pick beside a named drafter, where auto's CPU path would keep plain decoding's
+  // split): a path whose tokens no split moves, the GPU's bits.  The hybrid under the rounds the options name, or under
+  // the q8 rounds where they name none (the owner's choice of 2026-11-30: of those the nearest to the CPU path's speed),
+  // and the mapped path where they name the tensor cores' (the hybrid hands no gate|up to the CPU under them).  Resolved
+  // here, after every option of the text, so the rest of the backend sees only mapped or hybrid.
+  if (o->expert_path == 4) {
+    const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
+    if (!rounds_given) {
+      o->kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      o->nvfp4_rounds_given = true;
+    }
+    o->expert_path = rounds_given && nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma ? 1 : 2;
+  }
   return true;
 }
 
