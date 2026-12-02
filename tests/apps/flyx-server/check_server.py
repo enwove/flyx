@@ -82,6 +82,10 @@ def tool_choice_checks(cl: Client, model: str):
           "response_format json_schema: the answer fits the schema", (m or {}).get("content", "")[:200])
     st, r, m, calls = ask("Hi", tools=[WEATHER], tool_choice={"type": "function", "function": {"name": "nope"}})
     check(st == 400 and "error" in r, "tool_choice naming an unknown tool -> 400", json.dumps(r)[:200])
+    st, r, m, calls = ask("Weather in Paris, as JSON.", tools=[WEATHER], tool_choice="required",
+                          response_format={"type": "json_object"})
+    check(st == 400 and "cannot be combined with response_format" in r.get("error", {}).get("message", ""),
+          "tool_choice required with response_format -> 400", json.dumps(r)[:200])
 
 
 def streaming_flag_checks(cl: Client, model: str):

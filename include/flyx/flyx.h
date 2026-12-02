@@ -117,7 +117,9 @@ typedef struct {
    * text): tool_choice ("auto", "none", "required" or {"type": "function",
    * "function": {"name": ...}}) and response_format ({"type": "json_object"}
    * or {"type": "json_schema", "json_schema": {"schema": {...}}}). Tool calls
-   * are held to their tools' schemas and a JSON answer to its schema. */
+   * are held to their tools' schemas and a JSON answer to its schema; a
+   * tool_choice that requires a call ("required" or a function) together with
+   * a JSON response_format is refused. */
   const char* tool_choice_json;
   const char* response_format_json;
   int32_t single_tool_call;  /* chat only: 1 = at most one tool call per reply */
