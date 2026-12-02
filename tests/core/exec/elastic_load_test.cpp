@@ -3872,7 +3872,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload keeps drafter when saved_ms ~ 0 (drafter=" + std::string(e.drafter()) +
               ", kept=" + std::to_string(kept) + "): " + err);
   }
-  {  // Warm-placed cold_host_share (ABI 67): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
+  {  // Warm-placed cold_host_share (ABI 75): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
      // drafter, but warm placement leaves only 0.1% cold traffic -> small saved_ms -> drafter stays enabled!
     setup_moe(1e3, 20000, 15000);
     g_mapped_cold_host_share = 0.001;
@@ -3909,7 +3909,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload fallback 90% floor keeps fast drafter when resident_visit_ms == 0 (drafter=" +
               std::string(e.drafter()) + "): " + err);
   }
-  {  // Hardware-derived resident_visit_ms floor (ABI 67):
+  {  // Hardware-derived resident_visit_ms floor (ABI 75):
      // (a) High resident floor (moe_visits * resident_visit_ms = 18 ms on 20 ms plain) bounds max_reclaim_ms <= 2 ms,
      //     so the 8 ms drafter stays enabled even with tiny mapped_rate = 1.0 B/ms (where 90% fallback dropped to 2 ms).
     setup_moe(1.0, 20000, 8000);
@@ -5613,14 +5613,14 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
           "write packed recommended fixtures for offload drafter policy: " + werr);
   }
 
-  // 2) Finite mapped-read rate (ABI 67 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
+  // 2) Finite mapped-read rate (ABI 75 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
   ScopedFakeClock fake_clock;
   //    With 4 resident experts + 512 MiB DFlash2, reclaiming DFlash2 recovers 4 experts (512 MiB pinned).
-  //    plain ~ 20.3 ms, drafter (8 ms delay + ~2.2 ms cpu_ref) ~ 10.2 ms (beats 20.3 ms plain at any p >= 0!).
-  //    - At mapped_read_bytes_per_ms = 35e6 B/ms -> saved_ms = 15.3 ms -> plain_ms_est ~ 5.0 ms ->
+  //    On the virtual clock, plain = 20.0 ms and the slow drafter = 8.0 ms (beats 20.0 ms plain at any p >= 0!).
+  //    - At mapped_read_bytes_per_ms = 35e6 B/ms -> saved_ms = 15.3 ms -> plain_ms_est ~ 4.7 ms ->
   //      auto-disables drafter and reclaims all 8 experts!
-  //    - At mapped_read_bytes_per_ms = 1e12 B/ms -> saved_ms ~ 0 -> plain_ms_est ~ 20.3 ms -> keeps drafter!
-  //    - Fast drafter (0.1 ms delay -> ~2.3 ms) even at 35e6 B/ms -> beats 5.0 ms -> keeps drafter!
+  //    - At mapped_read_bytes_per_ms = 1e12 B/ms -> saved_ms ~ 0 -> plain_ms_est ~ 20.0 ms -> keeps drafter!
+  //    - Fast drafter (0.1 ms virtual delay) even at 35e6 B/ms -> beats 4.7 ms -> keeps drafter!
   {
     auto setup_mapped = [&](double mapped_rate, int draft_us) {
       reset_hooks();

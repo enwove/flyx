@@ -9,13 +9,17 @@
 //
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
-// appears earlier, one round is in flight instead of two.  A lookup round
-// that accepts fewer than kLookupWorth drafts cost more than the drafter's
-// round would have (a chance match): lookup then rests for kLookupRest tokens.
-// Nor is a round looked up (of any width) where the controller would run a drafter whose state
-// follows its own rounds only (DV's canvas, SpecController): a lookup round would
-// leave that state behind, and the drafter's next round would have to warm it up
-// again.
+// appears earlier and lookup is expected to pay, one round is in flight instead
+// of two.  On the first eligible repeating-text opportunity of each reply
+// (!lookup_tried_), lookup probes the widest narrow width once regardless of
+// baseline cost (matching how SpecController probes untried drafters once
+// before judging them); thereafter, lookup is taken only when its best expected
+// tokens/ms beats the plain/drafter baseline rate.  A lookup round that accepts
+// fewer than kLookupWorth drafts or realizes fewer tokens/ms than baseline
+// rests for kLookupRest tokens.  Nor is a round looked up (of any width) where
+// the controller would run a drafter whose state follows its own rounds only
+// (DV's canvas, SpecController): a lookup round would leave that state behind,
+// and the drafter's next round would have to warm it up again.
 //
 // The generation loop launches what next() names and reports each result; it
 // holds no speculation policy of its own.

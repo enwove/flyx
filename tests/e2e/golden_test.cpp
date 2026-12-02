@@ -1428,6 +1428,71 @@ void wide_rounds(const std::string& model, const std::string& backend, const std
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
 }
 
+void fixed_cost_lookup(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
+  auto plain = make(model, backend, false);
+  auto no_dr = make(model, backend, true, "none", false, "", true);
+  auto plain_decode = [&](const std::vector<int32_t>& p, int n) {
+    Session sp(plain.get());
+    init_checked(sp);
+    GenerateRequest rq;
+    rq.prompt = p;
+    rq.max_new_tokens = n;
+    rq.ignore_eos = true;
+    std::vector<int32_t> out;
+    GenerateResult res;
+    std::string err;
+    if (generate(sp, rq, [&](std::string_view, const int32_t* t, int nt) {
+          out.insert(out.end(), t, t + nt);
+          return true;
+        }, &res, &err) != 0)
+      check(false, "fixed-cost lookup plain baseline failed: " + err);
+    return out;
+  };
+  const std::vector<int32_t> longer = plain_decode(prompt, 64);
+  std::vector<int32_t> again = longer;
+  again.insert(again.end(), longer.begin(), longer.end());
+  const std::vector<int32_t> want = plain_decode(again, 128);
+  GenerateRequest rq;
+  rq.prompt = again;
+  rq.max_new_tokens = 128;
+  rq.ignore_eos = true;
+
+  Session s(no_dr.get());
+  init_checked(s);
+  const std::vector<double> plain_ms(no_dr->widths().size(), 1.0);
+  const std::vector<double> lk_ms(no_dr->lookup_widths().size(), 1.0);
+  SharedTokens lk_shared;
+  lk_shared.resize(plain_ms.size());
+  s.rounds().configure(&no_dr->widths(), &no_dr->round_drafters(), &plain_ms, &no_dr->lookup_widths(),
+                       &no_dr->round_trunks(), &lk_ms, nullptr, nullptr, 0, &lk_shared);
+  std::vector<flyx_round_result> trace;
+  std::vector<int> rounds;
+  s.trace = &trace;
+  s.trace_rounds = &rounds;
+  std::vector<int32_t> got;
+  GenerateResult res;
+  std::string err;
+  const bool ok =
+      generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
+        got.insert(got.end(), t, t + nt);
+        return true;
+      }, &res, &err) == 0;
+  s.trace = nullptr;
+  s.trace_rounds = nullptr;
+  int lk_rounds = 0, post_probe_acc = 0;
+  for (size_t k = 0; k < rounds.size(); ++k) {
+    if (rounds[k] == -1) {
+      ++lk_rounds;
+      if (lk_rounds >= 2 && k < trace.size()) post_probe_acc += trace[k].n_accepted;
+    }
+  }
+  check(ok && got == want && lk_rounds >= 2 && post_probe_acc > 0,
+        "fixed-cost lookup runs both initial probe and subsequent cost-selected accepted rounds (" +
+            std::to_string(lk_rounds) + " lookup rounds, " + std::to_string(post_probe_acc) +
+            " post-probe accepted drafts)" + (ok ? "" : ": " + err));
+}
+
+
 flyx_graph_stats graph_stats(Engine* e, Session& s);
 
 // Strata's copies in host memory read through the copy ring a chunk of the scan's splits at a time
@@ -2968,10 +3033,35 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
         k += i == -1 ? 'L' : i < 0 ? '.' : i == int(plain) ? 'p' : i == int(warm) ? 'w' : i == int(narrow) ? 'n' : 'W';
       return k;
     };
-    const Run looked = run(make(model, backend, true, "none", false, "", true).get(), {}, again, n);
+    auto no_dr = make(model, backend, true, "none", false, "", true);
+    const Run looked = run(no_dr.get(), {}, again, n);
     check(looked.tokens == want_again && count(looked, -1) > 0,
           at + "  the text repeats: a reply without a drafter has lookup rounds (" + std::to_string(count(looked, -1)) +
               ")");
+    {
+      // Fixed costs (plain = 1.0 ms, every lookup width = 1.0 ms) ensure that after the single untried probe,
+      // subsequent lookup rounds are chosen on measured rate rather than falling back to plain on slow reference runs.
+      const std::vector<double> plain_ms(no_dr->widths().size(), 1.0);
+      const std::vector<double> lk_ms(no_dr->lookup_widths().size(), 1.0);
+      SharedTokens lk_shared;
+      const Run looked_fixed =
+          run(no_dr.get(), {}, again, n, {}, SamplingParams{}, [&](RoundChooser& c) {
+            lk_shared.resize(plain_ms.size());
+            c.configure(&no_dr->widths(), &no_dr->round_drafters(), &plain_ms, &no_dr->lookup_widths(),
+                        &no_dr->round_trunks(), &lk_ms, nullptr, nullptr, 0, &lk_shared);
+          });
+      int lk_rounds = 0, post_probe_acc = 0;
+      for (size_t k = 0; k < looked_fixed.rounds.size(); ++k) {
+        if (looked_fixed.rounds[k] == -1) {
+          ++lk_rounds;
+          if (lk_rounds >= 2 && k < looked_fixed.trace.size()) post_probe_acc += looked_fixed.trace[k].n_accepted;
+        }
+      }
+      check(looked_fixed.tokens == want_again && lk_rounds >= 2 && post_probe_acc > 0,
+            at + "  fixed-cost lookup runs both initial probe and subsequent cost-selected accepted rounds (" +
+                std::to_string(lk_rounds) + " lookup rounds, " + std::to_string(post_probe_acc) +
+                " post-probe accepted drafts)");
+    }
     auto x = make(model, backend, true, "dv", false, "", true, 512, -1);
     auto costs = [&](double tree) {
       std::vector<double> ms(x->widths().size(), 1.0);
@@ -4171,6 +4261,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     dv_chat_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), dv_drafts);
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  fixed_cost_lookup(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   return flyx::test::finish("golden_test");
 }
