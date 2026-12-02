@@ -865,8 +865,9 @@ void test_mapped_separate(const std::string& dir, bool fused) {
   // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
   // 4 MiB); at 16 and 24 they come to about as much.
   for (const auto& [split, smaller] : std::vector<std::pair<std::string, bool>>{
-           {",gpu_experts=0", true}, {",gpu_experts=8", true}, {",gpu_experts=16,expert_prefill_min=2", false},
-           {",gpu_experts=24,expert_gather=0", false}, {",gpu_experts=4,expert_overlap=0", true}}) {
+           {",gpu_experts=0", true}, {",gpu_experts=0,expert_adapt=0", true}, {",gpu_experts=8", true},
+           {",gpu_experts=16,expert_prefill_min=2", false}, {",gpu_experts=24,expert_gather=0", false},
+           {",gpu_experts=4,expert_overlap=0", true}}) {
     Engine e;
     load(e, split);
     const auto est = estimate(e, split);

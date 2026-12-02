@@ -1157,6 +1157,7 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     std::shared_ptr<flyx::cuda::SplitRound> split;
+    uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped

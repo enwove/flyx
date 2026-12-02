@@ -275,14 +275,15 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
     mapped.owner = this;
-    mapped.gather = &h.gather;
+    mapped.gather = h.gather;
     mapped.resident = h.resident;
     block.mapped = &mapped;
     h.top_k = block.top_k;
     ++h.visits;
-    h.gather = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
+    h.gather[0] = false;
+    h.gather[1] = expects_cold_route(block.n_experts, block.n_experts - resident, block.top_k);
     const int configured = model->opt.expert_prefill_min;
-    if (model->opt.keep_expert_archive && h.gather)
+    if (model->opt.keep_expert_archive && h.gather[1])
       mapped.stage_min_rows =
           std::max(2, configured < 0 ? rows_per_expert_route(block.n_experts, block.top_k) : configured);
   }
@@ -326,7 +327,7 @@ bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot
 // plan_lowered serializes writers with the model graph mutex. A sequence freezes its row capacity
 // before sizing its arena and uses ordinary mapped loads for a wider plan lowered later.
 void ExpertAddressSpace::note_rows(int rows) {
-  if (rows > 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
+  if (rows >= 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
 }
 
 bool ExpertAddressSpace::holds(std::pair<int, int> layer, int weight) const {
@@ -345,12 +346,17 @@ bool ExpertAddressSpace::resident(std::pair<int, int> pair, size_t slot) const {
   return true;
 }
 
-void ExpertAddressSpace::select_gather() {
+void ExpertAddressSpace::select_gather(bool r1_only) {
   int kept = 0, classes = 0;
+  bool changed = false;
+  auto set_flag = [&](std::atomic<bool>& flag, bool value) {
+    if (flag.exchange(value, std::memory_order_relaxed) != value) changed = true;
+  };
   for (auto& [pair, h] : histograms_) {
     // The hybrid's kernels in a layer's rounds of each row class where a visit, its routes on host experts as often as
     // the layer's routes go to the CPU's now, is expected to save more with them than they cost (hybrid_visit_gain).
-    if (const MappedExpertPair* layer = h.hybrid_layer) {
+    if (!r1_only && h.hybrid_layer) {
+      const MappedExpertPair* layer = h.hybrid_layer;
       uint64_t total = 0, host = 0;
       for (size_t i = 0; i < h.order.scores.size(); ++i) {
         total += h.order.scores[i];
@@ -360,44 +366,66 @@ void ExpertAddressSpace::select_gather() {
         const int pairs = std::min((wide ? kHybridTakeWideRows : 1) * h.top_k, layer->gate.mat.n_experts);
         const double gain =
             hybrid_visit_gain(layer->hybrid_take[wide], layer->hybrid_value[wide], pairs, double(host) / double(total));
-        h.hybrid[wide] = gain > 0;
+        set_flag(h.hybrid[wide], gain > 0);
       }
       for (int wide = 0; wide < 2; ++wide) kept += h.hybrid[wide].load(), ++classes;
     }
-    // Each layer gathers from its own share of rows with a host expert (kGatherRowShare): its recent decode rows where it
-    // has some, else its routing scores.  One model-wide share against half the rows turned gathering off in every
-    // layer once a well-placed profile brought it under, though rows still read host experts 40 to 50% of the time:
-    // a server's next new session then decoded at half speed (IQ3_XXS at 71 of 128, 48.1 -> 20.1 tok/s; RTX 5070 Ti,
+    // Each layer gathers from its own share of rows with a host expert (kGatherRowShare) for multi-row rounds, and from
+    // its expected cold routes per row against the load-time measured single-row gather saving/overhead (measure_reads)
+    // for single-row decode rounds: its recent decode rows where it has some, else its routing scores, else uniform
+    // slot occupancy on cold start.  One model-wide share against half the rows turned gathering off in every layer
+    // once a well-placed profile brought it under, though rows still read host experts 40 to 50% of the time: a
+    // server's next new session then decoded at half speed (IQ3_XXS at 71 of 128, 48.1 -> 20.1 tok/s; RTX 5070 Ti,
     // PCIe 5.0 x16, Core Ultra 7 265F).  On multi-session servers with an empty profile (RTX 5070 Ti, PCIe 5.0 x16, Core
     // Ultra 7 265K), against that rule, always and never: Q2_K_XL 96 141.3 tok/s (126.1, 141.8, 122.1), Q2_K_XL 112
     // 166.3 (158.0, 150.8, 161.3: some layers gather, others not), IQ3_XXS 71 101.5 (101.5, 100.0, 55.9); from 30%
     // of the rows IQ3_XXS fell to 97.4.
-    double share;
+    double share = -1, cold_routes = 0;
     if (h.observed_rows > 0) {
       share = h.observed_host_rows / h.observed_rows;
+      cold_routes = h.observed_cold_routes / h.observed_rows;
     } else {
       uint64_t total = 0, cold = 0;
+      size_t cold_slots = 0;
       for (size_t i = 0; i < h.order.scores.size(); ++i) {
+        const bool is_cold = !resident(pair, h.order.slot[i]);
+        cold_slots += is_cold;
         total += h.order.scores[i];
-        if (!resident(pair, h.order.slot[i])) cold += h.order.scores[i];
+        if (is_cold) cold += h.order.scores[i];
       }
-      if (!total) continue;
-      share = host_row_share(double(total), double(cold), h.top_k);
+      if (total > 0) {
+        share = host_row_share(double(total), double(cold), h.top_k);
+        cold_routes = double(h.top_k) * double(cold) / double(total);
+      } else if (!h.order.slot.empty()) {
+        cold_routes = double(h.top_k) * double(cold_slots) / double(h.order.slot.size());
+      }
     }
-    h.gather = share >= kGatherRowShare;
+    if (!r1_only && share >= 0) set_flag(h.gather[1], share >= kGatherRowShare);
+    const bool r1 = r1_gather_save_per_cold_ > 0 && cold_routes * r1_gather_save_per_cold_ > r1_gather_overhead_;
+    set_flag(h.gather[0], r1);
   }
+  if (changed) gather_gen_.fetch_add(1, std::memory_order_relaxed);
   if (verbose_) {
-    int on = 0;
-    for (auto& [_, h] : histograms_) on += h.gather.load();
-    if (on != gathering_)
-      std::fprintf(stderr, "flyx-cuda: verification rounds gather host experts in %d of %zu layers\n", on,
+    int on_r1 = 0, on = 0;
+    for (auto& [_, h] : histograms_) {
+      on_r1 += h.gather[0].load(std::memory_order_relaxed);
+      on += h.gather[1].load(std::memory_order_relaxed);
+    }
+    if (on_r1 != gathering_r1_)
+      std::fprintf(stderr, "flyx-cuda: single-row rounds gather host experts in %d of %zu layers\n", on_r1,
                    histograms_.size());
-    gathering_ = on;
+    gathering_r1_ = on_r1;
+    if (!r1_only) {
+      if (on != gathering_)
+        std::fprintf(stderr, "flyx-cuda: verification rounds gather host experts in %d of %zu layers\n", on,
+                     histograms_.size());
+      gathering_ = on;
+    }
   }
-  if (verbose_ && classes && kept != hybrid_kept_)
+  if (!r1_only && verbose_ && classes && kept != hybrid_kept_)
     std::fprintf(stderr, "flyx-cuda: hybrid cold experts: rounds with the hybrid's kernels in %d of %d layer row "
                          "classes (where a visit is expected to save more than they cost)\n", kept, classes);
-  hybrid_kept_ = kept;
+  if (!r1_only) hybrid_kept_ = kept;
 }
 
 void ExpertAddressSpace::count_resident(size_t routes) {
@@ -455,6 +483,7 @@ void ExpertAddressSpace::observe(bool between_requests) {
       if (user_started_ || !warm_start_) {
         h.observed_rows = 0.5 * h.observed_rows + rows;
         h.observed_host_rows = 0.5 * h.observed_host_rows + host_rows;
+        h.observed_cold_routes = 0.5 * h.observed_cold_routes + double(cold);
       }
     }
   }
@@ -738,8 +767,9 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     CK(cudaStreamSynchronize(nullptr));
   }
   // Neither a cached slot frequency nor a startup calibration round describes verification of
-  // a user reply. Keep the loader's gather choice until the warm placement has served real rows.
-  if (mode != Placement::Load && (!warm_start_ || observed_rows_)) select_gather();
+  // a user reply. Keep the loader's verification gather choice until the warm placement has served real rows;
+  // single-row gather flags still track the updated residency.
+  if (mode != Placement::Load) select_gather(warm_start_ && !observed_rows_);
   if (verbose_ && priced)
     std::fprintf(stderr,
                  "flyx-cuda: redistributed %zu expert pages %s in %.1f ms, %.1f MB of experts swapped in %.1f of them: "
@@ -853,9 +883,9 @@ size_t ExpertAddressSpace::exchange_experts(double rows) {
 }
 
 double ExpertAddressSpace::read_ms_per_byte(const Histogram& h) const {
-  // A multirow round that gathers copies each host expert it routes to once (at the copy rate, for all its rows); the
+  // A round that gathers copies each host expert it routes to once (at the copy rate, for all its rows); the
   // others read host pages in place, at the rate the load measured (measure_reads), the copy rate where it did not.
-  if ((planned_rows() > 1 && h.gather.load(std::memory_order_relaxed)) || !(read_ms_per_byte_ > 0))
+  if (h.gather[planned_rows() > 1].load(std::memory_order_relaxed) || !(read_ms_per_byte_ > 0))
     return copy_ms_per_byte_;
   return read_ms_per_byte_;
 }
@@ -1118,10 +1148,9 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   if (moved) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
-    // promote's rule: on a warm start the loader's gather (and hybrid) choice stands until real rows were served;
-    // the request plans' seed at load (one expert a layer down and back) re-chose it from the profile's scores before
-    // any row.
-    if (!warm_start_ || observed_rows_) select_gather();
+    // promote's rule: on a warm start the loader's verification gather (and hybrid) choice stands until real rows
+    // were served; single-row gather flags still track the updated residency.
+    select_gather(warm_start_ && !observed_rows_);
   }
   out->pages = moved;
   out->bytes = uint64_t(moved) * granule_;
@@ -1263,7 +1292,10 @@ void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
     // hit rate.
     std::vector<std::pair<std::atomic<bool>*, bool>> held;
     if (warm_start_ && sessions_ > 1)
-      for (auto& [_, h] : histograms_) held.emplace_back(&h.gather, h.gather.load());
+      for (auto& [_, h] : histograms_) {
+        held.emplace_back(&h.gather[0], h.gather[0].load(std::memory_order_relaxed));
+        held.emplace_back(&h.gather[1], h.gather[1].load(std::memory_order_relaxed));
+      }
     try {
       promote(Placement::ColdPrompt, move_rows_);
       refused_moves_ = 0;
@@ -1271,7 +1303,10 @@ void ExpertAddressSpace::start_rounds(cudaStream_t stream) {
       move_refused(e);
       pending_ = true;  // a later boundary tries again
     }
-    for (auto [gather, value] : held) gather->store(value);
+    bool restored = false;
+    for (auto [gather, value] : held)
+      if (gather->exchange(value, std::memory_order_relaxed) != value) restored = true;
+    if (restored) gather_gen_.fetch_add(1, std::memory_order_relaxed);
   } catch (...) {
     failed_ = true;
     throw;
@@ -1755,17 +1790,18 @@ double replay_ms(cudaStream_t st, Launch launch, Before before, int reps, std::s
 // cannot measure.  value: what each count's take saves, and what the kernels cost a visit that hands none (the first
 // count's visit with them and a take of none, against alone).  note: the measured counts' takes.
 void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
-  if (!scratch_ || pairs_.empty()) return;
-  // A layer with experts whose pages (gate|up and down) are all on the device and others whose are all in host memory:
-  // decode reads a routed expert's every projection, and the down GEMM reads its host bytes at its own rate (timing
-  // the gate|up GEMM alone priced NVFP4's host reads at about half what a decoded token paid for them).
+  if ((!scratch_ && !model->opt.expert_gather) || pairs_.empty()) return;
+  // A layer with experts whose pages (gate|up, or separate gate and up, and down) are all on the device and others
+  // whose are all in host memory: decode reads a routed expert's every projection, and the down GEMM reads its host
+  // bytes at its own rate (timing the gate|up GEMM alone priced NVFP4's host reads at about half what a decoded token
+  // paid for them).  Where no layer has enough resident experts for an all-device reference (e.g. ge=0), fall back to
+  // an all-host layer so single-row gather can still be compared against direct reads.
   const MappedExpertPair* layer = nullptr;
-  std::vector<int> host, device;
+  const MappedExpertPair* host_only_layer = nullptr;
+  std::vector<int> host, device, fallback_host;
   double host_share = 0;
+  bool have_both = false;
   for (const auto& candidate : pairs_) {
-    // The visit timed is the stacked gate|up GEMM a round runs: a layer storing gate and up apart has none (where no
-    // layer stacks them, decode's reads are priced at the copy rate: read_ms_per_byte).
-    if (candidate.separate) continue;
     const ExpertMat& g = candidate.gate.mat;
     host.clear();
     device.clear();
@@ -1781,6 +1817,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     }
     if (int(host.size()) >= candidate.top_k && int(device.size()) >= candidate.top_k) {
       layer = &candidate;
+      have_both = true;
       const auto it = histograms_.find(candidate.weights);
       if (it != histograms_.end()) {
         double total = 0, cold = 0;
@@ -1792,20 +1829,32 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
       }
       break;
     }
+    if (!host_only_layer && int(host.size()) >= candidate.top_k) {
+      host_only_layer = &candidate;
+      fallback_host = host;
+    }
   }
-  if (!layer) return;
+  if (!layer) {
+    if (!host_only_layer || !model->opt.expert_gather) return;
+    layer = host_only_layer;
+    host = std::move(fallback_host);
+    device.clear();
+  }
   const ExpertMat& g = layer->gate.mat;
   const ExpertMat& d = layer->down.mat;
-  const int K = layer->hidden, N = g.N, I = N / 2, top_k = layer->top_k;
+  const int K = layer->hidden, I = layer->separate ? g.N : g.N / 2, E = g.n_experts, top_k = layer->top_k;
   // The visit decode runs: one row, its top_k routes, as many of them on host experts as the placement's scores send
-  // there (at least one), against the same visit with all on device experts: the gate|up GEMM with its activation,
-  // then the down GEMM.
-  const int n = std::clamp(int(std::lround(top_k * host_share)), 1, top_k);
-  size_t host_bytes = 0;  // an expert's bytes in host pages: its paged planes', gate|up and down
+  // there (at least one), against the same visit with all on device experts: gate/up with activation, then down.
+  const int n = have_both ? std::clamp(int(std::lround(top_k * host_share)), 1, top_k) : top_k;
+  size_t host_bytes = 0;  // an expert's bytes in host pages: its paged planes', gate/up and down
   for (const auto& plane : planes_)
     if (holds(layer->weights, plane.weight) && !plane.hot.empty()) host_bytes += plane.stride;
+  const bool can_gather = model->opt.expert_gather && top_k <= E;
+  const bool use_overlap = can_gather && model->opt.expert_overlap && layer->resident && top_k <= kGatherPlanPairs;
   std::vector<void*> buffers;
   cudaStream_t st = nullptr;
+  SideStream gs{};
+  cudaEvent_t gather_gate = nullptr;
   auto dev = [&](size_t bytes) {
     void* p = nullptr;
     CK(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
@@ -1815,25 +1864,35 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   try {
     MoeScratch sc{};
     sc.chunk_rows = 1;
-    sc.max_experts = g.n_experts;
+    sc.max_experts = E;
     sc.max_top_k = top_k;
     sc.pairs = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
     sc.tasks = static_cast<MoeTask*>(dev(size_t(top_k) * sizeof(MoeTask)));
-    // The down GEMM's per-route outputs, as a round's scratch holds them: without down_buf, packed GGML skips 8-bit
-    // staging (can_q8) and NVFP4 falls back to k_moe_nvfp4_vec_sum (with moe_vec) or k_moe_nvfp4_down_serial.
-    sc.down_buf = static_cast<float*>(dev(size_t(top_k) * K * sizeof(float)));
+    // Aliases separate gate/up raw output [top_k, 2I] and down's per-route outputs [top_k, K], as state.cpp does:
+    // without down_buf, packed GGML skips 8-bit staging (can_q8) and NVFP4 falls back to serial down.
+    const size_t gu_or_down = std::max(size_t(2) * size_t(I), size_t(K));
+    sc.down_buf = static_cast<float*>(dev(size_t(top_k) * gu_or_down * sizeof(float)));
+    float* gu = sc.down_buf;
     sc.n_tasks = static_cast<int*>(dev(sizeof(int)));
     sc.stage_elems = size_t(top_k) * std::max(K, I);  // either GEMM's rows staged
     auto* staged = static_cast<uint8_t*>(dev(sc.stage_elems * sizeof(bf16)));
     sc.q8_a = reinterpret_cast<int8_t*>(staged);
     sc.bf16_a = reinterpret_cast<bf16*>(staged);
-    sc.q8_d = static_cast<float*>(dev(sc.stage_elems / 32 * sizeof(float)));
-    sc.q8_s = static_cast<float*>(dev(sc.stage_elems / 16 * sizeof(float)));
+    sc.q8_d = static_cast<float*>(dev(((sc.stage_elems + 31) / 32) * sizeof(float)));
+    sc.q8_s = static_cast<float*>(dev(((sc.stage_elems + 15) / 16) * sizeof(float)));
     auto* x = static_cast<float*>(dev(size_t(K) * sizeof(float)));
     auto* ids = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
     auto* act = static_cast<float*>(dev(size_t(top_k) * I * sizeof(float)));
     auto* weights = static_cast<float*>(dev(size_t(top_k) * sizeof(float)));
     auto* y = static_cast<float*>(dev(size_t(K) * sizeof(float)));
+    uint8_t* gathered = nullptr;
+    int* gather_ids = nullptr;
+    int* gather_slot = nullptr;
+    if (can_gather) {
+      gathered = static_cast<uint8_t*>(dev(gather_bytes(top_k)));
+      gather_ids = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
+      gather_slot = static_cast<int*>(dev(size_t(top_k) * sizeof(int)));
+    }
     const std::vector<float> even(static_cast<size_t>(top_k), 1.f / float(top_k));
     CK(cudaMemcpy(weights, even.data(), even.size() * sizeof(float), cudaMemcpyHostToDevice));
     std::vector<float> xh(static_cast<size_t>(K));
@@ -1842,38 +1901,159 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
     for (auto& v : xh) v = normal(rng);
     CK(cudaMemcpy(x, xh.data(), xh.size() * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    if (use_overlap) {
+      create_side(&gs);
+      CK(create_event_flags(&gather_gate, cudaEventDisableTiming));
+    }
     Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
     L.round_rows = true;
-    auto visit_ms = [&](int on_host) {
-      // Replay i takes the experts from windows at i over each list, so that no replay reads what the one before
-      // left in a cache: in decode the experts change from token to token.
-      auto route_for = [&](int i) {
-        std::vector<int> route(static_cast<size_t>(top_k));
-        for (int p = 0; p < top_k; ++p)
-          route[size_t(p)] = p < on_host ? host[(size_t(i) * on_host + p) % host.size()]
-                                         : device[(size_t(i) * (top_k - on_host) + p - on_host) % device.size()];
-        CK(cudaMemcpy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
-      };
-      route_for(0);
-      return replay_ms(st, [&] {
-        const int grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L);
-        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, grouped);
-      }, route_for, 9);
+    auto route_for = [&](int on_host, int i) {
+      std::vector<int> route(static_cast<size_t>(top_k));
+      for (int p = 0; p < top_k; ++p)
+        route[size_t(p)] = p < on_host ? host[(size_t(i) * on_host + p) % host.size()]
+                                       : device[(size_t(i) * (top_k - on_host) + p - on_host) % device.size()];
+      CK(cudaMemcpy(ids, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
     };
-    const double none = visit_ms(0), some = visit_ms(n);
-    if (none > 0 && some > none && host_bytes)
-      read_ms_per_byte_ = (some - none) / (double(n) * double(host_bytes));
-    if (verbose_)
-      std::fprintf(stderr, "flyx-cuda: decode reads host expert pages in place at %.1f GB/s (a one-row visit, gate|up "
-                           "and down, %d of its %d routes on host experts: %.1f us against %.1f us)\n",
-                   read_ms_per_byte_ > 0 ? 1e-6 / read_ms_per_byte_ : 0., n, top_k, 1e3 * some, 1e3 * none);
+    auto direct_ms = [&](int on_host) {
+      auto before = [&](int i) { route_for(on_host, i); };
+      before(0);
+      return replay_ms(st, [&] {
+        int grouped = 0;
+        if (layer->separate) {
+          moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
+          grouped = moe_gate_up(x, K, layer->up.mat, ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
+          swiglu(gu, 2 * I, I, act, I, top_k, st);
+        } else {
+          grouped = moe_gate_up(x, K, g, ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L);
+        }
+        moe_down(act, I, d, ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, grouped);
+      }, before, 9);
+    };
+    auto gather_ms = [&](int on_host) {
+      auto before = [&](int i) { route_for(on_host, i); };
+      before(0);
+      return replay_ms(st, [&] {
+        if (use_overlap) {
+          gather_plan(ids, top_k, layer->resident, E, top_k, gather_ids, gather_slot, st);
+          GatherPlanes gate_planes, down_planes;
+          const ExpertMat gate_copies = layer->gate.copies(gathered, top_k, &gate_planes);
+          const ExpertMat down_copies = layer->down.copies(gathered, top_k, &down_planes);
+          auto copy_beside = [&](const GatherPlanes& planes, cudaEvent_t copied) {
+            CK(cudaEventRecord(gs.fork, st));
+            CK(cudaStreamWaitEvent(gs.st, gs.fork, 0));
+            gather_copy(planes, ids, gather_slot, top_k, gs.st);
+            CK(cudaEventRecord(copied, gs.st));
+          };
+          const BankRange in_place{0, E}, copied{E, top_k};
+          if (layer->separate) {
+            GatherPlanes up_planes;
+            const ExpertMat up_copies = layer->up.copies(gathered, top_k, &up_planes);
+            const bool gate_q8 = moe_round_q8(g, 1, top_k, K, &sc);
+            const bool up_q8 = moe_round_q8(layer->up.mat, 1, top_k, K, &sc);
+            copy_beside(gate_planes, gather_gate);
+            if (gate_q8 || up_q8)
+              moe_stage_q8(x, K, K, 1, sc, (gate_q8 && moe_q8_mins(g)) || (up_q8 && moe_q8_mins(layer->up.mat)), st);
+            moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L, gate_q8,
+                             nullptr, in_place);
+            CK(cudaStreamWaitEvent(st, gather_gate, 0));
+            moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L,
+                             gate_q8, nullptr, copied);
+            copy_beside(up_planes, gather_gate);
+            moe_bank_gate_up(x, K, layer->up.mat, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+                             up_q8, nullptr, in_place);
+            CK(cudaStreamWaitEvent(st, gather_gate, 0));
+            moe_bank_gate_up(x, K, up_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L,
+                             up_q8, nullptr, copied);
+            copy_beside(down_planes, gs.join);
+            swiglu(gu, 2 * I, I, act, I, top_k, st);
+          } else {
+            const bool g_q8 = moe_round_q8(g, 1, top_k, K, &sc);
+            copy_beside(gate_planes, gather_gate);
+            if (g_q8) moe_stage_q8(x, K, K, 1, sc, moe_q8_mins(g), st);
+            moe_bank_gate_up(x, K, g, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, g_q8, nullptr,
+                             in_place);
+            CK(cudaStreamWaitEvent(st, gather_gate, 0));
+            moe_bank_gate_up(x, K, gate_copies, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L, g_q8,
+                             nullptr, copied);
+            copy_beside(down_planes, gs.join);
+          }
+          moe_bank_down(act, I, d, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, 0,
+                        {in_place, true});
+          CK(cudaStreamWaitEvent(st, gs.join, 0));
+          moe_bank_down(act, I, down_copies, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, 0,
+                        {copied, true});
+          moe_sum_slots(sc.down_buf, weights, 1, top_k, K, y, false, st);
+        } else {
+          const ExpertMat gate_s = layer->gate.gather(gathered, ids, gather_ids, top_k, st);
+          int grouped = 0;
+          if (layer->separate) {
+            moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu, 2 * I, &sc, L);
+            const ExpertMat up_s = layer->up.gather(gathered, ids, gather_ids, top_k, st);
+            grouped = moe_gate_up(x, K, up_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, false, gu + I, 2 * I, &sc, L);
+            swiglu(gu, 2 * I, I, act, I, top_k, st);
+          } else {
+            grouped = moe_gate_up(x, K, gate_s, gather_ids, 1, top_k, I, K, 0.f, 0.f, true, act, I, &sc, L);
+          }
+          const ExpertMat down_s = layer->down.gather(gathered, ids, gather_ids, top_k, st);
+          moe_down(act, I, down_s, gather_ids, weights, 1, top_k, K, I, y, K, false, &sc, L, nullptr, grouped);
+        }
+      }, before, 9);
+    };
+    if (have_both) {
+      const double none = direct_ms(0), some = direct_ms(n);
+      if (none > 0 && some > none && host_bytes)
+        read_ms_per_byte_ = (some - none) / (double(n) * double(host_bytes));
+      double g_none = -1, g_some = -1;
+      if (can_gather) {
+        g_none = gather_ms(0);
+        g_some = gather_ms(n);
+        if (none > 0 && some > 0 && g_none > 0 && g_some > 0) {
+          const double overhead = std::max(0.003, g_none - none);
+          const double save = ((some - none) - (g_some - g_none)) / double(n);
+          if (save > 0) {
+            r1_gather_overhead_ = overhead;
+            r1_gather_save_per_cold_ = save;
+          }
+        }
+      }
+      if (verbose_) {
+        std::fprintf(stderr, "flyx-cuda: decode reads host expert pages in place at %.1f GB/s (a one-row visit, %s "
+                             "and down, %d of its %d routes on host experts: %.1f us against %.1f us)\n",
+                     read_ms_per_byte_ > 0 ? 1e-6 / read_ms_per_byte_ : 0.,
+                     layer->separate ? "gate, up" : "gate|up", n, top_k, 1e3 * some, 1e3 * none);
+        if (can_gather && g_none > 0 && g_some > 0)
+          std::fprintf(stderr, "flyx-cuda: single-row gather %s: %.1f us against %.1f us at %d/%d host routes "
+                               "(%.1f us against %.1f us all-device; save %.1f us/cold, overhead %.1f us)\n",
+                       r1_gather_save_per_cold_ > 0 ? "measured" : "slower than direct", 1e3 * g_some, 1e3 * some, n,
+                       top_k, 1e3 * g_none, 1e3 * none, 1e3 * r1_gather_save_per_cold_, 1e3 * r1_gather_overhead_);
+      }
+    } else if (can_gather) {
+      const double some = direct_ms(top_k), g_some = gather_ms(top_k);
+      if (some > 0 && g_some > 0 && some > g_some + 0.003) {
+        r1_gather_overhead_ = 0.003;
+        r1_gather_save_per_cold_ = (some - g_some) / double(top_k);
+      }
+      if (verbose_ && some > 0 && g_some > 0)
+        std::fprintf(stderr, "flyx-cuda: single-row gather %s (all-host): %.1f us against %.1f us at %d/%d host routes "
+                             "(save %.1f us/cold)\n",
+                     r1_gather_save_per_cold_ > 0 ? "measured" : "slower than direct", 1e3 * g_some, 1e3 * some, top_k,
+                     top_k, 1e3 * r1_gather_save_per_cold_);
+    }
   } catch (const std::exception& e) {
     read_ms_per_byte_ = 0;  // priced at the copy rate instead
+    r1_gather_overhead_ = 0;
+    r1_gather_save_per_cold_ = 0;
     if (verbose_) std::fprintf(stderr, "flyx-cuda: decode's host reads not measured (%s)\n", e.what());
   }
+  if (gather_gate) cudaEventDestroy(gather_gate);
+  destroy_side(gs);
   if (st) cudaStreamDestroy(st);
   for (void* p : buffers) cudaFree(p);
   cudaGetLastError();
+  {
+    std::lock_guard lock(mutex_);
+    select_gather(true);
+  }
 }
 
 HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedExpertPair& layer, int rows,

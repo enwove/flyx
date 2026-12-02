@@ -90,10 +90,11 @@ struct MoeBlockOps {
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
              float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-             int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16, const ExpertMat* W_up);
+             int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16, BankRange bank,
+             const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, cudaStream_t st);
+               int dp4a, cudaStream_t st, BankRange bank);
   // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
 };
