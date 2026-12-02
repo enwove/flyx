@@ -1498,6 +1498,19 @@ int Engine::return_lent_experts(int base, int from, int* landed, flyx_residency_
   return result;
 }
 
+int Engine::open_request(Session& s) {
+  // The early check in advance() lets the scheduler keep running the owner. A loan on another thread can begin
+  // after that check. Hold the loan lock across this check and the backend boundary so admission and return agree.
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> loan_lock(loan_mu_);
+      if (!loan_held_elsewhere(s)) return api_->request_boundary(s.seq(), 1);
+      request_loan_yield();
+    }
+    os::sleep_us(1000);
+  }
+}
+
 void Engine::end_prefill_loan(Session& s, bool inside_request) {
   if (!owns_prefill_loan(s)) return;
   std::lock_guard<std::mutex> loan_lock(loan_mu_);
@@ -1518,11 +1531,6 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
     note_workspace(double(loan_.ws_bytes), -1, wall_free);
   }
   loan_.ws_lease.release();
-  // From here the session's passes run on the load's plan and width.
-  loan_.owner.store(nullptr, std::memory_order_release);
-  loan_.active.store(false, std::memory_order_release);
-  loan_.yield_requested.store(false, std::memory_order_release);
-
   const int base_experts = loan_.base_experts;
   const int from_experts = loan_.current_experts;
   flyx_residency_cost back{};
@@ -1553,6 +1561,10 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
     loan_.base_experts = -1;
     loan_.current_experts = -1;
   }
+  // Publish the end after the barrier and grow, so advance() can keep waiting without blocking the scheduler.
+  loan_.yield_requested.store(false, std::memory_order_release);
+  loan_.active.store(false, std::memory_order_release);
+  loan_.owner.store(nullptr, std::memory_order_release);
 }
 
 void Engine::settle_loan_return() {

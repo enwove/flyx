@@ -2902,6 +2902,7 @@ struct LoanMockState {
   std::vector<PrefillCall> prefill_calls;
   std::vector<int> decode_experts;
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
+  std::function<void()> before_prefill_barrier;
   std::string last_err;
   // keep_lent_pages' state, and the loan's moves in order, each with it: s shrink, g grow, l a temporary plan lowered,
   // x one refused, f one freed, p a loan pass; '+' kept, '-' not (loan_moves()).
@@ -2941,6 +2942,7 @@ struct LoanMockState {
     prefill_calls.clear();
     decode_experts.clear();
     on_prefill = nullptr;
+    before_prefill_barrier = nullptr;
     last_err.clear();
     keeping = false;
     moves.clear();
@@ -3144,6 +3146,7 @@ void loan_mock_plan_free(flyx_plan* p) {
 }
 
 int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
+  if (begin == 2 && g_loan_mock.before_prefill_barrier) g_loan_mock.before_prefill_barrier();
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
   if (begin == 1) {
     ++g_loan_mock.requests;
@@ -3541,9 +3544,16 @@ void test_prefill_loans_exec(const std::string& model_path) {
         return true;
       };
     };
+    const GenerateRequest req_a = request(prompt_1536, 8), req_b = request(prompt_64, 8), req_c = request(prompt_64, 4);
+    {
+      // Warm B's prompt so its next start can go straight from prepare() to admission without trying a loan.
+      GenerateRequest warm = req_b;
+      warm.keep_checkpoint = int(warm.prompt.size());
+      Generation gb(&sb, warm, {});
+      while (!gb.done()) gb.advance(true);
+    }
     g_loan_mock.prefill_calls.clear();
     g_loan_mock.refused_residency_calls = 0;
-    const GenerateRequest req_a = request(prompt_1536, 8), req_b = request(prompt_64, 8), req_c = request(prompt_64, 4);
     Generation ga(&sa, req_a, sink_to(&got_a));
     while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
     check(e.owns_prefill_loan(sa) && g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].is_loan,
@@ -3557,7 +3567,15 @@ void test_prefill_loans_exec(const std::string& model_path) {
     Generation gb(&sb, req_b, sink_to(&got_b));
     check(gb.advance(true) == Generation::Progress::kBusy && g_loan_mock.requests == 1 && e.owns_prefill_loan(sa),
           "loan subtest E: B waits to start while A's loan is held (no request of its own opened)");
+    bool waited_at_barrier = false;
+    g_loan_mock.before_prefill_barrier = [&] {
+      // Interleave B's admission after the wide plan was freed and before the backend sets A's barrier.
+      waited_at_barrier = g_loan_mock.loan_plans_live == 0 && gb.advance(false) == Generation::Progress::kBusy &&
+                          g_loan_mock.requests == 1;
+    };
     ga.advance(true);  // A's next pass boundary: the yield B asked for
+    g_loan_mock.before_prefill_barrier = nullptr;
+    check(waited_at_barrier, "loan subtest E: B cannot open between A freeing the plan and setting the barrier");
     check(!e.prefill_loan_active() && g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0 && g_loan_mock.boundary2_calls == 1,
           "loan subtest E: A ended its loan at the pass boundary, the barrier applied and the experts came back");

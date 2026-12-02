@@ -369,6 +369,8 @@ class Engine {
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   bool begin_prefill_loan(Session& s, int from, int to, std::string* note = nullptr);
+  // Open a backend request boundary after any other session's loan has finished returning.
+  int open_request(Session& s);
   // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay lent and settle_loan_return() finishes the return later.
