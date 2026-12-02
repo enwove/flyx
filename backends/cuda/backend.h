@@ -241,7 +241,7 @@ struct BackendOptions {
   int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
-  int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4 (ablation): host memory keeps such a store's values
+  int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4|nvfp4: query-relative exact window [q-W, q] + rounded store
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };

@@ -1353,13 +1353,14 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
   }
 }
 
-// cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [nh=16] [nkv=2] [hd=256] [keep=512]:
+// cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
+//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512]:
 // QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
 void bench_qsa(int argc, char** argv) {
   header();
   int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
-  int prec = kIndexFp32;
-  bool kv_fp8 = false, stages = false;
+  int prec = kIndexFp32, store = 0, slots_opt = 0;
+  bool kv_fp8 = false, stages = false, use_host = false;
   std::vector<int> row_counts, ctxs;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -1369,6 +1370,13 @@ void bench_qsa(int argc, char** argv) {
     else if (arg == "kv=fp16") kv_fp8 = false;
     else if (arg == "kv=fp8") kv_fp8 = true;
     else if (arg == "stages=1") stages = true;
+    else if (arg == "host=1") use_host = true;
+    else if (arg == "store=exact") store = 0;
+    else if (arg == "store=sym4") store = kQsaStoreSym4, use_host = true;
+    else if (arg == "store=q4_0") store = kQsaStoreQ4_0, use_host = true;
+    else if (arg == "store=k8v4") store = kQsaStoreK8V4, use_host = true;
+    else if (arg == "store=nvfp4") store = kQsaStoreNvfp4, use_host = true;
+    else if (arg.rfind("slots=", 0) == 0) slots_opt = std::atoi(arg.c_str() + 6), use_host = true;
     else if (arg.rfind("nh=", 0) == 0) nh = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
     else if (arg.rfind("hd=", 0) == 0) hd = std::atoi(arg.c_str() + 3);
@@ -1401,45 +1409,111 @@ void bench_qsa(int argc, char** argv) {
   DevParams* P;
   CK(cudaMalloc(&P, sizeof(DevParams)));
   const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  const char* snames[5] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
   const size_t kv_bytes = size_t(2) * nkv * hd * (kv_fp8 ? 1 : 2) + (kv_fp8 ? size_t(2) * nkv * 4 : 0);
   const size_t grp_bytes = prec == kIndexFp32 ? size_t(dim) * 4
                            : prec == kIndexFp16 ? size_t(dim) * 2
                                                 : size_t(dim) + sizeof(float);
   const double index_bpt = double(grp_bytes) / double(group);
-  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s): "
+  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s): "
               "us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
               nh, hd, nkv, heads, dim, group, keep * group, kv_fp8 ? "fp8" : "fp16", pnames[prec],
-              double(kv_bytes) + index_bpt, kv_bytes, index_bpt);
+              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "", double(kv_bytes) + index_bpt,
+              kv_bytes, index_bpt);
   const int raw_ring = ((max_rows + 128 + group - 1) / group) * group;
   for (int ctx : ctxs) {
     const int max_groups = ctx / group + 2;
     const int stride = ctx / group + 1;
     const size_t score_budget = size_t(32) << 20;
     const int tile = std::max(FLYX_MAX_ROWS, std::min(kIndexTileMax, int(score_budget / (size_t(stride) * 4))));
-    const size_t cells = size_t(ctx) * nkv * hd;
     KvRef kv{};
+    QsaCache qc{};
+    const QsaCache* qsa_ptr = nullptr;
     void *K = nullptr, *V = nullptr;
     float *ks = nullptr, *vs = nullptr;
-    if (kv_fp8) {
-      CK(cudaMalloc(&K, cells));
-      CK(cudaMalloc(&V, cells));
-      CK(cudaMalloc(&ks, size_t(ctx) * nkv * 4));
-      CK(cudaMalloc(&vs, size_t(ctx) * nkv * 4));
-      k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), cells, 31u, 0x20, 0x40);
-      k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), cells, 37u, 0x20, 0x40);
-      k_fill_f<<<256, 256>>>(ks, size_t(ctx) * nkv, 59u, 0.01f, 0.01f);
-      k_fill_f<<<256, 256>>>(vs, size_t(ctx) * nkv, 61u, 0.01f, 0.01f);
+    if (use_host) {
+      qc.group = group;
+      qc.keep = keep;
+      qc.sink = (keep + 1) * group;
+      qc.host_store = store;
+      qc.exact_window = store ? keep * group : 0;
+      qc.wide_rows = FLYX_MAX_ROWS;
+      qc.tail = (std::max(max_rows, FLYX_MAX_ROWS) + qc.exact_window + 3 * group - 1) / group * group;
+      qc.slots = slots_opt > 0 ? slots_opt : std::min(ctx / group + 1, std::max(keep * 8, 4096));
+      qc.slots = std::max(qc.slots, keep);
+      qc.nkv = nkv;
+      qc.row = int(size_t(nkv) * hd * (kv_fp8 ? 1 : sizeof(kv16)));
+      const int dev_cells = qc.sink + qc.slots * group + qc.tail;
+      const size_t dev_elems = size_t(dev_cells) * nkv * hd;
+      const size_t host_bytes = size_t(ctx) * qc.row;
+      CK(cudaHostAlloc(&qc.host_k, host_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&qc.host_v, host_bytes, cudaHostAllocMapped));
+      std::memset(qc.host_k, kv_fp8 ? 0x38 : 0x3c, host_bytes);
+      std::memset(qc.host_v, kv_fp8 ? 0x38 : 0x3c, host_bytes);
+      if (kv_fp8) {
+        CK(cudaHostAlloc(&qc.host_ks, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&qc.host_vs, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
+        for (size_t i = 0; i < size_t(ctx) * nkv; ++i) qc.host_ks[i] = 0.015f, qc.host_vs[i] = 0.015f;
+        CK(cudaMalloc(&K, dev_elems));
+        CK(cudaMalloc(&V, dev_elems));
+        CK(cudaMalloc(&ks, size_t(dev_cells) * nkv * 4));
+        CK(cudaMalloc(&vs, size_t(dev_cells) * nkv * 4));
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), dev_elems, 31u, 0x20, 0x40);
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), dev_elems, 37u, 0x20, 0x40);
+        k_fill_f<<<256, 256>>>(ks, size_t(dev_cells) * nkv, 59u, 0.01f, 0.01f);
+        k_fill_f<<<256, 256>>>(vs, size_t(dev_cells) * nkv, 61u, 0.01f, 0.01f);
+        kv.ks = ks;
+        kv.vs = vs;
+      } else {
+        CK(cudaMalloc(&K, dev_elems * 2));
+        CK(cudaMalloc(&V, dev_elems * 2));
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), dev_elems, 31u, -1.f, 2.f);
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), dev_elems, 37u, -1.f, 2.f);
+      }
       kv.k = K;
       kv.v = V;
-      kv.ks = ks;
-      kv.vs = vs;
+      kv.ring = dev_cells;
+      kv.sink = qc.sink;
+      kv.ring_pad = qc.slots * group;
+      CK(cudaMalloc(&qc.map, size_t(max_groups) * 4));
+      CK(cudaMalloc(&qc.owner, size_t(qc.slots) * 4));
+      CK(cudaMalloc(&qc.stamp, size_t(qc.slots) * 4));
+      CK(cudaMalloc(&qc.misses, size_t(kQsaCacheTile) * keep * 4));
+      CK(cudaMalloc(&qc.placed, size_t(kQsaCacheTile) * keep * 4));
+      CK(cudaMalloc(&qc.ctl, sizeof(QsaCtl)));
+      const size_t spill_cells = size_t(kQsaCacheTile) * keep * group;
+      CK(cudaMalloc(&qc.spill.k, spill_cells * qc.row));
+      CK(cudaMalloc(&qc.spill.v, spill_cells * qc.row));
+      if (kv_fp8) {
+        CK(cudaMalloc(&qc.spill.ks, spill_cells * nkv * 4));
+        CK(cudaMalloc(&qc.spill.vs, spill_cells * nkv * 4));
+      }
+      qsa_init(qc, max_groups, st);
+      CK(cudaMemcpy(&qc.ctl->host_hi, &ctx, sizeof ctx, cudaMemcpyHostToDevice));
+      qsa_ptr = &qc;
     } else {
-      CK(cudaMalloc(&K, cells * 2));
-      CK(cudaMalloc(&V, cells * 2));
-      k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), cells, 31u, -1.f, 2.f);
-      k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), cells, 37u, -1.f, 2.f);
-      kv.k = K;
-      kv.v = V;
+      const size_t cells = size_t(ctx) * nkv * hd;
+      if (kv_fp8) {
+        CK(cudaMalloc(&K, cells));
+        CK(cudaMalloc(&V, cells));
+        CK(cudaMalloc(&ks, size_t(ctx) * nkv * 4));
+        CK(cudaMalloc(&vs, size_t(ctx) * nkv * 4));
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), cells, 31u, 0x20, 0x40);
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), cells, 37u, 0x20, 0x40);
+        k_fill_f<<<256, 256>>>(ks, size_t(ctx) * nkv, 59u, 0.01f, 0.01f);
+        k_fill_f<<<256, 256>>>(vs, size_t(ctx) * nkv, 61u, 0.01f, 0.01f);
+        kv.k = K;
+        kv.v = V;
+        kv.ks = ks;
+        kv.vs = vs;
+      } else {
+        CK(cudaMalloc(&K, cells * 2));
+        CK(cudaMalloc(&V, cells * 2));
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), cells, 31u, -1.f, 2.f);
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), cells, 37u, -1.f, 2.f);
+        kv.k = K;
+        kv.v = V;
+      }
     }
     IndexCache cache{};
     cache.max_groups = max_groups;
@@ -1476,7 +1550,7 @@ void bench_qsa(int argc, char** argv) {
                                     k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
                                     indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
                                                       gate, nh * hd, out, rows, P, nullptr, st, tile, part,
-                                                      kQsaDecodeSplits, prefill_tc, sel_scratch);
+                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr);
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
@@ -1497,19 +1571,54 @@ void bench_qsa(int argc, char** argv) {
                                                P, nullptr, st, prefill_tc, sel_scratch);
                       },
                       iters);
+        QsaExactWindow ew{};
+        if (qsa_ptr && qsa_ptr->host_store) {
+          ew.sink = qsa_ptr->sink;
+          ew.window = qsa_ptr->exact_window;
+          ew.host_store = qsa_ptr->host_store;
+          ew.round_fallback = rows > qsa_ptr->exact_window - ix.group + 1;
+        }
         const double a_us =
             1e3 * time_ms(
                       [&] {
-                        for (int f = 0; f < rows; f += tile)
-                          qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f,
-                                                 std::min(tile, rows - f), P, nullptr, st, part, kQsaDecodeSplits,
-                                                 prefill_tc);
+                        for (int f = 0; f < rows; f += tile) {
+                          const int n = std::min(tile, rows - f);
+                          if (!qsa_ptr) {
+                            qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
+                                                   nullptr, st, part, kQsaDecodeSplits, prefill_tc);
+                          } else {
+                            for (int at = 0; at < n; at += kQsaCacheTile) {
+                              const int m = std::min(kQsaCacheTile, n - at);
+                              const int* rsel = selected + size_t(at) * ix.keep;
+                              qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
+                              qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m, P,
+                                                     nullptr, st, part, kQsaDecodeSplits, prefill_tc, qsa_ptr->map,
+                                                     qsa_ptr->spill, ew);
+                            }
+                          }
+                        }
                       },
                       iters);
         std::printf(" [w=%.1f ss=%.1f att=%.1f] |", w_us, ss_us, a_us);
       }
     }
     std::printf("\n");
+    if (use_host) {
+      cudaFreeHost(qc.host_k);
+      cudaFreeHost(qc.host_v);
+      cudaFreeHost(qc.host_ks);
+      cudaFreeHost(qc.host_vs);
+      cudaFree(qc.map);
+      cudaFree(qc.owner);
+      cudaFree(qc.stamp);
+      cudaFree(qc.misses);
+      cudaFree(qc.placed);
+      cudaFree(qc.ctl);
+      cudaFree(qc.spill.k);
+      cudaFree(qc.spill.v);
+      cudaFree(qc.spill.ks);
+      cudaFree(qc.spill.vs);
+    }
     cudaFree(K);
     cudaFree(V);
     cudaFree(ks);

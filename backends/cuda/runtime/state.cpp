@@ -1674,8 +1674,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
       // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
       // (ablation).
+      c.host_store = m->opt.qsa_host_store;
+      if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
+        throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
+      c.exact_window = c.host_store ? qs.keep * qs.group : 0;
       const int rows = std::max({s->rows_cap, m->wide_rows, FLYX_MAX_ROWS, m->eagle4_block >= 0 ? kEagleSlots : 0});
-      c.tail = (rows + 3 * qs.group - 1) / qs.group * qs.group;
+      c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;
       c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
       c.window = m->opt.qsa_window;
       const long long given = s->device_positions >= 0 && s->device_positions < s->max_ctx
@@ -1684,9 +1688,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.slots = m->opt.qsa_slots > 0 ? m->opt.qsa_slots : int(std::min<long long>(given, s->cap / qs.group + 1));
       c.slots = std::max(c.slots, qs.keep);
       c.protect = m->opt.qsa_protect;
-      c.host_store = m->opt.qsa_host_store;
-      if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
-        throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.nkv = k.nkv;
       c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
       positions = b.qsa_cells();
@@ -2457,7 +2458,8 @@ void seq_free(flyx_seq* s) {
         std::fprintf(stderr, "flyx-cuda: qsa cache kv %d: %d slots of %d, window %d (a round), tail %d; %d tiles: %llu "
                              "groups found, %llu missed (%llu of them into spill; %.1f MiB), %llu positions to host "
                              "memory (%.1f MiB); rounds: %llu tiles, %llu missed (%llu into spill), %.3f MiB a round\n",
-                     idx, c.slots, c.group, c.ring_window(1), c.tail, ctl.now, ctl.hits, ctl.missed, ctl.overflow,
+                     idx, c.slots, c.group, c.host_store ? c.exact_window : c.ring_window(1), c.tail, ctl.now, ctl.hits,
+                     ctl.missed, ctl.overflow,
                      double(ctl.missed) * group_mib, ctl.flushed, double(ctl.flushed) * c.row * 2 / 1048576.0,
                      ctl.round_tiles, ctl.round_missed, ctl.round_overflow,
                      ctl.round_tiles ? double(ctl.round_missed) * group_mib / double(ctl.round_tiles) : 0.0);

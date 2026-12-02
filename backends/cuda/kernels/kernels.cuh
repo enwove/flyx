@@ -1136,7 +1136,8 @@ struct QsaCache {
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
   int nkv = 0, row = 0;  // bytes a position of k (and of v)
-  int host_store = 0;    // qsa_host_store: positions >= sink rounded in place as such a store gives them back (qsa_round_rows)
+  int host_store = 0;    // qsa_host_store: query-relative exact window (p < sink || p >= q - exact_window exact; else rounded)
+  int exact_window = 0;  // W = keep * group when host_store != 0 (0 when host_store == 0)
   int* trace = nullptr;
   int trace_cap = 0;
   int* last = nullptr;  // [cap / group + 1]: the tile that last selected group g (0: none), for the reuse distances
@@ -1146,10 +1147,18 @@ struct QsaCache {
     return window > 0 && window < w ? window : w;
   }
 };
-// Position-only host store rule: round the pass's rows with logical position >= c.sink in place in their device cells
-// (kv.slot_of(P->position + r)), leaving positions < c.sink exact.
-void qsa_round_rows(const QsaCache& c, const KvRef& kv, const DevParams* p, int rows, const TreeRows* tree,
-                    cudaStream_t st);
+// Query-relative exact window for qsa_host_store (host_store == 0: disabled, zero extra work).
+// When host_store != 0: for query at absolute position q attending to position p,
+//   p < sink || p >= q - window  -> exact (device ring / sink),
+//   sink <= p < q - window       -> store-rounded (cache slot / far spill, or on-the-fly rounded fallback).
+// round_fallback: set when a narrow/round pass may attend to an uncached position in [sink, q - window)
+// (e.g., rows > window - group + 1 on tiny models or direct calls without group_to_slot).
+struct QsaExactWindow {
+  int sink = 0;
+  int window = 0;
+  int host_store = 0;
+  bool round_fallback = false;
+};
 // Before a pass writes (its rows take ring cells that positions before it may hold) or after (a prompt pass, whose
 // rows are final): the positions [host_hi, P->position + add) from the device cells to host memory; a position below
 // host_hi (a rewind) drops the cached groups from it on first.  host_hi is then P->position + add + coming: the
@@ -1158,7 +1167,9 @@ void qsa_round_rows(const QsaCache& c, const KvRef& kv, const DevParams* p, int 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st);
 // Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
 // into slots (from host memory), map updated (rows first .. first + n, n at most kQsaCacheTile, of a pass of `reach`
-// rows past P->position; `selected` those rows').
+// rows past P->position; `selected` those rows').  With host_store != 0, fetches every selected group with any position
+// in [sink, q - exact_window) (up to host_hi) and applies store_round into the cache slot or spill cell, leaving the
+// exact device ring and host memory untouched.
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st);
 // Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
@@ -1169,6 +1180,10 @@ void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
 // Prefill staging map for groups covering [0, base): groups below `sink` map in place to device `kv` (g * group),
 // groups from `sink` up to `base` map into the staged `far` buffer (-2 - (g * group - sink)).
 void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st);
+// Apply qsa_store_round to staged prefill positions [pos_lo, pos_hi) in `dst` (at row `pos - c.sink`), reading
+// in-place from `dst` when !from_ring or from `src_kv.slot_of(pos)` when from_ring (same-pass rows with R > W).
+void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
+                     cudaStream_t st);
 
 // Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
 // newly completed groups into `cache.groups`.
@@ -1184,13 +1199,16 @@ void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache
 // `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
 // -2 - group_to_slot[g] + pos % group in `far` (QsaCache::spill) where it is <= -2; every other position (a group
 // mapped -1, the rows' own, the trailing partial group, every position without a map) at kv.slot_of(tree_slot(pos)).
+// With exact_win.host_store != 0: positions p < exact_win.sink or p >= q - exact_win.window read exact kv.slot_of;
+// positions sink <= p < q - exact_win.window read store-rounded values from group_to_slot/far (or on-the-fly fallback).
 // Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
 // takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
 // kernel (no tree).
 void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
-                            bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {});
+                            bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
+                            QsaExactWindow exact_win = {});
 // Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
 // each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
 // and cache->spill.

@@ -1029,15 +1029,14 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
-  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex), or with an
-  // emulated store (qsa_host_store, an ablation) by the flush's kernel.
+  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
+  // qsa_host_store, the ring and host store stay exact while qsa_prepare rounds fetched groups for [sink, q - W).
   const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
   const bool qsa_copies = qsa && !ps.round && s->qsa_side.st;
   if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
             use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d));
-  if (qsa && qsa->host_store) qsa_round_rows(*qsa, kv, s->P, R, tree, st);
   if (qsa_copies) {
     CK(cudaEventRecord(s->qsa_side.fork, st));
     CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));
@@ -1107,17 +1106,29 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         const int score_stride = s->cap / s->m->need.index_group + 1;
         const int slot = s->qsa_stage_slot();
         const int step = std::max(1, s->index_tile);
+        const int stage_hi =
+            (qsa->host_store && R > qsa->exact_window) ? std::max(s->position, s->position + R - qsa->exact_window) : s->position;
+        QsaExactWindow ew{};
+        if (qsa->host_store) {
+          ew.sink = qsa->sink;
+          ew.window = qsa->exact_window;
+          ew.host_store = qsa->host_store;
+        }
         qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
-        qsa_stage_map(s->m->qsa_stage_map, qsa->sink, s->position, a.group, st);
+        qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
         for (int first = 0; first < R; first += step) {
           const int n = std::min(step, R - first);
           qsa_score_and_select(ix, rv.b.index_proj, cache, first, n, s->index_scores, score_stride, s->index_selected,
                                P, nullptr, st, prefill_tc, s->index_select_scratch);
-          if (first == 0) s->qsa_stage_wait(st);
+          if (first == 0) {
+            s->qsa_stage_wait(st);
+            if (stage_hi > s->position)
+              qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
+          }
           qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
                                  a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
                                  st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
-                                 s->m->qsa_stage_kv[slot]);
+                                 s->m->qsa_stage_kv[slot], ew);
         }
         s->qsa_stage_after(st);
       } else {

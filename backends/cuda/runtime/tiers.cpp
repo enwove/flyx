@@ -1632,6 +1632,7 @@ void flyx_seq::qsa_stage_copy(int kv_idx, int slot) {
     CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
     copied += 2 * sc_bytes;
   }
+  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, qsa_stage_side.st);
   ++qsa_staged_passes;
   qsa_staged_bytes += copied;
 }
@@ -1695,7 +1696,8 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
     const KvRef r = b.ref();
     qsa_sync(c, r, committed, pos, st);
     qsa_copy(c, r, std::min(reload, c.sink), std::min(c.sink, pos), false, st);
-    qsa_copy(c, r, std::max(c.sink, pos - c.ring_window(1)), pos, false, st);  // the window the next pass reads
+    const int reload_w = std::max(c.ring_window(1), c.exact_window);
+    qsa_copy(c, r, std::max(c.sink, pos - reload_w), pos, false, st);  // the window the next pass reads
   }
 }
 

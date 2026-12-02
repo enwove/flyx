@@ -1435,44 +1435,67 @@ void test_qsa_host(const std::string& dir, bool fused) {
     check(snapshot(wf, c) == snapshot(wh, d), "... and the state after them byte for byte (" +
                                                   std::to_string(width + 1) + " rows)");
   }
-  // Position-only qsa_host_store=q4_0 rule: positions < sink exact, >= sink rounded in place right after attn_prep,
-  // so Gate 4 (MTP + given-draft chain/tree rounds), prompt chunk splits (aligned to prefill_align: 32 vs 64), and
-  // device-vs-host reads match bit for bit, while the rounded state differs from exact K/V. Test both binary16 (where
-  // qwen4_moe's hd=64 GQA=8 MTP layer runs) and FP8 K/V (with given-draft rounds, chunk splits, and device-vs-host
-  // parity).
+  // Query-relative exact window qsa_host_store rule (p < sink || q - W <= p <= q exact, sink <= p < q - W rounded):
+  // Gate 4 (MTP + given-draft chain/tree rounds + wide=1 rounds with R > W), prompt chunk splits (32 vs 64, both > W),
+  // window ablation (qsa_window=4 vs default), and cache-slot vs spill placement (qsa_slots=2) all match bit for bit,
+  // while the state differs from exact K/V. Test q4_0 in binary16 (with MTP) and FP8, plus k8v4 in FP8.
   std::vector<int32_t> long_prompt;
   for (int i = 0; i < 120; ++i) long_prompt.push_back((i * 37 + 11) % 250);
   const auto long_greedy = make_text_req(long_prompt, 120, false),
              long_sampled = make_text_req(long_prompt, 120, true);
-  auto check_q4 = [&](int kv, bool with_mtp, const std::string& tag) {
-    auto q4_opts = [&](const std::string& extra, int chunk = 32, const char* drafter = "none") {
-      EngineOptions o = opts(",qsa_host=1,qsa_host_store=q4_0" + extra, drafter);
+  auto check_store = [&](int kv, const char* store, bool with_mtp, const std::string& tag) {
+    auto s_opts = [&](const std::string& extra, int chunk = 32, const char* drafter = "none") {
+      EngineOptions o = opts(std::string(",qsa_host=1,qsa_host_store=") + store + extra, drafter);
       o.kv = kv;
       o.prefill_chunk = chunk;
       return o;
     };
-    Engine q4_small, q4_def, q4_chunk, q4_mtp, exact_kv;
-    load_or_throw(q4_small, moe, q4_opts(",qsa_window=4", 32), "qwen4_moe " + tag + " qsa_host_store=q4_0 small window");
-    load_or_throw(q4_def, moe, q4_opts("", 32), "qwen4_moe " + tag + " qsa_host_store=q4_0 default window");
-    load_or_throw(q4_chunk, moe, q4_opts(",qsa_window=4", 64), "qwen4_moe " + tag + " qsa_host_store=q4_0 chunk=64");
-    if (with_mtp)
-      load_or_throw(q4_mtp, moe, q4_opts(",qsa_window=4", 32, "mtp"), "qwen4_moe " + tag + " qsa_host_store=q4_0 MTP");
+    const std::string pfx = std::string("qsa_host_store=") + store + " (" + tag + "): ";
+    Engine st_small, st_def, st_spill, st_chunk, st_wide, st_mtp, exact_kv;
+    load_or_throw(st_small, moe, s_opts(",qsa_window=4", 32), pfx + "small window");
+    load_or_throw(st_def, moe, s_opts("", 32), pfx + "default window");
+    load_or_throw(st_spill, moe, s_opts(",qsa_slots=2", 32), pfx + "spill slots=2");
+    load_or_throw(st_chunk, moe, s_opts(",qsa_window=4", 64), pfx + "chunk=64");
+    load_or_throw(st_wide, moe, s_opts(",qsa_window=4,wide=1", 32), pfx + "wide=1");
+    if (with_mtp) load_or_throw(st_mtp, moe, s_opts(",qsa_window=4", 32, "mtp"), pfx + "MTP");
     {
       EngineOptions eo = opts(",qsa_host=1,qsa_window=4");
       eo.kv = kv;
       eo.prefill_chunk = 32;
       load_or_throw(exact_kv, moe, eo, "qwen4_moe " + tag + " exact");
     }
-    const auto g_small = fresh_generate(q4_small, greedy), s_small = fresh_generate(q4_small, sampled);
-    check(fresh_generate(q4_def, greedy) == g_small && fresh_generate(q4_def, sampled) == s_small,
-          "qsa_host_store=q4_0 (" + tag + "): device-ring vs host-cache reads give identical greedy and sampled tokens");
-    check(fresh_generate(q4_chunk, long_greedy) == fresh_generate(q4_small, long_greedy) &&
-              fresh_generate(q4_chunk, long_sampled) == fresh_generate(q4_small, long_sampled),
-          "qsa_host_store=q4_0 (" + tag + "): chunk=64 vs chunk=32 give identical greedy and sampled tokens");
+    const auto g_small = fresh_generate(st_small, greedy), s_small = fresh_generate(st_small, sampled);
+    check(fresh_generate(st_def, greedy) == g_small && fresh_generate(st_def, sampled) == s_small,
+          pfx + "window=4 vs default window give identical greedy and sampled tokens");
+    check(fresh_generate(st_spill, greedy) == g_small && fresh_generate(st_spill, sampled) == s_small,
+          pfx + "qsa_slots=2 (spill) vs default slots give identical greedy and sampled tokens");
+    check(fresh_generate(st_chunk, long_greedy) == fresh_generate(st_small, long_greedy) &&
+              fresh_generate(st_chunk, long_sampled) == fresh_generate(st_small, long_sampled),
+          pfx + "chunk=64 vs chunk=32 give identical greedy and sampled tokens");
     if (with_mtp)
-      check(fresh_generate(q4_mtp, greedy) == g_small && fresh_generate(q4_mtp, sampled) == s_small,
-            "qsa_host_store=q4_0 (" + tag + "): MTP drafting matches plain decoding (Gate 4)");
-    check_rounds(q4_small, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+      check(fresh_generate(st_mtp, greedy) == g_small && fresh_generate(st_mtp, sampled) == s_small,
+            pfx + "MTP drafting matches plain decoding (Gate 4)");
+    check_rounds(st_small, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    // Wide given-draft round (32 rows > W=8 on qwen4_moe): exercises decode on-the-fly rounding fallback vs plain.
+    {
+      const auto& widths = st_wide.lookup_widths();
+      const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
+      const int width = widths[widest];
+      Session s_plain(&st_small), s_w(&st_wide);
+      start(st_small, s_plain);
+      const auto plain_toks = decode(st_small, s_plain, width + 1);
+      start(st_wide, s_w);
+      auto given = g;
+      given.drafts = plain_toks.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + 1;
+      require(st_wide.api()->launch(st_wide.lookup_plan(widest), s_w.seq(), &given) == 0,
+              st_wide.api()->last_error());
+      const auto r = read(st_wide, s_w);
+      const std::vector<int32_t> wide_toks(r.tokens, r.tokens + r.n_tokens);
+      check(r.n_accepted == width && wide_toks == plain_toks && snapshot(st_wide, s_w) == snapshot(st_small, s_plain),
+            pfx + "wide=1 given-draft round (" + std::to_string(width + 1) + " rows > W) matches plain bit for bit");
+    }
     auto snap_of = [&](Engine& e, const std::vector<int32_t>& p, int chunk) {
       Session s(&e);
       std::string err;
@@ -1483,18 +1506,24 @@ void test_qsa_host(const std::string& dir, bool fused) {
         read(e, s);
       }
       decode(e, s, 60);
-      return snapshot(e, s);
+      std::vector<float> lg(static_cast<size_t>(e.model().desc().vocab));
+      require(e.api()->logits(s.seq(), 0, lg.data()) == 0, e.api()->last_error());
+      return std::make_pair(snapshot(e, s), std::move(lg));
     };
-    const auto sn_small = snap_of(q4_small, prompt, 32), sn_def = snap_of(q4_def, prompt, 32),
-               sn_exact = snap_of(exact_kv, prompt, 32);
-    check(sn_small == sn_def, "qsa_host_store=q4_0 (" + tag + "): device-ring vs host-cache state byte for byte");
-    check(snap_of(q4_small, long_prompt, 32) == snap_of(q4_chunk, long_prompt, 64),
-          "qsa_host_store=q4_0 (" + tag + "): chunk=64 vs chunk=32 state byte for byte");
-    check(sn_small != sn_exact,
-          "qsa_host_store=q4_0 (" + tag + ") actually rounds K/V past sink (state differs from exact)");
+    const auto [sn_small, lg_small] = snap_of(st_small, prompt, 32);
+    const auto [sn_def, lg_def] = snap_of(st_def, prompt, 32);
+    const auto [sn_spill, lg_spill] = snap_of(st_spill, prompt, 32);
+    const auto [sn_exact, lg_exact] = snap_of(exact_kv, prompt, 32);
+    check(sn_small == sn_def && sn_small == sn_spill && same_bits(lg_small, lg_def) && same_bits(lg_small, lg_spill),
+          pfx + "window/slot/spill placement states and logits match byte for byte");
+    const auto [sn_c32, lg_c32] = snap_of(st_small, long_prompt, 32);
+    const auto [sn_c64, lg_c64] = snap_of(st_chunk, long_prompt, 64);
+    check(sn_c32 == sn_c64 && same_bits(lg_c32, lg_c64), pfx + "chunk=64 vs chunk=32 state and logits byte for byte");
+    check(!same_bits(lg_small, lg_exact), pfx + "actually rounds K/V past exact window (logits differ from exact)");
   };
-  check_q4(FLYX_KV_16, true, "bf16");
-  check_q4(FLYX_KV_FP8, false, "fp8");
+  check_store(FLYX_KV_16, "q4_0", true, "bf16");
+  check_store(FLYX_KV_FP8, "q4_0", false, "fp8");
+  check_store(FLYX_KV_FP8, "k8v4", false, "fp8");
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
   // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
   // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must

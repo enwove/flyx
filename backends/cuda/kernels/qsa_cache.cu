@@ -13,133 +13,13 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/qsa_store.cuh"
 
 namespace flyx::cuda {
 namespace {
 
 constexpr int kThreads = 256;
 constexpr int kStampFree = INT_MIN / 2;  // a slot no tile has read (now - kStampFree never overflows)
-
-// The orthonormal Walsh-Hadamard transform of a row of 32 E values held E a lane (value i * 32 + lane in x[i]): its
-// own inverse, and it keeps every inner product (<Hq, Hk> = <q, k>).
-template <int E>
-__device__ void walsh_hadamard(float (&x)[E], int lane) {
-#pragma unroll
-  for (int b = 1; b < 32; b <<= 1)
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      const float o = __shfl_xor_sync(0xffffffffu, x[i], b);
-      x[i] = (lane & b) ? o - x[i] : x[i] + o;
-    }
-#pragma unroll
-  for (int s = 1; s < E; s <<= 1)
-#pragma unroll
-    for (int i = 0; i < E; ++i)
-      if (!(i & s)) {
-        const float u = x[i], w = x[i + s];
-        x[i] = u + w, x[i + s] = u - w;
-      }
-  const float scale = rsqrtf(32.f * E);
-#pragma unroll
-  for (int i = 0; i < E; ++i) x[i] *= scale;
-}
-
-__device__ float warp_max_abs(float v) {
-  v = fabsf(v);
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
-
-// The nearest E2M1 value (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives; ties to the even code).
-__device__ float e2m1_nearest(float v) {
-  const float a = fabsf(v);
-  const float m = a <= 0.25f ? 0.f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.f : a < 1.75f ? 1.5f
-                : a <= 2.5f ? 2.f : a < 3.5f ? 3.f : a <= 5.f ? 4.f : 6.f;
-  return copysignf(m, v);
-}
-
-// A row as a store of `mode` (QsaCache::host_store) would give it back, each block of 32 values a lane's x[i] across
-// the warp.  sym4: amax / 7 a block, the nearest code.  q4_0: ggml's Q4_0 (d = the block's value of largest magnitude
-// / -8, codes trunc(x / d + 8.5) in [0, 15], decoded (code - 8) d with d in binary16) of the row's Walsh-Hadamard
-// transform, transformed back (the stored codes then score a transformed query exactly so).  k8v4: K in 8 bits, 64
-// values a binary16 scale (amax / 127, the nearest code), not transformed; V as q4_0.  nvfp4: 16 values an E4M3 scale
-// (amax / 6, at least 2^-9) and E2M1 codes, K transformed, V not.
-template <int E>
-__device__ void store_round(float (&x)[E], int mode, bool v_part, int lane) {
-  const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && v_part);
-  const bool turn = q4 || (mode == kQsaStoreNvfp4 && !v_part);
-  if (turn) walsh_hadamard<E>(x, lane);
-  if (mode == kQsaStoreSym4) {
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      const float q = warp_max_abs(x[i]) / 7.f;
-      x[i] = q > 0.f ? rintf(x[i] / q) * q : 0.f;
-    }
-  } else if (q4) {
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      float big = fabsf(x[i]), value = x[i];  // the largest magnitude's value; between equal magnitudes the larger
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) {
-        const float b = __shfl_xor_sync(0xffffffffu, big, o), v = __shfl_xor_sync(0xffffffffu, value, o);
-        if (b > big || (b == big && v > value)) big = b, value = v;
-      }
-      const float d = value / -8.f, id = d != 0.f ? 1.f / d : 0.f;
-      const int code = min(15, max(0, __float2int_rz(x[i] * id + 8.5f)));
-      x[i] = float(code - 8) * __half2float(__float2half_rn(d));
-    }
-  } else if (mode == kQsaStoreK8V4) {  // K: 64 values (two of a lane's blocks) a scale
-#pragma unroll
-    for (int i = 0; i < E; i += 2) {
-      const float second = i + 1 < E ? x[i + 1] : 0.f;
-      const float s = __half2float(__float2half_rn(fmaxf(warp_max_abs(x[i]), warp_max_abs(second)) / 127.f));
-#pragma unroll
-      for (int k = i; k < i + 2 && k < E; ++k) x[k] = s > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(x[k] / s))) * s : 0.f;
-    }
-  } else if (mode == kQsaStoreNvfp4) {  // a block of 16: half a warp's lanes
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      float amax = fabsf(x[i]);
-#pragma unroll
-      for (int o = 8; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 16));
-      const float s = e4m3_to_float(__nv_cvt_float_to_fp8(fmaxf(amax, 6.f / 512.f) / 6.f, __NV_SATFINITE, __NV_E4M3));
-      x[i] = e2m1_nearest(fminf(6.f, fmaxf(-6.f, x[i] / s))) * s;
-    }
-  }
-  if (turn) walsh_hadamard<E>(x, lane);
-}
-
-// Position-only host store rule: round the pass's rows with logical position >= c.sink in place in their device cells
-// (kv.slot_of(P->position + r)), leaving positions < c.sink exact.  Every subsequent read (this pass, ring window,
-// host flush, cache slot, spill) sees the same values for a given position.  A warp a row (a row's K or V of a head).
-template <int E>
-__global__ void k_qsa_round_rows(QsaCache c, KvRef kv, const DevParams* P, int rows, const TreeRows* tree) {
-  const bool fp8 = kv.ks != nullptr;
-  constexpr int hd = 32 * E;
-  const int lane = threadIdx.x & 31, base = P->position;
-  const size_t warps = size_t(gridDim.x) * blockDim.x / 32, total = size_t(rows) * c.nkv * 2;
-  for (size_t idx = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; idx < total; idx += warps) {
-    const int v_part = int(idx % 2), head = int(idx / 2 % c.nkv), r = int(idx / 2 / c.nkv);
-    if (base + tree_depth(tree, r) < c.sink) continue;
-    const size_t cell = size_t(kv.slot_of(base + r)) * c.nkv + head, at = cell * hd;
-    const float rs = fp8 ? (v_part ? kv.vs : kv.ks)[cell] : 1.f;
-    float x[E];
-#pragma unroll
-    for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(v_part ? kv.v : kv.k)[at + i * 32 + lane]) * rs
-                 : __half2float(static_cast<const kv16*>(v_part ? kv.v : kv.k)[at + i * 32 + lane]);
-    store_round<E>(x, c.host_store, v_part, lane);
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      if (fp8)
-        static_cast<uint8_t*>(v_part ? kv.v : kv.k)[at + i * 32 + lane] =
-            rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
-      else
-        static_cast<kv16*>(v_part ? kv.v : kv.k)[at + i * 32 + lane] = __float2half_rn(x[i]);
-    }
-  }
-}
 
 // Positions [lo, hi) between their device cells and host memory, 16 bytes a thread; FP8 scales a float a thread.
 __device__ void copy_positions(const QsaCache& c, const KvRef& kv, int lo, int hi, bool to_host) {
@@ -219,8 +99,11 @@ __global__ void k_qsa_sync(QsaCache c, KvRef kv, int committed, int pos) {
 __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach, const DevParams* P,
                            const TreeRows* tree) {
   const int r = first + blockIdx.x, base = P->position;
-  if ((base + tree_depth(tree, r) + 1) / c.group <= c.keep) return;  // it reads every position: none selected
-  const int ring_lo = max(c.sink, base - c.ring_window(reach)), now = c.ctl->now;
+  const int q = base + tree_depth(tree, r);
+  if ((q + 1) / c.group <= c.keep) return;  // it reads every position: none selected
+  const int now = c.ctl->now;
+  const int cutoff = c.host_store ? (q - c.exact_window) : max(c.sink, base - c.ring_window(reach));
+  const int cache_hi = c.host_store ? max(base, c.ctl->host_hi) : INT_MAX;
   if (blockIdx.x == 0 && threadIdx.x == 0) {
     c.ctl->round = reach <= c.wide_rows;
     if (reach <= c.wide_rows) ++c.ctl->round_tiles;
@@ -228,7 +111,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   }
   if (c.trace && blockIdx.x == 0) {  // qsa_trace: the tile's first row
     int* t = c.trace + size_t((now - 1) % c.trace_cap) * (c.keep + 1);
-    if (threadIdx.x == 0) t[0] = base + tree_depth(tree, r);
+    if (threadIdx.x == 0) t[0] = q;
     for (int k = threadIdx.x; k < c.keep; k += blockDim.x) t[1 + k] = selected[k];
   }
   __shared__ unsigned reuse[kQsaReuseBuckets + 1];  // the last one: cold
@@ -238,7 +121,7 @@ __global__ void k_qsa_mark(QsaCache c, const int* selected, int first, int reach
   unsigned hits = 0;
   for (int k = threadIdx.x; k < c.keep; k += blockDim.x) {
     const int g = selected[size_t(blockIdx.x) * c.keep + k];
-    if ((g + 1) * c.group <= c.sink || g * c.group >= ring_lo) continue;
+    if ((g + 1) * c.group <= c.sink || g * c.group >= cutoff || (g + 1) * c.group > cache_hi) continue;
     if (const int before = c.last ? atomicExch(c.last + g, now) : now; before != now)  // once a tile
       atomicAdd(reuse + (before ? min(31 - __clz(now - before), kQsaReuseBuckets - 1) : kQsaReuseBuckets), 1u);
     const int m = c.map[g];
@@ -339,6 +222,67 @@ __global__ void k_qsa_fetch(QsaCache c, KvRef kv) {
   }
 }
 
+// Fetch missed groups into cache slots / spill cells while applying qsa_store_round for positions >= c.sink.
+// Committed positions (< P->position) are read from exact host memory; same-pass prefill positions (>= P->position)
+// are read directly from the exact GPU ring kv.slot_of(pos) so concurrent async D2H DMA on qsa_side never races.
+template <int E>
+__global__ void k_qsa_fetch_store(QsaCache c, KvRef kv, const DevParams* P) {
+  const int n = c.ctl->n_miss;
+  if (n <= 0) return;
+  const bool fp8 = kv.ks != nullptr;
+  constexpr int hd = 32 * E;
+  const int lane = threadIdx.x & 31, base = P->position;
+  const size_t warps = size_t(gridDim.x) * blockDim.x / 32;
+  const size_t total = size_t(n) * c.group * c.nkv * 2;
+  for (size_t idx = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; idx < total; idx += warps) {
+    const int v_part = int(idx % 2);
+    const size_t t0 = idx / 2;
+    const int head = int(t0 % c.nkv);
+    const size_t t1 = t0 / c.nkv;
+    const int j = int(t1 % c.group);
+    const int m = int(t1 / c.group);
+    const int at = c.placed[m];
+    const KvRef& to = at >= 0 ? kv : c.spill;
+    const int pos = c.misses[m] * c.group + j;
+    const size_t dst_row = (at >= 0 ? size_t(c.sink) + size_t(at) * c.group : size_t(-2 - at) * c.group) + j;
+    const size_t dst_cell = dst_row * c.nkv + head;
+    const size_t dst_at = dst_cell * hd;
+    const bool from_dev = pos >= base;
+    const size_t src_row = from_dev ? size_t(kv.slot_of(pos)) : size_t(pos);
+    const size_t src_cell = src_row * c.nkv + head;
+    const size_t src_at = src_cell * hd;
+    const void* src_ptr = from_dev ? (v_part ? kv.v : kv.k) : (v_part ? c.host_v : c.host_k);
+    const float rs = fp8 ? (from_dev ? (v_part ? kv.vs : kv.ks) : (v_part ? c.host_vs : c.host_ks))[src_cell] : 1.f;
+    if (fp8 && lane == 0) (v_part ? to.vs : to.ks)[dst_cell] = rs;
+    if (pos < c.sink) {
+#pragma unroll
+      for (int i = 0; i < E; ++i) {
+        if (fp8)
+          static_cast<uint8_t*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
+              static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane];
+        else
+          static_cast<kv16*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
+              static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane];
+      }
+      continue;
+    }
+    float x[E];
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+                 : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
+    qsa_store_round<E>(x, c.host_store, v_part, lane);
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      if (fp8)
+        static_cast<uint8_t*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
+            rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
+      else
+        static_cast<kv16*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] = __float2half_rn(x[i]);
+    }
+  }
+}
+
 // Before a tile: the last tile's groups in spill forgotten, its misses cleared, the next tile's number.
 __global__ void k_qsa_begin(QsaCache c) {
   const int n = c.ctl->n_miss;
@@ -371,21 +315,49 @@ __global__ void k_qsa_stage_map(int* map, int sink, int groups, int group) {
     map[g] = (g + 1) * group <= sink ? g * group : -2 - (g * group - sink);
 }
 
+template <int E>
+__global__ void k_qsa_stage_round(QsaCache c, KvRef dst, KvRef src_kv, int pos_lo, int pos_hi, bool from_ring) {
+  const int count = pos_hi - pos_lo;
+  if (count <= 0) return;
+  const bool fp8 = dst.ks != nullptr;
+  constexpr int hd = 32 * E;
+  const int lane = threadIdx.x & 31;
+  const size_t warps = size_t(gridDim.x) * blockDim.x / 32;
+  const size_t total = size_t(count) * c.nkv * 2;
+  for (size_t idx = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; idx < total; idx += warps) {
+    const int v_part = int(idx % 2);
+    const size_t t0 = idx / 2;
+    const int head = int(t0 % c.nkv);
+    const int pos = pos_lo + int(t0 / c.nkv);
+    const size_t dst_row = size_t(pos - c.sink);
+    const size_t dst_cell = dst_row * c.nkv + head;
+    const size_t dst_at = dst_cell * hd;
+    const size_t src_row = from_ring ? size_t(src_kv.slot_of(pos)) : dst_row;
+    const size_t src_cell = src_row * c.nkv + head;
+    const size_t src_at = src_cell * hd;
+    const void* src_ptr = from_ring ? (v_part ? src_kv.v : src_kv.k) : (v_part ? dst.v : dst.k);
+    const float rs = fp8 ? (from_ring ? (v_part ? src_kv.vs : src_kv.ks) : (v_part ? dst.vs : dst.ks))[src_cell] : 1.f;
+    if (fp8 && from_ring && lane == 0) (v_part ? dst.vs : dst.ks)[dst_cell] = rs;
+    float x[E];
+#pragma unroll
+    for (int i = 0; i < E; ++i)
+      x[i] = fp8 ? e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]) * rs
+                 : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
+    qsa_store_round<E>(x, c.host_store, v_part, lane);
+#pragma unroll
+    for (int i = 0; i < E; ++i) {
+      if (fp8)
+        static_cast<uint8_t*>(v_part ? dst.v : dst.k)[dst_at + i * 32 + lane] =
+            rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
+      else
+        static_cast<kv16*>(v_part ? dst.v : dst.k)[dst_at + i * 32 + lane] = __float2half_rn(x[i]);
+    }
+  }
+}
+
 int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work + kThreads - 1) / kThreads, 1), 512)); }
 
 }  // namespace
-
-void qsa_round_rows(const QsaCache& c, const KvRef& kv, const DevParams* p, int rows, const TreeRows* tree,
-                    cudaStream_t st) {
-  if (rows <= 0 || !c.host_store) return;
-  const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
-  const size_t warps = size_t(rows) * c.nkv * 2;
-  const int blocks = int(std::min<size_t>(std::max<size_t>((warps * 32 + kThreads - 1) / kThreads, 1), 128));
-  if (hd == 256) k_qsa_round_rows<8><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
-  else if (hd == 128) k_qsa_round_rows<4><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
-  else if (hd == 64) k_qsa_round_rows<2><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
-  else k_qsa_round_rows<1><<<blocks, kThreads, 0, st>>>(c, kv, p, rows, tree);
-}
 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.
@@ -398,7 +370,17 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
   k_qsa_begin<<<ceil_div(kQsaCacheTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
   k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
-  k_qsa_fetch<<<blocks_for(size_t(n) * c.keep * c.group * (c.row / 16)), kThreads, 0, st>>>(c, kv);
+  if (c.host_store) {
+    const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
+    const size_t warps = size_t(n) * c.keep * c.group * c.nkv * 2;
+    const int blocks = blocks_for(warps * 32);
+    if (hd == 256) k_qsa_fetch_store<8><<<blocks, kThreads, 0, st>>>(c, kv, p);
+    else if (hd == 128) k_qsa_fetch_store<4><<<blocks, kThreads, 0, st>>>(c, kv, p);
+    else if (hd == 64) k_qsa_fetch_store<2><<<blocks, kThreads, 0, st>>>(c, kv, p);
+    else k_qsa_fetch_store<1><<<blocks, kThreads, 0, st>>>(c, kv, p);
+  } else {
+    k_qsa_fetch<<<blocks_for(size_t(n) * c.keep * c.group * (c.row / 16)), kThreads, 0, st>>>(c, kv);
+  }
 }
 
 void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st) {
@@ -414,6 +396,18 @@ void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st) {
   if (!map || base <= 0 || group <= 0) return;
   const int groups = (base + group - 1) / group;
   k_qsa_stage_map<<<blocks_for(size_t(groups)), kThreads, 0, st>>>(map, sink, groups, group);
+}
+
+void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
+                     cudaStream_t st) {
+  if (!c.host_store || pos_hi <= pos_lo) return;
+  const int hd = c.row / c.nkv / (dst.ks ? 1 : 2);
+  const size_t warps = size_t(pos_hi - pos_lo) * c.nkv * 2;
+  const int blocks = blocks_for(warps * 32);
+  if (hd == 256) k_qsa_stage_round<8><<<blocks, kThreads, 0, st>>>(c, dst, src_kv, pos_lo, pos_hi, from_ring);
+  else if (hd == 128) k_qsa_stage_round<4><<<blocks, kThreads, 0, st>>>(c, dst, src_kv, pos_lo, pos_hi, from_ring);
+  else if (hd == 64) k_qsa_stage_round<2><<<blocks, kThreads, 0, st>>>(c, dst, src_kv, pos_lo, pos_hi, from_ring);
+  else k_qsa_stage_round<1><<<blocks, kThreads, 0, st>>>(c, dst, src_kv, pos_lo, pos_hi, from_ring);
 }
 
 }  // namespace flyx::cuda
