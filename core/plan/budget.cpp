@@ -264,11 +264,13 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   *reserve_out = 0;
   const bool reported = api->memory(bm, mi) == 0 && mi->total > 0;
   out->held = held_of(*mi);
+  const uint64_t ws_reserve = std::max(mi->workspace, tiers.min_workspace);
   uint64_t reserve = 0;
   auto fail_vram = [&] {
     out->oom = true;
-    const uint64_t overhead = mi->workspace + out->held.runtime + reserve;
-    const uint64_t missing = reserve > mi->free ? reserve - mi->free : 0;
+    const uint64_t ws_extra = ws_reserve > mi->workspace ? ws_reserve - mi->workspace : 0;
+    const uint64_t overhead = ws_reserve + out->held.runtime + reserve;
+    const uint64_t missing = reserve + ws_extra > mi->free ? reserve + ws_extra - mi->free : 0;
     *err = vram_short_error(out->held, mi->weights, 0, overhead, missing, has_drafter, mostly_bf16);
     return false;
   };
@@ -289,7 +291,7 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   std::string why;
   out->weights = ledger->reserve("weights", "model", mi->weights, &why);
   if (!out->weights) return fail_vram();
-  out->workspace = ledger->reserve("workspace", "kernels", mi->workspace, &why);
+  out->workspace = ledger->reserve("workspace", "kernels", ws_reserve, &why);
   if (!out->workspace) return fail_vram();
   out->sessions_room = ledger->budget() ? ledger->available() : 0;
   return true;

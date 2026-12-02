@@ -41,7 +41,9 @@ extern "C" {
  * ABI 71: flyx_memory_info::workspace_kept, flyx_backend_api::expert_cold_routes, host_copy_rate.
  * ABI 72: flyx_load_estimate::cold_path / cold_pad / link_rate / cold_dot_rate, estimate_cold_routes.
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
- * ABI 76 (prefill loans; a placeholder while 74 and 75 are held by other open changes): request_boundary
+ * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
+ *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
+ * ABI 76 (prefill loans; a placeholder while 75 is held by another open change): request_boundary
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
  *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
  *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages. */
@@ -1257,6 +1259,13 @@ typedef struct {
    * copies, and the CPU's cold-expert dots in the options' order. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
+  /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
+   * disabled or absent) and device grouped index-key bytes per position under the active index_prec. */
+  uint64_t qsa_host_bytes_per_position;
+  uint64_t qsa_index_bytes_per_position;
+  /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
+   * 0 where no QSA layer is hosted). */
+  int32_t qsa_tile_rows, qsa_tile_pad;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1359,6 +1368,11 @@ typedef struct {
    * the device's part, ABI 39).  No process memory figure counts it (Linux's resident set, Windows' working set and
    * private bytes); the rest of host is page-locked memory the process maps, which they do. */
   uint64_t host_mapped;
+  /* ABI 74: the bytes a decode round of one row is expected to read from host memory into the device's cache of
+   * the QSA layers whose K/V the layout puts in host memory (the working set of the reuse distances the backend
+   * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
+   * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
+  uint64_t qsa_round_bytes, qsa_prompt_bytes;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -1672,7 +1686,8 @@ typedef struct flyx_backend_api {
   /* ABI 71: optional.  The host link's rate as measured: bytes a millisecond of a copy from pinned host memory to the
    * device (the copies a prompt pass's cold experts and a residency change's pages take), measured once a process the
    * first time it is asked (some tens of milliseconds) and kept.  0 with *out set; non-zero where it could not be
-   * measured.  NULL: not reported. */
+   * measured (a load tries once: its later calls give the same answer, a later load tries again).  NULL: not
+   * reported. */
   int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
   /* ABI 72: optional.  estimate_load's companion, before any open: where these options leave cold experts to the CPU
    * path, the experts off the device that `rows` rows route to at each resident count n = 0 .. n_out - 1, as the load's
@@ -1690,6 +1705,13 @@ typedef struct flyx_backend_api {
    * (a prefix of `depths`; 0 where none: the model keeps no copy, no memory for the shortest depth, the budget). */
   int32_t (*measure_attention)(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                                flyx_attention_point* out);
+  /* ABI 74: optional, before any open.  The rate, in bytes of host K/V a millisecond, at which a prompt pass that does
+   * not stage its QSA layers' host K/V fetches a scoring tile's selected groups (flyx_load_estimate::qsa_tile_rows) from
+   * page-locked host memory, under these options' store (qsa_host_store, --kv): measured with the fetch's own access
+   * pattern on a tile's worth of groups at scattered places, once a process for each shape (some milliseconds).  0 with
+   * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
+   * (the planner then prices the fetch at the link's rate). */
+  int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
   /* ABI 76: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
   int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);

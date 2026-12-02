@@ -294,12 +294,25 @@ class Engine {
   // once through the C API), and a count of their beginnings and ends: a round's cost is learned only where its
   // generation was the only one from its launch to its read.
   void generation_began() const {
+    std::lock_guard lock(generations_mu_);
     generations_.fetch_add(1);
     generation_epoch_.fetch_add(1);
   }
   void generation_ended() const {
+    std::lock_guard lock(generations_mu_);
     generations_.fetch_sub(1);
     generation_epoch_.fetch_add(1);
+  }
+  // Runs f where the caller's generation is the engine's only one, and no other begins until f returns (one that
+  // begins on another thread waits for it): FLYX_PLAN=live's plan between requests (Generation::shadow_begin), which
+  // the C API's threads would otherwise apply under another generation's rounds.  False, f not run, where another
+  // generation is under way.
+  template <class F>
+  bool while_sole_generation(F&& f) const {
+    std::lock_guard lock(generations_mu_);
+    if (generations_.load() != 1) return false;
+    f();
+    return true;
   }
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
@@ -460,7 +473,9 @@ class Engine {
     flyx_seq_layout layout{};
     int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
     int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
-    int rows = 0;         // the rows a prefill pass took at most
+    int rows = 0;          // the rows a prefill pass took at most
+    double qsa_round = 0;  // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
+    double qsa_prompt = 0;  // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
   };
   // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
   // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
@@ -487,6 +502,8 @@ class Engine {
     int rows = 0;              // the rows a prefill pass takes at most (whole passes of the load's joined)
     int copies_gpu = 0, copies_host = 0;
     int device_positions = 0, strata_from = 0;
+    double qsa_round = 0;      // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
+    double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
     uint64_t room_left = 0;    // device bytes the session leaves free
     bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
     uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
@@ -777,6 +794,7 @@ class Engine {
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
   bool costs_chosen_ = false;                       // ... learned (build_and_calibrate_plans)
+  mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;

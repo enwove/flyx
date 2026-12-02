@@ -35,6 +35,8 @@ struct PlanPoint {
   int hosted = 0;            // low-bit copies in host memory
   int strata_from = 0;       // AUTO's switch (the context or past it: every position exact)
   int rows = 0;              // a prefill pass's rows at most (0: the request's span.chunk)
+  double qsa_round = 0;      // a round's reads into the QSA layers' device caches (flyx_seq_size::qsa_round_bytes)
+  double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
 };
 
 // Pre-request reply length prior (tokens) before any request finishes: shared by load-time pass-width pricing
@@ -74,6 +76,9 @@ struct LinkModel {
   // plane: Engine::setup_request_plans) times each leg apart.  Request plans' moves and prefill loans price by them.
   PageRate shrink, grow;
   const PageRate& pages(PageWay way) const { return way == PageWay::grow ? grow : shrink; }
+  // A prompt pass's unstaged QSA fetch from host memory, as the backend measured it (flyx_backend_api::qsa_fetch_rate;
+  // 0: not measured, priced at bytes_per_ms).
+  double qsa_fetch_bytes_per_ms = 0;
   // What residency changes took against that price (the backend's own time for one over the price of the pages it
   // planned), the recent ones' lower median: 1 until changes took longer.  Only changes that planned pages count: a
   // move of the session's placement alone has none to price, its time is relayout_ms's.

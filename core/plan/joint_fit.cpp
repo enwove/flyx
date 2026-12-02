@@ -43,11 +43,19 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
   return c;
 }
 
+double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx) {
+  if (shape.qsa_layers <= 0 || shape.qsa_group <= 0 || device_positions >= ctx) return 0;
+  const double groups = std::max(1.0, double(ctx) / shape.qsa_group);
+  const double cached = std::max(0.0, double(device_positions) / shape.qsa_group - (shape.qsa_keep + 1));
+  return shape.qsa_layers * shape.qsa_keep * std::max(0.0, 1.0 - cached / groups) * shape.qsa_group_bytes;
+}
+
 double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
                    int strata_from, double bytes[3]) {
   int lengths[3];
   joint_lengths(std::max(1, req.ctx), lengths);
-  const PlanPoint p{experts, device_positions, hosted, strata_from};
+  const double qsa = qsa_prior_row_bytes(shape, device_positions, std::max(1, req.ctx));
+  const PlanPoint p{experts, device_positions, hosted, strata_from, 0, qsa, qsa};
   double sum = 0;
   for (int i = 0; i < 3; ++i) sum += bytes[i] = round_link_bytes(shape, req.rows, p, lengths[i]);
   return sum / 3;

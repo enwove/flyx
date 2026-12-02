@@ -20,16 +20,24 @@
 #define FLYX_Q8_X86 1
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FLYX_Q8_AVX2 __declspec(noinline)
+#define FLYX_Q8_AVX_VNNI __declspec(noinline)
 #define FLYX_Q8_512 __declspec(noinline)
 #define FLYX_Q8_VNNI __declspec(noinline)
 #define FLYX_Q8_IN2 __forceinline
 #define FLYX_Q8_IN512 __forceinline
+#if _MSC_VER >= 1930
+#define FLYX_Q8_HAS_AVX_VNNI 1
+#endif
 #else
 #define FLYX_Q8_AVX2 __attribute__((target("avx2,fma")))
+#define FLYX_Q8_AVX_VNNI __attribute__((target("avx2,fma,avxvnni")))
 #define FLYX_Q8_512 __attribute__((target("avx2,fma,avx512f,avx512bw,avx512dq")))
 #define FLYX_Q8_VNNI __attribute__((target("avx2,fma,avx512f,avx512bw,avx512dq,avx512vnni")))
 #define FLYX_Q8_IN2 inline __attribute__((target("avx2,fma"), always_inline))
 #define FLYX_Q8_IN512 inline __attribute__((target("avx2,fma,avx512f,avx512bw,avx512dq"), always_inline))
+#if (defined(__clang__) && __clang_major__ >= 12) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)
+#define FLYX_Q8_HAS_AVX_VNNI 1
+#endif
 #endif
 #endif
 
@@ -187,6 +195,50 @@ float gpu_scalar(const uint8_t* row, const ColdQ8* x, int cols) {
   return tree32(lane);
 }
 
+// Plane-reading GPU-order scalar reference (identical bits to gpu_scalar): NVFP4 payload stores packed nibble pairs in
+// value order (cols/2 bytes/row) and sanitized e4m3 scales (cols/16 bytes/row); Q8_0 payload stores signed int8 bytes
+// (cols bytes/row) and binary16 scales ((cols/32)*2 bytes/row).
+void nvfp4_gpu_plane_unit(const uint8_t* payload, const uint8_t* scales, const ColdQ8& in, int u, float& lane) {
+  const uint8_t* q = payload + size_t(u) * 16;
+  const uint8_t* sc = scales + size_t(u) * 2;
+  for (int h = 0; h < 2; ++h) {
+    int sum = 0;
+    for (int i = 0; i < 8; ++i) {
+      const uint8_t byte = q[8 * h + i];
+      sum += kvalues_mxfp4[byte & 15] * in.q[16 * h + 2 * i];
+      sum += kvalues_mxfp4[byte >> 4] * in.q[16 * h + 2 * i + 1];
+    }
+    lane = std::fma(float(sum), in.d * kHalfE4m3[sc[h]], lane);
+  }
+}
+void q8_0_gpu_plane_unit(const uint8_t* payload, const uint8_t* scales, const ColdQ8& in, int u, float& lane) {
+  const auto* w = reinterpret_cast<const int8_t*>(payload + size_t(u) * 32);
+  uint16_t bits;
+  std::memcpy(&bits, scales + size_t(u) * 2, 2);
+  int sum = 0;
+  for (int i = 0; i < 32; ++i) sum += int(w[i]) * in.q[i];
+  lane = std::fma(float(sum), in.d * cold_half_values()[bits], lane);
+}
+template <bool Nv>
+float gpu_plane_scalar(const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols) {
+  float lane[32] = {};
+  for (int u = 0; u < cols / 32; ++u) {
+    if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, x[u], u, lane[u % 32]);
+    else q8_0_gpu_plane_unit(payload, scales, x[u], u, lane[u % 32]);
+  }
+  return tree32(lane);
+}
+template <bool Nv>
+void project_plane_scalar(const uint8_t* payload, size_t p_stride, const uint8_t* scales, size_t s_stride, int begin,
+                          int end, const ActRows& x, float* out, size_t ld_out) {
+  for (int r = 0; r < x.n_rows; ++r) {
+    const ColdQ8* in = x.quant + size_t(x.slots[r] / x.divisor) * size_t(x.cols / 32);
+    for (int j = begin; j < end; ++j)
+      out[size_t(r) * ld_out + size_t(j - begin)] =
+          x.gain * gpu_plane_scalar<Nv>(payload + size_t(j) * p_stride, scales + size_t(j) * s_stride, in, x.cols);
+  }
+}
+
 #ifdef FLYX_Q8_X86
 FLYX_Q8_AVX2 void quantize_avx2(const float* x, ColdQ8* out, int groups) {
   const float* half = cold_half_values();
@@ -302,9 +354,10 @@ struct ColdGpuAvx2Prep {
   const ColdQ8* const* raw = nullptr;
   int cols = 0;
 
-  FLYX_Q8_AVX2 void prepare(const ColdQ8* const* in, int n, int c, bool nv) {
+  FLYX_Q8_AVX2 void prepare(const ColdQ8* const* in, int n, int c, bool nv, bool bias_q8 = false) {
     raw = in;
     cols = c;
+    const bool need_blo = nv || bias_q8;
     const int units = c / 32, spans4 = units / 4;
     int8_t* xq_base = xq_buf;
     float* d_base = d_buf;
@@ -315,12 +368,12 @@ struct ColdGpuAvx2Prep {
     if (units > kStackUnits) {
       const size_t xq_bytes = size_t(n) * xq_stride;
       const size_t sl_bytes = size_t(n) * sl_stride * sizeof(float);
-      heap.resize(xq_bytes + (nv ? 3 : 1) * sl_bytes + 32);
+      heap.resize(xq_bytes + (nv ? 3 : need_blo ? 2 : 1) * sl_bytes + 32);
       const uintptr_t addr = (reinterpret_cast<uintptr_t>(heap.data()) + 31) & ~uintptr_t(31);
       uint8_t* p = reinterpret_cast<uint8_t*>(addr);
       xq_base = reinterpret_cast<int8_t*>(p);
       d_base = reinterpret_cast<float*>(p + xq_bytes);
-      blo_base = nv ? reinterpret_cast<int32_t*>(p + xq_bytes + sl_bytes) : nullptr;
+      blo_base = need_blo ? reinterpret_cast<int32_t*>(p + xq_bytes + sl_bytes) : nullptr;
       bhi_base = nv ? reinterpret_cast<int32_t*>(p + xq_bytes + 2 * sl_bytes) : nullptr;
     }
     const __m256i ones_u8 = _mm256_set1_epi8(1), ones_i16 = _mm256_set1_epi16(1);
@@ -341,18 +394,22 @@ struct ColdGpuAvx2Prep {
         for (int k = 0; k < 4; ++k) {
           const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[k].q));
           _mm256_store_si256(reinterpret_cast<__m256i*>(xqr + size_t(u0 + k) * 32), xv);
-          if (nv) p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, xv), ones_i16);
+          if (need_blo) p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(ones_u8, xv), ones_i16);
         }
         _mm_store_ps(dr + u0, _mm_setr_ps(xu[0].d, xu[1].d, xu[2].d, xu[3].d));
-        if (nv) {
+        if (need_blo) {
           const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[0], p[1]), _mm256_unpackhi_epi32(p[0], p[1]));
           const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[2], p[3]), _mm256_unpackhi_epi32(p[2], p[3]));
           const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
           const __m128i lo = _mm256_castsi256_si128(sv), hi = _mm256_extracti128_si256(sv, 1);
-          _mm_store_si128(reinterpret_cast<__m128i*>(blr + u0),
-                          _mm_add_epi32(_mm_slli_epi32(lo, 3), _mm_slli_epi32(lo, 2)));
-          _mm_store_si128(reinterpret_cast<__m128i*>(bhr + u0),
-                          _mm_add_epi32(_mm_slli_epi32(hi, 3), _mm_slli_epi32(hi, 2)));
+          if (nv) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(blr + u0),
+                            _mm_add_epi32(_mm_slli_epi32(lo, 3), _mm_slli_epi32(lo, 2)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(bhr + u0),
+                            _mm_add_epi32(_mm_slli_epi32(hi, 3), _mm_slli_epi32(hi, 2)));
+          } else {
+            _mm_store_si128(reinterpret_cast<__m128i*>(blr + u0), _mm_slli_epi32(_mm_add_epi32(lo, hi), 7));
+          }
         }
       }
     }
@@ -570,6 +627,351 @@ void project_tiles_prep_avx2(const uint8_t* weights, size_t stride, int begin, i
 template <const std::array<PrepTileAvx2, kMaxTile>& T, bool Nv, QuantDot R1>
 QuantDot pick_prep_avx2(ExpertKernel* shared) {
   if (shared) *shared = project_tiles_prep_avx2<T, Nv, R1>;
+  return R1;
+}
+
+// Plane-reading GPU-order dots on AVX2 (4-unit spans): NVFP4 reads contiguous packed value-order nibble pairs and
+// sanitized e4m3 scales from the bank planes; Q8_0 reads contiguous int8 payloads and binary16 scales.
+template <int M>
+FLYX_Q8_AVX2 void nvfp4_gpu_plane_avx2_prep(const uint8_t* payload, const uint8_t* scales, const ColdGpuAvx2Prep& P,
+                                            float* out) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kFp4Biased)));
+  const __m256i nibble = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
+  const int units = P.cols / 32, spans4 = units / 4;
+  alignas(32) float acc[M][32] = {};
+  for (int s = 0; s < spans4; ++s) {
+    const int u0 = 4 * s, slot = 4 * (s & 7);
+    const uint8_t* qp = payload + size_t(u0) * 16;
+    const uint8_t* sp = scales + size_t(u0) * 2;
+    __m256i wb[4];
+    for (int bk = 0; bk < 2; ++bk) {
+      const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * bk));
+      const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+      const __m256i a = _mm256_unpacklo_epi8(low, high), c = _mm256_unpackhi_epi8(low, high);
+      wb[2 * bk + 0] = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x20));
+      wb[2 * bk + 1] = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x31));
+    }
+    const __m128 v0 = _mm_setr_ps(kHalfE4m3[sp[0]], kHalfE4m3[sp[2]], kHalfE4m3[sp[4]], kHalfE4m3[sp[6]]);
+    const __m128 v1 = _mm_setr_ps(kHalfE4m3[sp[1]], kHalfE4m3[sp[3]], kHalfE4m3[sp[5]], kHalfE4m3[sp[7]]);
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      const __m256i p0 =
+          _mm256_madd_epi16(_mm256_maddubs_epi16(wb[0], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq))), ones);
+      const __m256i p1 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(wb[1], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 32))), ones);
+      const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+      const __m256i p2 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(wb[2], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 64))), ones);
+      const __m256i p3 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(wb[3], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 96))), ones);
+      const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+      const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+      const __m128i lo = _mm_sub_epi32(_mm256_castsi256_si128(sv),
+                                       _mm_load_si128(reinterpret_cast<const __m128i*>(P.blo[r] + u0)));
+      const __m128i hi = _mm_sub_epi32(_mm256_extracti128_si256(sv, 1),
+                                       _mm_load_si128(reinterpret_cast<const __m128i*>(P.bhi[r] + u0)));
+      const __m128 dv = _mm_load_ps(P.d[r] + u0);
+      __m128 a = _mm_load_ps(acc[r] + slot);
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(lo), _mm_mul_ps(dv, v0), a);
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(hi), _mm_mul_ps(dv, v1), a);
+      _mm_store_ps(acc[r] + slot, a);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    for (int u = 4 * spans4; u < units; ++u) nvfp4_gpu_plane_unit(payload, scales, P.raw[r][u], u, acc[r][u % 32]);
+    out[r] = tree32_avx2(acc[r]);
+  }
+}
+
+template <int M>
+FLYX_Q8_AVX2 void q8_0_gpu_plane_avx2_prep(const uint8_t* payload, const uint8_t* scales, const ColdGpuAvx2Prep& P,
+                                           float* out) {
+  const __m256i ones = _mm256_set1_epi16(1);
+  const float* half = cold_half_values();
+  const int units = P.cols / 32, spans4 = units / 4;
+  alignas(32) float acc[M][32] = {};
+  for (int s = 0; s < spans4; ++s) {
+    const int u0 = 4 * s, slot = 4 * (s & 7);
+    const uint8_t* qp = payload + size_t(u0) * 32;
+    const uint8_t* sp = scales + size_t(u0) * 2;
+    __m256i w[4], m[4];
+    for (int k = 0; k < 4; ++k) {
+      w[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * k));
+      m[k] = _mm256_abs_epi8(w[k]);
+    }
+    const __m128 v0 =
+        _mm_setr_ps(q8_scale_f(half, sp), q8_scale_f(half, sp + 2), q8_scale_f(half, sp + 4), q8_scale_f(half, sp + 6));
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      const __m256i p0 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(m[0], _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq)), w[0])),
+          ones);
+      const __m256i p1 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(m[1],
+                               _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 32)), w[1])),
+          ones);
+      const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+      const __m256i p2 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(m[2],
+                               _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 64)), w[2])),
+          ones);
+      const __m256i p3 = _mm256_madd_epi16(
+          _mm256_maddubs_epi16(m[3],
+                               _mm256_sign_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 96)), w[3])),
+          ones);
+      const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+      const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+      const __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(sv), _mm256_extracti128_si256(sv, 1));
+      const __m128 dv = _mm_load_ps(P.d[r] + u0);
+      __m128 a = _mm_load_ps(acc[r] + slot);
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(dv, v0), a);
+      _mm_store_ps(acc[r] + slot, a);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    for (int u = 4 * spans4; u < units; ++u) q8_0_gpu_plane_unit(payload, scales, P.raw[r][u], u, acc[r][u % 32]);
+    out[r] = tree32_avx2(acc[r]);
+  }
+}
+
+template <bool Nv>
+FLYX_Q8_AVX2 float gpu_plane_avx2_r1(const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  const __m256i nibble = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
+  const float* half = cold_half_values();
+  const int units = cols / 32, spans4 = units / 4;
+  alignas(32) float acc[32] = {};
+  for (int s = 0; s < spans4; ++s) {
+    const int u0 = 4 * s, slot = 4 * (s & 7);
+    const ColdQ8* xu = x + u0;
+    const uint8_t* sp = scales + size_t(u0) * 2;
+    __m256i p[4];
+    __m128 v0, v1;
+    if constexpr (Nv) {
+      const uint8_t* qp = payload + size_t(u0) * 16;
+      for (int bk = 0; bk < 2; ++bk) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * bk));
+        const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+        const __m256i a = _mm256_unpacklo_epi8(low, high), c = _mm256_unpackhi_epi8(low, high);
+        const __m256i w0 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x20));
+        const __m256i w1 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x31));
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * bk].q));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * bk + 1].q));
+        p[2 * bk] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0)), ones);
+        p[2 * bk + 1] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1)), ones);
+      }
+      v0 = _mm_setr_ps(kHalfE4m3[sp[0]], kHalfE4m3[sp[2]], kHalfE4m3[sp[4]], kHalfE4m3[sp[6]]);
+      v1 = _mm_setr_ps(kHalfE4m3[sp[1]], kHalfE4m3[sp[3]], kHalfE4m3[sp[5]], kHalfE4m3[sp[7]]);
+    } else {
+      const uint8_t* qp = payload + size_t(u0) * 32;
+      for (int k = 0; k < 4; ++k) {
+        const __m256i wk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * k));
+        const __m256i xk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[k].q));
+        p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(wk), _mm256_sign_epi8(xk, wk)), ones);
+      }
+      v0 = _mm_setr_ps(q8_scale_f(half, sp), q8_scale_f(half, sp + 2), q8_scale_f(half, sp + 4),
+                       q8_scale_f(half, sp + 6));
+      v1 = _mm_setzero_ps();
+    }
+    const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[0], p[1]), _mm256_unpackhi_epi32(p[0], p[1]));
+    const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[2], p[3]), _mm256_unpackhi_epi32(p[2], p[3]));
+    const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+    const __m128 dv = _mm_setr_ps(xu[0].d, xu[1].d, xu[2].d, xu[3].d);
+    __m128 a = _mm_load_ps(acc + slot);
+    if constexpr (Nv) {
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm256_castsi256_si128(sv)), _mm_mul_ps(dv, v0), a);
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm256_extracti128_si256(sv, 1)), _mm_mul_ps(dv, v1), a);
+    } else {
+      const __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(sv), _mm256_extracti128_si256(sv, 1));
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(dv, v0), a);
+    }
+    _mm_store_ps(acc + slot, a);
+  }
+  for (int u = 4 * spans4; u < units; ++u) {
+    if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, x[u], u, acc[u % 32]);
+    else q8_0_gpu_plane_unit(payload, scales, x[u], u, acc[u % 32]);
+  }
+  return tree32_avx2(acc);
+}
+
+#ifdef FLYX_Q8_HAS_AVX_VNNI
+// VEX-encoded AVX-VNNI (256-bit vpdpbusd, no AVX-512 required): biased unsigned weights (+12 for NVFP4, ^0x80 for
+// Q8_0) eliminate abs/sign and replace vpmaddubsw + vpmaddwd with a single vpdpbusd.
+template <bool Nv, int M>
+FLYX_Q8_AVX_VNNI void gpu_plane_avx_vnni_prep(const uint8_t* payload, const uint8_t* scales, const ColdGpuAvx2Prep& P,
+                                              float* out) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kFp4Biased)));
+  const __m256i signbit = _mm256_set1_epi8(static_cast<char>(0x80));
+  const __m256i nibble = _mm256_set1_epi8(15), zero = _mm256_setzero_si256();
+  const float* half = cold_half_values();
+  const int units = P.cols / 32, spans4 = units / 4;
+  alignas(32) float acc[M][32] = {};
+  for (int s = 0; s < spans4; ++s) {
+    const int u0 = 4 * s, slot = 4 * (s & 7);
+    const uint8_t* sp = scales + size_t(u0) * 2;
+    __m256i wu[4];
+    __m128 v0, v1;
+    if constexpr (Nv) {
+      const uint8_t* qp = payload + size_t(u0) * 16;
+      for (int bk = 0; bk < 2; ++bk) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * bk));
+        const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+        const __m256i a = _mm256_unpacklo_epi8(low, high), c = _mm256_unpackhi_epi8(low, high);
+        wu[2 * bk + 0] = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x20));
+        wu[2 * bk + 1] = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x31));
+      }
+      v0 = _mm_setr_ps(kHalfE4m3[sp[0]], kHalfE4m3[sp[2]], kHalfE4m3[sp[4]], kHalfE4m3[sp[6]]);
+      v1 = _mm_setr_ps(kHalfE4m3[sp[1]], kHalfE4m3[sp[3]], kHalfE4m3[sp[5]], kHalfE4m3[sp[7]]);
+    } else {
+      const uint8_t* qp = payload + size_t(u0) * 32;
+      for (int k = 0; k < 4; ++k)
+        wu[k] = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * k)), signbit);
+      v0 = _mm_setr_ps(q8_scale_f(half, sp), q8_scale_f(half, sp + 2), q8_scale_f(half, sp + 4),
+                       q8_scale_f(half, sp + 6));
+      v1 = _mm_setzero_ps();
+    }
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      const __m256i p0 = _mm256_dpbusd_avx_epi32(zero, wu[0], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq)));
+      const __m256i p1 =
+          _mm256_dpbusd_avx_epi32(zero, wu[1], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 32)));
+      const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+      const __m256i p2 =
+          _mm256_dpbusd_avx_epi32(zero, wu[2], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 64)));
+      const __m256i p3 =
+          _mm256_dpbusd_avx_epi32(zero, wu[3], _mm256_load_si256(reinterpret_cast<const __m256i*>(xq + 96)));
+      const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+      const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+      const __m128 dv = _mm_load_ps(P.d[r] + u0);
+      __m128 a = _mm_load_ps(acc[r] + slot);
+      if constexpr (Nv) {
+        const __m128i lo = _mm_sub_epi32(_mm256_castsi256_si128(sv),
+                                         _mm_load_si128(reinterpret_cast<const __m128i*>(P.blo[r] + u0)));
+        const __m128i hi = _mm_sub_epi32(_mm256_extracti128_si256(sv, 1),
+                                         _mm_load_si128(reinterpret_cast<const __m128i*>(P.bhi[r] + u0)));
+        a = _mm_fmadd_ps(_mm_cvtepi32_ps(lo), _mm_mul_ps(dv, v0), a);
+        a = _mm_fmadd_ps(_mm_cvtepi32_ps(hi), _mm_mul_ps(dv, v1), a);
+      } else {
+        const __m128i sum4 = _mm_sub_epi32(_mm_add_epi32(_mm256_castsi256_si128(sv), _mm256_extracti128_si256(sv, 1)),
+                                           _mm_load_si128(reinterpret_cast<const __m128i*>(P.blo[r] + u0)));
+        a = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(dv, v0), a);
+      }
+      _mm_store_ps(acc[r] + slot, a);
+    }
+  }
+  for (int r = 0; r < M; ++r) {
+    for (int u = 4 * spans4; u < units; ++u) {
+      if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, P.raw[r][u], u, acc[r][u % 32]);
+      else q8_0_gpu_plane_unit(payload, scales, P.raw[r][u], u, acc[r][u % 32]);
+    }
+    out[r] = tree32_avx2(acc[r]);
+  }
+}
+
+template <bool Nv>
+FLYX_Q8_AVX_VNNI float gpu_plane_avx_vnni_r1(const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols) {
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  const __m256i nibble = _mm256_set1_epi8(15), zero = _mm256_setzero_si256();
+  const float* half = cold_half_values();
+  const int units = cols / 32, spans4 = units / 4;
+  alignas(32) float acc[32] = {};
+  for (int s = 0; s < spans4; ++s) {
+    const int u0 = 4 * s, slot = 4 * (s & 7);
+    const ColdQ8* xu = x + u0;
+    const uint8_t* sp = scales + size_t(u0) * 2;
+    __m256i p[4];
+    __m128 v0, v1;
+    if constexpr (Nv) {
+      const uint8_t* qp = payload + size_t(u0) * 16;
+      for (int bk = 0; bk < 2; ++bk) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * bk));
+        const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+        const __m256i a = _mm256_unpacklo_epi8(low, high), c = _mm256_unpackhi_epi8(low, high);
+        const __m256i w0 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x20));
+        const __m256i w1 = _mm256_shuffle_epi8(table, _mm256_permute2x128_si256(a, c, 0x31));
+        const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * bk].q));
+        const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * bk + 1].q));
+        p[2 * bk] = _mm256_dpbusd_avx_epi32(zero, _mm256_abs_epi8(w0), _mm256_sign_epi8(x0, w0));
+        p[2 * bk + 1] = _mm256_dpbusd_avx_epi32(zero, _mm256_abs_epi8(w1), _mm256_sign_epi8(x1, w1));
+      }
+      v0 = _mm_setr_ps(kHalfE4m3[sp[0]], kHalfE4m3[sp[2]], kHalfE4m3[sp[4]], kHalfE4m3[sp[6]]);
+      v1 = _mm_setr_ps(kHalfE4m3[sp[1]], kHalfE4m3[sp[3]], kHalfE4m3[sp[5]], kHalfE4m3[sp[7]]);
+    } else {
+      const uint8_t* qp = payload + size_t(u0) * 32;
+      for (int k = 0; k < 4; ++k) {
+        const __m256i wk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qp + 32 * k));
+        const __m256i xk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[k].q));
+        p[k] = _mm256_dpbusd_avx_epi32(zero, _mm256_abs_epi8(wk), _mm256_sign_epi8(xk, wk));
+      }
+      v0 = _mm_setr_ps(q8_scale_f(half, sp), q8_scale_f(half, sp + 2), q8_scale_f(half, sp + 4),
+                       q8_scale_f(half, sp + 6));
+      v1 = _mm_setzero_ps();
+    }
+    const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[0], p[1]), _mm256_unpackhi_epi32(p[0], p[1]));
+    const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(p[2], p[3]), _mm256_unpackhi_epi32(p[2], p[3]));
+    const __m256i sv = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+    const __m128 dv = _mm_setr_ps(xu[0].d, xu[1].d, xu[2].d, xu[3].d);
+    __m128 a = _mm_load_ps(acc + slot);
+    if constexpr (Nv) {
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm256_castsi256_si128(sv)), _mm_mul_ps(dv, v0), a);
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm256_extracti128_si256(sv, 1)), _mm_mul_ps(dv, v1), a);
+    } else {
+      const __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(sv), _mm256_extracti128_si256(sv, 1));
+      a = _mm_fmadd_ps(_mm_cvtepi32_ps(sum4), _mm_mul_ps(dv, v0), a);
+    }
+    _mm_store_ps(acc + slot, a);
+  }
+  for (int u = 4 * spans4; u < units; ++u) {
+    if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, x[u], u, acc[u % 32]);
+    else q8_0_gpu_plane_unit(payload, scales, x[u], u, acc[u % 32]);
+  }
+  return tree32_avx2(acc);
+}
+#endif
+
+using PlanePrepTileAvx2 = void (*)(const uint8_t*, const uint8_t*, const ColdGpuAvx2Prep&, float*);
+template <template <int> class K>
+constexpr std::array<PlanePrepTileAvx2, kMaxTile> plane_prep_tiles_avx2() {
+  return {K<1>::f, K<2>::f, K<3>::f, K<4>::f, K<5>::f, K<6>::f, K<7>::f, K<8>::f};
+}
+template <int M> struct NvfpGpuPlaneAvx2Prep { static constexpr PlanePrepTileAvx2 f = nvfp4_gpu_plane_avx2_prep<M>; };
+template <int M> struct Q80GpuPlaneAvx2Prep { static constexpr PlanePrepTileAvx2 f = q8_0_gpu_plane_avx2_prep<M>; };
+constexpr auto kNvfpGpuPlaneAvx2Prep = plane_prep_tiles_avx2<NvfpGpuPlaneAvx2Prep>();
+constexpr auto kQ80GpuPlaneAvx2Prep = plane_prep_tiles_avx2<Q80GpuPlaneAvx2Prep>();
+#ifdef FLYX_Q8_HAS_AVX_VNNI
+template <int M> struct NvfpGpuPlaneAvxVnniPrep { static constexpr PlanePrepTileAvx2 f = gpu_plane_avx_vnni_prep<true, M>; };
+template <int M> struct Q80GpuPlaneAvxVnniPrep { static constexpr PlanePrepTileAvx2 f = gpu_plane_avx_vnni_prep<false, M>; };
+constexpr auto kNvfpGpuPlaneAvxVnniPrep = plane_prep_tiles_avx2<NvfpGpuPlaneAvxVnniPrep>();
+constexpr auto kQ80GpuPlaneAvxVnniPrep = plane_prep_tiles_avx2<Q80GpuPlaneAvxVnniPrep>();
+#endif
+
+template <const std::array<PlanePrepTileAvx2, kMaxTile>& T, bool Nv, bool BiasQ8, PlaneQuantDot R1>
+void project_plane_tiles_prep_avx2(const uint8_t* payload, size_t p_stride, const uint8_t* scales, size_t s_stride,
+                                   int begin, int end, const ActRows& x, float* out, size_t ld_out) {
+  const ColdQ8* in[kMaxTile];
+  ColdGpuAvx2Prep prep;
+  for (int r = 0; r < x.n_rows; r += kMaxTile) {
+    const int n = std::min(kMaxTile, x.n_rows - r);
+    for (int i = 0; i < n; ++i) in[i] = x.quant + size_t(x.slots[r + i] / x.divisor) * size_t(x.cols / 32);
+    if (n == 1 && end - begin < 8) {
+      for (int j = begin; j < end; ++j)
+        out[size_t(r) * ld_out + size_t(j - begin)] =
+            x.gain * R1(payload + size_t(j) * p_stride, scales + size_t(j) * s_stride, in[0], x.cols);
+      continue;
+    }
+    prep.prepare(in, n, x.cols, Nv, BiasQ8);
+    const PlanePrepTileAvx2 tile = T[size_t(n - 1)];
+    for (int j = begin; j < end; ++j) {
+      float sums[kMaxTile];
+      tile(payload + size_t(j) * p_stride, scales + size_t(j) * s_stride, prep, sums);
+      for (int i = 0; i < n; ++i) out[size_t(r + i) * ld_out + size_t(j - begin)] = x.gain * sums[i];
+    }
+  }
+}
+
+template <const std::array<PlanePrepTileAvx2, kMaxTile>& T, bool Nv, bool BiasQ8, PlaneQuantDot R1>
+PlaneQuantDot pick_plane_prep_avx2(PlaneExpertKernel* shared) {
+  if (shared) *shared = project_plane_tiles_prep_avx2<T, Nv, BiasQ8, R1>;
   return R1;
 }
 
@@ -1478,6 +1880,602 @@ QuantDot pick_prep(ExpertKernel* shared) {
   if (shared) *shared = project_tiles_prep<T, Nv, R1>;
   return R1;
 }
+
+// Plane-reading GPU-order dots on AVX-512: decode 4 NVFP4 units (64 packed bytes -> 2 ZMMs) in one 512-bit load and
+// convert contiguous e4m3 / binary16 scale slices in SIMD; Q8_0 loads 2 units directly in one 512-bit load.
+FLYX_Q8_IN512 void nvfp4_plane_codes4_512(const uint8_t* qp, __m512i nibble, __m512i& c0, __m512i& c1) {
+  const __m512i q = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp));
+  const __m512i low = _mm512_and_si512(q, nibble);
+  const __m512i high = _mm512_and_si512(_mm512_srli_epi16(q, 4), nibble);
+  const __m512i a = _mm512_unpacklo_epi8(low, high);
+  const __m512i c = _mm512_unpackhi_epi8(low, high);
+  const __m512i t0 = _mm512_shuffle_i32x4(a, c, 0x44);
+  const __m512i t1 = _mm512_shuffle_i32x4(a, c, 0xEE);
+  c0 = _mm512_shuffle_i32x4(t0, t0, 0xD8);
+  c1 = _mm512_shuffle_i32x4(t1, t1, 0xD8);
+}
+
+FLYX_Q8_IN512 __m512 e4m3_half_to_ps_512(__m128i b16) {
+  const __m512i v = _mm512_and_si512(_mm512_cvtepu8_epi32(b16), _mm512_set1_epi32(0x7F));
+  const __mmask16 sub = _mm512_cmplt_epi32_mask(v, _mm512_set1_epi32(8));
+  const __mmask16 ok = _mm512_cmpneq_epi32_mask(v, _mm512_set1_epi32(127));
+  const __m512 norm = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(v, 20), _mm512_set1_epi32(119 << 23)));
+  const __m512 sub_v = _mm512_mul_ps(_mm512_cvtepi32_ps(v), _mm512_set1_ps(1.f / 1024.f));
+  return _mm512_maskz_mov_ps(ok, _mm512_mask_mov_ps(norm, sub, sub_v));
+}
+
+FLYX_Q8_IN512 void nvfp4_plane_scales_16(const uint8_t* sp, __m512& v0, __m512& v1) {
+  const __m256i shuf = _mm256_setr_epi8(0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15,
+                                        0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15);
+  const __m256i s = _mm256_permute4x64_epi64(
+      _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp)), shuf), 0xD8);
+  v0 = e4m3_half_to_ps_512(_mm256_castsi256_si128(s));
+  v1 = e4m3_half_to_ps_512(_mm256_extracti128_si256(s, 1));
+}
+
+FLYX_Q8_IN512 void nvfp4_plane_scales_8(const uint8_t* sp, __m512& v0, __m512& v1) {
+  const __m128i shuf = _mm_setr_epi8(0, 4, 8, 12, 2, 6, 10, 14, 1, 5, 9, 13, 3, 7, 11, 15);
+  const __m128i s = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp)), shuf);
+  v0 = e4m3_half_to_ps_512(_mm_unpacklo_epi64(s, _mm_setzero_si128()));
+  v1 = e4m3_half_to_ps_512(_mm_unpackhi_epi64(s, _mm_setzero_si128()));
+}
+
+FLYX_Q8_IN512 void nvfp4_plane_scales_4(const uint8_t* sp, __m512& v0, __m512& v1) {
+  const float s00 = kHalfE4m3[sp[0]], s20 = kHalfE4m3[sp[4]], s10 = kHalfE4m3[sp[2]], s30 = kHalfE4m3[sp[6]];
+  const float s01 = kHalfE4m3[sp[1]], s21 = kHalfE4m3[sp[5]], s11 = kHalfE4m3[sp[3]], s31 = kHalfE4m3[sp[7]];
+  v0 = _mm512_setr_ps(s00, s20, 0.f, 0.f, s10, s30, 0.f, 0.f, s00, s20, 0.f, 0.f, s10, s30, 0.f, 0.f);
+  v1 = _mm512_setr_ps(s01, s21, 0.f, 0.f, s11, s31, 0.f, 0.f, s01, s21, 0.f, 0.f, s11, s31, 0.f, 0.f);
+}
+
+FLYX_Q8_IN512 __m512 q8_plane_scales_16(const uint8_t* sp) {
+  const __m512i perm = _mm512_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15);
+  return _mm512_permutexvar_ps(perm, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp))));
+}
+
+FLYX_Q8_IN512 __m512 q8_plane_scales_8(const uint8_t* sp) {
+  const __m512i perm = _mm512_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7, 8, 8, 8, 8, 8, 8, 8, 8);
+  return _mm512_permutexvar_ps(
+      perm, _mm512_cvtph_ps(_mm256_zextsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp)))));
+}
+
+FLYX_Q8_IN512 __m512 q8_plane_scales_4(const uint8_t* sp) {
+  const __m512i perm = _mm512_setr_epi32(0, 2, 4, 4, 1, 3, 4, 4, 0, 2, 4, 4, 1, 3, 4, 4);
+  return _mm512_permutexvar_ps(
+      perm, _mm512_cvtph_ps(_mm256_zextsi128_si256(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sp)))));
+}
+
+#define FLYX_Q8_GPU_PLANE_512_BIASED(NAME, TARGET, SUM)                                                                \
+  template <bool Nv, int M>                                                                                            \
+  TARGET void NAME(const uint8_t* payload, const uint8_t* scales, const ColdGpu512Prep& P, float* out) {               \
+    const __m512i table = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kFp4Biased)));        \
+    const __m512i signbit = _mm512_set1_epi8(static_cast<char>(0x80));                                                 \
+    const __m512i nibble = _mm512_set1_epi8(15);                                                                       \
+    const int units = P.cols / 32, spans16 = units / 16;                                                               \
+    __m512 acc[M][2];                                                                                                  \
+    for (int r = 0; r < M; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();                                           \
+    for (int s = 0; s < spans16; ++s) {                                                                                \
+      const int u0 = 16 * s;                                                                                           \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i wu[8];                                                                                                   \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        const uint8_t* qp = payload + size_t(u0) * 16;                                                                 \
+        for (int k = 0; k < 4; ++k) {                                                                                  \
+          __m512i c0, c1;                                                                                              \
+          nvfp4_plane_codes4_512(qp + 64 * k, nibble, c0, c1);                                                         \
+          wu[2 * k + 0] = _mm512_shuffle_epi8(table, c0);                                                              \
+          wu[2 * k + 1] = _mm512_shuffle_epi8(table, c1);                                                              \
+        }                                                                                                              \
+        nvfp4_plane_scales_16(sp, v0, v1);                                                                             \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 8; ++k)                                                                                    \
+          wu[k] = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k)), signbit);        \
+        v0 = q8_plane_scales_16(sp);                                                                                   \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      for (int r = 0; r < M; ++r) {                                                                                    \
+        const int8_t* xq = P.xq[r] + size_t(u0) * 32;                                                                  \
+        __m512i p[4];                                                                                                  \
+        for (int k = 0; k < 4; ++k)                                                                                    \
+          p[k] = SUM(wu[k], _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k)));                         \
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));         \
+        for (int k = 0; k < 4; ++k)                                                                                    \
+          p[k] = SUM(wu[4 + k], _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 256 + 64 * k)));               \
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        const __m512i sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));         \
+        const __m512i lo = _mm512_shuffle_i32x4(sA, sB, 0x88), hi = _mm512_shuffle_i32x4(sA, sB, 0xDD);                \
+        const __m512 dv = _mm512_load_ps(P.d[r] + u0);                                                                 \
+        const __m512i bl = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.blo[r] + u0));                         \
+        __m512& lane = acc[r][s & 1];                                                                                  \
+        if constexpr (Nv) {                                                                                            \
+          const __m512i bh = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.bhi[r] + u0));                       \
+          lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(lo, bl)), _mm512_mul_ps(dv, v0), lane);           \
+          lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(hi, bh)), _mm512_mul_ps(dv, v1), lane);           \
+        } else {                                                                                                       \
+          lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_add_epi32(lo, hi), bl)),                   \
+                                 _mm512_mul_ps(dv, v0), lane);                                                         \
+        }                                                                                                              \
+      }                                                                                                                \
+    }                                                                                                                  \
+    int tail_u = 16 * spans16, slot_off = 16 * spans16;                                                                \
+    if (units - tail_u >= 8) {                                                                                         \
+      const int u0 = tail_u;                                                                                           \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i wu[4];                                                                                                   \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        const uint8_t* qp = payload + size_t(u0) * 16;                                                                 \
+        for (int k = 0; k < 2; ++k) {                                                                                  \
+          __m512i c0, c1;                                                                                              \
+          nvfp4_plane_codes4_512(qp + 64 * k, nibble, c0, c1);                                                         \
+          wu[2 * k + 0] = _mm512_shuffle_epi8(table, c0);                                                              \
+          wu[2 * k + 1] = _mm512_shuffle_epi8(table, c1);                                                              \
+        }                                                                                                              \
+        nvfp4_plane_scales_8(sp, v0, v1);                                                                              \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 4; ++k)                                                                                    \
+          wu[k] = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k)), signbit);        \
+        v0 = q8_plane_scales_8(sp);                                                                                    \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      constexpr __mmask16 kLow8 = 0x00FF;                                                                              \
+      for (int r = 0; r < M; ++r) {                                                                                    \
+        const int8_t* xq = P.xq[r] + size_t(u0) * 32;                                                                  \
+        __m512i p[4];                                                                                                  \
+        for (int k = 0; k < 4; ++k)                                                                                    \
+          p[k] = SUM(wu[k], _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k)));                         \
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));         \
+        const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);                \
+        const __m512 dv = _mm512_load_ps(P.d[r] + slot_off);                                                           \
+        const __m512i bl = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.blo[r] + slot_off));                   \
+        __m512& lane = acc[r][spans16 & 1];                                                                            \
+        if constexpr (Nv) {                                                                                            \
+          const __m512i bh = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.bhi[r] + slot_off));                 \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(lo, bl)), _mm512_mul_ps(dv, v0), lane,      \
+                                       kLow8);                                                                         \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(hi, bh)), _mm512_mul_ps(dv, v1), lane,      \
+                                       kLow8);                                                                         \
+        } else {                                                                                                       \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_add_epi32(lo, hi), bl)),             \
+                                       _mm512_mul_ps(dv, v0), lane, kLow8);                                            \
+        }                                                                                                              \
+      }                                                                                                                \
+      tail_u += 8;                                                                                                     \
+      slot_off += 16;                                                                                                  \
+    }                                                                                                                  \
+    if (units - tail_u >= 4) {                                                                                         \
+      const int u0 = tail_u;                                                                                           \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i wu[2];                                                                                                   \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        __m512i c0, c1;                                                                                                \
+        nvfp4_plane_codes4_512(payload + size_t(u0) * 16, nibble, c0, c1);                                             \
+        wu[0] = _mm512_shuffle_epi8(table, c0);                                                                        \
+        wu[1] = _mm512_shuffle_epi8(table, c1);                                                                        \
+        nvfp4_plane_scales_4(sp, v0, v1);                                                                              \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 2; ++k)                                                                                    \
+          wu[k] = _mm512_xor_si512(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k)), signbit);        \
+        v0 = q8_plane_scales_4(sp);                                                                                    \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      const __m512i zero = _mm512_setzero_si512();                                                                     \
+      const __mmask16 mask4 = (u0 & 8) ? __mmask16(0x3300) : __mmask16(0x0033);                                        \
+      for (int r = 0; r < M; ++r) {                                                                                    \
+        const int8_t* xq = P.xq[r] + size_t(u0) * 32;                                                                  \
+        __m512i p[2];                                                                                                  \
+        for (int k = 0; k < 2; ++k)                                                                                    \
+          p[k] = SUM(wu[k], _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k)));                         \
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, zero), _mm512_unpackhi_epi64(s01, zero));       \
+        const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);                \
+        const __m512 dv = _mm512_load_ps(P.d[r] + slot_off);                                                           \
+        const __m512i bl = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.blo[r] + slot_off));                   \
+        __m512& lane = acc[r][spans16 & 1];                                                                            \
+        if constexpr (Nv) {                                                                                            \
+          const __m512i bh = _mm512_load_si512(reinterpret_cast<const __m512i*>(P.bhi[r] + slot_off));                 \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(lo, bl)), _mm512_mul_ps(dv, v0), lane,      \
+                                       mask4);                                                                         \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(hi, bh)), _mm512_mul_ps(dv, v1), lane,      \
+                                       mask4);                                                                         \
+        } else {                                                                                                       \
+          lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_add_epi32(lo, hi), bl)),             \
+                                       _mm512_mul_ps(dv, v0), lane, mask4);                                            \
+        }                                                                                                              \
+      }                                                                                                                \
+      tail_u += 4;                                                                                                     \
+    }                                                                                                                  \
+    if (tail_u == units) {                                                                                             \
+      for (int r = 0; r < M; ++r) out[r] = tree32_512_evodd(acc[r][0], acc[r][1]);                                     \
+    } else {                                                                                                           \
+      const __m512i unperm = _mm512_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);                  \
+      for (int r = 0; r < M; ++r) {                                                                                    \
+        alignas(64) float lane[32];                                                                                    \
+        _mm512_store_ps(lane, _mm512_permutexvar_ps(unperm, acc[r][0]));                                               \
+        _mm512_store_ps(lane + 16, _mm512_permutexvar_ps(unperm, acc[r][1]));                                          \
+        for (int u = tail_u; u < units; ++u) {                                                                         \
+          if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, P.raw[r][u], u, lane[u % 32]);                       \
+          else q8_0_gpu_plane_unit(payload, scales, P.raw[r][u], u, lane[u % 32]);                                     \
+        }                                                                                                              \
+        out[r] = tree32(lane);                                                                                         \
+      }                                                                                                                \
+    }                                                                                                                  \
+  }
+
+template <int M>
+FLYX_Q8_512 void q8_0_gpu_plane_bw_prep(const uint8_t* payload, const uint8_t* scales, const ColdGpu512Prep& P,
+                                        float* out) {
+  const __m512i zero = _mm512_setzero_si512();
+  const int units = P.cols / 32, spans16 = units / 16;
+  __m512 acc[M][2];
+  for (int r = 0; r < M; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();
+  for (int s = 0; s < spans16; ++s) {
+    const int u0 = 16 * s;
+    const uint8_t* qp = payload + size_t(u0) * 32;
+    __m512i mag[8];
+    __mmask64 neg[8];
+    for (int k = 0; k < 8; ++k) {
+      const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));
+      mag[k] = _mm512_abs_epi8(w);
+      neg[k] = _mm512_movepi8_mask(w);
+    }
+    const __m512 v0 = q8_plane_scales_16(scales + size_t(u0) * 2);
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      __m512i p[4];
+      for (int k = 0; k < 4; ++k) {
+        const __m512i xv = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k));
+        p[k] = FLYX_Q8_SUM_BW(mag[k], _mm512_mask_sub_epi8(xv, neg[k], zero, xv));
+      }
+      const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+      const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+      const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+      for (int k = 0; k < 4; ++k) {
+        const __m512i xv = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 256 + 64 * k));
+        p[k] = FLYX_Q8_SUM_BW(mag[4 + k], _mm512_mask_sub_epi8(xv, neg[4 + k], zero, xv));
+      }
+      const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+      const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+      const __m512i sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sB, 0x88), hi = _mm512_shuffle_i32x4(sA, sB, 0xDD);
+      const __m512 dv = _mm512_load_ps(P.d[r] + u0);
+      __m512& lane = acc[r][s & 1];
+      lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane);
+    }
+  }
+  int tail_u = 16 * spans16, slot_off = 16 * spans16;
+  if (units - tail_u >= 8) {
+    const int u0 = tail_u;
+    const uint8_t* qp = payload + size_t(u0) * 32;
+    __m512i mag[4];
+    __mmask64 neg[4];
+    for (int k = 0; k < 4; ++k) {
+      const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));
+      mag[k] = _mm512_abs_epi8(w);
+      neg[k] = _mm512_movepi8_mask(w);
+    }
+    const __m512 v0 = q8_plane_scales_8(scales + size_t(u0) * 2);
+    constexpr __mmask16 kLow8 = 0x00FF;
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      __m512i p[4];
+      for (int k = 0; k < 4; ++k) {
+        const __m512i xv = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k));
+        p[k] = FLYX_Q8_SUM_BW(mag[k], _mm512_mask_sub_epi8(xv, neg[k], zero, xv));
+      }
+      const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+      const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+      const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);
+      const __m512 dv = _mm512_load_ps(P.d[r] + slot_off);
+      __m512& lane = acc[r][spans16 & 1];
+      lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane, kLow8);
+    }
+    tail_u += 8;
+    slot_off += 16;
+  }
+  if (units - tail_u >= 4) {
+    const int u0 = tail_u;
+    const uint8_t* qp = payload + size_t(u0) * 32;
+    __m512i mag[2];
+    __mmask64 neg[2];
+    for (int k = 0; k < 2; ++k) {
+      const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));
+      mag[k] = _mm512_abs_epi8(w);
+      neg[k] = _mm512_movepi8_mask(w);
+    }
+    const __m512 v0 = q8_plane_scales_4(scales + size_t(u0) * 2);
+    const __mmask16 mask4 = (u0 & 8) ? __mmask16(0x3300) : __mmask16(0x0033);
+    for (int r = 0; r < M; ++r) {
+      const int8_t* xq = P.xq[r] + size_t(u0) * 32;
+      __m512i p[2];
+      for (int k = 0; k < 2; ++k) {
+        const __m512i xv = _mm512_load_si512(reinterpret_cast<const __m512i*>(xq + 64 * k));
+        p[k] = FLYX_Q8_SUM_BW(mag[k], _mm512_mask_sub_epi8(xv, neg[k], zero, xv));
+      }
+      const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+      const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, zero), _mm512_unpackhi_epi64(s01, zero));
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);
+      const __m512 dv = _mm512_load_ps(P.d[r] + slot_off);
+      __m512& lane = acc[r][spans16 & 1];
+      lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane, mask4);
+    }
+    tail_u += 4;
+  }
+  if (tail_u == units) {
+    for (int r = 0; r < M; ++r) out[r] = tree32_512_evodd(acc[r][0], acc[r][1]);
+  } else {
+    const __m512i unperm = _mm512_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);
+    for (int r = 0; r < M; ++r) {
+      alignas(64) float lane[32];
+      _mm512_store_ps(lane, _mm512_permutexvar_ps(unperm, acc[r][0]));
+      _mm512_store_ps(lane + 16, _mm512_permutexvar_ps(unperm, acc[r][1]));
+      for (int u = tail_u; u < units; ++u) q8_0_gpu_plane_unit(payload, scales, P.raw[r][u], u, lane[u % 32]);
+      out[r] = tree32(lane);
+    }
+  }
+}
+
+#define FLYX_Q8_GPU_PLANE_512_R1(NAME, TARGET, SUM)                                                                    \
+  template <bool Nv>                                                                                                   \
+  TARGET float NAME(const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols) {                        \
+    const __m512i abs_tbl = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kFp4Abs)));         \
+    const __m512i eight = _mm512_set1_epi8(8);                                                                         \
+    const __m512i zero = _mm512_setzero_si512();                                                                       \
+    const __m512i nibble = _mm512_set1_epi8(15);                                                                       \
+    const int units = cols / 32, spans16 = units / 16;                                                                 \
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();                                                     \
+    for (int s = 0; s < spans16; ++s) {                                                                                \
+      const int u0 = 16 * s;                                                                                           \
+      const ColdQ8* xu = x + u0;                                                                                       \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i p[4];                                                                                                    \
+      __m512i sA, sB;                                                                                                  \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        const uint8_t* qp = payload + size_t(u0) * 16;                                                                 \
+        for (int k = 0; k < 2; ++k) {                                                                                  \
+          __m512i c0, c1;                                                                                              \
+          nvfp4_plane_codes4_512(qp + 64 * k, nibble, c0, c1);                                                         \
+          const __m512i xv0 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 0].q))),           \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 1].q)), 1);                               \
+          p[2 * k + 0] = SUM(_mm512_shuffle_epi8(abs_tbl, c0),                                                         \
+                             _mm512_mask_sub_epi8(xv0, _mm512_cmpgt_epi8_mask(c0, eight), zero, xv0));                 \
+          const __m512i xv1 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 2].q))),           \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 3].q)), 1);                               \
+          p[2 * k + 1] = SUM(_mm512_shuffle_epi8(abs_tbl, c1),                                                         \
+                             _mm512_mask_sub_epi8(xv1, _mm512_cmpgt_epi8_mask(c1, eight), zero, xv1));                 \
+        }                                                                                                              \
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));                       \
+        for (int k = 0; k < 2; ++k) {                                                                                  \
+          __m512i c0, c1;                                                                                              \
+          nvfp4_plane_codes4_512(qp + 128 + 64 * k, nibble, c0, c1);                                                   \
+          const __m512i xv0 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 4 * k + 0].q))),       \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 4 * k + 1].q)), 1);                           \
+          p[2 * k + 0] = SUM(_mm512_shuffle_epi8(abs_tbl, c0),                                                         \
+                             _mm512_mask_sub_epi8(xv0, _mm512_cmpgt_epi8_mask(c0, eight), zero, xv0));                 \
+          const __m512i xv1 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 4 * k + 2].q))),       \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 4 * k + 3].q)), 1);                           \
+          p[2 * k + 1] = SUM(_mm512_shuffle_epi8(abs_tbl, c1),                                                         \
+                             _mm512_mask_sub_epi8(xv1, _mm512_cmpgt_epi8_mask(c1, eight), zero, xv1));                 \
+        }                                                                                                              \
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));                       \
+        nvfp4_plane_scales_16(sp, v0, v1);                                                                             \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 4; ++k) {                                                                                  \
+          const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));                         \
+          const __m512i xv = _mm512_inserti64x4(                                                                       \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k].q))),               \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k + 1].q)), 1);                               \
+          p[k] = SUM(_mm512_abs_epi8(w), _mm512_mask_sub_epi8(xv, _mm512_movepi8_mask(w), zero, xv));                  \
+        }                                                                                                              \
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));                       \
+        for (int k = 0; k < 4; ++k) {                                                                                  \
+          const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 256 + 64 * k));                   \
+          const __m512i xv = _mm512_inserti64x4(                                                                       \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 2 * k].q))),           \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[8 + 2 * k + 1].q)), 1);                           \
+          p[k] = SUM(_mm512_abs_epi8(w), _mm512_mask_sub_epi8(xv, _mm512_movepi8_mask(w), zero, xv));                  \
+        }                                                                                                              \
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));    \
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));    \
+        sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));                       \
+        v0 = q8_plane_scales_16(sp);                                                                                   \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sB, 0x88), hi = _mm512_shuffle_i32x4(sA, sB, 0xDD);                  \
+      const __m512 dv = _mm512_setr_ps(xu[0].d, xu[2].d, xu[4].d, xu[6].d, xu[1].d, xu[3].d, xu[5].d, xu[7].d,         \
+                                       xu[8].d, xu[10].d, xu[12].d, xu[14].d, xu[9].d, xu[11].d, xu[13].d, xu[15].d);  \
+      __m512& lane = (s & 1) ? acc1 : acc0;                                                                            \
+      if constexpr (Nv) {                                                                                              \
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(lo), _mm512_mul_ps(dv, v0), lane);                                   \
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_mul_ps(dv, v1), lane);                                   \
+      } else {                                                                                                         \
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane);             \
+      }                                                                                                                \
+    }                                                                                                                  \
+    int tail_u = 16 * spans16;                                                                                         \
+    if (units - tail_u >= 8) {                                                                                         \
+      const int u0 = tail_u;                                                                                           \
+      const ColdQ8* xu = x + u0;                                                                                       \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i p[4];                                                                                                    \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        const uint8_t* qp = payload + size_t(u0) * 16;                                                                 \
+        for (int k = 0; k < 2; ++k) {                                                                                  \
+          __m512i c0, c1;                                                                                              \
+          nvfp4_plane_codes4_512(qp + 64 * k, nibble, c0, c1);                                                         \
+          const __m512i xv0 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 0].q))),           \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 1].q)), 1);                               \
+          p[2 * k + 0] = SUM(_mm512_shuffle_epi8(abs_tbl, c0),                                                         \
+                             _mm512_mask_sub_epi8(xv0, _mm512_cmpgt_epi8_mask(c0, eight), zero, xv0));                 \
+          const __m512i xv1 = _mm512_inserti64x4(                                                                      \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 2].q))),           \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[4 * k + 3].q)), 1);                               \
+          p[2 * k + 1] = SUM(_mm512_shuffle_epi8(abs_tbl, c1),                                                         \
+                             _mm512_mask_sub_epi8(xv1, _mm512_cmpgt_epi8_mask(c1, eight), zero, xv1));                 \
+        }                                                                                                              \
+        nvfp4_plane_scales_8(sp, v0, v1);                                                                              \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 4; ++k) {                                                                                  \
+          const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));                         \
+          const __m512i xv = _mm512_inserti64x4(                                                                       \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k].q))),               \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k + 1].q)), 1);                               \
+          p[k] = SUM(_mm512_abs_epi8(w), _mm512_mask_sub_epi8(xv, _mm512_movepi8_mask(w), zero, xv));                  \
+        }                                                                                                              \
+        v0 = q8_plane_scales_8(sp);                                                                                    \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));      \
+      const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));      \
+      const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));           \
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);                  \
+      const __m512 dv = _mm512_setr_ps(xu[0].d, xu[2].d, xu[4].d, xu[6].d, xu[1].d, xu[3].d, xu[5].d, xu[7].d, 0.f,    \
+                                       0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f);                                             \
+      constexpr __mmask16 kLow8 = 0x00FF;                                                                              \
+      __m512& lane = (spans16 & 1) ? acc1 : acc0;                                                                      \
+      if constexpr (Nv) {                                                                                              \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(lo), _mm512_mul_ps(dv, v0), lane, kLow8);                      \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_mul_ps(dv, v1), lane, kLow8);                      \
+      } else {                                                                                                         \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane, kLow8);\
+      }                                                                                                                \
+      tail_u += 8;                                                                                                     \
+    }                                                                                                                  \
+    if (units - tail_u >= 4) {                                                                                         \
+      const int u0 = tail_u;                                                                                           \
+      const ColdQ8* xu = x + u0;                                                                                       \
+      const uint8_t* sp = scales + size_t(u0) * 2;                                                                     \
+      __m512i p[2];                                                                                                    \
+      __m512 v0, v1;                                                                                                   \
+      if constexpr (Nv) {                                                                                              \
+        __m512i c0, c1;                                                                                                \
+        nvfp4_plane_codes4_512(payload + size_t(u0) * 16, nibble, c0, c1);                                             \
+        const __m512i xv0 = _mm512_inserti64x4(                                                                        \
+            _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[0].q))),                     \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[1].q)), 1);                                         \
+        p[0] = SUM(_mm512_shuffle_epi8(abs_tbl, c0),                                                                   \
+                   _mm512_mask_sub_epi8(xv0, _mm512_cmpgt_epi8_mask(c0, eight), zero, xv0));                           \
+        const __m512i xv1 = _mm512_inserti64x4(                                                                        \
+            _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2].q))),                     \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[3].q)), 1);                                         \
+        p[1] = SUM(_mm512_shuffle_epi8(abs_tbl, c1),                                                                   \
+                   _mm512_mask_sub_epi8(xv1, _mm512_cmpgt_epi8_mask(c1, eight), zero, xv1));                           \
+        nvfp4_plane_scales_4(sp, v0, v1);                                                                              \
+      } else {                                                                                                         \
+        const uint8_t* qp = payload + size_t(u0) * 32;                                                                 \
+        for (int k = 0; k < 2; ++k) {                                                                                  \
+          const __m512i w = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qp + 64 * k));                         \
+          const __m512i xv = _mm512_inserti64x4(                                                                       \
+              _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k].q))),               \
+              _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xu[2 * k + 1].q)), 1);                               \
+          p[k] = SUM(_mm512_abs_epi8(w), _mm512_mask_sub_epi8(xv, _mm512_movepi8_mask(w), zero, xv));                  \
+        }                                                                                                              \
+        v0 = q8_plane_scales_4(sp);                                                                                    \
+        v1 = _mm512_setzero_ps();                                                                                      \
+      }                                                                                                                \
+      const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));      \
+      const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, zero), _mm512_unpackhi_epi64(s01, zero));         \
+      const __m512i lo = _mm512_shuffle_i32x4(sA, sA, 0x88), hi = _mm512_shuffle_i32x4(sA, sA, 0xDD);                  \
+      const __m512 dv = _mm512_setr_ps(xu[0].d, xu[2].d, 0.f, 0.f, xu[1].d, xu[3].d, 0.f, 0.f, xu[0].d, xu[2].d, 0.f,  \
+                                       0.f, xu[1].d, xu[3].d, 0.f, 0.f);                                               \
+      const __mmask16 mask4 = (u0 & 8) ? __mmask16(0x3300) : __mmask16(0x0033);                                        \
+      __m512& lane = (spans16 & 1) ? acc1 : acc0;                                                                      \
+      if constexpr (Nv) {                                                                                              \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(lo), _mm512_mul_ps(dv, v0), lane, mask4);                      \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(hi), _mm512_mul_ps(dv, v1), lane, mask4);                      \
+      } else {                                                                                                         \
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(lo, hi)), _mm512_mul_ps(dv, v0), lane, mask4);\
+      }                                                                                                                \
+      tail_u += 4;                                                                                                     \
+    }                                                                                                                  \
+    if (tail_u == units) return tree32_512_evodd(acc0, acc1);                                                          \
+    const __m512i unperm = _mm512_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15);                    \
+    alignas(64) float lane[32];                                                                                        \
+    _mm512_store_ps(lane, _mm512_permutexvar_ps(unperm, acc0));                                                        \
+    _mm512_store_ps(lane + 16, _mm512_permutexvar_ps(unperm, acc1));                                                   \
+    for (int u = tail_u; u < units; ++u) {                                                                             \
+      if constexpr (Nv) nvfp4_gpu_plane_unit(payload, scales, x[u], u, lane[u % 32]);                                  \
+      else q8_0_gpu_plane_unit(payload, scales, x[u], u, lane[u % 32]);                                                \
+    }                                                                                                                  \
+    return tree32(lane);                                                                                               \
+  }
+
+FLYX_Q8_GPU_PLANE_512_R1(gpu_plane_512_r1, FLYX_Q8_512, FLYX_Q8_SUM_BW)
+FLYX_Q8_GPU_PLANE_512_R1(gpu_plane_vnni_r1, FLYX_Q8_VNNI, FLYX_Q8_SUM_VNNI)
+FLYX_Q8_GPU_PLANE_512_BIASED(gpu_plane_512_biased, FLYX_Q8_512, FLYX_Q8_SUM_BW)
+FLYX_Q8_GPU_PLANE_512_BIASED(gpu_plane_vnni_biased, FLYX_Q8_VNNI, FLYX_Q8_SUM_VNNI)
+
+using PlanePrepTile = void (*)(const uint8_t*, const uint8_t*, const ColdGpu512Prep&, float*);
+template <template <int> class K>
+constexpr std::array<PlanePrepTile, kMaxTile> plane_prep_tiles() {
+  return {K<1>::f, K<2>::f, K<3>::f, K<4>::f, K<5>::f, K<6>::f, K<7>::f, K<8>::f};
+}
+template <int M> struct NvfpGpuPlaneBwPrep { static constexpr PlanePrepTile f = gpu_plane_512_biased<true, M>; };
+template <int M> struct NvfpGpuPlaneVnniPrep { static constexpr PlanePrepTile f = gpu_plane_vnni_biased<true, M>; };
+template <int M> struct Q80GpuPlaneBwPrep { static constexpr PlanePrepTile f = q8_0_gpu_plane_bw_prep<M>; };
+template <int M> struct Q80GpuPlaneVnniPrep { static constexpr PlanePrepTile f = gpu_plane_vnni_biased<false, M>; };
+
+constexpr auto kNvfpGpuPlaneBwPrep = plane_prep_tiles<NvfpGpuPlaneBwPrep>();
+constexpr auto kNvfpGpuPlaneVnniPrep = plane_prep_tiles<NvfpGpuPlaneVnniPrep>();
+constexpr auto kQ80GpuPlaneBwPrep = plane_prep_tiles<Q80GpuPlaneBwPrep>();
+constexpr auto kQ80GpuPlaneVnniPrep = plane_prep_tiles<Q80GpuPlaneVnniPrep>();
+
+template <const std::array<PlanePrepTile, kMaxTile>& T, bool Nv, PlaneQuantDot R1>
+void project_plane_tiles_prep(const uint8_t* payload, size_t p_stride, const uint8_t* scales, size_t s_stride,
+                              int begin, int end, const ActRows& x, float* out, size_t ld_out) {
+  const ColdQ8* in[kMaxTile];
+  ColdGpu512Prep prep;
+  for (int r = 0; r < x.n_rows; r += kMaxTile) {
+    const int n = std::min(kMaxTile, x.n_rows - r);
+    for (int i = 0; i < n; ++i) in[i] = x.quant + size_t(x.slots[r + i] / x.divisor) * size_t(x.cols / 32);
+    if (n == 1 && end - begin < 8) {
+      for (int j = begin; j < end; ++j)
+        out[size_t(r) * ld_out + size_t(j - begin)] =
+            x.gain * R1(payload + size_t(j) * p_stride, scales + size_t(j) * s_stride, in[0], x.cols);
+      continue;
+    }
+    prep.prepare(in, n, x.cols, Nv);
+    const PlanePrepTile tile = T[size_t(n - 1)];
+    for (int j = begin; j < end; ++j) {
+      float sums[kMaxTile];
+      tile(payload + size_t(j) * p_stride, scales + size_t(j) * s_stride, prep, sums);
+      for (int i = 0; i < n; ++i) out[size_t(r + i) * ld_out + size_t(j - begin)] = x.gain * sums[i];
+    }
+  }
+}
+
+template <const std::array<PlanePrepTile, kMaxTile>& T, bool Nv, PlaneQuantDot R1>
+PlaneQuantDot pick_plane_prep(PlaneExpertKernel* shared) {
+  if (shared) *shared = project_plane_tiles_prep<T, Nv, R1>;
+  return R1;
+}
+#undef FLYX_Q8_GPU_PLANE_512_R1
+#undef FLYX_Q8_GPU_PLANE_512_BIASED
 #undef FLYX_Q8_GPU_512_R1
 #undef FLYX_Q8_GPU_512_BIASED
 #undef FLYX_Q8_NVFP4_512
@@ -1620,6 +2618,40 @@ QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* sha
   (void)limit;
   (void)vnni;
   return nv ? pick<kNvfpGpuScalar>(shared) : pick<kQ80GpuScalar>(shared);
+}
+
+float cold_gpu_q8_plane_dot_scalar(int dtype, const uint8_t* payload, const uint8_t* scales, const ColdQ8* x, int cols) {
+  return dtype == FLYX_DT_GGML_NVFP4 ? gpu_plane_scalar<true>(payload, scales, x, cols)
+                                     : gpu_plane_scalar<false>(payload, scales, x, cols);
+}
+
+PlaneQuantDot cold_gpu_q8_plane_kernel(int dtype, int cols, CpuIsa limit, PlaneExpertKernel* shared, bool vnni) {
+  if (shared) *shared = nullptr;
+  const bool nv = dtype == FLYX_DT_GGML_NVFP4;
+  if (!(nv && cols % 64 == 0) && !(dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0)) return nullptr;
+#ifdef FLYX_Q8_X86
+  const ColdCpu& cpu = cold_cpu();
+  if (limit >= CpuIsa::avx512 && cpu.avx512) {
+    if (cpu.vnni && vnni)
+      return nv ? pick_plane_prep<kNvfpGpuPlaneVnniPrep, true, gpu_plane_vnni_r1<true>>(shared)
+                : pick_plane_prep<kQ80GpuPlaneVnniPrep, false, gpu_plane_vnni_r1<false>>(shared);
+    return nv ? pick_plane_prep<kNvfpGpuPlaneBwPrep, true, gpu_plane_512_r1<true>>(shared)
+              : pick_plane_prep<kQ80GpuPlaneBwPrep, false, gpu_plane_512_r1<false>>(shared);
+  }
+  if (limit >= CpuIsa::avx2 && cpu.avx2) {
+#ifdef FLYX_Q8_HAS_AVX_VNNI
+    if (cpu.avx_vnni && vnni)
+      return nv ? pick_plane_prep_avx2<kNvfpGpuPlaneAvxVnniPrep, true, false, gpu_plane_avx_vnni_r1<true>>(shared)
+                : pick_plane_prep_avx2<kQ80GpuPlaneAvxVnniPrep, false, true, gpu_plane_avx_vnni_r1<false>>(shared);
+#endif
+    return nv ? pick_plane_prep_avx2<kNvfpGpuPlaneAvx2Prep, true, false, gpu_plane_avx2_r1<true>>(shared)
+              : pick_plane_prep_avx2<kQ80GpuPlaneAvx2Prep, false, false, gpu_plane_avx2_r1<false>>(shared);
+  }
+#endif
+  (void)limit;
+  (void)vnni;
+  if (shared) *shared = nv ? project_plane_scalar<true> : project_plane_scalar<false>;
+  return nv ? gpu_plane_scalar<true> : gpu_plane_scalar<false>;
 }
 
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out) {

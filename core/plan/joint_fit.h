@@ -37,12 +37,27 @@ struct JointShape {
   uint64_t copy_bytes = 0;  // one state's low-bit copy, a position (0: no copy, --kv-method exact)
   int states = 0;           // full-attention states with a copy
   uint64_t kv_bytes = 0;    // the exact target K/V a position on the device, every full-attention state
+  int qsa_states = 0;       // QSA layers (full-attention states with an indexer)
+  int qsa_keep = 0;         // groups a QSA row keeps (budget / group)
+  int qsa_group = 0;        // positions per QSA group
+  uint64_t qsa_kv_bytes = 0;  // one QSA layer's K/V (+ FP8 scales) bytes per position
+  int qsa_tile_rows = 0;      // a prompt pass's rows a host fetch serves (flyx_load_estimate; 0: one a row)
+  // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
+  // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
+  uint64_t qsa_bytes = 0;
+  // Before any measurement (the load's joint fit), the QSA caches' reads as if each row's `qsa_keep` groups of
+  // `qsa_group` positions were drawn at random from the context's: qsa_layers of them, qsa_group_bytes a group.
+  int qsa_layers = 0;
+  double qsa_group_bytes = 0;
   // The backend's routing profile (flyx_backend_api::expert_cold_routes): for each count of rows in cold_rows
   // (ascending), the distinct experts off the device that many rows route to at n experts a layer (cold_touched[i][n],
   // n = 0 .. experts, every visit's), as the placement ranks the experts; empty: uniform routing.
   std::vector<int> cold_rows;
   std::vector<std::vector<double>> cold_touched;
 };
+
+// That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.
+double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx);
 
 struct JointRequest {
   int ctx = 0;            // the session's context
