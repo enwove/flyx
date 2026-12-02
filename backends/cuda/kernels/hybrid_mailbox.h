@@ -33,9 +33,11 @@ FLYX_HYBRID_HD inline uint32_t hybrid_next_gen(uint32_t gen) {
 }
 
 struct HybridJob {
-  uint64_t payload = 0, scales = 0;            // gate|up first row and scales (host pages)
+  uint64_t payload = 0, scales = 0;            // gate|up (or gate) first row and scales (host pages)
+  uint64_t up_payload = 0, up_scales = 0;      // separately stored up first row and scales (up_dtype != 0)
   uint64_t down_payload = 0, down_scales = 0;  // down first row and scales (whole-expert mode; 0: gate|up only)
-  float gain = 1.f;                            // gate|up gain (ExpertMat::rs), 1 without one
+  float gain = 1.f;                            // gate|up (or gate) gain (ExpertMat::rs), 1 without one
+  float up_gain = 1.f;                         // separately stored up gain (ExpertMat::rs), 1 without one
   float down_gain = 1.f;                       // down gain (ExpertMat::rs), 1 without one
   int32_t rows = 0;
   int32_t x_rows[kHybridMaxRows]{};    // the round rows whose inputs it takes
@@ -46,6 +48,7 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs;   // the visit's block type, inputs, gate|up columns and jobs
+  int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
   int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
   int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
   float situ_beta, situ_linear_beta;

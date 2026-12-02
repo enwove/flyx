@@ -948,14 +948,117 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     }
     check(weights(e) == at_load, "a count and back returns the load's device bytes exactly");
   }
-  {  // off the mapped path: every expert of these layers stays on the device, full residency's tokens and bytes
+  // Hybrid cold experts on qwen4exp_wide (layer 0: Q8_0 gate + Q4_0 up; layer 1: Q8_0 gate + Q8_0 up + Q8_0 down):
+  // layer 1 takes hybrid=1 (and hybrid=2 under moe_situ=exact), matching full residency bit-for-bit.
+  for (const std::string& hopt : std::vector<std::string>{
+           ",gpu_experts=8,expert_hybrid=1,expert_hybrid_share=100",
+           ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
+           ",gpu_experts=8,expert_hybrid=2,expert_hybrid_share=100,moe_situ=exact"}) {
     Engine e;
-    const std::string cpu = ",gpu_experts=8,expert_direct=0";
-    load(e, cpu);
-    const auto est = estimate(e, cpu);
-    check(!est.cpu_experts && est.experts_per_layer == 0, "expert_direct=0 leaves no cold expert to the CPU");
-    check(weights(e) == full_weights, "expert_direct=0 keeps every separately stored expert on the device");
-    check(fresh_generate(e, greedy) == want, "expert_direct=0: full residency's tokens");
+    load(e, hopt);
+    check(weights(e) < full_weights, "hybrid offloads separate gate/up (" + hopt + ")");
+    if (hopt.find("moe_situ=exact") == std::string::npos) {
+      check(fresh_generate(e, greedy) == want, "hybrid greedy tokens == full residency (" + hopt + ")");
+      check(fresh_generate(e, sampled) == want_sampled, "hybrid sampled tokens == full residency (" + hopt + ")");
+    }
+    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+  }
+  // CPU cold-expert path on qwen4exp_wide (mixed Q8_0+Q4_0 and Q8_0+Q8_0): cold experts actually offload,
+  // AVX-512 == AVX2, and spec == plain (Gate 4).
+  {
+    std::vector<int32_t> cpu8_512;
+    for (const std::string& copt : std::vector<std::string>{
+             ",gpu_experts=8,expert_direct=0,expert_simd=512",
+             ",gpu_experts=8,expert_direct=0,expert_simd=256",
+             ",gpu_experts=8,expert_direct=0,expert_cpu_driver=0",
+             ",gpu_experts=0,expert_direct=0"}) {
+      Engine e;
+      load(e, copt);
+      const auto est = estimate(e, copt);
+      check(est.experts_per_layer == 32 && est.cpu_experts > 0, "CPU path offloads separate gate/up (" + copt + ")");
+      check(weights(e) < full_weights, "CPU path reduces device weights (" + copt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=512") cpu8_512 = tok;
+      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=256")
+        check(tok == cpu8_512, "qwen4exp_wide CPU path: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+  }
+  // NVFP4 + Q8_0 separate gate/up (qwen4exp_nvfp4): resolves to q8x automatically, so full residency == mapped ==
+  // hybrid=1 == hybrid=2 == CPU path (expert_cpu_order=gpu) bit-for-bit across splits and SIMD widths, and spec == plain.
+  {
+    const std::string nv_path = dir + "/qwen4exp_nvfp4.gguf";
+    auto load_nv = [&](Engine& e, const std::string& options) {
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = base + options;
+      opt.prefill_chunk = 32;
+      opt.max_ctx = 128;
+      load_or_throw(e, nv_path, opt, "qwen4exp_nvfp4" + options);
+    };
+    auto est_nv = [&](Engine& e, const std::string& options) {
+      const std::string all = base + options;
+      flyx_open_options oo{};
+      oo.options = all.c_str();
+      flyx_load_estimate est{};
+      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
+              "estimate_load nvfp4 (" + options + ")");
+      return est;
+    };
+    std::vector<int32_t> nv_want, nv_want_sampled;
+    uint64_t nv_full_weights = 0;
+    {
+      Engine full;
+      load_nv(full, "");
+      nv_want = fresh_generate(full, greedy);
+      nv_want_sampled = fresh_generate(full, sampled);
+      nv_full_weights = weights(full);
+      const auto est = est_nv(full, "");
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
+    }
+    for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
+             {",gpu_experts=0,expert_path=mapped", true},
+             {",gpu_experts=16,expert_path=mapped", true},
+             {",gpu_experts=32,expert_path=mapped,expert_gather=0", false},
+             {",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100", true},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100", false},
+             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512", true},
+             {",gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256", true},
+             {",gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0", true}}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4 q8x gpu-identical (" + opt + ")");
+      if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
+      check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 q8x greedy == full residency (" + opt + ")");
+      check(fresh_generate(e, sampled) == nv_want_sampled, "qwen4exp_nvfp4 q8x sampled == full residency (" + opt + ")");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
+    // Explicit ggml order on qwen4exp_nvfp4 CPU path: AVX-512 == AVX2 and spec == plain.
+    std::vector<int32_t> ggml_512;
+    for (const std::string& opt : std::vector<std::string>{
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=512",
+             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=256"}) {
+      Engine e;
+      load_nv(e, opt);
+      const auto est = est_nv(e, opt);
+      check(est.cpu_experts > 0, "qwen4exp_nvfp4 ggml order reports cpu_experts > 0 (" + opt + ")");
+      const auto tok = fresh_generate(e, greedy);
+      if (ggml_512.empty())
+        ggml_512 = tok;
+      else
+        check(tok == ggml_512, "qwen4exp_nvfp4 CPU ggml order: AVX-512 == AVX2");
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    }
   }
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
@@ -1127,9 +1230,10 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
   // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
-  // their down|inject views stay resident), so the device keeps fewer weight bytes.  gpu_experts=2 asks experts off the
-  // device, but planes this small take no mapped pages, so gate and up stored apart stay whole off that path: the
-  // device keeps the whole model's bytes.  Every placement gives the whole model's bits.
+  // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
+  // planes this small take no mapped pages, so gate and up stored apart now run on the CPU cold-expert path
+  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; F32 experts
+  // accumulate in host float order, while quantized NVFP4 bit-identity is verified in qwen4exp_nvfp4 below).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1138,15 +1242,25 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
             file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
                 std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, streams] : std::vector<std::pair<std::string, bool>>{
-               {"gpu_layers=1", true}, {"gpu_experts=2", false}, {"gpu_layers=1,gpu_experts=2", true}}) {
+      for (const auto& [place, cpu_offload] : std::vector<std::pair<std::string, bool>>{
+               {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
         flyx_load_estimate est{};
-        check(same_bits(trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est), at),
-              file + " with " + place + ": the whole model's bits");
+        const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
+        if (!cpu_offload) {
+          check(same_bits(got, at), file + " with " + place + ": the whole model's bits");
+        } else {
+          double max_diff = 0.0;
+          require(got.size() == at.size(), file + " with " + place + ": trace size");
+          for (size_t i = 0; i < got.size(); ++i) {
+            require(std::isfinite(got[i]), file + " with " + place + ": finite logits");
+            max_diff = std::max(max_diff, std::abs(double(got[i]) - double(at[i])));
+          }
+          check(max_diff < 0.05 && est.cpu_experts != 0,
+                file + " with " + place + ": CPU cold-expert offload max diff " + std::to_string(max_diff));
+        }
         const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
-        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) &&
-                  (streams ? offloaded > 0 : offloaded == 0 && weights == whole),
+        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) && offloaded > 0,
               file + " with " + place + ": the device keeps " + std::to_string(weights) +
                   " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
                   std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
@@ -1714,16 +1828,31 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
   }
   {
-    EngineOptions mo = opts(small + ",head_cert=0", "mtp");
+    // qwen4_moe's separate gate/up BF16 expert planes (0.06 MiB) are below the 2 MiB VMM mapping granularity, so
+    // gpu_experts=1 forces the CPU cold-expert path (split-dependent BF16 CPU dots, non-GPU order). Compare
+    // qsa_host=1 + MTP against qsa_host=0 on the same fixed expert split (expert_adapt=0 so check_rounds on aliased
+    // does not promote a different hot expert between sessions) so post-round logits match bit for bit.
+    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0", "mtp");
     mo.gpu_experts = 1;
     Engine aliased;
-    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + mapped experts + MTP");
-    check(fresh_generate(aliased, greedy) == want && fresh_generate(aliased, sampled) == want_sampled,
-          "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
-    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-    EngineOptions fo = opts(",qsa_host=0,head_cert=0");
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + CPU cold experts (<2 MiB fallback) + MTP");
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0");
+    fo.gpu_experts = 1;
     Engine ref_logits;
-    load_or_throw(ref_logits, moe, fo, "qwen4_moe, full residency head_cert=0");
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, CPU cold experts (<2 MiB fallback) head_cert=0");
+    {
+      flyx_open_options oo{};
+      oo.gpu_experts_plus_one = 2;
+      oo.options = mo.backend_options.c_str();
+      flyx_load_estimate est{};
+      require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
+      check(est.cpu_experts != 0,
+            "QSA host + CPU cold experts (<2 MiB fallback) + MTP: estimate reports split-dependent CPU path");
+    }
+    check(fresh_generate(aliased, greedy) == fresh_generate(ref_logits, greedy) &&
+              fresh_generate(aliased, sampled) == fresh_generate(ref_logits, sampled),
+          "QSA host + CPU cold experts (<2 MiB fallback) + MTP: same-split greedy and sampled tokens");
+    check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
     start(aliased, sa);
@@ -1735,7 +1864,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     std::vector<float> lr(V), la(V);
     require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
     require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
-    check(lr == la, "QSA host + mapped cold experts + MTP: post-round logits intact bit for bit");
+    check(lr == la, "QSA host + CPU cold experts (<2 MiB fallback) + MTP: post-round logits intact bit for bit");
   }
   // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
   // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),

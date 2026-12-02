@@ -74,9 +74,10 @@ struct MappedExpertPair {
   const volatile uint8_t* hybrid_share = nullptr;
   int hybrid_index = 0;
   int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
-  // The gate|up block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the mapped plane, or a host copy of a plane
-  // small enough to sit in device memory (ExpertAddressSpace::allocate; scales never change).
+  // The gate|up (or gate, and separately stored up) block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the
+  // mapped plane, or a host copy of a plane small enough to sit in device memory (ExpertAddressSpace::allocate).
   const void* cpu_scales = nullptr;
+  const void* up_cpu_scales = nullptr;
   // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;

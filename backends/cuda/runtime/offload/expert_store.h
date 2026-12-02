@@ -182,11 +182,15 @@ struct ColdMatrix {
     const int* offsets;  // group count plus one entries
     int count, top_k;
   };
+  void project_tile(int expert, int r0, int r1, const int* slots, int count, int divisor, const float* values,
+                    const ColdQ8* quant, float* out, size_t ld_out) const;
   void project(RowPool& pool, const Groups& groups, bool gate_up, float beta, float linear_beta, const float* values,
-               const ColdQ8* quant, float* output) const;
+               const ColdQ8* quant, float* output, const ColdMatrix* up = nullptr, const float* up_values = nullptr,
+               const ColdQ8* up_quant = nullptr) const;
   // Output columns [j0, j1) of one group's expert (SiTU columns for gate|up), for every row of the group.
   void project_columns(const Groups& groups, int group, int j0, int j1, bool gate_up, float beta, float linear_beta,
-                       const float* values, const ColdQ8* quant, float* output) const;
+                       const float* values, const ColdQ8* quant, float* output, const ColdMatrix* up = nullptr,
+                       const float* up_values = nullptr, const ColdQ8* up_quant = nullptr) const;
 };
 
 // One layer visit's cold experts on ColdPool (expert_cpu_pool): every expert's gate|up columns, then its down rows,
@@ -204,6 +208,9 @@ struct ColdVisit {
   const ColdQ8* down_quant;
   float* output;
   std::function<void(int slot)> prepare_down;
+  const ColdMatrix* up = nullptr;
+  const float* up_values = nullptr;
+  const ColdQ8* up_quant = nullptr;
 };
 class ColdPool;
 void cold_visit(ColdPool& pool, const ColdVisit& visit);
