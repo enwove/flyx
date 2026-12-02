@@ -4503,7 +4503,7 @@ int main(int argc, char** argv) {
         check(same_tokens(fresh_gen(*win_dspark, long_prompt, 24, false), want_long),
               "RelAttn windowed prefill (stage_window=64) + DSpark Full ring (mtp_window=16) == GPU strata");
 
-        // 5f. seq_limits: a session's own caps on one pass, below the device's 65,535 rows.  Pageable host K/V
+        // 5f. seq_limits: a session's own caps on one pass, below the device's 16,384 rows.  Pageable host K/V
         // (pageable_kv=on) reads its layers through a ring of slots, which holds max_rows of a pass beside the recent
         // window; the DSpark Full ring holds a snapshot's window max_snap_lag rows behind a pass end.  A pass of more
         // rows (a plan lowered wider, as a prefill loan's) is refused, and so is a snapshot asked for further back:
@@ -4623,7 +4623,7 @@ int main(int argc, char** argv) {
       }
 
       // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..max_prefill_rows) ----
-      // Prefill loans and wide passes scale up to the backend's reported max_prefill_rows (65,535 on CUDA).
+      // Prefill loans and wide passes scale up to the backend's reported max_prefill_rows (16,384 on CUDA).
       // First verify 256..4096 on a 4300-token prompt (tail 204 > 16) across BF16, mixed-quant F16 KV, and FP8 KV;
       // then verify wide passes up to max_prefill_rows on a (max_prefill_rows + 204)-token prompt against w=256.
       std::printf("Inkling-2 Class K: prefill width invariance (256..max_prefill_rows)\n");
@@ -4709,7 +4709,7 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Wide Class K sweep up to backend-reported max_prefill_rows (e.g. 65,535 on CUDA).
+        // Wide Class K sweep up to backend-reported max_prefill_rows (16,384 on CUDA).
         check(reported_max_rows >= 16384,
               "CUDA reports max_prefill_rows >= 16384 (got " + std::to_string(reported_max_rows) + ")");
         if (reported_max_rows > 4096) {

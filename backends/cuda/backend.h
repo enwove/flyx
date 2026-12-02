@@ -925,11 +925,7 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-// Maximum rows in a single prefill pass: bounded by CUDA's 65,535 limit on grid.y / grid.z (maxGridSize[1..2]),
-// where per-row prefill kernels place rows directly in grid.y or grid.z (k_round_rows_bf16, k_attention_combine,
-// k_hc_rows, write_index/selected_attention, k_rel_attention_combine/k_rel_bias_table/k_softcap_rows, ple,
-// k_moe_weighted_sum). MoE tile-grouped kernels bound each task group so max_work_tiles <= 65,535.
-constexpr int kMaxPrefillRows = 65535;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
 
 }  // namespace flyx::cuda

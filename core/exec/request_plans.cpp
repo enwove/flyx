@@ -781,7 +781,7 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   if (to - from <= prefill_chunk_) return false;
 
   // The device's pass cap and the session's own (CUDA: a pageable K/V layer's ring of slots holds a pass's rows
-  // beside its recent window, some 2K at default options, where the device's is 65,535).
+  // beside its recent window, some 2K at default options, where the device's is 16,384).
   const int max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
   if (max_rows <= prefill_chunk_) return false;
 

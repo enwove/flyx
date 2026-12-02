@@ -199,6 +199,27 @@ void oom_paths() {
     require(m.loan_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
   }
 
+  // The pass cap, 16,384 rows (kMaxPrefillRows): a prefill loan's widest pass on real checkpoints was 13,312 rows.  A
+  // temporary plan of the cap lowers; one row more is refused, shared or temporary.
+  {
+    flyx_program at_cap = prefill;
+    at_cap.max_rows = 16384;
+    at_cap.temporary = 1;
+    flyx_plan* p = nullptr;
+    require(lower(&m, &at_cap, &p) == 0 && p, "a temporary plan of 16,384 rows lowers");
+    plan_free(p);
+    flyx_program over = prefill;
+    over.max_rows = 16385;
+    for (const int temporary : {0, 1}) {
+      over.temporary = temporary;
+      p = nullptr;
+      const int rc = lower(&m, &over, &p);
+      if (p) plan_free(p);
+      require(rc != 0 && !p && g_error.find("bad row count") != std::string::npos,
+              "a prefill pass of 16,385 rows refused at lowering");
+    }
+  }
+
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
   // counting sequence's single piece (device_alias): each asks device_room first.
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};

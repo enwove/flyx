@@ -58,7 +58,7 @@ When cold MoE experts are mapped in host memory, every prefill pass reads nearly
 - **When:** a base pass wider than `FLYX_MAX_ROWS` (Class K), and more fresh prompt than one base pass. A single generation runs (`generations() == 1`) and owns the loan (`loan_.owner`, under `loan_mu_`). Request plans are on (`dyn_.on`), and no `--prefill-chunk` was given.
 - **Widths:** every multiple of lcm(base pass, the backend's alignment) above the base pass, so a loan's passes join whole base passes (numerics.md: K). They run up to the smallest of:
   - the context;
-  - the backend's `max_prefill_rows`;
+  - the backend's `max_prefill_rows` (CUDA: 16,384 rows, well within the 65,535 its per-row grids take; the widest loan measured on a real checkpoint took 13,312 rows, Flash-Next UD-IQ2_XS at 128K on a 32 GB RTX 5090, and the same width with the cap at 65,535);
   - the session's own cap, `seq_limits().max_rows` (a pageable K/V ring holds that many rows, and a future ring such as QSA's tail reports there, so it fails closed);
   - the prompt, rounded up to the step.
 - **Cost of a width (ms; every rate measured, none assumed):**

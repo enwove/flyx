@@ -870,6 +870,11 @@ int probe(flyx_device_info* out) {
   out->mem_free = fr;
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
+  // A pass's rows (kMaxPrefillRows, 16,384): within CUDA's 65,535 on grid.y / grid.z, where per-row prefill kernels
+  // put rows (k_round_rows_bf16, k_attention_combine, k_hc_rows, write_index/selected_attention,
+  // k_rel_attention_combine/k_rel_bias_table/k_softcap_rows, ple, k_moe_weighted_sum; MoE tile groups keep
+  // max_work_tiles within it), and past the widest pass a prefill loan took on real checkpoints: 13,312 rows (Flash-Next
+  // UD-IQ2_XS at 128K on a 32 GB RTX 5090, the same width under a 65,535-row cap), 11,264 on a 16 GB RTX 5070 Ti.
   out->max_prefill_rows = kMaxPrefillRows;
   return 0;
 }
