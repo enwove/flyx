@@ -1413,6 +1413,35 @@ void test_qsa_store_bits() {
       }
 }
 
+// The unstaged QSA fetch's probe (qsa_fetch_rate's measurement) reads what it is told: rows of mapped host memory in
+// the order given, 2 bytes a lane (binary16) and 1 (FP8, packed), row lengths that are no multiple of 32 lanes.
+void test_qsa_fetch_probe() {
+  seed("qsa fetch probe");
+  bool ok = true;
+  for (const auto [row_bytes, lane_bytes] : {std::pair{512, 2}, std::pair{144, 1}, std::pair{258, 1}, std::pair{66, 2}}) {
+    constexpr int cap = 300, n = 97;
+    void* host = nullptr;
+    CK(cudaHostAlloc(&host, size_t(cap) * row_bytes, cudaHostAllocMapped));
+    for (size_t i = 0; i < size_t(cap) * row_bytes; ++i) static_cast<uint8_t*>(host)[i] = uint8_t(rng());
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, host, 0));
+    std::vector<int> rows(n);
+    for (int& r : rows) r = int(rng() % cap);
+    const int* rows_dev = upload_values(rows.data(), rows.size());
+    uint8_t* out = dev<uint8_t>(size_t(n) * row_bytes);
+    qsa_fetch_probe(mapped, out, rows_dev, n, row_bytes, lane_bytes, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> got(size_t(n) * row_bytes);
+    CK(cudaMemcpy(got.data(), out, got.size(), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i)
+      ok = ok && std::memcmp(got.data() + size_t(i) * row_bytes,
+                             static_cast<uint8_t*>(host) + size_t(rows[size_t(i)]) * row_bytes, row_bytes) == 0;
+    CK(cudaFreeHost(host));
+  }
+  std::printf("  %-4s qsa fetch probe: the rows asked for, byte for byte\n", ok ? "ok" : "FAIL");
+  g_fail += !ok;
+}
+
 void test_ple() {
   constexpr int R = 13, H = 32, C = 2, W = H * C, S = W + 1, N = 3;
   uint64_t m[]{3, 5, 7}, of[]{0, 23}, mod[]{23, 29};

@@ -2789,6 +2789,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
       const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
       out->qsa_host_bytes_per_position += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
+      out->qsa_tile_rows = kQsaCacheTile;
     }
   }
   target_bytes = size_add(target_bytes, ple_bytes);
@@ -2869,6 +2870,34 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   return 0;
 } catch (const std::exception& error) {
   g_error = error.what();
+  return -1;
+}
+
+int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
+  if (!desc || !bytes_per_ms) return fail("qsa_fetch_rate: null argument");
+  *bytes_per_ms = 0;
+  BackendOptions bo{};
+  if (estimate_options(*desc, opts, &bo, open_models_pinned()) != 0) return -1;
+  if (bo.qsa_host == 0) return fail("qsa_fetch_rate: QSA host memory off (qsa_host=0)");
+  // The widest QSA layer's tile: its kept groups, each its positions of every KV head (K's and V's rows apart).
+  int group = 0, keep = 0, kv = -1;
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer || b.attn.group_size <= 0 || b.attn.token_budget <= 0 ||
+        b.attn.kv < 0 || b.attn.kv >= desc->n_states)
+      continue;
+    const int k = b.attn.token_budget / b.attn.group_size;
+    if (k * b.attn.group_size > keep * group) group = b.attn.group_size, keep = k, kv = b.attn.kv;
+  }
+  if (kv < 0) return fail("qsa_fetch_rate: no QSA layer");
+  const flyx_state& state = desc->states[kv];
+  const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
+  const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
+  const int row_bytes = qsa_host_v_row(mode, 1, state.head_dim, fp8);
+  const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
+  return measure_qsa_fetch(row_bytes, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
+} catch (const std::exception& error) {
+  g_error = std::string("qsa_fetch_rate: ") + error.what();
   return -1;
 }
 

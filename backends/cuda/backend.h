@@ -1997,6 +1997,10 @@ int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
 // loader/bind.cpp: estimate_load's companion (ABI 72).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
                              int32_t n_out);
+// loader/bind.cpp: the unstaged QSA fetch's rate under these options (ABI 74), measured by backend.cpp's
+// measure_qsa_fetch on the shape it gives.
+int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
+int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups, double* bytes_per_ms);
 // runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 73).
 int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                           flyx_attention_point* out);

@@ -592,7 +592,34 @@ __global__ void k_qsa_stage_decode(QsaCache c, KvRef dst, const void* src_k, con
 
 int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work + kThreads - 1) / kThreads, 1), 512)); }
 
+// A warp a row of row_bytes bytes, read from host + rows[w] * row_bytes with its lanes on consecutive elements of
+// lane_bytes (2: binary16, 1: FP8 and the packed stores: how the fetch kernels above read a position's K or V of one
+// KV head), written to dst + w * row_bytes.
+__global__ void k_qsa_fetch_probe(const uint8_t* host, uint8_t* dst, const int* rows, int n, int row_bytes,
+                                  int lane_bytes) {
+  const int lane = threadIdx.x & 31;
+  const size_t warps = size_t(gridDim.x) * blockDim.x / 32;
+  for (size_t w = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; w < size_t(n); w += warps) {
+    const uint8_t* src = host + size_t(rows[w]) * row_bytes;
+    uint8_t* out = dst + w * row_bytes;
+    if (lane_bytes == 2) {
+      for (int i = lane; i < row_bytes / 2; i += 32)
+        reinterpret_cast<uint16_t*>(out)[i] = reinterpret_cast<const uint16_t*>(src)[i];
+    } else {
+      for (int i = lane; i < row_bytes; i += 32) out[i] = src[i];
+    }
+  }
+}
+
 }  // namespace
+
+void qsa_fetch_probe(const void* host, void* dst, const int* rows, int n, int row_bytes, int lane_bytes,
+                     cudaStream_t st) {
+  if (n <= 0 || row_bytes <= 0) return;
+  k_qsa_fetch_probe<<<blocks_for(size_t(n) * 32), kThreads, 0, st>>>(static_cast<const uint8_t*>(host),
+                                                                      static_cast<uint8_t*>(dst), rows, n, row_bytes,
+                                                                      lane_bytes);
+}
 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.

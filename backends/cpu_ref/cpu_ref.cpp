@@ -3233,6 +3233,7 @@ const flyx_backend_api kApi = {
     nullptr,  // host_copy_rate: no device link
     nullptr,  // estimate_cold_routes: no CPU path
     nullptr,  // measure_attention: no copy to measure
+    nullptr,  // qsa_fetch_rate: no host store
 };
 
 }  // namespace

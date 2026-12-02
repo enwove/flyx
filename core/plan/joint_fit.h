@@ -41,6 +41,7 @@ struct JointShape {
   int qsa_keep = 0;         // groups a QSA row keeps (budget / group)
   int qsa_group = 0;        // positions per QSA group
   uint64_t qsa_kv_bytes = 0;  // one QSA layer's K/V (+ FP8 scales) bytes per position
+  int qsa_tile_rows = 0;      // a prompt pass's rows a host fetch serves (flyx_load_estimate; 0: one a row)
   // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
   // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
   uint64_t qsa_bytes = 0;

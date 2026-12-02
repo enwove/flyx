@@ -1685,6 +1685,14 @@ void test_qsa_host(const std::string& dir, bool fused) {
               est_auto.qsa_host_bytes_per_position == est_want.qsa_host_bytes_per_position,
           "auto's host bytes a position are " + std::string(want) + "'s over a " + kv_name + " cache (" +
               std::to_string(est_auto.qsa_host_bytes_per_position) + ")");
+    // The unstaged fetch's pricing comes from the backend: its scoring tile and its measured rate (ABI 74).
+    double fetch = 0;
+    const int fetched = e_auto.api()->qsa_fetch_rate
+                            ? e_auto.api()->qsa_fetch_rate(&e_auto.model().desc(), &o_auto, &fetch)
+                            : -1;
+    check(est_auto.qsa_tile_rows > 0 && fetched == 0 && fetch > 0,
+          "estimate_load reports the QSA fetch's tile (" + std::to_string(est_auto.qsa_tile_rows) +
+              " rows) and qsa_fetch_rate measures it (" + std::to_string(fetch / 1e6) + " GB/s, " + kv_name + ")");
   }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
   // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to

@@ -23,7 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <vector>
 
 namespace flyx::cuda {
@@ -1490,6 +1492,105 @@ int measure_link_rate(double* bytes_per_ms) {
   }
 }
 
+// The unstaged QSA fetch's rate (qsa_fetch_rate, loader/bind.cpp gives the shape): `groups` groups of `group_rows`
+// rows (a group's positions times the KV heads) of K and as many of V, each row_bytes read lane_bytes a lane, at
+// scattered places of a 64 MiB mapped page-locked buffer (16 MiB where memory is tight), into device memory: one
+// warmup launch, then the median of five event-timed launches, each a scoring tile's fetch.  Kept a process for each
+// shape: the planner asks once a load.
+int measure_qsa_fetch(int row_bytes, int lane_bytes, int group_rows, int groups, double* bytes_per_ms) {
+  if (!bytes_per_ms || row_bytes <= 0 || group_rows <= 0 || groups <= 0) return fail("qsa_fetch_rate: no shape");
+  *bytes_per_ms = 0;
+  static std::mutex mu;
+  static std::map<std::tuple<int, int, int, int>, double> kept;
+  const auto key = std::make_tuple(row_bytes, lane_bytes, group_rows, groups);
+  std::lock_guard<std::mutex> lock(mu);
+  if (const auto it = kept.find(key); it != kept.end()) return *bytes_per_ms = it->second, 0;
+  if (device_lost()) return fail_device_lost();
+  if (cudaSetDevice(0) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return fail("qsa_fetch_rate: no CUDA device");
+  }
+  void* host = nullptr;
+  void* dev = nullptr;
+  int* rows_dev = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t t0 = nullptr, t1 = nullptr;
+  struct Guard {
+    void*& host;
+    void*& dev;
+    int*& rows;
+    cudaStream_t& stream;
+    cudaEvent_t& t0;
+    cudaEvent_t& t1;
+    ~Guard() {
+      if (stream && !device_lost()) (void)cudaStreamSynchronize(stream);
+      if (t0) (void)cudaEventDestroy(t0);
+      if (t1) (void)cudaEventDestroy(t1);
+      if (stream) (void)cudaStreamDestroy(stream);
+      if (rows) (void)cudaFree(rows);
+      if (dev) (void)cudaFree(dev);
+      if (host) (void)cudaFreeHost(host);
+    }
+  } guard{host, dev, rows_dev, stream, t0, t1};
+  const size_t group_bytes = size_t(group_rows) * size_t(row_bytes);
+  size_t held = 0;
+  for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
+    if (try_bytes < 4 * group_bytes) continue;
+    if (cudaHostAlloc(&host, try_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+      held = try_bytes;
+      break;
+    }
+    (void)cudaGetLastError();
+    host = nullptr;
+  }
+  if (!held) return fail("qsa_fetch_rate: no page-locked memory for the probe");
+  // K's groups in the first half, V's in the second; the tile's groups spread over them (an LCG's distinct picks).
+  const int cap = int(held / 2 / group_bytes);
+  const int take = std::min(groups, cap);
+  std::vector<int> picked, rows;
+  std::vector<char> used(size_t(cap), 0);
+  uint32_t lcg = 12345u;
+  while (int(picked.size()) < take) {
+    lcg = lcg * 1664525u + 1013904223u;
+    const int g = int((lcg >> 8) % uint32_t(cap));
+    if (!used[size_t(g)]) used[size_t(g)] = 1, picked.push_back(g);
+  }
+  for (int g : picked)
+    for (int part = 0; part < 2; ++part)
+      for (int r = 0; r < group_rows; ++r) rows.push_back((part * cap + g) * group_rows + r);
+  std::memset(host, 0x5a, held);
+  try {
+    void* mapped = nullptr;
+    CK(cudaHostGetDevicePointer(&mapped, host, 0));
+    dev = device_malloc(rows.size() * size_t(row_bytes));
+    rows_dev = static_cast<int*>(device_malloc(rows.size() * sizeof(int)));
+    CK(cudaMemcpy(rows_dev, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    CK(create_event_flags(&t0, cudaEventDefault));
+    CK(create_event_flags(&t1, cudaEventDefault));
+    qsa_fetch_probe(mapped, dev, rows_dev, int(rows.size()), row_bytes, lane_bytes, stream);
+    CK(cudaGetLastError());
+    CK(cudaStreamSynchronize(stream));
+    float ms[5] = {0, 0, 0, 0, 0};
+    for (float& m : ms) {
+      CK(cudaEventRecord(t0, stream));
+      qsa_fetch_probe(mapped, dev, rows_dev, int(rows.size()), row_bytes, lane_bytes, stream);
+      CK(cudaEventRecord(t1, stream));
+      CK(cudaEventSynchronize(t1));
+      CK(cudaEventElapsedTime(&m, t0, t1));
+    }
+    std::sort(ms, ms + 5);
+    if (!(ms[2] > 0.0f)) return fail("qsa_fetch_rate: zero elapsed time");
+    *bytes_per_ms = double(rows.size()) * double(row_bytes) / double(ms[2]);
+    kept[key] = *bytes_per_ms;
+    return 0;
+  } catch (const OutOfDeviceMemory& e) {
+    return fail_exception(e, "qsa_fetch_rate: ");
+  } catch (const CudaError& e) {
+    return fail_exception(e, "qsa_fetch_rate: ");
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -1498,7 +1599,7 @@ const flyx_backend_api kApi = {
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
-    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention,
+    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate,
 };
 
 }  // namespace flyx::cuda

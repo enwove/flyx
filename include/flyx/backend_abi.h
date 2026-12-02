@@ -41,8 +41,8 @@ extern "C" {
  * ABI 71: flyx_memory_info::workspace_kept, flyx_backend_api::expert_cold_routes, host_copy_rate.
  * ABI 72: flyx_load_estimate::cold_path / cold_pad / link_rate / cold_dot_rate, estimate_cold_routes.
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
- * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position and
- *         qsa_index_bytes_per_position. */
+ * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
+ *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate. */
 #define FLYX_BACKEND_ABI_VERSION 74u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1255,6 +1255,9 @@ typedef struct {
    * disabled or absent) and device grouped index-key bytes per position under the active index_prec. */
   uint64_t qsa_host_bytes_per_position;
   uint64_t qsa_index_bytes_per_position;
+  /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
+   * 0 where no QSA layer is hosted). */
+  int32_t qsa_tile_rows, qsa_tile_pad;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1671,6 +1674,13 @@ typedef struct flyx_backend_api {
    * (a prefix of `depths`; 0 where none: the model keeps no copy, no memory for the shortest depth, the budget). */
   int32_t (*measure_attention)(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                                flyx_attention_point* out);
+  /* ABI 74: optional, before any open.  The rate, in bytes of host K/V a millisecond, at which a prompt pass that does
+   * not stage its QSA layers' host K/V fetches a scoring tile's selected groups (flyx_load_estimate::qsa_tile_rows) from
+   * page-locked host memory, under these options' store (qsa_host_store, --kv): measured with the fetch's own access
+   * pattern on a tile's worth of groups at scattered places, once a process for each shape (some milliseconds).  0 with
+   * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
+   * (the planner then prices the fetch at the link's rate). */
+  int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

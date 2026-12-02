@@ -57,6 +57,9 @@ struct RequestSpan {
 // The link's rates; 0 where the backend provides no measurement (kDefaultLinkBytesPerMs is the fallback).
 struct LinkModel {
   double bytes_per_ms = 0;         // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
+  // A prompt pass's unstaged QSA fetch from host memory, as the backend measured it (flyx_backend_api::qsa_fetch_rate;
+  // 0: not measured, priced at bytes_per_ms).
+  double qsa_fetch_bytes_per_ms = 0;
   double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
   double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
   // What residency changes took against that price (the backend's own time for one over the price of the pages it

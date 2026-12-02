@@ -1270,6 +1270,10 @@ void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, i
 // Encode exact GPU ring rows [pos_lo, pos_hi) into packed contiguous device staging buffers (enc_k / enc_v) for
 // async D2H DMA on qsa_side.st.  For k8v4 + fp8, K is copied as native FP8 (only V is WHT+Q4_0 encoded).
 void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, int pos_lo, int pos_hi, cudaStream_t st);
+// The unstaged fetch's reads alone, for measuring their rate (qsa_fetch_rate): n rows of row_bytes from mapped host
+// memory at rows[i] * row_bytes, lanes on consecutive lane_bytes-byte elements (2 or 1), into dst in order.
+void qsa_fetch_probe(const void* host, void* dst, const int* rows, int n, int row_bytes, int lane_bytes,
+                     cudaStream_t st);
 // Decode `count` packed host rows staged on device (`src_k`, `src_v`) into `dst` starting at row `dst_row_off`
 // (scales dst.ks/dst.vs already copied to dst when fp8).  When skip_k is true (k8v4 + fp8 where K was DMA'd directly
 // into dst.k), only V is decoded.

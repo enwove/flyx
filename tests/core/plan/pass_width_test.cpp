@@ -108,19 +108,40 @@ int main() {
     qsa.qsa_keep = 64;
     qsa.qsa_group = 64;
     qsa.qsa_kv_bytes = 1040;
+    qsa.qsa_tile_rows = 8;  // the CUDA backend's scoring tile (kQsaCacheTile)
+    // The backend's measured fetch: scattered groups read a lane at a time, a quarter of the link's copies here.
+    plan::LinkModel link;
+    link.bytes_per_ms = plan::kDefaultLinkBytesPerMs;
+    link.qsa_fetch_bytes_per_ms = link.bytes_per_ms / 4;
     std::vector<double> costs;
     const std::vector<plan::PassWidth> at128k{{153, 256, false, true}, {146, 256, true, true}};
-    check(plan::cheapest_width(qsa, at128k, 131072, &costs) == 1 && costs[1] < costs[0],
+    check(plan::cheapest_width(qsa, at128k, 131072, &costs, link) == 1 && costs[1] < costs[0],
           "QSA staging at 128K beats unstaged despite displacing 7 experts (" + costs_text(costs) + ")");
     const std::vector<plan::PassWidth> at1m{{153, 256, false, true}, {95, 256, true, true}};
-    check(plan::cheapest_width(qsa, at1m, 1048576, &costs) == 0 && costs[0] < costs[1],
+    check(plan::cheapest_width(qsa, at1m, 1048576, &costs, link) == 0 && costs[0] < costs[1],
           "QSA staging at 1M loses to unstaged when displacing 58 experts (" + costs_text(costs) + ")");
     const std::vector<plan::PassWidth> at4k{{153, 256, false, true}, {152, 256, true, true}};
-    check(plan::cheapest_width(qsa, at4k, 4096, &costs) == 0,
+    check(plan::cheapest_width(qsa, at4k, 4096, &costs, link) == 0,
           "QSA staging at 4K (<= sink) saves nothing and keeps more experts (" + costs_text(costs) + ")");
-    check(plan::pass_width_cost(qsa, {153, 256, true, false}, 131072) ==
-              plan::pass_width_cost(qsa, {153, 256, false, false}, 131072),
+    check(plan::pass_width_cost(qsa, {153, 256, true, false}, 131072, link) ==
+              plan::pass_width_cost(qsa, {153, 256, false, false}, 131072, link),
           "QSA staging cost applies only when QSA K/V is hosted");
+    // The unstaged fetch follows the backend's figures: its measured rate (unmeasured: the link's), its tile.
+    plan::LinkModel unmeasured;
+    unmeasured.bytes_per_ms = link.bytes_per_ms;
+    const double slow = plan::pass_width_cost(qsa, at128k[0], 131072, link),
+                 at_link = plan::pass_width_cost(qsa, at128k[0], 131072, unmeasured);
+    plan::JointShape wide_tile = qsa;
+    wide_tile.qsa_tile_rows = 16;
+    const double wide = plan::pass_width_cost(wide_tile, at128k[0], 131072, link);
+    const double base = plan::pass_width_cost(qsa, {153, 256, false, false}, 131072, link);
+    check(at_link < slow && std::fabs((slow - base) - 4 * (at_link - base)) < 1e-6 * slow,
+          "an unmeasured QSA fetch is priced at the link's rate (a quarter of the measured fetch's time)");
+    check(wide - base >= (slow - base) / 2 - 1e-6 * slow && wide - base < 0.55 * (slow - base),
+          "a 16-row tile fetches about half as often as an 8-row one (a pass's last rows a tile of their own)");
+    check(plan::pass_width_cost(qsa, at128k[1], 131072, link) ==
+              plan::pass_width_cost(qsa, at128k[1], 131072, unmeasured),
+          "staged passes copy at the link's rate, whatever the fetch measured");
   }
   // Compute curve: a per-row cost higher at narrow widths (like W4A4 prefill on sm_120) moves NVFP4 wider, from 512
   // to 1,024 rows; a zero-fixed linear curve adds the same time to every width (including partial last passes: 3,584 =

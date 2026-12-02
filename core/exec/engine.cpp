@@ -448,6 +448,7 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
     }
   }
   s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
+  s.qsa_tile_rows = est.qsa_tile_rows;
   if (est.qsa_host_bytes_per_position > 0) {
     if (s.qsa_states > 0) s.qsa_kv_bytes = est.qsa_host_bytes_per_position / uint64_t(s.qsa_states);
     if (s.qsa_layers > 0 && s.qsa_group > 0)
@@ -2638,6 +2639,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::vector<double> costs;
     plan::LinkModel link;
     link.bytes_per_ms = link_bytes_per_ms_;
+    if (api_->qsa_fetch_rate && std::any_of(widths.begin(), widths.end(), [](const plan::PassWidth& w) {
+          return w.qsa_hosted && !w.qsa_stage;
+        })) {
+      const auto opts = estimate_options();
+      double fetch = 0;
+      if (api_->qsa_fetch_rate(&model_->desc(), &opts, &fetch) == 0 && std::isfinite(fetch) && fetch > 0)
+        link.qsa_fetch_bytes_per_ms = fetch;
+    }
     const int pick = plan::cheapest_width(shape, widths, fit_ctx, &costs, link,
                                           pass_compute.empty() ? nullptr : &pass_compute);
     if (opt_.verbose) {
@@ -2650,9 +2659,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       plan::reference_spans(fit_ctx, least, spans);
       const double rate_gb_s = (link.bytes_per_ms > 0 ? link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
       log::info("flyx: prefill passes priced against resident experts (a %d-token fresh prompt and a %d-token reply, "
-                "uniform routing at %.1f GB/s%s%s): %s", spans[0].begin - spans[0].reused,
-                spans[0].end - spans[0].begin, rate_gb_s, link.bytes_per_ms > 0 ? "" : " fallback",
-                pass_compute.empty() ? "" : " + measured compute", all.c_str());
+                "uniform routing at %.1f GB/s%s%s, unstaged QSA fetch %.2f GB/s%s): %s",
+                spans[0].begin - spans[0].reused, spans[0].end - spans[0].begin, rate_gb_s,
+                link.bytes_per_ms > 0 ? "" : " fallback", pass_compute.empty() ? "" : " + measured compute",
+                (link.qsa_fetch_bytes_per_ms > 0 ? link.qsa_fetch_bytes_per_ms : rate_gb_s * 1e6) / 1e6,
+                link.qsa_fetch_bytes_per_ms > 0 ? " measured" : " at the link's", all.c_str());
     }
     if (pick <= 0) return;
     const plan::PassWidth w = widths[size_t(pick)];
