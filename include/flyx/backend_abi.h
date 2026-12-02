@@ -43,12 +43,14 @@ extern "C" {
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
  * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
  *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
- * ABI 75: flyx_open_options::device_reserve, prefill_rows, and lookup_plans (0 = default, < 0 = off);
- *         flyx_load_estimate::graph_room_bytes (estimated round-graph headroom from graph_prices(cc) and model
- *         blocks/drafters/lookup plans); flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read
- *         rate in bytes/ms, 0 = none), mapped_cold_host_share (actual cold-route share in [0, 1] from placement
- *         histograms / decode observations, < 0 = unmeasured), and mapped_resident_visit_ms (measured 1-row all-device
- *         MoE visit time in ms, 0 = unmeasured). */
+ * ABI 75: flyx_open_options::device_reserve, device_reserve_set, prefill_rows, lookup_plans (0 = default, < 0 = off),
+ *         round_fixed_width, and round_adaptive_off; flyx_load_estimate::graph_room_bytes (estimated round-graph
+ *         headroom from graph_prices(cc) and model blocks/drafters/lookup plans); flyx_memory_info::
+ *         mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none),
+ *         mapped_cold_host_share (actual cold-route share in [0, 1] from placement histograms / decode observations,
+ *         < 0 = unmeasured), mapped_resident_visit_ms (measured 1-row all-device MoE visit time in ms, 0 = unmeasured),
+ *         mapped_cold_bytes_per_token (expected cold expert bytes per token across all MoE layers, < 0 = unmeasured),
+ *         and mapped_resident_ms_per_token (shape-matched all-device 1-row MoE compute floor per token in ms). */
 #define FLYX_BACKEND_ABI_VERSION 75u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
