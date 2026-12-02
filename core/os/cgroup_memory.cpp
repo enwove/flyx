@@ -78,7 +78,7 @@ HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
   HostKernelMisc out;
   if (proc_meminfo.empty()) return out;
   const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
-  uint64_t mem_total = 0, mem_free = 0, buffers = 0, cached = 0, swap_cached = 0, anon_pages = 0;
+  uint64_t mem_total = 0, mem_free = 0, buffers = 0, cached = 0, anon_pages = 0;
   uint64_t k_reclaimable = 0, s_reclaimable = 0, s_unreclaim = 0, slab_field = 0;
   uint64_t kernel_stack = 0, page_tables = 0, sec_page_tables = 0, percpu = 0, hugetlb = 0, zswap = 0;
   std::istringstream lines(proc_meminfo);
@@ -93,7 +93,6 @@ HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
     else if (key == "MemFree") mem_free = bytes;
     else if (key == "Buffers") buffers = bytes;
     else if (key == "Cached") cached = bytes;
-    else if (key == "SwapCached") swap_cached = bytes;
     else if (key == "AnonPages") anon_pages = bytes;
     else if (key == "KReclaimable") k_reclaimable = bytes;
     else if (key == "SReclaimable") s_reclaimable = bytes;
@@ -112,7 +111,6 @@ HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
   uint64_t known = mem_free;
   known = sat_add(known, buffers);
   known = sat_add(known, cached);
-  known = sat_add(known, swap_cached);
   known = sat_add(known, anon_pages);
   known = sat_add(known, slab);
   known = sat_add(known, kernel_stack);

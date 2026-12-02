@@ -29,6 +29,10 @@ class ResidencyFitter {
       return {pinned == UINT64_MAX ? UINT64_MAX : pinned - std::min(pinned, bytes),
               pageable == UINT64_MAX ? UINT64_MAX : pageable - std::min(pageable, bytes)};
     }
+    HostRoom minus_mapped(uint64_t bytes) const {
+      const uint64_t p = pinned == UINT64_MAX ? UINT64_MAX : pinned - std::min(pinned, bytes);
+      return {p, std::min(pageable, p)};
+    }
     uint64_t limiting(uint64_t offload_pinned, uint64_t offload_pageable) const {
       if (offload_pinned <= pinned && offload_pageable <= pinned - offload_pinned && offload_pageable > pageable)
         return pageable;

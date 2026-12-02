@@ -48,8 +48,8 @@ GpuHeld held_of(const flyx_memory_info& mi) {
 
 // The host memory K/V may take: as asked, or what the machine and its cgroup can pin (less host_keep() or
 // tiers.ram_reserve, tiers.reserved, and measured proportional pinning overhead).  When tiers.pageable_host is true
-// (CPU backend, pageable_kv=on, or --kv-ram 0 checkpoints), also cap by pageable availability so idle cuMemCreate(HOST)
-// driver-pool headroom is never granted to allocations that cannot reuse it.
+// (CPU backend or --kv-ram 0 checkpoints), also cap by pageable availability so idle cuMemCreate(HOST) driver-pool
+// headroom is never granted to allocations that cannot reuse it.
 uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem) {
   if (tiers.ram >= 0) return uint64_t(tiers.ram);
   const uint64_t pinned =

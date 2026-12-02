@@ -2994,6 +2994,105 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
                 std::get<3>(r_multi_gpu));
     }
   }
+  // 3) Pre-open joint_fit_of under Linux 7.0 warm driver pool (6 GiB pageable, 24 GiB pinnable): long-context mapped
+  //    K/V (8 GiB > 6 GiB pageable) beside mapped experts carrying pageable offload bytes must deduct session_host via
+  //    minus_mapped (not minus) so pre-open joint-fit still lowers experts in a single open.
+  // 4) Post-open fewer-experts joint-fit loop (engine.cpp: place_in_room(..., 0, FLYX_STRATA_ADVISE, pg_left)):
+  //    when real session VRAM exceeds the pre-open estimate and pg_left (~1.25 GiB) is positive if truncated to int
+  //    max_ctx, place_in_room must use budget_.layout.max_ctx (0) and enforce pg_left as host_pageable_budget,
+  //    reopening at fewer experts.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    const os::ScopedHostMemoryForTest warm_host([] {
+      os::HostMemory m;
+      m.total = 32ull << 30;
+      m.available = 6ull << 30;
+      m.host_total = 32ull << 30;
+      m.host_available = 24ull << 30;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = 32ull << 30;
+      m.cgroup_available = 6ull << 30;
+      m.cgroup_non_file_available = 6ull << 30;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.cgroup_current = 26ull << 30;
+      m.cgroup_anon = 8ull << 30;
+      m.cgroup_kernel = 18ull << 30;
+      m.cgroup_kernel_reclaimable = 18ull << 30;
+      m.min_free = 64ull << 20;
+      m.watermark_headroom = 16ull << 20;
+      m.process_anon = 96ull << 20;
+      m.process_file = 32ull << 20;
+      m.process_rss = 128ull << 20;
+      return m;
+    });
+    // Pre-open joint_fit_of with warm driver pool + 8 GiB mapped K/V + mapped experts carrying pageable offload bytes.
+    {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_split_memory = g_strata = true;
+      g_pinned_only_offload = false;  // each offloaded expert reports both offload_pinned and offload_pageable bytes
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 512ull << 10;  // 16K ctx = 8 GiB mapped K/V (> 6 GiB pageable)
+      g_seq_fixed_bytes = 64ull << 20;
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    1024 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.joint_fit = "on";
+      eo.max_ctx = 16384;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 256;
+      eo.kv_method = "exact";
+      eo.kv_ram = -1;
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      Engine e_jf;
+      std::string err;
+      const bool ok = e_jf.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && kept < 4 && g_open_calls == 1,
+            "Linux 7.0 warm pool: pre-open joint_fit_of uses minus_mapped so 8 GiB mapped K/V still lowers experts "
+            "with pageable offload bytes in 1 open (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    // Post-open joint-fit loop: pre-open estimate omits 768 MiB real session VRAM (g_extra_fn), so open #1 keeps 4
+    // experts; post-open joint-fit tries fewer experts with pg_left (~1.25 GiB > 0 as int) and must reopen at < 4.
+    {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = g_split_memory = g_strata = g_pinned_only_offload = true;
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;  // 4K ctx = 1 GiB K/V
+      g_seq_fixed_bytes = 64ull << 20;
+      g_extra_fn = [](int, bool, bool) -> uint64_t { return 768ull << 20; };  // real session adds 768 MiB post-open
+      g_total_vram = 16ull << 30;
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    4096 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.joint_fit = "on";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.prefill_chunk = 256;
+      eo.kv_method = "exact";
+      eo.kv_ram = int64_t(1536ull << 20);  // 1.5 GiB -> pg_left ~ 1.25 GiB (positive 32-bit int if passed as max_ctx!)
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      Engine e_post;
+      std::string err;
+      const bool ok = e_post.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && kept < 4 && g_open_calls == 2,
+            "post-open joint-fit passes pg_left as host_pageable_budget (not max_ctx) and reopens at fewer experts "
+            "(kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+  }
 }
 
 int run_process(const std::string& exe, const std::vector<std::string>& args) {
@@ -4030,8 +4129,9 @@ void test_host_keep_engine_path(const std::string& model) {
       return eo;
     };
 
-    // pageable_kv=on: host_budget & host_room capped at pageable (~6 GiB), so 12 GiB host-KV context is refused,
-    // while a short 4K context loads with host_room() <= 6 GiB.
+    // pageable_kv=on: backend reports host_mapped == 0 in flyx_seq_size, so core bounds host K/V by
+    // host_pageable_budget (~6 GiB) without inspecting backend options: 12 GiB host-KV context is refused,
+    // while a short 4K context loads with host_pageable_room() <= 6 GiB and refuses 10 GiB unmapped sessions.
     {
       Engine e_pg_fail;
       std::string err;
@@ -4041,9 +4141,19 @@ void test_host_keep_engine_path(const std::string& model) {
       Engine e_pg_ok;
       err.clear();
       const bool ok_4k = e_pg_ok.load(model, make_host_kv_opts(4096, "pageable_kv=on", -1), &err);
-      check(ok_4k && e_pg_ok.host_room() <= (6ull << 30) && e_pg_ok.host_pageable_room() <= (6ull << 30),
-            "Linux 7.0 warm pool: pageable_kv=on caps host_room & host_pageable_room at <= 6 GiB (room=" +
-                std::to_string(e_pg_ok.host_room() >> 20) + " MiB): " + err);
+      check(ok_4k && e_pg_ok.host_pageable_room() <= (6ull << 30),
+            "Linux 7.0 warm pool: pageable_kv=on bounds host_pageable_room <= 6 GiB (pg=" +
+                std::to_string(e_pg_ok.host_pageable_room() >> 20) + " MiB): " + err);
+      if (ok_4k) {
+        plan::SessionPlan big_pg = e_pg_ok.full_session();
+        big_pg.size.device = 0;
+        big_pg.size.host = 10ull << 30;
+        big_pg.size.host_mapped = 0;
+        Lease g0, h0;
+        std::string rerr;
+        check(!e_pg_ok.reserve_session(big_pg, &g0, &h0, &rerr),
+              "Linux 7.0 warm pool: pageable_kv=on refuses 10 GiB unmapped session via host_mapped=0");
+      }
     }
 
     // --kv-ram 0: host_room and host_pageable_room must both stay within cgroup_available (<= 6 GiB), not warm pool.

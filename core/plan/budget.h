@@ -99,9 +99,10 @@ struct KvTiers {
   int strata_from = FLYX_STRATA_INHERIT;
   // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
   HostKeepProfile host_keep_profile;
-  // True when host K/V or mandatory host checkpoints do not allocate via cuMemCreate(HOST) (CPU backend,
-  // pageable_kv=on, or --kv-ram 0 checkpoints): caps host_budget() by min(pinned, pageable) so idle driver-pool
-  // headroom is never granted to allocations that cannot reuse it.
+  // True when host K/V or mandatory host checkpoints do not allocate via cuMemCreate(HOST) (CPU backend or --kv-ram 0
+  // checkpoints): caps host_budget() by min(pinned, pageable) so idle driver-pool headroom is never granted to
+  // allocations that cannot reuse it.  GPU backends with unmapped/pageable host K/V report host_mapped < host in
+  // flyx_seq_size and are bounded by host_pageable_budget without core inspecting backend options.
   bool pageable_host = false;
 };
 

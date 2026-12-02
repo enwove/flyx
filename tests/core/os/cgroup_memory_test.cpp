@@ -347,6 +347,35 @@ int main() {
           "parse_meminfo_kernel_misc returns 0 reclaimable when KReclaimable == SReclaimable");
     const auto empty = os::parse_meminfo_kernel_misc("");
     check(empty.reclaimable == 0 && empty.total == 0, "parse_meminfo_kernel_misc handles empty input");
+    // SwapCached overlaps AnonPages (mapped swapcache pages are counted in NR_ANON_MAPPED too): omitting SwapCached
+    // prevents double subtraction from shrinking host.total and falsely crediting external KReclaimable (e.g. ZFS ARC)
+    // to this cgroup's live non-reclaimable kernel_misc.
+    const std::string swap_meminfo =
+        "MemTotal:       33554432 kB\n"  // 32 GiB
+        "MemFree:         2097152 kB\n"  //  2 GiB
+        "Buffers:         1048576 kB\n"  //  1 GiB
+        "Cached:          5242880 kB\n"  //  5 GiB
+        "SwapCached:      4194304 kB\n"  //  4 GiB (mapped swapcache; also included in AnonPages)
+        "AnonPages:      14680064 kB\n"  // 14 GiB
+        "Slab:            2097152 kB\n"  //  2 GiB (1 GiB SReclaimable + 1 GiB SUnreclaim)
+        "SReclaimable:    1048576 kB\n"
+        "SUnreclaim:      1048576 kB\n"
+        "KReclaimable:    5242880 kB\n"; //  5 GiB -> host.reclaimable = 4 GiB (external ZFS ARC)
+    const auto hk_swap = os::parse_meminfo_kernel_misc(swap_meminfo);
+    // Known = 2 + 1 + 5 + 14 + 2 = 24 GiB (SwapCached NOT subtracted) -> host.total = 8 GiB.
+    check(hk_swap.reclaimable == 4 * GiB && hk_swap.total == 8 * GiB,
+          "parse_meminfo_kernel_misc omits SwapCached so host.total is not double-subtracted (8 GiB, not 4 GiB)");
+    const auto cg_swap = os::cgroup_memory("0::/\n", [&](const std::string& p) -> std::string {
+      if (p == "/sys/fs/cgroup/memory.max") return std::to_string(20 * GiB) + "\n";
+      if (p == "/sys/fs/cgroup/memory.current") return std::to_string(14 * GiB) + "\n";
+      if (p == "/sys/fs/cgroup/memory.stat") {
+        // 4 GiB live non-reclaimable kernel_misc in this cgroup; the 4 GiB host.reclaimable is outside (ZFS ARC).
+        return "anon " + std::to_string(10 * GiB) + "\nkernel " + std::to_string(4 * GiB) + "\n";
+      }
+      return {};
+    }, hk_swap);
+    check(cg_swap.kernel_reclaimable == 0 && cg_swap.pinnable_available == 6 * GiB,
+          "SwapCached > 0: external KReclaimable (ZFS ARC) is not credited to this cgroup's live kernel_misc");
   }
   return flyx::test::finish("cgroup_memory_test");
 }

@@ -1466,8 +1466,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
   const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
-  tiers.pageable_host = backend_name_ == "cpu_ref" || device_.mem_total == 0 ||
-                        interfaces::backend_opt_get(clean_backend_opts, "pageable_kv") == "on";
+  tiers.pageable_host = backend_name_ == "cpu_ref" || device_.mem_total == 0;
   const os::HostMemory init_host = os::host_memory();
   host_keep_dir_ = os::strata_profile_dir();
   host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
@@ -1535,10 +1534,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
       return std::nullopt;
     // The host memory the split's offloaded weights may take beside the session's exact K/V at the context (every
-    // position of it, the most a session keeps there): subtract from both pinned and pageable ceilings so pageable
-    // weight offload or streamed layers never overcommit past remaining pageable room.
+    // position of it, the most a session keeps there).  When host K/V is mapped (`!tiers.pageable_host`), deduct it
+    // from pinned and clamp `pageable <= pinned` so a long context over a warm driver pool does not clamp pageable room
+    // to 0 and turn pre-open joint-fit off for mapped splits carrying small pageable offload bytes.
     const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * whole.target_kv_bytes_per_position;
-    const plan::ResidencyFitter::HostRoom host = joint_host_rooms().minus(session_host);
+    const plan::ResidencyFitter::HostRoom host = tiers.pageable_host ? joint_host_rooms().minus(session_host)
+                                                                     : joint_host_rooms().minus_mapped(session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
@@ -3516,7 +3517,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             flyx_seq_size s{};
             if (more_host >= budget_.host_budget ||
                 !plan::place_in_room(api_, bm_, attempt_tiers, budget_, budget_.sessions_room + (held->first - w->first),
-                                     host_left, &l, &s, pg_left))
+                                     host_left, &l, &s, 0, FLYX_STRATA_ADVISE, pg_left))
               break;
             const int hosted = std::min(l.copy_host, s.copies);
             const int d = std::min(l.device_positions, l.max_ctx);

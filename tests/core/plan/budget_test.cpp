@@ -1693,6 +1693,13 @@ int main() {
             "warm driver pool: combined pinned + pageable past pinned ceiling is rejected");
       check(rooms.limiting(0, 8 * kGiB) == rooms.pageable && rooms.limiting(25 * kGiB, 0) == rooms.pinned,
             "warm driver pool: HostRoom::limiting reports the ceiling that actually rejected the split");
+      const auto after_mapped_8 = rooms.minus_mapped(8 * kGiB);
+      check(after_mapped_8.pinned == 16 * kGiB - keep && after_mapped_8.pageable == 6 * kGiB - keep &&
+                after_mapped_8.fits(8 * kGiB, 1 * kGiB),
+            "warm driver pool: HostRoom::minus_mapped(8 GiB) preserves pageable room for small pageable offload");
+      const auto after_mapped_20 = rooms.minus_mapped(20 * kGiB);
+      check(after_mapped_20.pinned == 4 * kGiB - keep && after_mapped_20.pageable == after_mapped_20.pinned,
+            "warm driver pool: HostRoom::minus_mapped(20 GiB) clamps pageable <= pinned");
       check(plan::ResidencyFitter::ple_host_room(warm, 0, -1, p_warm) == rooms.pageable,
             "warm driver pool: pageable PLE host room stays capped by pageable headroom");
 
@@ -1715,7 +1722,7 @@ int main() {
       plan::KvTiers pg_tiers = warm_tiers;
       pg_tiers.pageable_host = true;
       check(plan::host_budget(pg_tiers, warm) == 6 * kGiB - keep,
-            "warm driver pool: pageable_host=true (CPU backend / pageable_kv / --kv-ram 0) caps host_budget at 6 GiB - keep");
+            "warm driver pool: pageable_host=true (CPU backend / --kv-ram 0) caps host_budget at 6 GiB - keep");
 
       // plan::account() enforces host_pageable_budget on unmapped host bytes (s.host - s.host_mapped) while permitting
       // cuMemCreate(HOST) mapped bytes (s.host_mapped) to reuse the warm driver pool.

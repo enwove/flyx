@@ -39,13 +39,14 @@ struct CgroupMemory {
 
 struct HostKernelMisc {
   uint64_t reclaimable = 0;  // /proc/meminfo KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
-  uint64_t total = 0;        // MemTotal minus all disjoint accounted host categories (includes all kernel_misc + outside)
+  uint64_t total = 0;        // Upper bound on host unaccounted/misc-kernel bytes (MemTotal minus non-overlapping categories)
 };
 
-// Parses Linux /proc/meminfo for host-wide NR_KERNEL_MISC_RECLAIMABLE (KReclaimable - SReclaimable) and the total
-// unaccounted/misc-kernel host memory (`MemTotal - (MemFree + Buffers + Cached + SwapCached + AnonPages + Slab +
-// KernelStack + PageTables + SecPageTables + Percpu + Hugetlb + Zswap)`), where every subtracted category is pairwise
-// disjoint in Linux fs/proc/meminfo.c and disjoint from NR_KERNEL_MISC_RECLAIMABLE.
+// Parses Linux /proc/meminfo for host-wide NR_KERNEL_MISC_RECLAIMABLE (KReclaimable - SReclaimable) and an upper bound
+// on unaccounted/misc-kernel host memory (`MemTotal - (MemFree + Buffers + Cached + AnonPages + Slab + KernelStack +
+// PageTables + SecPageTables + Percpu + Hugetlb + Zswap)`).  `SwapCached` is deliberately omitted because swapcache
+// pages that are still mapped are also counted in `AnonPages` (`NR_ANON_MAPPED`); leaving any unmapped swapcache in
+// `total` can only increase `outside_kernel_misc` and shrink the pigeonhole credit, never over-admit.
 HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo);
 
 // read(path) returns a file's text, empty when it cannot be read.  proc_self_cgroup: /proc/self/cgroup's text.
