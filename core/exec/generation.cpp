@@ -220,6 +220,13 @@ bool Generation::start() {
       }
     }
   }
+  // A loan another session's generation took while this one started (its begin on another thread, after this one's
+  // check in advance()): this request opens after its yield, as it would have from that check, not beside it (its
+  // return would wait for this request to close).  One thread never sees one here: nothing else runs between them.
+  while (e_->loan_held_elsewhere(*s_)) {
+    e_->request_loan_yield();
+    os::sleep_us(1000);
+  }
   // From here prompt passes' routes move experts (request_boundary).
   if (api_->request_boundary) {
     if (api_->request_boundary(s_->seq(), 1) != 0) return fail(api_->last_error(), false);
