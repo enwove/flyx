@@ -745,14 +745,24 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("qsa_trace", &BackendOptions::qsa_trace),
       {"qsa_host_store",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") {
+           o->qsa_host_store = kQsaStoreAuto;
+           return true;
+         }
+         if (val == "0") {
+           o->qsa_host_store = kQsaStoreExact;
+           return true;
+         }
          static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
-         if (!check_choice(key, val, {names[0], names[1], names[2], names[3], names[4]}, err)) return false;
+         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2], names[3], names[4]}, err)) return false;
          o->qsa_host_store = int(std::find(std::begin(names), std::end(names), val) - std::begin(names));
          return true;
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
-         return o.qsa_host_store != def.qsa_host_store ? std::string("qsa_host_store=") + names[o.qsa_host_store] : "";
+         if (o.qsa_host_store == def.qsa_host_store) return "";
+         return std::string("qsa_host_store=") +
+                (o.qsa_host_store == kQsaStoreAuto ? "auto" : names[o.qsa_host_store]);
        }},
       flag_opt("qsa_reuse", &BackendOptions::qsa_reuse),
       {"strata_profile",

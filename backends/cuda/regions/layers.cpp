@@ -1146,7 +1146,16 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (qsa_copies) {
     CK(cudaEventRecord(s->qsa_side.fork, st));
     CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));
-    s->qsa_copy(*qsa, kv, s->position, s->position + R, true, s->qsa_side.st);
+    if (qsa->packed_host()) {
+      const int step = std::max(1, s->qsa_enc_cap);
+      for (int off = 0; off < R; off += step) {
+        const int lo = s->position + off, hi = std::min(s->position + R, lo + step);
+        qsa_encode(*qsa, kv, s->qsa_enc_k, s->qsa_enc_v, lo, hi, s->qsa_side.st);
+        s->qsa_copy_packed(*qsa, kv, lo, hi, s->qsa_side.st);
+      }
+    } else {
+      s->qsa_copy(*qsa, kv, s->position, s->position + R, true, s->qsa_side.st);
+    }
     s->qsa_copying = true;
   } else if (qsa && !ps.round) {
     qsa_flush(*qsa, kv, s->P, R, 0, st);

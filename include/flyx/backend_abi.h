@@ -1133,6 +1133,10 @@ typedef struct {
    * the load lowers (its verification rounds gather the cold experts their rows route to): a session whose rounds
    * reach R rows (R > 1) takes R * gather_row_bytes more.  Zero where no expert is mapped. */
   uint64_t gather_row_bytes;
+  /* ABI 69: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
+   * disabled or absent) and device grouped index-key bytes per position under the active index_prec. */
+  uint64_t qsa_host_bytes_per_position;
+  uint64_t qsa_index_bytes_per_position;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

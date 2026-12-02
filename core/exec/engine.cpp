@@ -371,6 +371,7 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   }
   s.copy_bytes = method == FLYX_KV_READ_ALL ? 0 : plan::copy_position_bytes(d, bits ? bits : 2);
   s.kv_bytes = est.target_kv_bytes_per_position;
+  uint64_t qsa_index_fallback = 0;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
     const flyx_attn_block& a = d.blocks[i].attn;
@@ -380,7 +381,7 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
     }
     if (a.index_state >= 0 && a.index_state < d.n_states)
-      s.qsa_bytes += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
+      qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
     if (a.kv >= 0 && a.kv < d.n_states && a.group_size > 0) {  // the prior (joint_fit.h)
       const flyx_state& st = d.states[a.kv];
       ++s.qsa_layers;
@@ -388,6 +389,12 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       s.qsa_keep = std::max(s.qsa_keep, a.token_budget / a.group_size);
       s.qsa_group_bytes = 2.0 * a.group_size * st.n_kv * (kv_fp8 ? st.head_dim + 4.0 : st.head_dim * 2.0);
     }
+  }
+  s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
+  if (est.qsa_host_bytes_per_position > 0) {
+    if (s.qsa_states > 0) s.qsa_kv_bytes = est.qsa_host_bytes_per_position / uint64_t(s.qsa_states);
+    if (s.qsa_layers > 0 && s.qsa_group > 0)
+      s.qsa_group_bytes = double(s.qsa_group) * double(est.qsa_host_bytes_per_position) / double(s.qsa_layers);
   }
   return s;
 }
@@ -1574,11 +1581,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
       return std::nullopt;
-    // The host memory the split's offloaded weights may take beside the session's exact K/V at the context (every
-    // position of it, the most a session keeps there).  When host K/V is mapped (`!tiers.pageable_host`), deduct it
-    // from pinned and clamp `pageable <= pinned` so a long context over a warm driver pool does not clamp pageable room
-    // to 0 and turn pre-open joint-fit off for mapped splits carrying small pageable offload bytes.
-    const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * whole.target_kv_bytes_per_position;
+    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8);
+    if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
+    // The host memory the split's offloaded weights may take beside the session's K/V at the context (every position
+    // of it, the most a session keeps there; packed QSA host store where reported).  When host K/V is mapped
+    // (`!tiers.pageable_host`), deduct it from pinned and clamp `pageable <= pinned` so a long context over a warm
+    // driver pool does not clamp pageable room to 0 and turn pre-open joint-fit off for mapped splits carrying small
+    // pageable offload bytes.
+    const uint64_t host_kv_per_pos =
+        whole.qsa_host_bytes_per_position > 0
+            ? (whole.target_kv_bytes_per_position - std::min(whole.target_kv_bytes_per_position, shape.qsa_bytes)) +
+                  whole.qsa_host_bytes_per_position
+            : whole.target_kv_bytes_per_position;
+    const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * host_kv_per_pos;
     const plan::ResidencyFitter::HostRoom host = tiers.pageable_host ? joint_host_rooms().minus(session_host)
                                                                      : joint_host_rooms().minus_mapped(session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
@@ -1601,8 +1616,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (!host.fits(hb.pool_pinned, hb.non_pool)) return std::nullopt;
       return est;
     };
-    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8);
-    if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
     plan::JointRequest req;
     req.ctx = joint_ctx;
     req.rows = rows;

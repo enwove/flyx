@@ -1047,13 +1047,21 @@ __device__ void load_kv_vec_rounded(const KvRef& kv, int slot, int nkv, int kvh,
   auto load_part = [&](bool v_part, float (&out)[DPL]) {
     const void* ptr = v_part ? kv.v : kv.k;
     const float rs = FP8 ? (v_part ? kv.vs : kv.ks)[cell] : 1.f;
+    if constexpr (FP8) {
+      if (!v_part && mode == kQsaStoreK8V4) {
+        const uint8_t* kp = static_cast<const uint8_t*>(ptr) + at + lane * DPL;
+#pragma unroll
+        for (int e = 0; e < DPL; ++e) out[e] = e4m3_to_float(kp[e]) * rs;
+        return;
+      }
+    }
     float x[DPL];
 #pragma unroll
     for (int i = 0; i < DPL; ++i) {
       if constexpr (FP8) x[i] = e4m3_to_float(static_cast<const uint8_t*>(ptr)[at + i * 32 + lane]) * rs;
       else x[i] = __half2float(static_cast<const kv16*>(ptr)[at + i * 32 + lane]);
     }
-    qsa_store_round<DPL>(x, mode, v_part, lane);
+    qsa_store_round<DPL>(x, mode, v_part, lane, FP8);
 #pragma unroll
     for (int i = 0; i < DPL; ++i) {
       if constexpr (FP8) {

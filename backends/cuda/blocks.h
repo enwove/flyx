@@ -572,6 +572,7 @@ struct KvBuf {
   QsaCache qsa;
   bool qsa_host() const { return qsa.host_k != nullptr; }
   int qsa_cells() const { return qsa.sink + qsa.slots * qsa.group + qsa.tail; }
+  int qsa_ckp_rows() const { return qsa_host() && qsa.packed_host() ? qsa.exact_window : 0; }
   KvRef ref() const {  // where a pass writes
     KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
             vk ? device_positions : INT32_MAX, pageable ? page_ring : ring, pageable ? device_positions : sink};

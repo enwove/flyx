@@ -1274,7 +1274,7 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
     const auto a = state_of(any_shape, {64, 56}, &a_last), b = state_of(any_shape, {32, 64, 24}, &b_last);
     check(a == b && same_bits(a_last, b_last),
           "FP8 K/V the causal kernels do not take: a prompt's state does not depend on its passes");
-    opt.backend_options += ",qsa_host=1,qsa_window=4";
+    opt.backend_options += ",qsa_host=1,qsa_window=4,qsa_host_store=exact";
     load_or_throw(hosted, dir + "/qwen4_wide.gguf", opt, "qwen4_wide, K/V in host memory");
     for (const auto& passes : std::vector<std::vector<int>>{{64, 56}, {32, 64, 24}}) {
       std::vector<float> last;
@@ -1335,8 +1335,9 @@ void test_qsa_host(const std::string& dir, bool fused) {
     load_or_throw(fp8_full, moe, opts(",qsa_host=0,index_prec=fp8"), "qwen4_moe, index_prec=fp8");
     check(fresh_generate(fp8_full, greedy) == want, "default index_prec matches explicit index_prec=fp8 tokens");
   }
-  const std::string small = ",qsa_host=1,qsa_window=4";
-  for (const std::string& host : {small, std::string(",qsa_host=1"), small + ",qsa_protect=3", small + ",qsa_slots=40"}) {
+  const std::string small = ",qsa_host=1,qsa_host_store=exact,qsa_window=4";
+  for (const std::string& host :
+       {small, std::string(",qsa_host=1,qsa_host_store=exact"), small + ",qsa_protect=3", small + ",qsa_slots=40"}) {
     Engine e;
     load_or_throw(e, moe, opts(host), "qwen4_moe" + host);
     check(fresh_generate(e, greedy) == want, "K/V in host memory: full residency's greedy tokens (" + host + ")");
@@ -1379,20 +1380,22 @@ void test_qsa_host(const std::string& dir, bool fused) {
     }
     return out;
   };
-  auto snapshot = [&](Engine& e, Session& s) {
+  auto snapshot = [&](Engine& e, Session& s, int begin = 0) {
     const int pos = e.api()->checkpoint(s.seq(), 1);
     require(pos > 0, "checkpoint");
     uint64_t bytes = 0;
-    require(e.api()->snapshot_bytes(s.seq(), 1, 0, &bytes) == 0, e.api()->last_error());
+    require(e.api()->snapshot_bytes(s.seq(), 1, begin, &bytes) == 0, e.api()->last_error());
     std::vector<uint8_t> out(static_cast<size_t>(bytes));
     void* data = out.data();
     const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
-    require(e.api()->snapshot_save(s.seq(), 1, 0, &pieces, bytes) == pos, e.api()->last_error());
+    require(e.api()->snapshot_save(s.seq(), 1, begin, &pieces, bytes) == pos, e.api()->last_error());
     return out;
   };
-  auto load = [&](Engine& e, Session& s, std::vector<uint8_t>& snap, int anchor) {
-    std::string err;
-    require(s.init(&err), err);
+  auto load = [&](Engine& e, Session& s, std::vector<uint8_t>& snap, int anchor, bool init_first = true) {
+    if (init_first) {
+      std::string err;
+      require(s.init(&err), err);
+    }
     void* data = snap.data();
     const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, snap.size())};
     require(e.api()->snapshot_load(s.seq(), &pieces, snap.size(), anchor) > 0, e.api()->last_error());
@@ -1454,10 +1457,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
     check(snapshot(wf, c) == snapshot(wh, d), "... and the state after them byte for byte (" +
                                                   std::to_string(width + 1) + " rows)");
   }
-  // Query-relative exact window qsa_host_store rule (p < sink || q - W <= p <= q exact, sink <= p < q - W rounded):
-  // Gate 4 (MTP + given-draft chain/tree rounds + wide=1 rounds with R > W), prompt chunk splits (32 vs 64, both > W),
-  // window ablation (qsa_window=4 vs default), and cache-slot vs spill placement (qsa_slots=2) all match bit for bit,
-  // while the state differs from exact K/V. Test q4_0 in binary16 (with MTP) and FP8, plus k8v4 in FP8.
+  // Query-relative exact window qsa_host_store rule (p < sink || q - W <= p <= q exact, sink <= p < q - W packed/rounded):
+  // Default qsa_host_store=auto resolves to packed q4_0; verify host RAM reduction, checkpoint/restore, rewind,
+  // full + delta snapshots, Gate 4 (MTP + given-draft chain/tree rounds + wide=1 rounds with R > W), prompt chunk splits
+  // (32 vs 64, both > W), window ablation (qsa_window=4 vs default), and cache-slot vs spill placement (qsa_slots=2).
   std::vector<int32_t> long_prompt;
   for (int i = 0; i < 120; ++i) long_prompt.push_back((i * 37 + 11) % 250);
   const auto long_greedy = make_text_req(long_prompt, 120, false),
@@ -1478,10 +1481,35 @@ void test_qsa_host(const std::string& dir, bool fused) {
     load_or_throw(st_wide, moe, s_opts(",qsa_window=4,wide=1", 32), pfx + "wide=1");
     if (with_mtp) load_or_throw(st_mtp, moe, s_opts(",qsa_window=4", 32, "mtp"), pfx + "MTP");
     {
-      EngineOptions eo = opts(",qsa_host=1,qsa_window=4");
+      EngineOptions eo = opts(",qsa_host=1,qsa_host_store=exact,qsa_window=4");
       eo.kv = kv;
       eo.prefill_chunk = 32;
       load_or_throw(exact_kv, moe, eo, "qwen4_moe " + tag + " exact");
+    }
+    // Packed host store actually reduces host RAM (both seq_size::host and estimate_load::qsa_host_bytes_per_position).
+    {
+      const flyx_seq_layout lay{2048, 0, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size sz_pk{}, sz_ex{};
+      require(st_def.api()->seq_size(st_def.bmodel(), &lay, &sz_pk) == 0, st_def.api()->last_error());
+      require(exact_kv.api()->seq_size(exact_kv.bmodel(), &lay, &sz_ex) == 0, exact_kv.api()->last_error());
+      check(sz_pk.host < sz_ex.host,
+            pfx + "packed host store reduces seq_size::host (" + std::to_string(sz_pk.host) + " < " +
+                std::to_string(sz_ex.host) + ")");
+      flyx_open_options oo_pk{}, oo_ex{};
+      const std::string opt_pk = std::string("qsa_host=1,qsa_host_store=") + store;
+      const std::string opt_ex = "qsa_host=1,qsa_host_store=exact";
+      oo_pk.max_ctx = oo_ex.max_ctx = 2048;
+      oo_pk.kv_fp8 = oo_ex.kv_fp8 = kv == FLYX_KV_FP8 ? 1 : 0;
+      oo_pk.options = opt_pk.c_str();
+      oo_ex.options = opt_ex.c_str();
+      flyx_load_estimate e_pk{}, e_ex{};
+      require(st_def.api()->estimate_load(&st_def.model().desc(), &oo_pk, 0, 0, &e_pk) == 0, st_def.api()->last_error());
+      require(exact_kv.api()->estimate_load(&exact_kv.model().desc(), &oo_ex, 0, 0, &e_ex) == 0,
+              exact_kv.api()->last_error());
+      check(e_pk.qsa_host_bytes_per_position > 0 && e_pk.qsa_host_bytes_per_position < e_ex.qsa_host_bytes_per_position,
+            pfx + "estimate_load reports smaller qsa_host_bytes_per_position (" +
+                std::to_string(e_pk.qsa_host_bytes_per_position) + " < " +
+                std::to_string(e_ex.qsa_host_bytes_per_position) + ")");
     }
     const auto g_small = fresh_generate(st_small, greedy), s_small = fresh_generate(st_small, sampled);
     check(fresh_generate(st_def, greedy) == g_small && fresh_generate(st_def, sampled) == s_small,
@@ -1495,6 +1523,36 @@ void test_qsa_host(const std::string& dir, bool fused) {
       check(fresh_generate(st_mtp, greedy) == g_small && fresh_generate(st_mtp, sampled) == s_small,
             pfx + "MTP drafting matches plain decoding (Gate 4)");
     check_rounds(st_small, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    // Checkpoint/restore, rewind, and full + delta snapshot round-trip with packed host store.
+    {
+      Session s1(&st_small);
+      const int anc = start(st_small, s1);
+      require(st_small.api()->checkpoint(s1.seq(), 0) == int(prompt.size()), "packed checkpoint 0");
+      auto t_first = decode(st_small, s1, 40);
+      auto snap_full = snapshot(st_small, s1, 0);
+      const int mid_pos = int(prompt.size()) + 40;
+      auto t_mid = decode(st_small, s1, 40);
+      auto snap_delta = snapshot(st_small, s1, mid_pos);
+      auto t_tail = decode(st_small, s1, 40);
+      // Restore checkpoint 0 (well past exact_window) and reproduce t_first + t_mid.
+      require(st_small.api()->restore(s1.seq(), 0, anc) == int(prompt.size()), st_small.api()->last_error());
+      auto t_rep = decode(st_small, s1, 40);
+      check(t_rep == t_first, pfx + "checkpoint restore after 120 rounds reproduces tokens");
+      // Rewind 2 tokens inside the rollback window (FLYX_ROUND_SLOTS = 4) and reproduce the same 2 tokens.
+      const int rw_pos = mid_pos - 2;
+      require(st_small.api()->rewind(s1.seq(), rw_pos, t_first[37]) == 1, pfx + "rewind inside rollback window");
+      auto t_rw = decode(st_small, s1, 2);
+      check(t_rw == std::vector<int32_t>(t_first.begin() + 38, t_first.end()),
+            pfx + "rewind inside rollback window reproduces tokens");
+      // Load full snapshot, then delta snapshot on top, and reproduce t_tail.
+      Session s2(&st_small);
+      load(st_small, s2, snap_full, t_first.back(), true);
+      check(decode(st_small, s2, 40) == t_mid, pfx + "full snapshot load reproduces next 40 tokens");
+      Session s3(&st_small);
+      load(st_small, s3, snap_full, t_first.back(), true);
+      load(st_small, s3, snap_delta, t_mid.back(), false);
+      check(decode(st_small, s3, 40) == t_tail, pfx + "delta snapshot load reproduces next 40 tokens");
+    }
     // Wide given-draft round (32 rows > W=8 on qwen4_moe): exercises decode on-the-fly rounding fallback vs plain.
     {
       const auto& widths = st_wide.lookup_widths();
@@ -1541,8 +1599,19 @@ void test_qsa_host(const std::string& dir, bool fused) {
     check(!same_bits(lg_small, lg_exact), pfx + "actually rounds K/V past exact window (logits differ from exact)");
   };
   check_store(FLYX_KV_16, "q4_0", true, "bf16");
+  check_store(FLYX_KV_16, "k8v4", true, "bf16");
   check_store(FLYX_KV_FP8, "q4_0", false, "fp8");
   check_store(FLYX_KV_FP8, "k8v4", false, "fp8");
+  // Verify default qsa_host_store (auto) matches explicit q4_0 bit-for-bit on binary16 (default) and FP8.
+  for (int kv_mode : {FLYX_KV_16, FLYX_KV_FP8}) {
+    Engine e_auto, e_q4;
+    EngineOptions oa = opts(",qsa_host=1"), oq = opts(",qsa_host=1,qsa_host_store=q4_0");
+    oa.kv = oq.kv = kv_mode;
+    load_or_throw(e_auto, moe, oa, "qwen4_moe default qsa_host_store (auto)");
+    load_or_throw(e_q4, moe, oq, "qwen4_moe explicit qsa_host_store=q4_0");
+    check(fresh_generate(e_auto, long_greedy) == fresh_generate(e_q4, long_greedy),
+          "default qsa_host_store=auto matches explicit q4_0");
+  }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
   // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
   // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must
@@ -1660,8 +1729,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(ws_ref) + " ref; " + std::to_string(ws_p1) + " -> " + std::to_string(ws_d1) + " -> " +
               std::to_string(ws_p2) + " -> " + std::to_string(ws_d2) + ")");
   };
-  check_stage(FLYX_KV_16, "", "bf16");
-  check_stage(FLYX_KV_FP8, "", "fp8");
+  check_stage(FLYX_KV_16, ",qsa_host_store=exact", "bf16+exact");
+  check_stage(FLYX_KV_16, "", "bf16+auto");
+  check_stage(FLYX_KV_FP8, ",qsa_host_store=exact", "fp8+exact");
+  check_stage(FLYX_KV_FP8, "", "fp8+auto");
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 }
 

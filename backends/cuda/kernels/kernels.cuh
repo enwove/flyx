@@ -1106,11 +1106,34 @@ struct SparseIndex {
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
 // first row's position and selected groups, trace_cap tiles round.
-// Stores qsa_host_store emulates (their values kept in the cache's own format): none (exact), sym4 (32 values a scale,
-// amax / 7), q4_0 (the 256-point Walsh-Hadamard transform, then ggml's Q4_0), k8v4 (K in 8 bits, 64 values a scale;
-// V as q4_0), nvfp4 (E2M1 codes, an E4M3 scale a 16; K transformed).  The transform and the formats after Basalt's
-// kv_q4 / kv_q8 / kv_fp4 (docs/prior-art.md).
-constexpr int kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3, kQsaStoreNvfp4 = 4;
+// QSA host store modes: auto (-1, resolves to k8v4 for power-of-two head dims 32..256 else exact), exact (0),
+// sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32 vals),
+// k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated: E2M1
+// codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
+// (docs/prior-art.md).
+constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3,
+              kQsaStoreNvfp4 = 4;
+__host__ __device__ inline bool qsa_store_packed(int mode) {
+  return mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4;
+}
+inline int qsa_store_resolve(int opt_mode, int hd) {
+  const bool valid_hd = hd >= 32 && hd <= 256 && (hd & (hd - 1)) == 0;
+  if (opt_mode == kQsaStoreAuto) return valid_hd ? kQsaStoreQ4_0 : kQsaStoreExact;
+  return opt_mode;
+}
+__host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, bool fp8) {
+  if (mode == kQsaStoreQ4_0) return nkv * (hd / 32) * 18;
+  if (mode == kQsaStoreK8V4) {
+    if (fp8) return nkv * hd;
+    const int blk = hd >= 64 ? 64 : hd;
+    return nkv * (hd / blk) * (2 + blk);
+  }
+  return nkv * hd * (fp8 ? 1 : 2);
+}
+__host__ __device__ inline int qsa_host_v_row(int mode, int nkv, int hd, bool fp8) {
+  if (mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4) return nkv * (hd / 32) * 18;
+  return nkv * hd * (fp8 ? 1 : 2);
+}
 // Reuse distances of a tile's groups that the cache keeps (not below sink, not in the ring's window): how many tiles
 // since the group was last selected, in log2 buckets (bucket b: [2^b, 2^(b+1)) tiles), groups never selected before
 // apart (cold); a round's tiles and a prompt pass's apart.  The working sets they give price the cache
@@ -1137,12 +1160,14 @@ struct QsaCache {
   QsaCtl* ctl = nullptr;
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
-  int nkv = 0, row = 0;  // bytes a position of k (and of v)
+  int nkv = 0, row = 0;            // bytes a position of device k (and of v)
+  int host_k_row = 0, host_v_row = 0;  // bytes a position of host_k and host_v (packed when qsa_store_packed(host_store))
   int host_store = 0;    // qsa_host_store: query-relative exact window (p < sink || p >= q - exact_window exact; else rounded)
   int exact_window = 0;  // W = keep * group when host_store != 0 (0 when host_store == 0)
   int* trace = nullptr;
   int trace_cap = 0;
   int* last = nullptr;  // [cap / group + 1]: the tile that last selected group g (0: none), for the reuse distances
+  __host__ __device__ bool packed_host() const { return qsa_store_packed(host_store); }
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
   __host__ __device__ int ring_window(int reach) const {
     const int w = tail - (reach > wide_rows ? reach : wide_rows) - group;
@@ -1170,8 +1195,8 @@ void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, 
 // Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
 // into slots (from host memory), map updated (rows first .. first + n, n at most kQsaCacheTile, of a pass of `reach`
 // rows past P->position; `selected` those rows').  With host_store != 0, fetches every selected group with any position
-// in [sink, q - exact_window) (up to host_hi) and applies store_round into the cache slot or spill cell, leaving the
-// exact device ring and host memory untouched.
+// in [sink, q - exact_window) (up to host_hi) into the cache slot or spill cell (decoding packed host_k/host_v when
+// packed_host(), else rounding), leaving the exact device ring untouched.
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st);
 // Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
@@ -1186,6 +1211,14 @@ void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st);
 // in-place from `dst` when !from_ring or from `src_kv.slot_of(pos)` when from_ring (same-pass rows with R > W).
 void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
                      cudaStream_t st);
+// Encode exact GPU ring rows [pos_lo, pos_hi) into packed contiguous device staging buffers (enc_k / enc_v) for
+// async D2H DMA on qsa_side.st.  For k8v4 + fp8, K is copied as native FP8 (only V is WHT+Q4_0 encoded).
+void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, int pos_lo, int pos_hi, cudaStream_t st);
+// Decode `count` packed host rows staged on device (`src_k`, `src_v`) into `dst` starting at row `dst_row_off`
+// (scales dst.ks/dst.vs already copied to dst when fp8).  When skip_k is true (k8v4 + fp8 where K was DMA'd directly
+// into dst.k), only V is decoded.
+void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, const void* src_v, int dst_row_off,
+                      int count, bool skip_k, cudaStream_t st);
 
 // Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
 // newly completed groups into `cache.groups`.

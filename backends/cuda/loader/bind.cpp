@@ -2722,11 +2722,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
   }
   std::vector<int> index_group(size_t(desc->n_states), 0);
+  std::vector<bool> qsa_kv(size_t(desc->n_states), false);
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
-    if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer && b.attn.index_state >= 0 &&
-        b.attn.index_state < desc->n_states)
-      index_group[size_t(b.attn.index_state)] = b.attn.group_size;
+    if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
+      if (b.attn.index_state >= 0 && b.attn.index_state < desc->n_states)
+        index_group[size_t(b.attn.index_state)] = b.attn.group_size;
+      if (b.attn.group_size > 0 && b.attn.token_budget > 0 && b.attn.kv >= 0 && b.attn.kv < desc->n_states)
+        qsa_kv[size_t(b.attn.kv)] = true;
+    }
   }
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
@@ -2736,7 +2740,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                   ? uint64_t(state.head_dim) + sizeof(float)
                                   : uint64_t(state.head_dim) *
                                         (bo.kernels.index_prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
-      out->target_kv_bytes_per_position += (gbytes + uint64_t(g) - 1) / uint64_t(g);
+      const uint64_t per_pos = (gbytes + uint64_t(g) - 1) / uint64_t(g);
+      out->target_kv_bytes_per_position += per_pos;
+      out->qsa_index_bytes_per_position += per_pos;
     }
     if (state.kind != FLYX_STATE_KV || state.draft) continue;
     const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
@@ -2746,6 +2752,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     // AUTO's compatibility switch counts it as the estimate did before ABI 60 (window_kv_bytes_per_position).
     (state.window > 0 ? out->window_kv_bytes_per_position : out->target_kv_bytes_per_position) +=
         2ull * state.layers * state.n_kv * head_bytes;
+    if (qsa_kv[size_t(i)] && bo.qsa_host != 0) {
+      const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim);
+      const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
+      const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
+      const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
+      out->qsa_host_bytes_per_position += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
+    }
   }
   target_bytes = size_add(target_bytes, ple_bytes);
   out->draft_weights_bytes = cur_draft_bytes + dv_bytes + block_extra;

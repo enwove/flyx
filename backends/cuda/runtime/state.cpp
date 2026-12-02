@@ -490,6 +490,12 @@ size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
   const size_t sc_bytes =
       m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
                        : 0;
+  const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
+                                 ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
+                                 : 0;
+  const size_t enc_v_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_v_row > 0
+                                 ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_v_row))
+                                 : 0;
   for (int i = 0; i < m->qsa_stage_slots; ++i) {
     total += align256(kv_bytes);
     total += align256(kv_bytes);
@@ -497,6 +503,8 @@ size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
       total += align256(sc_bytes);
       total += align256(sc_bytes);
     }
+    if (enc_k_bytes) total += align256(enc_k_bytes);
+    if (enc_v_bytes) total += align256(enc_v_bytes);
   }
   total += align256(size_mul(size_t(m->qsa_stage_groups), sizeof(int)));
   return total;
@@ -505,11 +513,13 @@ size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
 
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
+  m->qsa_stage_enc_k_row = m->qsa_stage_enc_v_row = m->qsa_stage_chunk = 0;
   m->qsa_stage_fp8 = false;
   m->qsa_stage_cap_bytes = 0;
   if (!m || m->opt.qsa_stage != 1 || m->opt.qsa_host == 0 || m->max_ctx <= 0) return;
   int layers = 0, min_sink = INT_MAX, min_group = INT_MAX, max_row = 0, max_nkv = 0;
-  bool any_fp8 = false;
+  int max_enc_k_row = 0, max_enc_v_row = 0;
+  bool any_fp8 = false, any_packed = false;
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<AttnBlock>(&blk);
     if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
@@ -526,6 +536,13 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     max_row = std::max(max_row, k.nkv * k.hd * (k.fp8 ? 1 : 2));
     max_nkv = std::max(max_nkv, k.nkv);
     any_fp8 = any_fp8 || k.fp8;
+    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
+    if (qsa_store_packed(mode)) {
+      any_packed = true;
+      if (!(mode == kQsaStoreK8V4 && k.fp8))
+        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fp8));
+      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fp8));
+    }
   }
   if (layers == 0 || m->max_ctx <= min_sink) return;
   m->qsa_stage_positions = m->max_ctx - min_sink;
@@ -534,6 +551,11 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_nkv = max_nkv;
   m->qsa_stage_fp8 = any_fp8;
   m->qsa_stage_slots = layers >= 2 ? 2 : 1;
+  if (any_packed) {
+    m->qsa_stage_chunk = std::min(m->qsa_stage_positions, 8192);
+    m->qsa_stage_enc_k_row = max_enc_k_row;
+    m->qsa_stage_enc_v_row = max_enc_v_row;
+  }
   const size_t raw = qsa_stage_layout_bytes(m);
   const size_t gran = vmm_granularity();
   m->qsa_stage_cap_bytes = raw ? (raw + gran - 1) / gran * gran : 0;
@@ -550,6 +572,8 @@ void release_qsa_stage(flyx_bmodel* m) {
   }
   m->qsa_stage_kv[0] = {};
   m->qsa_stage_kv[1] = {};
+  m->qsa_stage_enc_k[0] = m->qsa_stage_enc_k[1] = nullptr;
+  m->qsa_stage_enc_v[0] = m->qsa_stage_enc_v[1] = nullptr;
   m->qsa_stage_map = nullptr;
   m->qsa_stage_held.store(0, std::memory_order_release);
 }
@@ -579,8 +603,16 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
     const size_t sc_bytes =
         m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
                          : 0;
+    const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
+                                   ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
+                                   : 0;
+    const size_t enc_v_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_v_row > 0
+                                   ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_v_row))
+                                   : 0;
     m->qsa_stage_kv[0] = {};
     m->qsa_stage_kv[1] = {};
+    m->qsa_stage_enc_k[0] = m->qsa_stage_enc_k[1] = nullptr;
+    m->qsa_stage_enc_v[0] = m->qsa_stage_enc_v[1] = nullptr;
     for (int i = 0; i < m->qsa_stage_slots; ++i) {
       m->qsa_stage_kv[i].k = take(kv_bytes);
       m->qsa_stage_kv[i].v = take(kv_bytes);
@@ -588,6 +620,8 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
         m->qsa_stage_kv[i].ks = static_cast<float*>(take(sc_bytes));
         m->qsa_stage_kv[i].vs = static_cast<float*>(take(sc_bytes));
       }
+      if (enc_k_bytes) m->qsa_stage_enc_k[i] = take(enc_k_bytes);
+      if (enc_v_bytes) m->qsa_stage_enc_v[i] = take(enc_v_bytes);
     }
     m->qsa_stage_map = static_cast<int*>(take(size_mul(size_t(m->qsa_stage_groups), sizeof(int))));
     m->qsa_stage_held.store(actual, std::memory_order_release);
@@ -1206,7 +1240,8 @@ void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t*
   for (const KvBuf& kb : s.kv) {
     if (!kb.qsa_host()) continue;
     const QsaCache& c = kb.qsa;
-    const double group = double(c.group) * (2.0 * c.row + (kb.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
+    const double group =
+        double(c.group) * (double(c.host_k_row) + double(c.host_v_row) + (kb.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
     const int groups = std::max(1, s.max_ctx / c.group);
     a += qsa_fetched(r, c.slots, c.keep, groups) * group;
     b += qsa_fetched(p, c.slots, c.keep, groups) * group;
@@ -1382,13 +1417,23 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     const int g = std::max(1, ix.group);
     add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
   }
-  for (size_t i = 0; i < m->states.kv.size(); ++i)
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
     if (const int ring = swa_ring_slots(m, s, i)) {
       const KvSpec& k = m->states.kv[i];
       const size_t heads = size_mul(ring, k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
+    } else if (m->states.kv[i].sparse) {
+      const KvSpec& k = m->states.kv[i];
+      const QsaShape qs = qsa_shape(m, int(i));
+      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
+      if (qsa_hosted(m, s, qs) && qsa_store_packed(mode)) {
+        const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
+        add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16)), 2);
+        if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
+      }
     }
+  }
   if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
   if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
   return n;
@@ -1612,6 +1657,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
+  int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
   for (const KvSpec& k : m->states.kv) {
@@ -1679,11 +1725,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
       // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
       // (ablation).
-      c.host_store = m->opt.qsa_host_store;
+      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
       if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.exact_window = c.host_store ? qs.keep * qs.group : 0;
-      const int rows = std::max({s->rows_cap, m->wide_rows, FLYX_MAX_ROWS, m->eagle4_block >= 0 ? kEagleSlots : 0});
+      const int rows = std::max({s->rows_cap, FLYX_ROUND_SLOTS * m->wide_rows, m->wide_rows, FLYX_MAX_ROWS,
+                                 m->eagle4_block >= 0 ? kEagleSlots : 0});
       c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;
       c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
       c.window = m->opt.qsa_window;
@@ -1695,6 +1742,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.protect = m->opt.qsa_protect;
       c.nkv = k.nkv;
       c.row = int(size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)));
+      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fp8);
+      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fp8);
       positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
@@ -1791,11 +1840,16 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
       QsaCache& c = b.qsa;
-      c.host_k = s->host_alloc<uint8_t>(size_t(s->cap) * c.row);
-      c.host_v = s->host_alloc<uint8_t>(size_t(s->cap) * c.row);
+      c.host_k = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_k_row));
+      c.host_v = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_v_row));
       if (k.fp8) {
         c.host_ks = s->host_alloc<float>(size_t(s->cap) * k.nkv);
         c.host_vs = s->host_alloc<float>(size_t(s->cap) * k.nkv);
+      }
+      if (c.packed_host()) {
+        if (!(c.host_store == kQsaStoreK8V4 && k.fp8))
+          max_qsa_enc_k_row = std::max(max_qsa_enc_k_row, c.host_k_row);
+        max_qsa_enc_v_row = std::max(max_qsa_enc_v_row, c.host_v_row);
       }
       const int groups = s->cap / c.group + 1;
       c.map = s->alloc<int>(size_t(groups));
@@ -1851,6 +1905,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->P_window = s->alloc<DevParams>(1);
     }
     s->kv.push_back(b);
+  }
+  if (max_qsa_enc_k_row > 0 || max_qsa_enc_v_row > 0) {
+    s->qsa_enc_cap = std::min(std::max(s->rows_cap, 1), 2048);
+    if (max_qsa_enc_k_row > 0)
+      s->qsa_enc_k = s->alloc<uint8_t>(size_t(s->qsa_enc_cap) * size_t(max_qsa_enc_k_row));
+    if (max_qsa_enc_v_row > 0)
+      s->qsa_enc_v = s->alloc<uint8_t>(size_t(s->qsa_enc_cap) * size_t(max_qsa_enc_v_row));
   }
   if (copy_streamed > 0) copy_ring_geometry(m, s);  // the copy ring: chunks of the scan's splits
   s->pool_finish();  // the stagings and the copy's device home

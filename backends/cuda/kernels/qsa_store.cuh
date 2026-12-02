@@ -52,10 +52,12 @@ __device__ __forceinline__ float qsa_e2m1_nearest(float v) {
 // A row as a store of `mode` (QsaCache::host_store) gives it back, each block of 32 values a lane's x[i] across the
 // warp.  sym4: amax / 7 a block, nearest code.  q4_0: ggml's Q4_0 (d = value of largest magnitude / -8, codes
 // trunc(x / d + 8.5) in [0, 15], decoded (code - 8) * half(d)) of the row's Walsh-Hadamard transform, transformed back.
-// k8v4: K in 8 bits, 64 values a binary16 scale (amax / 127, nearest code), not transformed; V as q4_0.  nvfp4: 16
-// values an E4M3 scale (amax / 6, at least 2^-9) and E2M1 codes, K transformed, V not.
+// k8v4: when fp8, K is kept as native FP8 E4M3 (exact pass-through); when !fp8, K in 8 bits (64 values a binary16
+// scale, amax / 127, nearest code, not transformed); V as q4_0.  nvfp4: 16 values an E4M3 scale (amax / 6, at least
+// 2^-9) and E2M1 codes, K transformed, V not.
 template <int E>
-__device__ void qsa_store_round(float (&x)[E], int mode, bool v_part, int lane) {
+__device__ void qsa_store_round(float (&x)[E], int mode, bool v_part, int lane, bool fp8 = false) {
+  if (mode == kQsaStoreK8V4 && !v_part && fp8) return;
   const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && v_part);
   const bool turn = q4 || (mode == kQsaStoreNvfp4 && !v_part);
   if (turn) qsa_walsh_hadamard<E>(x, lane);
@@ -84,7 +86,10 @@ __device__ void qsa_store_round(float (&x)[E], int mode, bool v_part, int lane) 
       const float second = i + 1 < E ? x[i + 1] : 0.f;
       const float s = __half2float(__float2half_rn(fmaxf(qsa_warp_max_abs(x[i]), qsa_warp_max_abs(second)) / 127.f));
 #pragma unroll
-      for (int k = i; k < i + 2 && k < E; ++k) x[k] = s > 0.f ? fminf(127.f, fmaxf(-127.f, rintf(x[k] / s))) * s : 0.f;
+      for (int k = i; k < i + 2 && k < E; ++k) {
+        const int q = s > 0.f ? int(fminf(127.f, fmaxf(-127.f, rintf(x[k] / s)))) : 0;
+        x[k] = float(q) * s;
+      }
     }
   } else if (mode == kQsaStoreNvfp4) {
 #pragma unroll
@@ -97,6 +102,74 @@ __device__ void qsa_store_round(float (&x)[E], int mode, bool v_part, int lane) 
     }
   }
   if (turn) qsa_walsh_hadamard<E>(x, lane);
+}
+
+// Packed Q4_0 block (18 bytes per 32 values, 2-byte aligned): 2-byte binary16 scale d + 16 packed 4-bit codes
+// (low nibble = lane 0..15, high nibble = lane 16..31).  Bit-identical to qsa_store_round's q4 path.
+template <int E>
+__device__ __forceinline__ void qsa_pack_q4(float (&x)[E], uint8_t* dst, int lane) {
+  qsa_walsh_hadamard<E>(x, lane);
+#pragma unroll
+  for (int i = 0; i < E; ++i) {
+    float big = fabsf(x[i]), value = x[i];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float b = __shfl_xor_sync(0xffffffffu, big, o), v = __shfl_xor_sync(0xffffffffu, value, o);
+      if (b > big || (b == big && v > value)) big = b, value = v;
+    }
+    const float d = value / -8.f, id = d != 0.f ? 1.f / d : 0.f;
+    const int code = min(15, max(0, __float2int_rz(x[i] * id + 8.5f)));
+    const int hi = __shfl_xor_sync(0xffffffffu, code, 16);
+    uint8_t* blk = dst + i * 18;
+    if (lane == 0) *reinterpret_cast<__half*>(blk) = __float2half_rn(d);
+    if (lane < 16) blk[2 + lane] = uint8_t(code | (hi << 4));
+  }
+}
+
+template <int E>
+__device__ __forceinline__ void qsa_unpack_q4(const uint8_t* src, float (&x)[E], int lane) {
+#pragma unroll
+  for (int i = 0; i < E; ++i) {
+    const uint8_t* blk = src + i * 18;
+    const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+    const uint8_t packed = blk[2 + (lane & 15)];
+    const int code = (lane < 16) ? (packed & 0x0F) : (packed >> 4);
+    x[i] = float(code - 8) * d;
+  }
+  qsa_walsh_hadamard<E>(x, lane);
+}
+
+// Packed K8 block (for k8v4 when !fp8, 2-byte aligned): 2-byte binary16 scale + min(hd, 64) int8 codes per 64-value
+// (or 32-value if E == 1) block.  Bit-identical to qsa_store_round's k8v4 K path.
+template <int E>
+__device__ __forceinline__ void qsa_pack_k8(const float (&x)[E], uint8_t* dst, int lane) {
+  constexpr int stride = (E >= 2 ? 66 : 34);
+#pragma unroll
+  for (int i = 0; i < E; i += 2) {
+    const float second = i + 1 < E ? x[i + 1] : 0.f;
+    const __half sh = __float2half_rn(fmaxf(qsa_warp_max_abs(x[i]), qsa_warp_max_abs(second)) / 127.f);
+    const float s = __half2float(sh);
+    uint8_t* blk = dst + (i >> 1) * stride;
+    if (lane == 0) *reinterpret_cast<__half*>(blk) = sh;
+#pragma unroll
+    for (int k = 0; k < 2 && i + k < E; ++k) {
+      const int q = s > 0.f ? int(fminf(127.f, fmaxf(-127.f, rintf(x[i + k] / s)))) : 0;
+      reinterpret_cast<int8_t*>(blk + 2)[k * 32 + lane] = int8_t(q);
+    }
+  }
+}
+
+template <int E>
+__device__ __forceinline__ void qsa_unpack_k8(const uint8_t* src, float (&x)[E], int lane) {
+  constexpr int stride = (E >= 2 ? 66 : 34);
+#pragma unroll
+  for (int i = 0; i < E; i += 2) {
+    const uint8_t* blk = src + (i >> 1) * stride;
+    const float s = __half2float(*reinterpret_cast<const __half*>(blk));
+#pragma unroll
+    for (int k = 0; k < 2 && i + k < E; ++k)
+      x[i + k] = float(reinterpret_cast<const int8_t*>(blk + 2)[k * 32 + lane]) * s;
+  }
 }
 
 }  // namespace flyx::cuda

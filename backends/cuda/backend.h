@@ -243,7 +243,7 @@ struct BackendOptions {
   int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
-  int qsa_host_store = 0;  // qsa_host_store=sym4|q4_0|k8v4|nvfp4: query-relative exact window [q-W, q] + rounded store
+  int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto -> k8v4 for pow2 hd)
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
 };
@@ -768,12 +768,14 @@ struct flyx_bmodel : ModelAllocations {
   // wide prefill passes under prefill_mu.
   int max_ctx = 0;
   int qsa_stage_positions = 0, qsa_stage_groups = 0, qsa_stage_row = 0, qsa_stage_nkv = 0, qsa_stage_slots = 0;
+  int qsa_stage_enc_k_row = 0, qsa_stage_enc_v_row = 0, qsa_stage_chunk = 0;
   bool qsa_stage_fp8 = false;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
   flyx::cuda::DevicePieces qsa_stage_pieces;
   void* qsa_stage_raw = nullptr;
   flyx::cuda::KvRef qsa_stage_kv[2]{};
+  void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
   int* qsa_stage_map = nullptr;
   bool qsa_stage_ready() const { return qsa_stage_held.load(std::memory_order_acquire) > 0 && qsa_stage_map != nullptr; }
   // Reusable device staging for multimodal prefill_ex (guarded by prefill_mu; allocated lazily on first VLM prefill).
@@ -1435,6 +1437,9 @@ struct flyx_seq {
   // copies on stream `on` (the cells below sink in place, the others in the ring, to its end at a time).
   void qsa_copy(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, bool to_host,
                 cudaStream_t on);
+  void qsa_copy_packed(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, cudaStream_t on);
+  void *qsa_enc_k = nullptr, *qsa_enc_v = nullptr;
+  int qsa_enc_cap = 0;
   // A prompt pass's QSA rows go to host memory on qsa_side (layers.cpp; a session that runs passes has it), copies
   // qsa_join puts the session's stream after (when the pass ends, and before anything else touches those cells).
   flyx::cuda::SideStream qsa_side{};
