@@ -706,6 +706,7 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
                  : "no " + want_word + " tier measured for this card");
     }
     out->file = pick.file;
+    out->drafter = pick.drafter;
     out->reason = r + ")";
     return true;
   }
@@ -727,10 +728,11 @@ constexpr const char* kTiersFile = "flyx-tiers.json";
 constexpr uint64_t kTiersMaxBytes = 1u << 20;
 
 // A name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json: the tier it picks for this
-// machine in *files, the reason in *note.  *files is left empty where the repository has no manifest or a tier
-// alone, or the machine no GPU: select() then serves its tier or asks for a name, as without a manifest.
+// machine in *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left
+// empty where the repository has no manifest or a tier alone, or the machine no GPU: select() then serves its tier or
+// asks for a name, as without a manifest.
 bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic<bool>* stop,
-                 std::vector<hub::RepoFile>* files, std::string* note, std::string* err,
+                 std::vector<hub::RepoFile>* files, std::string* note, std::string* drafter, std::string* err,
                  const PathAllowFn& allow_path) {
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
@@ -759,15 +761,17 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
   *note = pick.reason;
+  *drafter = pick.drafter;
   return true;
 }
 
 // One thing named: a path as it is, else the Hub's files for the name.  A drafter's config and safetensors
 // return its directory; a single or split GGUF returns its (first) model file.  `tier`: a model's name, whose
-// repository's flyx-tiers.json picks its tier when it names none (choose_tier; the reason in *note).
+// repository's flyx-tiers.json picks its tier when it names none (choose_tier; the reason in *note, the drafter it
+// was measured with in *drafter).
 bool one(const std::string& spec, const hub::ProgressFn& progress, const std::atomic<bool>* stop, std::string* path,
          hub::Repo* repo, std::string* err, const PathAllowFn& allow_path = {}, const TierChoice* tier = nullptr,
-         std::string* note = nullptr) {
+         std::string* note = nullptr, std::string* drafter = nullptr) {
   std::string local;
   const LocalPathResult r1 = local_path_if_exists(spec, allow_path, &local, err);
   if (r1 == LocalPathResult::kDenied) return false;
@@ -787,7 +791,7 @@ bool one(const std::string& spec, const hub::ProgressFn& progress, const std::at
   std::vector<hub::RepoFile> files;
   std::vector<std::string> paths;
   if (!hub::describe(name.repo, name.revision, repo, err, nullptr, allow_path) ||
-      (tier && name.quant.empty() && !choose_tier(*repo, *tier, stop, &files, note, err, allow_path)) ||
+      (tier && name.quant.empty() && !choose_tier(*repo, *tier, stop, &files, note, drafter, err, allow_path)) ||
       (files.empty() && !hub::select(*repo, name, &files, err)) ||
       !hub::fetch(*repo, files, &paths, progress, stop, err, allow_path))
     return false;
@@ -1068,7 +1072,8 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   }
   hub::Repo repo;
   std::string tier_note;
-  if (!one(model, progress, stop, &out->model, &repo, err, allow_path, &tier, &tier_note)) return false;
+  if (!one(model, progress, stop, &out->model, &repo, err, allow_path, &tier, &tier_note, &out->tier_drafter))
+    return false;
   if (!tier_note.empty()) out->notes.push_back(tier_note);
   out->name = model_name_of(out->model, repo.id.empty());
   const flyx::GgufPeek own = want_mtp ? gguf_header(out->model, allow_path) : flyx::GgufPeek{};
@@ -1288,6 +1293,16 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool c
     if (f.drafters[i] != eo->drafter_files[i])
       std::fprintf(stderr, "flyx: %s is %s\n", eo->drafter_files[i].c_str(), f.drafters[i].c_str());
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx: %s\n", n.c_str());
+  // The tier's drafter as flyx-tiers.json measured it on this card, where none is named: the file's own list takes
+  // its first drafter wherever that one reaches the context asked, at any speed, and since flyx streams layers to
+  // reach it (#70) the first can be the slower on a smaller card (Qwen3.8-27B UD-IQ4_XS on a headless 16 GB card:
+  // DSpine at 115 tok/s streaming layers from RAM, MTP at 164 streaming none).
+  if (!f.tier_drafter.empty() && eo->drafter.empty() && eo->drafter_files.empty() &&
+      os::getenv_str(env::kDrafter).empty()) {
+    eo->drafter = f.tier_drafter;
+    std::fprintf(stderr, "flyx: drafting with %s, as flyx-tiers.json measured this tier on this card\n",
+                 eo->drafter.c_str());
+  }
   *model = f.model;
   eo->drafter_files = f.drafters;
   eo->mmproj_file = f.mmproj;

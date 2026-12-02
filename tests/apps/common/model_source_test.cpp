@@ -201,8 +201,10 @@ int main(int argc, char** argv) {
               f.notes[0] == "16 GB card (16303 MiB, a display on it), 32 GB RAM: Q4_K_M, 32768 tokens (long context; "
                             "--prefer quality: Q8_0, 8192 tokens)",
           "no tier named: the manifest's long-context tier, and why" + (ok ? ": " + f.notes[0] : ": " + err));
+    check(ok && f.tier_drafter.empty(), "a pick with no drafter recorded: none to draft with: " + f.tier_drafter);
     ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
     check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "--prefer quality: its quality tier" + (ok ? "" : ": " + err));
+    check(ok && f.tier_drafter == "mtp", "the quality pick's drafter, as measured on the card: " + f.tier_drafter);
     ok = tiered("acme/Ink-Tiers-flyx", 8151, false);
     check(!ok && err.find("this card (8151 MiB) is smaller than the smallest this repository was measured for "
                           "(16303 MiB); try acme/Ink-Smaller-flyx") != std::string::npos &&
@@ -218,6 +220,7 @@ int main(int argc, char** argv) {
     manifest(R"({"format": 2, "cards": []})");
     ok = tiered("acme/Ink-Tiers-flyx:Q8_0", 16303, false);
     check(ok && file_of() == "Ink-Tiny-Q8_0.flyx", "a tier named: the manifest is not read" + (ok ? "" : ": " + err));
+    check(ok && f.tier_drafter.empty(), "a tier named: no drafter from the manifest: " + f.tier_drafter);
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
     check(!ok && err.starts_with("acme/Ink-Tiers-flyx: flyx-tiers.json: format 2, and this flyx reads format 1. ") &&
               err.find("acme/Ink-Tiers-flyx:Q4_K_M") != std::string::npos,

@@ -70,6 +70,7 @@ int main() {
   // A 16 GB card with a display, 32 GB of RAM: the long-context tier, the quality one named beside it.
   Got g = choose(m, machine(16303, true, 32));
   check(g.ok && g.pick.file == "Qwen3.8-27B-UD-IQ3_XXS.flyx", "16 GB with a display: the long-context tier");
+  check(g.pick.drafter == "mtp", "the pick's drafter, as the entry measured it: " + g.pick.drafter);
   check(g.pick.reason == "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp "
                          "(long context; --prefer quality: UD-IQ3_S, 54272 tokens)",
         "the reason: " + g.pick.reason);

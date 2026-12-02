@@ -53,6 +53,7 @@ struct Fetched {
   std::vector<std::string> notes;     // for the log: a drafter published for this model, the MTP file taken
   std::vector<DrafterSource> drafter_sources;  // what the model drafts with: its own MTP layer, the files above
   std::vector<KnownDrafter> suggested;         // the verified drafters for it (known_drafters) not named
+  std::string tier_drafter;  // the --drafter word flyx-tiers.json measured its chosen tier with on this card ("": none)
 };
 
 // Authorization predicate evaluated BEFORE any target-following inspection, stat, open, or recursion (true if allowed).
@@ -88,6 +89,7 @@ struct TierChoice {
 struct TierPick {
   std::string file;    // one of `files`
   std::string reason;  // "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp ..."
+  std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("": none recorded)
 };
 bool pick_tier(const std::string& manifest, const std::vector<std::string>& files, const Machine& m,
                bool prefer_quality, TierPick* out, std::string* err);
