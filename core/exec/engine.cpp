@@ -3069,19 +3069,33 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
               int min_exp = resident_experts, min_lay = resident_layers;
               bool host_capped = false;
+              // A split the backend cannot make leaves its experts on the GPU, and its estimate reports the whole
+              // weights there (CUDA, where the cold experts' host pages exceed what the driver may pin and no CPU path
+              // takes them: offload_plan.cpp).  Host memory takes no such split: taking one as host-feasible put the
+              // least split at no resident expert and blamed the GPU (Flash-Next UD-IQ1_S with 20 GiB of RAM free).
+              std::optional<flyx_load_estimate> e_whole;
+              int e_whole_lay = INT_MIN;
+              auto offloads = [&](const flyx_load_estimate& e, int exp_cap, int lay_cap) {
+                if (exp_cap < 0 || exp_cap >= e.experts_per_layer) return true;
+                if (!e_whole || e_whole_lay != lay_cap) {
+                  e_whole = est_for(plan::kLeastCtx, e.experts_per_layer, lay_cap);
+                  e_whole_lay = lay_cap;
+                }
+                return !e_whole || e.weights_bytes < e_whole->weights_bytes;
+              };
               if (fit_experts && est.experts_per_layer > 0) {
                 const int cur = resident_experts < 0 ? est.experts_per_layer : resident_experts;
                 const auto e0 = est_for(plan::kLeastCtx, 0, min_lay);
                 if (e0 && beside_drafter && e0->cpu_experts) {
                   min_exp = plain_experts.value_or(cur);
-                } else if (e0 && host_ok(*e0, 0, min_lay)) {
+                } else if (e0 && offloads(*e0, 0, min_lay) && host_ok(*e0, 0, min_lay)) {
                   min_exp = 0;
                 } else {
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
                     if (auto em = est_for(plan::kLeastCtx, mid, min_lay);
-                        em && host_ok(*em, mid, min_lay) &&
+                        em && offloads(*em, mid, min_lay) && host_ok(*em, mid, min_lay) &&
                         !(beside_drafter && em->cpu_experts && mid != plain_experts.value_or(cur))) {
                       best = mid;
                       hi = mid - 1;
@@ -3172,6 +3186,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                          ? fit_rows(*e_min_full, free_vram)
                                          : std::min(kElasticMinPrefill, max_auto_prefill_rows());
                 const uint64_t cached_slack = extra_measured ? 0 : session_extra;
+                // Host memory stops fit_ctx where the GPU would hold it with the split host memory cannot take: the
+                // device weights with no resident expert (dense layer) past those host memory keeps there, along the
+                // backend's one-step slope at the split (it prices a split past what it may pin as the whole weights:
+                // offloads).  Where even that leaves the context too little, the GPU stops it, and host memory only
+                // the longest context.
+                auto host_stops_ctx = [&]() {
+                  auto step = [&](bool experts) -> uint64_t {
+                    const int n = experts ? e_min_full->experts_per_layer : e_min_full->dense_layers;
+                    const int at = experts ? min_exp : min_lay;
+                    const int lo = at < n ? at : at - 1;
+                    if (lo < 0) return 0;
+                    const auto a = experts ? est_for(fit_ctx, lo, min_lay) : est_for(fit_ctx, min_exp, lo);
+                    const auto b = experts ? est_for(fit_ctx, lo + 1, min_lay) : est_for(fit_ctx, min_exp, lo + 1);
+                    return a && b && b->weights_bytes > a->weights_bytes ? b->weights_bytes - a->weights_bytes : 0;
+                  };
+                  uint64_t freed = 0;
+                  if (fit_experts && min_exp > 0) freed += uint64_t(min_exp) * step(true);
+                  if (fit_layers && min_lay > 0) freed += uint64_t(min_lay) * step(false);
+                  const uint64_t w0 = e_min_full->weights_bytes > freed ? e_min_full->weights_bytes - freed : 0;
+                  const uint64_t rt = runtime_at(*e_min_full, fit_rows(*e_min_full, free_vram));
+                  return rt <= room && w0 <= room - rt;
+                };
                 auto format_fast_fail = [&](bool host_reason) {
                   const uint64_t sess_need = uint64_t(session_at(*e_min_full, min_rows)) + session_extra;
                   const uint64_t prefill_min =
@@ -3186,6 +3222,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     msg = "Not enough host memory for " + std::to_string(fit_ctx) +
                           "-token context (offloaded weights need " + gb(off_need) + ", " + gb(hroom) +
                           " available).";
+                  } else if (host_capped && host_stops_ctx()) {
+                    // Host memory, not the GPU, stops the split: it takes no more of the weights than this, and what
+                    // stays on the GPU leaves the session too little.
+                    const auto hb = classify_for(*e_min_full, min_exp, min_lay);
+                    msg = "Not enough host memory for " + std::to_string(fit_ctx) + "-token context: it takes " +
+                          gb(hb.pool_pinned + hb.non_pool) + " of the weights at most (" +
+                          gb(hrooms.limiting(hb.pool_pinned, hb.non_pool)) + " available), which leaves " +
+                          gb(e_min_full->weights_bytes) + " of them on the GPU and " + gb(after_weights) +
+                          " of its memory for the context, which needs " + gb(sess_need) + ".";
                   } else {
                     msg = "Not enough VRAM for " + std::to_string(fit_ctx) + "-token context (needs " + gb(sess_need) +
                           ", " + gb(after_weights) + " free after weights).";

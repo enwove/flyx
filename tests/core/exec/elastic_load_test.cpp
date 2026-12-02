@@ -221,6 +221,10 @@ int g_swa_window = 0;
 int g_open_desc_swa_window = 0;
 // When true with g_mapped_experts or g_layer_caps, offloaded weights are pinned-only (mapped or cudaHostAlloc).
 bool g_pinned_only_offload = false;
+// With g_expert_caps alone: the most expert bytes the backend maps into host memory (0: no bound).  A split that
+// would map more keeps every expert on the device, as CUDA does where the cold experts' host pages exceed what the
+// driver may pin and no CPU path takes them (offload_plan.cpp), and its estimate reports the whole weights.
+uint64_t g_expert_pin_budget = 0;
 
 int desc_max_swa_window(const flyx_model_desc* desc) {
   int w = 0;
@@ -340,7 +344,9 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->cpu_experts = g_cpu_experts && kept_e < g_model_experts;
   } else if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
-    const int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
+    int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
+    if (g_expert_caps && g_expert_pin_budget && uint64_t(g_model_experts - kept) * g_expert_bytes > g_expert_pin_budget)
+      kept = g_model_experts;
     out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
     const uint64_t total_exp = uint64_t(g_model_experts) * g_expert_bytes;
@@ -954,6 +960,7 @@ void reset_hooks() {
   g_est_session = 0;
   g_host_staging_bytes = 0;
   g_gpu_only_kv = false;
+  g_expert_pin_budget = 0;
   g_window_kv_row_bytes = 0;
   g_swa_window = 0;
   g_open_desc_swa_window = 0;
@@ -3374,9 +3381,11 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
     const auto r_tgt = run_real_swa(model, "", false, 128ull << 20, 192ull << 20, 5128, 9224);
     check(std::get<0>(r_tgt) && std::get<1>(r_tgt) >= 1 && std::get<2>(r_tgt),
           "real target desc.states[i].window=8 probes 5128/9224 and loads cleanly: " + std::get<3>(r_tgt));
+    // The tight host memory (6400 MiB) keeps 4 experts on the GPU, where none would leave the context room: the
+    // refusals name host memory.
     const auto r_tgt_gpu = run_real_swa(model, "", true, 0, 180ull << 20, 5128, 9224);
     check(!std::get<0>(r_tgt_gpu) && std::get<1>(r_tgt_gpu) == 0 && std::get<2>(r_tgt_gpu) &&
-              std::get<3>(r_tgt_gpu).find("Not enough VRAM") != std::string::npos,
+              std::get<3>(r_tgt_gpu).find("Not enough host memory") != std::string::npos,
           "real target desc.states[i].window=8 with true gpu_only_kv fast-fails before open(): " +
               std::get<3>(r_tgt_gpu));
     // 2) Multi-window (target window=8 + draft DSpark window=8192) at fit_ctx=4096: must pick max=8192 (including
@@ -3389,7 +3398,7 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
                 std::get<3>(r_multi));
       const auto r_multi_gpu = run_real_swa(model, dspark_8k, true, 0, 750ull << 20, 13312, 17408);
       check(!std::get<0>(r_multi_gpu) && std::get<1>(r_multi_gpu) == 0 && std::get<2>(r_multi_gpu) &&
-                std::get<3>(r_multi_gpu).find("Not enough VRAM") != std::string::npos,
+                std::get<3>(r_multi_gpu).find("Not enough host memory") != std::string::npos,
             "multi-window (target 8 + draft 8192) with true gpu_only_kv still fast-fails before open(): " +
                 std::get<3>(r_multi_gpu));
     }
@@ -3893,6 +3902,43 @@ void test_qsa_fit(const std::string& model, flyx_backend_api& delegated) {
           "pre-open fast-fail blocked by host RAM reports host memory instead of VRAM (opens " +
               std::to_string(g_open_calls) + "): " + err);
   }
+  // Host memory takes fewer experts than the GPU must give up, and the backend keeps every expert on the GPU for a split
+  // whose host pages it cannot pin (Flash-Next UD-IQ1_S, 37 GB, on 16 GB with 20 GiB of RAM free): the refusal names
+  // host memory, and the longest context the split host memory allows fits, where one does.  Where even no resident
+  // expert would leave the context too little, the GPU stops it, and the refusal names the GPU.
+  for (const int gpu_mib : {224, 328, 176}) {
+    const bool some_ctx = gpu_mib == 328, gpu_stops = gpu_mib == 176;
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = g_pinned_only_offload = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;       // 8 experts = 256 MiB, whole = 384 MiB
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;  // 4096 tokens = 68 MiB, 2048 = 36 MiB
+    g_expert_pin_budget = 112ull << 20;  // 3 experts mapped at most (4 would be 128 MiB)
+    // Host room for 3.5 experts: the least split keeps 5 (288 MiB with the rest).  The GPU: 288 MiB and 40 MiB
+    // (2048 tokens fit), or 288 MiB less 64 (not even 1024 tokens).  With no expert resident (128 MiB), 4096 tokens
+    // fit in 224 MiB, not in 176.
+    g_free_vram = (uint64_t(gpu_mib) << 20) + reserve;
+    const auto ram = os::system_memory();
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = false;
+    eo.max_ctx = 4096;
+    eo.ram_reserve = ram.available > (112ull << 20) ? ram.available - (112ull << 20) : ram.available;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const bool names_ctx = err.find("Max supported context: 2048 tokens") != std::string::npos;
+    const bool names_host = err.find("Not enough host memory") != std::string::npos;
+    const bool names_gpu = err.find("Not enough VRAM") != std::string::npos;
+    check(!loaded && g_open_calls == 0 && names_host == !gpu_stops && names_gpu == gpu_stops &&
+              names_ctx == some_ctx &&
+              (some_ctx || err.find("Even a 1024-token context does not fit") != std::string::npos),
+          std::string("host memory short of the split the GPU needs reports ") + (gpu_stops ? "the GPU " : "host memory ") +
+              (some_ctx ? "and the longest context" : "and no context") + " (" + std::to_string(gpu_mib) +
+              " MiB free, opens " + std::to_string(g_open_calls) + "): " + err);
+  }
 }
 
 #if defined(_MSC_VER)
@@ -4374,11 +4420,13 @@ void test_host_keep_engine_path(const std::string& model) {
           "SWA + host-tierable model produces identical tokens at 4K and 32K");
 
     // 6b. True GPU-only K/V model with SWA layers STILL detects gpu_only_kv and fast-fails before open() at 4K & 32K.
+    // The tight host memory keeps 4 experts on the GPU, where no resident expert would leave the context room: the
+    // refusal names host memory.
     for (const int ctx : {4096, 32768}) {
       Engine e;
       std::string err;
       const bool loaded = e.load(model, setup_swa(ctx, /*gpu_only=*/true, 0, 750ull << 20), &err);
-      check(!loaded && g_open_calls == 0 && err.find("Not enough VRAM") != std::string::npos,
+      check(!loaded && g_open_calls == 0 && err.find("Not enough host memory") != std::string::npos,
             "true GPU-only K/V SWA model still fast-fails before open() at ctx=" + std::to_string(ctx) +
                 " (opens=" + std::to_string(g_open_calls) + "): " + err);
     }
