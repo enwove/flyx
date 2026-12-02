@@ -272,7 +272,8 @@ struct BackendOptions {
   int expert_hybrid_mode = 0;
   // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
   // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
-  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path).  Under auto,
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path); the option's
+  // exact is 1 or 2 once parsed (parse_options: the GPU's bits under the rounds the options name).  Under auto,
   // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
   // between loads (auto, 0 or a folder).
   int expert_path = 0;
@@ -907,6 +908,11 @@ struct flyx_bmodel : ModelAllocations {
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
+  // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
+  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
+  // a success for the process).
+  bool host_copy_tried = false;
+  double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -1075,7 +1081,10 @@ constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
 // prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
 // 5070 Ti, PCIe 4.0 x16 and 5.0 x8; report: layer-major/report.md): a sub-pass costs ~50 ms of launches beside a pass
 // and a cold read 170-340 ms, so 2 to 4 a pass were within a few percent of each other on both links, 3 the best on
-// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.
+// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.  One GPU measured,
+// so auto stays opt-in (prefill_layer_major=0 by default) and a fixed prefill_layer_major=N names the sub-pass rows on
+// another; a GPU that measures otherwise needs a rule from the sub-pass's launch cost and the link's cold reads, not a
+// second constant.
 constexpr int kLayerMajorAutoSubs = 3;
 
 

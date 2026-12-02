@@ -85,6 +85,7 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   HybridPool* pool = o ? o->hybrid() : nullptr;
   try {
     if (plan) {
+      if (plan->hybrid_mode < -1) return fail("plan_apply: hybrid_mode must be -1 (keep), 0, 1, or 2");
       if (plan->hybrid_mode > 0) {
         if (plan->hybrid_mode != 1 && plan->hybrid_mode != 2)
           return fail("plan_apply: hybrid_mode must be 0, 1, or 2");

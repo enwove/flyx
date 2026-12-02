@@ -2140,6 +2140,36 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
           "mapped experts give the fully resident tokens and every round row's logits, bit for bit (" + place + ")");
   }
   check(std::filesystem::exists(profile), "the mapped split wrote its decode profile");
+  {  // ABI 72: estimate_cold_routes, before any open, gives the routes off the device the CPU path's placement leaves
+     // at each resident count, from the decode profile the mapped loads above wrote at this split: what the open
+     // model reports (expert_cold_routes) for a decoded token and for a 256-row pass.
+    auto e = load_engine(path.string(), "cuda",
+                         {.speculative = false, .backend_opts = "head_cert=0,blocks=packed,expert_profile=0"});
+    const auto* api = e->api();
+    const std::string cpu = "head_cert=0,blocks=packed,expert_direct=0" + cached + split;
+    flyx_open_options oo{};
+    oo.options = cpu.c_str();
+    const int rows[2] = {1, 256};
+    double est[2][9] = {}, open[2][9] = {};
+    int ne[2] = {}, no[2] = {};
+    for (int r = 0; r < 2; ++r)  // before the open: no model of it holds host memory yet
+      ne[r] = api->estimate_cold_routes ? api->estimate_cold_routes(&e->model().desc(), &oo, rows[r], est[r], 9) : 0;
+    flyx_bmodel* m = nullptr;
+    if (api->open(&e->model().desc(), &oo, &m) == 0 && m) {
+      for (int r = 0; r < 2; ++r) no[r] = api->expert_cold_routes ? api->expert_cold_routes(m, rows[r], open[r], 9) : 0;
+      api->close(m);
+    }
+    for (int r = 0; r < 2; ++r) {
+      bool same = ne[r] == 9 && no[r] == ne[r] && est[r][0] > 0 && est[r][8] == 0;
+      std::string text;
+      for (int k = 0; k < ne[r]; ++k) {
+        same = same && std::abs(est[r][k] - open[r][k]) <= 1e-9 * std::max(1.0, open[r][k]);
+        text += " " + std::to_string(est[r][k]) + "/" + std::to_string(open[r][k]);
+      }
+      check(same, "estimate_cold_routes at " + std::to_string(rows[r]) + " rows: the open CPU path's routes (" +
+                      std::to_string(ne[r]) + " and " + std::to_string(no[r]) + " entries:" + text + ")");
+    }
+  }
   std::filesystem::remove_all(profile, ec);
 }
 

@@ -11,7 +11,10 @@
 // mma.m16n8k32 s8, 35 KiB of shared memory a block, two blocks an SM.
 #include <cuda.h>
 
+#include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -299,10 +302,22 @@ bool map_codes(TmaMap* m, const void* base, int K, int rows) {
 }  // namespace
 
 bool gemm_q8_0_tma_supported() {
-  static const bool ok = [] {
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+  // Per device: on a mixed host (a 12.0 card beside a 12.1 one) each answers for itself, and the shared-memory
+  // attribute the probe sets applies to the current device only.  0 not probed yet, 1 no, 2 yes.
+  constexpr int kDevices = 64;
+  static std::atomic<int8_t> known[kDevices] = {};
+  static std::mutex mu;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kDevices) {
+    cudaGetLastError();
+    return false;
+  }
+  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
+  std::lock_guard<std::mutex> lock(mu);
+  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
+  const bool ok = [dev] {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
       cudaGetLastError();
       return false;
@@ -323,6 +338,7 @@ bool gemm_q8_0_tma_supported() {
         },
         [] { cudaGetLastError(); });
   }();
+  known[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
 }
 

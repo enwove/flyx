@@ -293,12 +293,25 @@ class Engine {
   // once through the C API), and a count of their beginnings and ends: a round's cost is learned only where its
   // generation was the only one from its launch to its read.
   void generation_began() const {
+    std::lock_guard lock(generations_mu_);
     generations_.fetch_add(1);
     generation_epoch_.fetch_add(1);
   }
   void generation_ended() const {
+    std::lock_guard lock(generations_mu_);
     generations_.fetch_sub(1);
     generation_epoch_.fetch_add(1);
+  }
+  // Runs f where the caller's generation is the engine's only one, and no other begins until f returns (one that
+  // begins on another thread waits for it): FLYX_PLAN=live's plan between requests (Generation::shadow_begin), which
+  // the C API's threads would otherwise apply under another generation's rounds.  False, f not run, where another
+  // generation is under way.
+  template <class F>
+  bool while_sole_generation(F&& f) const {
+    std::lock_guard lock(generations_mu_);
+    if (generations_.load() != 1) return false;
+    f();
+    return true;
   }
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
@@ -676,6 +689,7 @@ class Engine {
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
   bool costs_chosen_ = false;                       // ... learned (build_and_calibrate_plans)
+  mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;

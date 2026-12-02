@@ -39,8 +39,9 @@ void Generation::shadow_begin(int reused) {
   if (!sh || req_.prefill_only) return;
   shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0);
   shadowed_ = shadow_.ok;
-  // A live plan only while this request has the model to itself (no other generation's rounds in flight).
-  if (e_->generations() == 1) sh->apply_live(api_, e_->bmodel(), &shadow_);
+  // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
+  // begins on another thread while the plan is applied).
+  e_->while_sole_generation([&] { sh->apply_live(api_, e_->bmodel(), &shadow_); });
   shadow_epoch_ = e_->generation_epoch();
 }
 

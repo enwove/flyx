@@ -442,9 +442,11 @@ void check_idle(flyx_seq* s, bool recover = false) {
     s->pending.clear();
     s->read_no = s->seq_no;
     s->unread_dropped = true;
-    if (s->hybrid_timing)
-      for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   }
+  // A round that failed after marking its hybrid timing slot but before it was queued in pending leaves the slot
+  // marked with pending empty: recovery clears every slot either way.
+  if (recover && s->hybrid_timing)
+    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
   if (recover && s->m->offload) s->m->offload->reset_cold_driver(s);
@@ -669,7 +671,14 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
   if (!m || !bytes_per_ms) return fail("host_copy_rate: a null model or result");
-  *bytes_per_ms = host_copy_bytes_per_ms();
+  {
+    std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+    if (!m->host_copy_tried) {
+      m->host_copy_bytes = host_copy_bytes_per_ms();
+      m->host_copy_tried = true;
+    }
+    *bytes_per_ms = m->host_copy_bytes;
+  }
   return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured (no device room)");
 }
 

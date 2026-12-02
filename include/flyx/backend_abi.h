@@ -1642,7 +1642,8 @@ typedef struct flyx_backend_api {
   /* ABI 71: optional.  The host link's rate as measured: bytes a millisecond of a copy from pinned host memory to the
    * device (the copies a prompt pass's cold experts and a residency change's pages take), measured once a process the
    * first time it is asked (some tens of milliseconds) and kept.  0 with *out set; non-zero where it could not be
-   * measured.  NULL: not reported. */
+   * measured (a load tries once: its later calls give the same answer, a later load tries again).  NULL: not
+   * reported. */
   int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
   /* ABI 72: optional.  estimate_load's companion, before any open: where these options leave cold experts to the CPU
    * path, the experts off the device that `rows` rows route to at each resident count n = 0 .. n_out - 1, as the load's

@@ -360,7 +360,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
     if (g_auto_cpu_path) {
       const std::string_view o = opts->options ? opts->options : "";
-      out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos;
+      out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
+                         o.find("expert_path=exact") == o.npos;
     }
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
@@ -418,7 +419,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_seen_dw.push_back(dw);
   g_opaque_options = opts->options;
   g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
-                      g_opaque_options.find("expert_path=hybrid") == std::string::npos;
+                      g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
+                      g_opaque_options.find("expert_path=exact") == std::string::npos;
   g_vision_device = opts->vision_device;
   g_vision_quant = opts->vision_quant;
   if (g_non_vram_error) {
@@ -5897,13 +5899,13 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
 
   // A backend whose expert_path=auto takes the CPU path (x8's rates) beside a named drafter (MTP, or DSpark beside
   // tiny Qwen3), at several contexts: where plain decoding's split does not fit beside the drafter, which fails the
-  // load on that path (above), the load takes the hybrid under the q8 rounds instead (the GPU's bits), keeps the
-  // drafter and gives the tokens plain decoding gives with those options.  Scenario 0: the estimate finds no room for
+  // load on that path (above), the load takes expert_path=exact instead (the GPU's bits: the backend's hybrid under
+  // the q8 rounds, or its mapped path under the tensor cores'), keeps the drafter and gives the tokens plain decoding
+  // gives with those options.  Scenario 0: the estimate finds no room for
   // plain decoding's split beside the drafter (as scenario 0 above), and no upload takes the CPU path; 1: the estimate
   // lets plain decoding's seven through beside a 30 MiB drafter, the device then takes six for plain decoding and five
   // beside the drafter; 2: as 0 with expert_path=cpu named, which still fails, naming the splits; 3: as 0 with the
-  // tensor cores' rounds named (moe_nvfp4_rounds=mma), under which the hybrid hands nothing to the CPU: the mapped
-  // path.
+  // tensor cores' rounds named (moe_nvfp4_rounds=mma), under which the backend takes the mapped path for exact.
   {
     const auto assets = std::filesystem::path(model).parent_path();
     for (const char* drafter : {"mtp", "dspark"})
@@ -5946,7 +5948,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                   where + "a named expert_path=cpu keeps the CPU path and fails, naming the splits: " + err);
             continue;
           }
-          const std::string taken = scenario == 3 ? "expert_path=mapped" : "expert_path=hybrid,moe_nvfp4_rounds=q8";
+          // The engine names the path (expert_path=exact), the backend the kernels under it (loader_test).
+          const std::string taken = "expert_path=exact";
           const bool adjusted = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
                                             [](const LoadAdjustment& a) { return a.kind == "expert_path"; });
           check(loaded && std::string(e.drafter()) == drafter && adjusted &&

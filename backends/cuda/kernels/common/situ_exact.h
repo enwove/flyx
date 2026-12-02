@@ -11,17 +11,15 @@
 // units in the last place, as tanhf's and __expf's.
 //
 // On a GPU every operation is an explicit __f*_rn intrinsic, which nvcc never fuses; a CPU translation unit using it
-// must not contract a multiply and an add either (-ffp-contract=off where GCC or Clang build it: cold_q8.cpp), and must
-// not flush subnormals.
+// must not contract a multiply and an add either, and must not flush subnormals.  The build gives every such unit
+// -ffp-contract=off where GCC or Clang compile it (cold_q8.cpp and cpu_gate_up.cpp, in backends/cuda, tests and bench);
+// MSVC does not contract under /fp:precise.  No pragma here: GCC ignores #pragma STDC FP_CONTRACT (a warning under
+// -Wall), and under Clang it would stay in force for the rest of the including file.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-
-#if (defined(__clang__) || defined(__GNUC__)) && !defined(__CUDACC__)
-#pragma STDC FP_CONTRACT OFF
-#endif
 
 #ifdef __CUDACC__
 #define FLYX_SITU_FN __host__ __device__ __forceinline__
