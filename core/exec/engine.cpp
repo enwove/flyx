@@ -824,7 +824,8 @@ bool Engine::calibrate_round_timings(std::string* err) {
     for (size_t i = 0; i < plans_.widths.size(); ++i)
       restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
     // When offloading weights with a drafter or prompt lookup under elastic loading, time kOffloadTimingReps (5)
-    // independent repetitions and keep the median + sample SE so offload policy uses a Student-t hysteresis margin.
+    // independent repetitions and keep the sample mean + sample-mean SE so offload policy uses a matching Student-t
+    // guard.
     const bool offload_multi = offloading_weights_ && (model_->drafters() > 0 || !plans_.given.empty()) &&
                                opt_.elastic_load && opt_.width < 0 && opt_.cycle.empty();
     const int reps = offload_multi ? std::max(restarting ? 2 : 1, spec::kOffloadTimingReps) : (restarting ? 2 : 1);
@@ -857,41 +858,15 @@ bool Engine::calibrate_round_timings(std::string* err) {
       context.reserve(static_cast<size_t>(longer) + prompt.size());
       while (static_cast<int>(context.size()) < longer) context.insert(context.end(), prompt.begin(), prompt.end());
       context.erase(context.begin(), context.end() - longer);
-      const std::string what = "round at " + std::to_string(longer) + " tokens";
-      std::vector<bool> timed_again;  // the last time_at's rounds that were timed
-      auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
-        std::vector<double> ms;
-        spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose, SIZE_MAX,
-                          scratch_keep_);
-        return ms;
-      };
-      std::vector<double> at = time_at(context, what);
-      // Timings another program's work disturbed would steer the choice for the engine's life (a busy CPU delays a
-      // round's launch or its wait now and then, by a round's time or more: plain decoding once timed 14.6 ms at 1024
-      // tokens against 4.4 at 64): timed again, twice at most, the faster of each timing kept, until they are what a
-      // device takes (spec::costs_plausible); else said, the output the same either way.
       size_t plain = plans_.widths.size();
       for (size_t i = 0; i < plans_.widths.size(); ++i)
         if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
-      bool plausible = plain == plans_.widths.size() || spec::costs_plausible(round_ms_, at, plain);
-      for (int again = 0; again < 2 && !plausible; ++again) {
-        // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
-        const std::vector<double> near = time_at(prompt, "round (again)");
-        const std::vector<bool> near_timed = timed_again;
-        const std::vector<double> far = time_at(context, what + " (again)");
-        for (size_t i = 0; i < at.size(); ++i) {
-          if (near_timed[i]) round_ms_[i] = round_timed_[i] ? std::min(round_ms_[i], near[i]) : near[i];
-          round_timed_[i] = round_timed_[i] || near_timed[i];
-          if (timed_again[i]) at[i] = std::min(at[i], far[i]);
-        }
-        plausible = spec::costs_plausible(round_ms_, at, plain);
-      }
+      const bool plausible = spec::time_rounds_at_long_context(
+          api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, labels, prompt, context, plain, reps, opt_.verbose,
+          scratch_keep_, &round_ms_, offload_multi ? &round_ms_se_ : nullptr, &round_timed_, &round_ms_per_token_);
       if (!plausible)
         log::warn("flyx: the rounds' costs timed at load disagree with each other (another program busy on this "
                   "machine?): rounds may be chosen where they do not pay; the output is the same");
-      for (size_t i = 0; i < at.size(); ++i)
-        round_ms_per_token_[i] = std::max(0.0, (at[i] - round_ms_[i]) / (longer - round_ms_at_));
       round_ms_again_at_ = longer;
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,

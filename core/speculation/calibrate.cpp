@@ -212,8 +212,8 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
         }
       }
       // One round untimed (its graph captured, its kernels' modules loaded), then `timed` timed rounds per repetition.
-      // When grp.se is requested, keep the median across repetitions (resistant to scheduling outliers) and compute
-      // the sample standard error; otherwise keep the fastest repetition as before.
+      // When grp.se is requested, keep the sample mean across repetitions paired with its sample-mean SE so the
+      // Student-t guard uses matching estimators; otherwise keep the fastest repetition as before.
       const int warm = 1, timed = std::max(1, grp.timed_rounds);
       const int reps = std::max(1, grp.repeats);
       const bool use_given_drafts = grp.draft_tokens && !grp.draft_tokens->empty() && grp.widths &&
@@ -267,14 +267,12 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       }
       if (ok) {
         if (grp.se && !rep_samples.empty()) {
-          std::vector<double> sorted = rep_samples;
-          std::sort(sorted.begin(), sorted.end());
-          const size_t n = sorted.size();
-          ms[i] = (n & 1u) ? sorted[n / 2] : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+          const size_t n = rep_samples.size();
+          double mean = 0.0;
+          for (double v : rep_samples) mean += v;
+          mean /= double(n);
+          ms[i] = mean;
           if (n >= 2) {
-            double mean = 0.0;
-            for (double v : rep_samples) mean += v;
-            mean /= double(n);
             double ss = 0.0;
             for (double v : rep_samples) {
               const double d = v - mean;
@@ -314,6 +312,56 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
         at_long[plain] > at_long[i] * (1 + tolerance))
       return false;
   return true;
+}
+
+bool time_rounds_at_long_context(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+                                 const std::vector<flyx_plan*>& rounds, const std::vector<std::string>& labels,
+                                 const std::vector<int32_t>& prompt, const std::vector<int32_t>& context, size_t plain,
+                                 int reps, int verbose, uint64_t keep_free, std::vector<double>* round_ms,
+                                 std::vector<double>* round_ms_se, std::vector<bool>* round_timed,
+                                 std::vector<double>* round_ms_per_token) {
+  const int longer = static_cast<int>(context.size());
+  const int at_short = static_cast<int>(prompt.size());
+  const std::string what = "round at " + std::to_string(longer) + " tokens";
+  const bool with_se = round_ms_se != nullptr;
+  const int eff_reps = with_se ? std::max(2, reps) : 2;
+  std::vector<bool> timed_again;
+  auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label, std::vector<double>* se_out) {
+    std::vector<double> ms;
+    time_rounds(api, bm, prefill, chunk, tokens,
+                {{&rounds, &labels, label.c_str(), &ms, eff_reps, &timed_again, se_out}}, verbose, SIZE_MAX, keep_free);
+    return ms;
+  };
+  std::vector<double> far_se;
+  std::vector<double> at = time_at(context, what, with_se ? &far_se : nullptr);
+  bool plausible = plain >= round_ms->size() || costs_plausible(*round_ms, at, plain);
+  for (int again = 0; again < 2 && !plausible; ++again) {
+    // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
+    // When SE tracking is active, update cost and SE together from the same timing group so they never mix.
+    std::vector<double> near_se;
+    const std::vector<double> near = time_at(prompt, "round (again)", with_se ? &near_se : nullptr);
+    const std::vector<bool> near_timed = timed_again;
+    std::vector<double> retry_far_se;
+    const std::vector<double> far = time_at(context, what + " (again)", with_se ? &retry_far_se : nullptr);
+    for (size_t i = 0; i < at.size(); ++i) {
+      if (near_timed[i]) {
+        const bool take_near = !(*round_timed)[i] || near[i] < (*round_ms)[i];
+        if (take_near) {
+          (*round_ms)[i] = near[i];
+          if (with_se && i < round_ms_se->size() && i < near_se.size()) (*round_ms_se)[i] = near_se[i];
+        }
+      }
+      (*round_timed)[i] = (*round_timed)[i] || near_timed[i];
+      if (timed_again[i]) at[i] = std::min(at[i], far[i]);
+    }
+    plausible = costs_plausible(*round_ms, at, plain);
+  }
+  if (round_ms_per_token && longer > at_short) {
+    round_ms_per_token->resize(at.size(), 0.0);
+    for (size_t i = 0; i < at.size(); ++i)
+      (*round_ms_per_token)[i] = std::max(0.0, (at[i] - (*round_ms)[i]) / double(longer - at_short));
+  }
+  return plausible;
 }
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,

@@ -23,8 +23,9 @@ struct TimedGroup {
   // Where given: which rounds were timed (a round whose timing failed, or that the group's failure skipped, keeps
   // out's 1.0, a stand-in no device measured).
   std::vector<bool>* timed = nullptr;
-  // Where given: sample standard error (ms) across repetitions.  When non-null, `out` receives the median across
-  // repetitions instead of the minimum, avoiding downward selection bias on noisy measurements.
+  // Where given: sample standard error of the mean (ms) across repetitions.  When non-null, `out` receives the
+  // arithmetic sample mean across repetitions instead of the minimum, matching the sample-mean SE used by the
+  // one-sided 95% Student-t guard (offload_t_crit).
   std::vector<double>* se = nullptr;
   // Timed rounds per repetition (default 3).
   int timed_rounds = 3;
@@ -64,6 +65,18 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
 // every key), each within `tolerance` of the other round's cost for the timings' own spread.
 bool costs_plausible(const std::vector<double>& at_short, const std::vector<double>& at_long, size_t plain,
                      double tolerance = 0.02);
+
+// Restarting-drafter follow-up timing at `context` (longer than `prompt`): retries both contexts up to twice when
+// costs_plausible() rejects the initial pair.  When `round_ms_se` is non-null, retries run `reps` repetitions with
+// sample-mean + SE estimation and update `round_ms[i]` and `round_ms_se[i]` together whenever a retry replaces a
+// round's cost so cost and uncertainty always come from the same timing group.  Returns whether the final pair passed
+// costs_plausible().
+bool time_rounds_at_long_context(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
+                                 const std::vector<flyx_plan*>& rounds, const std::vector<std::string>& labels,
+                                 const std::vector<int32_t>& prompt, const std::vector<int32_t>& context, size_t plain,
+                                 int reps, int verbose, uint64_t keep_free, std::vector<double>* round_ms,
+                                 std::vector<double>* round_ms_se, std::vector<bool>* round_timed,
+                                 std::vector<double>* round_ms_per_token);
 
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would
