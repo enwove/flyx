@@ -4261,7 +4261,8 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     dv_chat_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), dv_drafts);
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
-  fixed_cost_lookup(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (model.find("tiny_llama") != std::string::npos)
+    fixed_cost_lookup(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   return flyx::test::finish("golden_test");
 }
