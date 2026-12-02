@@ -602,7 +602,8 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem, bool pre
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 8 : 0));
 }
 // v, opaque to the optimizer: a shared memory address indexed with it shares no intermediate with one indexed with v.
-// The MoE kernels' staging loops and k_flash_prefill_pipe's index their rows' destinations with it: CUDA 13.4's NVVM
+// k_moe_blocks_q8_mma's staging loops, the MXFP4 pass and round kernels' (bf16, MXFP8 and 8-bit inputs),
+// k_moe_route_pass128's and k_flash_prefill_pipe's index their rows' destinations with it: CUDA 13.4's NVVM
 // (its straight-line strength reduction) based &S.rows[r] (a stride of 544) on &sm.rids[r] (the same r, a stride of
 // 4) ahead of computing &sm.rids[r], so k_moe_mxfp4_mxfp8_mma's cp.async destinations read an undefined register
 // (stray shared writes).
