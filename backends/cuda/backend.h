@@ -1927,7 +1927,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                   uint64_t total_vram, flyx_load_estimate* out);
 // Pre-open estimate of a session's round CUDA graph room from graph_prices(cc) and model blocks/drafters/lookup plans.
 uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
-                             bool allows_batch, int lookup_plans = 0);
+                             bool allows_batch, int lookup_plans = 0, int round_fixed_width = 0,
+                             bool round_adaptive_off = false, size_t hybrid_mult_override = 0);
 // The estimate's memo of which float matrices keep a float32 copy (lin_f32), emptied when a model closes.
 void forget_f32_copies();
 // The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the

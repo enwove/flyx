@@ -1798,7 +1798,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.vision_quant = to_abi_vision_quant(vquant);
     oo.draft_weights = to_abi_draft_weights(cur_dw);
     oo.device_reserve = device_reserve(device_.mem_total);
-    oo.lookup_plans = planned_lookup_count(opt_.lookup, lookup_max_width_);
+    oo.lookup_plans = planned_lookup_count(opt_.lookup && opt_.speculative, lookup_max_width_);
+    oo.round_fixed_width = opt_.width == 0 ? -1 : (opt_.width > 0 ? opt_.width : 0);
+    oo.round_adaptive_off = opt_.adaptive ? 0 : 1;
     const resources::CoreLedger& cores = resources::CoreLedger::process();
     oo.cpu_cap = cores.cap();
     oo.cpu_brand = cores.brand().c_str();

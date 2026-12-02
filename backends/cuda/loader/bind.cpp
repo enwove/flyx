@@ -9,6 +9,7 @@
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/offload/offload_plan.h"
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -2871,8 +2872,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       cc = prop.major * 10 + prop.minor;
     else
       (void)cudaGetLastError();
-    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.mapped_expert_bytes > 0, allows_graphs,
-                                                opts ? opts->lookup_plans : 0);
+    out->graph_room_bytes = estimate_graph_room(*desc, bo, cc, offload.direct, allows_graphs,
+                                                opts ? opts->lookup_plans : 0, opts ? opts->round_fixed_width : 0,
+                                                opts && opts->round_adaptive_off != 0);
   }
   // ABI 72: the path these options take and, where auto chose it from the machine's rates (kept: no probe here), them.
   out->cold_path = !bo.expert_direct ? int32_t(ExpertPath::cpu) : bo.expert_hybrid ? int32_t(ExpertPath::hybrid)
@@ -2891,8 +2893,48 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   return -1;
 }
 
+namespace {
+
+// Match runtime/graphs.cpp graph_keep() hybrid round-graph multiplicity (1 + hybrid_timed + hybrid_down) from
+// pre-open descriptor and options before MappedExperts and HybridPool are constructed.
+size_t estimate_hybrid_graph_mult(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts) {
+  if (!mapped_experts || !bo.expert_direct || bo.expert_hybrid <= 0 || !desc.blocks || !desc.weights) return 1;
+  const int rounds = nvfp4_rounds_of(bo.kernels);
+  bool any_cpu = false;
+  bool any_down = false;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = b.moe;
+    if (f.separate_gate_up || f.hidden <= 0 || f.hidden % 256 != 0 || f.hidden > kCpuGateUpMaxK) continue;
+    if (f.gate_up < 0 || f.gate_up >= desc.n_weights || !desc.weights[f.gate_up].t) continue;
+    const int raw_dt = desc.weights[f.gate_up].t->dtype;
+    int dtype = raw_dt;
+    if (raw_dt == FLYX_DT_NVFP4) {
+      if (!desc.weights[f.gate_up].scale || rounds == kNvfp4RoundsMma) continue;
+      dtype = (rounds == kNvfp4RoundsQ8) ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+    }
+    if (!cpu_gate_up_type(dtype)) continue;
+    any_cpu = true;
+    if (bo.expert_hybrid >= 1 && bo.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype) && f.down >= 0 &&
+        f.down < desc.n_weights && desc.weights[f.down].t) {
+      const int raw_down = desc.weights[f.down].t->dtype;
+      const bool down_ok =
+          (raw_down == FLYX_DT_NVFP4 && desc.weights[f.down].scale && rounds == kNvfp4RoundsQ8) ||
+          raw_down == FLYX_DT_GGML_Q8_0;
+      if (down_ok && f.inter > 0 && f.inter % 32 == 0 && f.inter <= kCpuGateUpMaxK) any_down = true;
+    }
+  }
+  if (!any_cpu) return 1;
+  const bool hybrid_timed = bo.expert_hybrid_share == -3;
+  return 1 + size_t(hybrid_timed) + size_t(any_down);
+}
+
+}  // namespace
+
 uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& bo, int cc, bool mapped_experts,
-                             bool allows_batch, int lookup_plans) {
+                             bool allows_batch, int lookup_plans, int round_fixed_width, bool round_adaptive_off,
+                             size_t hybrid_mult_override) {
   if (!bo.graphs || bo.profile) return 0;
   const GraphPrices price = graph_prices(cc);
   auto graph_bytes = [&](size_t kernels, size_t forks) -> uint64_t {
@@ -2996,20 +3038,38 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
   const size_t gather_f = (mapped_experts && bo.expert_gather) ? moe_visits * 4 : 0;
   const uint64_t lookup_graph = graph_bytes(target_kernels + gather_k, target_forks + gather_f);
 
-  // Sum the round plans lowered by the engine: 1 plain plan plus drafter fixed/adaptive plans and any active lookup
-  // plans, plus 1 batch-graph share of the largest fixed non-tree plan (graph_keep).
-  uint64_t keep = plain_graph;
-  uint64_t largest_fixed = plain_graph;
+  // Sum the round plans lowered by core/plan/plans.cpp: plain (when auto, --width 0, or no drafter), drafter
+  // fixed/adaptive plans according to round_fixed_width / round_adaptive_off, and any active lookup plans; multiply
+  // round graphs by hybrid multiplicity (matching runtime/graphs.cpp graph_keep()), then add 1 batch-graph share.
+  uint64_t keep = 0;
+  uint64_t largest_fixed = 0;
   const bool has_drafter = has_mtp || has_dflash || has_dspark || has_eagle4 || has_dv;
-  const int n_lookup = lookup_plans < 0 ? 0 : (lookup_plans > 0 ? lookup_plans : (has_drafter ? 0 : 3));
+  const bool plain_only = round_fixed_width < 0;
+  const bool fixed_pos = round_fixed_width > 0;
+  const bool auto_widths = round_fixed_width == 0;
+  if (auto_widths || plain_only || !has_drafter) {
+    keep += plain_graph;
+    largest_fixed = std::max(largest_fixed, plain_graph);
+  }
+  const bool dv_pinned = fixed_pos && has_dv;
+  const int n_lookup =
+      dv_pinned ? 0 : (lookup_plans < 0 ? 0 : (lookup_plans > 0 ? lookup_plans : (has_drafter ? 0 : 3)));
   if (n_lookup > 0) {
     keep += uint64_t(n_lookup) * lookup_graph;
     largest_fixed = std::max(largest_fixed, lookup_graph);
   }
-  if (has_drafter) {
+  if (has_drafter && !plain_only) {
     auto add_sequential = [&](int draft_layers, int max_steps, int n_fixed, int adaptive_bodies) {
       const size_t step_k = size_t(draft_layers) * 18 + 20;
       const size_t step_f = size_t(draft_layers) * 4 + 4;
+      if (fixed_pos) {
+        const size_t steps = size_t(std::clamp(round_fixed_width, 1, std::max(1, max_steps)));
+        const uint64_t fixed_g =
+            graph_bytes(target_kernels + gather_k + steps * step_k, target_forks + gather_f + steps * step_f);
+        keep += fixed_g;
+        largest_fixed = std::max(largest_fixed, fixed_g);
+        return;
+      }
       const size_t avg_steps = size_t(std::max(1, (max_steps + 1) / 2));
       const uint64_t avg_fixed =
           graph_bytes(target_kernels + gather_k + avg_steps * step_k, target_forks + gather_f + avg_steps * step_f);
@@ -3017,7 +3077,7 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
                                              target_forks + gather_f + size_t(max_steps) * step_f);
       keep += uint64_t(n_fixed) * avg_fixed;
       largest_fixed = std::max(largest_fixed, max_fixed);
-      if (adaptive_bodies > 1) {
+      if (!round_adaptive_off && adaptive_bodies > 1) {
         // Adaptive conditional round graph: outer draft steps plus one conditional verify body per checkpoint.
         const uint64_t draft_outer = graph_bytes(size_t(max_steps) * step_k + size_t(adaptive_bodies) * 4,
                                                  size_t(max_steps) * step_f);
@@ -3036,17 +3096,20 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
       const size_t block_k = size_t(dflash_layers) * 16 + 24;
       const size_t block_f = size_t(dflash_layers) * 3 + 4;
       const uint64_t df_graph = graph_bytes(target_kernels + gather_k + block_k, target_forks + gather_f + block_f);
-      keep += 3 * df_graph;
+      keep += uint64_t(fixed_pos ? 1 : 3) * df_graph;
       largest_fixed = std::max(largest_fixed, df_graph);
     }
     if (has_dv) {
       const size_t dv_k = size_t(dv_layers) * 16 + 32;
       const uint64_t dv_graph =
           graph_bytes(target_kernels + gather_k + dv_k, target_forks + gather_f + size_t(dv_layers) * 2);
-      keep += 6 * dv_graph;
-      largest_fixed = std::max(largest_fixed, dv_graph);
+      keep += uint64_t(fixed_pos ? 1 : 6) * dv_graph;
+      if (!dv_pinned) largest_fixed = std::max(largest_fixed, dv_graph);
     }
   }
+  const size_t hybrid_mult =
+      hybrid_mult_override > 0 ? hybrid_mult_override : estimate_hybrid_graph_mult(desc, bo, mapped_experts);
+  keep *= uint64_t(std::max<size_t>(1, hybrid_mult));
   if (allows_batch) keep += largest_fixed;
   return keep + keep / kGraphPoolPart;
 }

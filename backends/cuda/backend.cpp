@@ -1315,9 +1315,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[3] = load_clock();
     const bool allows_graphs = !m->offload || m->offload->allows_graphs();
+    const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
+    const bool hybrid_timed =
+        m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
+    const size_t hybrid_mult = 1 + size_t(hybrid_timed) + size_t(hybrid_down);
     const uint64_t graph_room =
         allows_graphs ? estimate_graph_room(*desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(),
-                                            m->batch != nullptr, opts ? opts->lookup_plans : 0)
+                                            m->batch != nullptr, opts ? opts->lookup_plans : 0,
+                                            opts ? opts->round_fixed_width : 0, opts && opts->round_adaptive_off != 0,
+                                            hybrid_mult)
                       : 0;
     make_draft_weights(m.get(), opts, graph_room);
     t[4] = load_clock();

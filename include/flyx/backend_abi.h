@@ -1223,6 +1223,14 @@ typedef struct {
    * 0 = default (3 narrow lookup plans when no neural drafter is active), < 0 = lookup off (0 lookup plans),
    * > 0 = that many narrow lookup plans. */
   int32_t lookup_plans;
+  /* ABI 75: round-plan intent for pre-open graph_room_bytes (0 = default/auto):
+   * round_fixed_width: 0 = automatic widths (plain + drafter fixed + adaptive when enabled),
+   *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
+   *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
+   * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive). */
+  int32_t round_fixed_width;
+  uint8_t round_adaptive_off;
+  uint8_t open_flags_pad[3];
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).

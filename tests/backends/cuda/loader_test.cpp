@@ -1954,6 +1954,90 @@ void graph_room_estimate_and_keep() {
   require(est_on.session_bytes == est_off.session_bytes && est_on.min_runtime_bytes == est_off.min_runtime_bytes,
           "graph_room_bytes does not mutate session_bytes or min_runtime_bytes");
 
+  // M5: round_fixed_width, round_adaptive_off, zero-residency mapped experts, and hybrid multiplicity.
+  {
+    std::vector<flyx_block> mtp_blocks;
+    for (int i = 0; i < 4; ++i) {
+      flyx_block a{};
+      a.kind = FLYX_BLOCK_ATTN;
+      mtp_blocks.push_back(a);
+      flyx_block f{};
+      f.kind = FLYX_BLOCK_MOE;
+      f.moe.hidden = 256;
+      f.moe.inter = 256;
+      f.moe.n_experts = 4;
+      f.moe.top_k = 2;
+      f.moe.gate_up = 0;
+      f.moe.down = 1;
+      mtp_blocks.push_back(f);
+    }
+    flyx_block mtp{};
+    mtp.kind = FLYX_BLOCK_MTP;
+    mtp.mtp.attn = -1;
+    mtp.mtp.mlp = -1;
+    mtp_blocks.push_back(mtp);
+    flyx_tensor w_gu{}, w_dn{};
+    w_gu.dtype = FLYX_DT_GGML_Q8_0;
+    w_gu.ndim = 3;
+    w_gu.shape[0] = 4;
+    w_gu.shape[1] = 512;
+    w_gu.shape[2] = 256;
+    w_gu.nbytes = 4ull * 512 * 256 * 34 / 32;
+    w_dn.dtype = FLYX_DT_GGML_Q8_0;
+    w_dn.ndim = 3;
+    w_dn.shape[0] = 4;
+    w_dn.shape[1] = 256;
+    w_dn.shape[2] = 256;
+    w_dn.nbytes = 4ull * 256 * 256 * 34 / 32;
+    flyx_weight mtp_weights[2]{};
+    mtp_weights[0].t = &w_gu;
+    mtp_weights[1].t = &w_dn;
+    flyx_model_desc mtp_desc{};
+    mtp_desc.n_blocks = int32_t(mtp_blocks.size());
+    mtp_desc.blocks = mtp_blocks.data();
+    mtp_desc.n_states = 1;
+    mtp_desc.states = &kv;
+    mtp_desc.n_weights = 2;
+    mtp_desc.weights = mtp_weights;
+
+    const uint64_t mtp_auto = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false);
+    const uint64_t mtp_no_adapt = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, true);
+    const uint64_t mtp_w1 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 1, false);
+    const uint64_t mtp_w0 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, -1, false);
+    require(mtp_auto > mtp_no_adapt && mtp_no_adapt > mtp_w1 && mtp_w1 > mtp_w0 && mtp_w0 > 0,
+            "M5: MTP graph room reflects auto > no-adaptive > fixed --width 1 > plain --width 0");
+
+    // Hybrid multiplicity (1 + hybrid_timed + hybrid_down): plain mapped (1x) < timed-only (2x) < timed+down (3x).
+    BackendOptions bo_hyb = bo;
+    bo_hyb.expert_direct = true;
+    bo_hyb.expert_hybrid = 2;
+    bo_hyb.expert_hybrid_share = -3;
+    bo_hyb.kernels.moe_situ = kSituFast;
+    const uint64_t mapped_1x = estimate_graph_room(mtp_desc, bo, 120, true, false, -1, -1, false);
+    const uint64_t hyb_timed_2x = estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false);
+    bo_hyb.kernels.moe_situ = kSituExact;
+    const uint64_t hyb_both_3x = estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false);
+    require(hyb_timed_2x == 2 * mapped_1x && hyb_both_3x == 3 * mapped_1x,
+            "M5: hybrid multiplicity scales pre-open round graphs by (1 + hybrid_timed + hybrid_down)");
+
+    // Zero hot residency (gpu_experts_plus_one = 1 -> 0 hot experts) still maps experts via offload.direct.
+    flyx_open_options oo_all_gpu{}, oo_zero_hot{}, oo_one_hot{};
+    oo_all_gpu.max_ctx = oo_zero_hot.max_ctx = oo_one_hot.max_ctx = 512;
+    oo_all_gpu.options = oo_zero_hot.options = oo_one_hot.options = "graphs=1,expert_path=mapped";
+    oo_all_gpu.lookup_plans = oo_zero_hot.lookup_plans = oo_one_hot.lookup_plans = 3;
+    oo_all_gpu.round_fixed_width = oo_zero_hot.round_fixed_width = oo_one_hot.round_fixed_width = -1;
+    oo_all_gpu.gpu_experts_plus_one = 5;   // 4/4 resident -> not mapped
+    oo_zero_hot.gpu_experts_plus_one = 1;  // 0/4 resident -> mapped_expert_bytes == 0, offload.direct == true
+    oo_one_hot.gpu_experts_plus_one = 2;   // 1/4 resident -> mapped
+    flyx_load_estimate e_all{}, e_zero{}, e_one{};
+    require(api->estimate_load(&mtp_desc, &oo_all_gpu, 8ull << 30, 8ull << 30, &e_all) == 0 &&
+                api->estimate_load(&mtp_desc, &oo_zero_hot, 8ull << 30, 8ull << 30, &e_zero) == 0 &&
+                api->estimate_load(&mtp_desc, &oo_one_hot, 8ull << 30, 8ull << 30, &e_one) == 0,
+            "M5: estimate_load succeeds for 4/4, 0/4, and 1/4 mapped expert residency");
+    require(e_zero.graph_room_bytes == e_one.graph_room_bytes && e_zero.graph_room_bytes > e_all.graph_room_bytes,
+            "M5: 0 hot experts uses offload.direct mapping predicate and matches 1-hot mapped graph room");
+  }
+
   // graph_keep: adaptive and tree plans contribute to room, but never inflate the batch-graph share (most).
   BackendOptions bg;
   bg.graphs = true;
