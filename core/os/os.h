@@ -171,6 +171,18 @@ std::string executable_dir();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);
 double now_ms();
+// Test hook: overrides now_ms() so timing-sensitive unit tests do not depend on wall-clock scheduling jitter.
+// Returns the previous override; pass nullptr to restore the real monotonic clock.
+using NowMsFn = double (*)();
+NowMsFn set_now_ms_for_test(NowMsFn fn);
+
+struct ScopedNowMsForTest {
+  NowMsFn prev;
+  explicit ScopedNowMsForTest(NowMsFn fn) : prev(set_now_ms_for_test(fn)) {}
+  ~ScopedNowMsForTest() { set_now_ms_for_test(prev); }
+  ScopedNowMsForTest(const ScopedNowMsForTest&) = delete;
+  ScopedNowMsForTest& operator=(const ScopedNowMsForTest&) = delete;
+};
 double unix_seconds();  // wall clock
 
 // This process: CPU time used (user + system) and resident memory.
@@ -205,11 +217,14 @@ struct HostMemory {
   bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
   uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
   uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
-  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + kernel))
+  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + unreclaimable kernel))
+  uint64_t cgroup_pinnable_available = UINT64_MAX;  // v2: least per-level headroom for cuMemCreate(HOST) (reuses kernel_reclaimable)
   uint64_t cgroup_current = 0;                  // cgroup memory.current (of tightest-headroom level)
   uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
   uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
   uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
+  uint64_t cgroup_slab_reclaimable = 0;         // cgroup memory.stat: slab_reclaimable
+  uint64_t cgroup_kernel_reclaimable = 0;       // idle driver-pooled kernel pages reusable by cuMemCreate(HOST)
   uint64_t cgroup_file_mapped = 0;              // cgroup memory.stat: file_mapped
   uint64_t cgroup_active_file = 0;              // cgroup memory.stat: active_file
   uint64_t cgroup_inactive_file = 0;            // cgroup memory.stat: inactive_file
@@ -217,7 +232,11 @@ struct HostMemory {
 
   bool cgroup_limited() const { return cgroup_limit != UINT64_MAX; }
   uint64_t cgroup_held() const {
-    return cgroup_current - std::min(cgroup_current, cgroup_active_file + cgroup_inactive_file);
+    const uint64_t file =
+        cgroup_active_file > UINT64_MAX - cgroup_inactive_file ? UINT64_MAX : cgroup_active_file + cgroup_inactive_file;
+    const uint64_t reclaimable =
+        file > UINT64_MAX - cgroup_slab_reclaimable ? UINT64_MAX : file + cgroup_slab_reclaimable;
+    return cgroup_current - std::min(cgroup_current, reclaimable);
   }
 };
 HostMemory host_memory();

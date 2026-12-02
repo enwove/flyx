@@ -3,9 +3,10 @@
 
 #include <algorithm>
 #include <array>
-#include <optional>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <type_traits>
 
 #include "core/plan/budget.h"
 
@@ -15,6 +16,29 @@ namespace flyx::plan {
 class ResidencyFitter {
  public:
   using Caps = std::array<int, 2>;
+  // Pinned (`cuMemCreate(HOST)`) vs pageable (`malloc`) host room.  Normally pageable >= pinned, except inside a
+  // memory-limited cgroup v2 holding idle driver-pooled kernel pages (Linux >= 7.0 KReclaimable - SReclaimable),
+  // which `cuMemCreate(HOST)` reuses in place while cgroup-local anonymous/pageable reclaim cannot shrink them.
+  struct HostRoom {
+    uint64_t pinned = UINT64_MAX;
+    uint64_t pageable = UINT64_MAX;
+    bool fits(uint64_t offload_pinned, uint64_t offload_pageable) const {
+      return offload_pinned <= pinned && offload_pageable <= pinned - offload_pinned && offload_pageable <= pageable;
+    }
+    HostRoom minus(uint64_t bytes) const {
+      return {pinned == UINT64_MAX ? UINT64_MAX : pinned - std::min(pinned, bytes),
+              pageable == UINT64_MAX ? UINT64_MAX : pageable - std::min(pageable, bytes)};
+    }
+    HostRoom minus_mapped(uint64_t bytes) const {
+      const uint64_t p = pinned == UINT64_MAX ? UINT64_MAX : pinned - std::min(pinned, bytes);
+      return {p, std::min(pageable, p)};
+    }
+    uint64_t limiting(uint64_t offload_pinned, uint64_t offload_pageable) const {
+      if (offload_pinned <= pinned && offload_pageable <= pinned - offload_pinned && offload_pageable > pageable)
+        return pageable;
+      return pinned;
+    }
+  };
   // ram_reserve: EngineOptions::ram_reserve, bytes kept free in place of host_keep() (-1: measured host_keep()).
   // Unknown (UINT64_MAX) only where the machine reports no memory at all: none available is no room (a memory cgroup
   // at its limit reports 0, and offloading past it gets the process killed).
@@ -23,11 +47,19 @@ class ResidencyFitter {
     if (!mem.total) return UINT64_MAX;
     return host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true);
   }
-  // The host room a PLE table may take: host_room()'s, less the same reserves, so the table's placement and the
-  // offloaded weights' fit agree on what the host has; none where the machine reports no memory.
+  static HostRoom host_rooms(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
+                             const HostKeepProfile& profile = {}) {
+    if (!mem.total) return {};
+    return {host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true),
+            host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/false)};
+  }
+  // The host room a PLE table may take: bounded by both pinned and pageable host room so a pageable PLE table never
+  // overcommits a cgroup whose extra headroom exists only in an idle driver-pooled kernel cache; none where unknown.
   static uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve = -1,
                                 const HostKeepProfile& profile = {}) {
-    return mem.total && mem.available ? host_room(mem, reserved, ram_reserve, profile) : 0;
+    if (!mem.total || !mem.available) return 0;
+    const HostRoom r = host_rooms(mem, reserved, ram_reserve, profile);
+    return std::min(r.pinned, r.pageable);
   }
 
   // The split with the most on the GPU among those that fit it but not the host room (fit_weights), and its host bytes
@@ -39,24 +71,61 @@ class ResidencyFitter {
     Caps axes{0, 0};
   };
 
-  template <class Probe, class Room, class Reclaim>
-  std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {
+  // Host offload bytes split by allocator: only cuMemCreate(HOST) mapped-expert pages (`pool_pinned`) can reuse an
+  // idle Linux >= 7.0 driver kernel pool; cudaHostAlloc (streamed dense layers, CPU cold experts' pinned copy) and
+  // malloc/pageable allocations (`non_pool`) must fit within both `pinned` and `pageable` ceilings.
+  struct OffloadHostBytes {
+    uint64_t pool_pinned = 0;
+    uint64_t non_pool = 0;
+  };
+  static OffloadHostBytes classify_offload(const flyx_load_estimate& est, Caps trial, Caps limits,
+                                           uint64_t mapped_only_pinned = UINT64_MAX) {
+    const uint64_t p = est.offload_pinned_bytes;
+    const uint64_t q = est.offload_pageable_bytes;
+    const int n_exp = est.experts_per_layer > 0 ? est.experts_per_layer : limits[0];
+    const int n_lay = est.dense_layers > 0 ? est.dense_layers : limits[1];
+    const bool has_mapped_experts = !est.cpu_experts && n_exp > 0 && trial[0] >= 0 && trial[0] < n_exp;
+    const bool streams_layers = n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay;
+    if (!has_mapped_experts) return {0, p + q};
+    if (!streams_layers) return {p, q};
+    const uint64_t mapped = mapped_only_pinned == UINT64_MAX ? 0 : std::min(p, mapped_only_pinned);
+    return {mapped, (p - mapped) + q};
+  }
+
+  template <class Probe, class Room, class Reclaim, class MappedPinned = std::nullptr_t>
+  std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim,
+                                  MappedPinned mapped_pinned = nullptr) {
     host_limited_ = false;
     for (int pass = 0; pass < 2; ++pass) {
-      const uint64_t available = room();
-      host_room_ = available;
+      HostRoom available;
+      if constexpr (std::is_same_v<std::decay_t<decltype(room())>, HostRoom>) {
+        available = room();
+      } else {
+        const uint64_t r = room();
+        available = {r, r};
+      }
+      host_room_ = available.pinned;
       bool host_limited = false;
       HostShort host_short;
       auto cap = fit(before, limits, retry, [&](Caps trial) {
         const auto estimate = probe(trial);
         if (!estimate) return false;
-        if (estimate->offload_pinned_bytes <= available &&
-            estimate->offload_pageable_bytes <= available - estimate->offload_pinned_bytes)
-          return true;
+        uint64_t mapped_only = UINT64_MAX;
+        if constexpr (!std::is_same_v<std::decay_t<MappedPinned>, std::nullptr_t>) {
+          const int n_exp = estimate->experts_per_layer > 0 ? estimate->experts_per_layer : limits[0];
+          const int n_lay = estimate->dense_layers > 0 ? estimate->dense_layers : limits[1];
+          if (available.pinned > available.pageable && !estimate->cpu_experts && n_exp > 0 && trial[0] >= 0 &&
+              trial[0] < n_exp && n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay) {
+            mapped_only = mapped_pinned(trial[0]);
+          }
+        }
+        const OffloadHostBytes hb = classify_offload(*estimate, trial, limits, mapped_only);
+        if (available.fits(hb.pool_pinned, hb.non_pool)) return true;
         host_limited = true;
-        if (trial > host_short.split)
-          host_short = {trial, estimate->offload_pinned_bytes + estimate->offload_pageable_bytes,
-                        estimate->cpu_experts != 0, limits};
+        if (trial > host_short.split) {
+          host_short = {trial, hb.pool_pinned + hb.non_pool, estimate->cpu_experts != 0, limits};
+          host_room_ = available.limiting(hb.pool_pinned, hb.non_pool);
+        }
         return false;
       });
       if (cap || !host_limited || pass) {
