@@ -20,6 +20,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/plans.h"
 #include "core/plan/request_plan.h"
 #include "core/os/os.h"
@@ -474,6 +475,9 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
+  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
+  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
+  void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
  private:
   // The per-request plans' state (request_plans.cpp).
@@ -622,7 +626,10 @@ class Engine {
     int experts = 0;
     double streamed_bytes = 0;
     int rows = 0;
+    uint64_t prefill_row_bytes = 0;
+    uint64_t session_row_bytes = 0;
     plan::LinkModel link;
+    plan::PassCompute compute;
   };
   bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
@@ -672,6 +679,20 @@ class Engine {
   void measure_link_rate();
   double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
   bool link_rate_probed_ = false;
+  uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
+  uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
+  // Cached pass-compute curve metadata for runtime staleness detection (self-heals noisy/stale records).
+  std::mutex pass_compute_mu_;
+  bool pass_compute_from_cache_ = false;
+  std::string pass_compute_cache_dir_;
+  std::string pass_compute_cache_key_;
+  plan::PassCompute pass_compute_cached_;
+  plan::JointShape pass_compute_shape_;
+  int pass_compute_experts_ = 0;
+  double pass_compute_streamed_bytes_ = 0;
+  double pass_compute_rate_ = 0;
+  int pass_compute_stale_streak_ = 0;
+  int pass_compute_stale_dir_ = 0;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)

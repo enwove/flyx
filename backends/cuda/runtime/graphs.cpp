@@ -24,11 +24,16 @@ namespace {
 // runtime/tiers.cpp takes the driver's functions); -1 where the driver has no answer.  Cached per function pointer:
 // a kernel's parameter layout is fixed at compile time, avoiding thousands of driver queries per graph capture.
 long long kernel_param_bytes(void* func) {
+  thread_local std::unordered_map<void*, long long> tls_cache;
+  if (const auto it = tls_cache.find(func); it != tls_cache.end()) return it->second;
   static std::mutex mu;
   static std::unordered_map<void*, long long> cache;
   {
     std::lock_guard<std::mutex> lock(mu);
-    if (const auto it = cache.find(func); it != cache.end()) return it->second;
+    if (const auto it = cache.find(func); it != cache.end()) {
+      tls_cache.emplace(func, it->second);
+      return it->second;
+    }
   }
   using ParamInfo = CUresult (*)(CUfunction, size_t, size_t*, size_t*);
   static const ParamInfo info = [] {
@@ -54,8 +59,11 @@ long long kernel_param_bytes(void* func) {
   } else {
     cudaGetLastError();
   }
-  std::lock_guard<std::mutex> lock(mu);
-  cache.emplace(func, bytes);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    cache.emplace(func, bytes);
+  }
+  tls_cache.emplace(func, bytes);
   return bytes;
 }
 

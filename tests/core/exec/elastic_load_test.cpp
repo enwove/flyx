@@ -139,7 +139,7 @@ bool g_warm_open = false;
 // bytes), a prefill pass's buffers g_ws_per_row bytes a row (the rows of the pass lowered last), the sessions beside
 // them.  A prefill pass whose buffers do not fit beside the weights in the free memory less the backend's floor is
 // refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
-uint64_t g_ws_per_row = 0, g_open_weights = 0;
+uint64_t g_ws_per_row = 0, g_ws_fixed = 0, g_open_weights = 0;
 int g_ws_rows = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
@@ -147,6 +147,10 @@ int g_prefill_rc = 0;
 // whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
 // room), every prefill failing after, as a CUDA context does.
 uint64_t g_scratch_bytes = 0, g_scratch_live = 0;
+uint64_t g_seq_alloc_on_prefill = 0, g_seq_alloc_live = 0;
+int g_prefill_fail_rows = 0;
+std::function<int(int, int)> g_pass_ms_fn;
+int g_pass_call_idx = 0;
 bool g_fault_under_reserve = false, g_faulted = false;
 // And a device whose allocator refuses the scratch sequence where the free memory less its floor does not hold it.
 bool g_scratch_refuse = false;
@@ -215,6 +219,8 @@ uint64_t g_est_session_capped_delta = 0;
 int32_t g_max_prefill_rows = 0;
 // Per-request plans with prefill buffers that grow with the rows (g_split_memory's workspace): bytes a row, 0: off.
 uint64_t g_split_ws_per_row = 0;
+// Optional per-row session device growth past 256 prefill rows (SWA rings/stagings; ABI 63 session_row_bytes).
+uint64_t g_seq_row_bytes = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -309,7 +315,9 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     if (g_est_session_capped_delta && g_layer_caps && opts && opts->gpu_layers_plus_one != 0)
       out->session_bytes += g_est_session_capped_delta;
     out->gather_row_bytes = g_est_gather_row;
+    out->prefill_fixed_bytes = g_ws_fixed;
     out->prefill_row_bytes = g_ws_per_row;
+    out->session_row_bytes = g_seq_row_bytes;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   return 0;
@@ -448,8 +456,9 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
     g_ws_rows = int(p->max_rows);
   }
   if (g_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
-    if (g_open_weights + uint64_t(p->max_rows) * g_ws_per_row + g_reserve_floor > g_free_vram) {
-      g_err = "prefill buffers: out of GPU memory: " + std::to_string((uint64_t(p->max_rows) * g_ws_per_row) >> 20) +
+    const uint64_t ws_need = g_ws_fixed + uint64_t(p->max_rows) * g_ws_per_row;
+    if (g_open_weights + ws_need + g_reserve_floor > g_free_vram) {
+      g_err = "prefill buffers: out of GPU memory: " + std::to_string(ws_need >> 20) +
               " MiB asked, the driver refused it";
       return FLYX_ERR_OOM;
     }
@@ -489,6 +498,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
       out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
       if (out->host) out->device += g_host_staging_bytes;
     }
+    if (g_seq_row_bytes && g_ws_rows > 256) out->device += uint64_t(g_ws_rows - 256) * g_seq_row_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
   if (!rc && g_extra_fn) {
@@ -559,8 +569,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->speed = g_open_speed;
     out->trimmable = g_open_speed + g_open_draft_speed;
     out->granularity = g_granularity;
-    out->workspace = uint64_t(g_ws_rows) * g_ws_per_row + (g_ws_rows > 256 ? g_widen_extra_ws : 0);
-    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live);
+    out->workspace = g_ws_fixed + uint64_t(g_ws_rows) * g_ws_per_row + (g_ws_rows > 256 ? g_widen_extra_ws : 0);
+    out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace + g_scratch_live + g_seq_alloc_live);
     out->reserve_floor = g_reserve_floor;
     return 0;
   }
@@ -700,7 +710,14 @@ int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
 void hook_seq_free(flyx_seq* s) {
   g_backend->seq_free(s);
   g_scratch_live -= std::min(g_scratch_live, g_scratch_bytes);
+  g_seq_alloc_live = 0;
 }
+
+std::vector<std::pair<int, int>> g_pass_ms;  // (rows, sleep ms) for pass-compute timing tests
+bool g_pass_ms_mock = false;                 // skip cpu_ref work during mocked timing passes
+flyx_seq* g_mock_read_seq = nullptr;
+uint64_t g_prefill_module_bytes = 0;         // persistent driver/module VRAM consumed on first >=256-row prefill
+bool g_prefill_module_charged = false;
 
 int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* g) {
   if (g_fault_under_reserve && !g_faulted) {
@@ -708,14 +725,63 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
     hook_memory(nullptr, &mi);
     g_faulted = mi.free < plan::device_reserve(g_total_vram, os::gpu_memory_paged());
   }
-  if (g_prefill_rc || g_faulted) {
+  if (g_prefill_rc || g_faulted || (g_prefill_fail_rows > 0 && n == g_prefill_fail_rows)) {
     g_err = "prefill: cudaGetLastError(): unknown error";
     return g_prefill_rc ? g_prefill_rc : -1;
   }
+  if (n >= 256 && g_prefill_module_bytes && !g_prefill_module_charged) {
+    g_prefill_module_charged = true;
+    g_free_vram = g_free_vram > g_prefill_module_bytes ? g_free_vram - g_prefill_module_bytes : 0;
+  }
+  if (g_seq_alloc_on_prefill && g_seq_alloc_live == 0) g_seq_alloc_live = g_seq_alloc_on_prefill;
   g_pass_rows.push_back(n);
+  if (g_pass_ms_fn) {
+    const int ms = g_pass_ms_fn(n, g_pass_call_idx++);
+    if (ms >= 0) {
+      if (ms > 0) {
+        const double target = os::now_ms() + double(ms);
+        while (os::now_ms() < target) {
+          if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      if (g_pass_ms_mock) {
+        g_mock_read_seq = s;
+        return 0;
+      }
+    }
+  }
+  for (const auto& [rows, ms] : g_pass_ms) {
+    if (rows == n) {
+      if (ms > 0) {
+        // Avoid Windows' 15.6 ms sleep quantum skewing mocked linear compute curves.
+        const double target = os::now_ms() + double(ms);
+        while (os::now_ms() < target) {
+          if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      if (g_pass_ms_mock) {
+        g_mock_read_seq = s;
+        return 0;
+      }
+      break;
+    }
+  }
   const int rc = g_backend->prefill(p, s, tokens, n, g);
   if (rc) g_err = g_backend->last_error();
   return rc;
+}
+
+int hook_read(flyx_seq* s, flyx_round_result* out) {
+  if (g_mock_read_seq && s == g_mock_read_seq) {
+    g_mock_read_seq = nullptr;
+    if (out) {
+      *out = {};
+      out->n_tokens = 1;
+      out->tokens[0] = 0;
+    }
+    return 0;
+  }
+  return g_backend->read(s, out);
 }
 
 const char* hook_last_error() { return g_err.c_str(); }
@@ -757,6 +823,11 @@ int hook_link_rate(double* bytes_per_ms) {
 void reset_hooks() {
   g_err.clear();
   g_refuse_snapshots = 0;
+  g_pass_ms.clear();
+  g_pass_ms_mock = false;
+  g_mock_read_seq = nullptr;
+  g_prefill_module_bytes = 0;
+  g_prefill_module_charged = false;
   g_size_max_rows = g_prefill_rows = g_align = 0;
   g_custom_memory = false;
   g_mem_weights = 0;
@@ -817,6 +888,7 @@ void reset_hooks() {
   g_unestimated_fixed_bytes = 0;
   g_est_session_capped_delta = 0;
   g_max_prefill_rows = 0;
+  g_seq_row_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -839,8 +911,12 @@ void reset_hooks() {
   g_open_mapped = false;
   g_layer_experts.clear();
   g_warm_open = false;
-  g_ws_per_row = g_open_weights = 0;
+  g_ws_per_row = g_ws_fixed = g_open_weights = 0;
   g_scratch_bytes = g_scratch_live = 0;
+  g_seq_alloc_on_prefill = g_seq_alloc_live = 0;
+  g_prefill_fail_rows = 0;
+  g_pass_ms_fn = nullptr;
+  g_pass_call_idx = 0;
   g_fault_under_reserve = g_faulted = false;
   g_scratch_refuse = false;
   g_ws_rows = 0;
@@ -893,6 +969,11 @@ std::vector<int32_t> tokens(Engine& e, int prompt_length = 0, bool sampled = fal
 // halved for an expert; 1,024 rows' two more cost the rounds more than their three passes save), at 4,096 tokens and
 // at 32K alike (a turn's fresh tokens, not the context, make the passes).  One open each, at the split and passes
 // priced, the same tokens as the split at the least passes.  Before: 20 experts at 256 rows both times.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   auto setup = [](int ctx) {
     reset_hooks();
@@ -1081,6 +1162,505 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "sub-page slack: widened passes produce identical tokens");
   }
+  // Measured pass compute time C(rows) + disk cache + Load 1 == Load 2 + backend-option separation:
+  // On the same 32-expert mapped model (link-only winner: 19 experts @ 512 rows), a non-linear compute curve where
+  // narrower passes carry high per-row overhead (simulating W4A4 moe_nvfp4=2) must shift the pick to 17 experts @
+  // 1,024 rows on BOTH the cold first load (measures + refits) and the warm second load (reads cache, 1 open, 0
+  // timing passes).  A different backend option (moe_nvfp4=1) with a linear compute curve must use a distinct cache
+  // entry and keep 19 experts @ 512 rows on both loads, with byte-identical tokens.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+    setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+    delegated->link_rate = hook_link_rate;
+    delegated->set_expert_residency = hook_set_residency;
+    auto run_mode = [&](const std::string& bopt, const std::vector<std::pair<int, int>>& curve) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;  // 16 GB/s (link-only baseline picks 19 experts @ 512 rows)
+      g_pass_ms = curve;
+      g_pass_ms_mock = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      const int experts = int(g_used_experts) - 1;
+      const int rows = loaded ? e.prefill_chunk() : 0;
+      const int opens = g_open_calls;
+      int timed_passes = 0;
+      for (const int n : g_pass_rows)
+        if (n >= 256) ++timed_passes;
+      const std::vector<int32_t> toks = loaded ? tokens(e, 300) : std::vector<int32_t>{};
+      return std::tuple{loaded, experts, rows, opens, timed_passes, toks, err};
+    };
+    // Mode 2 (non-linear W4A4-like): high per-row overhead at narrower widths shifts pick to 17 experts @ 1,024 rows.
+    const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
+    const auto m2_cold = run_mode("moe_nvfp4=2", nonlinear);
+    check(std::get<0>(m2_cold) && std::get<1>(m2_cold) == 17 && std::get<2>(m2_cold) == 1024 &&
+              std::get<3>(m2_cold) == 2 && std::get<4>(m2_cold) >= 9,
+          "pass compute cold load (moe_nvfp4=2): non-linear curve shifts pick to 17 experts @ 1024 rows via refit (" +
+              std::to_string(std::get<1>(m2_cold)) + " experts, " + std::to_string(std::get<2>(m2_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(m2_cold)) + ", timed passes " +
+              std::to_string(std::get<4>(m2_cold)) + "): " + std::get<6>(m2_cold));
+    check(!least_tokens.empty() && std::get<5>(m2_cold) == least_tokens,
+          "pass compute cold load (moe_nvfp4=2): tokens identical to baseline");
+
+    const auto m2_warm = run_mode("moe_nvfp4=2", nonlinear);
+    check(std::get<0>(m2_warm) && std::get<1>(m2_warm) == std::get<1>(m2_cold) &&
+              std::get<2>(m2_warm) == std::get<2>(m2_cold) && std::get<3>(m2_warm) == 1 && std::get<4>(m2_warm) == 0,
+          "pass compute warm load (moe_nvfp4=2): matches cold load in 1 open with 0 timing passes (" +
+              std::to_string(std::get<1>(m2_warm)) + " experts, " + std::to_string(std::get<2>(m2_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(m2_warm)) + ", timed passes " +
+              std::to_string(std::get<4>(m2_warm)) + "): " + std::get<6>(m2_warm));
+
+    // Mode 1 (W4A16-like compute where 512 rows stays well cheaper than both 256 and 1,024 even under busy-host
+    // sleep_for oversleep jitter): distinct cache key, leaves 19 experts @ 512 rows on both loads.
+    const std::vector<std::pair<int, int>> linear = {{256, 28}, {512, 45}, {1024, 110}};
+    const auto m1_cold = run_mode("moe_nvfp4=1", linear);
+    check(std::get<0>(m1_cold) && std::get<1>(m1_cold) == 19 && std::get<2>(m1_cold) == 512 &&
+              std::get<3>(m1_cold) == 2 && std::get<4>(m1_cold) >= 9,
+          "pass compute cold load (moe_nvfp4=1): separate cache key keeps 19 experts @ 512 rows (" +
+              std::to_string(std::get<1>(m1_cold)) + " experts, " + std::to_string(std::get<2>(m1_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(m1_cold)) + ", timed passes " +
+              std::to_string(std::get<4>(m1_cold)) + "): " + std::get<6>(m1_cold));
+    check(!least_tokens.empty() && std::get<5>(m1_cold) == least_tokens,
+          "pass compute cold load (moe_nvfp4=1): tokens identical to baseline");
+    const auto m1_warm = run_mode("moe_nvfp4=1", linear);
+    check(std::get<0>(m1_warm) && std::get<1>(m1_warm) == 19 && std::get<2>(m1_warm) == 512 &&
+              std::get<3>(m1_warm) == 1 && std::get<4>(m1_warm) == 0,
+          "pass compute warm load (moe_nvfp4=1): matches cold load in 1 open with 0 timing passes (" +
+              std::to_string(std::get<1>(m1_warm)) + " experts, " + std::to_string(std::get<2>(m1_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(m1_warm)) + ", timed passes " +
+              std::to_string(std::get<4>(m1_warm)) + "): " + std::get<6>(m1_warm));
+
+    // Tight VRAM boundary (8 MiB slack) with 40 MiB of persistent driver/module VRAM consumed on the first prefill
+    // pass (simulating lazy CUDA kernel module loading persisting across close()): cold Load 1's refit must still
+    // pick the exact same split and width as warm Load 2 (19 experts @ 512 rows, not 18).
+    auto run_module_drop = [&](const std::string& bopt) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = linear;
+      g_pass_ms_mock = true;
+      g_prefill_module_bytes = 40ull << 20;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, err};
+    };
+    const auto mod_cold = run_module_drop("moe_nvfp4=1,mod_drop=1");
+    const auto mod_warm = run_module_drop("moe_nvfp4=1,mod_drop=1");
+    check(std::get<0>(mod_cold) && std::get<1>(mod_cold) == 19 && std::get<2>(mod_cold) == 512 &&
+              std::get<3>(mod_cold) == 2,
+          "pass compute cold load with 40 MiB lazy module drop: keeps 19 experts @ 512 rows (" +
+              std::to_string(std::get<1>(mod_cold)) + " experts, " + std::to_string(std::get<2>(mod_cold)) +
+              " rows, opens " + std::to_string(std::get<3>(mod_cold)) + "): " + std::get<4>(mod_cold));
+    check(std::get<0>(mod_warm) && std::get<1>(mod_warm) == std::get<1>(mod_cold) &&
+              std::get<2>(mod_warm) == std::get<2>(mod_cold) && std::get<3>(mod_warm) == 1,
+          "pass compute warm load after 40 MiB lazy module drop: matches cold load (" +
+              std::to_string(std::get<1>(mod_warm)) + " experts, " + std::to_string(std::get<2>(mod_warm)) +
+              " rows, opens " + std::to_string(std::get<3>(mod_warm)) + "): " + std::get<4>(mod_warm));
+
+    // Persistent VRAM charged during open()/lower_and_time() (40 MiB, paid by both Load 1 and Load 2 before
+    // plan_memory()) must only be credited pre-open, NOT in plan_memory(): otherwise cold Load 1 over-credits
+    // 40 MiB and stays at 19@512 while warm Load 2 steps down via retry_prefill to 19@256.
+    auto run_open_drop = [&](const std::string& bopt) {
+      EngineOptions eo = setup(4096);
+      eo.backend_options = bopt;
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = linear;
+      g_pass_ms_mock = true;
+      g_external_alloc_on_open = 40ull << 20;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, err};
+    };
+    const auto open_cold = run_open_drop("moe_nvfp4=1,open_drop=1");
+    const auto open_warm = run_open_drop("moe_nvfp4=1,open_drop=1");
+    check(std::get<0>(open_cold) && std::get<1>(open_cold) == 19 && std::get<2>(open_cold) == 256 &&
+              std::get<3>(open_cold) == 3 && std::get<0>(open_warm) && std::get<1>(open_warm) == 19 &&
+              std::get<2>(open_warm) == 256 && std::get<3>(open_warm) == 2,
+          "pass compute open/lower persistent 40 MiB drop: cold Load 1 does not over-credit plan_memory and matches "
+          "warm Load 2 (cold " +
+              std::to_string(std::get<1>(open_cold)) + "@" + std::to_string(std::get<2>(open_cold)) + " opens=" +
+              std::to_string(std::get<3>(open_cold)) + ", warm " + std::to_string(std::get<1>(open_warm)) + "@" +
+              std::to_string(std::get<2>(open_warm)) + " opens=" + std::to_string(std::get<3>(open_warm)) + "): " +
+              std::get<4>(open_cold));
+
+    // strata_profile=nocache suppresses pass-compute disk cache reads/writes while still measuring fresh.
+    const std::string nocache_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-nocache").string();
+    std::filesystem::remove_all(nocache_dir, ec);
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, nocache_dir.c_str());
+#else
+    setenv(env::kStrataProfileDir, nocache_dir.c_str(), 1);
+#endif
+    const auto nc1 = run_mode("moe_nvfp4=2,strata_profile=nocache", nonlinear);
+    const auto nc2 = run_mode("moe_nvfp4=2,strata_profile=nocache", nonlinear);
+    const bool nocache_created = std::filesystem::exists(nocache_dir, ec);
+    check(std::get<0>(nc1) && std::get<1>(nc1) == 17 && std::get<2>(nc1) == 1024 && std::get<3>(nc1) == 2 &&
+              std::get<0>(nc2) && std::get<1>(nc2) == 17 && std::get<2>(nc2) == 1024 && std::get<3>(nc2) == 2 &&
+              !nocache_created,
+          "pass compute with strata_profile=nocache: measures fresh both loads without creating cache dir");
+    std::filesystem::remove_all(nocache_dir, ec);
+
+    auto list_pc_files = [](const std::string& d) {
+      std::vector<std::filesystem::path> out;
+      std::error_code lec;
+      if (!std::filesystem::exists(d, lec)) return out;
+      for (const auto& entry : std::filesystem::directory_iterator(d, lec)) {
+        const std::string fn = entry.path().filename().string();
+        if (fn.rfind("pass-compute-", 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".txt")
+          out.push_back(entry.path());
+      }
+      return out;
+    };
+
+    // Item 3: Partial probe failure after lower_prefill(1024) grew workspace must tear down dirty backend state cleanly
+    // (opens >= 2), preserve the clean link-only pick (19@512), and write ZERO pass-compute-*.txt files.
+    {
+      const std::string fail_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-fail").string();
+      std::filesystem::remove_all(fail_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, fail_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, fail_dir.c_str(), 1);
+#endif
+      EngineOptions eo = setup(4096);
+      eo.backend_options = "moe_nvfp4=2";
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = nonlinear;
+      g_pass_ms_mock = true;
+      g_prefill_fail_rows = 1024;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      g_prefill_fail_rows = 0;
+      const auto pc_files = list_pc_files(fail_dir);
+      check(loaded && int(g_used_experts) - 1 == 19 && e.prefill_chunk() == 512 && g_open_calls >= 2 &&
+                pc_files.empty(),
+            "partial C(rows) probe failure tears down dirty state and writes no cache (" +
+                std::to_string(int(g_used_experts) - 1) + " experts, " + std::to_string(e.prefill_chunk()) +
+                " rows, opens " + std::to_string(g_open_calls) + ", files " + std::to_string(pc_files.size()) +
+                "): " + err);
+      std::filesystem::remove_all(fail_dir, ec);
+    }
+
+    // Item 4: (a) Cross-split cache isolation via offload bucket: two offload regimes (20/32 vs 4/32 experts) write
+    // distinct pass-compute-*.txt files so one split never poisons another. (b) Frankencurve rejection: a pre-seeded
+    // partial file (missing 512 & 1024) re-measures ALL widths atomically rather than keeping the stale 256-row value.
+    {
+      const std::string iso_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-iso").string();
+      std::filesystem::remove_all(iso_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, iso_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, iso_dir.c_str(), 1);
+#endif
+      auto run_split = [&](int target_exp, const std::vector<std::pair<int, int>>& curve) {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                      uint64_t(target_exp) * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (8ull << 20);
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = curve;
+        g_pass_ms_mock = true;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        int timed = 0;
+        for (const int n : g_pass_rows)
+          if (n >= 256) ++timed;
+        return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, timed, err};
+      };
+      const auto b1 = run_split(20, nonlinear);  // 20/32 offloaded=12 -> bucket 3
+      const auto files_after_b1 = list_pc_files(iso_dir);
+      const auto b2 = run_split(4, linear);  // 4/32 offloaded=28 -> bucket 7
+      const auto files_after_b2 = list_pc_files(iso_dir);
+      check(std::get<0>(b1) && std::get<0>(b2) && files_after_b1.size() == 1 && files_after_b2.size() == 2 &&
+                std::get<4>(b2) >= 9,
+            "distinct offload buckets isolate pass-compute caches (files " + std::to_string(files_after_b1.size()) +
+                " -> " + std::to_string(files_after_b2.size()) + ", b2 timed " + std::to_string(std::get<4>(b2)) +
+                "): " + std::get<5>(b2));
+      // Seed partial (Frankencurve) content into b1's exact key file: only "256 500" (missing 512 and 1024).
+      if (!files_after_b1.empty()) {
+        std::string key_line;
+        {
+          std::ifstream in(files_after_b1[0]);
+          std::getline(in, key_line);
+        }
+        {
+          std::ofstream out(files_after_b1[0], std::ios::trunc);
+          out << key_line << "\n256 500\n";
+        }
+        // Re-run b1 with the LINEAR curve: if the stale 256=500 point were kept (Frankencurve), 256 would look huge
+        // and force 17@1024; atomic full re-measurement overwrites 256 too and keeps 19@512!
+        const auto frank = run_split(20, linear);
+        std::string rewritten;
+        {
+          std::ifstream in(files_after_b1[0]);
+          rewritten.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        check(std::get<0>(frank) && std::get<1>(frank) == 19 && std::get<2>(frank) == 512 &&
+                  std::get<4>(frank) >= 9 && rewritten.find("256 500") == std::string::npos &&
+                  rewritten.find("\n1024 ") != std::string::npos,
+              "partial cached pass-compute file re-measures all widths atomically (no Frankencurve: " +
+                  std::to_string(std::get<1>(frank)) + "@" + std::to_string(std::get<2>(frank)) + ", timed " +
+                  std::to_string(std::get<4>(frank)) + "): " + std::get<5>(frank));
+      }
+      std::filesystem::remove_all(iso_dir, ec);
+    }
+
+    // Item 5a: Temporary per-sequence allocation during prefill (64 MiB freed by seq_free) must NOT inflate
+    // measure_vram_paid_ during cold refit (cold Load 1 must match warm Load 2 at 19@256 under 40 MiB open drop).
+    {
+      const std::string seq_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-seqalloc").string();
+      std::filesystem::remove_all(seq_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, seq_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, seq_dir.c_str(), 1);
+#endif
+      auto run_seq_alloc = [&]() {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=1,seq_alloc=1";
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = linear;
+        g_pass_ms_mock = true;
+        g_external_alloc_on_open = 40ull << 20;
+        g_seq_alloc_on_prefill = 64ull << 20;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, g_open_calls, err};
+      };
+      const auto sa_cold = run_seq_alloc();
+      const auto sa_warm = run_seq_alloc();
+      check(std::get<0>(sa_cold) && std::get<0>(sa_warm) && std::get<1>(sa_cold) == std::get<1>(sa_warm) &&
+                std::get<2>(sa_cold) == std::get<2>(sa_warm) && std::get<1>(sa_cold) == 19 &&
+                std::get<2>(sa_cold) == 256,
+            "temporary per-sequence prefill allocation does not over-credit refit VRAM (cold " +
+                std::to_string(std::get<1>(sa_cold)) + "@" + std::to_string(std::get<2>(sa_cold)) + ", warm " +
+                std::to_string(std::get<1>(sa_warm)) + "@" + std::to_string(std::get<2>(sa_warm)) + "): " +
+                std::get<4>(sa_cold));
+      std::filesystem::remove_all(seq_dir, ec);
+    }
+
+    // Item 6: Malformed pass-compute cache files, strata_profile=off / FLYX_STRATA_PROFILE_DIR=off, and noisy probes
+    // (> 25% spread between samples suppresses disk write while still completing load).
+    {
+      const std::string val_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-val").string();
+      std::filesystem::remove_all(val_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, val_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, val_dir.c_str(), 1);
+#endif
+      // Seed one valid cache file to obtain its exact key and path.
+      const auto seed = run_mode("moe_nvfp4=1", linear);
+      const auto seed_files = list_pc_files(val_dir);
+      check(std::get<0>(seed) && seed_files.size() == 1, "seed pass-compute file for malformed-cache tests");
+      if (!seed_files.empty()) {
+        std::string key_line;
+        {
+          std::ifstream in(seed_files[0]);
+          std::getline(in, key_line);
+        }
+        std::string many_pts;
+        for (int i = 1; i <= 33; ++i) many_pts += std::to_string(i * 16) + " 10\n";
+        std::string huge_pad(70 * 1024, ' ');
+        const std::vector<std::pair<std::string, std::string>> bad_payloads = {
+            {"trailing garbage", "256 10 garbage\n512 20\n1024 40\n"},
+            {"truncated line", "256\n512 20\n1024 40\n"},
+            {"duplicate rows", "256 10\n256 20\n512 30\n1024 40\n"},
+            {"negative ms", "256 -5\n512 20\n1024 40\n"},
+            {"NaN ms", "256 NaN\n512 20\n1024 40\n"},
+            {"huge ms", "256 900000\n512 20\n1024 40\n"},
+            {"too many points", many_pts},
+            {"oversized file", "256 10\n512 20\n1024 40\n" + huge_pad + "\n"},
+        };
+        for (const auto& [label, body] : bad_payloads) {
+          {
+            std::ofstream out(seed_files[0], std::ios::trunc | std::ios::binary);
+            out << key_line << "\n" << body;
+          }
+          const auto r = run_mode("moe_nvfp4=1", linear);
+          check(std::get<0>(r) && std::get<3>(r) == 2 && std::get<4>(r) >= 9,
+                "malformed pass-compute cache (" + label + ") rejected and re-measured (opens " +
+                    std::to_string(std::get<3>(r)) + ", timed " + std::to_string(std::get<4>(r)) + "): " +
+                    std::get<6>(r));
+        }
+        // strata_profile=off ignores the warm file (measures fresh) and leaves disk untouched.
+        const auto off_res = run_mode("moe_nvfp4=1,strata_profile=off", linear);
+        check(std::get<0>(off_res) && std::get<3>(off_res) == 2 && std::get<4>(off_res) >= 9,
+              "pass compute with strata_profile=off ignores warm cache and measures fresh (opens " +
+                  std::to_string(std::get<3>(off_res)) + ", timed " + std::to_string(std::get<4>(off_res)) + ")");
+      }
+      // FLYX_STRATA_PROFILE_DIR=off disables cache reads and writes.
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, "off");
+#else
+      setenv(env::kStrataProfileDir, "off", 1);
+#endif
+      const auto env_off = run_mode("moe_nvfp4=1", linear);
+      check(std::get<0>(env_off) && std::get<3>(env_off) == 2 && std::get<4>(env_off) >= 9,
+            "pass compute with FLYX_STRATA_PROFILE_DIR=off measures fresh without disk cache");
+
+      // Noisy probe (> 25% spread between samples): still decides load, writes ZERO pass-compute-*.txt files.
+      const std::string noisy_dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-noisy").string();
+      std::filesystem::remove_all(noisy_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, noisy_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, noisy_dir.c_str(), 1);
+#endif
+      {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms_mock = true;
+        // Per width: warmup (1 ms), sample 1 (10 ms), sample 2 (40 ms), tie-breaker (80 ms) -> two fastest disagree >25%.
+        std::map<int, int> per_width_calls;
+        g_pass_ms_fn = [per_width_calls](int rows, int) mutable {
+          const int c = per_width_calls[rows]++;
+          return c == 0 ? 1 : c == 1 ? 10 : c == 2 ? 40 : 80;
+        };
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms_fn = nullptr;
+        const auto noisy_files = list_pc_files(noisy_dir);
+        check(loaded && g_open_calls == 2 && noisy_files.empty(),
+              "noisy C(rows) probe (> 25% spread) suppresses disk cache write (opens " +
+                  std::to_string(g_open_calls) + ", files " + std::to_string(noisy_files.size()) + "): " + err);
+      }
+      std::filesystem::remove_all(noisy_dir, ec);
+      std::filesystem::remove_all(val_dir, ec);
+    }
+
+    // PR #129 re-review Item B3: observe_prefill_compute must skip observation when per-request plans moved live
+    // expert residency away from pass_compute_experts_, and resume once residency returns.
+    {
+      const std::string res_dir = (std::filesystem::temp_directory_path() / "flyx-pc-residency-test").string();
+      std::filesystem::remove_all(res_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, res_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, res_dir.c_str(), 1);
+#endif
+      {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+        g_pass_ms_mock = true;
+        Engine seed_e;
+        err.clear();
+        check(seed_e.load(model, eo, &err), "residency-guard seed load: " + err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+      }
+      const auto rfiles = list_pc_files(res_dir);
+      check(rfiles.size() == 1, "residency-guard seeded 1 pass-compute file");
+      if (!rfiles.empty()) {
+        std::string key_line;
+        {
+          std::ifstream in(rfiles[0]);
+          std::getline(in, key_line);
+        }
+        {
+          std::ofstream out(rfiles[0], std::ios::trunc);
+          out << key_line << "\n256 20000\n512 25000\n1024 30000\n";
+        }
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        const int load_exp = loaded ? e.plan_facts(e.full_session()).experts : -1;
+        check(loaded && e.plan_dynamic() && load_exp > 1,
+              "residency-guard warm load enables dyn_ (experts=" + std::to_string(load_exp) + "): " + err);
+        if (loaded && e.plan_dynamic() && load_exp > 1) {
+          auto move_to = [&](int target_exp, const char* why) {
+            Session mover(&e);
+            std::string merr;
+            if (!mover.init(&merr)) return false;
+            Engine::PlanQuery q;
+            q.prompt = 24;
+            q.expected_length = 32;
+            Engine::PlanEstimate est = e.plan_estimate(q, mover.plan());
+            est.experts = target_exp;
+            est.request_ms = 1e300;
+            Engine::PlanChange mc;
+            e.plan_move(mover, est, {}, why, &mc);
+            return true;
+          };
+          check(move_to(load_exp - 1, "test: move residency down"), "residency-guard mover session init (down)");
+          const int moved_exp = e.plan_facts(e.full_session()).experts;
+          check(moved_exp == load_exp - 1,
+                "residency-guard moved dyn_.experts away from load (" + std::to_string(moved_exp) + " vs " +
+                    std::to_string(load_exp) + ")");
+          std::string run_err;
+          auto run_clean = [&](int len) {
+            Session s(&e);
+            if (!s.init(&run_err)) return false;
+            GenerateRequest rq;
+            rq.prompt.assign(size_t(len), 1);
+            rq.max_new_tokens = 1;
+            rq.sampling.temperature = 0;
+            GenerateResult res;
+            return generate(s, rq, {}, &res, &run_err) == 0;
+          };
+          const int prompt_len = e.prefill_chunk();
+          bool ok_moved = true;
+          for (int i = 0; i < 4; ++i) ok_moved = ok_moved && run_clean(prompt_len);
+          check(ok_moved && std::filesystem::exists(rfiles[0], ec),
+                "observe_prefill_compute skips invalidation while dyn_.experts != pass_compute_experts_ (ok=" +
+                    std::to_string(ok_moved) + ", exists=" + std::to_string(std::filesystem::exists(rfiles[0], ec)) +
+                    ", err=" + run_err + ")");
+          check(move_to(load_exp, "test: move residency back"), "residency-guard mover session init (back)");
+          check(e.plan_facts(e.full_session()).experts == load_exp, "residency-guard restored dyn_.experts to load");
+          bool ok_back = true;
+          for (int i = 0; i < 3; ++i) ok_back = ok_back && run_clean(prompt_len);
+          check(ok_back && !std::filesystem::exists(rfiles[0], ec),
+                "observe_prefill_compute resumes invalidation once dyn_.experts returns to load split (ok=" +
+                    std::to_string(ok_back) + ", exists=" + std::to_string(std::filesystem::exists(rfiles[0], ec)) +
+                    ", err=" + run_err + ")");
+        }
+      }
+      std::filesystem::remove_all(res_dir, ec);
+    }
+
+    delegated->link_rate = nullptr;
+    delegated->set_expert_residency = nullptr;
+#if defined(_WIN32)
+    _putenv_s(env::kStrataProfileDir, saved_dir.c_str());
+#else
+    if (saved_dir.empty()) unsetenv(env::kStrataProfileDir);
+    else setenv(env::kStrataProfileDir, saved_dir.c_str(), 1);
+#endif
+    std::filesystem::remove_all(dir, ec);
+  }
 }
 
 // Per-request plans (core/exec/request_plans.cpp) on a tiny MoE model (4 experts a layer of 256 MB each, mapped): three
@@ -1123,6 +1703,11 @@ EngineOptions request_plans_options(const std::string& backend_options) {
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void request_plans(const std::string& model, flyx_backend_api* delegated) {
   auto setup = request_plans_setup;
   auto options = request_plans_options;
@@ -2350,7 +2935,14 @@ void request_widths_long(const std::string& model) {
 // After a request's plan moved, or a move was undone, the next request is admitted at once: admission sizes a new or
 // grown session by the load's placement (full_session, plan_for_capacity), so a plan never takes the room the load
 // planned for its full-context sessions (a 128K-token conversation on Q2_K_XL waited 600 s in the queue after its plan
-// moved to one expert a layer more than the load kept, its own session squeezed into what was left).
+// moved to one expert a layer more than the load kept, its own session squeezed into what was left), and a move whose
+// new layout takes no snapshot of the session's state is undone with the state, not continued without it (a 40K-token
+// conversation's next turn prefilled it all again).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void request_admission(const std::string& model, flyx_backend_api* delegated) {
   reset_hooks();
   delegated->set_expert_residency = hook_set_residency;
@@ -3288,6 +3880,707 @@ void test_host_keep_engine_path(const std::string& model) {
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
+  auto list_pc_files = [](const std::string& d) {
+    std::vector<std::filesystem::path> out;
+    std::error_code lec;
+    if (!std::filesystem::exists(d, lec)) return out;
+    for (const auto& entry : std::filesystem::directory_iterator(d, lec)) {
+      const std::string fn = entry.path().filename().string();
+      if (fn.rfind("pass-compute-", 0) == 0 && fn.size() > 4 && fn.substr(fn.size() - 4) == ".txt")
+        out.push_back(entry.path());
+    }
+    return out;
+  };
+  const uint64_t reserve16 = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+  const uint64_t reserve24 = plan::device_reserve(24ull << 30, os::gpu_memory_paged());
+  std::string err;
+
+  // Item 1 (Gate 4): Plain vs named drafter pass-boundary parity on a 260-token prompt (256 + 4 tail).
+  // (a) Constrained resident model where K/V spills at wide (target_resident_auto == true): both plain and --drafter
+  //     mtp use unmerged_chunk_ == 256, split 260 identically as {256, 4}, and emit identical greedy tokens.
+  // (b) Unconstrained resident model where K/V fits at wide (target_resident_auto == false): both plain and --drafter
+  //     mtp keep wide == 1024 (1 open, 0 probes), run {260}, and emit identical greedy tokens.
+  for (const bool constrained : {true, false}) {
+    auto run_g4 = [&](const std::string& drafter) {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;  // 8 layers = 4 GiB, whole = 8 GiB
+      g_mtp_bytes = 128ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;  // 4096 ctx = 640 MiB K/V
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (constrained ? (400ull << 20) : (2048ull << 20));
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = (drafter != "none");
+      eo.drafter = drafter;
+      eo.backend_options = "strata_from=1024";
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      const int opens = g_open_calls;
+      const int chunk = loaded ? e.prefill_chunk() : 0;
+      g_pass_rows.clear();
+      const auto toks = loaded ? tokens(e, 260) : std::vector<int32_t>{};
+      const auto passes = g_pass_rows;
+      return std::tuple{loaded, opens, chunk, passes, toks, err};
+    };
+    const auto plain = run_g4("none");
+    const auto mtp = run_g4("mtp");
+    const std::string tag = constrained ? "constrained resident" : "unconstrained resident";
+    const std::vector<int> want_passes = constrained ? std::vector<int>{256, 4} : std::vector<int>{260};
+    check(std::get<0>(plain) && std::get<0>(mtp) && std::get<3>(plain) == want_passes &&
+              std::get<3>(mtp) == want_passes && !std::get<4>(plain).empty() &&
+              std::get<4>(plain) == std::get<4>(mtp),
+          "Gate 4 (" + tag + "): plain and named drafter split 260-token prompt identically and match tokens (" +
+              "plain chunk=" + std::to_string(std::get<2>(plain)) + " passes=" +
+              std::to_string(std::get<3>(plain).size()) + ", mtp chunk=" + std::to_string(std::get<2>(mtp)) +
+              " passes=" + std::to_string(std::get<3>(mtp).size()) + "): " + std::get<5>(plain) + " / " +
+              std::get<5>(mtp));
+    if (!constrained) {
+      check(std::get<1>(plain) == 1 && std::get<1>(mtp) == 1 && std::get<2>(plain) >= 1024 && std::get<2>(mtp) >= 1024,
+            "unconstrained resident: both plain and mtp stay at >= wide (1024) in 1 open (plain opens=" +
+                std::to_string(std::get<1>(plain)) + " chunk=" + std::to_string(std::get<2>(plain)) +
+                ", mtp opens=" + std::to_string(std::get<1>(mtp)) + " chunk=" + std::to_string(std::get<2>(mtp)) + ")");
+    }
+  }
+
+  // Item 2a: Roomy 24 GB GPU with wide = 4096 and large fixed workspace (200 MiB): preserves wide = 4096, 100% GPU
+  // K/V, 1 open, and 0 probes for both --kv-ram 0 and default --kv-ram.
+  for (const int64_t kv_ram : {int64_t(0), int64_t(32ull << 30)}) {
+    reset_hooks();
+    g_layer_caps = true;
+    g_target_bytes = 4ull << 30;
+    g_expert_bytes = 512ull << 20;  // whole = 8 GiB; free - weights = 14 GiB -> auto_prefill_rows == 4096
+    g_ws_fixed = 200ull << 20;
+    g_ws_per_row = 256ull << 10;
+    g_seq_fixed_bytes = 64ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 16ull << 10;  // 4096 ctx = 64 MiB K/V (fits easily beside wide=4096)
+    g_est_runtime = true;
+    g_est_session = g_seq_fixed_bytes;
+    g_strata = true;
+    g_total_vram = 24ull << 30;
+    g_free_vram = reserve24 + (20ull << 30);
+    delegated.link_rate = hook_link_rate;
+    g_link_rate_bytes_per_ms = 50e6;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.ctx_given = true;
+    eo.kv_ram = kv_ram;
+    eo.speculative = false;
+    eo.drafter = "none";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    delegated.link_rate = nullptr;
+    int timed = 0;
+    for (const int n : g_pass_rows)
+      if (n >= 256) ++timed;
+    check(loaded && g_open_calls == 1 && timed == 0 && e.prefill_chunk() == 4096 &&
+              e.kv_layout().device_positions >= 4096,
+          "roomy 24 GB resident (kv_ram=" + std::to_string(kv_ram >> 30) +
+              " GiB): preserves wide=4096 and 100% GPU K/V with 0 probes in 1 open (chunk=" +
+              std::to_string(loaded ? e.prefill_chunk() : -1) + ", dev_pos=" +
+              std::to_string(loaded ? e.kv_layout().device_positions : -1) + ", opens=" +
+              std::to_string(g_open_calls) + ", timed=" + std::to_string(timed) + "): " + err);
+  }
+
+  // Item 2b: Tight resident model with large fixed workspace (256 MiB) + small per-row workspace (128 KiB):
+  // widen_prefill prices via prefill_row_bytes (not 4x fixed ws) and post-refit place_in_room re-expands K/V so
+  // device_positions and session_bytes match a direct --prefill-chunk 1024 load with zero stranded GPU K/V.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-fixedws").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto run_fixed_ws = [&](int explicit_chunk) {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_fixed = 256ull << 20;
+      g_ws_per_row = 128ull << 10;  // 256r -> 288 MiB, 1024r -> 384 MiB (+96 MiB, NOT +864 MiB)
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 128ull << 10;  // 4096 ctx = 512 MiB K/V
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 384 MiB left for K/V at 256r (3072 pos); 288 MiB left at 1024r (2304 pos < 4096 -> spills at wide).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + g_ws_fixed +
+                    256 * g_ws_per_row + (384ull << 20);
+      g_link_rate_bytes_per_ms = 50e6;
+      g_pass_ms = {{256, 150}, {512, 160}, {1024, 170}};
+      g_pass_ms_mock = true;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.prefill_chunk = explicit_chunk;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=1024";
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, loaded ? e.prefill_chunk() : -1, loaded ? e.kv_layout().device_positions : -1,
+                        loaded ? e.full_session().size.device : uint64_t(0), err};
+    };
+    const auto direct = run_fixed_ws(1024);
+    const auto auto_w = run_fixed_ws(0);
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+    check(std::get<0>(direct) && std::get<0>(auto_w) && std::get<1>(auto_w) == 1024 &&
+              std::get<2>(auto_w) == std::get<2>(direct) && std::get<3>(auto_w) == std::get<3>(direct),
+          "fixed-workspace resident widening matches direct --prefill-chunk 1024 GPU K/V with zero stranded VRAM "
+          "(auto chunk=" +
+              std::to_string(std::get<1>(auto_w)) + " pos=" + std::to_string(std::get<2>(auto_w)) +
+              ", direct pos=" + std::to_string(std::get<2>(direct)) + "): " + std::get<4>(auto_w));
+  }
+
+  // Item 2c: --ctx max shortened below trained_ctx under resident_auto (priced_cut) still widens past 256 rows.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-ctxmax").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    reset_hooks();
+    g_layer_caps = true;
+    g_target_bytes = 4ull << 30;
+    g_expert_bytes = 512ull << 20;
+    g_ws_per_row = 256ull << 10;
+    g_seq_fixed_bytes = 64ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 128ull << 10;
+    g_est_runtime = true;
+    g_est_session = g_seq_fixed_bytes;
+    g_strata = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                  (320ull << 20);  // 2560 pos at 256r; 1024r takes +192 MiB -> 1024 pos (spills at trained_ctx)
+    g_link_rate_bytes_per_ms = 50e6;
+    g_pass_ms = {{256, 150}, {512, 160}, {1024, 170}};
+    g_pass_ms_mock = true;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.ctx_given = true;
+    eo.ctx_max = true;
+    // Cap host K/V RAM tightly so --ctx max shortens opt_.max_ctx below trained_ctx (asked_ctx != opt_.max_ctx)
+    // while still remaining >= 2048 tokens so 1024-row widening applies.
+    eo.kv_ram = int64_t(128ull << 20);
+    eo.speculative = false;
+    eo.drafter = "none";
+    eo.backend_options = "strata_from=1024";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    g_pass_ms_mock = false;
+    g_pass_ms.clear();
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+    check(loaded && e.prefill_chunk() > 256,
+          "--ctx max shortened under resident_auto (priced_cut) still widens past 256 rows (ctx=" +
+              std::to_string(loaded ? e.options().max_ctx : -1) + ", chunk=" +
+              std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
+  }
+
+  // Item 5b: Drafted model with --joint-fit on and 64 MiB persistent lazy prefill-module drop must NOT double-credit
+  // refit_vram_paid_ into joint_fit_of (cold Load 1 == warm Load 2).
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-jointcredit").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    delegated.set_expert_residency = hook_set_residency;
+    auto run_jf = [&]() {
+      reset_hooks();
+      g_expert_caps = g_mapped_experts = true;
+      g_model_experts = 8;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_mtp_bytes = 128ull << 20;
+      g_ws_per_row = 256ull << 10;
+      g_seq_fixed_bytes = 64ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 128ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      g_free_vram = reserve16 + g_target_bytes + 6 * g_expert_bytes + g_mtp_bytes + g_seq_fixed_bytes +
+                    256 * g_ws_per_row + (256ull << 20);
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = {{256, 28}, {512, 45}, {1024, 110}};
+      g_pass_ms_mock = true;
+      g_prefill_module_bytes = 64ull << 20;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = true;
+      eo.drafter = "mtp";
+      eo.joint_fit = "on";
+      eo.backend_options = "strata_from=1024";
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      return std::tuple{loaded, int(g_used_experts) - 1, loaded ? e.prefill_chunk() : 0, err};
+    };
+    const auto jf_cold = run_jf();
+    const auto jf_warm = run_jf();
+    delegated.link_rate = nullptr;
+    delegated.set_expert_residency = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+    check(std::get<0>(jf_cold) && std::get<0>(jf_warm) && std::get<1>(jf_cold) == std::get<1>(jf_warm) &&
+              std::get<2>(jf_cold) == std::get<2>(jf_warm),
+          "drafted --joint-fit on with 64 MiB lazy module drop does not double-credit VRAM (cold " +
+              std::to_string(std::get<1>(jf_cold)) + "@" + std::to_string(std::get<2>(jf_cold)) + ", warm " +
+              std::to_string(std::get<1>(jf_warm)) + "@" + std::to_string(std::get<2>(jf_warm)) + "): " +
+              std::get<3>(jf_cold));
+  }
+
+  // Item 6a: Runtime staleness self-healing (Engine::observe_prefill_compute): a bogus cached curve (500/600/700 ms)
+  // survives 2 consecutive mismatched clean full-width prompts and is automatically deleted on the 3rd.
+  {
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-stale").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_stale = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 560 MiB above 256r: at 1024r (+384 MiB ws), 176 MiB remains -> 1024 GPU K/V positions (< 4096 so resident_auto
+      // triggers, and >= 1024 so clean 1024-token prompts stay in resident K/V for observe_prefill_compute).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (560ull << 20);
+      g_link_rate_bytes_per_ms = 50e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=1024";
+      return eo;
+    };
+    {
+      EngineOptions eo = setup_stale();
+      g_pass_ms = {{256, 150}, {512, 160}, {1024, 170}};
+      g_pass_ms_mock = true;
+      Engine seed_e;
+      err.clear();
+      check(seed_e.load(model, eo, &err), "stale self-heal seed load: " + err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+    }
+    const auto files = list_pc_files(dir);
+    check(files.size() == 1, "stale self-heal seeded 1 pass-compute file");
+    if (!files.empty()) {
+      std::string key_line;
+      {
+        std::ifstream in(files[0]);
+        std::getline(in, key_line);
+      }
+      {
+        std::ofstream out(files[0], std::ios::trunc);
+        out << key_line << "\n256 5000\n512 6000\n1024 7000\n";
+      }
+      EngineOptions eo = setup_stale();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 1, "stale self-heal warm load hits seeded cache in 1 open: " + err);
+      if (loaded) {
+        const int prompt_len = e.prefill_chunk();
+        auto run_clean = [&]() {
+          Session s(&e);
+          std::string gerr;
+          if (!s.init(&gerr)) return false;
+          GenerateRequest rq;
+          rq.prompt.assign(size_t(prompt_len), 1);
+          rq.max_new_tokens = 1;
+          rq.sampling.temperature = 0;
+          GenerateResult res;
+          return generate(s, rq, {}, &res, &gerr) == 0;
+        };
+        const bool p1 = run_clean();
+        const bool exists1 = std::filesystem::exists(files[0], ec);
+        const bool p2 = run_clean();
+        const bool exists2 = std::filesystem::exists(files[0], ec);
+        const bool p3 = run_clean();
+        const bool exists3 = std::filesystem::exists(files[0], ec);
+        check(p1 && p2 && p3 && exists1 && exists2 && !exists3,
+              "observe_prefill_compute keeps stale cache for 2 prompts and deletes on 3rd (exists: " +
+                  std::to_string(exists1) + ", " + std::to_string(exists2) + ", " + std::to_string(exists3) + ")");
+      }
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // Item 6b: --ctx 256 where auto_prefill_rows would be 1024 must emit NO bogus "prefill_chunk" load adjustment
+  // and run 0 probes in 1 open.
+  {
+    reset_hooks();
+    g_layer_caps = true;
+    g_target_bytes = 4ull << 30;
+    g_expert_bytes = 512ull << 20;
+    g_ws_per_row = 512ull << 10;
+    g_seq_fixed_bytes = 640ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+    g_est_runtime = true;
+    g_est_session = g_seq_fixed_bytes;
+    g_strata = true;
+    g_total_vram = 16ull << 30;
+    g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                  (400ull << 20);
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 256;
+    eo.ctx_given = true;
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = false;
+    eo.drafter = "none";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    const auto& adj = e.load_adjustments();
+    const bool has_pf_adj = std::any_of(adj.begin(), adj.end(),
+                                        [](const LoadAdjustment& a) { return a.kind == "prefill_chunk"; });
+    int timed = 0;
+    for (const int n : g_pass_rows)
+      if (n >= 256) ++timed;
+    check(loaded && g_open_calls == 1 && timed == 0 && !has_pf_adj,
+          "--ctx 256 emits no bogus prefill_chunk load adjustment (chunk=" +
+              std::to_string(loaded ? e.prefill_chunk() : -1) + ", opens=" + std::to_string(g_open_calls) +
+              ", timed=" + std::to_string(timed) + ", has_adj=" + std::to_string(has_pf_adj) + "): " + err);
+  }
+
+  // PR #129 re-review Item A: SWA model whose session device bytes grow with prefill rows (session_row_bytes > 0)
+  // under --kv-method exact after a cold refit (which clears whole_session_at_). widen_prefill must price
+  // session_row_bytes and widen in 1 refit open (no retry_prefill reload cascade), and when post-lowering workspace
+  // slightly exceeds the pre-lowering estimate (g_widen_extra_ws > 0), re-place K/V into the live sessions_room
+  // without reloading.
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-swa-widen-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_swa = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_row_bytes = 128ull << 10;  // +96 MiB per session from 256 -> 1024 rows (SWA rings/stagings)
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 900 MiB above fixed + 256r ws: at 256r places 5120 (< 8192) exact GPU K/V positions; widening to 1024r takes
+      // +384 MiB ws (leaving 516 MiB), where ignoring +96 MiB SWA growth places 3072 positions (480 + 96 = 576 > 516
+      // -> refit_workspace fails and cascades reloads), whereas pricing session_row_bytes places 2048 (320 + 96 = 416
+      // <= 516 -> widens in 1 refit open).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (900ull << 20);
+      g_link_rate_bytes_per_ms = 500e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 8192;
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      return eo;
+    };
+    int cold_chunk = 0, cold_pos = 0, cold_opens = 0;
+    {
+      EngineOptions eo = setup_swa();
+      g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+      g_pass_ms_mock = true;
+      Engine cold_e;
+      err.clear();
+      const bool ok = cold_e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      cold_opens = g_open_calls;
+      cold_chunk = ok ? cold_e.prefill_chunk() : -1;
+      cold_pos = ok ? cold_e.kv_layout().device_positions : -1;
+      check(ok && cold_opens == 2 && cold_chunk == 1024 && cold_pos > 0 && cold_pos < 8192,
+            "SWA exact cold refit widens to 1024 rows in 2 opens without reload cascade (opens=" +
+                std::to_string(cold_opens) + ", chunk=" + std::to_string(cold_chunk) +
+                ", pos=" + std::to_string(cold_pos) + "): " + err);
+    }
+    {
+      EngineOptions eo = setup_swa();
+      Engine warm_e;
+      err.clear();
+      const bool ok = warm_e.load(model, eo, &err);
+      const int warm_chunk = ok ? warm_e.prefill_chunk() : -1;
+      const int warm_pos = ok ? warm_e.kv_layout().device_positions : -1;
+      check(ok && g_open_calls == 1 && warm_chunk == cold_chunk && warm_pos == cold_pos,
+            "SWA exact warm load matches cold refit in 1 open (opens=" + std::to_string(g_open_calls) +
+                ", chunk=" + std::to_string(warm_chunk) + ", pos=" + std::to_string(warm_pos) + "): " + err);
+    }
+    {
+      // Live refit_workspace re-placement fallback: post-lowering workspace is 128 MiB larger than pre-lowering
+      // estimate (516 - 128 = 388 < 416 MiB), so initial refit_workspace fails; widen_prefill re-places K/V into
+      // live sessions_room (1024 positions: 160 + 96 = 256 <= 388 MiB) with no reload.
+      EngineOptions eo = setup_swa();
+      g_widen_extra_ws = 128ull << 20;
+      Engine live_e;
+      err.clear();
+      const bool ok = live_e.load(model, eo, &err);
+      const int live_chunk = ok ? live_e.prefill_chunk() : -1;
+      const int live_pos = ok ? live_e.kv_layout().device_positions : -1;
+      check(ok && g_open_calls == 1 && live_chunk == 1024 && live_pos > 0 && live_pos < cold_pos,
+            "widen_prefill re-places K/V into live sessions_room when post-lowering ws exceeds estimate (opens=" +
+                std::to_string(g_open_calls) + ", chunk=" + std::to_string(live_chunk) +
+                ", pos=" + std::to_string(live_pos) + ", cold_pos=" + std::to_string(cold_pos) + "): " + err);
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // PR #129 re-review Item B1: observe_prefill_compute must NOT invalidate a cached curve on long prompts
+  // (> max probed depth, where real models accumulate quadratic attention) while still self-healing on
+  // comparable-depth prompts inside [min_probed..max_probed].
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pc-depth-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_depth = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 760 MiB above 256r: at 1024r (+384 MiB ws), 376 MiB remains -> >= 2048 GPU K/V positions (< 4096 so
+      // resident_auto triggers and probes {256, 512, 1024}, while 2048-token prompts fit in resident K/V).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (760ull << 20);
+      g_link_rate_bytes_per_ms = 50e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=2048";
+      return eo;
+    };
+    {
+      EngineOptions eo = setup_depth();
+      g_pass_ms = {{256, 150}, {512, 160}, {1024, 170}};
+      g_pass_ms_mock = true;
+      Engine seed_e;
+      err.clear();
+      check(seed_e.load(model, eo, &err), "depth-bound seed load: " + err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+    }
+    const auto files = list_pc_files(dir);
+    check(files.size() == 1, "depth-bound seeded 1 pass-compute file");
+    if (!files.empty()) {
+      std::string key_line;
+      {
+        std::ifstream in(files[0]);
+        std::getline(in, key_line);
+      }
+      {
+        std::ofstream out(files[0], std::ios::trunc);
+        out << key_line << "\n256 5000\n512 6000\n1024 7000\n";
+      }
+      EngineOptions eo = setup_depth();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 1 && e.prefill_chunk() == 1024 && e.kv_layout().device_positions >= 2048,
+            "depth-bound warm load hits cache with >=2048 GPU K/V positions: " + err);
+      if (loaded) {
+        auto run_prompt = [&](int len) {
+          Session s(&e);
+          std::string gerr;
+          if (!s.init(&gerr)) return false;
+          GenerateRequest rq;
+          rq.prompt.assign(size_t(len), 1);
+          rq.max_new_tokens = 1;
+          rq.sampling.temperature = 0;
+          GenerateResult res;
+          return generate(s, rq, {}, &res, &gerr) == 0;
+        };
+        bool ok_long = true;
+        for (int i = 0; i < 4; ++i) ok_long = ok_long && run_prompt(2048);
+        const bool kept_after_long = std::filesystem::exists(files[0], ec);
+        check(ok_long && kept_after_long,
+              "observe_prefill_compute ignores prompts longer than probed max_rows (2048 > 1024)");
+        bool ok_short = true;
+        for (int i = 0; i < 3; ++i) ok_short = ok_short && run_prompt(1024);
+        const bool deleted_after_probed = !std::filesystem::exists(files[0], ec);
+        check(ok_short && deleted_after_probed,
+              "observe_prefill_compute still invalidates on 3 comparable-depth (1024-token) prompts");
+      }
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // PR #129 re-review Item B2: observe_prefill_compute must NOT invalidate downward (diff < 0) when cached compute
+  // is clamped to 0 ms (overlapped DMA hiding compute).
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pc-zero-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_zero = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 1024ull << 20;  // 1 GiB/layer so 6 of 8 fit cleanly (7th needs 1024 MiB > 560 MiB)
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // Fits 6 of 8 dense layers (2 layers = 2 GiB streamed per pass) + 1024r ws + >=1024 GPU K/V positions.
+      // At 5 GB/s link rate, 2 GiB streamed = ~429 ms expected_ms even with 0 ms cached compute, while mock
+      // prefill finishes in a few ms (diff ~ -425 ms < -thresh).
+      g_free_vram = reserve16 + g_target_bytes + 6 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (560ull << 20);
+      g_link_rate_bytes_per_ms = 5e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=1024";
+      return eo;
+    };
+    {
+      EngineOptions eo = setup_zero();
+      g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+      g_pass_ms_mock = true;
+      Engine seed_e;
+      err.clear();
+      check(seed_e.load(model, eo, &err), "zero-clamp seed load: " + err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+    }
+    const auto files = list_pc_files(dir);
+    check(files.size() == 1, "zero-clamp seeded 1 pass-compute file");
+    if (!files.empty()) {
+      std::string key_line;
+      {
+        std::ifstream in(files[0]);
+        std::getline(in, key_line);
+      }
+      {
+        std::ofstream out(files[0], std::ios::trunc);
+        out << key_line << "\n256 0\n512 0\n1024 0\n";
+      }
+      EngineOptions eo = setup_zero();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 1 && e.kv_layout().device_positions >= e.prefill_chunk(),
+            "zero-clamp warm load hits cache (opens=" + std::to_string(g_open_calls) +
+                ", pos=" + std::to_string(loaded ? e.kv_layout().device_positions : -1) +
+                ", chunk=" + std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
+      if (loaded) {
+        const int prompt_len = e.prefill_chunk();
+        bool ok_runs = true;
+        for (int i = 0; i < 4; ++i) {
+          Session s(&e);
+          std::string gerr;
+          if (!s.init(&gerr)) {
+            ok_runs = false;
+            break;
+          }
+          GenerateRequest rq;
+          rq.prompt.assign(size_t(prompt_len), 1);
+          rq.max_new_tokens = 1;
+          rq.sampling.temperature = 0;
+          GenerateResult res;
+          if (generate(s, rq, {}, &res, &gerr) != 0) ok_runs = false;
+        }
+        check(ok_runs && std::filesystem::exists(files[0], ec),
+              "observe_prefill_compute skips downward invalidation when cached compute is clamped to 0 ms");
+      }
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
+int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
+                           flyx_backend_api& delegated);
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   // Isolate tests from the host machine's physical RAM, CMA, cgroup limits, and /proc/zoneinfo so results are
@@ -3354,6 +4647,7 @@ int main(int argc, char** argv) {
   delegated.seq_new_in = hook_seq_new_in;
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
+  delegated.read = hook_read;
   delegated.seq_new = hook_seq_new;
   delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
@@ -3410,7 +4704,17 @@ int main(int argc, char** argv) {
     pass_widths(model, &delegated);
     return flyx::test::finish("elastic_load_test --widths");
   }
+  return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
+}
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
+                           flyx_backend_api& delegated) {
+  std::string err;
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
   std::vector<int32_t> ref_tokens;
   {
@@ -5528,7 +6832,7 @@ int main(int argc, char** argv) {
       const std::string dir = (std::filesystem::temp_directory_path() / "flyx-elastic-concurrent-room").string();
       std::error_code ec;
       std::filesystem::remove_all(dir, ec);
-      const std::string exe = argv[0];
+      const std::string exe = argv0;
       // Seed one record so the target path is known before both child processes hammer it concurrently.
       check(run_process(exe, {"--room-writer", model, dir, "1", "64", probe_eo.backend}) == 0,
             "concurrent room cache: seed writer succeeds");
@@ -6176,6 +7480,129 @@ int main(int argc, char** argv) {
                   std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
                   std::to_string(positions[1]) + ")");
       }
+    // Fully resident loads: the same consistency across the 400 vs 380 MiB threshold (every layer resident on the GPU,
+    // no offload), plus compute-vs-K/V trade with measured pass compute C(rows) (Load 1 == Load 2).
+    for (const int at : {1024, 4096}) {
+      int rows[2] = {}, positions[2] = {};
+      for (const uint64_t over : {400ull << 20, 380ull << 20}) {
+        device(512ull << 10, 0, 0);
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+        g_seq_fixed_bytes = 640ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes;
+        g_strata = true;
+        // All 8 layers resident + least session beside 256-row passes + `over` past them.
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                      256 * g_ws_per_row + over;
+        EngineOptions eo = options();
+        eo.kv_ram = int64_t(4ull << 30);
+        eo.backend_options = "strata_from=" + std::to_string(at);
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        const int i = over == (400ull << 20) ? 0 : 1;
+        rows[i] = loaded ? e.prefill_chunk() : -1;
+        positions[i] = loaded ? e.kv_layout().device_positions : -1;
+        check(loaded && g_used_layers == 0 && g_open_calls == 1,
+              "fully resident, the estimate's session (switch " + std::to_string(at) + ", " +
+                  std::to_string(over >> 20) + " MiB past the least): all resident, one open (cap " +
+                  std::to_string(g_used_layers) + ", opens " + std::to_string(g_open_calls) + ", " +
+                  std::to_string(rows[i]) + " rows, " + std::to_string(positions[i]) + " positions): " + err);
+      }
+      check(rows[0] == rows[1] && rows[0] < 1024 && positions[0] == positions[1],
+            "fully resident: passes priced against the session's positions whether the automatic ones fit or not "
+            "(switch " + std::to_string(at) + ": " + std::to_string(rows[0]) + " rows beside " +
+                std::to_string(positions[0]) + " positions, " + std::to_string(rows[1]) + " beside " +
+                std::to_string(positions[1]) + ")");
+    }
+    // Fully resident with measured pass compute C(rows): a non-linear compute curve trades GPU K/V positions for
+    // 1,024-row passes (both cold Load 1 via refit and warm Load 2), while a linear curve keeps narrow passes and
+    // more GPU K/V positions.
+    {
+      const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+      const std::string dir = (std::filesystem::temp_directory_path() / "flyx-resident-compute-test").string();
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, dir.c_str(), 1);
+#endif
+      delegated.link_rate = hook_link_rate;
+      auto run_res = [&](const std::string& bopt, const std::vector<std::pair<int, int>>& curve) {
+        device(512ull << 10, 0, 0);
+        g_layer_caps = true;
+        g_expert_bytes = 512ull << 20;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+        g_seq_fixed_bytes = 640ull << 20;
+        g_est_runtime = true;
+        g_est_session = g_seq_fixed_bytes;
+        g_strata = true;
+        g_free_vram = g_target_bytes + 8 * g_expert_bytes +
+                      plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_seq_fixed_bytes +
+                      256 * g_ws_per_row + (400ull << 20);
+        g_link_rate_bytes_per_ms = 50e6;  // 50 GB/s (PCIe 5.0 x16)
+        g_pass_ms = curve;
+        g_pass_ms_mock = true;
+        EngineOptions eo = options();
+        eo.kv_ram = int64_t(4ull << 30);
+        eo.backend_options = "strata_from=1024," + bopt;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+        const int rows = loaded ? e.prefill_chunk() : -1;
+        const int pos = loaded ? e.kv_layout().device_positions : -1;
+        const int opens = g_open_calls;
+        int timed = 0;
+        for (const int n : g_pass_rows)
+          if (n >= 256) ++timed;
+        return std::tuple{loaded, rows, pos, opens, timed, err};
+      };
+      const std::vector<std::pair<int, int>> nonlinear = {{256, 150}, {512, 160}, {1024, 170}};
+      const auto nl_cold = run_res("moe_nvfp4=2", nonlinear);
+      const auto nl_warm = run_res("moe_nvfp4=2", nonlinear);
+      check(std::get<0>(nl_cold) && std::get<1>(nl_cold) > 256 && std::get<3>(nl_cold) == 2 &&
+                std::get<4>(nl_cold) >= 9,
+            "fully resident compute (non-linear, cold): widens past 256 rows via refit (" +
+                std::to_string(std::get<1>(nl_cold)) + " rows, " + std::to_string(std::get<2>(nl_cold)) +
+                " positions, opens " + std::to_string(std::get<3>(nl_cold)) + ", timed " +
+                std::to_string(std::get<4>(nl_cold)) + "): " + std::get<5>(nl_cold));
+      check(std::get<0>(nl_warm) && std::get<1>(nl_warm) == std::get<1>(nl_cold) &&
+                std::get<2>(nl_warm) == std::get<2>(nl_cold) && std::get<3>(nl_warm) == 1 && std::get<4>(nl_warm) == 0,
+            "fully resident compute (non-linear, warm): matches cold load in 1 open (" +
+                std::to_string(std::get<1>(nl_warm)) + " rows, " + std::to_string(std::get<2>(nl_warm)) +
+                " positions, opens " + std::to_string(std::get<3>(nl_warm)) + ", timed " +
+                std::to_string(std::get<4>(nl_warm)) + "): " + std::get<5>(nl_warm));
+      const std::vector<std::pair<int, int>> linear = {{256, 0}, {512, 0}, {1024, 0}};
+      const auto lin_cold = run_res("moe_nvfp4=1", linear);
+      const auto lin_warm = run_res("moe_nvfp4=1", linear);
+      check(std::get<0>(lin_cold) && std::get<1>(lin_cold) == 256 &&
+                std::get<2>(lin_cold) > std::get<2>(nl_cold) && std::get<3>(lin_cold) == 2 &&
+                std::get<4>(lin_cold) >= 9,
+            "fully resident compute (flat/fast, cold): keeps 256-row passes and more GPU K/V (" +
+                std::to_string(std::get<1>(lin_cold)) + " rows vs " + std::to_string(std::get<1>(nl_cold)) + ", " +
+                std::to_string(std::get<2>(lin_cold)) + " positions vs " + std::to_string(std::get<2>(nl_cold)) +
+                ", opens " + std::to_string(std::get<3>(lin_cold)) + "): " + std::get<5>(lin_cold));
+      check(std::get<0>(lin_warm) && std::get<1>(lin_warm) == std::get<1>(lin_cold) &&
+                std::get<2>(lin_warm) == std::get<2>(lin_cold) && std::get<3>(lin_warm) == 1 &&
+                std::get<4>(lin_warm) == 0,
+            "fully resident compute (linear, warm): matches cold load in 1 open (" +
+                std::to_string(std::get<1>(lin_warm)) + " rows, " + std::to_string(std::get<2>(lin_warm)) +
+                " positions, opens " + std::to_string(std::get<3>(lin_warm)) + "): " + std::get<5>(lin_warm));
+      delegated.link_rate = nullptr;
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, saved_dir.c_str());
+#else
+      if (saved_dir.empty()) unsetenv(env::kStrataProfileDir);
+      else setenv(env::kStrataProfileDir, saved_dir.c_str(), 1);
+#endif
+      std::filesystem::remove_all(dir, ec);
+    }
     // The default context (8,192; the GPU cuts it to 5,120 beside every expert, 132 MiB short of all of it): an expert
     // fewer and the whole context, one reload.  Before: 5,120 tokens.  --ctx max, the model's whole context gigabytes
     // short, more than every expert holds: the shorter context stays, every expert with it.
@@ -6202,6 +7629,7 @@ int main(int argc, char** argv) {
     test_qsa_fit(model, delegated);
     test_reclaim_invariants(model, delegated);
     test_host_keep_engine_path(model);
+    test_pr129_review_fixes(model, delegated);
   }
 
   return flyx::test::finish("elastic_load_test");
