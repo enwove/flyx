@@ -247,7 +247,7 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
     }
   }
   if (source) *source = cached ? "cached" : "measured";
-  kept.emplace_back(key, r);
+  if (r.link > 0) kept.emplace_back(key, r);
   select_active_rates(o, &r);
   return r;
 }
