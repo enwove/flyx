@@ -337,6 +337,20 @@ void choices() {
       check(err.find(tiers.id + ":IQ4_XS  (") != std::string::npos && err.find('@') == std::string::npos,
             ".flyx files: no @ for main (" + err + ")");
     }
+    {  // a file no name can take (a space) is no tier: its quantization is no other's, listed once
+      flyx::hub::Repo spaced;
+      spaced.id = "acme/Tiny-flyx";
+      spaced.files = {file("Tiny-Q8_0.flyx", 1), file("Alternate model-Q8_0.flyx", 1), file("Tiny-Q4_K_M.FLYX", 1)};
+      flyx::hub::select(spaced, {spaced.id}, &files, &err);
+      size_t q8 = 0;
+      for (size_t at = err.find(":Q8_0  ("); at != std::string::npos; at = err.find(":Q8_0  (", at + 1)) ++q8;
+      check(q8 == 1 && err.find("Alternate model") == std::string::npos &&
+                err.find(spaced.id + ":Q4_K_M  (") != std::string::npos,
+            ".flyx files: a name no name can take no tier, .FLYX one (" + err + ")");
+      check(flyx::hub::select(spaced, {spaced.id, "Q8_0"}, &files, &err) && files.size() == 1 &&
+                files[0].path == "Tiny-Q8_0.flyx",
+            ".flyx files: :Q8_0 the tier's, not ambiguous with a file no name can take (" + err + ")");
+    }
     {  // the tiers the dashboard lists, each by the name that loads it: its quantization, else its file name
       const auto listed = flyx::hub::flyx_tiers(tiers);
       std::string got;

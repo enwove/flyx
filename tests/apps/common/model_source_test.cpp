@@ -270,6 +270,19 @@ int main(int argc, char** argv) {
     check(ok && file_of() == "Ink-Tiny-Q8_0.flyx" && f.tier_drafter == "mtp" && !f.notes.empty(),
           "from the cache, one tier fetched: the manifest's pick and its drafter, the tier it names not fetched "
           "no refusal" + (ok ? ": " + f.tier_drafter : ": " + err));
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("picks Ink-Tiny-Q4_K_M.flyx for this machine") != std::string::npos &&
+              err.find("Name a tier (acme/Ink-Tiers-flyx:QUANT); it has:\n  acme/Ink-Tiers-flyx:Q8_0") !=
+                  std::string::npos,
+          "from the cache, the pick not fetched and one other tier: refused, that tier listed: " + err);
+    // From the cache with no tier at the top (one in a directory): the manifest picks, and its pick is refused
+    // rather than the file in the directory served.
+    fs::create_directories(snap / "sub");
+    fs::rename(snap / "Ink-Tiny-Q8_0.flyx", snap / "sub" / "Ink-Tiny-Q8_0.flyx");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
+              err.find("none is at the repository's top") != std::string::npos,
+          "from the cache, a file in a directory alone: the manifest's pick refused, not that file served: " + err);
   }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);

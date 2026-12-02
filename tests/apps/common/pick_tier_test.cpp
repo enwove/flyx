@@ -228,5 +228,18 @@ int main() {
   check(refused(R"({"format": 1, "model": )" + std::string(100, '[') + std::string(100, ']') + "}",
                 "nested more than 64 deep"),
         "a manifest nested past 64 levels refused before it is parsed");
+  // The repository's listing not known (a snapshot read offline): any name a tier can have, as the Hub's listing takes
+  // them (".flyx" in any case), and no other.
+  const auto named = [&](const std::string& file) {
+    TierPick p;
+    std::string e;
+    const std::string text = one_card(R"("vram_gb": 16, "card_mib": 16303, "headless": false, "long_context": )"
+                                      R"({"file": ")" + file + R"(", "drafter": "mtp", "ctx": {"16": 1}})");
+    return pick_tier(text, {}, machine(16303, true, 16), false, &p, &e) ? p.file : "refused: " + e;
+  };
+  check(named("Tiny-Q8_0.FLYX") == "Tiny-Q8_0.FLYX", "listing not known: .FLYX taken as the Hub takes it");
+  for (const std::string bad : {"sub/Tiny-Q8_0.flyx", "Tiny Q8_0.flyx", "Tiny@Q8_0.flyx", "Tiny-Q8_0.gguf"})
+    check(named(bad).find("which is no .flyx tier at the repository's top") != std::string::npos,
+          "listing not known: a name no tier can have refused: " + bad);
   return flyx::test::finish("pick_tier_test");
 }

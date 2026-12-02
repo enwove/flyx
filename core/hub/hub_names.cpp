@@ -518,11 +518,12 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
            false;
   files->clear();
   // .flyx files at the top of the repository, a quantization each (flyx pack's): chosen by the quantization their
-  // names carry, as GGUFs are, one file at each step or the name is ambiguous. Files in directories are no tiers: a
-  // repository with none at its top serves its one .flyx file to a name without a quantization, and nothing else.
+  // names carry, as GGUFs are, one file at each step or the name is ambiguous. Files in directories, and names no
+  // name can take, are no tiers (flyx_tier_path): a repository with none serves its one .flyx file to a name without
+  // a quantization, and nothing else.
   std::vector<const RepoFile*> tiers;
   for (const RepoFile* f : flyx)
-    if (f->path.find('/') == std::string::npos) tiers.push_back(f);
+    if (flyx_tier_path(f->path)) tiers.push_back(f);
   const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
   const std::vector<FlyxTier> named = flyx_tiers(r);  // a tier's selector: its file name where two share a quantization
   auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
@@ -577,6 +578,10 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
          false;
 }
 
+bool flyx_tier_path(const std::string& path) {
+  return path.find('/') == std::string::npos && detail::lower(path).ends_with(".flyx") && detail::valid_word(path);
+}
+
 std::vector<FlyxTier> flyx_tiers(const Repo& r) {
   std::vector<FlyxTier> out;
   if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
@@ -588,8 +593,7 @@ std::vector<FlyxTier> flyx_tiers(const Repo& r) {
   if (config && safetensors) return out;
   std::map<std::string, int> carried;
   for (const RepoFile& f : r.files)
-    if (f.path.find('/') == std::string::npos && detail::lower(f.path).ends_with(".flyx") &&
-        detail::valid_word(f.path))  // a file no name can take (a space, '@', over 100 bytes) is no tier
+    if (flyx_tier_path(f.path))  // a file no name can take (a space, '@', over 100 bytes) is no tier
       out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
   // By its quantization when no other tier carries it and a name can take it as one (not a GGUF's file name, which
   // select() reads as one), else by its file name.

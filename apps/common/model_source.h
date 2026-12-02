@@ -73,7 +73,7 @@ struct Machine {
 // none for cpu_ref or where no backend opens, probe_error its reason) and the host's memory.
 Machine this_machine(const EngineOptions& eo);
 
-// What a name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json at its top, chooses by.
+// What a name without a tier, of a repository of .flyx tiers with a flyx-tiers.json at its top, chooses by.
 struct TierChoice {
   bool prefer_quality = false;       // --prefer quality: the entry's quality pick before its long_context one
   std::function<Machine()> machine;  // read only when a manifest is to choose; unset: none chosen (name one)

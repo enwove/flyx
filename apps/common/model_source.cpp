@@ -632,8 +632,8 @@ bool read_manifest(const std::string& text, const std::vector<std::string>& file
       ManifestPick pick;
       pick.file = p["file"].get<std::string>();
       pick.drafter = p["drafter"].get<std::string>();
-      const bool at_top = pick.file.ends_with(".flyx") && pick.file.find('/') == std::string::npos;
-      if (files.empty() ? !at_top : std::find(files.begin(), files.end(), pick.file) == files.end())
+      if (files.empty() ? !hub::flyx_tier_path(pick.file)
+                        : std::find(files.begin(), files.end(), pick.file) == files.end())
         return bad(where + " names " + pick.file + ", which is no .flyx tier at the repository's top");
       if (!p.contains("ctx") || !p["ctx"].is_object()) return bad(where + ".ctx is no object");
       for (const auto& [ram, tokens] : p["ctx"].items()) {
@@ -744,24 +744,32 @@ std::string gigabytes(uint64_t n) {
 constexpr const char* kTiersFile = "flyx-tiers.json";
 constexpr uint64_t kTiersMaxBytes = 1u << 20;
 
-// A name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json: the tier it picks for this
-// machine in *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left
-// empty where the repository has no manifest or a tier alone, or the machine no GPU: select() then serves its tier or
-// asks for a name, as without a manifest.  A repository read from the cache (offline, or the Hub not reached) lists
-// the files fetched alone: its manifest, there, says it has several tiers, the files it names are taken at their
-// word, and a pick not in the cache is refused rather than another tier served.
+// A name without a tier, of a repository of .flyx tiers with a flyx-tiers.json: the tier it picks for this machine in
+// *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left empty where
+// the repository has no manifest, or no tier (a GGUF model's, say), or the machine no GPU: select() then serves its
+// tier or asks for a name, as without a manifest.  A repository read from the cache (offline, or the Hub not reached)
+// lists the files fetched alone, its tiers fetched or not: the files the manifest names are taken at their word (a
+// tier's name, flyx_tier_path), and a pick not in the cache is refused rather than another file served.
 bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic<bool>* stop,
                  std::vector<hub::RepoFile>* files, std::string* note, std::string* drafter, std::string* err,
                  const PathAllowFn& allow_path) {
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
                                      [](const hub::RepoFile& f) { return f.path == kTiersFile; });
-  if (tiers.size() < (r.from_cache ? 1u : 2u) || manifest == r.files.end() || !choice.machine) return true;
-  // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal.
+  if (manifest == r.files.end() || !choice.machine || !hub::gguf_choices(r).empty() ||
+      (tiers.empty() && !r.from_cache))
+    return true;
+  // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
+  // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
   const auto refuse = [&](const std::string& why) {
     std::vector<hub::RepoFile> ignored;
     std::string listing;
-    hub::select(r, {r.id, "", r.revision}, &ignored, &listing);
+    if (hub::select(r, {r.id, "", r.revision}, &ignored, &listing)) {
+      const std::string rev = r.revision.empty() || r.revision == "main" ? "" : "@" + r.revision;
+      listing = "Name a tier (" + r.id + ":QUANT" + rev + ")";
+      listing += tiers.empty() ? std::string(": none is at the repository's top") : "; it has:";
+      for (const hub::FlyxTier& t : tiers) listing += "\n  " + r.id + ":" + t.selector + rev;
+    }
     return *err = r.id + ": " + why + ". " + listing, false;
   };
   // The card before the manifest: with no GPU (cpu_ref) no entry is this machine's, and nothing is fetched.

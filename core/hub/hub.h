@@ -192,6 +192,9 @@ struct FlyxTier {
   std::string selector;
 };
 std::vector<FlyxTier> flyx_tiers(const Repo& r);
+// Whether a path is a .flyx tier's as a repository holds one: at its top, ".flyx" in any case, and a name can take
+// it (no space or '@', at most 100 bytes).  select() and flyx_tiers() list by it; a flyx-tiers.json's file is one.
+bool flyx_tier_path(const std::string& path);
 // The MTP layer in a GGUF of its own beside the models (unsloth: MTP/mtp-*.gguf), or nullptr.
 const RepoFile* mtp_file(const Repo& r);
 // The multimodal vision projector in a GGUF beside the models (e.g. mmproj-BF16.gguf), or nullptr.

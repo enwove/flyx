@@ -361,8 +361,8 @@ PcieCounters pcie_counters(bool query_cap) {
 
 // Whether a display is active on the card: the desktop's memory on it is what a headless card of the same memory
 // has to spare, so a tier measured on one is not the other's.  Display mode (a monitor connected) where the driver
-// does not tell the active state.  No card memory where MIG is on: the bus ID names the whole card, and the CUDA
-// device is a slice of it, whose memory is the runtime's total.
+// does not tell the active state.  No card memory where MIG is on or its state is not known: the bus ID names the
+// whole card, and the CUDA device may be a slice of it, whose memory is the runtime's total.
 void card_of(uint64_t* mem_card, int32_t* display) {
   *mem_card = 0;
   *display = -1;
@@ -376,9 +376,13 @@ void card_of(uint64_t* mem_card, int32_t* display) {
   }
   const Nvml& n = g_nvml;
   NvmlMemory m{};
-  unsigned int mig = 0, pending = 0;  // a card without MIG: the call not supported, or no such call
-  const bool sliced = n.mig_mode && n.mig_mode(n.dev, &mig, &pending) == 0 && mig != 0;
-  if (!sliced && n.memory(n.dev, &m) == 0) *mem_card = m.total;
+  // The whole card where it has no MIG (no such call, NVML_ERROR_NOT_SUPPORTED) or MIG is off; MIG on, or a query
+  // that failed otherwise, leaves the runtime's total to stand in.
+  constexpr int kNvmlNotSupported = 3;
+  unsigned int mig = 0, pending = 0;
+  const int mig_status = n.mig_mode ? n.mig_mode(n.dev, &mig, &pending) : kNvmlNotSupported;
+  const bool whole_card = mig_status == kNvmlNotSupported || (mig_status == 0 && mig == 0);
+  if (whole_card && n.memory(n.dev, &m) == 0) *mem_card = m.total;
   int state = 0;
   if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
       (n.display_mode && n.display_mode(n.dev, &state) == 0))
