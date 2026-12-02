@@ -1587,6 +1587,11 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           m->states.index.at(size_t(a.index_state)).group = a.group;
         }
         m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
+        a.window = x.window;
+        // as attention(): a window's cache binary16 (its per-head kernel's); sinks marked where it has them
+        // (strata_takes: the low-bit copy's kernels take none), never read
+        if (x.window > 0) m->states.kv.at(size_t(a.kv)).fp8 = false;
+        if (x.sinks >= 0) a.sinks = reinterpret_cast<float*>(const_cast<uint8_t*>(kShaped));
         put_block(m, i, std::move(a));
         break;
       }
@@ -2778,6 +2783,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 
   const auto& is_expert = offload.experts;
   uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0, ple_reader_pages = 0;
+  std::vector<char> is_moe_bias(static_cast<size_t>(nw), 0);  // an MoE block's expert biases, counted with the block
+  uint64_t moe_bias_target = 0, moe_bias_draft = 0;
   bool file_backed = true;
   std::vector<int> host_embeds;  // the embedding tables bind pins in host memory (pack_host / mat_host)
   std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
@@ -2819,6 +2826,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
       }
     } else if (b.kind == FLYX_BLOCK_MOE) {
+      // The experts' biases go up as float32 (moe(): the gate's and up's as one [E, 2 I] table, the down's [E, H]),
+      // in model memory whether the layer maps experts or not (ExpertAddressSpace::rows carves them there too).
+      const uint64_t gu = b.moe.gate_b >= 0 || b.moe.up_b >= 0 ? 2 * uint64_t(b.moe.inter) : 0;
+      const uint64_t E = uint64_t(b.moe.n_experts), dn = b.moe.down_b >= 0 ? uint64_t(b.moe.hidden) : 0;
+      (is_mtp_blk[size_t(i)] ? moe_bias_draft : moe_bias_target) += E * (gu + dn) * sizeof(float);
+      for (int w : {b.moe.gate_b, b.moe.up_b, b.moe.down_b})
+        if (w >= 0 && w < nw) is_moe_bias[size_t(w)] = 1;
       // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
       // A layer the CPU path does not compute (gpt-oss's) gives up experts on mapped pages only
       // (OffloadPlan::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
@@ -2990,11 +3004,12 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
   }
 
-  uint64_t target_bytes = 0, dv_bytes = dv_extra, cur_draft_bytes = 0, nvfp4_draft_bytes = 0;
+  uint64_t target_bytes = moe_bias_target, dv_bytes = dv_extra, cur_draft_bytes = moe_bias_draft,
+           nvfp4_draft_bytes = moe_bias_draft;
   const bool compact = bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4;
   for (int i = 0; i < nw; ++i) {
     const flyx_tensor_view* v = desc->weights[i].t;
-    if (!v || is_vis[size_t(i)]) continue;
+    if (!v || is_vis[size_t(i)] || is_moe_bias[size_t(i)]) continue;
     if (!streamed.host_weight.empty() && streamed.host_weight[size_t(i)] && !is_drafter[size_t(i)] &&
         !is_dv_w[size_t(i)] && !is_expert[size_t(i)]) continue;
     if (is_expert[size_t(i)]) {
@@ -3059,6 +3074,13 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
         qsa_kv[size_t(b.attn.kv)] = true;
     }
   }
+  // The caches attention() keeps binary16 under --kv fp8: an attention block's window's (its per-head kernel's).
+  std::vector<char> window16(size_t(std::max(0, desc->n_states)), 0);
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    const flyx_block& b = desc->blocks[i];
+    if (b.kind == FLYX_BLOCK_ATTN && b.attn.window > 0 && b.attn.kv >= 0 && b.attn.kv < desc->n_states)
+      window16[size_t(b.attn.kv)] = 1;
+  }
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
     if (state.kind == FLYX_STATE_INDEXER) {
@@ -3072,7 +3094,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       out->qsa_index_bytes_per_position += per_pos;
     }
     if (state.kind != FLYX_STATE_KV || state.draft) continue;
-    const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
+    const bool fp8 = opts && opts->kv_fp8 && state.layers == 1 && !window16[size_t(i)];
     const uint64_t head_bytes = fp8 ? state.head_dim + sizeof(float) : state.head_dim * sizeof(uint16_t);
     // A sliding window's cache is a ring of its window's slots once the context passes them (KvBuf::swa_ring): fixed
     // state, as a gated delta net's, not a position's K/V (Inkling-2's 40 window visits beside its 8 global ones).

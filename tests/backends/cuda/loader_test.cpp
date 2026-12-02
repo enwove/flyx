@@ -1505,6 +1505,120 @@ void mapped_expert_biases(bool stacked) {
   require(follow, ("each expert's biases at the slot its routes map to (" + what + ")").c_str());
 }
 
+// An MoE block's expert biases, gpt-oss's (the gate's and up's, their matrices stacked at load, and the down's) and a
+// fused gate|up's down biases alone, every expert on the GPU: against the same block without them (nor their tensors),
+// the estimate's weights and the open's grow by the biases in float32 ([E, 2 I] for gate|up, [E, H] for down).  With
+// VMM's fallback, so that no arena piece holds the difference.
+void biased_expert_estimates() {
+  struct VmmFallbackGuard {
+    VmmFallbackGuard() { vmm_fallback_for_test(true); }
+    ~VmmFallbackGuard() { vmm_fallback_for_test(false); }
+  } guard;
+  constexpr int H = 256, I = 512, E = 8, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0), router_w(size_t(E) * H, 0), head_w(size_t(V) * H, 0);
+  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0), down_w(size_t(E) * H * I, 0);
+  const std::vector<float> norm_w(H, 1.f), gate_b(size_t(E) * I, 0.5f), up_b(size_t(E) * I, 0.25f),
+      down_b(size_t(E) * H, 0.125f);
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gu{"gate_up", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_gate{"gate", FLYX_DT_BF16, 3, {E, I, H}, gu_w.data(), gu_w.size()};
+  flyx_tensor_view tv_up{"up", FLYX_DT_BF16, 3, {E, I, H}, gu_w.data() + gu_w.size() / 2, gu_w.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_tensor_view tv_down_b{"down_b", FLYX_DT_F32, 2, {E, H}, down_b.data(), down_b.size() * 4};
+  flyx_tensor_view tv_gate_b{"gate_b", FLYX_DT_F32, 2, {E, I}, gate_b.data(), gate_b.size() * 4};
+  flyx_tensor_view tv_up_b{"up_b", FLYX_DT_F32, 2, {E, I}, up_b.data(), up_b.size() * 4};
+  const flyx_backend_api* api = flyx_backend_get_api();
+  for (const bool stacked : {true, false}) {
+    // The block, its biases or not: the biases' tensors past the others, so that the desc without them lists none
+    std::vector<flyx_weight> weights;
+    flyx_block blocks[3]{};
+    flyx_model_desc d{};
+    auto describe = [&](bool biased) {
+      weights = {{&tv_embed}, {&tv_norm}, {&tv_router}, {stacked ? &tv_gate : &tv_gu}, {&tv_down}, {&tv_head}};
+      blocks[0] = {};
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      blocks[1] = {};
+      blocks[1].kind = FLYX_BLOCK_MOE;
+      auto& mb = blocks[1].moe;
+      mb.hidden = H;
+      mb.inter = I;
+      mb.n_experts = E;
+      mb.top_k = 2;
+      mb.gating = 1;
+      mb.norm_weights = 1;
+      mb.route_scale = 1.f;
+      mb.norm_eps = 1e-20f;
+      mb.norm = {1, 0, 0.0, 1e-6};
+      mb.router = 2;
+      mb.router_bias = -1;
+      mb.down = 4;
+      mb.post_conv = mb.res_query = mb.sconv = -1;
+      mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+      mb.router_logit_b = -1;
+      mb.gate_up = 3;
+      mb.gate = mb.up = mb.gate_b = mb.up_b = mb.down_b = -1;
+      if (stacked) {  // gpt-oss's: gate and up apart, its clamped SwiGLU
+        mb.gate_up = -1;
+        mb.gate = 3;
+        mb.up = int(weights.size());
+        weights.push_back({&tv_up});
+        mb.act = FLYX_MOE_SWIGLU_OAI, mb.act_alpha = 1.702f, mb.act_limit = 7.f;
+      }
+      if (biased) {
+        mb.down_b = int(weights.size());
+        weights.push_back({&tv_down_b});
+        if (stacked) {
+          mb.gate_b = int(weights.size());
+          weights.push_back({&tv_gate_b});
+          mb.up_b = int(weights.size());
+          weights.push_back({&tv_up_b});
+        }
+      }
+      blocks[2] = {};
+      blocks[2].kind = FLYX_BLOCK_HEAD;
+      blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+      d = {};
+      d.hidden = H;
+      d.vocab = V;
+      d.weights = weights.data();
+      d.n_weights = int(weights.size());
+      d.blocks = blocks;
+      d.n_blocks = 3;
+    };
+    const std::string what = stacked ? "gate, up and down biases" : "down biases";
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=bf16";
+    flyx_load_estimate est{}, plain{};
+    describe(false);
+    require(estimate_load(&d, &opts, 0, 0, &plain) == 0, ("estimate the MoE block without " + what).c_str());
+    describe(true);
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, ("estimate an MoE block with " + what).c_str());
+    const uint64_t biases = uint64_t(E) * ((stacked ? 2 * I : 0) + H) * sizeof(float);
+    require(est.weights_bytes == plain.weights_bytes + biases,
+            ("the estimate counts " + what + " in float32: " + std::to_string(est.weights_bytes) + " bytes against " +
+             std::to_string(plain.weights_bytes) + " without them, " + std::to_string(biases) + " more expected")
+                .c_str());
+    uint64_t opened[2] = {};
+    for (const bool biased : {false, true}) {
+      describe(biased);
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, ("open an MoE block with " + what).c_str());
+      flyx_memory_info held{};
+      require(api->memory(m, &held) == 0, "the open's memory");
+      api->close(m);
+      opened[biased] = held.weights;
+    }
+    require(opened[1] == opened[0] + biases,
+            ("the open takes " + what + " in float32: " + std::to_string(opened[1]) + " bytes against " +
+             std::to_string(opened[0]) + " without them, " + std::to_string(biases) + " more expected")
+                .c_str());
+  }
+}
+
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
 // relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
 // the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
@@ -7579,6 +7693,7 @@ int main(int argc, char** argv) {
     expert_estimates();
     cold_archive_bounce();
     router_f32_estimates();
+    biased_expert_estimates();
     cold_planes_drop_copy();
     ple_beside_offload();
     ple_beside_host_embedding();

@@ -860,7 +860,8 @@ if(TARGET flyx-cuda)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
   # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
   # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
-  # windows) and Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped).
+  # windows), Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped) and
+  # gpt-oss (MXFP4 experts; sliding windows whose caches stay binary16 beside FP8 ones).
   add_dependencies(runtime_estimate_test flyx-cuda)
   flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
                      ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
@@ -871,8 +872,9 @@ if(TARGET flyx-cuda)
                      ${qwen4exp_assets}/qwen4exp_coder.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
                      ${qwen4exp_assets}/qwen4exp_parent.gguf
-                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8)
-  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
+                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8
+                     ${ASSETS}/tiny_gpt_oss_hd64.gguf)
+  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets;inkling2_models;qwen4exp_models")
 
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
