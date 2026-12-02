@@ -113,10 +113,13 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   On a real card of that size it holds back `VRAM_OTHERS` and that default alone. With `HEADLESS=1` (the
   default) each card is loaded a second time holding back nothing (a Linux machine or a card no display uses: the
   `<V>hG` directories, "headless" rows);
-- the machine: half its RAM for flyx, the other half for other programs. flyx's half holds its K/V (`--kv-ram`) and
-  the layers it streams from RAM alike: `--ram-reserve` keeps the rest of this machine's available memory free, which
-  bounds the streamed layers (flyx's room for them is the available memory less it and less the K/V there). Without
-  it a 16 GiB row on a large machine would stream gigabytes of layers a 16 GiB machine has no room for;
+- the machine: half its RAM for flyx, the other half for other programs. flyx's half holds the layers it streams
+  from RAM and its K/V together: `--ram-reserve` keeps the rest of this machine's available memory free
+  (`host_ram.py` reads it as flyx does, a container's cgroup limits included), and `--kv-ram` is left `auto`, so that
+  the K/V takes what the streamed layers leave of it. An explicit `--kv-ram` would be granted beside the layers, and
+  without `--ram-reserve` a 16 GiB row on a large machine would stream gigabytes of layers a 16 GiB machine has no room
+  for. A RAM size of which this machine has not half available is skipped: the tables say "not measured" (not "does
+  not load"), and `manifest` refuses a pick not measured at every RAM size;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
   the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
@@ -139,8 +142,9 @@ tier costs is context, and which matters is the user's to choose:
   being larger (Qwen3.8-27B on a headless 16 GB card, 2026-11-30: UD-IQ4_XS 169 tok/s, UD-IQ3_S 227).
 - **no drafter:** a tier of lower KL than the long-context one that gets the model's own context only decoding plainly
   (`--drafter none`), where its drafters cost context: the user trades speed (about a third of the drafters' on
-  Qwen3.8-27B) for quality at full context. That trade is the row's point, so `MIN_TOK_S` does not hold it back: its
-  tok/s say what it costs.
+  Qwen3.8-27B) for quality at full context. That trade is the row's point, so `MIN_TOK_S` does not hold it back (its
+  tok/s say what it costs), and it is given where no drafted tier passes `MIN_TOK_S` too; but not for a tier whose
+  drafters get the model's own context, however slowly: drafting did not cost it.
 
 A tier's drafter is the one with the longest context on that card, then the fastest: the drafters differ by a few
 percent in speed, while one that does not fit costs context. Plain decoding, a chooser (`auto`: a packed file records
@@ -174,16 +178,18 @@ slower on that card whatever the prompt, and `MIN_TOK_S` reads the card's speed.
 refused), which loads every configuration as `fit` loads that card (`--ctx max`, the card's memory less flyx's default
 reserve and `VRAM_OTHERS` or nothing, half of `RANK_RAM` for flyx) and writes all of it, its `mismatches.txt` and
 `speed-header.txt` too, to `$OUT/speed.<V>G/` or `$OUT/speed.<V>hG/` (a timing run's `speed/` in the same `$OUT` stays).
-Copy those directories into the timing machine's `$OUT` (`cp -r card-out/speed.16G OUT/`); the table gives that card's
-tok/s, marks the timing GPU's with `*`, and names the GPU each card was timed on, its headless twin's apart (a size no
-consumer card has, such as 20 GB, is a workstation card's: say so). Time both twins: where one has its own speeds and
-the other only the timing GPU's, the table warns, since the two are then ranked on different speeds. A smaller card has
-less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds is a fixed number,
-`VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and the long-context tier
-of one card the quality tier of the next smaller: the files to publish are the distinct tiers of the table. One file
-serves every card it is offered on, its drafter too: it records its drafters in order and flyx keeps the one with the
-longest context (step 7). In `results.md`, give the card table: each card's tiers, their drafters and their context at
-each RAM size, and the cards that need a smaller model.
+Copy those directories into the timing machine's `$OUT`, an earlier copy removed first (`rm -rf OUT/speed.16G && cp -r
+card-out/speed.16G OUT/`: `cp` over one would keep its stale reps); a configuration that did not run on a card that
+timed its tier gets no timing GPU's speed there and is no candidate; the table gives that card's tok/s, marks the timing
+GPU's with `*`, and names the GPU each card was timed on, its headless twin's apart (a size no consumer card has, such
+as 20 GB, is a workstation card's: say so). Time both twins: where one has its own speeds and the other only the timing
+GPU's, the table warns, since the two are then ranked on different speeds. A smaller card has less memory bandwidth: the
+order of the drafters mostly holds, the tok/s do not. What a desktop holds is a fixed number, `VRAM_OTHERS`; the
+headless rows are the other end. A card's two tiers are often a tier apart, and the long-context tier of one card the
+quality tier of the next smaller: the files to publish are the distinct tiers of the table. One file serves every card
+it is offered on, its drafter too: it records its drafters in order and flyx keeps the one with the longest context
+(step 7). In `results.md`, give the card table: each card's tiers, their drafters and their context at each RAM size,
+and the cards that need a smaller model.
 
 ## 7. Pack the recommended tiers
 

@@ -19,6 +19,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 
@@ -263,17 +264,22 @@ with tempfile.TemporaryDirectory() as out:
           "fit: --min-tok-s leaves out what decodes slower on the card (its own speed), marked slow",
           (rows.get(12), rows.get("12 headless"), text))
     code, rows, _ = picks("--min-tok-s", "342")
-    check([r[1:4] for r in rows.get(24, [])] == [["both", "B", "df"], ["no drafter", "A", "plain"]],
-          "fit: --min-tok-s on the timing GPU's speeds where the card has none (A's 340 under 342); the no-drafter "
-          "row (A plain, 100) not held to it", rows.get(24))
+    check([r[1:4] for r in rows.get(24, [])] == [["both", "B", "df"]],
+          "fit: --min-tok-s on the timing GPU's speeds where the card has none (A's 340 under 342); no no-drafter row "
+          "for A, whose drafters get the model's own context (too slowly: drafting did not cost it)", rows.get(24))
+    code, rows, _ = picks("--min-tok-s", "400")
+    check([r[1:4] for r in rows.get(20, [])] == [["-", "-", "-"], ["no drafter", "A", "plain"]],
+          "fit: a no-drafter row where no drafted tier passes --min-tok-s and A's drafters cost context", rows.get(20))
     # a load that failed on the 12 GB card (not compared there) leaves B's MTP out on that card alone; a text that
     # differed on it, on every card
     write(os.path.join(out, "speed.12G", "mismatches.txt"), "B mtp code: not compared, no rep of it ran\n")
     code, rows, text = picks()
     check(code == 0 and "nothing gets 32K" in rows.get(12, [[""] * 9])[0][7]
           and [r[1:4] for r in rows.get("12 headless", [])] == [["both", "B", "mtp"]]
-          and "| 12 | B | mtp (mismatch) |" in text and "| 12 headless | B | mtp | " in text,
-          "fit: a real card's not-compared configuration left out on that card only", (rows.get(12), text))
+          and "| 12 | B | mtp (mismatch) |" in text and "| 12 headless | B | mtp | " in text
+          and "| 12 | B | plain (failed on the card) |" in text,
+          "fit: a real card's not-compared configuration left out on that card only; plain decoding, which the card "
+          "timed the tier without, too (not the timing GPU's speed in its place)", (rows.get(12), text))
     write(os.path.join(out, "speed.12G", "mismatches.txt"), "B mtp code: DIFFERENT from plain\n")
     code, rows, _ = picks()
     check(rows.get("12 headless", [[""] * 9])[0][1] == "-",
@@ -304,6 +310,34 @@ with tempfile.TemporaryDirectory() as out:
     check(code != 0 and "B: no .flyx file named" in err, "--manifest: a pick with no file named refused", err)
     code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303", "--", "A=M-A.flyx", "B=M-B.flyx")
     check(code != 0 and "no card_mib for 20 GB, 24 GB" in err, "--manifest: a card with no card_mib refused", err)
+    # fit skipped A's MTP on the 16 GB card at 16 GB of RAM (this machine had less than 8 GiB available)
+    write(os.path.join(out, "fit", "16G.16G", "A.mtp.skipped"), "")
+    code, rows, text = picks()
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    check(rows.get(16, [[""] * 9])[0][4] == "not measured" and "| 16 | A | mtp | not measured |" in text
+          and next(p for p in cards["cards"]["16"] if p["tier"] == "A")["ctx"] == {"16": None, "32": 122880},
+          "fit: a load fit skipped is not measured, not one that does not load (cards.json: null)",
+          (rows.get(16), text))
+    code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--", "A=M-A.flyx",
+                       "B=M-B.flyx")
+    check(code != 0 and "16 GB, A: not measured at RAM 16 GB" in err,
+          "--manifest: a pick not measured at a RAM size refused (0 would say it does not load)", err)
+    os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp.skipped"))
+    # a headless card whose speed run timed nothing (it stopped before a load): its twin still warned of
+    write(os.path.join(out, "speed.24G", "speed-header.txt"), "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA X\n")
+    for w in WORKLOADS:
+        write(os.path.join(out, "speed.24G", "A", f"df.{w}.1.err"), report(300.0))
+    write(os.path.join(out, "speed.24hG", "speed-header.txt"), "# 2026-11-30T12:00Z, flyx abc, config c.sh\n")
+    fit_load(out, "24h", 32, "A", "df", own)
+    _, _, err = run("--fit", out, "--cards", "24", "--ram", "16 32", "--rank-ram", "32", "A", "--", "plain", "df")
+    check("speed.24G but no speed.24hG" in err, "fit: a twin whose speed directory timed nothing warned of", err)
+    for d in ("speed.24G", "speed.24hG", os.path.join("fit", "24hG.32G")):
+        shutil.rmtree(os.path.join(out, d))
+    # a mismatches.txt that cannot be read is an error, not a clean run
+    os.makedirs(os.path.join(out, "speed.32G", "mismatches.txt"))
+    code, _, _ = run("--fit", out, "--cards", "12", "--ram", "16 32", "--rank-ram", "32", "A", "--", "plain", "df")
+    check(code != 0, "fit: an unreadable mismatches.txt fails", code)
+    shutil.rmtree(os.path.join(out, "speed.32G"))
     code, _, err = run("--fit", out, "--cards", "16", "--ram", "16 32", "--rank-ram", "48", "A", "--", "plain", "df")
     check(code != 0 and "--rank-ram 48 is none of --ram 16 32" in err, "fit: --rank-ram not a RAM size refused", err)
     os.makedirs(os.path.join(out, "speed.12G", "speed"))
@@ -360,6 +394,13 @@ with tempfile.TemporaryDirectory() as out:
           "Drafter mtp for the longest context (262144 tokens; dflash2 91136)\n" + drafted.replace("1.67", "0.00"))
     code, text, _ = run("--verify", out, "16", "32", "T")
     check(code != 0 and "| did not draft | 256K | **no** |" in text, "--verify: a load that did not draft", text)
+    write(os.path.join(vdir, "T.err"), took + "flyx: --ctx max: context 262144 tokens, the model's own\nflyx:   - "
+          "Drafter mtp for the longest context (262144 tokens; dflash2 91136)\n" + drafted)
+    write(os.path.join(out, "speed.16G", "mismatches.txt"), "T mtp code: not compared, no rep of it ran\n")
+    code, text, _ = run("--verify", out, "16", "32", "T")
+    check(code != 0 and "| mtp (excluded on this card) | 256K | **no** |" in text,
+          "--verify: a drafter kept that the card table leaves out on this card", text)
+    os.remove(os.path.join(out, "speed.16G", "mismatches.txt"))
     write(os.path.join(out, "pack", "W.json"), json.dumps({"drafter": [], "measured": {"configurations": []}}))
     code, text, _ = run("--verify", out, "16", "32", "W")
     check(code != 0 and "records no drafter" in text, "--verify: a file recording no drafter", text)

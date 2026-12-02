@@ -41,13 +41,13 @@
 # Fit: a card of V GB (as sold; card_mib gives the memory.total of the smallest common card of that size) with
 # VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is this GPU with --vram-reserve
 # holding back the rest; a machine of R GiB of RAM gives flyx half of it (the other half for other programs) for its K/V
-# and the layers it streams from RAM together (ram_flags: --kv-ram and --ram-reserve). Each load is `flyx run --ctx max`
-# with a short prompt: the context the model gets, how much of it stays on the GPU, whether flyx streamed some of the
-# tier's layers from RAM to hold it, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read
-# from its log. Speed is each card's own: flyx streams layers to hold the context where the card cannot, which slows
-# every token whatever the prompt, so run_tiers.sh speed with CARD=<V> (a desktop card) or <V>h (headless) loads each
-# configuration as fit loads that card (--ctx max, the card's memory, half of RANK_RAM; README step 6), and the timing
-# GPU's speeds (marked *) stand in for a card not timed so. A drafted tier slower than MIN_TOK_S on a card is not
+# and the layers it streams from RAM together (ram_flags: --ram-reserve, --kv-ram auto). Each load is `flyx run --ctx
+# max` with a short prompt: the context the model gets, how much of it stays on the GPU, whether flyx streamed some of
+# the tier's layers from RAM to hold it, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are
+# read from its log. Speed is each card's own: flyx streams layers to hold the context where the card cannot, which
+# slows every token whatever the prompt, so run_tiers.sh speed with CARD=<V> (a desktop card) or <V>h (headless) loads
+# each configuration as fit loads that card (--ctx max, the card's memory, half of RANK_RAM; README step 6), and the
+# timing GPU's speeds (marked *) stand in for a card not timed so. A drafted tier slower than MIN_TOK_S on a card is not
 # offered for it. The GPU must be at least the largest card, the machine's available RAM at least half the largest RAM
 # size (a load beyond it is skipped); a larger GPU does not model the runtime flyx takes on a smaller one, so the card
 # table's loads are each card's own (README step 6). table offers two tiers per card, ranked at RANK_RAM: the best KL
@@ -392,20 +392,11 @@ manifest() {
 }
 
 # ram_flags R: the flags giving flyx what a machine of R GiB of RAM gives it, half of it (the other half for other
-# programs), for its K/V and the layers it streams from RAM together: --kv-ram caps the K/V; --ram-reserve keeps the
-# rest of this machine's available memory free, which bounds the streamed layers (flyx's host room is the available
-# memory less it, and less the session's K/V there: core/plan/host_keep.cpp). Available: /proc/meminfo's
-# MemAvailable, within a cgroup v2 limit where one is set. Nothing when it is less than half of R.
-ram_flags() {
-  local cg=/sys/fs/cgroup headroom=
-  if [ -r "$cg/memory.max" ] && [ "$(cat "$cg/memory.max")" != max ]; then
-    headroom=$(awk -v max="$(cat "$cg/memory.max")" -v cur="$(cat "$cg/memory.current")" \
-      '$1 == "file" { printf "%d", max - (cur - $2) }' "$cg/memory.stat")
-  fi
-  awk -v r="$1" -v cg="$headroom" '/^MemAvailable:/ { a = $2 * 1024; if (cg != "" && cg + 0 < a) a = cg + 0
-                                     h = r / 2 * 1073741824; if (a < h) exit
-                                     printf "--kv-ram %.2f --ram-reserve %.2f", h / 1e9, (a - h) / 1e9 }' /proc/meminfo
-}
+# programs), for the layers it streams from RAM and its K/V together: --ram-reserve keeps the rest of this machine's
+# available memory free (host_ram.py, available as flyx reads it, a cgroup's limits included), and --kv-ram is left
+# auto, so that the K/V takes what the streamed layers leave of that half (an explicit --kv-ram is granted beside
+# them: core/plan/budget.cpp host_budget). Nothing when this machine has less than half of R available.
+ram_flags() { python3 "$HERE/host_ram.py" "$1"; }
 
 # reserve TOTAL USED CARD_MIB OTHERS: the GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond
 # what a card of CARD_MIB with OTHERS GiB held leaves flyx (MiB in), plus what flyx keeps free of that card by default
@@ -485,14 +476,14 @@ fit() {
           continue
         fi
         for r in "${RAM_SIZES[@]}"; do
-          ram=$(ram_flags "$r")
-          if [ -z "$ram" ]; then
-            echo "$tier $d ${v}G ${r}G: half of it larger than this machine's available RAM, skipped" |
-              tee -a "$dir/failures.txt"
-            continue
-          fi
           run_dir=$dir/${v}G.${r}G
           mkdir -p "$run_dir"
+          ram=$(ram_flags "$r")
+          if [ -z "$ram" ]; then  # not measured (the tables say so), which is not "does not load"
+            echo "$tier $d ${v}G ${r}G: half of it larger than this machine's available RAM, skipped" |
+              tee -a "$dir/failures.txt" "$run_dir/$tier.$d.skipped"
+            continue
+          fi
           # shellcheck disable=SC2086  # flags and ram_flags' are words
           if "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$res" \
                $ram > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
