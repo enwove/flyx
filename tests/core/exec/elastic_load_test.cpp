@@ -81,6 +81,15 @@ uint64_t g_dspark_bytes = 300ull << 20;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_open_round_rows = 0;
+struct EstCall {
+  bool has_df = false;
+  bool has_mtp = false;
+  bool has_dspark = false;
+  uint32_t exp_cap = 0;
+  int round_rows = 0;
+};
+std::vector<EstCall> g_est_calls;
+bool g_round_rows_crossover = false;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
@@ -319,6 +328,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   *out = {};
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  const bool has_ds = has_block(desc, FLYX_BLOCK_DSPARK);
+  g_est_calls.push_back({has_df, has_mtp, has_ds, opts ? opts->gpu_experts_plus_one : 0u, opts ? opts->round_rows : 0});
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   uint64_t draft_b = 0, savings = 0;
   if (has_df) {
@@ -331,7 +342,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     }
   }
   if (has_mtp) draft_b += g_mtp_bytes;
-  if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
+  if (has_ds) draft_b += g_dspark_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
     int kept_e =
@@ -372,6 +383,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     } else {
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
+    }
+    if (g_round_rows_crossover && opts && opts->round_rows >= 4 && off_bytes > 0) {
+      // Simulate crossover at 4r (CPU path adds extra pageable host footprint vs 1r hybrid).
+      out->offload_pageable_bytes += 64ull << 20;
     }
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
     if (g_auto_cpu_path) {
@@ -959,6 +974,8 @@ void reset_hooks() {
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
   g_open_round_rows = 0;
+  g_est_calls.clear();
+  g_round_rows_crossover = false;
   g_expert_caps = g_layer_caps = false;
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = false;
   g_cpu_path_opens = 0;
@@ -8584,6 +8601,97 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
             "round_rows adaptive dspark > 1 (got " + std::to_string(r_adapt.second) + ")");
       check(r_w3.first && r_w3.second == 4,
             "round_rows pinned dspark width=3 == 4 (got " + std::to_string(r_w3.second) + ")");
+      // H1: every estimate_load call must pass the estimated model's own round_rows across:
+      // (1) single-drafter fallback (candidate model vs combined incumbent),
+      // (2) target-only fitting beside an active drafter, and
+      // (3) drafter joint fit (routing rows = 1 vs backend round_rows = drafter width + 1).
+      {
+        // (1) Single-drafter fallback on `model` (dflash2 + mtp): force OOM on dflash2 so fallback prices candidates.
+        reset_hooks();
+        g_total_vram = 12ull << 30;
+        g_free_vram = 10ull << 30;
+        g_target_bytes = 8ull << 30;
+        g_dflash_bytes = 4ull << 30;
+        g_dflash_savings = 0;
+        g_mtp_bytes = 300ull << 20;
+        g_oom_any_dflash = true;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = true;
+        eo.drafter = "all";
+        eo.width = -1;
+        Engine e;
+        std::string ferr;
+        const bool ok = e.load(model, eo, &ferr);
+        check(ok && e.options().drafter == "mtp", "H1 fallback loads mtp: " + ferr);
+        int mtp_only_est = 0, mtp_only_bad = 0, combined_est = 0, combined_rows = 0;
+        for (const auto& c : g_est_calls) {
+          if (c.has_mtp && !c.has_df) {
+            ++mtp_only_est;
+            if (c.round_rows != g_open_round_rows) ++mtp_only_bad;
+          } else if (c.has_mtp && c.has_df) {
+            ++combined_est;
+            combined_rows = c.round_rows;
+          }
+        }
+        check(mtp_only_est > 0 && mtp_only_bad == 0 && combined_est > 0 && g_open_round_rows > 1 &&
+                  combined_rows > g_open_round_rows,
+              "H1 fallback prices mtp-only candidate at mtp's own rows, not combined (seen=" +
+                  std::to_string(mtp_only_est) + ", bad=" + std::to_string(mtp_only_bad) +
+                  ", mtp_open=" + std::to_string(g_open_round_rows) +
+                  ", combined=" + std::to_string(combined_rows) + ")");
+      }
+      {
+        // (2) Target-only fitting inside fit_weights beside an active DSpark (width=3 -> 4r), plus
+        // (3) Drafter joint fit (`joint_fit_of(*model_, 1, ...)`): plain target estimates must pass 1r,
+        // while drafted estimates (including joint_fit_of's cap probes) must pass 4r.
+        for (const bool cpu_flag : {true, false}) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 9ull << 30;
+          g_target_bytes = 8ull << 30;
+          g_dspark_bytes = 256ull << 20;
+          g_dflash_bytes = 256ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_cpu_experts = cpu_flag;
+          g_round_rows_crossover = true;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = 256ull << 10;
+          g_strata = true;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.prefill_chunk = 128;
+          eo.max_ctx = 2048;
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = 3;
+          Engine e;
+          std::string ferr;
+          const bool ok = e.load(qwen3, eo, &ferr);
+          check(ok, std::string("H1 expert fit/joint_fit loads (cpu=") + (cpu_flag ? "1" : "0") + "): " + ferr);
+          int plain_est = 0, plain_bad = 0, draft_est = 0, draft_bad = 0, draft_capped = 0;
+          for (const auto& c : g_est_calls) {
+            if (!c.has_dspark && !c.has_df && !c.has_mtp) {
+              ++plain_est;
+              if (c.round_rows != 1) ++plain_bad;
+            } else if (c.has_dspark || c.has_df) {
+              ++draft_est;
+              if (c.exp_cap != 0) ++draft_capped;
+              if (c.round_rows != 4) ++draft_bad;
+            }
+          }
+          check(plain_est > 0 && plain_bad == 0 && draft_est > 0 && draft_bad == 0 && draft_capped > 0 &&
+                    g_open_round_rows == 4,
+                std::string("H1 plain vs drafted round_rows parity (cpu=") + (cpu_flag ? "1" : "0") +
+                    ", plain=" + std::to_string(plain_est) + "/" + std::to_string(plain_bad) +
+                    ", draft=" + std::to_string(draft_est) + "/" + std::to_string(draft_bad) +
+                    ", capped=" + std::to_string(draft_capped) + ", open=" + std::to_string(g_open_round_rows) + ")");
+        }
+      }
     }
   }
 

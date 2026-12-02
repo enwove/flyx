@@ -1712,7 +1712,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     return rows;
   };
-  auto make_open_options = [&](const interfaces::Model* for_model = nullptr, int round_rows_override = 0) {
+  auto make_open_options = [&](const interfaces::Model& for_model) {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
     oo.gpu_layers_plus_one = flyx_encode_cap(resident_layers);
@@ -1736,8 +1736,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.cpu_cap = cores.cap();
     oo.cpu_brand = cores.brand().c_str();
     oo.cpu_quota_milli = cores.quota_milli();
-    oo.round_rows = round_rows_override > 0 ? round_rows_override
-                                            : expected_round_rows(*(for_model ? for_model : model_.get()));
+    oo.round_rows = expected_round_rows(for_model);
     return oo;
   };
 
@@ -1753,10 +1752,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // Of the splits `model`'s weights fit at (resident experts a layer, the other axis as asked), the one whose rounds of
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
   // it as account() places them; nullopt where the model has no expert axis or no split fits.
+  // Note: `rows` is the correlated routing count for the joint cost model; backend path selection prices `model`'s own
+  // verify round width via make_open_options(model) so estimates match the open options.
   auto joint_fit_of = [&](const interfaces::Model& model, int rows, int method, int bits,
                           std::vector<plan::JointCandidate>* all) -> std::optional<std::pair<int, flyx_load_estimate>> {
     const uint64_t room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
-    const auto oo = make_open_options(&model, rows);
+    const auto oo = make_open_options(model);
     flyx_load_estimate whole{};
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
@@ -1777,7 +1778,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const plan::ResidencyFitter::HostRoom host = tiers.pageable_host ? joint_host_rooms().minus(session_host)
                                                                      : joint_host_rooms().minus_mapped(session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
-      auto opts = make_open_options(&model, rows);
+      auto opts = make_open_options(model);
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
       flyx_load_estimate est{};
       if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0) return std::nullopt;
@@ -1876,7 +1877,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
       // never a drafter's.
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
-        const auto oo = make_open_options(&target);
+        const auto oo = make_open_options(target);
         flyx_load_estimate base{};
         if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &base) == 0 &&
             base.target_kv_bytes_per_position) {
@@ -1894,7 +1895,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const Caps before{resident_experts < 0 ? base.experts_per_layer : resident_experts,
                               resident_layers < 0 ? base.dense_layers : resident_layers};
             auto at = [&](Caps trial) -> std::optional<flyx_load_estimate> {
-              auto opts = make_open_options(&target);
+              auto opts = make_open_options(target);
               if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
               if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
               flyx_load_estimate est{};
@@ -1908,7 +1909,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
             auto mapped_pinned = [&](int experts) -> uint64_t {
-              auto opts = make_open_options(&target);
+              auto opts = make_open_options(target);
               opts.gpu_experts_plus_one = flyx_encode_cap(experts);
               opts.gpu_layers_plus_one = flyx_encode_cap(base.dense_layers);
               flyx_load_estimate em{};
@@ -1930,7 +1931,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (opt_.elastic_load && !opt_.prefill_chunk && opt_.kv_ram != 0 && api_->estimate_load &&
         device_.mem_total > 0 && device_.mem_free > 0) {
-      auto oo = make_open_options(&target);
+      auto oo = make_open_options(target);
       oo.max_ctx = joint_ctx;
       flyx_load_estimate t{};
       if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &t) == 0 &&
@@ -1967,15 +1968,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // The load's estimates, at the context the load fits its weights beside (joint_ctx; shortened under --ctx max where
   // even minimum GPU weights do not hold joint_ctx and whole weights do not fit on the GPU).
   int fit_ctx = joint_ctx;
-  auto estimate_options = [&] {
-    flyx_open_options oo = make_open_options();
+  auto estimate_options = [&](const interfaces::Model& for_model) {
+    flyx_open_options oo = make_open_options(for_model);
     oo.max_ctx = fit_ctx;
     return oo;
   };
   auto query_estimate = [&](uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out) -> bool {
     *out = {};
     if (!api_->estimate_load) return false;
-    const flyx_open_options oo = estimate_options();
+    const flyx_open_options oo = estimate_options(*model_);
     return api_->estimate_load(&model_->desc(), &oo, free_vram, total_vram, out) == 0;
   };
 
@@ -2093,7 +2094,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     room_final_deadband = 0;
     room_key.clear();
     if (!opt_.elastic_load || !fit_layers || !api_->estimate_load || room_dir.empty()) return;
-    flyx_open_options oo = estimate_options();
+    flyx_open_options oo = estimate_options(*model_);
     oo.gpu_experts_plus_one = flyx_encode_cap(caps_experts);
     oo.gpu_layers_plus_one = flyx_encode_cap(caps_layers);
     flyx_load_estimate e{};
@@ -2163,7 +2164,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       auto candidate = interfaces::open_model(file_, subset, &why);
       if (!candidate) continue;
       flyx_load_estimate estimate{};
-      auto oo = make_open_options();
+      auto oo = make_open_options(*candidate);
       if (req_dw == interfaces::DraftWeightsMode::kAuto) oo.draft_weights = FLYX_DRAFT_WEIGHTS_AUTO;
       uint64_t bytes = UINT64_MAX;
       if (api_->estimate_load &&
@@ -2384,7 +2385,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                       resident_layers < 0 ? current.dense_layers : resident_layers};
     auto estimate_at = [&](const interfaces::Model& model, Caps trial, const flyx_load_estimate& from,
                            uint64_t less) -> std::optional<flyx_load_estimate> {
-      auto opts = estimate_options();
+      auto opts = estimate_options(model);
       if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
       if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
       flyx_load_estimate est{};
@@ -2398,7 +2399,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     };
     auto mapped_pinned_for = [&](const interfaces::Model& model, int dense_layers) {
       return [&, dense_layers](int experts) -> uint64_t {
-        auto opts = estimate_options();
+        auto opts = estimate_options(model);
         opts.gpu_experts_plus_one = flyx_encode_cap(experts);
         opts.gpu_layers_plus_one = flyx_encode_cap(dense_layers);
         flyx_load_estimate em{};
@@ -2414,7 +2415,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       base.speculative = false;
       std::string why;
       if (auto plain = interfaces::open_model(file_, base, &why)) {
-        const auto opts = estimate_options();
+        const auto opts = estimate_options(*plain);
         flyx_load_estimate whole{};
         const bool known = api_->estimate_load(&plain->desc(), &opts, free, total, &whole) == 0;
         const uint64_t runtime = runtime_at(whole, fit_rows(whole, free));
@@ -2534,7 +2535,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // the split changes the tokens: one expert fewer than every one, as the estimate prices it.
   auto cpu_path = [&] {
     flyx_load_estimate whole{}, fewer{};
-    auto oo = make_open_options();
+    auto oo = make_open_options(*model_);
     if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0)
       return false;
@@ -2580,7 +2581,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
     const std::string staged_opts = qsa_eligible ? with_qsa_stage(clean_backend_opts) : std::string();
     auto at_opt = [&](int n, bool staged) -> std::optional<flyx_load_estimate> {
-      auto opts = estimate_options();
+      auto opts = estimate_options(*model_);
       if (n >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(n);
       if (staged) opts.options = staged_opts.c_str();
       flyx_load_estimate e{};
@@ -2680,7 +2681,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (api_->qsa_fetch_rate && std::any_of(widths.begin(), widths.end(), [](const plan::PassWidth& w) {
           return w.qsa_hosted && !w.qsa_stage;
         })) {
-      const auto opts = estimate_options();
+      const auto opts = estimate_options(*model_);
       double fetch = 0;
       if (api_->qsa_fetch_rate(&model_->desc(), &opts, &fetch) == 0 && std::isfinite(fetch) && fetch > 0)
         link.qsa_fetch_bytes_per_ms = fetch;
@@ -2909,7 +2910,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::map<int, std::pair<uint64_t, uint64_t>> held;
     auto weights_at = [&](int n) -> const std::pair<uint64_t, uint64_t>* {
       if (auto it = held.find(n); it != held.end()) return &it->second;
-      auto opts = make_open_options();
+      auto opts = make_open_options(*model_);
       opts.gpu_experts_plus_one = flyx_encode_cap(n);
       flyx_load_estimate e{};
       if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0) return nullptr;
@@ -3064,7 +3065,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (est.session_bytes && fit_ctx > plan::kLeastCtx && !ple_may_move &&
                 !(kept_split_for_drafter && probe == Probe::none)) {
               auto est_for = [&](int ctx, int exp_cap, int lay_cap) -> std::optional<flyx_load_estimate> {
-                flyx_open_options oo = make_open_options();
+                flyx_open_options oo = make_open_options(*model_);
                 oo.max_ctx = ctx;
                 if (exp_cap >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(exp_cap);
                 if (lay_cap >= 0) oo.gpu_layers_plus_one = flyx_encode_cap(lay_cap);
@@ -3468,7 +3469,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       std::vector<plan::JointCandidate> all;
       if (model_->drafters() > 0) {
         flyx_load_estimate whole{}, fewer{};
-        const auto oo = make_open_options();
+        const auto oo = make_open_options(*model_);
         bool cpu = false;
         if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &whole) == 0 &&
             whole.experts_per_layer > 0) {
@@ -3486,7 +3487,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
       if (resident_experts < 0 || split < resident_experts) {
         flyx_load_estimate whole{};
-        const auto oo = make_open_options();
+        const auto oo = make_open_options(*model_);
         const bool whole_known =
             api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &whole) == 0;
         if (whole_known && split < whole.experts_per_layer) {
@@ -3732,7 +3733,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const bool trees_by_switch = opt_.draft_trees && !opt_.draft_trees_given && tiers.method == FLYX_KV_AUTO;
     opt_.max_ctx = initial_max_ctx;
     plan::KvTiers attempt_tiers = tiers;
-    auto oo = make_open_options();
+    auto oo = make_open_options(*model_);
     if (ple) {
       if (oo.ple_placement == FLYX_PLE_AUTO) {
         flyx_load_estimate est{};
@@ -3846,7 +3847,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
         double streamed_bytes = 0;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
+          auto every = make_open_options(*model_);
           every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
           flyx_load_estimate all{};
           if (api_->estimate_load(&model_->desc(), &every, attempt_free, attempt_total, &all) == 0) {
@@ -4256,9 +4257,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               plan::ResidencyFitter::host_rooms(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
           auto host_allows_step = [&](int from_exp, int next_exp) {
             if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_rooms for resident_experts
-            auto oo_from = estimate_options();
+            auto oo_from = estimate_options(*model_);
             oo_from.gpu_experts_plus_one = flyx_encode_cap(from_exp);
-            auto oo_next = estimate_options();
+            auto oo_next = estimate_options(*model_);
             oo_next.gpu_experts_plus_one = flyx_encode_cap(next_exp);
             flyx_load_estimate e_from{}, e_next{};
             if (api_->estimate_load(&model_->desc(), &oo_from, attempt_free, attempt_total, &e_from) != 0 ||
@@ -4267,7 +4268,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const int lay_cap = resident_layers >= 0 ? resident_layers : est.dense_layers;
             auto mapped_pinned_at = [&](int exp) -> uint64_t {
               if (lay_cap >= est.dense_layers) return UINT64_MAX;
-              auto om = estimate_options();
+              auto om = estimate_options(*model_);
               om.gpu_experts_plus_one = flyx_encode_cap(exp);
               om.gpu_layers_plus_one = flyx_encode_cap(est.dense_layers);
               flyx_load_estimate em{};
@@ -4384,7 +4385,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                                    placed.strata_from, bytes);
           // A split's device bytes (weights and runtime) and the host bytes its offloaded weights take.
           auto weights_at = [&](int experts) -> std::optional<std::pair<uint64_t, uint64_t>> {
-            auto opts = make_open_options();
+            auto opts = make_open_options(*model_);
             opts.gpu_experts_plus_one = flyx_encode_cap(experts);
             flyx_load_estimate e{};
             if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0) return std::nullopt;
@@ -4683,7 +4684,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         p.compute = pass_compute;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
+          auto every = make_open_options(*model_);
           every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
           flyx_load_estimate all{};
           if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
@@ -4994,7 +4995,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     measure_link_rate();
   }
   if (!layer_major_passes(err)) return false;
-  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(*model_), clean_backend_opts,
                       session_limit);
   {
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
@@ -5018,7 +5019,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
         pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
+          auto every = make_open_options(*model_);
           every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
           flyx_load_estimate all{};
           if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
@@ -5081,7 +5082,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (!plain_target) return false;
         m = plain_target.get();
       }
-      flyx_open_options oo = make_open_options(m);
+      flyx_open_options oo = make_open_options(*m);
       const std::string opts = clean_backend_opts.empty() ? extra : clean_backend_opts + "," + extra;
       oo.options = opts.c_str();
       *out = {};
