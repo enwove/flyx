@@ -1195,6 +1195,9 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       pkv.hot_scale = fp8 ? dev<float>(slots_total * 4) : nullptr;
       CK(cudaMemset(pkv.hot_tag, 0xff, slots_total * sizeof(int32_t)));
       CK(cudaMemset(pkv.hot_claim, 0x7f, slots_total * sizeof(int32_t)));
+      // The setup above is on the legacy stream, which the non-blocking pst does not wait for: done before pst's
+      // passes claim the slots (on a GPU other processes share, the fills could land after the claims otherwise).
+      CK(cudaDeviceSynchronize());
 
       cudaStream_t pst = nullptr;
       CK(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking));
@@ -1202,10 +1205,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       PL.st = pst;
 
       // 1) Cold cache miss + collisions -> bit-identical to pinned; verify hot_tag winners & cleared claims.
+      CK(cudaMemsetAsync(dout, 0, got_bits.size() * sizeof(float), pst));
       attention_strata(dqr, pkv, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, PL);
       CK(cudaStreamSynchronize(pst));
       CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      bool ok_page = (ref_bits == got_bits);
+      const bool bits1 = ref_bits == got_bits;
       std::vector<int32_t> tags(slots_total), claims(slots_total), winners(cols, INT_MAX);
       CK(cudaMemcpy(tags.data(), pkv.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(claims.data(), pkv.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -1217,10 +1221,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       const int cold_pairs = (ring_lo - sink) / 2;
       const int installs = nkv * int(std::count_if(winners.begin(), winners.end(), [](int q) { return q != INT_MAX; }));
       const int warm_misses = rows * (nkv * cold_pairs - installs);
-      ok_page &= *pctx.miss_count_host == warm_misses + installs;
+      const int misses1 = *pctx.miss_count_host;
+      bool slots1 = true;
       for (int sl = 0; sl < slots_total; ++sl) {
         const int q = winners[sl % cols];
-        ok_page &= (tags[sl] == (q == INT_MAX ? -1 : q)) && (claims[sl] == kHotFree);
+        slots1 &= (tags[sl] == (q == INT_MAX ? -1 : q)) && (claims[sl] == kHotFree);
       }
       // 2) Warm cache hit + CUDA graph capture/launch (with cudaLaunchHostFunc node).
       cudaGraph_t g = nullptr;
@@ -1235,7 +1240,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       CK(cudaGraphLaunch(ge, pst));
       CK(cudaStreamSynchronize(pst));
       CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      ok_page &= (ref_bits == got_bits) && *pctx.miss_count_host == warm_misses;
+      const bool bits2 = ref_bits == got_bits;
+      const int misses2 = *pctx.miss_count_host;
       CK(cudaGraphExecDestroy(ge));
       // 3) No hot cache (hot == nullptr): every cold pair read via miss_map + bounce.
       KvRef pkv_nohot = pkv;
@@ -1247,7 +1253,15 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
                        PL);
       CK(cudaStreamSynchronize(pst));
       CK(cudaMemcpy(got_bits.data(), dout, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      ok_page &= (ref_bits == got_bits) && *pctx.miss_count_host == rows * nkv * cold_pairs;
+      const bool bits3 = ref_bits == got_bits;
+      const int misses3 = *pctx.miss_count_host;
+      const int want1 = warm_misses + installs, want2 = warm_misses, want3 = rows * nkv * cold_pairs;
+      const bool ok_page =
+          bits1 && bits2 && bits3 && slots1 && misses1 == want1 && misses2 == want2 && misses3 == want3;
+      if (!ok_page)
+        std::printf("    the three passes: bits %s %s %s, misses %d %d %d (want %d %d %d), slots after the first %s\n",
+                    bits1 ? "same" : "differ", bits2 ? "same" : "differ", bits3 ? "same" : "differ", misses1, misses2,
+                    misses3, want1, want2, want3, slots1 ? "right" : "wrong");
       verdict(ok_page, "strata pageable host gather (cold, graph+warm, no-hot) " + tag, ok_page ? 0.0 : 2.0);
       // Restore dout for the float64 reference comparison below.
       CK(cudaMemcpy(dout, ref_bits.data(), ref_bits.size() * sizeof(float), cudaMemcpyHostToDevice));
