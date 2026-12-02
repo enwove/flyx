@@ -92,12 +92,7 @@ std::optional<double> PassPrice::upper(int rows, int experts, double extra_ms) c
   if (widths_.empty() || rows > widths_.back()) return std::nullopt;
   const double link = link_(rows, experts) + extra_ms;
   const auto hi = std::lower_bound(widths_.begin(), widths_.end(), rows);
-  const double u_hi = upper_at(*hi, experts, extra_ms);
-  if (*hi == rows || hi == widths_.begin()) return std::max(link, u_hi);
-  const int r_lo = *std::prev(hi), r_hi = *hi;
-  const double u_lo = upper_at(r_lo, experts, extra_ms);
-  const double f = double(rows - r_lo) / double(r_hi - r_lo);
-  return std::max(link, u_lo + f * (u_hi - u_lo));
+  return std::max(link, upper_at(*hi, experts, extra_ms));
 }
 
 std::optional<LendFit> lend_to_fit(int base, uint64_t need,

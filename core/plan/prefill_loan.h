@@ -13,7 +13,7 @@
 //                  and less takes off at most itself, and a pass of more rows takes no less (PassPrice).
 //   base_ms  = sum over base passes of the least time the measured passes allow at the base split (lower bound)
 //   loan_ms  = sum over the wide passes of the most time they allow at the lent split (upper bound; a width between
-//              two measured ones on the line between their bounds, none past the widest measured)
+//              measured at or above it supplies the bound, none past the widest measured)
 //            + pages_ms(lend bytes, shrink) x switch_scale + pages_ms(lend bytes, grow) x switch_scale
 //            + workspace alloc(ws bytes) + workspace free(ws bytes)
 // A loan is taken only where it wins under every pass time the measurements leave possible, with no margin beyond
@@ -103,9 +103,8 @@ class PassPrice {
   // Any rows: the lower bound at the widest measured width at or below them (more rows take no less), the link's
   // alone below the narrowest.
   double lower(int rows, int experts, double extra_ms) const;
-  // Any rows up to the widest measured: on the line between the upper bounds at the two measured widths around them
-  // (a pass's compute grows with its rows no faster than that line: each row's share of the fixed work shrinks), the
-  // narrowest's below it; never below the link's own.  nullopt past the widest measured.
+  // Any rows up to the widest measured: the upper bound at the smallest measured width at or above them
+  // (more rows take no less), at least the link's own.  nullopt past the widest measured.
   std::optional<double> upper(int rows, int experts, double extra_ms) const;
   int widest() const { return widths_.empty() ? 0 : widths_.back(); }
 

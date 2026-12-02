@@ -345,20 +345,29 @@ void test_pass_times_and_bounds() {
     CHECK(same_ms(price.upper_at(1000, 10, 0), 200.0) && same_ms(price.lower_at(1000, 10, 0), 200.0),
           "link-bound: the link decides both bounds at fewer experts");
   }
-  // Rows between measured widths: the upper bound on the line between theirs, the lower the narrower's; none past
+  // Rows between measured widths: the upper bound is the wider's, the lower the narrower's; none past
   // the widest; below the narrowest, the narrowest's upper bound and the link's lower.
   {
     PassTimes s3;
     s3.add({1000, 20, 300.0}, true);
     s3.add({2000, 20, 500.0}, true);
     const PassPrice price(s3, [](int, int) { return 10.0; });
-    CHECK(price.upper(1500, 20, 0) && std::fabs(*price.upper(1500, 20, 0) - 400.0) < 1e-9, "upper on the line");
+    CHECK(price.upper(1500, 20, 0) == 500.0, "upper: the measured width above");
     CHECK(std::fabs(price.lower(1500, 20, 0) - 300.0) < 1e-9, "lower: the measured width below");
     CHECK(!price.upper(2001, 20, 0), "no upper bound past the widest measured");
     CHECK(std::fabs(price.lower(4000, 20, 0) - 500.0) < 1e-9, "lower past the widest: the widest's");
     CHECK(price.upper(500, 20, 0) && std::fabs(*price.upper(500, 20, 0) - 300.0) < 1e-9 &&
               std::fabs(price.lower(500, 20, 0) - 10.0) < 1e-9,
           "below the narrowest: its upper bound, the link's lower");
+  }
+  {
+    PassTimes times;
+    times.add({256, 20, 10.0}, true);
+    times.add({512, 20, 22.0}, true);
+    times.add({1024, 20, 36.0}, true);
+    const PassPrice price(times, [](int, int) { return 0.0; });
+    CHECK(price.upper(768, 20, 0) > 3 * price.lower(256, 20, 0),
+          "an unmeasured 768-row pass cannot be priced below three 256-row passes");
   }
   // A width's samples price it by their lower median, as switch_scale's.
   {
