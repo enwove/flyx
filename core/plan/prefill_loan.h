@@ -12,8 +12,8 @@
 //                  experts while the one before computes), so more link time adds at most itself to a measured pass
 //                  and less takes off at most itself, and a pass of more rows takes no less (PassPrice).
 //   base_ms  = sum over base passes of the least time the measured passes allow at the base split (lower bound)
-//   loan_ms  = sum over the wide passes of the most time they allow at the lent split (upper bound; a width between
-//              measured at or above it supplies the bound, none past the widest measured)
+//   loan_ms  = sum over the wide passes of the most time they allow at the lent split (upper bound from the next
+//              measured width at or above the pass's width, none past the widest measured)
 //            + pages_ms(lend bytes, shrink) x switch_scale + pages_ms(lend bytes, grow) x switch_scale
 //            + workspace alloc(ws bytes) + workspace free(ws bytes)
 // A loan is taken only where it wins under every pass time the measurements leave possible, with no margin beyond

@@ -3707,8 +3707,10 @@ void test_prefill_loans_exec(const std::string& model_path) {
     req.on_prefill = [&](int, int) { samples_at_callback = e.loan_pass_times().at(256).size(); };
     const size_t before = e.loan_pass_times().at(256).size();
     auto generate = [&] {
-      Generation ga(&sa, req, {});
-      while (!ga.done()) ga.advance(true);
+      {
+        Generation ga(&sa, req, {});
+        while (!ga.done()) ga.advance(true);
+      }
       sa.reset_after_error();  // each pass starts at position zero
     };
     generate();

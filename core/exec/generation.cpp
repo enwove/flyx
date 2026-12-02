@@ -421,8 +421,8 @@ bool Generation::prefill() {
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   // Time a fresh prompt's first full-width pass before reporting progress or yielding to the scheduler.
   const uint64_t epoch = e_->generation_epoch();
-  const bool timed = pos_ == 0 && !multimodal && end - pos_ == e_->active_prefill_chunk(*s_) && api_->ready &&
-                     e_->generations() == 1;
+  const bool timed = pos_ == 0 && !multimodal && end > FLYX_MAX_ROWS && end == e_->active_prefill_chunk(*s_) &&
+                     api_->ready && e_->generations() == 1 && e_->plan_dynamic();
   const double submitted = os::now_ms();
   if (!multimodal) {
     ++shadow_passes_;
