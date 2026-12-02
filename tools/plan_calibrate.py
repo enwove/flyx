@@ -32,6 +32,11 @@ DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 
             "cpu_rows": 0, "cpu_visit_ms": 0, "cpu_round_ms": 0, "cpu_miss": 1, "hybrid_eff": 1, "hybrid_rows": 0,
             "gpu_rows": 0, "gpu_rows_mpos": 0,
             "gpu_exact_ms": 0, "gpu_strata_ms": 0, "pass_fixed_ms": 0, "pass_row_ms": 0, "pass_attn_ms": 0}
+# The values the engine's parser takes for each scalar (core/plan/chooser.cpp decode_calibration's Domain): above 0,
+# any finite value, else at least 0.  A calibration this tool writes or checks must also load there.
+POSITIVE = {"mapped_eff", "scan_eff", "cpu_eff", "cpu_miss", "hybrid_eff"}
+ANY_SIGN = {"hybrid_rows", "gpu_rows_mpos"}
+HEX = set("0123456789abcdefABCDEF")
 
 
 def new_calibration():
@@ -54,9 +59,12 @@ def decode_calibration(text):
         if not f or f[0].startswith("#"):
             continue
         if f[0] == "machine":
-            if len(f) != 2:
+            # As the engine reads it: plain hex digits (no sign or 0x), not 0, within 64 bits.
+            if len(f) != 2 or not set(f[1]) <= HEX:
                 raise ValueError("bad machine line")
             c["machine"] = int(f[1], 16)
+            if not 0 < c["machine"] < 1 << 64:
+                raise ValueError("bad machine line")
         elif f[0] in ("pass_ms", "pass_row_extra_ms"):
             if len(f) != 5:
                 raise ValueError("bad " + f[0] + " line")
@@ -84,6 +92,8 @@ def decode_calibration(text):
             v = float(f[1])
             if not math.isfinite(v):
                 raise ValueError("non-finite " + f[0])
+            if (f[0] in POSITIVE and not v > 0) or (f[0] not in POSITIVE | ANY_SIGN and not v >= 0):
+                raise ValueError("out-of-range " + f[0])
             c[f[0]] = v
         else:
             raise ValueError("unknown key " + f[0])
@@ -91,7 +101,8 @@ def decode_calibration(text):
 
 
 def encode_calibration(c):
-    s = "flyx plan calibration 1\nmachine %016x\n" % c["machine"]
+    # The engine writes no machine line for 0, and refuses one that says 0.
+    s = "flyx plan calibration 1\n" + ("machine %016x\n" % c["machine"] if c["machine"] else "")
     for k in SCALARS:
         s += "%s %.6g\n" % (k, c[k])
     s += "pass_ms %s\n" % " ".join("%.6g" % v for v in c["pass_ms"])
