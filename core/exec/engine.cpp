@@ -390,9 +390,10 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
 // (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position, of them the QSA
-// layers' (their K/V `kv_fp8` or binary16, and their index keys).
+// layers' (their K/V `kv_fp8` or binary16, and their index keys).  `kv_fp8` has no default: a call that left it out
+// priced FP8 K/V's QSA layers as binary16 (#140's cost_fit, before 00744d73).
 plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
-                             bool kv_fp8 = false) {
+                             bool kv_fp8) {
   plan::JointShape s;
   const flyx_model_desc& d = model.desc();
   double experts = 0;
