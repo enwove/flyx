@@ -3069,10 +3069,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
               int min_exp = resident_experts, min_lay = resident_layers;
               bool host_capped = false;
-              // A split the backend cannot make leaves its experts on the GPU, and its estimate reports the whole
-              // weights there (CUDA, where the cold experts' host pages exceed what the driver may pin and no CPU path
-              // takes them: offload_plan.cpp).  Host memory takes no such split: taking one as host-feasible put the
-              // least split at no resident expert and blamed the GPU (Flash-Next UD-IQ1_S with 20 GiB of RAM free).
+              // A split the backend cannot make leaves its experts on the GPU, and its estimate is the one with every
+              // expert resident beside the same dense layers (CUDA, where the cold experts' host pages, with any
+              // offloaded dense layer's, exceed what the driver may pin and no CPU path takes them: offload_plan.cpp;
+              // a split it makes can come out a little above it near full residency, with the mapping's own buffers).
+              // Host memory takes no such split: taking one as host-feasible put the least split at no resident
+              // expert, or at no resident dense layer beside the experts' split, and blamed the GPU (Flash-Next
+              // UD-IQ1_S on a 16 GB GPU with 20 GiB of RAM free: experts 291 a layer, then dense layers 0, past the
+              // pinned budget together).
               std::optional<flyx_load_estimate> e_whole;
               int e_whole_lay = INT_MIN;
               auto offloads = [&](const flyx_load_estimate& e, int exp_cap, int lay_cap) {
@@ -3081,7 +3085,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   e_whole = est_for(plan::kLeastCtx, e.experts_per_layer, lay_cap);
                   e_whole_lay = lay_cap;
                 }
-                return !e_whole || e.weights_bytes < e_whole->weights_bytes;
+                return !e_whole || e.weights_bytes != e_whole->weights_bytes;
               };
               if (fit_experts && est.experts_per_layer > 0) {
                 const int cur = resident_experts < 0 ? est.experts_per_layer : resident_experts;
@@ -3110,13 +3114,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (fit_layers && est.dense_layers > 0) {
                 const int cur = resident_layers < 0 ? est.dense_layers : resident_layers;
                 const auto e0 = est_for(plan::kLeastCtx, min_exp, 0);
-                if (e0 && host_ok(*e0, min_exp, 0)) {
+                if (e0 && offloads(*e0, min_exp, 0) && host_ok(*e0, min_exp, 0)) {
                   min_lay = 0;
                 } else {
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
-                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid); em && host_ok(*em, min_exp, mid)) {
+                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid);
+                        em && offloads(*em, min_exp, mid) && host_ok(*em, min_exp, mid)) {
                       best = mid;
                       hi = mid - 1;
                     } else {
@@ -3126,6 +3131,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   min_lay = best;
                   if (min_lay > 0) host_capped = true;
                 }
+              }
+              // Whether what the driver may pin, not the host room, stopped the split: the next split down fits the
+              // host room, but the backend does not make it.
+              bool pin_capped = false;
+              if (host_capped) {
+                auto refused = [&](int exp_cap, int lay_cap) {
+                  const auto e = est_for(plan::kLeastCtx, exp_cap, lay_cap);
+                  return e && !offloads(*e, exp_cap, lay_cap) && host_ok(*e, exp_cap, lay_cap);
+                };
+                pin_capped = (fit_experts && min_exp > 0 && min_exp <= est.experts_per_layer &&
+                              refused(min_exp - 1, min_lay)) ||
+                             (fit_layers && min_lay > 0 && min_lay <= est.dense_layers && refused(min_exp, min_lay - 1));
               }
               auto fits_est = [&](const flyx_load_estimate& e) {
                 const uint64_t rt = runtime_at(e, fit_rows(e, free_vram));
@@ -3226,7 +3243,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     // Host memory, not the GPU, stops the split: it takes no more of the weights than this, and what
                     // stays on the GPU leaves the session too little.
                     const auto hb = classify_for(*e_min_full, min_exp, min_lay);
-                    msg = "Not enough host memory for " + std::to_string(fit_ctx) + "-token context: it takes " +
+                    msg = "Not enough host memory for " + std::to_string(fit_ctx) + "-token context: " +
+                          (pin_capped ? "what the GPU driver may pin of it takes " : "it takes ") +
                           gb(hb.pool_pinned + hb.non_pool) + " of the weights at most (" +
                           gb(hrooms.limiting(hb.pool_pinned, hb.non_pool)) + " available), which leaves " +
                           gb(e_min_full->weights_bytes) + " of them on the GPU and " + gb(after_weights) +

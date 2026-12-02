@@ -221,9 +221,10 @@ int g_swa_window = 0;
 int g_open_desc_swa_window = 0;
 // When true with g_mapped_experts or g_layer_caps, offloaded weights are pinned-only (mapped or cudaHostAlloc).
 bool g_pinned_only_offload = false;
-// With g_expert_caps alone: the most expert bytes the backend maps into host memory (0: no bound).  A split that
-// would map more keeps every expert on the device, as CUDA does where the cold experts' host pages exceed what the
-// driver may pin and no CPU path takes them (offload_plan.cpp), and its estimate reports the whole weights.
+// The most expert bytes (with g_layer_caps and g_layer_bytes, with the offloaded dense layers' bytes) the backend maps
+// into host memory (0: no bound).  A split that would map more keeps every expert on the device, as CUDA does where
+// the cold experts' host pages, with any offloaded dense layer's, exceed what the driver may pin and no CPU path takes
+// them (offload_plan.cpp), and its estimate is the one with every expert resident.
 uint64_t g_expert_pin_budget = 0;
 
 int desc_max_swa_window(const flyx_model_desc* desc) {
@@ -329,9 +330,14 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
-    const int kept_e =
+    int kept_e =
         opts->gpu_experts_plus_one ? std::min(int(opts->gpu_experts_plus_one - 1), g_model_experts) : g_model_experts;
     const int kept_l = opts->gpu_layers_plus_one ? std::min(int(opts->gpu_layers_plus_one - 1), 8) : 8;
+    // The pinned budget holds the cold experts and the offloaded dense layers together (CUDA's offload plan).
+    if (g_expert_pin_budget && uint64_t(g_model_experts - kept_e) * g_expert_bytes +
+                                       uint64_t(8 - kept_l) * g_layer_bytes >
+                                   g_expert_pin_budget)
+      kept_e = g_model_experts;
     out->experts_per_layer = g_model_experts;
     out->dense_layers = 8;
     const uint64_t total_exp = uint64_t(g_model_experts) * g_expert_bytes;
@@ -3938,6 +3944,37 @@ void test_qsa_fit(const std::string& model, flyx_backend_api& delegated) {
           std::string("host memory short of the split the GPU needs reports ") + (gpu_stops ? "the GPU " : "host memory ") +
               (some_ctx ? "and the longest context" : "and no context") + " (" + std::to_string(gpu_mib) +
               " MiB free, opens " + std::to_string(g_open_calls) + "): " + err);
+  }
+  // Experts and dense layers share what the driver may pin (Flash-Next UD-IQ1_S on the desktop: 291 resident experts a
+  // layer fit it beside every dense layer, not beside none).  The dense layers' split keeps the experts' split one the
+  // backend makes: 5 experts beside 7 dense layers (96 + 16 MiB pinned), not the 2 the 200 MiB of host room would take
+  // (96 + 96 MiB, past the budget: every expert back on the GPU, and the GPU blamed).  The refusal names host memory, as
+  // much as the driver may pin of it.
+  {
+    const uint64_t reserve = plan::device_reserve(16ull << 30, os::gpu_memory_paged());
+    device(16ull << 10, 0, 0);
+    g_expert_caps = g_layer_caps = g_mapped_experts = g_est_runtime = g_gpu_only_kv = true;
+    g_target_bytes = 128ull << 20;
+    g_expert_bytes = 32ull << 20;  // 8 experts = 256 MiB
+    g_layer_bytes = 16ull << 20;   // 8 dense layers = 128 MiB: 512 MiB whole
+    g_seq_fixed_bytes = 4ull << 20;
+    g_seq_per_ctx_bytes = 16ull << 10;
+    g_expert_pin_budget = 112ull << 20;
+    g_free_vram = (300ull << 20) + reserve;  // the least split keeps 400 MiB; none resident would keep 128
+    const auto ram = os::system_memory();
+    EngineOptions eo = options();
+    eo.ctx_given = true;
+    eo.ctx_max = false;
+    eo.max_ctx = 4096;
+    eo.ram_reserve = ram.available > (200ull << 20) ? ram.available - (200ull << 20) : ram.available;
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(!loaded && g_open_calls == 0 && err.find("Not enough host memory") != std::string::npos &&
+              err.find("what the GPU driver may pin of it takes") != std::string::npos &&
+              err.find("Not enough VRAM") == std::string::npos,
+          "experts and dense layers past what the driver may pin together: the refusal names host memory (opens " +
+              std::to_string(g_open_calls) + "): " + err);
   }
 }
 
