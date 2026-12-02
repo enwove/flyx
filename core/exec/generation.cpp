@@ -540,8 +540,8 @@ bool Generation::finish_prefill() {
   if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
-  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ &&
-      n_ >= e_->prefill_chunk() && n_ <= s_->plan().layout.device_positions) {
+  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+      n_ <= s_->plan().layout.device_positions) {
     e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
   }
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint

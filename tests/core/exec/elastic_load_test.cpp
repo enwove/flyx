@@ -212,6 +212,8 @@ uint64_t g_unestimated_fixed_bytes = 0;
 uint64_t g_est_session_capped_delta = 0;
 // Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
 int32_t g_max_prefill_rows = 0;
+// Optional per-row session device growth past 256 prefill rows (SWA rings/stagings; ABI 63 session_row_bytes).
+uint64_t g_seq_row_bytes = 0;
 
 
 bool has_block(const flyx_model_desc* desc, int kind) {
@@ -303,6 +305,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->gather_row_bytes = g_est_gather_row;
     out->prefill_fixed_bytes = g_ws_fixed;
     out->prefill_row_bytes = g_ws_per_row;
+    out->session_row_bytes = g_seq_row_bytes;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
   return 0;
@@ -465,6 +468,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
       out->host = uint64_t(std::max(layout->max_ctx - std::max(dev_pos, 0), 0)) * g_seq_per_ctx_bytes;
       if (out->host) out->device += g_host_staging_bytes;
     }
+    if (g_seq_row_bytes && g_ws_rows > 256) out->device += uint64_t(g_ws_rows - 256) * g_seq_row_bytes;
   }
   if (!rc && g_session_bytes) out->device = g_session_bytes;
   if (!rc && g_extra_fn) {
@@ -851,6 +855,7 @@ void reset_hooks() {
   g_unestimated_fixed_bytes = 0;
   g_est_session_capped_delta = 0;
   g_max_prefill_rows = 0;
+  g_seq_row_bytes = 0;
   g_target_options.clear();
   g_kv_row_bytes = 0;
   g_refusal = Refusal::none;
@@ -1516,6 +1521,100 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
       }
       std::filesystem::remove_all(noisy_dir, ec);
       std::filesystem::remove_all(val_dir, ec);
+    }
+
+    // PR #129 re-review Item B3: observe_prefill_compute must skip observation when per-request plans moved live
+    // expert residency away from pass_compute_experts_, and resume once residency returns.
+    {
+      const std::string res_dir = (std::filesystem::temp_directory_path() / "flyx-pc-residency-test").string();
+      std::filesystem::remove_all(res_dir, ec);
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, res_dir.c_str());
+#else
+      setenv(env::kStrataProfileDir, res_dir.c_str(), 1);
+#endif
+      {
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+        g_pass_ms_mock = true;
+        Engine seed_e;
+        err.clear();
+        check(seed_e.load(model, eo, &err), "residency-guard seed load: " + err);
+        g_pass_ms_mock = false;
+        g_pass_ms.clear();
+      }
+      const auto rfiles = list_pc_files(res_dir);
+      check(rfiles.size() == 1, "residency-guard seeded 1 pass-compute file");
+      if (!rfiles.empty()) {
+        std::string key_line;
+        {
+          std::ifstream in(rfiles[0]);
+          std::getline(in, key_line);
+        }
+        {
+          std::ofstream out(rfiles[0], std::ios::trunc);
+          out << key_line << "\n256 20000\n512 25000\n1024 30000\n";
+        }
+        EngineOptions eo = setup(4096);
+        eo.backend_options = "moe_nvfp4=2";
+        g_link_rate_bytes_per_ms = 16e6;
+        Engine e;
+        err.clear();
+        const bool loaded = e.load(model, eo, &err);
+        const int load_exp = loaded ? e.plan_facts(e.full_session()).experts : -1;
+        check(loaded && e.plan_dynamic() && load_exp > 1,
+              "residency-guard warm load enables dyn_ (experts=" + std::to_string(load_exp) + "): " + err);
+        if (loaded && e.plan_dynamic() && load_exp > 1) {
+          auto move_to = [&](int target_exp, const char* why) {
+            Session mover(&e);
+            std::string merr;
+            if (!mover.init(&merr)) return false;
+            Engine::PlanQuery q;
+            q.prompt = 24;
+            q.expected_length = 32;
+            Engine::PlanEstimate est = e.plan_estimate(q, mover.plan());
+            est.experts = target_exp;
+            est.request_ms = 1e300;
+            Engine::PlanChange mc;
+            e.plan_move(mover, est, {}, why, &mc);
+            return true;
+          };
+          check(move_to(load_exp - 1, "test: move residency down"), "residency-guard mover session init (down)");
+          const int moved_exp = e.plan_facts(e.full_session()).experts;
+          check(moved_exp == load_exp - 1,
+                "residency-guard moved dyn_.experts away from load (" + std::to_string(moved_exp) + " vs " +
+                    std::to_string(load_exp) + ")");
+          std::string run_err;
+          auto run_clean = [&](int len) {
+            Session s(&e);
+            if (!s.init(&run_err)) return false;
+            GenerateRequest rq;
+            rq.prompt.assign(size_t(len), 1);
+            rq.max_new_tokens = 1;
+            rq.sampling.temperature = 0;
+            GenerateResult res;
+            return generate(s, rq, {}, &res, &run_err) == 0;
+          };
+          const int prompt_len = e.prefill_chunk();
+          bool ok_moved = true;
+          for (int i = 0; i < 4; ++i) ok_moved = ok_moved && run_clean(prompt_len);
+          check(ok_moved && std::filesystem::exists(rfiles[0], ec),
+                "observe_prefill_compute skips invalidation while dyn_.experts != pass_compute_experts_ (ok=" +
+                    std::to_string(ok_moved) + ", exists=" + std::to_string(std::filesystem::exists(rfiles[0], ec)) +
+                    ", err=" + run_err + ")");
+          check(move_to(load_exp, "test: move residency back"), "residency-guard mover session init (back)");
+          check(e.plan_facts(e.full_session()).experts == load_exp, "residency-guard restored dyn_.experts to load");
+          bool ok_back = true;
+          for (int i = 0; i < 3; ++i) ok_back = ok_back && run_clean(prompt_len);
+          check(ok_back && !std::filesystem::exists(rfiles[0], ec),
+                "observe_prefill_compute resumes invalidation once dyn_.experts returns to load split (ok=" +
+                    std::to_string(ok_back) + ", exists=" + std::to_string(std::filesystem::exists(rfiles[0], ec)) +
+                    ", err=" + run_err + ")");
+        }
+      }
+      std::filesystem::remove_all(res_dir, ec);
     }
 
     delegated->link_rate = nullptr;
@@ -3860,6 +3959,285 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
           "--ctx 256 emits no bogus prefill_chunk load adjustment (chunk=" +
               std::to_string(loaded ? e.prefill_chunk() : -1) + ", opens=" + std::to_string(g_open_calls) +
               ", timed=" + std::to_string(timed) + ", has_adj=" + std::to_string(has_pf_adj) + "): " + err);
+  }
+
+  // PR #129 re-review Item A: SWA model whose session device bytes grow with prefill rows (session_row_bytes > 0)
+  // under --kv-method exact after a cold refit (which clears whole_session_at_). widen_prefill must price
+  // session_row_bytes and widen in 1 refit open (no retry_prefill reload cascade), and when post-lowering workspace
+  // slightly exceeds the pre-lowering estimate (g_widen_extra_ws > 0), re-place K/V into the live sessions_room
+  // without reloading.
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-swa-widen-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_swa = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_row_bytes = 128ull << 10;  // +96 MiB per session from 256 -> 1024 rows (SWA rings/stagings)
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 900 MiB above fixed + 256r ws: at 256r places 5120 (< 8192) exact GPU K/V positions; widening to 1024r takes
+      // +384 MiB ws (leaving 516 MiB), where ignoring +96 MiB SWA growth places 3072 positions (480 + 96 = 576 > 516
+      // -> refit_workspace fails and cascades reloads), whereas pricing session_row_bytes places 2048 (320 + 96 = 416
+      // <= 516 -> widens in 1 refit open).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (900ull << 20);
+      g_link_rate_bytes_per_ms = 500e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 8192;
+      eo.ctx_given = true;
+      eo.kv_method = "exact";
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      return eo;
+    };
+    int cold_chunk = 0, cold_pos = 0, cold_opens = 0;
+    {
+      EngineOptions eo = setup_swa();
+      g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+      g_pass_ms_mock = true;
+      Engine cold_e;
+      err.clear();
+      const bool ok = cold_e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+      cold_opens = g_open_calls;
+      cold_chunk = ok ? cold_e.prefill_chunk() : -1;
+      cold_pos = ok ? cold_e.kv_layout().device_positions : -1;
+      check(ok && cold_opens == 2 && cold_chunk == 1024 && cold_pos > 0 && cold_pos < 8192,
+            "SWA exact cold refit widens to 1024 rows in 2 opens without reload cascade (opens=" +
+                std::to_string(cold_opens) + ", chunk=" + std::to_string(cold_chunk) +
+                ", pos=" + std::to_string(cold_pos) + "): " + err);
+    }
+    {
+      EngineOptions eo = setup_swa();
+      Engine warm_e;
+      err.clear();
+      const bool ok = warm_e.load(model, eo, &err);
+      const int warm_chunk = ok ? warm_e.prefill_chunk() : -1;
+      const int warm_pos = ok ? warm_e.kv_layout().device_positions : -1;
+      check(ok && g_open_calls == 1 && warm_chunk == cold_chunk && warm_pos == cold_pos,
+            "SWA exact warm load matches cold refit in 1 open (opens=" + std::to_string(g_open_calls) +
+                ", chunk=" + std::to_string(warm_chunk) + ", pos=" + std::to_string(warm_pos) + "): " + err);
+    }
+    {
+      // Live refit_workspace re-placement fallback: post-lowering workspace is 128 MiB larger than pre-lowering
+      // estimate (516 - 128 = 388 < 416 MiB), so initial refit_workspace fails; widen_prefill re-places K/V into
+      // live sessions_room (1024 positions: 160 + 96 = 256 <= 388 MiB) with no reload.
+      EngineOptions eo = setup_swa();
+      g_widen_extra_ws = 128ull << 20;
+      Engine live_e;
+      err.clear();
+      const bool ok = live_e.load(model, eo, &err);
+      const int live_chunk = ok ? live_e.prefill_chunk() : -1;
+      const int live_pos = ok ? live_e.kv_layout().device_positions : -1;
+      check(ok && g_open_calls == 1 && live_chunk == 1024 && live_pos > 0 && live_pos < cold_pos,
+            "widen_prefill re-places K/V into live sessions_room when post-lowering ws exceeds estimate (opens=" +
+                std::to_string(g_open_calls) + ", chunk=" + std::to_string(live_chunk) +
+                ", pos=" + std::to_string(live_pos) + ", cold_pos=" + std::to_string(cold_pos) + "): " + err);
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // PR #129 re-review Item B1: observe_prefill_compute must NOT invalidate a cached curve on long prompts
+  // (> max probed depth, where real models accumulate quadratic attention) while still self-healing on
+  // comparable-depth prompts inside [min_probed..max_probed].
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pc-depth-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_depth = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 512ull << 20;
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // 760 MiB above 256r: at 1024r (+384 MiB ws), 376 MiB remains -> >= 2048 GPU K/V positions (< 4096 so
+      // resident_auto triggers and probes {256, 512, 1024}, while 2048-token prompts fit in resident K/V).
+      g_free_vram = reserve16 + g_target_bytes + 8 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (760ull << 20);
+      g_link_rate_bytes_per_ms = 50e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=2048";
+      return eo;
+    };
+    {
+      EngineOptions eo = setup_depth();
+      g_pass_ms = {{256, 150}, {512, 160}, {1024, 170}};
+      g_pass_ms_mock = true;
+      Engine seed_e;
+      err.clear();
+      check(seed_e.load(model, eo, &err), "depth-bound seed load: " + err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+    }
+    const auto files = list_pc_files(dir);
+    check(files.size() == 1, "depth-bound seeded 1 pass-compute file");
+    if (!files.empty()) {
+      std::string key_line;
+      {
+        std::ifstream in(files[0]);
+        std::getline(in, key_line);
+      }
+      {
+        std::ofstream out(files[0], std::ios::trunc);
+        out << key_line << "\n256 5000\n512 6000\n1024 7000\n";
+      }
+      EngineOptions eo = setup_depth();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 1 && e.prefill_chunk() == 1024 && e.kv_layout().device_positions >= 2048,
+            "depth-bound warm load hits cache with >=2048 GPU K/V positions: " + err);
+      if (loaded) {
+        auto run_prompt = [&](int len) {
+          Session s(&e);
+          std::string gerr;
+          if (!s.init(&gerr)) return false;
+          GenerateRequest rq;
+          rq.prompt.assign(size_t(len), 1);
+          rq.max_new_tokens = 1;
+          rq.sampling.temperature = 0;
+          GenerateResult res;
+          return generate(s, rq, {}, &res, &gerr) == 0;
+        };
+        bool ok_long = true;
+        for (int i = 0; i < 4; ++i) ok_long = ok_long && run_prompt(2048);
+        const bool kept_after_long = std::filesystem::exists(files[0], ec);
+        check(ok_long && kept_after_long,
+              "observe_prefill_compute ignores prompts longer than probed max_rows (2048 > 1024)");
+        bool ok_short = true;
+        for (int i = 0; i < 3; ++i) ok_short = ok_short && run_prompt(1024);
+        const bool deleted_after_probed = !std::filesystem::exists(files[0], ec);
+        check(ok_short && deleted_after_probed,
+              "observe_prefill_compute still invalidates on 3 comparable-depth (1024-token) prompts");
+      }
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  // PR #129 re-review Item B2: observe_prefill_compute must NOT invalidate downward (diff < 0) when cached compute
+  // is clamped to 0 ms (overlapped DMA hiding compute).
+  {
+    const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pc-zero-test").string();
+    const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    set_profile_dir(dir);
+    delegated.link_rate = hook_link_rate;
+    auto setup_zero = [&]() {
+      reset_hooks();
+      g_layer_caps = true;
+      g_target_bytes = 4ull << 30;
+      g_expert_bytes = 1024ull << 20;  // 1 GiB/layer so 6 of 8 fit cleanly (7th needs 1024 MiB > 560 MiB)
+      g_ws_per_row = 512ull << 10;
+      g_seq_fixed_bytes = 640ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 160ull << 10;
+      g_est_runtime = true;
+      g_est_session = g_seq_fixed_bytes;
+      g_strata = true;
+      g_total_vram = 16ull << 30;
+      // Fits 6 of 8 dense layers (2 layers = 2 GiB streamed per pass) + 1024r ws + >=1024 GPU K/V positions.
+      // At 5 GB/s link rate, 2 GiB streamed = ~429 ms expected_ms even with 0 ms cached compute, while mock
+      // prefill finishes in a few ms (diff ~ -425 ms < -thresh).
+      g_free_vram = reserve16 + g_target_bytes + 6 * g_expert_bytes + g_seq_fixed_bytes + 256 * g_ws_per_row +
+                    (560ull << 20);
+      g_link_rate_bytes_per_ms = 5e6;
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = true;
+      eo.kv_ram = int64_t(4ull << 30);
+      eo.speculative = false;
+      eo.drafter = "none";
+      eo.backend_options = "strata_from=1024";
+      return eo;
+    };
+    {
+      EngineOptions eo = setup_zero();
+      g_pass_ms = {{256, 80}, {512, 85}, {1024, 90}};
+      g_pass_ms_mock = true;
+      Engine seed_e;
+      err.clear();
+      check(seed_e.load(model, eo, &err), "zero-clamp seed load: " + err);
+      g_pass_ms_mock = false;
+      g_pass_ms.clear();
+    }
+    const auto files = list_pc_files(dir);
+    check(files.size() == 1, "zero-clamp seeded 1 pass-compute file");
+    if (!files.empty()) {
+      std::string key_line;
+      {
+        std::ifstream in(files[0]);
+        std::getline(in, key_line);
+      }
+      {
+        std::ofstream out(files[0], std::ios::trunc);
+        out << key_line << "\n256 0\n512 0\n1024 0\n";
+      }
+      EngineOptions eo = setup_zero();
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      check(loaded && g_open_calls == 1 && e.kv_layout().device_positions >= e.prefill_chunk(),
+            "zero-clamp warm load hits cache (opens=" + std::to_string(g_open_calls) +
+                ", pos=" + std::to_string(loaded ? e.kv_layout().device_positions : -1) +
+                ", chunk=" + std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
+      if (loaded) {
+        const int prompt_len = e.prefill_chunk();
+        bool ok_runs = true;
+        for (int i = 0; i < 4; ++i) {
+          Session s(&e);
+          std::string gerr;
+          if (!s.init(&gerr)) {
+            ok_runs = false;
+            break;
+          }
+          GenerateRequest rq;
+          rq.prompt.assign(size_t(prompt_len), 1);
+          rq.max_new_tokens = 1;
+          rq.sampling.temperature = 0;
+          GenerateResult res;
+          if (generate(s, rq, {}, &res, &gerr) != 0) ok_runs = false;
+        }
+        check(ok_runs && std::filesystem::exists(files[0], ec),
+              "observe_prefill_compute skips downward invalidation when cached compute is clamped to 0 ms");
+      }
+    }
+    delegated.link_rate = nullptr;
+    set_profile_dir(saved_dir);
+    std::filesystem::remove_all(dir, ec);
   }
 }
 

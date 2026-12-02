@@ -778,17 +778,19 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   // round reads the copy there), so they go first.  The 27B's do not pay: its positions come in steps of 2,048 there, so 512-row passes would
   // leave none, and its rounds would read the 1,377 below the switch (39.5 MB) over the link.
   flyx_seq_layout layout = budget_.layout;  // the sessions' placement beside the passes chosen
+  const int ctx = layout.max_ctx;
+  auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
+    const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
+                            std::min(s.strata_from, ctx)};
+    return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link,
+                                restore->compute.empty() ? nullptr : &restore->compute);
+  };
+  const double base_cost = restore ? cost(base, layout, before) : 0;
   if (restore && restore->rows > rows) {
-    const int ctx = layout.max_ctx;
-    auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
-      const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
-                              std::min(s.strata_from, ctx)};
-      return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link,
-                                  restore->compute.empty() ? nullptr : &restore->compute);
-    };
     // A wider pass's room: its workspace as an attempt of this load saw it (else on the line through the widest one
     // seen, else this one's scaled, its fixed part too), and as much more a session as the whole session at the
-    // context was seen to take beside it (its buffers sized by the passes': rings of sliding windows, staging).  The
+    // context was seen to take beside it (its buffers sized by the passes': rings of sliding windows, staging),
+    // falling back to the backend estimate's per-row session growth when whole_session_at_ has no entry for r.  The
     // backend's bills, checked once the wider plan is lowered (refit_workspace), decide; a refusal reloads a quarter
     // narrower, as for the spare room's passes.
     const uint64_t ws = budget_.workspace.bytes();
@@ -802,8 +804,9 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
     };
     auto session_more = [&](int r) -> uint64_t {
       const auto a = whole_session_at_.find(base), b = whole_session_at_.find(r);
-      return a != whole_session_at_.end() && b != whole_session_at_.end() ? b->second - std::min(b->second, a->second)
-                                                                          : 0;
+      if (a != whole_session_at_.end() && b != whole_session_at_.end())
+        return b->second - std::min(b->second, a->second);
+      return r > base && restore->session_row_bytes > 0 ? uint64_t(r - base) * restore->session_row_bytes : 0;
     };
     double least = cost(rows, layout, before);
     auto where = [&](const flyx_seq_layout& l, const flyx_seq_size& s) {
@@ -837,7 +840,23 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   const flyx_seq_layout kept = budget_.layout;
   budget_.layout = layout;
-  if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
+  bool refitted = plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_);
+  if (!refitted && restore && budget_.sessions_room > 0) {
+    // If post-lowering session or workspace bills slightly exceeded the pre-lowering estimate, re-place K/V into the
+    // live post-lowering sessions_room (where seq_size reflects the lowered wide pass) and accept only if it still
+    // beats staying at the pre-widen baseline.
+    flyx_seq_layout l2{};
+    flyx_seq_size s2{};
+    const uint64_t each_live = budget_.sessions_room / sessions;
+    if (plan::place_in_room(api_, bm_, tiers, budget_, each_live, host_room / sessions, &l2, &s2, kept.max_ctx,
+                            kept.strata_from) &&
+        s2.device <= each_live && s2.host <= host_room / sessions && s2.host_mapped <= s2.host &&
+        cost(rows, l2, s2) < base_cost) {
+      budget_.layout = l2;
+      refitted = plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_);
+    }
+  }
+  if (!refitted) {
     budget_.layout = kept;
     api_->plan_free(wide);
     return false;
@@ -3491,6 +3510,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         p.rows = passes_before_cut;
         p.prefill_row_bytes = now.prefill_row_bytes;
+        p.session_row_bytes = now.session_row_bytes;
         p.compute = pass_compute;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
@@ -4206,18 +4226,34 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
 
 void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
   if (prompt_tokens <= 0 || !std::isfinite(prefill_ms) || prefill_ms <= 0 || prefill_chunk_ <= 0) return;
+  int active_experts = -1;
+  {
+    std::lock_guard<std::mutex> plan_lock(plan_mu_);
+    active_experts = dyn_.experts;
+  }
   std::lock_guard<std::mutex> lock(pass_compute_mu_);
   if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
       pass_compute_cached_.empty())
     return;
+  // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
+  if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
+  // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
+  // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
+  // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
+  const int min_probed = pass_compute_cached_.points.front().rows;
+  const int max_probed = pass_compute_cached_.points.back().rows;
+  if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
   const int width = prefill_chunk_;
   const int full_passes = prompt_tokens / width;
   const int rem = prompt_tokens % width;
   double expected_ms = 0;
+  bool any_clamped_zero = false;
   auto pass_ms = [&](int rows) {
+    const double compute_ms = pass_compute_cached_.at(rows);
+    if (compute_ms <= 0) any_clamped_zero = true;
     const double link_bytes =
         plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
-    return pass_compute_cached_.at(rows) + link_bytes / pass_compute_rate_;
+    return compute_ms + link_bytes / pass_compute_rate_;
   };
   if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
   if (rem > 0) expected_ms += pass_ms(rem);
@@ -4225,6 +4261,13 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
   const double diff = prefill_ms - expected_ms;
   const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
   if (std::abs(diff) <= thresh) {
+    pass_compute_stale_streak_ = 0;
+    pass_compute_stale_dir_ = 0;
+    return;
+  }
+  // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
+  // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
+  if (diff < 0 && any_clamped_zero) {
     pass_compute_stale_streak_ = 0;
     pass_compute_stale_dir_ = 0;
     return;

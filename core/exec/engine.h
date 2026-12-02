@@ -454,7 +454,7 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
-  // Compares a clean non-host-K/V full-width prompt's prefill wall time against a disk-cached pass-compute curve,
+  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
   // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
   void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
@@ -565,6 +565,7 @@ class Engine {
     double streamed_bytes = 0;
     int rows = 0;
     uint64_t prefill_row_bytes = 0;
+    uint64_t session_row_bytes = 0;
     plan::LinkModel link;
     plan::PassCompute compute;
   };
