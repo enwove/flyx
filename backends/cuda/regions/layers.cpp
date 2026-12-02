@@ -2103,7 +2103,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   cudaStream_t st = rv.L.st;
   if (b.table) {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
-    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st);
+    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
   } else if (ps.res && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
       if (ps.res->ple_prefetched) ple_prefetch_discard(ps);
@@ -2128,7 +2128,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
       }
 
       CK(cudaStreamWaitEvent(st, cur.ready_ev, 0));
-      ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+      ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
 
       if (c + 2 < n_chunks) {
         const int r2 = (c + 2) * kPleStage;
@@ -2155,7 +2155,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
       CK(cudaLaunchHostFunc(st, ple_issue_cb, &b0.ops[rows]));
       CK(cudaLaunchHostFunc(st, ple_collect_cb, &b0.ops[rows]));
       CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
-      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st);
+      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
     }
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
@@ -2351,11 +2351,15 @@ static int hybrid_dtype(const Pass& ps, const ExpertMat& g) {
   return moe_nvfp4_rounds_kind(ps.v.L, ps.rows) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
 }
 static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
-  const ExpertMat& g = f.gate_up;
-  if (g.packed() || (g.q && hybrid_dtype(ps, g) == FLYX_DT_GGML_NVFP4))
-    return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
-  return g.q && moe_nvfp4_vec(ps.v.L, ps.rows) && msc && msc->tasks && msc->pairs && msc->n_tasks &&
-         ps.rows <= msc->chunk_rows && g.n_experts <= msc->max_experts && f.top_k <= msc->max_top_k;
+  auto ok = [&](const ExpertMat& g) {
+    if (g.packed() || (g.q && hybrid_dtype(ps, g) == FLYX_DT_GGML_NVFP4))
+      return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
+    return g.q && moe_nvfp4_vec(ps.v.L, ps.rows) && msc && msc->tasks && msc->pairs && msc->n_tasks &&
+           ps.rows <= msc->chunk_rows && g.n_experts <= msc->max_experts && f.top_k <= msc->max_top_k;
+  };
+  if (!ok(f.gate_up)) return false;
+  if (!f.separate_gate_up) return true;
+  return ok(f.up) && cpu_gate_up_f32(hybrid_dtype(ps, f.gate_up)) == cpu_gate_up_f32(hybrid_dtype(ps, f.up));
 }
 // Whether the CPU takes the round's 8-bit rows (staged by the norm, or for it) rather than its float32 ones.
 static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cpu_gate_up_f32(hybrid_dtype(ps, g)); }
@@ -2367,7 +2371,7 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
          !((ps.hybrid_plain >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
          hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts)) &&
          ps.rows <= kHybridMaxRows && ps.rows * f.top_k <= kHybridPublishPairs && rv.L.st == ps.s->st &&
-         !f.separate_gate_up && hybrid_kernel(ps, f, msc);
+         hybrid_kernel(ps, f, msc);
 }
 
 static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
@@ -2403,13 +2407,23 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
     a.q8_d = sc.q8_d;
   }
   a.K = f.hidden;
-  a.N = g.N;
+  a.N = f.separate_gate_up ? 2 * f.inter : g.N;
   a.dtype = dtype;
   a.payload = g.packed() ? g.blk.data : g.q;
   a.scales = f.mapped->cpu_scales;
   a.expert_payload = size_t(g.N) * blocks * stride;
   a.expert_scales = size_t(g.N) * blocks * size_t(cpu_gate_up_scale_bytes(dtype));
   a.gains = g.rs;
+  if (f.separate_gate_up) {
+    const ExpertMat& u = f.up;
+    const int up_dtype = hybrid_dtype(ps, u);
+    a.up_dtype = up_dtype;
+    a.up_payload = u.packed() ? u.blk.data : u.q;
+    a.up_scales = f.mapped->up_cpu_scales;
+    a.up_expert_payload = size_t(u.N) * blocks * size_t(cpu_gate_up_stride(up_dtype));
+    a.up_expert_scales = size_t(u.N) * blocks * size_t(cpu_gate_up_scale_bytes(up_dtype));
+    a.up_gains = u.rs;
+  }
   if (with_down) {
     const ExpertMat& d = f.down;
     const int down_dtype = hybrid_dtype(ps, d);
@@ -2440,36 +2454,52 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
   hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, ps.s->m->opt.expert_hybrid_wait_us, rv.L.st);
-  HybridFinish a;
-  a.box = rv.b.hybrid_box;
-  a.visit = rv.b.hybrid_visit;
-  const int dtype = hybrid_dtype(ps, g);
-  if (!cpu_gate_up_f32(dtype)) {
-    const ExpertMat blocks = nvfp4_q8_view(g);  // the planes as the q8 rounds' blocks; a packed mat as it is
-    a.q8_a = sc.q8_a;
-    a.q8_d = sc.q8_d;
-    a.q8_s = sc.q8_s;
-    a.W = blocks.blk.data;
-    a.D = blocks.blk.scales;
-  } else {
-    a.xf = rv.b.h;
-    a.W = g.q;
-    a.S = g.s;
-  }
-  a.RS = g.rs;
-  a.N = g.N;
-  a.I = f.inter;
-  a.K = f.hidden;
-  a.top_k = f.top_k;
-  a.situ_beta = f.situ_beta;
-  a.situ_linear_beta = f.situ_linear_beta;
-  a.exact_situ = moe_situ_exact(rv.L, ps.rows, g);
-  a.out = act_bf16 ? nullptr : fused ? rv.b.moe_act : rv.b.moe_gu;
-  a.ld_out = fused ? f.inter : 2 * f.inter;
-  a.act_bf16 = act_bf16;
-  // A bound on the visit's CPU pairs: an expert takes each row once.
   const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
-  hybrid_finish(a, dtype, fused, pairs, rv.L.st);
+  auto finish_mat = [&](const ExpertMat& w, int col_off, float* out, int ld_out, bool fuse, bf16* bf16_out,
+                        const ExpertMat* up) {
+    HybridFinish a;
+    a.box = rv.b.hybrid_box;
+    a.visit = rv.b.hybrid_visit;
+    const int dtype = hybrid_dtype(ps, w);
+    if (!cpu_gate_up_f32(dtype)) {
+      const ExpertMat blocks = nvfp4_q8_view(w);  // the planes as the q8 rounds' blocks; a packed mat as it is
+      a.q8_a = sc.q8_a;
+      a.q8_d = sc.q8_d;
+      a.q8_s = sc.q8_s;
+      a.W = blocks.blk.data;
+      a.D = blocks.blk.scales;
+      if (up) {
+        const ExpertMat up_blocks = nvfp4_q8_view(*up);
+        a.W_up = up_blocks.blk.data;
+        a.D_up = up_blocks.blk.scales;
+        a.RS_up = up->rs;
+      }
+    } else {
+      a.xf = rv.b.h;
+      a.W = w.q;
+      a.S = w.s;
+    }
+    a.RS = w.rs;
+    a.N = w.N;
+    a.I = f.inter;
+    a.K = f.hidden;
+    a.top_k = f.top_k;
+    a.col_off = col_off;
+    a.situ_beta = f.situ_beta;
+    a.situ_linear_beta = f.situ_linear_beta;
+    a.exact_situ = moe_situ_exact(rv.L, ps.rows, w);
+    a.out = bf16_out ? nullptr : out;
+    a.ld_out = ld_out;
+    a.act_bf16 = bf16_out;
+    hybrid_finish(a, dtype, fuse, pairs, rv.L.st);
+  };
+  if (f.separate_gate_up && !fused) {
+    finish_mat(g, 0, rv.b.moe_gu, 2 * f.inter, false, nullptr, nullptr);
+    finish_mat(f.up, f.inter, rv.b.moe_gu + f.inter, 2 * f.inter, false, nullptr, nullptr);
+  } else {
+    finish_mat(g, 0, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? f.inter : 2 * f.inter, fused, act_bf16,
+               f.separate_gate_up ? &f.up : nullptr);
+  }
 }
 
 // Whole-expert hybrid landing (after GPU down): copies CPU down outputs into sc.down_buf when in time, or runs
@@ -2492,6 +2522,12 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.W = blocks.blk.data;
     a.D = blocks.blk.scales;
     a.RS = g.rs;
+    if (f.separate_gate_up) {
+      const ExpertMat up_blocks = nvfp4_q8_view(f.up);
+      a.W_up = up_blocks.blk.data;
+      a.D_up = up_blocks.blk.scales;
+      a.RS_up = f.up.rs;
+    }
     a.N = g.N;
     a.I = f.inter;
     a.K = f.hidden;
@@ -2566,7 +2602,8 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
   // their down copies and down GEMMs too), and the round's 8-bit inputs are staged once for both banks and the CPU.
   const bool hybrid = hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
   const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc);
-  if (hybrid_q8 && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, false, st);
+  const bool need_mins = moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up));
+  if (hybrid_q8 && !round_q8) moe_stage_q8(rv.b.h, H, H, R, *msc, need_mins, st);
   const bool staged = round_q8 || hybrid_q8;
   const int* gate_copy_slot = rv.b.gather_slot;
   const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, rv.b.gather_slot, &gate_copy_slot, hybrid_down) : ids;
@@ -2588,20 +2625,21 @@ static void gathered_experts(const Pass& ps, const MoeBlock& f, const MoeScratch
     const bool gate_q8 = moe_round_q8(f.gate_up, R, K, H, msc, L);
     const bool up_q8 = moe_round_q8(f.up, R, K, H, msc, L);
     auto half = [&](const ExpertMat& w, BankRange bank, int column, bool q8_ready) {
-      moe_bank_gate_up(rv.b.h, H, w, ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L, q8_ready,
-                       nullptr, bank);
+      moe_bank_gate_up(rv.b.h, H, w, gate_ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + column, 2 * I, msc, L,
+                       q8_ready, nullptr, bank);
     };
-    copy_beside(gate_planes, rv.b.gather_slot, s->gather_gate);
-    if (gate_q8 || up_q8)
+    copy_beside(gate_planes, gate_copy_slot, s->gather_gate);
+    if ((gate_q8 || up_q8) && !hybrid_q8)
       moe_stage_q8(rv.b.h, H, H, R, *msc, (gate_q8 && moe_q8_mins(f.gate_up)) || (up_q8 && moe_q8_mins(f.up)), st);
     half(f.gate_up, in_place, 0, gate_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
     half(gate_copies, copied, 0, gate_q8);
-    copy_beside(up_planes, rv.b.gather_slot, s->gather_gate);
+    copy_beside(up_planes, gate_copy_slot, s->gather_gate);
     half(f.up, in_place, I, up_q8);
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
     half(up_copies, copied, I, up_q8);
-    copy_beside(down_planes, rv.b.gather_slot, gs.join);
+    copy_beside(down_planes, hybrid_down ? gate_copy_slot : rv.b.gather_slot, gs.join);
+    if (hybrid && !hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
     situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, M, st,
               moe_situ_exact(L, R, f.gate_up));
   } else {
@@ -2798,19 +2836,44 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // to the CPU too.
     const bool hybrid = !gather && hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
     const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc);
-    if (hybrid_q8 && !q8_in) moe_stage_q8(moe_in, H, H, R, *msc, false, st);
+    const bool need_mins = moe_q8_mins(gate) || (f.separate_gate_up && moe_q8_mins(f.up));
+    if (hybrid_q8 && (!q8_in || (need_mins && !x_staged_moe_mins)))
+      moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
     const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, nullptr, nullptr, hybrid_down) : ids;
     const BankRange every = hybrid && R > 1 ? BankRange{0, E} : BankRange{};
     int grouped = 0;
     bool down_q8_ready = false;
     if (hybrid) {
-      grouped = moe_bank_gate_up(moe_in, H, gate, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, hybrid_q8,
-                                 fused ? act_bf16 : nullptr, every);
-      if (!hybrid_down) hybrid_land(ps, f, *msc, fused, fused ? act_bf16 : nullptr);
-      if (!fused)
-        situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
-                  moe_situ_exact(L, R, f.gate_up));
+      if (f.separate_gate_up) {
+        const bool same_q8_fmt = gate.packed() == f.up.packed() &&
+                                 (gate.packed() ? gate.blk.dtype == f.up.blk.dtype : (gate.q && f.up.q));
+        const bool sep_fuse = fused && hybrid_q8 && same_q8_fmt && gate.N == I && f.up.N == I && R <= FLYX_MAX_ROWS &&
+                              moe_round_q8(gate, R, K, H, msc, L) && moe_round_q8(f.up, R, K, H, msc, L);
+        if (sep_fuse) {
+          bf16* sep_bf16 = hybrid_down ? nullptr : act_bf16;
+          grouped = moe_bank_gate_up(moe_in, H, gate, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true,
+                                     rv.b.moe_act, I, msc, L, true, sep_bf16, every, &f.up);
+          if (!hybrid_down) hybrid_land(ps, f, *msc, true, sep_bf16);
+        } else {
+          act_bf16 = nullptr;
+          moe_bank_gate_up(moe_in, H, gate, gate_ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu, 2 * I, msc, L,
+                           hybrid_q8, nullptr, every);
+          grouped = moe_bank_gate_up(moe_in, H, f.up, gate_ids, R, K, I, H, 0.f, 0.f, false, rv.b.moe_gu + I, 2 * I,
+                                     msc, L, hybrid_q8, nullptr, every);
+          if (!hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
+          situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                    moe_situ_exact(L, R, f.gate_up));
+        }
+      } else {
+        bf16* gu_bf16 = fused && !hybrid_down ? act_bf16 : nullptr;
+        grouped = moe_bank_gate_up(moe_in, H, gate, gate_ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
+                                   fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, hybrid_q8, gu_bf16,
+                                   every);
+        if (!hybrid_down) hybrid_land(ps, f, *msc, fused, gu_bf16);
+        if (!fused)
+          situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
+                    moe_situ_exact(L, R, f.gate_up));
+      }
     } else if (f.separate_gate_up) {
       const bool sep_q8 = fused && !gather && ps.round && moe_round_q8(gate, R, K, H, msc, L) &&
                           moe_round_q8(f.up, R, K, H, msc, L);

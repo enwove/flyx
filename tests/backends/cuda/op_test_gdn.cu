@@ -1484,17 +1484,24 @@ void test_ple() {
   constexpr int width = 160;
   Vec expected(R * 2 * width);
   auto* decoded = dev<float>(expected.size());
-  for (const int dtype : {FLYX_DT_BF16, FLYX_DT_F16, FLYX_DT_GGML_Q8_0,
+  for (const int dtype : {FLYX_DT_BF16, FLYX_DT_F16, FLYX_DT_F8E4M3, FLYX_DT_GGML_Q8_0,
                           FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL}) {
-    const int block = flyx_block_bytes(dtype), stride = block ? (width / 32) * block : 2 * width;
+    const int block = flyx_block_bytes(dtype),
+              stride = block ? (width / 32) * block : (dtype == FLYX_DT_F8E4M3 ? width : 2 * width);
+    const float scale = dtype == FLYX_DT_F8E4M3 ? 0.375f : 1.f;
     std::vector<uint8_t> payload(52 * stride), staged(2 * R * stride);
     for (int i = 0; i < 52; ++i) {
       uint8_t *row = payload.data() + i * stride;
-      for (int j = 0; j < stride; ++j)
-        row[j] = uint8_t(17 * i + 31 * j);
-      const int step = block ? block : 2;
-      for (int j = 0; j < stride; j += step)
-        row[j + 1] = uint8_t(0x38 + (j / step + i) % 8);
+      for (int j = 0; j < stride; ++j) {
+        uint8_t v = uint8_t(17 * i + 31 * j);
+        if (dtype == FLYX_DT_F8E4M3 && (v & 0x7fu) == 0x7fu) v ^= 1u;  // avoid E4M3 NaN
+        row[j] = v;
+      }
+      if (dtype != FLYX_DT_F8E4M3) {
+        const int step = block ? block : 2;
+        for (int j = 0; j < stride; j += step)
+          row[j + 1] = uint8_t(0x38 + (j / step + i) % 8);
+      }
     }
     flyx_tensor_view source{};
     source.dtype = dtype;
@@ -1503,13 +1510,13 @@ void test_ple() {
       std::copy_n(payload.data() + hits[i] * stride, stride,
                   staged.data() + i * stride);
       for (int j = 0; j < width; ++j)
-        expected[i * width + j] = ops::load(&source, hits[i] * width + j);
+        expected[i * width + j] = float(ops::load(&source, hits[i] * width + j)) * scale;
     }
     ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width,
-               keys, 2 * R, decoded, 0);
+               keys, 2 * R, decoded, 0, scale);
     const auto resident = down(decoded, expected.size());
     ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width,
-               nullptr, 2 * R, decoded, 0);
+               nullptr, 2 * R, decoded, 0, scale);
     if (resident != down(decoded, expected.size()) || resident != expected) {
       std::printf("FAIL PLE row decode dtype %d, width %d\n", dtype, width);
       ++g_fail;

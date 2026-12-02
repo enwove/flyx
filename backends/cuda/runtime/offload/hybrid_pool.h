@@ -268,7 +268,7 @@ class HybridPool {
   struct Visit {
     HybridMailbox* box = nullptr;
     uint32_t gen = 0;
-    int dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, per_job = 0;
+    int dtype = 0, up_dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
     int down_dtype = 0, down_N = 0, I = 0, down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
     float situ_beta = 0.f, situ_linear_beta = 0.f;
     HybridJob job[kHybridMaxJobs];

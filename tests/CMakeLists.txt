@@ -258,6 +258,7 @@ target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/o
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
 if(NOT MSVC)

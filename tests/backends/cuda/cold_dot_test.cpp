@@ -36,6 +36,7 @@
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "core/interfaces/atomic_file.h"
 #include "ops/activation/ref.h"
 #include "ops/dtype/ref.h"
@@ -600,10 +601,13 @@ int main() {
                         ("flyx-cold-dot-profile-" + std::to_string(std::random_device{}()));
     const auto file = cuda::expert_profile_file(folder, print);
     auto increments = written;
+    const uint64_t gen0 = cuda::expert_profile_generation();
     test::check(!cuda::load_expert_profile(file, print, &increments), "cache miss");
-    test::check(cuda::merge_expert_profile(file, print, &increments), "create local profile");
+    test::check(cuda::merge_expert_profile(file, print, &increments) && cuda::expert_profile_generation() == gen0 + 1,
+                "create local profile");
     increments = written;
-    test::check(cuda::merge_expert_profile(file, print, &increments), "merge another engine's counts");
+    test::check(cuda::merge_expert_profile(file, print, &increments) && cuda::expert_profile_generation() == gen0 + 2,
+                "merge another engine's counts");
     layers = empty();
     test::check(cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 18 &&
                 layers[1].scores[3] == 8, "two writers accumulate routes once each");
@@ -636,11 +640,13 @@ int main() {
       const bool locked = held >= 0 && flock(held, LOCK_EX) == 0;
 #endif
       auto delta = written;
+      const uint64_t gen_before = cuda::expert_profile_generation();
       const auto t0 = std::chrono::steady_clock::now();
       const bool merged = cuda::merge_expert_profile(file, print, &delta);
       const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       layers = empty();
       test::check(locked && !merged && waited < 5 && delta[0].scores == written[0].scores &&
+                      cuda::expert_profile_generation() == gen_before &&
                       cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 36,
                   "a lock another process holds: no wait, the counts stay with the caller");
 #ifdef _WIN32
@@ -648,7 +654,8 @@ int main() {
 #else
       if (held >= 0) ::close(held);
 #endif
-      test::check(cuda::merge_expert_profile(file, print, &delta) && delta[0].scores[0] == 45,
+      test::check(cuda::merge_expert_profile(file, print, &delta) && delta[0].scores[0] == 45 &&
+                      cuda::expert_profile_generation() == gen_before + 1,
                   "the kept counts merge once the lock is free");
     }
     std::string corrupt = bytes;
@@ -1267,6 +1274,242 @@ int main() {
       test::check(std::isnan(out[0]) && std::fabs(out[1] - 48. * std::tanh(0.125)) <= 1e-5 && out[2] == 0.f &&
                       out[3] == 0.f,
                   "exact SiTU: NaN, infinities and zeros");
+    }
+
+    // HybridPool::start() with small column counts (half < 32 and down_N < 32): must clamp cleanly without UB and
+    // reproduce direct cpu_gate_up() / cpu_situ_exact_stage_q8() outputs bit-for-bit.
+    {
+      const CpuIsa isa = cuda::cpu_gate_up_isa();
+      std::vector<std::unique_ptr<std::vector<uint8_t>>> planes_keep;
+      cuda::HybridPool pool(2, isa);
+      constexpr int K = 64, R = 2;
+      constexpr size_t kPage = 4096;
+      auto reg_plane = [&](const void* ptr, size_t bytes) {
+        const auto* base = static_cast<const uint8_t*>(ptr);
+        const size_t pages = std::max<size_t>(1, (bytes + kPage - 1) / kPage);
+        pool.add_plane(base, pages, kPage);
+        for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
+      };
+      auto make_weights = [&](int dt, int rows, int k) -> std::pair<const uint8_t*, const uint8_t*> {
+        const size_t p_bytes = size_t(rows) * size_t(k) * size_t(cuda::cpu_gate_up_stride(dt)) / 256;
+        const size_t s_bytes = size_t(rows) * size_t(k) * size_t(cuda::cpu_gate_up_scale_bytes(dt)) / 256;
+        auto& payload = *planes_keep.emplace_back(std::make_unique<std::vector<uint8_t>>(std::max<size_t>(p_bytes, kPage), 0));
+        auto& scales = *planes_keep.emplace_back(std::make_unique<std::vector<uint8_t>>(std::max<size_t>(s_bytes, kPage), 0));
+        for (size_t i = 0; i < p_bytes; ++i) payload[i] = uint8_t(rng() & 0xffu);
+        if (dt == FLYX_DT_GGML_Q8_0) {
+          for (size_t i = 0; i + 1 < s_bytes; i += 2) {
+            const uint16_t h = uint16_t(0x3400u + (rng() % 0x0800u));  // finite positive fp16
+            std::memcpy(scales.data() + i, &h, 2);
+          }
+        } else {
+          for (size_t i = 0; i < s_bytes; ++i) scales[i] = uint8_t(0x30u + (rng() % 0x18u));  // finite fp8 e4m3
+        }
+        reg_plane(payload.data(), p_bytes);
+        reg_plane(scales.data(), s_bytes);
+        return {payload.data(), scales.data()};
+      };
+      auto run_visit = [&](cuda::HybridMailbox* box, uint32_t gen) {
+        std::atomic_thread_fence(std::memory_order_release);
+        box->doorbell = gen;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (box->ticket != gen && box->ticket != (gen | cuda::kHybridRefused)) {
+          if (std::chrono::steady_clock::now() > deadline) return false;
+          std::this_thread::yield();
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return box->ticket == gen;
+      };
+
+      cuda::HybridMailbox layout{};
+      const size_t box_bytes = cuda::hybrid_mailbox_layout(K, 64, &layout);
+      std::vector<uint8_t> raw_storage(box_bytes + 64, 0);
+      const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw_storage.data()) + 63u) & ~uintptr_t(63u);
+      auto* box = reinterpret_cast<cuda::HybridMailbox*>(aligned);
+      *box = layout;
+      pool.add(box);
+      pool.wake();
+      for (int r = 0; r < R; ++r) {
+        for (int k = 0; k < K; ++k) box->x()[size_t(r) * K + k] = int8_t(int(rng() % 61) - 30);
+        for (int u = 0; u < K / 32; ++u) box->dx()[size_t(r) * (K / 32) + u] = 0.0625f * float(1 + (rng() % 8));
+      }
+
+      uint32_t gen = 0;
+      for (int dt : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+        // Mode 1 (gate|up only), stacked half = 16 < 32.
+        {
+          constexpr int N = 16;
+          const auto [p, s] = make_weights(dt, N, K);
+          box->dtype = dt;
+          box->up_dtype = 0;
+          box->K = K;
+          box->N = N;
+          box->jobs = 1;
+          box->down_dtype = 0;
+          box->down_N = 0;
+          box->I = 0;
+          box->situ_beta = 0.f;
+          box->situ_linear_beta = 0.f;
+          cuda::HybridJob& hj = box->job[0];
+          hj = {};
+          hj.payload = reinterpret_cast<uintptr_t>(p);
+          hj.scales = reinterpret_cast<uintptr_t>(s);
+          hj.gain = 0.75f;
+          hj.rows = R;
+          for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+          gen = cuda::hybrid_next_gen(gen);
+          const bool ok_visit = run_visit(box, gen);
+
+          std::vector<float> want(size_t(R) * N, 0.f);
+          cuda::CpuGateUpJob ref;
+          ref.dtype = dt;
+          ref.K = K;
+          ref.payload = p;
+          ref.scales = s;
+          ref.gain = hj.gain;
+          ref.x = box->x();
+          ref.dx = box->dx();
+          ref.rows = R;
+          ref.x_rows = hj.x_rows;
+          ref.out_rows = hj.out_rows;
+          ref.out = want.data();
+          ref.ld_out = N;
+          cuda::cpu_gate_up(ref, 0, N, isa);
+          bool match = ok_visit;
+          for (int r = 0; r < R; ++r)
+            for (int c = 0; c < N; ++c)
+              match = match && box->out()[size_t(r) * box->ld_out + c] == want[size_t(r) * N + c];
+          test::check(match, "HybridPool small stacked shape (half=16 < 32) matches cpu_gate_up");
+        }
+
+        // Mode 1 (gate|up only), separate gate/up with I = 16, N = 32 (half = 16 < 32).
+        {
+          constexpr int I = 16, N = 2 * I;
+          const auto [gp, gs] = make_weights(dt, I, K);
+          const auto [up, us] = make_weights(dt, I, K);
+          box->dtype = dt;
+          box->up_dtype = dt;
+          box->K = K;
+          box->N = N;
+          box->jobs = 1;
+          box->down_dtype = 0;
+          box->down_N = 0;
+          box->I = 0;
+          box->situ_beta = 0.f;
+          box->situ_linear_beta = 0.f;
+          cuda::HybridJob& hj = box->job[0];
+          hj = {};
+          hj.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.up_payload = reinterpret_cast<uintptr_t>(up);
+          hj.up_scales = reinterpret_cast<uintptr_t>(us);
+          hj.gain = 0.75f;
+          hj.up_gain = 1.25f;
+          hj.rows = R;
+          for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+          gen = cuda::hybrid_next_gen(gen);
+          const bool ok_visit = run_visit(box, gen);
+
+          std::vector<float> want(size_t(R) * N, 0.f);
+          for (int is_up : {0, 1}) {
+            cuda::CpuGateUpJob ref;
+            ref.dtype = dt;
+            ref.K = K;
+            ref.payload = is_up ? up : gp;
+            ref.scales = is_up ? us : gs;
+            ref.gain = is_up ? hj.up_gain : hj.gain;
+            ref.x = box->x();
+            ref.dx = box->dx();
+            ref.rows = R;
+            ref.x_rows = hj.x_rows;
+            ref.out_rows = hj.out_rows;
+            ref.out = want.data() + (is_up ? I : 0);
+            ref.ld_out = N;
+            cuda::cpu_gate_up(ref, 0, I, isa);
+          }
+          bool match = ok_visit;
+          for (int r = 0; r < R; ++r)
+            for (int c = 0; c < N; ++c)
+              match = match && box->out()[size_t(r) * box->ld_out + c] == want[size_t(r) * N + c];
+          test::check(match, "HybridPool small separate gate/up shape (I=16, N=32, half=16 < 32) matches cpu_gate_up");
+        }
+
+        // Mode 2 (whole-expert), separate gate/up + down with I = 32, N = 64, down_N = 16 < 32.
+        {
+          constexpr int I = 32, N = 2 * I, down_N = 16;
+          const auto [gp, gs] = make_weights(dt, I, K);
+          const auto [up, us] = make_weights(dt, I, K);
+          const auto [dp, ds] = make_weights(dt, down_N, I);
+          box->dtype = dt;
+          box->up_dtype = dt;
+          box->K = K;
+          box->N = N;
+          box->jobs = 1;
+          box->down_dtype = dt;
+          box->down_N = down_N;
+          box->I = I;
+          box->situ_beta = 0.f;
+          box->situ_linear_beta = 0.f;
+          cuda::HybridJob& hj = box->job[0];
+          hj = {};
+          hj.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.up_payload = reinterpret_cast<uintptr_t>(up);
+          hj.up_scales = reinterpret_cast<uintptr_t>(us);
+          hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+          hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+          hj.gain = 0.75f;
+          hj.up_gain = 1.25f;
+          hj.down_gain = 0.5f;
+          hj.rows = R;
+          for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
+          gen = cuda::hybrid_next_gen(gen);
+          const bool ok_visit = run_visit(box, gen);
+
+          std::vector<float> gu_ref(size_t(R) * N, 0.f);
+          for (int is_up : {0, 1}) {
+            cuda::CpuGateUpJob ref;
+            ref.dtype = dt;
+            ref.K = K;
+            ref.payload = is_up ? up : gp;
+            ref.scales = is_up ? us : gs;
+            ref.gain = is_up ? hj.up_gain : hj.gain;
+            ref.x = box->x();
+            ref.dx = box->dx();
+            ref.rows = R;
+            ref.x_rows = hj.x_rows;
+            ref.out_rows = hj.out_rows;
+            ref.out = gu_ref.data() + (is_up ? I : 0);
+            ref.ld_out = N;
+            cuda::cpu_gate_up(ref, 0, I, isa);
+          }
+          std::vector<int8_t> act_q8(size_t(R) * I);
+          std::vector<float> act_dx(size_t(R) * (I / 32));
+          for (int r = 0; r < R; ++r)
+            cuda::cpu_situ_exact_stage_q8(gu_ref.data() + size_t(r) * N, I, 0.f, 0.f,
+                                          act_q8.data() + size_t(r) * I, act_dx.data() + size_t(r) * (I / 32));
+          std::vector<float> want(size_t(R) * down_N, 0.f);
+          cuda::CpuGateUpJob dref;
+          dref.dtype = dt;
+          dref.K = I;
+          dref.payload = dp;
+          dref.scales = ds;
+          dref.gain = hj.down_gain;
+          dref.x = act_q8.data();
+          dref.dx = act_dx.data();
+          dref.rows = R;
+          dref.x_rows = hj.out_rows;
+          dref.out_rows = hj.out_rows;
+          dref.out = want.data();
+          dref.ld_out = down_N;
+          cuda::cpu_gate_up(dref, 0, down_N, isa);
+          bool match = ok_visit;
+          for (int r = 0; r < R; ++r)
+            for (int c = 0; c < down_N; ++c)
+              match = match && box->out()[size_t(r) * box->ld_out + c] == want[size_t(r) * down_N + c];
+          test::check(match, "HybridPool small whole-expert shape (down_N=16 < 32) matches reference");
+        }
+      }
+      pool.remove(box);
     }
   }
   return test::finish("cold_dot");

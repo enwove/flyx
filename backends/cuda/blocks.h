@@ -98,6 +98,7 @@ struct HcBlock {
 struct PleBlock {
   flyx_ple_block dims{};
   int state = -1, dtype = 0;
+  float scale = 1.f;
   size_t stride = 0;
   const uint8_t* table = nullptr;
   std::shared_ptr<backends::PackedRows> store;
@@ -445,7 +446,7 @@ struct MoeBlock {
   Lin shared_gu, shared_down;
   float* shared_router = nullptr;
   const MappedExpertPair* mapped = nullptr;
-  std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+  std::shared_ptr<ColdMatrix> cold_gu, cold_up, cold_down;
   uint32_t* route_histogram = nullptr;
   const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;

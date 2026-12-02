@@ -1120,7 +1120,7 @@ struct PleWindow {
   size_t w_stride, r_stride;
 };
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st);
+void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st, float scale = 1.f);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y, cudaStream_t st);
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
@@ -2509,11 +2509,17 @@ struct HybridPublish {
   const float* q8_d = nullptr;
   const float* xf = nullptr;        // NVFP4 (cpu_gate_up_f32): the round's float32 inputs [rows][K] instead
   int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
-  // The gate|up weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each in them.
+  // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each.
   const uint8_t* payload = nullptr;
   const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
   const float* gains = nullptr;       // ExpertMat::rs
+  // Separately stored up weights (up_dtype != 0; N = 2*I, gate and up each hold I rows).
+  int up_dtype = 0;
+  const uint8_t* up_payload = nullptr;
+  const void* up_scales = nullptr;
+  size_t up_expert_payload = 0, up_expert_scales = 0;
+  const float* up_gains = nullptr;
   // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
   int down_dtype = 0, down_N = 0, I = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
@@ -2536,11 +2542,15 @@ struct HybridFinish {
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
   const float* xf = nullptr;     // NVFP4: the round's float32 inputs [rows][K]
-  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
+  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
   const uint16_t* D = nullptr;
   const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
+  const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8)
+  const uint16_t* D_up = nullptr;
+  const float* RS_up = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
+  int col_off = 0;               // unfused mailbox column offset (0 for stacked or gate, I for separately stored up)
   float situ_beta = 0.f, situ_linear_beta = 0.f;
   bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
   bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)

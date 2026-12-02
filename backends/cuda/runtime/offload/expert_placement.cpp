@@ -163,6 +163,7 @@ void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan)
           p.gate_up->first, p.order.scores.data(),
           [&](int hot, int cold) {
             p.gate_up->exchange(hot, cold, total, ws.staging.bounce(0));
+            if (p.up) p.up->exchange(hot, cold, total, ws.staging.bounce(0));
             p.down->exchange(hot, cold, total, ws.staging.bounce(0));
           },
           true);
@@ -246,7 +247,7 @@ int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
 }
 
 ExpertResidency::ExpertResidency(const MoeBlock& f)
-    : gate_up(f.cold_gu), down(f.cold_down), order(f.n_experts), top_k(f.top_k) {}
+    : gate_up(f.cold_gu), up(f.cold_up), down(f.cold_down), order(f.n_experts), top_k(f.top_k) {}
 
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();
@@ -298,6 +299,7 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
       const int total = int(p.order.slot.size());
       const size_t changed = p.order.update(p.gate_up->first, p.order.scores.data(), [&](int hot, int cold) {
         p.gate_up->exchange(hot, cold, total, ws.staging.bounce(0));
+        if (p.up) p.up->exchange(hot, cold, total, ws.staging.bounce(0));
         p.down->exchange(hot, cold, total, ws.staging.bounce(0));
       });
       if (changed)
