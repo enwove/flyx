@@ -1958,6 +1958,7 @@ void graph_room_estimate_and_keep() {
 
   // M5: round_fixed_width, round_adaptive_off, zero-residency mapped experts, and hybrid multiplicity.
   {
+    constexpr int mH = 512, mI = 1024, mE = 4;
     std::vector<flyx_block> mtp_blocks;
     for (int i = 0; i < 4; ++i) {
       flyx_block a{};
@@ -1965,10 +1966,17 @@ void graph_room_estimate_and_keep() {
       mtp_blocks.push_back(a);
       flyx_block f{};
       f.kind = FLYX_BLOCK_MOE;
-      f.moe.hidden = 256;
-      f.moe.inter = 256;
-      f.moe.n_experts = 4;
+      f.moe.hidden = mH;
+      f.moe.inter = mI;
+      f.moe.n_experts = mE;
       f.moe.top_k = 2;
+      f.moe.gating = 1;
+      f.moe.norm.w = -1;
+      f.moe.router = 2;
+      f.moe.router_bias = -1;
+      f.moe.shared_router = f.moe.shared_gate = f.moe.shared_up = f.moe.shared_down = -1;
+      f.moe.post_conv = f.moe.res_query = f.moe.sconv = -1;
+      f.moe.loop_ctrl_down = f.moe.loop_ctrl_gain = f.moe.loop_ctrl_forget = -1;
       f.moe.gate_up = 0;
       f.moe.down = 1;
       mtp_blocks.push_back(f);
@@ -1978,28 +1986,44 @@ void graph_room_estimate_and_keep() {
     mtp.mtp.attn = -1;
     mtp.mtp.mlp = -1;
     mtp_blocks.push_back(mtp);
-    flyx_tensor w_gu{}, w_dn{};
+    const std::vector<uint8_t> gu_buf(uint64_t(mE) * (2 * mI) * mH * 34 / 32, 0);
+    const std::vector<uint8_t> dn_buf(uint64_t(mE) * mH * mI * 34 / 32, 0);
+    const std::vector<uint16_t> rt_buf(uint64_t(mE) * mH, 0);
+    flyx_tensor_view w_gu{}, w_dn{}, w_rt{};
+    w_gu.name = "gu";
     w_gu.dtype = FLYX_DT_GGML_Q8_0;
     w_gu.ndim = 3;
-    w_gu.shape[0] = 4;
-    w_gu.shape[1] = 512;
-    w_gu.shape[2] = 256;
-    w_gu.nbytes = 4ull * 512 * 256 * 34 / 32;
+    w_gu.shape[0] = mE;
+    w_gu.shape[1] = 2 * mI;
+    w_gu.shape[2] = mH;
+    w_gu.data = gu_buf.data();
+    w_gu.nbytes = gu_buf.size();
+    w_dn.name = "dn";
     w_dn.dtype = FLYX_DT_GGML_Q8_0;
     w_dn.ndim = 3;
-    w_dn.shape[0] = 4;
-    w_dn.shape[1] = 256;
-    w_dn.shape[2] = 256;
-    w_dn.nbytes = 4ull * 256 * 256 * 34 / 32;
-    flyx_weight mtp_weights[2]{};
+    w_dn.shape[0] = mE;
+    w_dn.shape[1] = mH;
+    w_dn.shape[2] = mI;
+    w_dn.data = dn_buf.data();
+    w_dn.nbytes = dn_buf.size();
+    w_rt.name = "rt";
+    w_rt.dtype = FLYX_DT_BF16;
+    w_rt.ndim = 2;
+    w_rt.shape[0] = mE;
+    w_rt.shape[1] = mH;
+    w_rt.data = rt_buf.data();
+    w_rt.nbytes = rt_buf.size() * sizeof(uint16_t);
+    flyx_weight mtp_weights[3]{};
     mtp_weights[0].t = &w_gu;
     mtp_weights[1].t = &w_dn;
+    mtp_weights[2].t = &w_rt;
     flyx_model_desc mtp_desc{};
+    mtp_desc.hidden = mH;
     mtp_desc.n_blocks = int32_t(mtp_blocks.size());
     mtp_desc.blocks = mtp_blocks.data();
     mtp_desc.n_states = 1;
     mtp_desc.states = &kv;
-    mtp_desc.n_weights = 2;
+    mtp_desc.n_weights = 3;
     mtp_desc.weights = mtp_weights;
 
     const uint64_t mtp_auto = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false);
@@ -2023,21 +2047,23 @@ void graph_room_estimate_and_keep() {
             "M5: hybrid multiplicity scales pre-open round graphs by (1 + hybrid_timed + hybrid_down)");
 
     // Zero hot residency (gpu_experts_plus_one = 1 -> 0 hot experts) still maps experts via offload.direct.
-    flyx_open_options oo_all_gpu{}, oo_zero_hot{}, oo_one_hot{};
-    oo_all_gpu.max_ctx = oo_zero_hot.max_ctx = oo_one_hot.max_ctx = 512;
-    oo_all_gpu.options = oo_zero_hot.options = oo_one_hot.options = "graphs=1,expert_path=mapped";
-    oo_all_gpu.lookup_plans = oo_zero_hot.lookup_plans = oo_one_hot.lookup_plans = 3;
-    oo_all_gpu.round_fixed_width = oo_zero_hot.round_fixed_width = oo_one_hot.round_fixed_width = -1;
-    oo_all_gpu.gpu_experts_plus_one = 5;   // 4/4 resident -> not mapped
-    oo_zero_hot.gpu_experts_plus_one = 1;  // 0/4 resident -> mapped_expert_bytes == 0, offload.direct == true
-    oo_one_hot.gpu_experts_plus_one = 2;   // 1/4 resident -> mapped
-    flyx_load_estimate e_all{}, e_zero{}, e_one{};
-    require(api->estimate_load(&mtp_desc, &oo_all_gpu, 8ull << 30, 8ull << 30, &e_all) == 0 &&
-                api->estimate_load(&mtp_desc, &oo_zero_hot, 8ull << 30, 8ull << 30, &e_zero) == 0 &&
-                api->estimate_load(&mtp_desc, &oo_one_hot, 8ull << 30, 8ull << 30, &e_one) == 0,
-            "M5: estimate_load succeeds for 4/4, 0/4, and 1/4 mapped expert residency");
-    require(e_zero.graph_room_bytes == e_one.graph_room_bytes && e_zero.graph_room_bytes > e_all.graph_room_bytes,
-            "M5: 0 hot experts uses offload.direct mapping predicate and matches 1-hot mapped graph room");
+    if (vmm_supported() && expert_pages_supported() && vmm_granularity() <= (4u << 20)) {
+      flyx_open_options oo_all_gpu{}, oo_zero_hot{}, oo_one_hot{};
+      oo_all_gpu.max_ctx = oo_zero_hot.max_ctx = oo_one_hot.max_ctx = 512;
+      oo_all_gpu.options = oo_zero_hot.options = oo_one_hot.options = "graphs=1,expert_path=mapped";
+      oo_all_gpu.lookup_plans = oo_zero_hot.lookup_plans = oo_one_hot.lookup_plans = 3;
+      oo_all_gpu.round_fixed_width = oo_zero_hot.round_fixed_width = oo_one_hot.round_fixed_width = -1;
+      oo_all_gpu.gpu_experts_plus_one = mE + 1;  // 4/4 resident -> not mapped
+      oo_zero_hot.gpu_experts_plus_one = 1;      // 0/4 resident -> mapped_expert_bytes == 0, offload.direct == true
+      oo_one_hot.gpu_experts_plus_one = 2;       // 1/4 resident -> mapped
+      flyx_load_estimate e_all{}, e_zero{}, e_one{};
+      require(api->estimate_load(&mtp_desc, &oo_all_gpu, 8ull << 30, 8ull << 30, &e_all) == 0 &&
+                  api->estimate_load(&mtp_desc, &oo_zero_hot, 8ull << 30, 8ull << 30, &e_zero) == 0 &&
+                  api->estimate_load(&mtp_desc, &oo_one_hot, 8ull << 30, 8ull << 30, &e_one) == 0,
+              "M5: estimate_load succeeds for 4/4, 0/4, and 1/4 mapped expert residency");
+      require(e_zero.graph_room_bytes == e_one.graph_room_bytes && e_zero.graph_room_bytes > e_all.graph_room_bytes,
+              "M5: 0 hot experts uses offload.direct mapping predicate and matches 1-hot mapped graph room");
+    }
   }
 
   // M6: explicit zero device_reserve (device_reserve_set=1) vs unset default on a zero-floor backend.
@@ -3829,8 +3855,8 @@ void mapped_offload_abi_metrics() {
     const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
     require(std::abs(mi.mapped_cold_host_share - (1.0 / 6.0)) < 1e-4,
             "mapped_offload_abi_metrics: looped layer cold_host_share weighted linearly by visits (expected 1/6)");
-    const double expert_stride = double(gu0.size() + dn0.size()) * sizeof(uint16_t) / double(E);
-    const double want_cold_bytes = 2.0 * double(K) * 0.25 * expert_stride;
+    const double expert_stride = double(gu0_w.size() + down0_w.size()) * sizeof(uint16_t) / double(E);
+    const double want_cold_bytes = 2.0 * 4.0 * 0.25 * expert_stride;
     require(std::abs(mi.mapped_cold_bytes_per_token - want_cold_bytes) <= 1e-2 * want_cold_bytes,
             "mapped_offload_abi_metrics: mapped_cold_bytes_per_token matches exact per-bank visits*top_k*cold*stride");
   }
