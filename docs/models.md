@@ -69,7 +69,7 @@ A row gets the same bits in a round of any width (so speculation never changes t
 
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama and gpt-oss models.
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama, Qwen4Exp and gpt-oss models.
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.

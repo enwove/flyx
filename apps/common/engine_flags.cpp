@@ -210,7 +210,7 @@ std::string engine_flags_help(int ctx) {
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
-         "                       moves the next tokens visibly) and gpt-oss models, else fp8\n"
+         "                       moves the next tokens visibly), Qwen4Exp and gpt-oss models, else fp8\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
          "                       spare, serve's --host-cache getting what it leaves; 0: none, the context shrinks\n"

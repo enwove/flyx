@@ -649,7 +649,7 @@ export default {
     "default variables for the chat template (a JSON object such as <code>enable_thinking</code> or <code>reasoning_effort</code>); a request's own come first": "聊天模板的默认变量（JSON 对象，如 <code>enable_thinking</code> 或 <code>reasoning_effort</code>）；请求自带的值优先",
     "keep Claude Code's billing line in the system prompt": "在系统提示词中保留 Claude Code 的计费行",
     "context per session (default: <code>max</code> — the model's own, or the longest the GPU and host memory hold)": "每个会话的上下文（默认：<code>max</code>，即模型自身的上下文，或显存和内存能放下的最长上下文）",
-    "the K/V cache: fp8 holds twice the context; 16 is llama.cpp's binary16 (the default where 32 GB of GPU memory are left after the weights and on Llama and gpt-oss models, else fp8)": "K/V 缓存：fp8 能容纳两倍的上下文；16 即 llama.cpp 的 binary16（权重之外还剩 32 GB 显存时以及 Llama 和 gpt-oss 模型上为默认，否则默认 fp8）",
+    "the K/V cache: fp8 holds twice the context; 16 is llama.cpp's binary16 (the default where 32 GB of GPU memory are left after the weights and on Llama, Qwen4Exp and gpt-oss models, else fp8)": "K/V 缓存：fp8 能容纳两倍的上下文；16 即 llama.cpp 的 binary16（权重之外还剩 32 GB 显存时以及 Llama、Qwen4Exp 和 gpt-oss 模型上为默认，否则默认 fp8）",
     "host memory for the K/V past the GPU's part (auto; 0: the context shrinks to fit the GPU)": "用于存放超出显存部分 K/V 的内存（自动；0：上下文缩小到显存能放下）",
     "at most N tokens' K/V on the GPU, the rest in host memory": "显存中最多放 N 个 token 的 K/V，其余放在内存中",
     "<code>auto</code> = <code>auto:2</code> (default), <code>exact</code>, <code>strata</code> = <code>strata:2</code>. <code>auto:3</code> uses a 3-bit scan after the switch.": "<code>auto</code> = <code>auto:2</code>（默认）、<code>exact</code>、<code>strata</code> = <code>strata:2</code>。<code>auto:3</code> 在切换后使用 3-bit 扫描。",
