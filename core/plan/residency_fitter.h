@@ -67,8 +67,30 @@ class ResidencyFitter {
     Caps axes{0, 0};
   };
 
-  template <class Probe, class Room, class Reclaim>
-  std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim) {
+  // Host offload bytes split by allocator: only cuMemCreate(HOST) mapped-expert pages (`pool_pinned`) can reuse an
+  // idle Linux >= 7.0 driver kernel pool; cudaHostAlloc (streamed dense layers, CPU cold experts' pinned copy) and
+  // malloc/pageable allocations (`non_pool`) must fit within both `pinned` and `pageable` ceilings.
+  struct OffloadHostBytes {
+    uint64_t pool_pinned = 0;
+    uint64_t non_pool = 0;
+  };
+  static OffloadHostBytes classify_offload(const flyx_load_estimate& est, Caps trial, Caps limits,
+                                           uint64_t mapped_only_pinned = UINT64_MAX) {
+    const uint64_t p = est.offload_pinned_bytes;
+    const uint64_t q = est.offload_pageable_bytes;
+    const int n_exp = est.experts_per_layer > 0 ? est.experts_per_layer : limits[0];
+    const int n_lay = est.dense_layers > 0 ? est.dense_layers : limits[1];
+    const bool has_mapped_experts = !est.cpu_experts && n_exp > 0 && trial[0] >= 0 && trial[0] < n_exp;
+    const bool streams_layers = n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay;
+    if (!has_mapped_experts) return {0, p + q};
+    if (!streams_layers) return {p, q};
+    const uint64_t mapped = mapped_only_pinned == UINT64_MAX ? 0 : std::min(p, mapped_only_pinned);
+    return {mapped, (p - mapped) + q};
+  }
+
+  template <class Probe, class Room, class Reclaim, class MappedPinned = std::nullptr_t>
+  std::optional<Caps> fit_weights(Caps before, Caps limits, bool retry, Probe probe, Room room, Reclaim reclaim,
+                                  MappedPinned mapped_pinned = nullptr) {
     host_limited_ = false;
     for (int pass = 0; pass < 2; ++pass) {
       HostRoom available;
@@ -84,12 +106,21 @@ class ResidencyFitter {
       auto cap = fit(before, limits, retry, [&](Caps trial) {
         const auto estimate = probe(trial);
         if (!estimate) return false;
-        if (available.fits(estimate->offload_pinned_bytes, estimate->offload_pageable_bytes)) return true;
+        uint64_t mapped_only = UINT64_MAX;
+        if constexpr (!std::is_same_v<std::decay_t<MappedPinned>, std::nullptr_t>) {
+          const int n_exp = estimate->experts_per_layer > 0 ? estimate->experts_per_layer : limits[0];
+          const int n_lay = estimate->dense_layers > 0 ? estimate->dense_layers : limits[1];
+          if (available.pinned > available.pageable && !estimate->cpu_experts && n_exp > 0 && trial[0] >= 0 &&
+              trial[0] < n_exp && n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay) {
+            mapped_only = mapped_pinned(trial[0]);
+          }
+        }
+        const OffloadHostBytes hb = classify_offload(*estimate, trial, limits, mapped_only);
+        if (available.fits(hb.pool_pinned, hb.non_pool)) return true;
         host_limited = true;
         if (trial > host_short.split) {
-          host_short = {trial, estimate->offload_pinned_bytes + estimate->offload_pageable_bytes,
-                        estimate->cpu_experts != 0, limits};
-          host_room_ = available.limiting(estimate->offload_pinned_bytes, estimate->offload_pageable_bytes);
+          host_short = {trial, hb.pool_pinned + hb.non_pool, estimate->cpu_experts != 0, limits};
+          host_room_ = available.limiting(hb.pool_pinned, hb.non_pool);
         }
         return false;
       });

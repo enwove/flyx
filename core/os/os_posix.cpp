@@ -297,11 +297,8 @@ HostMemory host_memory() {
   // the process, however much the machine has free.  On Linux >= 7.0, freed cuMemCreate(HOST) pages kept in the
   // NVIDIA driver's reclaimable pool appear in /proc/meminfo's KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
   // while remaining charged to cgroup v2's `kernel` counter.
-  const uint64_t k_reclaimable = proc_kb("/proc/meminfo", "KReclaimable:");
-  const uint64_t s_reclaimable = proc_kb("/proc/meminfo", "SReclaimable:");
-  const uint64_t host_kernel_misc_reclaimable =
-      k_reclaimable > s_reclaimable ? k_reclaimable - s_reclaimable : 0;
-  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read, host_kernel_misc_reclaimable);
+  const HostKernelMisc host_km = parse_meminfo_kernel_misc(read("/proc/meminfo"));
+  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read, host_km);
   m.cgroup_v2 = cg.v2;
   m.cgroup_limit = cg.limit;
   m.cgroup_available = cg.available;

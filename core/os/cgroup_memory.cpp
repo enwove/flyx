@@ -74,9 +74,60 @@ void take(CgroupMemory* m, uint64_t limit, uint64_t used, uint64_t reclaimable) 
 
 }  // namespace
 
+HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
+  HostKernelMisc out;
+  if (proc_meminfo.empty()) return out;
+  const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+  uint64_t mem_total = 0, mem_free = 0, buffers = 0, cached = 0, swap_cached = 0, anon_pages = 0;
+  uint64_t k_reclaimable = 0, s_reclaimable = 0, s_unreclaim = 0, slab_field = 0;
+  uint64_t kernel_stack = 0, page_tables = 0, sec_page_tables = 0, percpu = 0, hugetlb = 0, zswap = 0;
+  std::istringstream lines(proc_meminfo);
+  for (std::string line; std::getline(lines, line);) {
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    uint64_t kb = 0;
+    if (!number(line.substr(colon + 1), &kb)) continue;
+    const uint64_t bytes = kb > UINT64_MAX / 1024 ? UINT64_MAX : kb * 1024;
+    const std::string key = line.substr(0, colon);
+    if (key == "MemTotal") mem_total = bytes;
+    else if (key == "MemFree") mem_free = bytes;
+    else if (key == "Buffers") buffers = bytes;
+    else if (key == "Cached") cached = bytes;
+    else if (key == "SwapCached") swap_cached = bytes;
+    else if (key == "AnonPages") anon_pages = bytes;
+    else if (key == "KReclaimable") k_reclaimable = bytes;
+    else if (key == "SReclaimable") s_reclaimable = bytes;
+    else if (key == "SUnreclaim") s_unreclaim = bytes;
+    else if (key == "Slab") slab_field = bytes;
+    else if (key == "KernelStack") kernel_stack = bytes;
+    else if (key == "PageTables") page_tables = bytes;
+    else if (key == "SecPageTables") sec_page_tables = bytes;
+    else if (key == "Percpu") percpu = bytes;
+    else if (key == "Hugetlb") hugetlb = bytes;
+    else if (key == "Zswap") zswap = bytes;
+  }
+  out.reclaimable = k_reclaimable > s_reclaimable ? k_reclaimable - s_reclaimable : 0;
+  if (mem_total == 0) return out;
+  const uint64_t slab = slab_field > 0 ? slab_field : sat_add(s_reclaimable, s_unreclaim);
+  uint64_t known = mem_free;
+  known = sat_add(known, buffers);
+  known = sat_add(known, cached);
+  known = sat_add(known, swap_cached);
+  known = sat_add(known, anon_pages);
+  known = sat_add(known, slab);
+  known = sat_add(known, kernel_stack);
+  known = sat_add(known, page_tables);
+  known = sat_add(known, sec_page_tables);
+  known = sat_add(known, percpu);
+  known = sat_add(known, hugetlb);
+  known = sat_add(known, zswap);
+  out.total = mem_total > known ? mem_total - known : 0;
+  return out;
+}
+
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read,
-                           uint64_t host_kernel_misc_reclaimable) {
+                           HostKernelMisc host_kernel_misc) {
   CgroupMemory m;
   const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
   bool v2 = false;
@@ -97,15 +148,28 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
       const uint64_t slab_unreclaimable = stat_value(stat, "slab_unreclaimable");
       const uint64_t slab_stat = stat_value(stat, "slab");
       const uint64_t slab = slab_stat > 0 ? slab_stat : sat_add(slab_reclaimable, slab_unreclaimable);
+      // Sub-counters included inside MEMCG_KMEM (`kernel`).  `sock` (MEMCG_SOCK) is charged directly to memory.current
+      // rather than `kernel`, so it is deliberately excluded here.
       const uint64_t kernel_known =
           sat_add(slab, sat_add(stat_value(stat, "kernel_stack"),
                                 sat_add(stat_value(stat, "pagetables"),
                                         sat_add(stat_value(stat, "sec_pagetables"),
                                                 sat_add(stat_value(stat, "percpu"),
-                                                        sat_add(stat_value(stat, "sock"),
-                                                                stat_value(stat, "vmalloc")))))));
+                                                        stat_value(stat, "vmalloc"))))));
       const uint64_t kernel_misc = kernel > kernel_known ? kernel - kernel_known : 0;
-      const uint64_t kernel_reclaimable = std::min(kernel_misc, host_kernel_misc_reclaimable);
+      // Pigeonhole lower bound on the portion of host NR_KERNEL_MISC_RECLAIMABLE that must reside in this cgroup's
+      // `kernel_misc`: everything in host_kernel_misc.total outside `kernel_misc` (ZFS ARC, DRM/TTM, other
+      // containers' pools, host kernel misc) could hold part of host_kernel_misc.reclaimable, so only the excess
+      // above `outside_kernel_misc` is guaranteed to belong to this cgroup.
+      uint64_t kernel_reclaimable = 0;
+      if (host_kernel_misc.total > 0 && host_kernel_misc.reclaimable > 0) {
+        const uint64_t outside_kernel_misc =
+            host_kernel_misc.total > kernel_misc ? host_kernel_misc.total - kernel_misc : 0;
+        const uint64_t own_reclaimable = host_kernel_misc.reclaimable > outside_kernel_misc
+                                             ? host_kernel_misc.reclaimable - outside_kernel_misc
+                                             : 0;
+        kernel_reclaimable = std::min(kernel_misc, own_reclaimable);
+      }
       const uint64_t file_mapped = stat_value(stat, "file_mapped");
       const uint64_t active_file = stat_value(stat, "active_file");
       const uint64_t inactive_file = stat_value(stat, "inactive_file");

@@ -365,8 +365,14 @@ class Engine {
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
+  void release_host_usage(uint64_t host_bytes, uint64_t mapped_bytes) {
+    host_mapped_.fetch_sub(mapped_bytes);
+    host_unmapped_.fetch_sub(host_bytes > mapped_bytes ? host_bytes - mapped_bytes : 0);
+  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  uint64_t host_pageable_room() const { return host_pageable_budget_; }
+  uint64_t host_unmapped_in_use() const { return host_unmapped_.load(); }
   plan::HostKeepProfile host_keep_profile() const {
     std::lock_guard<std::mutex> lock(host_keep_mu_);
     return host_keep_profile_;
@@ -473,7 +479,7 @@ class Engine {
     // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
     // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
     // the load's and lowered in full, lost every undone grow for good).
-    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0;
+    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0, host_pageable_at_load = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -623,8 +629,10 @@ class Engine {
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   ResourceLedger host_ledger_;
+  uint64_t host_pageable_budget_ = 0;
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
+  std::atomic<uint64_t> host_unmapped_{0};
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

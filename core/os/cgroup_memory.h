@@ -37,6 +37,17 @@ struct CgroupMemory {
   }
 };
 
+struct HostKernelMisc {
+  uint64_t reclaimable = 0;  // /proc/meminfo KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
+  uint64_t total = 0;        // MemTotal minus all disjoint accounted host categories (includes all kernel_misc + outside)
+};
+
+// Parses Linux /proc/meminfo for host-wide NR_KERNEL_MISC_RECLAIMABLE (KReclaimable - SReclaimable) and the total
+// unaccounted/misc-kernel host memory (`MemTotal - (MemFree + Buffers + Cached + SwapCached + AnonPages + Slab +
+// KernelStack + PageTables + SecPageTables + Percpu + Hugetlb + Zswap)`), where every subtracted category is pairwise
+// disjoint in Linux fs/proc/meminfo.c and disjoint from NR_KERNEL_MISC_RECLAIMABLE.
+HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo);
+
 // read(path) returns a file's text, empty when it cannot be read.  proc_self_cgroup: /proc/self/cgroup's text.
 // A cgroup's headroom is its limit less what it holds, its reclaimable file cache (active_file + inactive_file) and
 // reclaimable slab (slab_reclaimable) not counted.  Pinned host memory is shared memory (shmem) or, on Linux >= 7.0
@@ -44,15 +55,17 @@ struct CgroupMemory {
 // NVIDIA drivers that keep freed cuMemCreate(HOST) pages in a reclaimable driver pool (NR_KERNEL_MISC_RECLAIMABLE =
 // KReclaimable - SReclaimable in /proc/meminfo), those idle pool pages stay charged to cgroup v2's `kernel` counter
 // and are not shrunk by cgroup-local anonymous reclaim, but subsequent cuMemCreate(HOST) allocations reuse them in
-// place without raising memory.current; passing `host_kernel_misc_reclaimable` exposes that per-level reusable headroom
-// in `pinnable_available` without overstating `available` for anonymous/pageable allocations.  cgroup v2
+// place without raising memory.current.  Because NR_KERNEL_MISC_RECLAIMABLE is host-global (and can include ZFS ARC,
+// DRM/TTM pools, or other containers' pools), each cgroup level bounds its own `kernel_reclaimable` by the pigeonhole
+// lower bound `min(kernel_misc, sat_sub(host.reclaimable, sat_sub(host.total, kernel_misc)))`, ensuring external pools
+// are never falsely attributed to live `kernel_misc` in this cgroup (or a sibling's in nested hierarchies).  cgroup v2
 // (memory.max, memory.high, memory.current, memory.stat, memory.swap.max) is read first, then v1
 // (memory.limit_in_bytes, memory.usage_in_bytes, memory.stat's total_ fields); a private cgroup namespace shows its
 // own cgroup as the root, which is read as well.  No limit anywhere: limit and available are UINT64_MAX (v2 stat
 // counters are still filled from the deepest readable v2 cgroup).
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read,
-                           uint64_t host_kernel_misc_reclaimable = 0);
+                           HostKernelMisc host_kernel_misc = {});
 
 // Parses Linux /proc/zoneinfo and returns sum_zones(max(0, high - low)) * page_size.
 // /proc/meminfo MemAvailable already deducts totalreserve_pages (WMARK_HIGH + lowmem_reserve per zone, while counting

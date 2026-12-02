@@ -670,10 +670,17 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   flyx_seq_size before{};
   if (!budget_.workspace.bytes() || api_->seq_size(bm_, &budget_.layout, &before) != 0 || !before.device) return true;
   auto host = tiers;
-  if (host.ram == 0) host.ram = -1;  // Even an all-device K/V can have compulsory host checkpoints.
-  const uint64_t host_room = plan::host_budget(host);
+  if (host.ram == 0) {
+    host.ram = -1;  // Even an all-device K/V can have compulsory host checkpoints (cudaHostAlloc, not cuMemCreate).
+    host.pageable_host = true;
+  }
+  const os::HostMemory hmem = host.ram < 0 ? os::host_memory() : os::HostMemory{};
+  const uint64_t host_room = plan::host_budget(host, hmem);
+  const uint64_t host_pg_room = plan::host_pageable_budget(host, hmem);
   uint64_t sessions = std::min<uint64_t>(std::max(1, keep_sessions), budget_.sessions_room / before.device);
   if (before.host) sessions = std::min(sessions, host_room / before.host);
+  const uint64_t before_unmapped = before.host > before.host_mapped ? before.host - before.host_mapped : 0;
+  if (before_unmapped) sessions = std::min(sessions, host_pg_room / before_unmapped);
   if (!sessions) return true;
   const uint64_t spare = budget_.sessions_room - sessions * before.device;
   // Use the same upper bound as the automatic pass size (max_auto_prefill_rows()), in whole passes of the load's own
@@ -741,7 +748,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
       flyx_seq_layout l{};
       flyx_seq_size s{};
       if (!plan::place_in_room(api_, bm_, tiers, budget_, each - session_more(r), host_room / sessions, &l, &s, ctx,
-                               layout.strata_from))
+                               layout.strata_from, host_pg_room / sessions))
         continue;
       const double c = cost(r, l, s);
       priced += ", " + std::to_string(r) + " rows " + std::to_string(int(c)) + " ms (" + where(l, s) + ")";
@@ -757,7 +764,7 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) return false;
   const flyx_seq_layout kept = budget_.layout;
   budget_.layout = layout;
-  if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_)) {
+  if (!plan::refit_workspace(api_, bm_, tiers, sessions, host_room, &ledger_, &budget_, host_pg_room)) {
     budget_.layout = kept;
     api_->plan_free(wide);
     return false;
@@ -1089,6 +1096,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     budget_ = plan::Budget{};
     ledger_.set_budget(0);
+    host_pageable_budget_ = 0;
   }
   opt_ = opt;
   joint_lowered_ = false;
@@ -1322,6 +1330,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool joint_on = joint_mode == interfaces::EnginePolicyMode::kOn;
   const bool plan_switch = switch_mode != interfaces::EnginePolicyMode::kOff;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
+  tiers.pageable_host = backend_name_ == "cpu_ref" || device_.mem_total == 0 ||
+                        interfaces::backend_opt_get(clean_backend_opts, "pageable_kv") == "on";
   const os::HostMemory init_host = os::host_memory();
   host_keep_dir_ = os::strata_profile_dir();
   host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
@@ -1389,18 +1399,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
       return std::nullopt;
     // The host memory the split's offloaded weights may take beside the session's exact K/V at the context (every
-    // position of it, the most a session keeps there): a split that moves more weights to the host than that leaves
-    // the session no room at a long context.
-    plan::ResidencyFitter::HostRoom host = joint_host_rooms();
+    // position of it, the most a session keeps there): subtract from both pinned and pageable ceilings so pageable
+    // weight offload or streamed layers never overcommit past remaining pageable room.
     const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * whole.target_kv_bytes_per_position;
-    if (host.pinned != UINT64_MAX) host.pinned -= std::min(host.pinned, session_host);
+    const plan::ResidencyFitter::HostRoom host = joint_host_rooms().minus(session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
       flyx_load_estimate est{};
-      if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0 ||
-          !host.fits(est.offload_pinned_bytes, est.offload_pageable_bytes))
-        return std::nullopt;
+      if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0) return std::nullopt;
+      const int lay = resident_layers < 0 ? whole.dense_layers : resident_layers;
+      uint64_t mapped_only = UINT64_MAX;
+      if (host.pinned > host.pageable && !est.cpu_experts && experts < whole.experts_per_layer &&
+          whole.dense_layers > 0 && lay >= 0 && lay < whole.dense_layers) {
+        auto opts_m = opts;
+        opts_m.gpu_layers_plus_one = flyx_encode_cap(whole.dense_layers);
+        flyx_load_estimate em{};
+        if (api_->estimate_load(&model.desc(), &opts_m, device_.mem_free, device_.mem_total, &em) == 0)
+          mapped_only = em.offload_pinned_bytes;
+      }
+      const auto hb = plan::ResidencyFitter::classify_offload(
+          est, {experts, lay}, {whole.experts_per_layer, whole.dense_layers}, mapped_only);
+      if (!host.fits(hb.pool_pinned, hb.non_pool)) return std::nullopt;
       return est;
     };
     const plan::JointShape shape = joint_shape(model, whole, method, bits);
@@ -1512,8 +1532,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               const auto ram = os::host_memory();
               return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
+            auto mapped_pinned = [&](int experts) -> uint64_t {
+              auto opts = make_open_options();
+              opts.gpu_experts_plus_one = flyx_encode_cap(experts);
+              opts.gpu_layers_plus_one = flyx_encode_cap(base.dense_layers);
+              flyx_load_estimate em{};
+              return api_->estimate_load(&target.desc(), &opts, device_.mem_free, device_.mem_total, &em) == 0
+                         ? em.offload_pinned_bytes
+                         : UINT64_MAX;
+            };
             plan::ResidencyFitter target_fit;
-            if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}))
+            if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}, mapped_pinned))
               if (const auto fitted = at(*cap)) base = *fitted;
           }
           uint64_t room = device_.mem_free;
@@ -1871,6 +1900,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         return std::nullopt;
       return est;
     };
+    auto mapped_pinned_for = [&](const interfaces::Model& model, int dense_layers) {
+      return [&, dense_layers](int experts) -> uint64_t {
+        auto opts = estimate_options();
+        opts.gpu_experts_plus_one = flyx_encode_cap(experts);
+        opts.gpu_layers_plus_one = flyx_encode_cap(dense_layers);
+        flyx_load_estimate em{};
+        return api_->estimate_load(&model.desc(), &opts, free, total, &em) == 0 ? em.offload_pinned_bytes : UINT64_MAX;
+      };
+    };
     const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
     if (beside_drafter && !plain_experts) {
       // Plain decoding's fit: the same model and options without a drafter, from the same free memory.
@@ -1888,7 +1926,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           plan::ResidencyFitter target_only;
           const auto cap = target_only.fit_weights(
               before, limits, false, [&](Caps trial) { return estimate_at(*plain, trial, whole, 0); }, host_room,
-              reclaim);
+              reclaim, mapped_pinned_for(*plain, whole.dense_layers));
           if (cap) plain_experts = (*cap)[0];
         }
       }
@@ -1901,7 +1939,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
       return est;
     };
-    auto cap = fitter.fit_weights(before, limits, retry && !shortfall, probe, host_room, reclaim);
+    auto cap = fitter.fit_weights(before, limits, retry && !shortfall, probe, host_room, reclaim,
+                                  mapped_pinned_for(*model_, current.dense_layers));
     if (!cap) return false;
     if ((*cap)[0] != before[0]) {
       resident_experts = (*cap)[0];
@@ -2168,21 +2207,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     .minus(session_host_least);
               };
               plan::ResidencyFitter::HostRoom hrooms = host_avail_now();
+              auto classify_for = [&](const flyx_load_estimate& e, int exp_cap, int lay_cap) {
+                const int exp = exp_cap < 0 ? e.experts_per_layer : exp_cap;
+                const int lay = lay_cap < 0 ? e.dense_layers : lay_cap;
+                uint64_t mapped_only = UINT64_MAX;
+                if (hrooms.pinned > hrooms.pageable && !e.cpu_experts && e.experts_per_layer > 0 && exp >= 0 &&
+                    exp < e.experts_per_layer && e.dense_layers > 0 && lay >= 0 && lay < e.dense_layers) {
+                  if (const auto em = est_for(plan::kLeastCtx, exp, e.dense_layers))
+                    mapped_only = em->offload_pinned_bytes;
+                }
+                return plan::ResidencyFitter::classify_offload(e, {exp, lay}, {e.experts_per_layer, e.dense_layers},
+                                                               mapped_only);
+              };
               bool reclaimed = false;
-              auto host_ok = [&](const flyx_load_estimate& e) {
-                if (hrooms.fits(e.offload_pinned_bytes, e.offload_pageable_bytes)) return true;
+              auto host_ok = [&](const flyx_load_estimate& e, int exp_cap, int lay_cap) {
+                const auto hb = classify_for(e, exp_cap, lay_cap);
+                if (hrooms.fits(hb.pool_pinned, hb.non_pool)) return true;
                 if (!reclaimed) {
                   reclaimed = true;
                   ahead.stop();
                   file_.release_pages();
                   hrooms = host_avail_now();
-                  return hrooms.fits(e.offload_pinned_bytes, e.offload_pageable_bytes);
+                  const auto hb2 = classify_for(e, exp_cap, lay_cap);
+                  return hrooms.fits(hb2.pool_pinned, hb2.non_pool);
                 }
                 return false;
-              };
-              auto fits_est = [&](const flyx_load_estimate& e) {
-                const uint64_t rt = runtime_at(e, fit_rows(e, free_vram));
-                return rt <= room && e.weights_bytes <= room - rt && host_ok(e);
               };
               const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
               int min_exp = resident_experts, min_lay = resident_layers;
@@ -2192,14 +2241,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 const auto e0 = est_for(plan::kLeastCtx, 0, min_lay);
                 if (e0 && beside_drafter && e0->cpu_experts) {
                   min_exp = plain_experts.value_or(cur);
-                } else if (e0 && host_ok(*e0)) {
+                } else if (e0 && host_ok(*e0, 0, min_lay)) {
                   min_exp = 0;
                 } else {
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
                     if (auto em = est_for(plan::kLeastCtx, mid, min_lay);
-                        em && host_ok(*em) && !(beside_drafter && em->cpu_experts && mid != plain_experts.value_or(cur))) {
+                        em && host_ok(*em, mid, min_lay) &&
+                        !(beside_drafter && em->cpu_experts && mid != plain_experts.value_or(cur))) {
                       best = mid;
                       hi = mid - 1;
                     } else {
@@ -2213,13 +2263,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (fit_layers && est.dense_layers > 0) {
                 const int cur = resident_layers < 0 ? est.dense_layers : resident_layers;
                 const auto e0 = est_for(plan::kLeastCtx, min_exp, 0);
-                if (e0 && host_ok(*e0)) {
+                if (e0 && host_ok(*e0, min_exp, 0)) {
                   min_lay = 0;
                 } else {
                   int lo = 0, hi = cur, best = cur;
                   while (lo <= hi) {
                     const int mid = lo + (hi - lo) / 2;
-                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid); em && host_ok(*em)) {
+                    if (auto em = est_for(plan::kLeastCtx, min_exp, mid); em && host_ok(*em, min_exp, mid)) {
                       best = mid;
                       hi = mid - 1;
                     } else {
@@ -2230,19 +2280,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   if (min_lay > 0) host_capped = true;
                 }
               }
+              auto fits_est = [&](const flyx_load_estimate& e) {
+                const uint64_t rt = runtime_at(e, fit_rows(e, free_vram));
+                return rt <= room && e.weights_bytes <= room - rt && host_ok(e, min_exp, min_lay);
+              };
               const auto e_min_least = est_for(plan::kLeastCtx, min_exp, min_lay);
               const auto e_min_full = est_for(fit_ctx, min_exp, min_lay);
               // Distinguish true GPU-resident K/V growth (e.g. QSA) from both tiny per-token non-KV metadata (such as
               // CUDA's 4 B/token oracle array or FP8 scale vectors on host-tierable models) and bounded sliding-window
-              // K/V rings (window_kv_bytes_per_position).  Sliding-window layers stay GPU-resident and grow up to
-              // `window + span` before capping as a fixed ring, so probing below the window (e.g. --ctx 4096 on
-              // Inkling-2-Mini with 40 SWA layers and window 4096) would falsely treat bounded SWA growth as unbounded
-              // GPU-only global K/V and fast-fail shorter contexts where longer contexts load.
+              // K/V rings (window_kv_bytes_per_position).  Sliding-window layers (target and draft alike, e.g. DSpark)
+              // stay GPU-resident and grow up to `window + span` before capping as a fixed ring, so probing below the
+              // window (e.g. --ctx 4096 on Inkling-2-Mini with 40 SWA layers and window 4096) would falsely treat
+              // bounded SWA growth as unbounded GPU-only global K/V and fast-fail shorter contexts where longer
+              // contexts load.
               int max_swa_window = 0;
               const flyx_model_desc& desc = model_->desc();
               for (int i = 0; i < desc.n_states; ++i)
-                if (desc.states[i].kind == FLYX_STATE_KV && !desc.states[i].draft &&
-                    desc.states[i].window > max_swa_window)
+                if (desc.states[i].kind == FLYX_STATE_KV && desc.states[i].window > max_swa_window)
                   max_swa_window = desc.states[i].window;
               int probe_lo = plan::kLeastCtx, probe_hi = fit_ctx;
               const int swa_span = std::max<int>(4096, std::max(opt_.prefill_chunk, max_auto_prefill_rows()) + 1024);
@@ -2293,9 +2347,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                       room > e_min_full->weights_bytes + prefill_min ? room - e_min_full->weights_bytes - prefill_min : 0;
                   std::string msg;
                   if (host_reason) {
-                    const uint64_t off_need = e_min_full->offload_pinned_bytes + e_min_full->offload_pageable_bytes;
-                    const uint64_t hroom =
-                        hrooms.limiting(e_min_full->offload_pinned_bytes, e_min_full->offload_pageable_bytes);
+                    const auto hb = classify_for(*e_min_full, min_exp, min_lay);
+                    const uint64_t off_need = hb.pool_pinned + hb.non_pool;
+                    const uint64_t hroom = hrooms.limiting(hb.pool_pinned, hb.non_pool);
                     msg = "Not enough host memory for " + std::to_string(fit_ctx) +
                           "-token context (offloaded weights need " + gb(off_need) + ", " + gb(hroom) +
                           " available).";
@@ -2325,7 +2379,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   // to proceed to open() + give_back() + plan_memory() rather than falsely rejecting a fitting load.
                   const uint64_t est_slack =
                       std::min<uint64_t>(64ull << 20, e_min_full->weights_bytes / 16) + cached_slack;
-                  const bool host_fail = !host_ok(*e_min_full);
+                  const bool host_fail = !host_ok(*e_min_full, min_exp, min_lay);
                   if (host_fail || vram_deficit > est_slack)
                     fast_fail_err = format_fast_fail(host_fail && vram_deficit <= est_slack);
                   break;
@@ -2339,7 +2393,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   const uint64_t least_deficit = need_least > room ? need_least - room : 0;
                   const uint64_t est_slack =
                       std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
-                  const bool host_fail = !host_ok(*e_min_least);
+                  const bool host_fail = !host_ok(*e_min_least, min_exp, min_lay);
                   if (host_fail || least_deficit > est_slack)
                     fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
                   break;
@@ -2357,7 +2411,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   const uint64_t least_deficit = need_least > room ? need_least - room : 0;
                   const uint64_t est_slack =
                       std::min<uint64_t>(64ull << 20, e_min_least->weights_bytes / 16) + cached_slack;
-                  const bool host_fail = !host_ok(*e_min_least);
+                  const bool host_fail = !host_ok(*e_min_least, min_exp, min_lay);
                   if (host_fail || least_deficit > est_slack)
                     fast_fail_err = format_fast_fail(host_fail && least_deficit <= est_slack);
                 }
@@ -2657,6 +2711,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
       if (opt_.kv_ram < 0 && budget_.ctx_limit == plan::CtxLimit::kHost) {
         const uint64_t before_host = budget_.host_budget;
+        const uint64_t before_pg = budget_.host_pageable_budget;
         ahead.stop();
         file_.release_pages();
         os::release_working_set();
@@ -2664,7 +2719,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         probe_tiers.ram = opt_.kv_ram;
         probe_tiers.reserved = opt_.host_reserved;
         probe_tiers.ram_reserve = opt_.ram_reserve;
-        if (plan::host_budget(probe_tiers) > before_host) {
+        const auto after_rel = os::host_memory();
+        if (plan::host_budget(probe_tiers, after_rel) > before_host ||
+            plan::host_pageable_budget(probe_tiers, after_rel) > before_pg) {
           opt_.max_ctx = initial_max_ctx;
           attempt_err.clear();
           ok = plan_memory(&attempt_tiers, session_limit, &asked_ctx, &attempt_err);
@@ -2861,10 +2918,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             api_->set_expert_residency && !est.cpu_experts && api_->memory && api_->memory(bm_, &held) == 0) {
           const uint64_t before = held.weights;
           const auto ram_start = os::host_memory();
-          const uint64_t hroom_start =
-              plan::ResidencyFitter::host_room(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+          const auto hroom_start =
+              plan::ResidencyFitter::host_rooms(ram_start, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
           auto host_allows_step = [&](int from_exp, int next_exp) {
-            if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_room for resident_experts
+            if (next_exp >= resident_experts) return true;  // fit_weights() already checked host_rooms for resident_experts
             auto oo_from = estimate_options();
             oo_from.gpu_experts_plus_one = flyx_encode_cap(from_exp);
             auto oo_next = estimate_options();
@@ -2873,18 +2930,46 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (api_->estimate_load(&model_->desc(), &oo_from, attempt_free, attempt_total, &e_from) != 0 ||
                 api_->estimate_load(&model_->desc(), &oo_next, attempt_free, attempt_total, &e_next) != 0)
               return true;
-            const uint64_t off_from = e_from.offload_pinned_bytes + e_from.offload_pageable_bytes;
-            const uint64_t off_next = e_next.offload_pinned_bytes + e_next.offload_pageable_bytes;
-            const uint64_t added_step = off_next > off_from ? off_next - off_from : 0;
+            const int lay_cap = resident_layers >= 0 ? resident_layers : est.dense_layers;
+            auto mapped_pinned_at = [&](int exp) -> uint64_t {
+              if (lay_cap >= est.dense_layers) return UINT64_MAX;
+              auto om = estimate_options();
+              om.gpu_experts_plus_one = flyx_encode_cap(exp);
+              om.gpu_layers_plus_one = flyx_encode_cap(est.dense_layers);
+              flyx_load_estimate em{};
+              return api_->estimate_load(&model_->desc(), &om, attempt_free, attempt_total, &em) == 0
+                         ? em.offload_pinned_bytes
+                         : UINT64_MAX;
+            };
+            const std::array<int, 2> lim_est{est.experts_per_layer, est.dense_layers};
+            const auto off_from =
+                plan::ResidencyFitter::classify_offload(e_from, {from_exp, lay_cap}, lim_est, mapped_pinned_at(from_exp));
+            const auto off_next =
+                plan::ResidencyFitter::classify_offload(e_next, {next_exp, lay_cap}, lim_est, mapped_pinned_at(next_exp));
+            const uint64_t add_mapped =
+                off_next.pool_pinned > off_from.pool_pinned ? off_next.pool_pinned - off_from.pool_pinned : 0;
+            const uint64_t add_unmapped =
+                off_next.non_pool > off_from.non_pool ? off_next.non_pool - off_from.non_pool : 0;
             const uint64_t sess_host = std::max(session_host_least, budget_.session_host_bytes);
+            const uint64_t budget_unmapped =
+                budget_.session_host_bytes - std::min(budget_.session_host_bytes, budget_.session_host_mapped);
+            const uint64_t sess_pg = std::max(session_host_least, budget_unmapped);
             const auto ram_now = os::host_memory();
-            const uint64_t hroom_now =
-                plan::ResidencyFitter::host_room(ram_now, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
-            const bool total_ok =
-                hroom_start == UINT64_MAX || (off_next <= hroom_start && sess_host <= hroom_start - off_next);
-            const bool step_ok =
-                hroom_now == UINT64_MAX || (added_step <= hroom_now && sess_host <= hroom_now - added_step);
-            return total_ok && step_ok;
+            const auto hroom_now =
+                plan::ResidencyFitter::host_rooms(ram_now, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+            auto fits_with_session = [&](const plan::ResidencyFitter::HostRoom& r, uint64_t mapped,
+                                         uint64_t unmapped) {
+              if ((r.pinned != UINT64_MAX && sess_host > r.pinned) ||
+                  (r.pageable != UINT64_MAX && sess_pg > r.pageable))
+                return false;
+              const plan::ResidencyFitter::HostRoom left{
+                  r.pinned == UINT64_MAX ? UINT64_MAX : r.pinned - sess_host,
+                  r.pageable == UINT64_MAX ? UINT64_MAX : r.pageable - sess_pg,
+              };
+              return left.fits(mapped, unmapped);
+            };
+            return fits_with_session(hroom_start, off_next.pool_pinned, off_next.non_pool) &&
+                   fits_with_session(hroom_now, add_mapped, add_unmapped);
           };
           uint64_t moved = 0;
           const double t0 = os::now_ms();
@@ -2978,11 +3063,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const auto w = weights_at(n);
             if (!w || w->first >= held->first) continue;
             const uint64_t more_host = w->second - std::min(w->second, held->second);
+            const uint64_t host_left = budget_.host_budget > more_host ? budget_.host_budget - more_host : 0;
+            const uint64_t pg_left = std::min(budget_.host_pageable_budget, host_left);
             flyx_seq_layout l{};
             flyx_seq_size s{};
             if (more_host >= budget_.host_budget ||
                 !plan::place_in_room(api_, bm_, attempt_tiers, budget_, budget_.sessions_room + (held->first - w->first),
-                                     budget_.host_budget - more_host, &l, &s))
+                                     host_left, &l, &s, pg_left))
               break;
             const int hosted = std::min(l.copy_host, s.copies);
             const int d = std::min(l.device_positions, l.max_ctx);
@@ -3328,15 +3415,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   host.reserved = opt_.host_reserved;
   host.ram_reserve = opt_.ram_reserve;
   host.host_keep_profile = host_keep_profile_;
-  host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host) : budget_.host_budget);
+  if (opt_.kv_ram == 0) host.pageable_host = true;
+  const os::HostMemory host_now = os::host_memory();
+  host_ledger_.set_budget(opt_.kv_ram == 0 ? plan::host_budget(host, host_now) : budget_.host_budget);
+  // Unmapped host allocations (checkpoints, pageable KV, host copies, SnapshotStore) cannot reuse a warm
+  // cuMemCreate(HOST) driver pool; bound them separately by pageable host room.
+  host_pageable_budget_ =
+      opt_.kv_ram == 0 ? host_ledger_.budget() : std::min(host_ledger_.budget(), budget_.host_pageable_budget);
   if (full_session_.size.host_mapped > full_session_.size.host ||
       (ledger_.budget() && full_session_.size.device > budget_.sessions_room)) {
     *err = "backend session bill exceeds the planned device or mapped-host budget";
     return false;
   }
-  if (full_session_.size.host > host_room()) {
+  const uint64_t full_unmapped = full_session_.size.host - full_session_.size.host_mapped;
+  if (full_session_.size.host > host_room() || full_unmapped > host_pageable_room()) {
+    const uint64_t left = full_session_.size.host > host_room() ? host_room() : host_pageable_room();
     *err = "not enough host memory for the session's K/V and checkpoints (" + gb(full_session_.size.host) + ", " +
-           gb(host_room()) + " left" +
+           gb(left) + " left" +
            (resident_experts >= 0 || resident_layers >= 0 ? " beside the weights the GPU leaves there)" : ")");
     return false;
   }
@@ -3379,7 +3474,8 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
   // ABI 56 permits draft windows and their rollback policy to depend on the sequence capacity.
   if (model_->drafters() > 0) return full_session_;
   return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
-                                 ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room());
+                                 ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room(),
+                                 host_pageable_room());
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
@@ -3445,6 +3541,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.lease_at_load = budget_.weights.bytes();
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
+  dyn_.host_pageable_at_load = host_pageable_budget_;
   if (const int e = dyn_.experts, other = e > 0 ? e - 1 : e + 1; e >= 0 && other <= dyn_.high) {
     flyx_residency_cost down{}, up{};
     const double t0 = os::now_ms();
@@ -3513,8 +3610,15 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   static std::atomic<uint64_t> next_id{1};
   const auto owner = std::to_string(next_id++);
   std::lock_guard<std::mutex> lock(session_mu_);
+  if (plan.size.host_mapped > plan.size.host) {
+    *err = "backend session bill has host_mapped exceeding host";
+    return false;
+  }
+  const uint64_t unmapped = plan.size.host - plan.size.host_mapped;
+  const uint64_t pg_used = host_unmapped_.load();
+  const uint64_t pg_avail = host_pageable_budget_ > pg_used ? host_pageable_budget_ - pg_used : 0;
   // A zero host budget means no host bytes (the device ledger also supports an unknown budget).
-  if (plan.size.host > host_ledger_.available()) {
+  if (plan.size.host > host_ledger_.available() || unmapped > pg_avail) {
     *err = "not enough host memory for another session's K/V and checkpoints (--kv-ram)";
     return false;
   }
@@ -3527,6 +3631,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   if (!*host) return false;
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
+  host_unmapped_.fetch_add(unmapped);
   return true;
 }
 
@@ -3616,6 +3721,14 @@ int Engine::sessions_that_fit() const {
   uint64_t n = ledger_.budget() && budget_.session_bytes ? ledger_.available() / budget_.session_bytes : 1 << 20;
   if (budget_.session_host_bytes)
     n = std::min(n, host_ledger_.available() / budget_.session_host_bytes);
+  const uint64_t unmapped = budget_.session_host_bytes > budget_.session_host_mapped
+                                ? budget_.session_host_bytes - budget_.session_host_mapped
+                                : 0;
+  if (unmapped) {
+    const uint64_t pg_used = host_unmapped_.load();
+    const uint64_t pg_avail = host_pageable_budget_ > pg_used ? host_pageable_budget_ - pg_used : 0;
+    n = std::min(n, pg_avail / unmapped);
+  }
   return static_cast<int>(std::min<uint64_t>(n, std::numeric_limits<int>::max()));
 }
 
