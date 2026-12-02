@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Collect Inkling-2-Mini decode routes and emit the embedded C++ table."""
+"""Collect decode routes on the project corpus and emit an embedded C++ table."""
 
 import argparse
 import hashlib
@@ -16,6 +16,14 @@ from corpus import corpus
 
 MODEL_SHA = "d4fcaf47c7f3efbbe057bcf2e516076b7a517017308284b2032c92851edfbd37"
 DRAFT_SHA = "3da00cf7c31bbe5662b3c0d373ecf782d74d32ef43990acc158ce60c2add72e0"
+FLASH_NEXT_SHARDS = (
+    ("Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf",
+     "df6ba2c00267aa4853231fdb203ba76b67b7eadcfb372df65842760b9efa1a8d"),
+    ("Qwen3.8-Flash-Next-UD-IQ1_S-00002-of-00003.gguf",
+     "7101e65fb6084e65c9e2c678291d8b6b62dfcce89c422958633cf5585a68cbb6"),
+    ("Qwen3.8-Flash-Next-UD-IQ1_S-00003-of-00003.gguf",
+     "05716382c280d999b81afff92b2d527fadbfd926ac225ffdc273f2d1d13331c6"),
+)
 
 
 def write_corpus(path):
@@ -38,15 +46,15 @@ def file_hash(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def export(profile, router_log, output):
+def export(profile, router_log, output, expected_layers, expected_experts):
     keys = {(int(g), int(d)): int(h, 16) for g, d, h in
             re.findall(r"^flyx-cuda: expert router (\d+) (\d+) ([0-9a-f]{16})$", router_log, re.MULTILINE)}
     blob = profile.read_bytes()
     magic, version, count, fingerprint = struct.unpack_from("<8sIIQ", blob)
-    if ((magic, version, count) != (b"FLYXEXP1", 2, 24) or len(keys) != count
+    if ((magic, version, count) != (b"FLYXEXP1", 2, expected_layers) or len(keys) != count
             or len(set(keys.values())) != count or profile.name != f"v2-{fingerprint:016x}.bin"
-            or len(blob) != 32 + count * (16 + 128 * 8)):
-        raise ValueError("expected a complete Inkling-2-Mini v2 profile and its router keys")
+            or len(blob) != 32 + count * (16 + expected_experts * 8)):
+        raise ValueError("expected a complete v2 profile and its router keys")
     checksum = 14695981039346656037
     for word, in struct.iter_unpack("<Q", blob[:-8]):
         checksum = ((checksum ^ word) * 1099511628211) % (1 << 64)
@@ -57,10 +65,10 @@ def export(profile, router_log, output):
     offset = 24
     for _ in range(count):
         gate, down, n, pad = struct.unpack_from("<iiII", blob, offset)
-        if (n, pad) != (128, 0):
+        if (n, pad) != (expected_experts, 0):
             raise ValueError("invalid layer dimensions")
         router = keys.pop((gate, down))
-        scores = struct.unpack_from("<128Q", blob, offset + 16)
+        scores = struct.unpack_from(f"<{expected_experts}Q", blob, offset + 16)
         if max(scores) > 65535 or not sum(scores):
             raise ValueError("layer counts cannot be represented losslessly in uint16_t")
         lines.append(f"    {{0x{router:016x}ull, {{")
@@ -74,18 +82,34 @@ def export(profile, router_log, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("flyx", "model", "drafter", "output"):
+    parser.add_argument("--preset", choices=("inkling2", "flash-next"), default="inkling2")
+    for arg in ("flyx", "model", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--drafter", type=Path)
     args = parser.parse_args()
-    if file_hash(args.model) != MODEL_SHA or file_hash(args.drafter) != DRAFT_SHA:
-        parser.error("GGUF SHA-256 differs from the pinned training model or drafter")
+
+    if args.preset == "inkling2":
+        if not args.drafter:
+            parser.error("--drafter is required for the inkling2 preset")
+        if file_hash(args.model) != MODEL_SHA or file_hash(args.drafter) != DRAFT_SHA:
+            parser.error("GGUF SHA-256 differs from the pinned training model or drafter")
+        expected_layers, expected_experts = 24, 128
+        extra = ["--width", "3", "--drafter", "dspark", "--drafter-file", args.drafter.resolve(),
+                 "--gpu-experts", "71"]
+    else:
+        for name, expected in FLASH_NEXT_SHARDS:
+            shard = args.model if name == FLASH_NEXT_SHARDS[0][0] else args.model.with_name(name)
+            if not shard.is_file() or file_hash(shard) != expected:
+                parser.error(f"GGUF shard missing or SHA-256 differs from pinned Flash-Next file: {shard}")
+        expected_layers, expected_experts = 48, 512
+        extra = ["--no-spec", "--no-vision", "--gpu-experts", "148"]
+
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         prompts = work / "corpus.jsonl"
         write_corpus(prompts)
         cmd = [args.flyx.resolve(), "bench", args.model.resolve(), "--backend", "cuda", "--kv-method", "exact",
-               "--no-lookup", "--ctx", "4096", "--prefill-chunk", "1024", "-v", "--width", "3", "--drafter",
-               "dspark", "--drafter-file", args.drafter.resolve(), "--gpu-experts", "71", "--prompts", prompts,
+               "--no-lookup", "--ctx", "4096", "--prefill-chunk", "1024", "-v", *extra, "--prompts", prompts,
                "--ignore-eos"]
         env = dict(os.environ, FLYX_BACKEND_OPTIONS="", XDG_CACHE_HOME=str(work / "cache"))
         # Ask for the runtime's tensor identities separately so kernel profiling never affects the training run.
@@ -95,7 +119,7 @@ def main():
         cache = work / "training"
         subprocess.run([*cmd, "-n", "128", "--backend-opt", f"expert_profile={cache}"], env=env, check=True)
         profile, = cache.glob("*.bin")
-        export(profile, probe.stderr, args.output)
+        export(profile, probe.stderr, args.output, expected_layers, expected_experts)
 
 
 if __name__ == "__main__":

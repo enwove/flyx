@@ -34,6 +34,21 @@ version, shape, fingerprint, checksum and count range, then stores the observed
 routing counts as unsigned 16-bit integers. The decoder links the resulting
 table into the binary.
 
+To regenerate the Qwen3.8-Flash-Next (`qwen4exp`, 48 layers × 512 experts) table
+from the same Apache-2.0 corpus and the pinned 3-shard UD-IQ1_S GGUF:
+
+```sh
+python bench/expert_profiles/generate.py --preset flash-next \
+  --flyx build/bin/flyx \
+  --model /models/Qwen3.8-Flash-Next-UD-IQ1_S-00001-of-00003.gguf \
+  --output models/qwen4exp/default_expert_scores.inc
+```
+
+This runs plain greedy decoding (`--no-spec --no-vision --gpu-experts 148`,
+context 4096, 1024-row prefill chunks, 128 output tokens per prompt) and embeds
+the resulting 48×512 counts in `models/qwen4exp/default_expert_scores.inc`,
+matched by each layer's router fingerprint (`ffn_gate_inp.weight`).
+
 ## Transfer across quantizations
 
 On a verified RTX 5070 Ti (16,303 MiB, driver 595.112.07, Ryzen 9 7900X), all
