@@ -4087,13 +4087,27 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     const int dir = e > 0 ? -1 : 1;
     int other = e + dir;
     const int max_step = std::max(1, dyn_.shape.experts / 8);
+    const uint64_t min_seed_bytes =
+        dyn_.shape.moe_visits > 0 && dyn_.shape.expert_bytes > 0
+            ? std::max<uint64_t>(1, uint64_t(double(dyn_.shape.moe_visits) * dyn_.shape.expert_bytes * 0.5))
+            : 1;
     if (const auto base_w = plan_weights_at(e)) {
+      int best_other = other;
+      uint64_t best_delta = 0;
       for (int s = 1; s <= max_step; ++s) {
         const int cand = e + dir * s;
         if (cand < 0 || cand > dyn_.high) break;
-        other = cand;
-        if (const auto cw = plan_weights_at(cand); cw && cw->first != base_w->first) break;
+        if (const auto cw = plan_weights_at(cand)) {
+          const uint64_t delta =
+              cw->first > base_w->first ? cw->first - base_w->first : base_w->first - cw->first;
+          if (delta > best_delta) {
+            best_delta = delta;
+            best_other = cand;
+          }
+          if (delta >= min_seed_bytes) break;
+        }
       }
+      other = best_other;
     }
     if (other >= 0 && other <= dyn_.high && other != e) {
       flyx_residency_cost down{}, up{};

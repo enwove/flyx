@@ -808,7 +808,10 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   req.pass_compute = pass_compute.empty() ? nullptr : &pass_compute;
 
   const plan::LoanChoice choice = plan::plan_prefill_loan(req);
-  if (!choice.go || choice.candidates.empty()) return false;
+  if (!choice.go || choice.candidates.empty()) {
+    if (opt_.verbose && !choice.why.empty()) log::info("flyx: prefill loan skipped: %s", choice.why.c_str());
+    return false;
+  }
 
   auto record_sample = [](std::deque<double>& q, double v) {
     q.push_back(v);
