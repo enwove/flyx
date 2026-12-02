@@ -88,6 +88,9 @@ int main() {
     PathRates r;
     r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
     r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;
+    r.cpu_ggml_r1 = 42.5, r.cpu_ggml_r4 = 55.25, r.cpu_gpu_r1 = 38.0, r.cpu_gpu_r4 = 49.5;
+    r.link_mapped = 26.5, r.hybrid_link_vec = 21.0, r.hybrid_exact_vec = 31.5;
+    r.hybrid_link_q8 = 22.5, r.hybrid_exact_q8 = 35.0;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
     const std::string text = cuda::encode_path_rates(key, r);
     PathRates back, untouched;
@@ -96,12 +99,65 @@ int main() {
     test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link && back.cpu == r.cpu &&
                     back.exact == r.exact && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
                     back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
-                    back.exact_q8 == r.exact_q8 &&
+                    back.exact_q8 == r.exact_q8 && back.cpu_ggml_r1 == r.cpu_ggml_r1 &&
+                    back.cpu_ggml_r4 == r.cpu_ggml_r4 && back.cpu_gpu_r1 == r.cpu_gpu_r1 &&
+                    back.cpu_gpu_r4 == r.cpu_gpu_r4 && back.link_mapped == r.link_mapped &&
+                    back.hybrid_link_vec == r.hybrid_link_vec && back.hybrid_exact_vec == r.hybrid_exact_vec &&
+                    back.hybrid_link_q8 == r.hybrid_link_q8 && back.hybrid_exact_q8 == r.hybrid_exact_q8 &&
                     !cuda::decode_path_rates(text, key + 1, &untouched) &&
                     !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
-                "expert path rates: the file round-trips; another key or a broken checksum is not read");
+                "expert path rates: the v4 file round-trips; another key or a broken checksum is not read");
+
+    // Round-shape pricing: visit-level CPU rate interpolates linearly in 1/R between R=1 and R=4, bounded by r.cpu.
+    // On a PCIe 5.0 x16 Windows host with DDR5 headroom, R=1 picks hybrid while R=4 picks cpu; saturated DDR stays
+    // mapped at R=1; on a slower link (PCIe 5.0 x8 / PCIe 4.0 x16), cpu wins at both R=1 and R=4.
+    {
+      PathRates win5;
+      win5.link = 57.8;
+      win5.link_mapped = 53.5;
+      win5.cpu = 68.9;
+      win5.cpu_r1 = 56.8;
+      win5.cpu_r4 = 69.4;
+      win5.exact = 60.0;
+      win5.hybrid_link = 32.4;
+      win5.hybrid_exact = 58.2;
+      const double r1 = cuda::cpu_rate_at(win5, 1), r2 = cuda::cpu_rate_at(win5, 2),
+                   r4 = cuda::cpu_rate_at(win5, 4), r8 = cuda::cpu_rate_at(win5, 8);
+      test::check(std::abs(r1 - 56.8) < 1e-9 && std::abs(r4 - 69.4) < 1e-9 && r1 < r2 && r2 < r4 &&
+                      r8 <= std::max(win5.cpu, win5.cpu_r4) + 1e-9,
+                  "cpu_rate_at: exact endpoints at R=1/R=4 and monotonic 1/R interpolation bounded by streaming rate");
+      test::check(cuda::choose_expert_path(win5, 1) == ExpertPath::hybrid &&
+                      cuda::choose_expert_path(win5, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(win5, 4, false) == ExpertPath::hybrid,
+                  "expert path: R=1 picks hybrid on fast link with DDR headroom, R=4 picks cpu, guard falls back to hybrid");
+      // Saturated DDR (concurrent GPU+CPU offers no headroom over solo mapped read) with slower R=1 visit rate:
+      // stays mapped at R=1 (and on guard fallback), picks cpu at R=4.
+      PathRates sat = win5;
+      sat.cpu_r1 = 34.0;
+      sat.cpu_r4 = 48.0;
+      sat.hybrid_link = 32.0;
+      sat.hybrid_exact = 22.0;
+      test::check(cuda::choose_expert_path(sat, 1) == ExpertPath::mapped &&
+                      cuda::choose_expert_path(sat, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(sat, 4, false) == ExpertPath::mapped,
+                  "expert path: saturated DDR stays mapped at R=1 (and on guard fallback) while R=4 picks cpu");
+      // Slower link (PCIe 5.0 x8 / PCIe 4.0 x16): CPU visit rate beats hybrid at both R=1 and R=4.
+      PathRates lin_x8;
+      lin_x8.link = 28.9;
+      lin_x8.link_mapped = 27.0;
+      lin_x8.cpu = 79.8;
+      lin_x8.cpu_r1 = 65.0;
+      lin_x8.cpu_r4 = 78.0;
+      lin_x8.exact = 65.0;
+      lin_x8.hybrid_link = 26.9;
+      lin_x8.hybrid_exact = 63.2;
+      test::check(cuda::choose_expert_path(lin_x8, 1) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(lin_x8, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(lin_x8, 1, false) == ExpertPath::hybrid,
+                  "expert path: CPU wins at both R=1 and R=4 on x8 link, guard falls back to hybrid");
+    }
 
     // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
     // output at every placement, what a choice leaves out, and the predicted cold time from that choice's own rates.
@@ -125,14 +181,16 @@ int main() {
                 "expert choice: what a choice leaves out");
     double m, h, c;
     PathRates own = r;
-    own.cpu = r.cpu_ggml, own.exact = r.exact_q8;  // the hybrid under q8: its q8 kernel beside the CPU's reads
-    cuda::expert_path_times(own, &m, &h, &c);
-    test::check(cuda::expert_choice_seconds_per_byte(r, cpu_gpu) == 1 / r.cpu_gpu &&
-                    cuda::expert_choice_seconds_per_byte(r, cpu_ggml) == 1 / r.cpu_ggml &&
-                    cuda::expert_choice_seconds_per_byte(r, hyb_q8) == h &&
-                    cuda::expert_choice_seconds_per_byte(r, mapped) == 1 / r.link &&
-                    cuda::expert_choice_seconds_per_byte(r, hyb_mma) == 1 / r.link,
-                "expert choice: predicted cold time from the choice's own rates (the hybrid pairs nothing with mma)");
+    own.cpu = r.cpu_ggml, own.cpu_r1 = r.cpu_ggml_r1, own.cpu_r4 = r.cpu_ggml_r4;
+    own.exact = r.exact_q8, own.hybrid_link = r.hybrid_link_q8, own.hybrid_exact = r.hybrid_exact_q8;
+    cuda::expert_path_times(own, 1, &m, &h, &c);
+    test::check(std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_q8, 1) - h) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
+                "expert choice: predicted cold time from the choice's own per-row-count rates (hybrid pairs nothing with mma)");
 
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
     // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the

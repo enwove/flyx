@@ -1202,6 +1202,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.host_room = opts->ple_host_room;
+      resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
     resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;

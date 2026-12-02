@@ -23,6 +23,9 @@ struct BackendOptions;
 enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2, cpu = 3 };
 const char* expert_path_name(ExpertPath path);
 
+// Wide round row count measured by the visit-level CPU path probe (plain 1-row vs 4-row verify rounds).
+constexpr int kPathProbeWideRows = 4;
+
 // A machine's rates, GB/s of expert bytes (0: not measured), every choice's from one probe.
 struct PathRates {
   double link = 0;   // pinned host memory to the device
@@ -32,6 +35,17 @@ struct PathRates {
                      // rounds (exact_vec or exact_q8; 0 under the tensor-core rounds, which it cannot pair with)
   double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order, and in the GPU's q8 order
   double exact_vec = 0, exact_q8 = 0;  // the hybrid's NVFP4 gate|up under the vector and the q8 rounds
+  // Visit-level CPU path rates (GB/s) at 1 and kPathProbeWideRows round rows, including the GPU<->Host ticket handoff
+  // and ColdPool dispatch over cold DRAM. Active selection (cpu_r1, cpu_r4) follows cpu_gpu vs cpu_ggml.
+  double cpu_r1 = 0, cpu_r4 = 0;
+  double cpu_ggml_r1 = 0, cpu_ggml_r4 = 0;
+  double cpu_gpu_r1 = 0, cpu_gpu_r4 = 0;
+  // Solo GPU mapped-page read rate and concurrent GPU mapped-read + hybrid CPU gate|up rates (GB/s) over shared DDR.
+  // Active selection (hybrid_link, hybrid_exact) follows exact_q8 vs exact_vec (0 under mma).
+  double link_mapped = 0;
+  double hybrid_link = 0, hybrid_exact = 0;
+  double hybrid_link_vec = 0, hybrid_exact_vec = 0;
+  double hybrid_link_q8 = 0, hybrid_exact_q8 = 0;
   int cpu_threads = 0, hybrid_threads = 0;
 };
 
@@ -56,22 +70,21 @@ bool expert_choice_placement_invariant(const ExpertChoice& c);
 std::string expert_choice_caveat(const ExpertChoice& c);
 // The predicted seconds per byte of a round's cold experts under c, from the rates (expert_path_times with c's own
 // CPU-side rates); infinity where a rate it needs is not measured.
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c);
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows = 1);
 
-// The CPU path where its dots read host memory at kCpuPathRatio of the link's rate or more.  It does better than its
-// rate says: its cold dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves
-// it fewer cold bytes (88-89% hits against 85%).  Measured (RTX 5070 Ti, Inkling-2-Mini NVFP4 at 71/128, warm
-// profile, town prompt): at 0.48 (PCIe 5.0 x16, 6 cores) it ties the mapped path (-6% plain, +5% DSpark w3); at 1.44
-// (PCIe 5.0 x8 at 19 GB/s, 12 threads) it decodes 2.3 times as fast; at 2.0 (x8 at 29 GB/s, 7 threads, round 1)
-// 1.2 to 1.5 times.  0.7 leaves the tie to the mapped path, whose output is the GPU's on every machine.  The hybrid
-// takes the rest only where its predicted cold reads beat the mapped path's by kHybridPathMargin: on both hosts it
-// lost to the faster of the other two (x16: -3 to -6% against mapped; x8: +30% against mapped, -42% against the CPU
-// path).
-constexpr double kCpuPathRatio = 0.7, kHybridPathMargin = 1.25;
-// The choice from the rates.  Per byte of a round's cold experts (a SwiGLU expert's gate|up two thirds of its bytes,
-// down one third): mapped 1 / link; the hybrid the CPU's share s of gate|up at `exact` beside the rest over the link,
-// s balancing the two, and never faster than the CPU reads memory (`cpu`); the CPU path 1 / cpu.  No link measured:
-// mapped, today's default.  cpu false: the faster of the other two (the CPU path refused, cpu_path_fits_host).
+// The CPU path where its effective visit-level rate at the load's round row count clears its threshold against the
+// fastest non-CPU path (mapped or hybrid).  Against mapped it needs kCpuPathRatio of the mapped read rate: its cold
+// dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves it fewer cold bytes.
+// Where the hybrid beats mapped by kHybridPathMargin, the hybrid already runs CPU workers alongside the GPU on
+// gate|up, so the CPU path needs kCpuVsHybridRatio of the hybrid's predicted cold-read rate.  At 1-row plain rounds,
+// per-visit GPU<->Host handoff and small-batch pool dispatch lower the effective visit rate (especially on Windows
+// WDDM); at wider verify rounds (e.g. DSpark 4 rows), handoff amortizes and larger batches raise the visit rate.
+constexpr double kCpuPathRatio = 0.7, kCpuVsHybridRatio = 0.85, kHybridPathMargin = 1.25;
+// Visit-level CPU path rate (GB/s) interpolated in 1/round_rows between cpu_r1 and cpu_r4 (falling back to r.cpu when
+// visit rates are not populated).
+double cpu_rate_at(const PathRates& r, int round_rows = 1);
+// The choice from the rates at round_rows.  cpu false: the faster of mapped and hybrid (CPU path refused).
+ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu = true);
 ExpertPath choose_expert_path(const PathRates& r, bool cpu = true);
 // Whether the CPU path's host bytes (its pinned bank planes, and the CPU kernels' own copy of the cold experts in the
 // file's blocks, pageable: twice the mapped path's pages) fit in kCpuPathHostShare of the host room the core gives
@@ -88,7 +101,8 @@ bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room);
 // take must fit in kCpuPathHostShare of the commit headroom (the commit limit less the commit charge; 0: not
 // measured, no limit).
 bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64_t commit_headroom);
-// The predicted seconds per byte of each path, for the report.
+// The predicted seconds per byte of each path at round_rows, for the report.
+void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu);
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up

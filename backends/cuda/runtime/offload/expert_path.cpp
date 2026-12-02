@@ -14,7 +14,8 @@ namespace flyx::cuda {
 namespace {
 // 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
 // 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
-constexpr unsigned kVersion = 3;
+// 4: visit-level CPU rates at 1 and 4 round rows (with GPU<->Host ticket handoff) and concurrent GPU+CPU hybrid rates.
+constexpr unsigned kVersion = 4;
 constexpr const char* kMagic = "flyx expert path rates";
 }  // namespace
 
@@ -27,17 +28,46 @@ const char* expert_path_name(ExpertPath path) {
   }
 }
 
-void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu) {
-  *mapped = r.link > 0 ? 1 / r.link : INFINITY;
-  *cpu = r.cpu > 0 ? 1 / r.cpu : INFINITY;
-  *hybrid = *mapped;
-  if (r.link > 0 && r.exact > 0) {
-    const double a = 1 / r.link, b = 1 / r.exact;
-    // Link time a (1 - 2 s / 3) against CPU time b (2 s / 3): equal at s = 3 a / (2 (a + b)), at most all of gate|up.
-    const double s = std::min(1.0, 3 * a / (2 * (a + b)));
-    *hybrid = std::max(a * (1 - 2 * s / 3), b * 2 * s / 3);
-    if (r.cpu > 0) *hybrid = std::max(*hybrid, 1 / r.cpu);  // the GPU's and the CPU's reads share the host's memory
+double cpu_rate_at(const PathRates& r, int round_rows) {
+  const int rows = std::max(1, round_rows);
+  if (r.cpu_r1 > 0 && r.cpu_r4 > 0) {
+    // Visit time T(R) = t_handoff + R * B_1 / rate_stream => 1 / rate(R) is linear in 1 / R.
+    const double inv1 = 1.0 / r.cpu_r1;
+    const double inv4 = 1.0 / r.cpu_r4;
+    const double inv_span = 1.0 - 1.0 / double(kPathProbeWideRows);
+    double u = (1.0 - 1.0 / double(rows)) / inv_span;
+    if (inv4 >= inv1) u = std::min(u, 1.0);  // noise guard: never extrapolate slower past R=4
+    double inv = inv1 + u * (inv4 - inv1);
+    // Bound by the measured streaming ceiling (if available) and keep strictly positive.
+    const double floor_inv = r.cpu > 0 ? std::min(1.0 / r.cpu, std::min(inv1, inv4)) : std::min(inv1, inv4);
+    inv = std::max(inv, floor_inv);
+    return inv > 0 ? 1.0 / inv : 0.0;
   }
+  if (r.cpu_r1 > 0) return r.cpu_r1;
+  return r.cpu;
+}
+
+void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu) {
+  const double mapped_link = r.link_mapped > 0 ? r.link_mapped : r.link;
+  *mapped = mapped_link > 0 ? 1 / mapped_link : INFINITY;
+  const double cpu_rate = cpu_rate_at(r, round_rows);
+  *cpu = cpu_rate > 0 ? 1 / cpu_rate : INFINITY;
+  *hybrid = *mapped;
+  // SwiGLU cold bytes are 2/3 gate|up and 1/3 down.  The hybrid splits gate|up between GPU and CPU workers running
+  // concurrently over host DDR (balanced at aggregate rate hybrid_link + hybrid_exact), then runs down serially on the
+  // GPU over mapped pages after SiTU.
+  if (mapped_link > 0 && r.hybrid_link > 0 && r.hybrid_exact > 0) {
+    const double t = (2.0 / 3.0) / (r.hybrid_link + r.hybrid_exact) + (1.0 / 3.0) / mapped_link;
+    *hybrid = std::min(*mapped, t);
+  } else if (mapped_link > 0 && r.exact > 0) {
+    double t = (2.0 / 3.0) / (mapped_link + r.exact) + (1.0 / 3.0) / mapped_link;
+    if (r.cpu > 0) t = std::max(t, 1 / r.cpu);  // fallback when concurrent DDR was not measured
+    *hybrid = std::min(*mapped, t);
+  }
+}
+
+void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu) {
+  expert_path_times(r, 1, mapped, hybrid, cpu);
 }
 
 std::string expert_choice_options(const ExpertChoice& c) {
@@ -65,22 +95,34 @@ std::string expert_choice_caveat(const ExpertChoice& c) {
   return s;
 }
 
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c) {
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows) {
   PathRates v = r;
   v.cpu = c.cpu_gpu_order ? r.cpu_gpu : r.cpu_ggml;
+  v.cpu_r1 = c.cpu_gpu_order ? r.cpu_gpu_r1 : r.cpu_ggml_r1;
+  v.cpu_r4 = c.cpu_gpu_order ? r.cpu_gpu_r4 : r.cpu_ggml_r4;
   v.exact = c.rounds == 2 ? r.exact_q8 : c.rounds == 1 ? r.exact_vec : 0;
+  v.hybrid_link = c.rounds == 2 ? r.hybrid_link_q8 : c.rounds == 1 ? r.hybrid_link_vec : 0;
+  v.hybrid_exact = c.rounds == 2 ? r.hybrid_exact_q8 : c.rounds == 1 ? r.hybrid_exact_vec : 0;
   double mapped, hybrid, cpu;
-  expert_path_times(v, &mapped, &hybrid, &cpu);
+  expert_path_times(v, round_rows, &mapped, &hybrid, &cpu);
   return c.path == ExpertPath::cpu ? cpu : c.path == ExpertPath::hybrid ? hybrid : mapped;
 }
 
-ExpertPath choose_expert_path(const PathRates& r, bool cpu_allowed) {
+ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu_allowed) {
   if (!(r.link > 0)) return ExpertPath::mapped;
   double mapped, hybrid, cpu;
-  expert_path_times(r, &mapped, &hybrid, &cpu);
-  if (cpu_allowed && r.cpu >= kCpuPathRatio * r.link) return ExpertPath::cpu;
-  if (hybrid * kHybridPathMargin < mapped) return ExpertPath::hybrid;
-  return ExpertPath::mapped;
+  expert_path_times(r, round_rows, &mapped, &hybrid, &cpu);
+  const bool use_hybrid = hybrid * kHybridPathMargin < mapped;
+  const double mapped_rate = r.link_mapped > 0 ? r.link_mapped : r.link;
+  const double gpu_rate = use_hybrid ? 1.0 / hybrid : mapped_rate;
+  const double cpu_rate = cpu_rate_at(r, round_rows);
+  const double ratio = use_hybrid ? kCpuVsHybridRatio : kCpuPathRatio;
+  if (cpu_allowed && cpu_rate >= ratio * gpu_rate) return ExpertPath::cpu;
+  return use_hybrid ? ExpertPath::hybrid : ExpertPath::mapped;
+}
+
+ExpertPath choose_expert_path(const PathRates& r, bool cpu_allowed) {
+  return choose_expert_path(r, 1, cpu_allowed);
 }
 
 bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room) {
@@ -154,10 +196,14 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 }
 
 std::string encode_path_rates(uint64_t key, const PathRates& r) {
-  char body[320];
-  std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nrates %.4f %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\n",
+  char body[512];
+  std::snprintf(body, sizeof(body),
+                "%s %u\nkey %016llx\nrates %.4f %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\n"
+                "visits %.4f %.4f %.4f %.4f\nhybrid %.4f %.4f %.4f %.4f %.4f\n",
                 kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.cpu, r.exact, r.cpu_threads,
-                r.hybrid_threads, r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8);
+                r.hybrid_threads, r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8, r.cpu_ggml_r1, r.cpu_ggml_r4,
+                r.cpu_gpu_r1, r.cpu_gpu_r4, r.link_mapped, r.hybrid_link_vec, r.hybrid_exact_vec, r.hybrid_link_q8,
+                r.hybrid_exact_q8);
   const std::string text = body;
   char sum[40];
   std::snprintf(sum, sizeof(sum), "sum %016llx\n",
@@ -177,12 +223,18 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
   unsigned long long file_key = 0;
   PathRates r;
   auto rate_ok = [](double v) { return std::isfinite(v) && v >= 0; };
-  if (std::sscanf(body.c_str(), "flyx expert path rates %u\nkey %llx\nrates %lf %lf %lf %d %d\nchoices %lf %lf %lf %lf",
+  if (std::sscanf(body.c_str(),
+                  "flyx expert path rates %u\nkey %llx\nrates %lf %lf %lf %d %d\nchoices %lf %lf %lf %lf\n"
+                  "visits %lf %lf %lf %lf\nhybrid %lf %lf %lf %lf %lf",
                   &version, &file_key, &r.link, &r.cpu, &r.exact, &r.cpu_threads, &r.hybrid_threads, &r.cpu_ggml,
-                  &r.cpu_gpu, &r.exact_vec, &r.exact_q8) != 11 ||
+                  &r.cpu_gpu, &r.exact_vec, &r.exact_q8, &r.cpu_ggml_r1, &r.cpu_ggml_r4, &r.cpu_gpu_r1, &r.cpu_gpu_r4,
+                  &r.link_mapped, &r.hybrid_link_vec, &r.hybrid_exact_vec, &r.hybrid_link_q8,
+                  &r.hybrid_exact_q8) != 20 ||
       version != kVersion || file_key != key || !rate_ok(r.link) || !rate_ok(r.cpu) || !rate_ok(r.exact) ||
       !rate_ok(r.cpu_ggml) || !rate_ok(r.cpu_gpu) || !rate_ok(r.exact_vec) || !rate_ok(r.exact_q8) ||
-      r.cpu_threads <= 0 || r.hybrid_threads <= 0)
+      !rate_ok(r.cpu_ggml_r1) || !rate_ok(r.cpu_ggml_r4) || !rate_ok(r.cpu_gpu_r1) || !rate_ok(r.cpu_gpu_r4) ||
+      !rate_ok(r.link_mapped) || !rate_ok(r.hybrid_link_vec) || !rate_ok(r.hybrid_exact_vec) ||
+      !rate_ok(r.hybrid_link_q8) || !rate_ok(r.hybrid_exact_q8) || r.cpu_threads <= 0 || r.hybrid_threads <= 0)
     return false;
   *out = r;
   return true;

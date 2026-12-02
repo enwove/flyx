@@ -2394,6 +2394,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
     bo.cpu_quota_milli = opts->cpu_quota_milli;
     bo.host_room = opts->ple_host_room;
+    bo.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
   }
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
   resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path

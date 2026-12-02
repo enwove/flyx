@@ -42,8 +42,9 @@ extern "C" {
  * ABI 72: flyx_load_estimate::cold_path / cold_pad / link_rate / cold_dot_rate, estimate_cold_routes.
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
  * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
- *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate. */
-#define FLYX_BACKEND_ABI_VERSION 74u
+ *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
+ * ABI 75: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto). */
+#define FLYX_BACKEND_ABI_VERSION 75u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1207,7 +1208,9 @@ typedef struct {
    * cpu_brand: the CPU's brand, part of the key of what the backend measures on this machine (NULL: none). */
   const volatile int32_t* cpu_cap;
   const char* cpu_brand;
-  int32_t cpu_quota_milli, cpu_pad;
+  /* ABI 75: round_rows is the expected decode rows per round (0 or 1: plain decoding; >1: a drafter's verify round
+   * rows, e.g. fixed width + 1 or adaptive median checkpoint + 1) so expert_path=auto prices each path at that shape. */
+  int32_t cpu_quota_milli, round_rows;
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).

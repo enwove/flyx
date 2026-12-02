@@ -313,6 +313,9 @@ struct BackendOptions {
   // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
   // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
   uint64_t host_room = 0;
+  // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 74; 1: plain decoding,
+  // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
+  int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to

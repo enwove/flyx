@@ -80,6 +80,7 @@ int g_cpu_path_opens = 0;
 uint64_t g_dspark_bytes = 300ull << 20;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
+int g_open_round_rows = 0;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
@@ -422,6 +423,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
+  g_open_round_rows = opts->round_rows;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
   g_layer_experts.assign(4, g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts);
   if (g_warm_open && g_open_mapped && g_layer_experts[0] > 0) --g_layer_experts[0], ++g_layer_experts[1];
@@ -956,6 +958,7 @@ void reset_hooks() {
   g_non_vram_error = false;
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
+  g_open_round_rows = 0;
   g_expert_caps = g_layer_caps = false;
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = false;
   g_cpu_path_opens = 0;
@@ -8543,6 +8546,45 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_reclaim_invariants(model, delegated);
     test_host_keep_engine_path(model);
     test_pr129_review_fixes(model, delegated);
+    // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
+    // drafter, and width+1 for pinned drafter width.
+    {
+      const auto assets = std::filesystem::path(model).parent_path();
+      const std::string qwen3 = (assets / "tiny_qwen3.flyx").string();
+      const std::string dspark = (assets / "tiny_dspark_qwen3.flyx").string();
+      auto run_rows = [&](bool spec, bool lookup, const char* drafter, int width) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_free_vram = 14ull << 30;
+        g_dflash_bytes = 0;
+        g_dflash_savings = 0;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = spec;
+        eo.lookup = lookup;
+        eo.drafter = drafter;
+        eo.width = width;
+        if (std::string_view(drafter) == "dspark") eo.drafter_files = {dspark};
+        Engine e;
+        std::string rerr;
+        const bool ok = e.load(qwen3, eo, &rerr);
+        return std::pair{ok, g_open_round_rows};
+      };
+      const auto r_plain = run_rows(false, false, "none", -1);
+      const auto r_lookup = run_rows(true, true, "none", -1);
+      const auto r_adapt = run_rows(true, false, "dspark", -1);
+      const auto r_w3 = run_rows(true, false, "dspark", 3);
+      check(r_plain.first && r_plain.second == 1,
+            "round_rows plain == 1 (got " + std::to_string(r_plain.second) + ")");
+      check(r_lookup.first && r_lookup.second == 1,
+            "round_rows lookup-only == 1 (got " + std::to_string(r_lookup.second) + ")");
+      check(r_adapt.first && r_adapt.second > 1,
+            "round_rows adaptive dspark > 1 (got " + std::to_string(r_adapt.second) + ")");
+      check(r_w3.first && r_w3.second == 4,
+            "round_rows pinned dspark width=3 == 4 (got " + std::to_string(r_w3.second) + ")");
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

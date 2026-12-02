@@ -3473,6 +3473,19 @@ void resolve_expert_path_guards() {
                   est.offload_pageable_bytes == no_arch_plan.pageable_bytes,
               "estimate_load and open agree on CPU path without archive under mid_room");
     }
+    // Verify round_rows propagates into resolve_expert_path and estimate_load.
+    BackendOptions o6 = resolved("gpu_experts=0", {});
+    o6.round_rows = 4;
+    std::string why6;
+    resolve_nvfp4_decode(desc, &o6);
+    resolve_expert_path(desc, &o6, &why6);
+    require(why6.find("4-row rounds") != std::string::npos,
+            ("resolve_expert_path reports round_rows in auto reason: " + why6).c_str());
+    flyx_open_options oo6{};
+    oo6.options = "gpu_experts=0";
+    oo6.round_rows = 4;
+    flyx_load_estimate est6{};
+    require(estimate_load(&desc, &oo6, 0, 0, &est6) == 0, "estimate_load succeeds with round_rows=4");
   }
 }
 
