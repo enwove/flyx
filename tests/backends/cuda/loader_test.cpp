@@ -3148,13 +3148,15 @@ void plan_apply_validation() {
 }
 
 void prefill_slab_reclaim_on_close() {
-  if (!vmm_supported()) return;  // VMM unavailable on this device
-  flyx_bmodel m;
-  size_t gran = 0;
-  if (!prefill_vmm_alloc(&m, 1, &gran, 1) || !m.prefill_slab || gran == 0) {
-    prefill_vmm_free(&m);
+  if (!vmm_supported()) {
+    std::printf("  skip prefill_slab_reclaim_on_close: the driver maps no memory\n");
     return;
   }
+  flyx_bmodel m;
+  size_t gran = 0;
+  // On a device that maps memory a one-piece slab must come: a refusal here is a failure, not a skip.
+  require(prefill_vmm_alloc(&m, 1, &gran, 1) && m.prefill_slab && gran > 0,
+          "prefill_vmm_alloc gives a one-piece VMM slab where the driver maps memory");
   gran = m.prefill_slab->gran;
   prefill_vmm_free(&m);
   size_t actual = 0;
