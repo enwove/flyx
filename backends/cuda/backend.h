@@ -1937,6 +1937,9 @@ void forget_f32_copies();
 void make_dv_tables(flyx_bmodel* m, int i);
 
 // loader/weights.cpp
+uint64_t draft_copy_reserve(const flyx_open_options* opts, uint64_t total_vram, uint64_t reserve_floor);
+bool draft_copy_fits(size_t free_vram, uint64_t total_vram, uint64_t reserve_floor, const flyx_open_options* opts,
+                     uint64_t pf_need, uint64_t graph_room, uint64_t need_bytes, uint64_t* out_keep = nullptr);
 void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts = nullptr, uint64_t graph_room = 0);
 void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);

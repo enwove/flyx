@@ -2038,6 +2038,43 @@ void graph_room_estimate_and_keep() {
             "M5: 0 hot experts uses offload.direct mapping predicate and matches 1-hot mapped graph room");
   }
 
+  // M6: explicit zero device_reserve (device_reserve_set=1) vs unset default on a zero-floor backend.
+  {
+    const uint64_t total_vram = 16ull << 30;
+    const uint64_t default_res = std::max<uint64_t>(384ull << 20, total_vram / 40);
+    const uint64_t pf_need = 128ull << 20;
+    const uint64_t graph_room = 64ull << 20;
+    const size_t free_vram = 1024ull << 20;
+    const uint64_t zero_cap = free_vram - pf_need - graph_room;
+    const uint64_t default_cap = zero_cap - default_res;
+
+    flyx_open_options oo_unset{};
+    flyx_open_options oo_zero{};
+    oo_zero.device_reserve = 0;
+    oo_zero.device_reserve_set = 1;
+    flyx_open_options oo_nonzero{};
+    oo_nonzero.device_reserve = 256ull << 20;
+    oo_nonzero.device_reserve_set = 1;
+
+    require(draft_copy_reserve(nullptr, total_vram, 0) == default_res &&
+                draft_copy_reserve(&oo_unset, total_vram, 0) == default_res,
+            "M6: direct callers with null or unset options keep the backend default reserve");
+    require(draft_copy_reserve(&oo_zero, total_vram, 0) == 0,
+            "M6: explicit zero device_reserve (device_reserve_set=1) yields 0 on a zero-floor backend");
+    require(draft_copy_reserve(&oo_zero, total_vram, 256ull << 20) == (256ull << 20),
+            "M6: nonzero backend reserve floor still bounds explicit zero device_reserve");
+    require(draft_copy_reserve(&oo_nonzero, total_vram, 0) == (256ull << 20),
+            "M6: nonzero explicit device_reserve is preserved");
+
+    require(draft_copy_fits(free_vram, total_vram, 0, &oo_zero, pf_need, graph_room, zero_cap) &&
+                !draft_copy_fits(free_vram, total_vram, 0, &oo_zero, pf_need, graph_room, zero_cap + 1),
+            "M6: explicit zero reserve admits copy at exact zero-floor boundary and rejects 1 byte over");
+    require(!draft_copy_fits(free_vram, total_vram, 0, &oo_unset, pf_need, graph_room, zero_cap) &&
+                draft_copy_fits(free_vram, total_vram, 0, &oo_unset, pf_need, graph_room, default_cap) &&
+                !draft_copy_fits(free_vram, total_vram, 0, &oo_unset, pf_need, graph_room, default_cap + 1),
+            "M6: unset options reinstate default reserve at the copy-admission boundary");
+  }
+
   // graph_keep: adaptive and tree plans contribute to room, but never inflate the batch-graph share (most).
   BackendOptions bg;
   bg.graphs = true;

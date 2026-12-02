@@ -340,6 +340,21 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
 // DFlash2, DSpark).  These copies are optional speedups: skip them when free VRAM after weights would fall below the
 // caller's effective reserve (WDDM/Windows reserve, --vram-reserve, backend floor) plus prefill buffers and round
 // graphs, so they never crowd out the session or trigger a trim + re-timing pass.
+uint64_t draft_copy_reserve(const flyx_open_options* opts, uint64_t total_vram, uint64_t reserve_floor) {
+  const uint64_t wanted = (opts && (opts->device_reserve_set || opts->device_reserve > 0))
+                              ? opts->device_reserve
+                              : std::max<uint64_t>(384ull << 20, total_vram / 40);
+  return std::max<uint64_t>(reserve_floor, wanted);
+}
+
+bool draft_copy_fits(size_t free_vram, uint64_t total_vram, uint64_t reserve_floor, const flyx_open_options* opts,
+                     uint64_t pf_need, uint64_t graph_room, uint64_t need_bytes, uint64_t* out_keep) {
+  const uint64_t reserve = draft_copy_reserve(opts, total_vram, reserve_floor);
+  const uint64_t keep = size_add(size_add(reserve, pf_need), graph_room);
+  if (out_keep) *out_keep = keep;
+  return free_vram > keep && free_vram - keep >= need_bytes;
+}
+
 void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts, uint64_t graph_room) {
   if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact ||
       (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0))
@@ -350,12 +365,9 @@ void make_draft_weights(flyx_bmodel* m, const flyx_open_options* opts, uint64_t 
   auto has_headroom = [&](uint64_t need_bytes, const char* what) -> bool {
     size_t free_vram = 0, total_vram = 0;
     if (!gpu_memory(&free_vram, &total_vram) || total_vram == 0) return true;
-    const uint64_t reserve = std::max<uint64_t>(
-        device_reserve_floor(), (opts && opts->device_reserve > 0)
-                                    ? opts->device_reserve
-                                    : std::max<uint64_t>(384ull << 20, uint64_t(total_vram) / 40));
-    const uint64_t keep = size_add(size_add(reserve, pf_need), graph_room);
-    if (free_vram > keep && free_vram - keep >= need_bytes) return true;
+    uint64_t keep = 0;
+    if (draft_copy_fits(free_vram, total_vram, device_reserve_floor(), opts, pf_need, graph_room, need_bytes, &keep))
+      return true;
     if (m->verbose)
       std::fprintf(stderr,
                    "flyx-cuda: skipping optional %s (%.1f MiB): %.0f MiB free, keeping %.0f MiB for reserve, "

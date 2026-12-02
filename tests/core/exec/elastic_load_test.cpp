@@ -293,6 +293,7 @@ int32_t g_seen_prefill_rows = 0;
 int32_t g_seen_lookup_plans = 0;
 int32_t g_seen_round_fixed_width = 0;
 uint8_t g_seen_round_adaptive_off = 0;
+uint8_t g_seen_device_reserve_set = 0;
 // Offload drafter evaluation test hooks (ABI 75 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
 double g_mapped_cold_host_share = -1.0;
@@ -458,6 +459,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_seen_lookup_plans = opts ? opts->lookup_plans : 0;
   g_seen_round_fixed_width = opts ? opts->round_fixed_width : 0;
   g_seen_round_adaptive_off = opts ? opts->round_adaptive_off : 0;
+  g_seen_device_reserve_set = opts ? opts->device_reserve_set : 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
@@ -1148,6 +1150,7 @@ void reset_hooks() {
   g_seen_lookup_plans = 0;
   g_seen_round_fixed_width = 0;
   g_seen_round_adaptive_off = 0;
+  g_seen_device_reserve_set = 0;
   g_mapped_read_bytes_per_ms = 0.0;
   g_mapped_cold_host_share = -1.0;
   g_mapped_resident_visit_ms = 0.0;
@@ -5360,13 +5363,29 @@ void test_graph_room_and_open_options(const std::string& model) {
     const bool loaded = e.load(model, eo, &err);
     const uint64_t want_reserve =
         plan::effective_device_reserve(g_total_vram, os::gpu_memory_paged(), eo.vram_reserve, g_reserve_floor);
-    check(loaded && g_seen_device_reserve == want_reserve && g_seen_prefill_rows == 128 &&
-              g_seen_lookup_plans == -1 && g_seen_round_fixed_width == 0 && g_seen_round_adaptive_off == 0,
+    check(loaded && g_seen_device_reserve == want_reserve && g_seen_device_reserve_set == 1 &&
+              g_seen_prefill_rows == 128 && g_seen_lookup_plans == -1 && g_seen_round_fixed_width == 0 &&
+              g_seen_round_adaptive_off == 0,
           "api_->open() receives effective device_reserve (" + std::to_string(g_seen_device_reserve >> 20) +
-              " MiB vs " + std::to_string(want_reserve >> 20) + " MiB), prefill_rows (" +
-              std::to_string(g_seen_prefill_rows) + "), lookup_plans=" + std::to_string(g_seen_lookup_plans) +
+              " MiB vs " + std::to_string(want_reserve >> 20) + " MiB), set=" +
+              std::to_string(g_seen_device_reserve_set) + ", prefill_rows (" + std::to_string(g_seen_prefill_rows) +
+              "), lookup_plans=" + std::to_string(g_seen_lookup_plans) +
               ", fixed_w=" + std::to_string(g_seen_round_fixed_width) +
               ", adapt_off=" + std::to_string(g_seen_round_adaptive_off) + ": " + err);
+  }
+  {  // M6: explicit --vram-reserve 0 on a zero-floor backend forwards device_reserve=0 with device_reserve_set=1.
+    setup(0);
+    g_reserve_floor = 0;
+    g_free_vram += 1ull << 30;
+    EngineOptions eo = opts();
+    eo.vram_reserve = 0;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && g_seen_device_reserve == 0 && g_seen_device_reserve_set == 1,
+          "m6 explicit vram_reserve=0 on zero-floor backend forwards device_reserve=0 with device_reserve_set=1 "
+          "(reserve=" +
+              std::to_string(g_seen_device_reserve) + ", set=" + std::to_string(g_seen_device_reserve_set) + "): " +
+              err);
   }
   {  // M5: --width 1 --no-adaptive --no-lookup forwards fixed_width=1, adaptive_off=1, lookup_plans=-1; --width 0 -> -1.
     setup(0);

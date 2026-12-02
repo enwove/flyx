@@ -1216,7 +1216,8 @@ typedef struct {
   int32_t cpu_quota_milli, cpu_pad;
   /* ABI 75: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
    * --vram-reserve, and backend floor) and planned prefill pass width, so optional open-time allocations (such as
-   * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  0 = unset. */
+   * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  When device_reserve_set
+   * is nonzero, device_reserve is honored even if 0; otherwise 0 falls back to the backend default for direct callers. */
   uint64_t device_reserve;
   int32_t prefill_rows;
   /* ABI 75: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
@@ -1227,10 +1228,12 @@ typedef struct {
    * round_fixed_width: 0 = automatic widths (plain + drafter fixed + adaptive when enabled),
    *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
    *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
-   * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive). */
+   * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive).
+   * device_reserve_set: nonzero when device_reserve was explicitly populated by the caller (allows 0). */
   int32_t round_fixed_width;
   uint8_t round_adaptive_off;
-  uint8_t open_flags_pad[3];
+  uint8_t device_reserve_set;
+  uint8_t open_flags_pad[2];
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
