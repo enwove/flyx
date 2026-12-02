@@ -22,14 +22,18 @@
 #endif
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FLYX_GU_INLINE __forceinline
-#define FLYX_GU_NOINLINE __declspec(noinline)
-#define FLYX_GU_AVX2
-#define FLYX_GU_VNNI
+#define FLYX_GU_AVX2 __declspec(noinline)
+#define FLYX_GU_VNNI __declspec(noinline)
+#define FLYX_GU_AVX2_HELPER
+#define FLYX_GU_VNNI_HELPER
+#define FLYX_GU_XSAVE __declspec(noinline)
 #else
 #define FLYX_GU_INLINE __attribute__((always_inline)) inline
-#define FLYX_GU_NOINLINE
 #define FLYX_GU_AVX2 __attribute__((target("avx2,fma")))
 #define FLYX_GU_VNNI __attribute__((target("avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")))
+#define FLYX_GU_AVX2_HELPER __attribute__((target("avx2,fma")))
+#define FLYX_GU_VNNI_HELPER __attribute__((target("avx2,fma,avx512f,avx512bw,avx512vl,avx512vnni")))
+#define FLYX_GU_XSAVE __attribute__((target("xsave")))
 #endif
 #define FLYX_GU_X86 1
 #endif
@@ -231,18 +235,18 @@ struct alignas(64) WeightBlock {
   __m256 f0, f1;
 };
 
-FLYX_GU_AVX2 inline __m256i bytes8(const uint8_t* p) {
+FLYX_GU_AVX2_HELPER inline __m256i bytes8(const uint8_t* p) {
   return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
 }
-FLYX_GU_AVX2 inline __m256i load8(const uint8_t* p) {
+FLYX_GU_AVX2_HELPER inline __m256i load8(const uint8_t* p) {
   return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
 }
-FLYX_GU_AVX2 inline __m256i field(__m256i v, int shift, unsigned mask) {
+FLYX_GU_AVX2_HELPER inline __m256i field(__m256i v, int shift, unsigned mask) {
   return _mm256_and_si256(_mm256_srli_epi32(v, shift), _mm256_set1_epi32(mask));
 }
 
 // Lo and hi are the two consecutive words belonging to each group in the interleaved formats.
-FLYX_GU_AVX2 inline void deinterleave(const uint8_t* p, __m256i& lo, __m256i& hi) {
+FLYX_GU_AVX2_HELPER inline void deinterleave(const uint8_t* p, __m256i& lo, __m256i& hi) {
   __m256i a = load8(p), b = load8(p + 32);
   __m256i i = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
   a = _mm256_permutevar8x32_epi32(a, i);
@@ -252,7 +256,8 @@ FLYX_GU_AVX2 inline void deinterleave(const uint8_t* p, __m256i& lo, __m256i& hi
 }
 
 template <int Type>
-FLYX_GU_AVX2 void lookup4(uint64_t* out, __m128i index, __m128i second, __m128i sign, const uint64_t* grid) {
+FLYX_GU_AVX2_HELPER inline void lookup4(uint64_t* out, __m128i index, __m128i second, __m128i sign,
+                                        const uint64_t* grid) {
   __m256i w;
   if constexpr (Type == FLYX_DT_GGML_IQ3_XXS) {
     const auto a = _mm_i32gather_epi32(reinterpret_cast<const int*>(iq3xxs_grid), index, 4);
@@ -273,7 +278,8 @@ FLYX_GU_AVX2 void lookup4(uint64_t* out, __m128i index, __m128i second, __m128i 
 }
 
 template <int Type>
-FLYX_GU_VNNI void lookup8(uint64_t* out, __m256i index, __m256i second, __m256i sign, const uint64_t* grid) {
+FLYX_GU_VNNI_HELPER inline void lookup8(uint64_t* out, __m256i index, __m256i second, __m256i sign,
+                                        const uint64_t* grid) {
   __m512i w;
   if constexpr (Type == FLYX_DT_GGML_IQ3_XXS) {
     const auto i = _mm512_or_si512(_mm512_cvtepu32_epi64(index), _mm512_slli_epi64(_mm512_cvtepu32_epi64(second), 32));
@@ -298,7 +304,7 @@ FLYX_GU_VNNI void lookup8(uint64_t* out, __m256i index, __m256i second, __m256i 
 }
 
 template <int Type, bool Vnni>
-FLYX_GU_AVX2 FLYX_GU_INLINE void unpack(const uint8_t* p, float d, WeightBlock& w) {
+FLYX_GU_AVX2_HELPER FLYX_GU_INLINE void unpack(const uint8_t* p, float d, WeightBlock& w) {
   __m256i lo{}, hi{}, extra{}, signs{}, scale;
   const uint64_t* grid = nullptr;
   if constexpr (Type == FLYX_DT_GGML_IQ1_S) {
@@ -366,7 +372,7 @@ FLYX_GU_AVX2 FLYX_GU_INLINE void unpack(const uint8_t* p, float d, WeightBlock& 
 }
 
 template <int Words>
-FLYX_GU_VNNI inline __m256i dot_vnni(const WeightBlock& w, const InputBlock& x, int h) {
+FLYX_GU_VNNI_HELPER inline __m256i dot_vnni(const WeightBlock& w, const InputBlock& x, int h) {
   __m512i s = _mm512_setzero_si512();
   for (int j = 2 * h; j < 2 * h + Words; ++j)
     s = _mm512_dpbusd_epi32(s, _mm512_load_si512(w.words[j]), _mm512_load_si512(x.words[j]));
@@ -375,7 +381,7 @@ FLYX_GU_VNNI inline __m256i dot_vnni(const WeightBlock& w, const InputBlock& x, 
 }
 
 template <int Words>
-FLYX_GU_AVX2 inline __m256i dot_avx2(const WeightBlock& w, const InputBlock& x, int h) {
+FLYX_GU_AVX2_HELPER inline __m256i dot_avx2(const WeightBlock& w, const InputBlock& x, int h) {
   __m256i part[2];
   for (int q = 0; q < 2; ++q) {
     __m256i s = _mm256_setzero_si256();
@@ -401,8 +407,8 @@ struct RowTile {
 using Compute = void (*)(const CpuGateUpJob&, const RowTile&, int, int, int);
 
 template <int Type, bool Vnni>
-FLYX_GU_AVX2 FLYX_GU_INLINE void compute_block(const uint8_t* p, float scale, const InputBlock* inputs,
-                                               const float* const* dx, int b, int rows, Accumulators* acc) {
+FLYX_GU_AVX2_HELPER FLYX_GU_INLINE void compute_block(const uint8_t* p, float scale, const InputBlock* inputs,
+                                                      const float* const* dx, int b, int rows, Accumulators* acc) {
   WeightBlock weights;
   unpack<Type, Vnni>(p, scale, weights);
   for (int r = 0; r < rows; ++r) {
@@ -420,7 +426,7 @@ FLYX_GU_AVX2 FLYX_GU_INLINE void compute_block(const uint8_t* p, float scale, co
   }
 }
 
-FLYX_GU_AVX2 float warp_sum(const __m256* acc) {
+FLYX_GU_AVX2_HELPER inline float warp_sum(const __m256* acc) {
   __m128 partial[4];
   for (int q = 0; q < 4; ++q) {
     auto v = _mm256_hadd_ps(acc[q], acc[q]);
@@ -431,7 +437,8 @@ FLYX_GU_AVX2 float warp_sum(const __m256* acc) {
 }
 
 template <int Type, bool Vnni>
-FLYX_GU_AVX2 FLYX_GU_INLINE void columns(const CpuGateUpJob& job, const RowTile& tile, int first, int last, int stride) {
+FLYX_GU_AVX2_HELPER FLYX_GU_INLINE void columns(const CpuGateUpJob& job, const RowTile& tile, int first, int last,
+                                                int stride) {
   const int blocks = job.K / kBlock;
   const auto& halves = half_floats();
   for (int n = first; n < last; ++n) {
@@ -496,7 +503,7 @@ void rows_simd(const CpuGateUpJob& job, int first, int last, int stride, CpuIsa 
 }
 
 #ifdef _MSC_VER
-uint64_t enabled_xstate() { return _xgetbv(0); }
+FLYX_GU_XSAVE uint64_t enabled_xstate() { return _xgetbv(0); }
 #endif
 bool x86_avx2() {
 #if defined(_MSC_VER)
@@ -733,7 +740,7 @@ void nvfp4_transpose16(const float* x, int groups, float* xt) {
 }
 
 // Lanes 8..15 of a 16-lane vector (an intrinsic GCC inlines only under the caller's own target, not in a lambda).
-FLYX_GU_VNNI inline __m256 upper8(__m512 v) {
+FLYX_GU_VNNI_HELPER inline __m256 upper8(__m512 v) {
   return _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
 }
 
@@ -854,7 +861,7 @@ const std::array<float, 256>& half_e4m3_values() {
   return table;
 }
 
-FLYX_GU_AVX2 FLYX_GU_INLINE float warp_sum_sse(const __m128 acc[8]) {
+FLYX_GU_AVX2_HELPER FLYX_GU_INLINE float warp_sum_sse(const __m128 acc[8]) {
   const __m256 v[4] = {_mm256_insertf128_ps(_mm256_castps128_ps256(acc[0]), acc[1], 1),
                        _mm256_insertf128_ps(_mm256_castps128_ps256(acc[2]), acc[3], 1),
                        _mm256_insertf128_ps(_mm256_castps128_ps256(acc[4]), acc[5], 1),
@@ -1004,7 +1011,7 @@ FLYX_GU_AVX2 void nvfp4_q8_avx2_rows(const CpuGateUpJob& job, int c0, int c1) {
 }
 
 // tree (xor 1, 2, 4, 8, 16) on two 16-lane accumulators in [0,2,4,6, 1,3,5,7, 8,10,12,14, 9,11,13,15] order.
-FLYX_GU_VNNI FLYX_GU_INLINE float tree32_512_evodd(__m512 v0, __m512 v1) {
+FLYX_GU_VNNI_HELPER FLYX_GU_INLINE float tree32_512_evodd(__m512 v0, __m512 v1) {
   const __m512 even = _mm512_shuffle_f32x4(v0, v1, 0x88);
   const __m512 odd = _mm512_shuffle_f32x4(v0, v1, 0xDD);
   const __m512 a = _mm512_add_ps(even, odd);
@@ -1019,7 +1026,7 @@ FLYX_GU_VNNI FLYX_GU_INLINE float tree32_512_evodd(__m512 v0, __m512 v1) {
 // Q8_0 on AVX-512 VNNI: weights shifted by +128 (w ^ 0x80, unsigned 0..255) so vpdpbusd stays exact for every byte
 // (-128 too); 128 * sum(x) per 32-value unit and the reordered input scales are precomputed once per row tile.
 template <int RT>
-FLYX_GU_NOINLINE FLYX_GU_VNNI void q8_0_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
+FLYX_GU_VNNI void q8_0_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
   const int K = job.K, units = K / 32, spans16 = units / 16, rem = units % 16;
   const bool has_tail8 = (rem & 8) != 0, has_tail4 = (rem & 4) != 0;
   const size_t stride_u = size_t(spans16 + ((has_tail8 || has_tail4) ? 1 : 0)) * 16;
@@ -1187,7 +1194,7 @@ void q8_0_avx512_rows(const CpuGateUpJob& job, int c0, int c1) {
 // NVFP4 planes on 8-bit inputs on AVX-512 VNNI: codes mapped through fp4_biased (unsigned 0..24) into 16-unit spans
 // of vpdpbusd, subtracting precomputed 12 * sum(x) per 16-value half; up to eight input rows share one weight decode.
 template <int RT>
-FLYX_GU_NOINLINE FLYX_GU_VNNI void nvfp4_q8_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
+FLYX_GU_VNNI void nvfp4_q8_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
   const int K = job.K, units = K / 32, spans16 = units / 16, rem = units % 16;
   const bool has_tail8 = (rem & 8) != 0, has_tail4 = (rem & 4) != 0;
   const size_t stride_u = size_t(spans16 + ((has_tail8 || has_tail4) ? 1 : 0)) * 16;
