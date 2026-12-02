@@ -891,10 +891,11 @@ struct flyx_plan {
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
   bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
   bool adaptive() const { return checkpoints.size() > 1; }
-  // Temporary wide prefill buffers owned by this plan (allocated when lowering wider than m->prefill_rows while
-  // sessions are live; freed immediately on plan_free without disturbing m->prefill_slab).
+  // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
+  // touching the shared ones: in device pieces where the driver maps them (loan_pieces), else one allocation.
   void* loan_alloc = nullptr;
   size_t loan_bytes = 0;
+  std::unique_ptr<flyx::cuda::DevicePieces> loan_pieces;
   flyx::cuda::RowBufs loan_bufs{};
 };
 

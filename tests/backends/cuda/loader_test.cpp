@@ -180,6 +180,25 @@ void oom_paths() {
   require(lower(&m, &prefill, &plan) == FLYX_ERR_OOM && !plan, "prefill slab OOM through lower");
   refuse_room = false;
 
+  // A temporary plan's own buffers (flyx_program::temporary, a prefill loan's) in device pieces where the driver maps
+  // them, as the shared ones are: on Windows one allocation keeps kPagedFloor free and pieces kPiecesFloor, so one
+  // allocation failed where the room a loan made held the pieces.  Here one allocation is refused, pieces are not.
+  if (vmm_supported()) {
+    flyx_program wide = prefill;
+    wide.max_rows = 256;
+    wide.temporary = 1;
+    flyx_plan* tmp = nullptr;
+    allocation_error = cudaErrorMemoryAllocation;
+    const int rc = lower(&m, &wide, &tmp);
+    allocation_error = cudaSuccess;
+    const size_t held = m.loan_prefill_bytes.load();
+    require(rc == 0 && tmp && tmp->loan_pieces && tmp->loan_bytes == held && held % vmm_granularity() == 0 &&
+                m.prefill_rows <= 32,
+            "a temporary plan's buffers in device pieces, one allocation refused");
+    if (tmp) plan_free(tmp);
+    require(m.loan_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
+  }
+
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
   // counting sequence's single piece (device_alias): each asks device_room first.
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};

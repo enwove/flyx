@@ -555,15 +555,25 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
 
 // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's wider passes), leaving the shared
 // prefill buffers and the sessions' mappings of them untouched.  Freed on plan_free() so the device memory returns
-// before lent expert pages are restored.
+// before lent expert pages are restored.  In device pieces where the driver maps them, as the shared buffers are
+// (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces kPiecesFloor, so one allocation
+// took 512 MiB more than the loan had made room for, and every width a loan tried failed (Inkling-2-Mini NVFP4, a
+// 37K-token prompt, RTX 5070 Ti: 2048, 1536 and 1024 rows after lending 9, 8 and 5 experts a layer).
 int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
   void* base = nullptr;
-  size_t total = 0;
+  size_t total = 0, held = 0;
+  auto pieces = std::make_unique<DevicePieces>();
   try {
     auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
     total = prefill_layout_bytes(m, rows);
-    base = device_malloc(total);
+    base = device_pieces(total, pieces.get());
+    held = pieces->bytes;
+    if (!base) {
+      pieces.reset();
+      base = device_malloc(total);
+      held = total;
+    }
     CK(cudaMemset(base, 0, total));
     size_t off = 0;
     alloc_rows(m, rows, true, &p->loan_bufs, [&](size_t bytes) {
@@ -573,7 +583,10 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
     });
     CK(cudaDeviceSynchronize());
   } catch (const std::exception& e) {
-    if (base) cudaFree(base);
+    if (pieces)
+      pieces.reset();  // (its release unmaps what it mapped)
+    else if (base)
+      cudaFree(base);
     p->loan_alloc = nullptr;
     p->loan_bytes = 0;
     p->loan_bufs = {};
@@ -581,8 +594,9 @@ int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
     return (oom ? fail_oom : fail)(std::string("loan prefill buffers: ") + e.what());
   }
   p->loan_alloc = base;
-  p->loan_bytes = total;
-  m->loan_prefill_bytes.fetch_add(total, std::memory_order_relaxed);
+  p->loan_bytes = held;
+  p->loan_pieces = std::move(pieces);
+  m->loan_prefill_bytes.fetch_add(held, std::memory_order_relaxed);
   return 0;
 }
 
@@ -591,8 +605,13 @@ void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
   if (m) {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
-    cudaFree(p->loan_alloc);
+    if (p->loan_pieces)
+      p->loan_pieces.reset();
+    else
+      cudaFree(p->loan_alloc);
     m->loan_prefill_bytes.fetch_sub(p->loan_bytes, std::memory_order_relaxed);
+  } else if (p->loan_pieces) {
+    p->loan_pieces.reset();
   } else {
     cudaFree(p->loan_alloc);
   }
