@@ -89,6 +89,7 @@ struct HcBlock {
   int phase = 0, hidden = 0, streams = 0, rank = 0;
   Norm norm;
   Lin down, up, inject;
+  Lin down_inject;  // optional stacked [down; inject] for FLYX_HC_MIX (bound in place of separate down and inject)
 };
 
 struct PleBlock {

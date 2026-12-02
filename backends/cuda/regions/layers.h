@@ -37,7 +37,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               const Launch& L, bool fused, bool add16 = false);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko);
+void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
+               const float* in = nullptr);
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
                  const KernelOptions& ko, bool x16 = false);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
@@ -92,8 +93,11 @@ inline int eagle4_tree_cands(int beam, int vocab) { return std::max(beam, std::m
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
+void ple_prefetch_begin(const Pass& ps, const PleBlock& b);
+void ple_prefetch_discard(const Pass& ps);
 void ple_layer(const Pass& ps, const PleBlock& b);
-void hc_layer(const Pass& ps, const HcBlock& hc);
+void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
+void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,

@@ -96,24 +96,37 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
               mib(session - int64_t(size.device)) + ")");
   }
   // Mapped experts: once a round of FLYX_MAX_ROWS rows is lowered (prompt lookup's widest), each session keeps the
-  // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.
+  // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.  Freeing the round
+  // plan drops its round-graph room (which varies by compute capability and is measured after open, not estimated)
+  // while the model retains the lowered round width for gather buffers.
   if (experts >= 0 && lookup) {
     check(est.gather_row_bytes > 0, at + ": the split maps experts: the estimate sizes the gather buffers (" +
                                         std::to_string(est.gather_row_bytes) + " bytes a row)");
     flyx_program round{FLYX_PHASE_ROUND, FLYX_MAX_ROWS - 1, FLYX_MAX_ROWS, int32_t(lookup->size()), lookup->data()};
     flyx_plan* plan = nullptr;
-    flyx_seq_size size{};
+    flyx_seq_size with_graph{}, size{};
     if (api->lower(bm, &round, &plan) != 0) {
       check(false, at + ": lowering a round of " + std::to_string(FLYX_MAX_ROWS) + " rows: " + api->last_error());
-    } else if (api->seq_size(bm, &least, &size) != 0) {
-      check(false, at + ": seq_size beside the round: " + api->last_error());
     } else {
-      const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes) +
-                              int64_t(FLYX_MAX_ROWS) * int64_t(est.gather_row_bytes);
-      check(abs64(session - int64_t(size.device)) <= kSlack,
-            at + ": beside a round of " + std::to_string(FLYX_MAX_ROWS) + " rows, the session estimated " +
-                mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
-                mib(session - int64_t(size.device)) + ")");
+      const bool got_with_graph = api->seq_size(bm, &least, &with_graph) == 0;
+      if (!got_with_graph) check(false, at + ": seq_size beside the round: " + api->last_error());
+      api->plan_free(plan);
+      plan = nullptr;
+      if (api->seq_size(bm, &least, &size) != 0) {
+        check(false, at + ": seq_size after freeing the round: " + api->last_error());
+      } else {
+        const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes) +
+                                int64_t(FLYX_MAX_ROWS) * int64_t(est.gather_row_bytes);
+        check(abs64(session - int64_t(size.device)) <= kSlack,
+              at + ": beside a round of " + std::to_string(FLYX_MAX_ROWS) + " rows, the session estimated " +
+                  mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
+                  mib(session - int64_t(size.device)) + ")");
+        if (got_with_graph) {
+          const int64_t graph_bytes = int64_t(with_graph.device) - int64_t(size.device);
+          check(graph_bytes > 0, at + ": an active round plan adds positive round-graph room (" + mib(graph_bytes) +
+                                     ") excluded from estimate_load");
+        }
+      }
     }
     if (plan) api->plan_free(plan);
   }

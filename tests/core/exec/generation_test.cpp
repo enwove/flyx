@@ -836,6 +836,238 @@ void test_unaligned_prompt_end_replay(const char* model, const flyx_backend_api*
             std::to_string(aligned_ck) + " (reused=" + std::to_string(r4.usage.reused_tokens) + ", " + r4.reuse + ")");
 }
 
+int g_count_launches = 0;
+bool g_first_launch_masked = false;
+
+int hook_count_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (g_count_launches == 0) g_first_launch_masked = (g && g->mask != nullptr);
+  ++g_count_launches;
+  return g_cpu->launch(p, s, g);
+}
+
+void test_trailing_round_not_launched(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_count_launches = 0;
+  g_first_launch_masked = false;
+  auto delegated = *cpu;
+  delegated.launch = hook_count_launch;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.speculative = false;
+  eo.lookup = false;
+  eo.adaptive = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for trailing-round test: " + err);
+    return;
+  }
+  Session s(&engine);
+  if (!s.init(&err)) {
+    check(false, "session init for trailing-round test: " + err);
+    return;
+  }
+  const int max_new = 6;
+  GenerateRequest rq;
+  rq.prompt = engine.tokenizer().encode("The quick brown fox");
+  rq.max_new_tokens = max_new;
+  rq.ignore_eos = true;
+  std::vector<int32_t> toks;
+  GenerateResult res;
+  g_count_launches = 0;
+  const int rc = generate(s, rq,
+                          [&](std::string_view, const int32_t* t, int nt) {
+                            toks.insert(toks.end(), t, t + nt);
+                            return true;
+                          },
+                          &res, &err);
+  check(rc == 0, "trailing-round generate succeeded: " + err);
+  check(static_cast<int>(toks.size()) == max_new,
+        "trailing-round emitted exact max_new=" + std::to_string(max_new) + " (got " + std::to_string(toks.size()) +
+            ")");
+  check(g_count_launches == max_new - 1,
+        "trailing-round skips wasted final launch (expected " + std::to_string(max_new - 1) + ", got " +
+            std::to_string(g_count_launches) + ")");
+}
+
+void test_opening_single_token_grammar_mask(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  auto delegated = *cpu;
+  delegated.launch = hook_count_launch;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 128;
+  eo.speculative = true;
+  eo.drafter = "mtp";
+  eo.width = 3;
+  eo.lookup = false;
+  eo.adaptive = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    check(false, "load engine for opening grammar mask test: " + err);
+    return;
+  }
+
+  // Find a prompt and a const_string grammar where token 0 matches greedy[0] and the grammar allows
+  // strictly one token after token 0, which differs from greedy[1].
+  const int vocab = engine.model().desc().vocab;
+  const size_t mask_words = size_t((vocab + 31) / 32);
+  auto count_allowed = [&](GrammarMatcher& m, int32_t* only_id) {
+    std::vector<uint32_t> bits(mask_words, 0);
+    m.allowed(bits.data());
+    int count = 0;
+    int32_t last = -1;
+    for (int32_t id = 0; id < vocab; ++id) {
+      if (bits[size_t(id / 32)] & (1u << (id & 31))) {
+        ++count;
+        last = id;
+      }
+    }
+    if (only_id) *only_id = last;
+    return count;
+  };
+
+  std::vector<int32_t> prompt, greedy;
+  std::string single_tag;
+  int32_t forced_t1 = -1;
+  {
+    EngineOptions eo_plain = eo;
+    eo_plain.speculative = false;
+    Engine plain;
+    if (!plain.load(model, eo_plain, &err)) {
+      check(false, "load plain engine for opening grammar mask test: " + err);
+      return;
+    }
+    for (int attempt = 0; attempt < 32 && single_tag.empty(); ++attempt) {
+      prompt = engine.tokenizer().encode("hello " + std::to_string(attempt) + " world");
+      greedy.clear();
+      Session sp(&plain);
+      if (!sp.init(&err)) {
+        check(false, "plain session init: " + err);
+        return;
+      }
+      GenerateRequest rq;
+      rq.prompt = prompt;
+      rq.max_new_tokens = 4;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      generate(sp, rq,
+               [&](std::string_view, const int32_t* t, int nt) {
+                 greedy.insert(greedy.end(), t, t + nt);
+                 return true;
+               },
+               &res, &err);
+      if (greedy.size() < 2) continue;
+      const std::string t0_str = engine.tokenizer().decode({greedy[0]});
+      if (t0_str.empty()) continue;
+      for (const char* suffix : {"XYZ_UNIQUE_918273", "QWERTY_SENTINEL_42", "ALPHA_BETA_GAMMA_99"}) {
+        try {
+          const std::string cand = nlohmann::json{
+              {"type", "structural_tag"},
+              {"format", {{"type", "const_string"}, {"value", t0_str + suffix}}},
+          }.dump();
+          std::string gerr;
+          auto m = engine.grammar().matcher(cand, &gerr);
+          int32_t only = -1;
+          if (m && m->accept(greedy[0]) && count_allowed(*m, &only) == 1 && only >= 0 && only != greedy[1]) {
+            single_tag = cand;
+            forced_t1 = only;
+            break;
+          }
+        } catch (const std::exception&) {
+        }
+      }
+    }
+  }
+  if (single_tag.empty()) {
+    check(false, "could not construct single-allowed opening grammar");
+    return;
+  }
+
+  // Case 1: Single-token opening grammar masks round 0 proactively (grammar_fixes == 0).
+  {
+    auto matcher = engine.grammar().matcher(single_tag, &err);
+    if (!matcher) {
+      check(false, "compile single-allowed grammar: " + err);
+      return;
+    }
+    Session s(&engine);
+    if (!s.init(&err)) {
+      check(false, "session init: " + err);
+      return;
+    }
+    std::vector<int32_t> oracle = prompt;
+    oracle.insert(oracle.end(), greedy.begin(), greedy.end());
+    engine.api()->set_oracle(s.seq(), oracle.data(), static_cast<int32_t>(oracle.size()));
+
+    g_count_launches = 0;
+    g_first_launch_masked = false;
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = 2;
+    rq.ignore_eos = true;
+    rq.grammar = matcher.get();
+    std::vector<int32_t> toks;
+    GenerateResult res;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            &res, &err);
+    check(rc == 0, "opening single-token grammar generate succeeded: " + err);
+    check(g_first_launch_masked, "opening round was masked proactively for single-allowed grammar");
+    check(res.grammar_fixes == 0,
+          "opening single-token grammar avoided opening rejection (grammar_fixes=" +
+              std::to_string(res.grammar_fixes) + ")");
+    check(toks.size() == 2 && toks[0] == greedy[0] && toks[1] == forced_t1,
+          "opening single-token grammar emitted exact forced tokens");
+  }
+
+  // Case 2: Multi-token opening grammar leaves round 0 unmasked (normal speculative path).
+  {
+    const std::string multi_tag = nlohmann::json{
+        {"type", "structural_tag"},
+        {"format", {{"type", "regex"}, {"pattern", "[a-zA-Z0-9 ]+"}}},
+    }.dump();
+    auto matcher = engine.grammar().matcher(multi_tag, &err);
+    if (!matcher) {
+      check(false, "compile multi-allowed grammar: " + err);
+      return;
+    }
+    Session s(&engine);
+    if (!s.init(&err)) {
+      check(false, "session init for multi-allowed grammar: " + err);
+      return;
+    }
+    g_count_launches = 0;
+    g_first_launch_masked = false;
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = 3;
+    rq.ignore_eos = true;
+    rq.grammar = matcher.get();
+    std::vector<int32_t> toks;
+    GenerateResult res;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              toks.insert(toks.end(), t, t + nt);
+                              return true;
+                            },
+                            &res, &err);
+    check(rc == 0, "multi-token opening grammar generate succeeded: " + err);
+    check(!g_first_launch_masked, "multi-token opening grammar keeps round 0 unmasked");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -865,5 +1097,7 @@ int main(int argc, char** argv) {
   test_unaligned_prompt_end_replay(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_first_long_pass();
+  test_trailing_round_not_launched(argv[1], cpu);
+  test_opening_single_token_grammar_mask(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

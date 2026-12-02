@@ -287,4 +287,38 @@ inline std::string backend_opt_set(std::string_view opts, std::string_view key, 
   return out;
 }
 
+// True when a strata-profile-controlled disk cache may read and write under `dir`: disabled when `dir` is empty or
+// when the last `strata_profile=...` token in `backend_opts` is `off` or `nocache` (case-insensitive, comma/space
+// separated).
+inline bool strata_cache_enabled(std::string_view dir, std::string_view backend_opts) {
+  if (dir.empty()) return false;
+  auto eq_ascii_ci = [](std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      unsigned char ca = static_cast<unsigned char>(a[i]);
+      unsigned char cb = static_cast<unsigned char>(b[i]);
+      if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+      if (ca != cb) return false;
+    }
+    return true;
+  };
+  auto is_sep = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  bool enabled = true;
+  size_t i = 0;
+  while (i < backend_opts.size()) {
+    while (i < backend_opts.size() && is_sep(backend_opts[i])) ++i;
+    size_t j = i;
+    while (j < backend_opts.size() && !is_sep(backend_opts[j])) ++j;
+    const std::string_view tok = backend_opts.substr(i, j - i);
+    const size_t eq = tok.find('=');
+    if (eq != std::string_view::npos && eq_ascii_ci(tok.substr(0, eq), "strata_profile")) {
+      const std::string_view val = tok.substr(eq + 1);
+      enabled = !eq_ascii_ci(val, "off") && !eq_ascii_ci(val, "nocache");
+    }
+    i = j;
+  }
+  return enabled;
+}
+
 }  // namespace flyx::interfaces

@@ -19,6 +19,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/pass_width.h"
 #include "core/plan/plans.h"
 #include "core/plan/prefill_loan.h"
 #include "core/plan/request_plan.h"
@@ -122,7 +123,7 @@ struct EngineOptions {
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
   // kept on the GPU at most (-1: as many as fit).  kv_ram: bytes of host memory for the rest (-1: what the machine
-  // can spare, its available memory less plan::host_keep(): a sixteenth of all of it, at least 2 GiB; 0: none, and
+  // and its cgroup can pin less plan::host_keep(); 0: none, and
   // a context that does not fit the GPU shrinks as before).  kv_method: how attention reads the caches ("exact":
   // every position, every step; "strata[:BITS]": a low-bit copy, "auto[:BITS]": exact, then the copy).
   int kv_gpu = -1;
@@ -134,8 +135,8 @@ struct EngineOptions {
   // Host memory the process takes besides, which kv_ram's auto leaves aside.  (The server's store of parked
   // conversations, is not: it takes what the sessions' K/V leave, Scheduler.)
   uint64_t host_reserved = 0;
-  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / plan::host_keep defaults; 0: let flyx use
-  // all free VRAM / available RAM on a dedicated machine or headless VM).
+  // Opt-in memory reserves in bytes (-1: automatic plan::device_reserve / measured plan::host_keep defaults; 0: let
+  // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
@@ -381,8 +382,22 @@ class Engine {
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
+  void release_host_usage(uint64_t host_bytes, uint64_t mapped_bytes) {
+    host_mapped_.fetch_sub(mapped_bytes);
+    host_unmapped_.fetch_sub(host_bytes > mapped_bytes ? host_bytes - mapped_bytes : 0);
+  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  uint64_t host_pageable_room() const { return host_pageable_budget_; }
+  uint64_t host_unmapped_in_use() const { return host_unmapped_.load(); }
+  plan::HostKeepProfile host_keep_profile() const {
+    std::lock_guard<std::mutex> lock(host_keep_mu_);
+    return host_keep_profile_;
+  }
+  const std::string& host_keep_key() const { return host_keep_key_; }
+  std::optional<os::HostMemory> begin_host_keep_measure(const plan::SessionPlan& plan);
+  void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
+  void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
 
   // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
@@ -461,6 +476,9 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
+  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
+  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
+  void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
  private:
   // The per-request plans' state (request_plans.cpp).
@@ -481,7 +499,7 @@ class Engine {
     // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
     // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
     // the load's and lowered in full, lost every undone grow for good).
-    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0;
+    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0, host_pageable_at_load = 0;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
     uint64_t estimate_free = 0, estimate_total = 0;
@@ -587,7 +605,10 @@ class Engine {
     int experts = 0;
     double streamed_bytes = 0;
     int rows = 0;
+    uint64_t prefill_row_bytes = 0;
+    uint64_t session_row_bytes = 0;
     plan::LinkModel link;
+    plan::PassCompute compute;
   };
   bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
                      const PassPrice* restore = nullptr);
@@ -636,6 +657,20 @@ class Engine {
   void measure_link_rate();
   double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
   bool link_rate_probed_ = false;
+  uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
+  uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
+  // Cached pass-compute curve metadata for runtime staleness detection (self-heals noisy/stale records).
+  std::mutex pass_compute_mu_;
+  bool pass_compute_from_cache_ = false;
+  std::string pass_compute_cache_dir_;
+  std::string pass_compute_cache_key_;
+  plan::PassCompute pass_compute_cached_;
+  plan::JointShape pass_compute_shape_;
+  int pass_compute_experts_ = 0;
+  double pass_compute_streamed_bytes_ = 0;
+  double pass_compute_rate_ = 0;
+  int pass_compute_stale_streak_ = 0;
+  int pass_compute_stale_dir_ = 0;
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
@@ -650,8 +685,21 @@ class Engine {
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   ResourceLedger host_ledger_;
+  uint64_t host_pageable_budget_ = 0;
   std::mutex session_mu_;
   std::atomic<uint64_t> host_mapped_{0};
+  std::atomic<uint64_t> host_unmapped_{0};
+  mutable std::mutex host_keep_mu_;
+  plan::HostKeepProfile host_keep_profile_;
+  std::string host_keep_dir_, host_keep_key_;
+  bool host_keep_cache_on_ = false;
+  bool host_keep_cold_ = false;
+  bool host_keep_session_pending_ = false;
+  os::HostMemory host_keep_before_alloc_;
+  uint64_t host_keep_alloc_extra_ = 0, host_keep_alloc_ppm_ = 0;
+  uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
+  uint64_t host_keep_max_extra_ = 0;
+  std::atomic<bool> host_keep_measured_{false};
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

@@ -2012,6 +2012,71 @@ class StderrCapture {
   int saved_ = -1;
 };
 
+// learned-*.txt follows strata_profile=auto|off|nocache: auto creates missing parent folders and persists/loads
+// learned stats (even on a 1-token reply); off and nocache neither write to an empty folder nor read/overwrite an
+// existing learned-*.txt.
+void test_learned_cache_modes(const std::filesystem::path& dir, const std::vector<int32_t>& prompt) {
+  const auto path = dir / "tiny_inkling2_mapped.gguf";
+  const auto folder = dir / "learned_cache_modes" / "nested";
+  std::error_code ec;
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+  auto find_learned = [&](const std::filesystem::path& p) -> std::filesystem::path {
+    if (!std::filesystem::exists(p, ec)) return {};
+    for (const auto& f : std::filesystem::directory_iterator(p, ec)) {
+      const std::string name = f.path().filename().string();
+      if (name.rfind("learned-", 0) == 0 && name.size() > 4 && name.substr(name.size() - 4) == ".txt") return f.path();
+    }
+    return {};
+  };
+  auto read_text = [](const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  const std::string base = "head_cert=0,blocks=packed,gpu_experts=4,expert_profile=" + folder.generic_string();
+  // 1. off and nocache on a non-existent folder: neither writes learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode});
+    (void)fresh_gen(*e, prompt, 4);
+    check(find_learned(folder).empty(), "learned-*.txt not written under " + mode + " into missing folder");
+  }
+  // 2. auto on a missing nested folder: writes learned-*.txt even on a 1-token reply.
+  {
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto"});
+    (void)fresh_gen(*e, prompt, 1);
+  }
+  const auto learned_file = find_learned(folder);
+  check(!learned_file.empty(), "learned-*.txt created under strata_profile=auto in missing nested folder (1-token reply)");
+  const std::string seeded = learned_file.empty() ? std::string() : read_text(learned_file);
+  check(seeded.rfind("flyx-expert-learned 1\n", 0) == 0, "learned-*.txt starts with flyx-expert-learned 1 header");
+  // 3. Seeded folder under auto: verbose load reports earlier requests.
+  {
+    StderrCapture capture(dir / "learned_auto.log");
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + ",strata_profile=auto", .verbose = 1});
+    (void)fresh_gen(*e, prompt, 4);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") != std::string::npos,
+            "learned-*.txt loaded under strata_profile=auto");
+    }
+  }
+  const std::string after_auto = learned_file.empty() ? std::string() : read_text(learned_file);
+  // 4. Seeded folder under off and nocache: neither logs earlier requests nor modifies learned-*.txt.
+  for (const std::string mode : {"strata_profile=off", "strata_profile=nocache"}) {
+    StderrCapture capture(dir / ("learned_" + mode + ".log"));
+    auto e = load_engine(path.string(), "cuda", {.backend_opts = base + "," + mode, .verbose = 1});
+    (void)fresh_gen(*e, prompt, 8);
+    e.reset();
+    const std::string report = capture.finish();
+    if (report.find("expert cache hit rate") != std::string::npos) {
+      check(report.find("this machine's earlier requests:") == std::string::npos,
+            "learned-*.txt not read under " + mode);
+    }
+    check(read_text(learned_file) == after_auto, "learned-*.txt not overwritten under " + mode);
+  }
+  std::filesystem::remove_all(dir / "learned_cache_modes", ec);
+}
+
 // A server keeps a session for each conversation it has served and runs one request at a time.  With one request
 // active among resident sessions, its prompt's end places the experts, as with one session (ranked there, moved at its
 // first round): session a decodes a short reply and stays open, and session b's request then redistributes in the
@@ -3445,6 +3510,7 @@ int main(int argc, char** argv) {
       test_cpu_experts_calibration_placement(bf16_gguf);
       test_cpu_experts_short_pass(mixed_gguf, "mixed weights");
       test_mapped_experts(dir, spec, prompt);
+      test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
       test_sole_request_placement(dir, spec, prompt);
       test_prompt_end_swaps(dir, spec, prompt);

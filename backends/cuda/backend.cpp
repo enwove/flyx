@@ -30,7 +30,14 @@ namespace flyx::cuda {
 thread_local std::string g_error;
 
 void ck(cudaError_t e, const char* what) {
-  if (e != cudaSuccess) throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
+  if (e == cudaSuccess) return;
+  if (e == cudaErrorMemoryAllocation) {
+    (void)cudaGetLastError();  // not sticky: clear it
+    const std::string msg = std::string(what) + ": " + cudaGetErrorString(e);
+    if (what && std::strstr(what, "cudaHostAlloc")) throw OutOfHostMemory(msg);
+    throw OutOfDeviceMemory(msg);
+  }
+  throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
 // An ask in MiB, or in KiB below one (a W12 head's last parts are a few KB), a decimal below 10: not "0 MiB".
@@ -46,7 +53,33 @@ static std::string asked(size_t bytes) {
 // Only the loader test executable supplies these. The production module always calls the driver.
 void test_device_room(size_t bytes);
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
+cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
+cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
 #endif
+
+cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_stream_create(out, flags, 0, false);
+#else
+  return cudaStreamCreateWithFlags(out, flags);
+#endif
+}
+
+cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_stream_create(out, flags, priority, true);
+#else
+  return cudaStreamCreateWithPriority(out, flags, priority);
+#endif
+}
+
+cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags) {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_event_create(out, flags);
+#else
+  return cudaEventCreateWithFlags(out, flags);
+#endif
+}
 
 void device_room(size_t bytes, size_t floor) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
@@ -132,18 +165,20 @@ int fail_device_lost() {
 }
 
 int fail_exception(const std::exception& e, const std::string& what) {
-  if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   if (device_lost()) return fail_device_lost();
   std::string device;
-  if (!context_failed(&device)) return fail(what + e.what());
-  {
-    std::lock_guard<std::mutex> lock(g_device_lost_mu);
-    if (g_device_lost_why.empty())
-      g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                          "); every later call on the GPU fails the same way: restart flyx";
+  if (context_failed(&device)) {
+    {
+      std::lock_guard<std::mutex> lock(g_device_lost_mu);
+      if (g_device_lost_why.empty())
+        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                            "); every later call on the GPU fails the same way: restart flyx";
+    }
+    g_device_lost.store(true, std::memory_order_release);
+    return fail_device_lost();
   }
-  g_device_lost.store(true, std::memory_order_release);
-  return fail_device_lost();
+  if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
+  return fail(what + e.what());
 }
 
 void device_lost_for_test(int answer) {
@@ -478,6 +513,16 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       bool_choice_opt("draft_kv", &BackendOptions::draft_kv16, "16", "fp8"),
       bool_choice_opt("blocks", &BackendOptions::packed_blocks, "packed", "bf16"),
+      {"hc_quant",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "0", "1"}, err)) return false;
+         o->hc_quant = val == "auto" ? -1 : (val == "1" ? 1 : 0);
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.hc_quant == def.hc_quant) return "";
+         return std::string("hc_quant=") + (o.hc_quant < 0 ? "auto" : (o.hc_quant ? "1" : "0"));
+       }},
       {"embed",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "host", "gpu"}, err)) return false;
@@ -1016,21 +1061,25 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds()) alloc_batch(m.get());  // rounds of several sequences
-    CK(cudaEventCreateWithFlags(&m->prefill_ev, cudaEventDisableTiming));
+    CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[4] = load_clock();
     make_head_fp8(m.get());
     make_head_w12(m.get());
     CK(cudaDeviceSynchronize());
     t[5] = load_clock();
-  } catch (const OutOfDeviceMemory&) {
+  } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,
-    // else the weights so far: the rest is other programs'.
+    // else the weights so far: the rest is other programs'.  Sample before releasing partial allocations.
     size_t free = 0, total = 0;
     const bool mem_ok = gpu_memory(&free, &total) && total > 0;
     const size_t process = gpu_process_memory();
-    const bool runtime_known = process > 0 && process >= m->bytes;
-    const size_t own = runtime_known ? process : m->bytes;
+    const size_t held = m->bytes;
+    m.reset();
+    if (device_lost()) return fail_device_lost();
+    if (std::string device; context_failed(&device)) return fail_exception(e, "uploading weights: ");
+    const bool runtime_known = process > 0 && process >= held;
+    const size_t own = runtime_known ? process : held;
     const size_t others = mem_ok && total > free && total - free > own ? total - free - own : 0;
     const bool has_others =
         others >= (runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
@@ -1055,6 +1104,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                        : "Use a smaller quantization.");
     return fail_oom(std::string(head) + " " + advice);
   } catch (const std::exception& e) {
+    m.reset();
     return fail_exception(e, "uploading weights: ");
   }
   if (m->verbose) {
@@ -1179,9 +1229,9 @@ int measure_link_rate(double* bytes_per_ms) {
 
   std::memset(host, 0x5a, bytes);
   try {
-    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    CK(cudaEventCreate(&t0));
-    CK(cudaEventCreate(&t1));
+    CK(create_stream_flags(&stream, cudaStreamNonBlocking));
+    CK(create_event_flags(&t0, cudaEventDefault));
+    CK(create_event_flags(&t1, cudaEventDefault));
     // Warmup copy to settle DMA queues and page tables before timing.
     CK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, stream));
     CK(cudaStreamSynchronize(stream));

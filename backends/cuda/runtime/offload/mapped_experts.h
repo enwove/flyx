@@ -107,7 +107,7 @@ public:
   // kind of request was fitted to (PromptMixture), and price the moves the decode after it repays, `decode_limit`
   // tokens at most (negative: the request named none, its limit the context's end).  The moves wait for its first
   // round (start_rounds).
-  void finish_prompt(cudaStream_t stream, int decode_limit);
+  void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
   void start_rounds(cudaStream_t stream);
@@ -217,11 +217,11 @@ private:
   // The decode rows a placement made now is expected to serve: the recent replies' (the session's on `stream`, else
   // this machine's, kept between loads), at most the request's own limit (`decode_limit` tokens of planned_rows() rows;
   // negative: none named).  Before any reply: that limit, or where it names none the prompt's rows.
-  double expected_rows(int decode_limit, cudaStream_t stream) const;
+  double expected_rows(int decode_limit, cudaStream_t stream, int context_room = -1) const;
   // learned_, kept between loads beside the decode profile (read by load_profile; written after a request's end that
   // learned, outside the locks, one write at a time under save_mu_).
   std::filesystem::path learned_file() const;
-  void save_learned();
+  void save_learned() noexcept;
   // A kernel's time to copy host page bytes (a gathered round's, and a move's), measured once: host pages copied in
   // turn.
   void measure_copies();
@@ -241,7 +241,8 @@ private:
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
   std::atomic<bool> prefill_barrier_{false};
-  bool profiles_enabled_ = false, has_prior_ = false, warm_start_ = false, user_started_ = false;
+  bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
+       user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it

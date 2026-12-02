@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -58,14 +59,19 @@ void ck(cudaError_t e, const char* what);
 // for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
 void* device_malloc(size_t bytes);
+// Stream and event creation wrappers: call the CUDA runtime directly in production, or the loader test's fault
+// injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
+cudaError_t create_stream_priority(cudaStream_t* out, unsigned flags, int priority);
+cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
-// A call that threw: FLYX_ERR_OOM for device memory, FLYX_ERR_DEVICE where the device's context failed (told by the
-// device, not the message: past the error it still fails to synchronize twice over, the second time with any error
-// the context does not keep cleared first), else -1; `what` before the exception's message.  The probe runs only
-// here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context is latched
-// for the process (device_lost), its first error kept for every later message.
+// A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
+// the error it still fails to synchronize twice over, the second time with any error the context does not keep
+// cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
+// runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
+// is latched for the process (device_lost), its first error kept for every later message.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.
@@ -81,9 +87,9 @@ int no_sequence(const char* call);
 
 // A side stream and its events (Launch::side), made beside the stream it forks from and gone with it.
 inline void create_side(SideStream* s) {
-  CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
-  CK(cudaEventCreateWithFlags(&s->fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&s->join, cudaEventDisableTiming));
+  CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
+  CK(create_event_flags(&s->fork, cudaEventDisableTiming));
+  CK(create_event_flags(&s->join, cudaEventDisableTiming));
 }
 inline void destroy_side(SideStream& s) {
   if (s.fork) cudaEventDestroy(s.fork);
@@ -204,6 +210,7 @@ struct BackendOptions {
   int expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
+  int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
   int vision = FLYX_VISION_DEV_DISK;         // vision=disk (0: temp file, 0 VRAM/RAM), host (1), gpu (2), auto (3)
   int vision_quant = FLYX_VISION_QUANT_Q8;   // vision_quant=q8 (0), exact (1), nvfp4 (2)
@@ -269,6 +276,7 @@ uint64_t host_pinned_budget();
 uint64_t pinned_left(uint64_t budget, uint64_t usage);
 // CUDA VMM allocation granularity (typically 2 MiB; fallback 2 MiB if VMM is unavailable).
 size_t vmm_granularity();
+size_t vmm_piece_bytes();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
 // the allocation's size (device_stats.cpp: 70 MiB for pieces of 2 MiB, 130 for 8 MiB, 250 for 32 MiB, up to 630 MiB for
 // 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size; kPiecesFloor for
@@ -927,19 +935,28 @@ constexpr int kPrefillSplits = 8;
 }  // namespace flyx::cuda
 
 struct flyx_seq {
-  struct PleCall {
-    flyx::backends::PackedRows* store;
-    const int* ids;
-    uint8_t* packed;
-    size_t count;
-    std::atomic<bool>* failed;
+  static constexpr int kPleBufs = 2;
+  struct PleOp {
+    flyx::backends::PackedRows* store = nullptr;
+    const int* ids = nullptr;
+    uint8_t* packed = nullptr;
+    size_t count = 0;
+    flyx::backends::PackedRows::AsyncBatch* pending = nullptr;
+    std::atomic<bool>* failed = nullptr;
   };
-  struct PleStage {
+  struct PleBuf {
     int* ids = nullptr;
     uint8_t *host = nullptr, *device = nullptr;
-    PleCall calls[flyx::cuda::kPleStage + 1]{};
+    flyx::backends::PackedRows::AsyncBatch pending;
+    cudaEvent_t ready_ev = nullptr;  // recorded on ple_side.st after H2D completes
+    cudaEvent_t free_ev = nullptr;   // recorded on st after ple_decode finishes reading device
+    PleOp ops[flyx::cuda::kPleStage + 1]{};
+  };
+  struct PleStage {
+    PleBuf bufs[kPleBufs]{};
   };
   std::vector<PleStage> ple_stages;
+  flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
@@ -1182,9 +1199,11 @@ struct flyx_seq {
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
+    if (ple_side.st) cudaStreamSynchronize(ple_side.st);
     release_prefill_pool();
     if (profile) print_profile();
-    for (auto e : prof_ev) cudaEventDestroy(e);
+    for (auto e : prof_ev)
+      if (e) cudaEventDestroy(e);
     for (auto& g : graph)
       if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
     graph.clear();  // release split executions before freeing the buffers they reference
@@ -1192,12 +1211,23 @@ struct flyx_seq {
       if (e) cudaEventDestroy(e);
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
+    for (auto& ps : ple_stages) {
+      for (auto& b : ps.bufs) {
+        b.pending = {};
+        if (b.ready_ev) cudaEventDestroy(b.ready_ev);
+        if (b.free_ev) cudaEventDestroy(b.free_ev);
+      }
+    }
+    ple_stages.clear();
+    flyx::cuda::destroy_side(ple_side);
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     release_mapped();
-    for (auto e : stage_ready) cudaEventDestroy(e);
-    for (auto e : stage_free) cudaEventDestroy(e);
+    for (auto e : stage_ready)
+      if (e) cudaEventDestroy(e);
+    for (auto e : stage_free)
+      if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(stage_side);
     if (dv.body) cudaStreamDestroy(dv.body);
     flyx::cuda::destroy_side(side);
@@ -1478,9 +1508,8 @@ struct flyx_seq {
       dev_arena_off += aligned;
       return reinterpret_cast<T*>(p);  // zeroed once with the arena on st
     }
-    void* p = nullptr;
     allocs.reserve(allocs.size() + 1);
-    CK(cudaMalloc(&p, bytes));
+    void* p = flyx::cuda::device_malloc(bytes);
     allocs.push_back(p);
     CK(cudaMemsetAsync(p, 0, bytes, st));  // through the session's stream (runner.cpp: set_params)
     return static_cast<T*>(p);
@@ -1523,9 +1552,21 @@ struct PendingPostConv {
 // safe during CUDA graph capture).
 struct ResState {
   int res_n = 0, prelude_n = 0, loop_n = 0;
-  float* x_cur = nullptr;       // active residual buffer (rv.b.x or rv.b.post_out)
-  PendingPostConv pending{};    // deferred post_conv to fuse into next sublayer
-  bool expert_work = false;     // this pass forked onto expert_side and must rejoin before leaving capture
+  float* x_cur = nullptr;            // active residual buffer (rv.b.x or rv.b.post_out)
+  PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
+  bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
+  const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
+  bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
+  int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
+  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
+  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
+  bool pending_hc_scatter = false;
+  int pending_hc_streams = 0, pending_hc_hidden = 0;
+  float* pending_hc_wide_copy = nullptr;
+  bool x_staged = false;        // L.scratch holds rv.b.x staged for the immediate next body block
+  bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
+  bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
+  bool x_staged_moe_mins = false;
 };
 
 struct Pass {
@@ -1551,6 +1592,8 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
+  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
+  bool next_fused = false;                  // whether that next node uses a fused override
   SplitRound* split = nullptr;  // records host boundaries during split capture
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
@@ -1580,6 +1623,7 @@ void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);
 uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
 uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: what trim() gives back first
+uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional draft-head copies (h.draft, h.coarse, markov_coarse)
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);

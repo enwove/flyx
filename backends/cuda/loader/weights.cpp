@@ -66,6 +66,13 @@ void release_w12(flyx_bmodel* m, W12* w, size_t N, size_t K, size_t E) {
   *w = W12{};
 }
 
+// What release_sign_head() gives back.
+size_t sign_head_held_bytes(const SignHead& sh, int N, int K) {
+  const size_t tiled = size_t(N + 255) / 256 * 256;
+  return (sh.bits ? tiled * size_t(K) / 32 * sizeof(uint32_t) : 0) +
+         (sh.scales ? tiled * size_t(K) / 64 * sizeof(bf16) : 0);
+}
+
 // Gives back a 1-bit SignHead copy (bits and scales; null fields were not allocated).
 void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
   const size_t tiled = size_t(N + 255) / 256 * 256;
@@ -255,6 +262,25 @@ uint64_t head_speed_bytes(const flyx_bmodel* m) {
   return n;
 }
 
+// trim()'s steps 3 and 4: optional draft-head copies (NVFP4 h.draft, 1-bit h.coarse, and DSpark's 1-bit markov_coarse).
+// Kept separate from head_speed_bytes() (flyx_memory_info::speed, ABI 54) so speed_in_the_way() never trims draft heads.
+uint64_t draft_speed_bytes(const flyx_bmodel* m) {
+  uint64_t n = 0;
+  for (const Block& b : m->blocks)
+    if (const auto* h = std::get_if<HeadBlock>(&b)) {
+      if (h->draft.q) {
+        const size_t VH = size_t(h->vocab) * size_t(h->hidden);
+        n += VH / 2 + VH / 16 + size_t(h->vocab) * sizeof(float);
+      }
+      n += sign_head_held_bytes(h->coarse, h->vocab, h->hidden);
+    }
+  if (m->dspark_block >= 0) {
+    const auto& d = block<DSparkBlock>(m, m->dspark_block);
+    n += sign_head_held_bytes(d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
+  }
+  return n;
+}
+
 namespace {
 
 // Unified 1-bit SignHead builder for either a bf16 matrix (w) or a packed GGML BlockMat (wb).
@@ -431,6 +457,7 @@ void WeightLoader::finish() {
     CK(cudaStreamSynchronize(staging_->st));
     staging_.reset();
   }
+  CK(cudaStreamSynchronize(nullptr));  // small (< 1 MiB) H2D uploads run on the default stream
   packed_scratch_.reset();
 }
 
@@ -1613,9 +1640,9 @@ void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn) {
 LoadStaging::LoadStaging() {
   for (Slot& slot : slots) {
     CK(cudaHostAlloc(&slot.buf, kBytes, cudaHostAllocDefault));
-    CK(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
+    CK(create_event_flags(&slot.done, cudaEventDisableTiming));
   }
-  CK(cudaStreamCreate(&st));  // a blocking stream: work on the legacy stream after waits for its copies
+  CK(create_stream_flags(&st, cudaStreamDefault));  // a blocking stream: work on the legacy stream after waits for its copies
 }
 
 LoadStaging::~LoadStaging() {

@@ -31,11 +31,12 @@ extern "C" {
 #endif
 
 /* ABI 65: optional flyx_backend_api::link_rate (pinned host-to-device staging transfer rate in bytes/ms).
- * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned)
- *         and flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited).
- * Placeholder ABI 67 on pmzzs/prefill-loans: request_boundary begin=2 prefill quiescence barrier (takes the next
- * unused ABI number on rebase onto main). */
-#define FLYX_BACKEND_ABI_VERSION 67u
+ * ABI 66: optional flyx_moe_block::expert_prior (const uint16_t*, [n_experts] routing counts, model-owned),
+ *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
+ *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
+ * Placeholder ABI 68 on pmzzs/prefill-loans-r2 (67 is queued ahead): request_boundary begin=2 prefill
+ * quiescence barrier (takes the next unused ABI number on merge). */
+#define FLYX_BACKEND_ABI_VERSION 68u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1157,6 +1158,13 @@ typedef struct {
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
    * memory, where without them that context's K/V fits on the device.  0: none. */
   uint64_t speed;
+  /* Of `weights`, all optional copies trim() can release (ABI 66): `speed` (steps 1-2: target head copies) plus
+   * draft-head copies (steps 3-4: NVFP4 draft head and 1-bit SignHead copies).  0: unknown or none (callers fall
+   * back to `speed`). */
+  uint64_t trimmable;
+  /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
+   * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
+  uint64_t granularity;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -1465,7 +1473,7 @@ typedef struct flyx_backend_api {
                                flyx_strata_report* out);
   /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences.
-   * Prefill quiescence barrier (begin = 2, placeholder ABI 67): when this request is the sole open request and its
+   * Prefill quiescence barrier (begin = 2, placeholder ABI 68): when this request is the sole open request and its
    * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
    * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
    * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's

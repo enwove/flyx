@@ -39,11 +39,12 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
-                 "separate_gate_up|hybrid_gate_up]\n");
+                 "separate_gate_up|hybrid_gate_up|hc]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -186,6 +187,7 @@ int main(int argc, char** argv) {
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);     // one-kernel round path: a partial block of state rows
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);   // one-kernel round path, Qwen3.5 head dims
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);   // one-kernel round path at its most rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);     // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);     // one-kernel round path, ck 2
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's

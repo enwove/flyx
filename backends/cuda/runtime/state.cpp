@@ -40,10 +40,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
-      n.proj = std::max(n.proj, hc->streams * hc->hidden);
-      n.act = std::max(n.act, hc->rank);
+      n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
+      n.act = std::max(n.act, hc->rank + hc->streams);
       ks({hc->streams * hc->hidden, hc->rank});
-      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs();
+      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
@@ -547,8 +547,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
     m->prefill_bytes = 0;
     m->prefill_bufs = {};
     m->prefill_rows = 0;
-    const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
-    return (oom ? fail_oom : fail)(std::string("prefill buffers: ") + e.what());
+    return fail_exception(e, "prefill buffers: ");
   }
   m->prefill_rows = rows;
   return 0;
@@ -1004,6 +1003,7 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
 
 namespace {
 int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, flyx_seq** out) {
+  if (out) *out = nullptr;
   if (device_lost()) return fail_device_lost();
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
@@ -1017,8 +1017,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.copy_host = std::max(0, layout->copy_host);
   try {
     build_seq(m, layout->max_ctx, &probe);
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
     return fail_exception(e, "seq_new: ");
   }
@@ -1045,9 +1043,8 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
         throw;
       }
     }
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(std::string("seq_new: ") + e.what());
   } catch (const std::exception& e) {
+    s.reset();
     return fail_exception(e, "seq_new: ");
   }
   if (!capture_only) m->live_sessions.fetch_add(1, std::memory_order_relaxed);
@@ -1082,10 +1079,8 @@ int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) 
   try {
     build_seq(m, layout->max_ctx, &s);
     room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
-  } catch (const OutOfDeviceMemory& e) {
-    return fail_oom(e.what());
   } catch (const std::exception& e) {
-    return fail(e.what());
+    return fail_exception(e);
   }
   *out = {};
   // Include the VMM granularity rounding of the device arena so --vram-reserve 0 does not undercount the last piece.
@@ -1124,6 +1119,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
   out->speed = head_speed_bytes(m);
+  out->trimmable = out->speed + draft_speed_bytes(m);
+  out->granularity = vmm_piece_bytes();
   return 0;
 }
 
@@ -1405,13 +1402,21 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
       if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
       auto& slot = s->ple_stages.at(p->state);
-      const size_t count = size_t(kPleStage) * p->heads();
-      slot.ids = s->host_alloc<int>(count);
-      slot.host = s->host_alloc<uint8_t>(count * p->stride);
-      slot.device = s->alloc<uint8_t>(count * p->stride);
-      for (int n = 1; n <= kPleStage; ++n)
-        slot.calls[n] = {p->store.get(), slot.ids, slot.host, size_t(n) * p->heads(), &s->ple_failed};
+      const size_t count = size_t(flyx::cuda::kPleStage) * p->heads();
+      for (int bi = 0; bi < flyx_seq::kPleBufs; ++bi) {
+        auto& buf = slot.bufs[bi];
+        buf.ids = s->host_alloc<int>(count);
+        buf.host = s->host_alloc<uint8_t>(count * p->stride);
+        buf.device = s->alloc<uint8_t>(count * p->stride);
+        if (!s->dry) {
+          CK(cudaEventCreateWithFlags(&buf.ready_ev, cudaEventDisableTiming));
+          CK(cudaEventCreateWithFlags(&buf.free_ev, cudaEventDisableTiming));
+        }
+        for (int n = 1; n <= flyx::cuda::kPleStage; ++n)
+          buf.ops[n] = {p->store.get(), buf.ids, buf.host, size_t(n) * p->heads(), &buf.pending, &s->ple_failed};
+      }
     }
+  if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
   for (int width : m->states.index_width) s->index_keys.push_back(s->alloc<float>(size_t(s->cap) * width));
   if (m->need.index_group) {
     s->index_scores = s->alloc<float>(size_t(kIndexTile) * (s->cap / m->need.index_group + 1));
@@ -1915,22 +1920,22 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {
-    CK(cudaStreamCreateWithFlags(&s->st, cudaStreamNonBlocking));
+    CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
     create_side(&s->side);
     if (m->need.max_bank) prepare_sublayer_clusters(m->opt.kernels.sc_cluster);
     if (m->need.moe_experts && sm90_or_newer()) {
       create_side(&s->expert_side);
-      CK(cudaEventCreateWithFlags(&s->expert_read, cudaEventDisableTiming));
+      CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
     if (m->offload && m->offload->maps_experts()) {
       create_side(&s->gather_side);
-      CK(cudaEventCreateWithFlags(&s->gather_gate, cudaEventDisableTiming));
+      CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
     }
-    if (dv) CK(cudaStreamCreateWithFlags(&s->dv.body, cudaStreamNonBlocking));
+    if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
-    for (auto& e : s->ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->idle_ev, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&s->ready_ev, cudaEventDisableTiming));
+    for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
+    CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
+    CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
@@ -1946,6 +1951,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->dev_arena_cap = s->arena_dev_bytes;
     }
     if (s->arena_host_bytes > 0) {
+      s->host_allocs.reserve(s->host_allocs.size() + 1);
       void* p = nullptr;
       CK(cudaHostAlloc(&p, s->arena_host_bytes, cudaHostAllocMapped));
       std::memset(p, 0, s->arena_host_bytes);
@@ -2197,9 +2203,9 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
-  CK(cudaStreamCreateWithFlags(&B->st, cudaStreamNonBlocking));
+  CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
-  CK(cudaEventCreateWithFlags(&B->done, cudaEventDisableTiming));
+  CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }
 

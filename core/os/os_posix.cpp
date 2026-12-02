@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -21,6 +22,7 @@
 #include <fstream>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -34,7 +36,219 @@ extern char** environ;
 
 namespace flyx::os {
 
+namespace {
+
+struct ThreadBounce {
+  uint8_t* ptr = nullptr;
+  size_t cap = 0;
+  size_t align = 0;
+  ~ThreadBounce() { DirectFile::free_aligned(ptr); }
+  uint8_t* ensure(size_t need, size_t alignment) {
+    if (ptr && cap >= need && align >= alignment) return ptr;
+    const size_t next = std::max<size_t>(need, 64 * 1024);
+    auto* fresh = static_cast<uint8_t*>(DirectFile::alloc_aligned(next, alignment));
+    if (!fresh) return nullptr;
+    DirectFile::free_aligned(ptr);
+    ptr = fresh;
+    cap = next;
+    align = alignment;
+    return ptr;
+  }
+};
+
+void set_err(std::string* err, const std::string& msg) {
+  if (err) *err = msg;
+}
+
+}  // namespace
+
+DirectFile::~DirectFile() { close(); }
+
+void DirectFile::close() {
+  if (fd_ >= 0) ::close(fd_);
+  fd_ = -1;
+  size_ = 0;
+  direct_ = false;
+}
+
+bool DirectFile::is_open() const { return fd_ >= 0; }
+
+void* DirectFile::alloc_aligned(size_t bytes, size_t alignment) {
+  const size_t align = std::max(alignment, sizeof(void*));
+  void* ptr = nullptr;
+  if (posix_memalign(&ptr, align, std::max<size_t>(bytes, 1)) != 0) return nullptr;
+  return ptr;
+}
+
+void DirectFile::free_aligned(void* ptr) { std::free(ptr); }
+
+bool DirectFile::open(const std::string& path, std::string* err) {
+  close();
+  path_ = path;
+  alignment_ = kDefaultAlignment;
+  int fd = -1;
+#ifdef O_DIRECT
+  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+  if (fd >= 0) {
+    direct_ = true;
+  } else if (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM) {
+    fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    direct_ = false;
+  }
+#elif defined(F_NOCACHE)
+  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct_ = true;
+#else
+  fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  direct_ = false;
+#endif
+  if (fd < 0) {
+    set_err(err, path + ": " + strerror(errno));
+    return false;
+  }
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    set_err(err, path + ": cannot stat or empty");
+    ::close(fd);
+    direct_ = false;
+    return false;
+  }
+  size_ = static_cast<uint64_t>(st.st_size);
+#if defined(__linux__) && defined(STATX_DIOALIGN)
+  struct statx stx {};
+  if (statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN)) {
+    const size_t dio = std::max<size_t>(stx.stx_dio_mem_align, stx.stx_dio_offset_align);
+    if (dio > 0) {
+      size_t align = kDefaultAlignment;
+      while (align < dio) align *= 2;
+      alignment_ = align;
+    }
+  } else
+#endif
+  if (st.st_blksize > 0) {
+    const size_t blk = static_cast<size_t>(st.st_blksize);
+    if (blk <= (64u << 10)) {
+      size_t align = kDefaultAlignment;
+      while (align < blk) align *= 2;
+      alignment_ = align;
+    }
+  }
+  if (direct_) {
+    // Some filesystems (e.g. tmpfs/overlayfs) accept O_DIRECT on open but reject aligned pread with EINVAL.
+    void* probe = alloc_aligned(alignment_, alignment_);
+    if (!probe) {
+      ::close(fd);
+      size_ = 0;
+      direct_ = false;
+      set_err(err, path + ": probe allocation failed");
+      return false;
+    }
+    ssize_t r = 0;
+    do { r = pread(fd, probe, alignment_, 0); } while (r < 0 && errno == EINTR);
+    const int why = errno;
+    free_aligned(probe);
+    if (r < 0 && (why == EINVAL || why == EOPNOTSUPP)) {
+      ::close(fd);
+      fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0) {
+        size_ = 0;
+        direct_ = false;
+        set_err(err, path + ": " + strerror(errno));
+        return false;
+      }
+      direct_ = false;
+    } else if (r <= 0) {
+      ::close(fd);
+      size_ = 0;
+      direct_ = false;
+      set_err(err, path + ": " + (r == 0 ? "shorter than expected" : strerror(why)));
+      return false;
+    }
+  }
+  fd_ = fd;
+  return true;
+}
+
+bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
+                            size_t* bytes_read, std::string* err) const {
+  if (fd_ < 0 || !aligned_buf || aligned_bytes == 0) {
+    set_err(err, path_ + ": invalid direct read arguments");
+    return false;
+  }
+  if (aligned_offset >= size_) {
+    set_err(err, path_ + ": read past end of file");
+    return false;
+  }
+  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
+      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
+    set_err(err, path_ + ": unaligned direct page read");
+    return false;
+  }
+  const size_t want = static_cast<size_t>(std::min<uint64_t>(aligned_bytes, size_ - aligned_offset));
+  auto* p = static_cast<uint8_t*>(aligned_buf);
+  size_t done = 0;
+  while (done < want) {
+    const size_t left = want - done;
+    const size_t req = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
+    const ssize_t r = pread(fd_, p + done, req, static_cast<off_t>(aligned_offset + done));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      set_err(err, path_ + ": " + (r == 0 ? "shorter than expected" : strerror(errno)));
+      return false;
+    }
+    done += static_cast<size_t>(r);
+    if (done < want && direct_ && (done % alignment_) != 0) {
+      set_err(err, path_ + ": short unaligned direct read");
+      return false;
+    }
+  }
+  if (want < aligned_bytes) std::memset(p + want, 0, aligned_bytes - want);
+  if (bytes_read) *bytes_read = want;
+  return true;
+}
+
+bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::string* err) const {
+  for (size_t i = 0; i < count; ++i) {
+    if (!read_pages(reqs[i].offset, reqs[i].dst, reqs[i].bytes, nullptr, err)) return false;
+  }
+  return true;
+}
+
+bool DirectFile::read_at(uint64_t offset, void* dst, size_t bytes, std::string* err) const {
+  if (fd_ < 0) {
+    set_err(err, path_ + ": direct file not open");
+    return false;
+  }
+  if (bytes == 0) return offset <= size_;
+  if (!dst || offset > size_ || bytes > size_ - offset) {
+    set_err(err, path_ + ": read past end of file");
+    return false;
+  }
+  if ((offset % alignment_) == 0 && (bytes % alignment_) == 0 &&
+      (reinterpret_cast<uintptr_t>(dst) % alignment_) == 0) {
+    return read_pages(offset, dst, bytes, nullptr, err);
+  }
+  const uint64_t aligned_off = (offset / alignment_) * alignment_;
+  const size_t lead = static_cast<size_t>(offset - aligned_off);
+  const size_t aligned_len = ((lead + bytes) + alignment_ - 1) / alignment_ * alignment_;
+  thread_local ThreadBounce bounce;
+  uint8_t* tmp = bounce.ensure(aligned_len, alignment_);
+  if (!tmp) {
+    set_err(err, path_ + ": aligned bounce allocation failed");
+    return false;
+  }
+  size_t got = 0;
+  if (!read_pages(aligned_off, tmp, aligned_len, &got, err)) return false;
+  if (got < lead + bytes) {
+    set_err(err, path_ + ": shorter than expected");
+    return false;
+  }
+  std::memcpy(dst, tmp + lead, bytes);
+  return true;
+}
+
 MappedFile::~MappedFile() {
+  direct_.reset();
   if (data_) munmap(const_cast<uint8_t*>(data_), size_);
   if (fd_ >= 0) close(fd_);
 }
@@ -137,6 +351,37 @@ bool MappedFile::read_at(uint64_t offset, void* data, size_t n) const {
   return offset <= size_ && n <= size_ - offset && read_exact(fd_, offset, data, n, &err);
 }
 
+const DirectFile* MappedFile::ensure_direct() const {
+  std::call_once(direct_once_, [&] {
+    if (path_.empty()) return;
+    auto df = std::make_unique<DirectFile>();
+    if (df->open(path_, nullptr)) direct_ = std::move(df);
+  });
+  return direct_.get();
+}
+
+bool MappedFile::read_direct(uint64_t offset, void* data, size_t n) const {
+  if (const DirectFile* df = ensure_direct()) return df->read_at(offset, data, n, nullptr);
+  return read_at(offset, data, n);
+}
+
+bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
+  if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count, nullptr);
+  if (count > 0 && !reqs) return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
+    if (!read_at(reqs[i].offset, reqs[i].dst, want)) return false;
+    if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);
+  }
+  return true;
+}
+
+bool MappedFile::direct_active() const {
+  const DirectFile* df = ensure_direct();
+  return df && df->is_direct();
+}
+
 FileLock::~FileLock() {
   if (handle_ >= 0) ::close(int(handle_));
 }
@@ -198,7 +443,14 @@ std::string getenv_str(const char* name, const std::string& fallback) {
 
 bool env_exists(const char* name) { return std::getenv(name) != nullptr; }
 
+namespace {
+std::atomic<NowMsFn> g_now_ms_override{nullptr};
+}  // namespace
+
+NowMsFn set_now_ms_for_test(NowMsFn fn) { return g_now_ms_override.exchange(fn, std::memory_order_acq_rel); }
+
 double now_ms() {
+  if (const NowMsFn fn = g_now_ms_override.load(std::memory_order_acquire)) return fn();
   using namespace std::chrono;
   return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
@@ -219,7 +471,24 @@ uint64_t proc_kb(const char* path, const std::string& key) {
   return 0;
 }
 
+std::mutex& host_memory_override_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::function<HostMemory()>& host_memory_override_fn() {
+  static std::function<HostMemory()> fn;
+  return fn;
+}
+
 }  // namespace
+
+std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn) {
+  std::lock_guard<std::mutex> lock(host_memory_override_mu());
+  std::function<HostMemory()> prev = std::move(host_memory_override_fn());
+  host_memory_override_fn() = std::move(fn);
+  return prev;
+}
 
 ProcessUsage process_usage() {
   ProcessUsage u;
@@ -230,27 +499,119 @@ ProcessUsage process_usage() {
   return u;
 }
 
-SystemMemory system_memory() {
-  SystemMemory m;
-  m.total = proc_kb("/proc/meminfo", "MemTotal:");
-  m.available = proc_kb("/proc/meminfo", "MemAvailable:");
-  if (m.total == 0) {
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    if (pages > 0 && page > 0) m.total = uint64_t(pages) * uint64_t(page);
+HostMemory host_memory() {
+  std::function<HostMemory()> override_fn;
+  {
+    std::lock_guard<std::mutex> lock(host_memory_override_mu());
+    override_fn = host_memory_override_fn();
   }
+  if (override_fn) return override_fn();
+  HostMemory m;
+  m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
+  m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
+  // Unmovable pinned host allocations cannot claim MIGRATE_CMA pages even when page cache currently sits inside CMA
+  // (counted in MemAvailable) or when Linux 7.0 reports dynamic hugetlb CMA in CmaFree with CmaTotal=0.
+  m.cma_free = std::max(proc_kb("/proc/meminfo", "CmaTotal:"), proc_kb("/proc/meminfo", "CmaFree:"));
+  if (m.host_total == 0) {
+    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page > 0) m.host_total = uint64_t(pages) * uint64_t(page);
+  }
+  m.total = m.host_total;
+  m.available = m.host_available;
+  m.process_rss = proc_kb("/proc/self/status", "VmRSS:");
+  m.process_anon = proc_kb("/proc/self/status", "RssAnon:");
+  m.process_file = proc_kb("/proc/self/status", "RssFile:");
+  m.process_shmem = proc_kb("/proc/self/status", "RssShmem:");
 #if defined(__linux__)
-  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
-  // the process, however much the machine has free.
+  if (std::ifstream mf("/proc/sys/vm/min_free_kbytes"); mf) {
+    uint64_t kb = 0;
+    if (mf >> kb) m.min_free = kb * 1024;
+  }
   const auto read = [](const std::string& path) {
     std::ifstream f(path);
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return text;
   };
-  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read);
+  const long page = sysconf(_SC_PAGESIZE);
+  const uint64_t page_size = page > 0 ? uint64_t(page) : 4096ull;
+  m.watermark_headroom = zoneinfo_watermark_headroom(read("/proc/zoneinfo"), page_size);
+  if (m.watermark_headroom == 0 && (m.min_free > 0 || m.host_total > 0)) {
+    uint64_t wsf = 10;  // Linux default /proc/sys/vm/watermark_scale_factor (0.1%)
+    if (std::ifstream sf("/proc/sys/vm/watermark_scale_factor"); sf) {
+      uint64_t v = 0;
+      if (sf >> v) wsf = v;
+    }
+    const uint64_t scaled = (m.host_total / 10000) * wsf + ((m.host_total % 10000) * wsf) / 10000;
+    m.watermark_headroom = std::max(m.min_free / 4, scaled);
+  }
+  // The machine's figures, bounded by the memory cgroup's (core/os/cgroup_memory.h): past its limit the kernel stops
+  // the process, however much the machine has free.  On Linux >= 7.0, freed cuMemCreate(HOST) pages kept in the
+  // NVIDIA driver's reclaimable pool appear in /proc/meminfo's KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
+  // while remaining charged to cgroup v2's `kernel` counter.
+  const HostKernelMisc host_km = parse_meminfo_kernel_misc(read("/proc/meminfo"));
+  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read, host_km);
+  m.cgroup_v2 = cg.v2;
+  m.cgroup_limit = cg.limit;
+  m.cgroup_available = cg.available;
+  m.cgroup_non_file_available = cg.non_file_available;
+  m.cgroup_pinnable_available = cg.pinnable_available;
+  m.cgroup_current = cg.current;
+  m.cgroup_anon = cg.anon;
+  m.cgroup_shmem = cg.shmem;
+  m.cgroup_kernel = cg.kernel;
+  m.cgroup_slab_reclaimable = cg.slab_reclaimable;
+  m.cgroup_kernel_reclaimable = cg.kernel_reclaimable;
+  m.cgroup_file_mapped = cg.file_mapped;
+  m.cgroup_active_file = cg.active_file;
+  m.cgroup_inactive_file = cg.inactive_file;
+  m.cgroup_swap_limit = cg.swap_limit;
   m.total = std::min(m.total, cg.limit);
   m.available = std::min(m.available, cg.available);
 #endif
   return m;
+}
+
+SystemMemory system_memory() {
+  const HostMemory m = host_memory();
+  return {m.total, m.available};
+}
+
+std::string os_release() {
+  utsname u{};
+  if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+  return "posix";
+}
+
+std::string gpu_driver_version() {
+#if defined(__linux__)
+  auto trim = [](std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+    return s.substr(i);
+  };
+  if (std::ifstream f("/sys/module/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      line = trim(std::move(line));
+      if (!line.empty()) return line;
+    }
+  }
+  if (std::ifstream f("/proc/driver/nvidia/version"); f) {
+    std::string line;
+    if (std::getline(f, line)) {
+      const size_t pos = line.find("Module");
+      if (pos != std::string::npos) {
+        size_t i = pos + 6;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        size_t j = i;
+        while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n') ++j;
+        if (j > i) return line.substr(i, j - i);
+      }
+    }
+  }
+#endif
+  return "";
 }
 
 double system_cpu_seconds() {

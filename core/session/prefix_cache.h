@@ -97,7 +97,7 @@ class PrefixCache {
     int id = 0;
     std::string owner;  // the session key of the request it last ran (empty: none)
   };
-  void cache_room(uint64_t pending_host, const SnapshotStore::Entry* restore = nullptr);
+  void cache_room(uint64_t pending_host, uint64_t pending_mapped = 0, const SnapshotStore::Entry* restore = nullptr);
   Engine* e_;
   int max_;
   SnapshotStore* store_ = nullptr;
