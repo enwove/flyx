@@ -1830,21 +1830,23 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     const int asked = api->set_expert_residency(e->bmodel(), -1, &cost);
     check(rc == 1 && asked == 1 && cost.pages == 0, "refused while a request is open (asked only too), nothing moved");
     // Prefill quiescence barrier (begin = 2): sole open request may change residency; a second open request blocks it.
-    api->request_boundary(s.seq(), 2);
+    const int barrier_set = api->request_boundary(s.seq(), 2);
     const int barrier_asked = api->set_expert_residency(e->bmodel(), -1, &cost);
     flyx_residency_cost up{}, down{};
     const int barrier_up = api->set_expert_residency(e->bmodel(), 8, &up);
     const int barrier_down = api->set_expert_residency(e->bmodel(), 4, &down);
-    check(barrier_asked == 0 && barrier_up == 0 && barrier_down == 0 && up.pages > 0 && down.pages == up.pages,
+    check(barrier_set == 0 && barrier_asked == 0 && barrier_up == 0 && barrier_down == 0 && up.pages > 0 &&
+              down.pages == up.pages,
           "request_boundary(2) permits set_expert_residency for sole open request");
     Session s2(e.get());
     if (!s2.init(&error)) throw std::runtime_error(error);
     api->request_boundary(s2.seq(), 1);
-    api->request_boundary(s.seq(), 2);
+    const int barrier_refused = api->request_boundary(s.seq(), 2);
     const int concurrent = api->set_expert_residency(e->bmodel(), -1, &cost);
     api->request_boundary(s2.seq(), 0);
     api->request_boundary(s.seq(), 0);
-    check(concurrent == 1, "request_boundary(2) refuses set_expert_residency when a second request is open");
+    check(barrier_refused == 1 && concurrent == 1,
+          "request_boundary(2) with a second request open is not set (1), and set_expert_residency refuses (1)");
   }
   check(fresh_gen(*e, prompt, 12) == want, "after the refusal and barrier round trip: full residency's tokens");
 }
@@ -2842,10 +2844,7 @@ int loan_mock_request_boundary(flyx_seq*, int32_t begin) {
     ++g_loan_mock.requests;
     g_loan_mock.prefill_quiesced = false;
   } else if (begin == 2) {
-    if (g_loan_mock.requests != 1) {
-      g_loan_mock.last_err = "mock: request_boundary(2) requires sole active request";
-      return -1;
-    }
+    if (g_loan_mock.requests != 1) return 1;  // not set: another request is open (the CUDA backend's contract)
     g_loan_mock.prefill_quiesced = true;
     ++g_loan_mock.boundary2_calls;
   } else {
@@ -3179,6 +3178,119 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
               g_loan_mock.refused_residency_calls == 0,
           "loan subtest D: clean final residency and zero refused residency calls");
+  }
+
+  // Subtest E: the loan is its session's.  Another session's generation that ends (here before it ever started)
+  // leaves the loan, its wide plan and its lent experts alone; one that wants to start waits in its start, asks the
+  // owner to yield, and starts once the owner's next pass boundary returned the loan (the barrier then applies: no
+  // other request is open).
+  {
+    g_loan_mock.reset(512);  // 1536-token prompt: three 512-row loaned passes
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest E load: " + err);
+    Session sa(&e), sb(&e), sc(&e);  // sc's generation never starts: it needs no sequence
+    check(sa.init(&err) && sb.init(&err), "loan subtest E: Session::init: " + err);
+    auto request = [](const std::vector<int32_t>& prompt, int n_new) {
+      GenerateRequest rq;
+      rq.prompt = prompt;
+      rq.max_new_tokens = n_new;
+      rq.ignore_eos = true;
+      return rq;
+    };
+    std::vector<int32_t> got_a, got_b;
+    auto sink_to = [](std::vector<int32_t>* out) {
+      return [out](std::string_view, const int32_t* t, int k) {
+        out->insert(out->end(), t, t + k);
+        return true;
+      };
+    };
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.refused_residency_calls = 0;
+    const GenerateRequest req_a = request(prompt_1536, 8), req_b = request(prompt_64, 8), req_c = request(prompt_64, 4);
+    Generation ga(&sa, req_a, sink_to(&got_a));
+    while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
+    check(e.owns_prefill_loan(sa) && g_loan_mock.prefill_calls.size() == 1 && g_loan_mock.prefill_calls[0].is_loan,
+          "loan subtest E: A holds the loan after its first wide pass");
+    {
+      // C's generation ends without running: its end (and a failure's) must not end A's loan.
+      Generation gc(&sc, req_c, sink_to(&got_b));
+    }
+    check(e.owns_prefill_loan(sa) && g_loan_mock.loan_plans_live == 1 && g_loan_mock.current_experts < 2,
+          "loan subtest E: another session's generation ending leaves A's loan, wide plan and lent experts");
+    Generation gb(&sb, req_b, sink_to(&got_b));
+    check(gb.advance(true) == Generation::Progress::kBusy && g_loan_mock.requests == 1 && e.owns_prefill_loan(sa),
+          "loan subtest E: B waits to start while A's loan is held (no request of its own opened)");
+    ga.advance(true);  // A's next pass boundary: the yield B asked for
+    check(!e.prefill_loan_active() && g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 &&
+              g_loan_mock.refused_residency_calls == 0 && g_loan_mock.boundary2_calls == 1,
+          "loan subtest E: A ended its loan at the pass boundary, the barrier applied and the experts came back");
+    while (!ga.done() || !gb.done()) {
+      if (!ga.done()) ga.advance(true);
+      if (!gb.done()) gb.advance(true);
+    }
+    check(same_tokens(got_a, want_1536) && same_tokens(got_b, want_64),
+          "loan subtest E: both generations give the no-loan tokens");
+  }
+
+  // Subtest F: a return the backend refuses.  A request opened on another session in the moment before A's loan
+  // began (raw request_boundary here) is open when A ends its loan: the barrier is not set (1) and the experts stay
+  // lent through A's decode (its tokens unchanged), the boundary closing A's request still finds the other open, and
+  // the boundary that closes the last one returns them.  A later loan is not taken while a return is due.
+  {
+    g_loan_mock.reset(512);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest F load: " + err);
+    Session sa(&e), sb(&e);
+    check(sa.init(&err) && sb.init(&err), "loan subtest F: Session::init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_1024;
+    rq.max_new_tokens = 12;
+    rq.ignore_eos = true;
+    std::vector<int32_t> got;
+    g_loan_mock.prefill_calls.clear();
+    g_loan_mock.decode_experts.clear();
+    {
+      Generation ga(&sa, rq, [&](std::string_view, const int32_t* t, int k) {
+        got.insert(got.end(), t, t + k);
+        return true;
+      });
+      while (!ga.done() && g_loan_mock.prefill_calls.empty()) ga.advance(true);
+      check(e.owns_prefill_loan(sa) && g_loan_mock.current_experts < 2, "loan subtest F: A took a loan");
+      const int lent = g_loan_mock.current_experts;
+      check(e.api()->request_boundary(sb.seq(), 1) == 0, "loan subtest F: another request opens");
+      while (!ga.done()) ga.advance(true);
+      check(same_tokens(got, want_1024), "loan subtest F: A's tokens are the no-loan ones with the experts still lent");
+      check(!e.prefill_loan_active() && g_loan_mock.current_experts == lent && g_loan_mock.loan_plans_live == 0,
+            "loan subtest F: the refused return keeps the experts lent, the wide plan freed");
+      bool decoded_lent = !g_loan_mock.decode_experts.empty();
+      for (int ex : g_loan_mock.decode_experts) decoded_lent = decoded_lent && ex == lent;
+      check(decoded_lent, "loan subtest F: A decoded at the lent split (the return was not made)");
+    }
+    check(g_loan_mock.current_experts < 2 && g_loan_mock.requests == 1,
+          "loan subtest F: closing A's request with another open still defers the return");
+    GenerateResult r{};
+    check(e.api()->request_boundary(sb.seq(), 0) == 0, "loan subtest F: the other request closes");
+    e.settle_loan_return();  // as the closing generation's ~Generation does
+    check(g_loan_mock.current_experts == 2, "loan subtest F: the last request's boundary returned the experts");
+    // A later request on A's session (the mock fits two sessions): its own loan, from the base split and back.
+    GenerateRequest later;
+    later.prompt = prompt_1536;
+    later.max_new_tokens = 8;
+    later.ignore_eos = true;
+    std::vector<int32_t> again;
+    g_loan_mock.prefill_calls.clear();
+    check(generate(sa, later,
+                   [&](std::string_view, const int32_t* t, int k) {
+                     again.insert(again.end(), t, t + k);
+                     return true;
+                   },
+                   &r, &err) == 0,
+          "loan subtest F: a later request runs: " + err);
+    check(same_tokens(again, want_1536) && !g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan &&
+              g_loan_mock.current_experts == 2 && !e.prefill_loan_active(),
+          "loan subtest F: a later request takes its own loan from the base split and returns it");
   }
 }
 

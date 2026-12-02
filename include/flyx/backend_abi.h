@@ -1477,7 +1477,8 @@ typedef struct flyx_backend_api {
    * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
    * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
    * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's
-   * begin = 1, or on begin = 0. Ignored if more than one request is open. */
+   * begin = 1, or on begin = 0.  Returns 1 where the barrier is not set (another request is open, or nothing here
+   * moves residency): set_expert_residency then refuses (1) as for any open request. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
   /* ABI 62: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
    * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with

@@ -1246,15 +1246,17 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   }
 }
 
-void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
-  if (!scratch_) return;
+bool ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
+  if (!scratch_) return begin != 2;
   if (begin == 2) {
-    // Prefill quiescence barrier (placeholder ABI 68): when this is the sole open request and no rounds are in flight,
-    // permit set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.
+    // Prefill quiescence barrier: when this is the sole open request and no rounds are in flight, permit
+    // set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.  Not set
+    // (false) with another request open: its rounds read the pages.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
-    if (requests_ == 1) prefill_barrier_.store(true, std::memory_order_release);
-    return;
+    if (requests_ != 1) return false;
+    prefill_barrier_.store(true, std::memory_order_release);
+    return true;
   }
   if (begin != 0) {
     // A request's start only counts it (mutex_): no page moves, so the sessions' submissions in flight, which hold
@@ -1267,7 +1269,7 @@ void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
     mix_due_ = false;  // a fit is for the request whose prompt end ranked (and the decode counts would mix two)
     move_due_.store(false, std::memory_order_relaxed);  // moves are for a sole request's own rounds
     ++requests_;
-    return;
+    return true;
   }
   // Whether this boundary recorded counts for the profile file, merged once both locks are released: its I/O and
   // another engine's lock on it must never hold up the sessions' submissions.
@@ -1276,14 +1278,14 @@ void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
     prefill_barrier_.store(false, std::memory_order_release);
-    if (--requests_ || failed_) return;
+    if (--requests_ || failed_) return true;
     move_due_.store(false, std::memory_order_relaxed);  // the request ended before a round: nothing to repay
     const auto started = std::chrono::steady_clock::now();
     try {
       // A request can leave speculative work queued. Raw backend callers can also enqueue from another thread.
       // Hold the submission lock through the fence, the exchanges, and publication of the resident mask.
       if (sessions_ == 1 || !warm_start_) {
-        if (profile_.empty() && !mix_due_) return;
+        if (profile_.empty() && !mix_due_) return true;
         // On a cache miss, also retain the base's frozen multi-session placement for this load.
         // Other idle sessions can still have speculative work queued on their own streams.
         if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
@@ -1325,6 +1327,7 @@ void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
   }
   if (save) save_profile();
   if (learned_cache_) save_learned();
+  return true;
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {

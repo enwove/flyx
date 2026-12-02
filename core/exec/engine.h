@@ -336,15 +336,30 @@ class Engine {
   int prefill_end(int pos, int tokens, int next_cut) const;
   // Temporary prefill expert loan (core/plan/prefill_loan.h, core/exec/request_plans.cpp): while a sole generation
   // prefills, temporarily lend cold resident experts to widen passes and return them before decode or between passes
-  // if another request arrives.
-  flyx_plan* active_prefill_plan() const;
-  int active_prefill_chunk() const;
-  int active_prefill_end(int pos, int tokens, int next_cut) const;
+  // if another request arrives.  The loan is the session's whose generation took it: only that session's passes run
+  // on its wide plan, and only its generation ends it.  Other sessions see the load's plan and pass width.
+  flyx_plan* active_prefill_plan(const Session& s) const;
+  int active_prefill_chunk(const Session& s) const;
+  int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   bool begin_prefill_loan(Session& s, int from, int to, std::string* note = nullptr);
+  // Ends `s`'s loan (nothing for any other session's): frees the wide plan and returns the lent experts.  Inside its
+  // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
+  // open), the experts stay lent and settle_loan_return() finishes the return later.
   void end_prefill_loan(Session& s, bool inside_request);
+  // A return end_prefill_loan could not make: made now if no request is open (after a request_boundary(seq, 0)).
+  void settle_loan_return();
   bool prefill_loan_active() const { return loan_.active.load(std::memory_order_acquire); }
+  bool owns_prefill_loan(const Session& s) const { return loan_.owner.load(std::memory_order_acquire) == &s; }
+  // Another session's generation holds a loan: a request starting on `s` waits for its next pass boundary.
+  bool loan_held_elsewhere(const Session& s) const {
+    const Session* owner = loan_.owner.load(std::memory_order_acquire);
+    return owner && owner != &s;
+  }
   void request_loan_yield() { loan_.yield_requested.store(true, std::memory_order_release); }
-  bool loan_yield_requested() const { return loan_.yield_requested.load(std::memory_order_acquire); }
+  // `s` holds the loan and another request asked for its memory back (request_loan_yield).
+  bool loan_yield_due(const Session& s) const {
+    return owns_prefill_loan(s) && loan_.yield_requested.load(std::memory_order_acquire);
+  }
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   int max_auto_prefill_rows() const;  // min(kAutoMaxPrefillRows, device_.max_prefill_rows) when backend caps rows
   int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: by the device memory left
@@ -537,18 +552,28 @@ class Engine {
     };
     std::deque<Refused> refused;  // newest first, a few
   };
-  // State of an active temporary prefill expert loan (owned by the sole prefilling generation).
+  // A prefill loan: the wide plan and the experts lent for it, the session's whose generation took it (owner).
+  // loan_mu_ guards the fields that are not atomic against another thread's begin, end or settle; only the owner's
+  // thread reads the wide plan, and only it (or the engine's destructor) frees it.
   struct PrefillLoan {
+    std::atomic<const Session*> owner{nullptr};
     std::atomic<bool> active{false};
     std::atomic<bool> yield_requested{false};
     flyx_plan* wide_plan = nullptr;
     int wide_chunk = 0;
-    int base_experts = -1;
-    int current_experts = -1;
+    int base_experts = -1;     // the split the loan returns to
+    int current_experts = -1;  // the split while lent
     uint64_t lend_bytes = 0;
     uint64_t ws_bytes = 0;
     Lease ws_lease;
+    // The backend refused the return (another request open at the barrier): the pages stay lent at current_experts,
+    // and the request boundary that closes the last open request returns them (settle_loan_return).
+    bool return_due = false;
   };
+  // Back to `base` from `from` experts a layer (the backend refusing a count for a moment tries it three times, and
+  // one short of room the next lower one): 0 landed (*landed), 1 refused while a request is open (nothing moved), 2
+  // residency changes stopped for the load, negative where the pages' split is unknown.  Under loan_mu_.
+  int return_lent_experts(int base, int from, int* landed, double* ms);
   uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
@@ -573,6 +598,7 @@ class Engine {
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
   DynamicPlans dyn_;
   PrefillLoan loan_;
+  mutable std::mutex loan_mu_;
   double prefill_lower_ms_ = 0;
   uint64_t prefill_lower_bytes_ = 0;
 

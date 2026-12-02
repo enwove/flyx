@@ -89,12 +89,13 @@ void OffloadRuntime::hybrid_wake() const {
   if (auto* pool = hybrid()) pool->wake();
 }
 
-void OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
-  if (mapped_) mapped_->request_boundary(begin, stream);
+bool OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
+  const bool applied = mapped_ ? mapped_->request_boundary(begin, stream) : begin != 2;
   if (cold_ && begin == 1) {
     std::lock_guard lock(cold_->mutex);
     cold_->user_started = true;
   }
+  return applied;
 }
 
 int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out) {

@@ -82,7 +82,9 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
   void load_profile();
-  void request_boundary(int begin, cudaStream_t stream);
+  // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
+  // where it is not set (another request open, or no residency changes: set_resident refuses either way).
+  bool request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its

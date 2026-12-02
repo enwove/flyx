@@ -611,11 +611,8 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 }
 
 int request_boundary(flyx_seq* s, int32_t begin) {
-  if (!s || !s->m->offload) return 0;
-  return guarded([&] {
-    s->m->offload->request_boundary(begin, s->st);
-    return 0;
-  });
+  if (!s || !s->m->offload) return begin == 2 ? 1 : 0;  // no barrier: nothing here moves residency
+  return guarded([&] { return s->m->offload->request_boundary(begin, s->st) ? 0 : 1; });
 }
 
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out) {

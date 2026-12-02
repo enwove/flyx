@@ -31,6 +31,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 Generation::~Generation() {
   e_->end_prefill_loan(*s_, request_started_);
   if (request_started_) api_->request_boundary(s_->seq(), 0);
+  e_->settle_loan_return();  // a loan's return the backend refused while this request was open
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -43,6 +44,14 @@ Generation::Progress Generation::advance(bool wait) {
   bool busy = false;
   switch (phase_) {
     case Phase::kStart:
+      // Another session's generation holds a prefill loan: it ends the loan at its next pass boundary (its wide
+      // workspace freed, its experts returned at the sole request's barrier), and this request starts after that.
+      if (e_->loan_held_elsewhere(*s_)) {
+        e_->request_loan_yield();
+        if (wait) os::sleep_us(1000);
+        busy = true;
+        break;
+      }
       start();
       break;
     case Phase::kPrefill:  // the pass before must have run: prefill() and checkpoint() wait for it
@@ -291,13 +300,13 @@ bool Generation::prefill() {
   // Between-pass preemption return: when another request arrived while a prefill loan is active, synchronize the
   // completed pass, free the temporary wide workspace, return lent experts, and yield so the scheduler admits
   // waiting requests immediately before remaining passes continue on the base plan.
-  if (e_->prefill_loan_active() && e_->loan_yield_requested()) {
+  if (e_->loan_yield_due(*s_)) {
     e_->end_prefill_loan(*s_, request_started_);
     return true;
   }
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
-  int end = e_->active_prefill_end(pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
+  int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
@@ -316,7 +325,7 @@ bool Generation::prefill() {
   // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
   // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
   if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-    if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk())) end = pos_ + rows;
+    if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;
@@ -343,7 +352,7 @@ bool Generation::prefill() {
   // the session has there or before it.  Live state with a reply's rows keeps the checkpoint at the prompt's end, as
   // before.  With an alignment above 1 the backend's checkpoint already is such a pass's start where that is aligned
   // (the multiple it crosses), and a pass starting elsewhere is no restore point.
-  if (last && end - pos_ <= FLYX_MAX_ROWS && align == 1 && e_->active_prefill_chunk() > FLYX_MAX_ROWS)
+  if (last && end - pos_ <= FLYX_MAX_ROWS && align == 1 && e_->active_prefill_chunk(*s_) > FLYX_MAX_ROWS)
     tail_start_ = s_->canonical() == pos_ ? pos_ : s_->tail_to() == pos_ ? s_->tail_from() : -1;
   const bool tail_here = tail_start_ >= 0 && tail_start_ == pos_ && pos_ > result_.usage.reused_tokens;
   const bool tail_keep = tail_start_ >= 0 && keep_ == n_;
@@ -382,7 +391,7 @@ bool Generation::prefill() {
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal) {
-    if (api_->prefill(e_->active_prefill_plan(), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
+    if (api_->prefill(e_->active_prefill_plan(*s_), s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
         0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
   } else {
@@ -434,7 +443,7 @@ bool Generation::prefill() {
         in.snap_rope_delta = snap_delta;
       }
     }
-    if (api_->prefill_ex(e_->active_prefill_plan(), s_->seq(), &in, sample ? &g_ : nullptr) != 0)
+    if (api_->prefill_ex(e_->active_prefill_plan(*s_), s_->seq(), &in, sample ? &g_ : nullptr) != 0)
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }
   s_->prefilled(pos_, end);
@@ -564,7 +573,7 @@ bool Generation::finish_prefill() {
   if (rejected(r) >= 0) return fail("the first token does not fit the reply's grammar or thinking budget", true);
   // Free the temporary wide workspace and restore lent expert pages before decode begins so decode runs at full
   // base residency; include the return time honestly in prefill_ms rather than decode_ms.
-  if (e_->prefill_loan_active()) {
+  if (e_->owns_prefill_loan(*s_)) {
     e_->end_prefill_loan(*s_, request_started_);
     result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   }
