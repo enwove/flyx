@@ -1297,7 +1297,17 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
     }
     if (wide) api_->plan_free(wide);
     if (rc == FLYX_ERR_OOM) {
-      if (opt_.verbose) log::info("flyx: prefill loan %d rows OOM, trying narrower candidate", cand.rows);
+      // What the lend freed against its estimate (plan_weights_at: the load's estimate at that many experts, where a
+      // deep lend frees fewer bytes, the pages its resident experts share staying), and the room beside it.
+      if (opt_.verbose) {
+        const char* why = api_->last_error ? api_->last_error() : nullptr;
+        log::info("flyx: prefill loan %d rows OOM (%.2f GB workspace estimated; %.2f GB lent of %.2f GB estimated, "
+                  "%.2f GB free on the device, %.2f GB in the ledger): %s; trying narrower candidate",
+                  cand.rows, double(cand.ws_bytes) / 1e9,
+                  double(weights_before > ws_before.weights ? weights_before - ws_before.weights : 0) / 1e9,
+                  double(cand.lend_bytes) / 1e9, double(ws_before.free) / 1e9, double(ledger_.available()) / 1e9,
+                  why && *why ? why : "no reason given");
+      }
       continue;
     }
     break;
