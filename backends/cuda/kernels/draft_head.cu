@@ -856,16 +856,15 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
     }
     return;
   }
-  const Scratch& sc = scratch(L);
-  check_fits(size_t(rows) * K, sc.split_cap, "a 1-bit draft head GEMM");
-  rows_to_bf16(x, ldx, rows, K, sc.split, L.st);
+  bf16* xh = scratch(L).plane(0, rows, K, "a 1-bit draft head GEMM");  // the rows in bf16: the high plane's
+  rows_to_bf16(x, ldx, rows, K, xh, L.st);
   // 64 columns a block: each warp reuses its activations for 64 columns (8 tiles of 8; one tile: 15 rows took 2.6x
   // longer), or for 2..8 rows 4 tiles of 16
   const dim3 grid(ceil_div(N, 64));
   if (rows <= 8)
-    k_gemm_sign_cols<4, 4><<<grid, 128, 0, L.st>>>(sc.split, K, h.bits, h.scales, N, K, y, ldy, rows);
+    k_gemm_sign_cols<4, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
   else
-    k_gemm_sign<8, 4><<<grid, 128, 0, L.st>>>(sc.split, K, h.bits, h.scales, N, K, y, ldy, rows);
+    k_gemm_sign<8, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
 }
 
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,

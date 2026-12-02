@@ -2640,6 +2640,64 @@ void test_inkling2_moe() {
     cudaFree(d_out);
   }
 
+  // 2b. More (row, expert) pairs than gridDim.y's 65,535 (8200 rows of 8 experts; a pass of 8192 rows of a model with 8
+  // experts a token has 65,536): situ_rows after the unfused gate|up GEMM gives the activations the fused GEMM does,
+  // bit for bit, on Q8_0 experts with 8-bit inputs, the GEMMs taking the rows 256 at a time (the pairs past 65,535
+  // are situ_rows' alone: the GEMMs run as many rows either way).
+  {
+    const int E = 16, top_k = 8, H = 64, I = 96, R = 8200, chunk = 256;
+    const float beta = 6.f, lb = 8.f;
+    seed("inkling2_situ_pairs", E, top_k, H, I, R);
+    ExpertMat w_gu{};
+    w_gu.n_experts = E;
+    w_gu.N = 2 * I;
+    w_gu.blk = up_blocks(FLYX_DT_GGML_Q8_0, random_blocks(block_type(FLYX_DT_GGML_Q8_0), size_t(E) * 2 * I * (H / 32)),
+                         E * 2 * I);
+    w_gu.blk.q8 = true;
+    const Vec x = randv(size_t(R) * H, 1.0), logits = randv(size_t(R) * E, 1.0);
+    std::vector<int> eidx(size_t(R) * top_k);
+    Vec ew(size_t(R) * top_k);
+    for (int r = 0; r < R; ++r)
+      ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, true, true, 1e-20, 1.0, &eidx[size_t(r) * top_k],
+                     &ew[size_t(r) * top_k]);
+    float* d_x = up(x);
+    int* d_eidx = dev<int>(eidx.size());
+    CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+    const size_t pairs = size_t(R) * top_k;
+    float* d_gu = dev<float>(pairs * 2 * I);
+    float* d_act = dev<float>(pairs * I);
+    float* d_fused = dev<float>(pairs * I);
+    MoeScratch sc{};  // 256 rows of pairs at a time
+    sc.pairs = dev<int>(size_t(chunk) * top_k);
+    sc.tasks = dev<MoeTask>(size_t(chunk) * top_k);
+    sc.n_tasks = dev<int>(1);
+    sc.down_buf = dev<float>(size_t(chunk) * top_k * std::max(2 * I, H));
+    sc.stage_elems = std::max(size_t(chunk) * H, size_t(chunk) * top_k * I);
+    const size_t qa = (sc.stage_elems + 255) / 256 * 256;
+    const size_t qd = (((sc.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+    const size_t qs = (((sc.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+    uint8_t* stage = dev<uint8_t>(std::max(sc.stage_elems * sizeof(bf16), qa + qd + qs));
+    sc.q8_a = reinterpret_cast<int8_t*>(stage);
+    sc.q8_d = reinterpret_cast<float*>(stage + qa);
+    sc.q8_s = reinterpret_cast<float*>(stage + qa + qd);
+    sc.bf16_a = reinterpret_cast<bf16*>(stage);
+    sc.chunk_rows = chunk;
+    sc.max_experts = E;
+    sc.max_top_k = top_k;
+    moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, false, d_gu, 2 * I, &sc, TL);
+    situ_rows(d_gu, 2 * I, I, beta, lb, d_act, I, int(pairs), TL.st);
+    moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, beta, lb, true, d_fused, I, &sc, TL);
+    CK(cudaGetLastError());
+    expect_bits("situ_rows, 65,600 (row, expert) pairs: as fused in the GEMM", down(d_act, pairs * I),
+                down(d_fused, pairs * I));
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_eidx), static_cast<void*>(d_gu),
+                    static_cast<void*>(d_act), static_cast<void*>(d_fused), static_cast<void*>(sc.pairs),
+                    static_cast<void*>(sc.tasks), static_cast<void*>(sc.n_tasks), static_cast<void*>(sc.down_buf),
+                    static_cast<void*>(stage), const_cast<void*>(static_cast<const void*>(w_gu.blk.data)),
+                    const_cast<void*>(static_cast<const void*>(w_gu.blk.scales))})
+      CK(cudaFree(p));
+  }
+
   // 3. moe_gate_up + moe_down across NVFP4 (per-expert rs), GGML blocks (MXFP4, Q2_0, Q4_K, Q8_0 in q8 & a16h), BF16.
   const int R = 37, E = 8, top_k = 2, H = 256, I = 256;
   const float beta = 6.f, lb = 8.f;
@@ -4886,8 +4944,8 @@ void test_inkling2_sublayer_fusion() {
         }
         if (tc.norm == Norm::AttnQ8Split)
           for (int i = 0; i < 3; ++i)
-            check("BF16 part " + std::to_string(i), scratch.split + i * scratch.split_cap,
-                  TL.scratch->split + i * TL.scratch->split_cap, count);
+            check("BF16 part " + std::to_string(i), scratch.plane(i, rows, H, "the test"),
+                  TL.scratch->plane(i, rows, H, "the test"), count);
       }
       if (ok) std::printf("  ok   %-48s bit-identical (clusters of 8, 4, 1)\n", tag.c_str());
       g_fail += !ok;
