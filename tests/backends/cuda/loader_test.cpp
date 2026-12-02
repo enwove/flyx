@@ -3484,7 +3484,8 @@ void router_f32_estimates() {
 void expert_estimates() {
   constexpr int e = 2, k = 256;
   // MXFP4: 8 blocks a row, 16 bytes of codes and a binary16 scale each; with MXFP8 inputs their E8M0 exponents on a
-  // 16-byte stride, in place of the scales (every pass MXFP8) or beside them (8-bit rounds)
+  // 16-byte stride, in place of the scales (every pass MXFP8) or beside them (8-bit rounds): device_row, the bytes of
+  // the open and of the estimate with every expert on the GPU
   struct Case { int dtype, file_row, device_row; bool packed, scale; int act = FLYX_ACT_FORMAT; };
   for (const auto& c : {
            Case{FLYX_DT_GGML_Q4_K, 144, 148, true, false}, Case{FLYX_DT_GGML_Q4_K, 144, 148, true, true},
@@ -3502,7 +3503,7 @@ void expert_estimates() {
     flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
     flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
     flyx_weight weights[] = {
-        {&gu, nullptr, c.scale ? &s : nullptr, c.act}, {&down, nullptr, c.scale ? &s : nullptr}, {&router}};
+        {&gu, nullptr, c.scale ? &s : nullptr, c.act}, {&down, nullptr, c.scale ? &s : nullptr, c.act}, {&router}};
     if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
     flyx_block b{};
     b.kind = FLYX_BLOCK_MOE;
@@ -3539,6 +3540,12 @@ void expert_estimates() {
     if (c.scale) rejected(s.ndim, 5);
     for (int hot : {e, 1, 0}) {
       constexpr uint64_t kSynthVram = 1ull << 24, kSynthTotal = 1ull << 28;
+      // Every expert on the GPU: VMM's fallback, so that no arena piece holds the bytes (MXFP4's against device_row)
+      struct Exact {
+        bool on;
+        explicit Exact(bool o) : on(o) { if (on) vmm_fallback_for_test(true); }
+        ~Exact() { if (on) vmm_fallback_for_test(false); }
+      } exact(hot == e);
       opts.gpu_experts_plus_one = flyx_encode_cap(hot);
       flyx_load_estimate est{};
       require(estimate_load(&d, &opts, kSynthVram, kSynthTotal, &est) == 0, "estimate complete expert pair");
@@ -3572,6 +3579,11 @@ void expert_estimates() {
       require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
                   m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
               "resident planes, adaptive placement and split host scratch match estimate");
+      if (hot == e && c.dtype == FLYX_DT_GGML_MXFP4)  // gate|up's 2k rows and down's k an expert, the bf16 router
+        require(m.bytes == uint64_t(e) * 3 * k * uint64_t(c.device_row) + uint64_t(e) * k * sizeof(uint16_t),
+                ("MXFP4 experts' rows of " + std::to_string(c.device_row) + " bytes on the GPU (" +
+                 std::to_string(m.bytes) + " bytes in all)")
+                    .c_str());
       // MXFP8 inputs take an E8M0 plane the CPU path's banks do not hold (cpu_computes_experts): the layer keeps every
       // expert on the GPU (OffloadPlan::kept_whole), as the estimate has it
       const bool mxfp8 = c.act == FLYX_ACT_MXFP8 || c.act == FLYX_ACT_MXFP8_Q8;
