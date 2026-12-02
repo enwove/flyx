@@ -2171,6 +2171,20 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
       check(same, "estimate_cold_routes at " + std::to_string(rows[r]) + " rows: the open CPU path's routes (" +
                       std::to_string(ne[r]) + " and " + std::to_string(no[r]) + " entries:" + text + ")");
     }
+    // With expert_prefill_min=0, neither estimate nor open keeps the expert archive (so no placement routes).
+    const std::string no_arch = cpu + ",expert_prefill_min=0";
+    flyx_open_options oo0{};
+    oo0.options = no_arch.c_str();
+    double est0[9] = {}, open0[9] = {};
+    const int ne0 = api->estimate_cold_routes ? api->estimate_cold_routes(&e->model().desc(), &oo0, 1, est0, 9) : 0;
+    int no0 = -1;
+    if (api->open(&e->model().desc(), &oo0, &m) == 0 && m) {
+      no0 = api->expert_cold_routes ? api->expert_cold_routes(m, 1, open0, 9) : 0;
+      api->close(m);
+    }
+    check(ne0 == 0 && no0 == 0,
+          "estimate_cold_routes agrees with open when expert_prefill_min=0 (est=" + std::to_string(ne0) +
+              " open=" + std::to_string(no0) + ")");
   }
   std::filesystem::remove_all(profile, ec);
 }

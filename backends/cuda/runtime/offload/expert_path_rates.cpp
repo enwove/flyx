@@ -385,9 +385,12 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
                         "; not the CPU path: its offload plan exceeds the pinned host memory budget");
       } else if (o->host_room && !cpu_path_fits_host(bytes, o->host_room)) {
         path = choose_expert_path(r, false);
-        const char* what = o->expert_cpu_planes && o->expert_cpu_gpu_order && o->expert_cpu_kernels
+        const char* what = o->expert_cpu_planes && o->keep_expert_archive && o->expert_cpu_gpu_order &&
+                                   o->expert_cpu_kernels
                                ? "the cold experts' planes"
-                               : "the cold experts' planes and the CPU's copy of them";
+                               : !o->keep_expert_archive
+                                     ? "the CPU's copy of the cold experts"
+                                     : "the cold experts' planes and the CPU's copy of them";
         if (n > 0 && size_t(n) < sizeof(reason))
           std::snprintf(reason + n, sizeof(reason) - size_t(n),
                         "; not the CPU path: its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",

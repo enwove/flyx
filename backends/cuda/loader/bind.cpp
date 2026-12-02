@@ -2395,6 +2395,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
     bo.cpu_quota_milli = opts->cpu_quota_milli;
     bo.host_room = opts->ple_host_room;
   }
+  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
   resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
   return 0;
@@ -2443,7 +2444,6 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
   }
 
-  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
   auto offload = plan_offload(*desc, bo, open_models_pinned());

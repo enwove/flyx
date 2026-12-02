@@ -1203,6 +1203,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.host_room = opts->ple_host_room;
     }
+    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
     resolve_expert_path(*desc, &resolved, &expert_path);
@@ -1260,7 +1261,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
                   std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
-    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);

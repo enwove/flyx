@@ -3352,33 +3352,52 @@ void resolve_expert_path_guards() {
   // (1) host_room=0 still honors Windows commit_headroom() when device_vram is huge (no silent bypass);
   // (2) plan_offload failure logs cleanly without formatting UINT64_MAX ("17179869184.00 GiB").
   if (!expert_pages_supported()) return;
-  flyx_tensor_view views[2] = {};
+  constexpr int e = 32, hidden = 256, inter = 256;
+  const size_t gu_bytes = size_t(e) * (2 * inter) * (hidden / 2 + hidden / 16);
+  const size_t dn_bytes = size_t(e) * hidden * (inter / 2 + inter / 16);
+  const size_t rt_bytes = size_t(e) * hidden * 2;
+  std::vector<uint8_t> gu_buf(gu_bytes, 0), dn_buf(dn_bytes, 0), rt_buf(rt_bytes, 0);
+  flyx_tensor_view views[3] = {};
+  views[0].name = "gate_up";
   views[0].dtype = FLYX_DT_GGML_NVFP4;
   views[0].ndim = 3;
-  views[0].shape[0] = 64;
-  views[0].shape[1] = 2048;
-  views[0].shape[2] = 2048;
-  views[0].nbytes = size_t(64) * 2048 * 2048 / 2;
+  views[0].shape[0] = e;
+  views[0].shape[1] = 2 * inter;
+  views[0].shape[2] = hidden;
+  views[0].data = gu_buf.data();
+  views[0].nbytes = gu_bytes;
+  views[1].name = "down";
   views[1].dtype = FLYX_DT_GGML_NVFP4;
   views[1].ndim = 3;
-  views[1].shape[0] = 64;
-  views[1].shape[1] = 2048;
-  views[1].shape[2] = 1024;
-  views[1].nbytes = size_t(64) * 2048 * 1024 / 2;
-  flyx_weight weights[2] = {};
+  views[1].shape[0] = e;
+  views[1].shape[1] = hidden;
+  views[1].shape[2] = inter;
+  views[1].data = dn_buf.data();
+  views[1].nbytes = dn_bytes;
+  views[2].name = "router";
+  views[2].dtype = FLYX_DT_BF16;
+  views[2].ndim = 2;
+  views[2].shape[0] = e;
+  views[2].shape[1] = hidden;
+  views[2].data = rt_buf.data();
+  views[2].nbytes = rt_bytes;
+  flyx_weight weights[3] = {};
   weights[0].t = &views[0];
   weights[1].t = &views[1];
+  weights[2].t = &views[2];
   flyx_block blk{};
   blk.kind = FLYX_BLOCK_MOE;
-  blk.moe.n_experts = 64;
+  blk.moe.n_experts = e;
   blk.moe.top_k = 4;
-  blk.moe.hidden = 2048;
-  blk.moe.inter = 1024;
+  blk.moe.hidden = hidden;
+  blk.moe.inter = inter;
   blk.moe.gate_up = 0;
   blk.moe.down = 1;
+  blk.moe.router = 2;
+  blk.moe.router_bias = -1;
   blk.moe.gate = blk.moe.up = -1;
   flyx_model_desc desc{};
-  desc.n_weights = 2;
+  desc.n_weights = 3;
   desc.weights = weights;
   desc.n_blocks = 1;
   desc.blocks = &blk;
@@ -3406,6 +3425,55 @@ void resolve_expert_path_guards() {
   resolve_expert_path(desc, &o2, &why2, /*held_pinned=*/64ull << 20, /*device_vram=*/1ull << 30);
   require(o2.expert_direct && why2.find("17179869184") == std::string::npos,
           ("resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2).c_str());
+
+  // With expert_prefill_min=0, keep_expert_archive is false before resolve_expert_path in both estimate_options and
+  // open_model: host guard counts only ColdMatrix::data (no pinned bank archive), and estimate_load agrees with open.
+  BackendOptions o3 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
+  o3.keep_expert_archive = o3.expert_prefill_min != 0;
+  o3.host_room = 1ull << 20;
+  std::string why3;
+  resolve_nvfp4_decode(desc, &o3);
+  resolve_expert_path(desc, &o3, &why3, /*held_pinned=*/0, /*device_vram=*/1ull << 30);
+  require(o3.expert_direct && why3.find("17179869184") == std::string::npos,
+          ("resolve_expert_path with expert_prefill_min=0 and tiny host_room rejects CPU path cleanly: " + why3).c_str());
+  if (why3.find("host room") != std::string::npos)
+    require(why3.find("the CPU's copy of the cold experts") != std::string::npos,
+            ("expert_prefill_min=0 host-guard reason names only the CPU copy, not archive planes: " + why3).c_str());
+  {
+    // Verify estimate_load and resolve_expert_path agree with open's plan_offload when expert_prefill_min=0:
+    // keep_expert_archive is false before resolve_expert_path, so the host guard counts only ColdMatrix::data.
+    BackendOptions o4 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
+    o4.keep_expert_archive = o4.expert_prefill_min != 0;
+    BackendOptions with_arch = o4;
+    with_arch.keep_expert_archive = true;
+    with_arch.expert_direct = o4.expert_direct = false;
+    const OffloadPlan no_arch_plan = plan_offload(desc, o4);
+    const OffloadPlan with_arch_plan = plan_offload(desc, with_arch);
+    const uint64_t no_arch_bytes = no_arch_plan.pinned_bytes + no_arch_plan.pageable_bytes;
+    const uint64_t with_arch_bytes = with_arch_plan.pinned_bytes + with_arch_plan.pageable_bytes;
+    require(no_arch_plan.pinned_bytes < with_arch_plan.pinned_bytes && no_arch_bytes > 0 &&
+                no_arch_bytes < with_arch_bytes,
+            "expert_prefill_min=0 drops pinned archive bytes from plan_offload");
+    // A host_room between the two thresholds passes without the archive and fails with it.
+    const uint64_t mid_room = uint64_t(double(no_arch_bytes) / kCpuPathHostShare) + 1024;
+    require(cpu_path_fits_host(no_arch_bytes, mid_room) && !cpu_path_fits_host(with_arch_bytes, mid_room),
+            "mid_room separates no-archive and with-archive CPU path host footprints");
+    BackendOptions o5 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
+    o5.keep_expert_archive = o5.expert_prefill_min != 0;
+    o5.host_room = mid_room;
+    resolve_nvfp4_decode(desc, &o5);
+    resolve_expert_path(desc, &o5, nullptr, /*held_pinned=*/0, /*device_vram=*/0);
+    flyx_open_options oo{};
+    oo.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
+    oo.ple_host_room = mid_room;
+    flyx_load_estimate est{};
+    require(estimate_load(&desc, &oo, 0, 0, &est) == 0, "estimate_load succeeds for expert_prefill_min=0");
+    if (!o5.expert_direct) {
+      require(est.offload_pinned_bytes == no_arch_plan.pinned_bytes &&
+                  est.offload_pageable_bytes == no_arch_plan.pageable_bytes,
+              "estimate_load and open agree on CPU path without archive under mid_room");
+    }
+  }
 }
 
 void separate_gate_up_cpu_offload() {
