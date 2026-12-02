@@ -354,6 +354,8 @@ PcieCounters pcie_counters(bool query_cap) {
   out.valid = true;
 #endif
   return out;
+}
+
 // Whether a display is active on the card: the desktop's memory on it is what a headless card of the same memory
 // has to spare, so a tier measured on one is not the other's.  Display mode (a monitor connected) where the driver
 // does not tell the active state.
