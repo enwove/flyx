@@ -383,8 +383,6 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
   return true;
 }
 
-namespace {
-
 bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   for (const auto& t : tools) {
     const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
@@ -393,13 +391,32 @@ bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   return false;
 }
 
+bool has_function(const std::vector<ojson>& tools) {
+  for (const auto& t : tools) {
+    const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
+    if (f.is_object() && f.contains("name") && f["name"].is_string()) return true;
+  }
+  return false;
+}
+
+namespace {
+
+// A reply that must call a tool (tool_choice "required", Anthropic's "any", or a named tool) and a JSON answer: a reply
+// is one or the other, so asking for both is the request's fault (SGLang's rule), whatever the format could hold.
+// `required`, `format`: the request's names for the choice and the answer's format.
+bool call_or_json(const ReplyRules& r, const char* required, const char* format, std::string* err) {
+  if ((r.tools != ReplyRules::kRequired && r.tools != ReplyRules::kForced) || !r.json) return true;
+  return *err = std::string("tool_choice '") + required + "' or a named tool cannot be combined with " + format, false;
+}
+
 std::string responses_function_name(const std::string& scope, const std::string& name) {
   return scope.empty() ? name : scope + "." + name;
 }
 
-}  // namespace
-
-bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
+// rules_from_openai's reading, the JSON answer's format (the request's response_format) named `format` in what it
+// says (response_format, or the Responses API's text.format).
+bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err,
+                const char* format) {
   *out = {};
   if (const auto ptc = req.find("parallel_tool_calls"); ptc != req.end() && !ptc->is_null()) {
     if (!ptc->is_boolean()) return *err = "parallel_tool_calls must be a boolean", false;
@@ -421,16 +438,19 @@ bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyR
   }
   if (out->tools == ReplyRules::kForced && !has_tool(tools, out->forced))
     return *err = "tool_choice names the function '" + out->forced + "', which is not among the tools", false;
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
   // response_format: a JSON answer (when the reply is not a tool call).
+  const std::string named = format;
   if (const auto rf_it = req.find("response_format"); rf_it != req.end() && !rf_it->is_null()) {
-    if (!rf_it->is_object()) return *err = "response_format must be an object", false;
+    if (!rf_it->is_object()) return *err = named + " must be an object", false;
     const ojson& rf = *rf_it;
     std::string type = "text";
     if (rf.contains("type")) {
       if (!rf["type"].is_string())
-        return *err = "response_format type must be \"text\", \"json_object\" or \"json_schema\"", false;
+        return *err = named + " type must be \"text\", \"json_object\" or \"json_schema\"", false;
       type = rf["type"].get<std::string>();
     }
     if (type == "json_object") {
@@ -440,14 +460,20 @@ bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyR
       out->json = true;
       const auto js_it = rf.find("json_schema");
       if (js_it != rf.end() && !js_it->is_null() && !js_it->is_object())
-        return *err = "response_format.json_schema must be an object", false;
+        return *err = named + ".json_schema must be an object", false;
       const ojson& js = (js_it != rf.end() && js_it->is_object()) ? *js_it : rf;
       out->schema = js.contains("schema") ? js["schema"] : ojson(true);
     } else if (type != "text") {
-      return *err = "response_format type must be \"text\", \"json_object\" or \"json_schema\"", false;
+      return *err = named + " type must be \"text\", \"json_object\" or \"json_schema\"", false;
     }
   }
-  return true;
+  return call_or_json(*out, "required", format, err);
+}
+
+}  // namespace
+
+bool rules_from_openai(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
+  return chat_rules(req, tools, out, err, "response_format");
 }
 
 std::string reasoning_text(const ojson& item) {
@@ -591,7 +617,7 @@ bool rules_from_responses(const ojson& req, const std::vector<ojson>& tools, Rep
       chat["response_format"] = *fmt;
     }
   }
-  return rules_from_openai(chat, tools, out, err);
+  return chat_rules(chat, tools, out, err, "text.format");
 }
 
 bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, ReplyRules* out, std::string* err) {
@@ -632,9 +658,11 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   } else {
     return *err = "tool_choice type must be auto, any, tool or none", false;
   }
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && tools.empty())
-    return *err = "tool_choice requires a tool call, but no tools are given", false;
-  return true;
+  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
+    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                                : "tool_choice requires a tool call, but none of the tools is a function",
+           false;
+  return call_or_json(*out, "any", "output_config.format", err);
 }
 
 bool is_billing_line(std::string_view line) {

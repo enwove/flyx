@@ -152,7 +152,8 @@ def check_template_kwargs(exe, model, root):
         assert defaults["thinking"]["top_k"] == {"value": 0, "origin": "cli"}
         assert defaults["thinking"]["frequency_penalty"] == {"value": 0, "origin": "fallback"}
         assert defaults["warnings"] == ["recommended.sampling.default.min_p: unsupported, ignored"]
-        anthropic = {"thinking": {"type": "enabled"}, "output_config": {"effort": "high"}}
+        # The template writes no thinking markers: "adaptive" turns thinking on ("enabled" is refused there).
+        anthropic = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}
         routes = [
             ("chat/completions", {"messages": MESSAGES, "max_tokens": 1}, {"reasoning_effort": "high"}),
             ("responses", {"input": "hello", "max_output_tokens": 1}, {"reasoning": {"effort": "high"}}),
