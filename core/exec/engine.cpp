@@ -930,8 +930,13 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
   flyx_seq_layout layout = budget_.layout;  // the sessions' placement beside the passes chosen
   const int ctx = layout.max_ctx;
   auto cost = [&](int r, const flyx_seq_layout& l, const flyx_seq_size& s) {
-    const plan::PlanPoint p{restore->experts, std::min(l.device_positions, ctx), std::min(l.copy_host, s.copies),
-                            std::min(s.strata_from, ctx), double(s.qsa_round_bytes), double(s.qsa_prompt_bytes)};
+    // Named fields: positional ones put the QSA layers' bytes in `rows` once PlanPoint took it (r prices the passes).
+    const plan::PlanPoint p{.experts = restore->experts,
+                            .device_positions = std::min(l.device_positions, ctx),
+                            .hosted = std::min(l.copy_host, s.copies),
+                            .strata_from = std::min(s.strata_from, ctx),
+                            .qsa_round = double(s.qsa_round_bytes),
+                            .qsa_prompt = double(s.qsa_prompt_bytes)};
     return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link,
                                 restore->compute.empty() ? nullptr : &restore->compute);
   };

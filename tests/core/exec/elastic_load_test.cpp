@@ -88,6 +88,9 @@ uint64_t g_oom_residue = 0;
 uint64_t g_expert_bytes = 64ull << 20;  // an expert's bytes, every layer's, on the GPU or in host memory
 uint64_t g_expert_page_bytes = 0;       // when > 0, round offloaded resident expert bytes down to this page size
 uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its checkpoints), whatever its layout
+// A QSA model's session (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes): a round's reads into the QSA layers'
+// device caches and a prompt row's (0: the backend's).
+uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -600,6 +603,8 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
     }
   }
   if (!rc) out->host += g_session_host_bytes;
+  if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
+  if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
   if (!rc && g_strata) {
     constexpr int kFloor = 1024;
@@ -958,6 +963,7 @@ void reset_hooks() {
   g_expert_bytes = 64ull << 20;
   g_expert_page_bytes = 0;
   g_session_host_bytes = 0;
+  g_seq_qsa_round_bytes = g_seq_qsa_prompt_bytes = 0;
   g_session_bytes = 0;
   g_est_runtime = false;
   g_est_ctx.clear();
@@ -8272,6 +8278,20 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       check(same.load(model, given, &err) && same.prefill_chunk() == 256 && !restored.empty() &&
                 tokens(same, 300) == restored,
             "the restored passes give the tokens of the same split at its own 256-row passes: " + err);
+      // A QSA model's prompt rows read its QSA layers' groups from host memory past the positions on the GPU (here 16 MiB
+      // a row, no round's reads): the 1,024 positions wider passes give up cost their prompts more than the passes
+      // save, 256 rows beside 2,048 positions.  Before: the restore's price took the round's bytes for PlanPoint::rows
+      // and the prompt's for a round's (positional fields past `rows`), so it priced no prompt read and widened.
+      const EngineOptions eo_qsa = streamed();
+      g_seq_qsa_prompt_bytes = 16ull << 20;
+      Engine q;
+      err.clear();
+      const bool q_loaded = q.load(model, eo_qsa, &err);
+      check(q_loaded && int(g_used_layers) - 1 == 7 && q.prefill_chunk() == 256 &&
+                q.kv_layout().device_positions == 2048,
+            "a QSA prompt's reads in the restore's price: 256 rows beside 2,048 positions (" +
+                std::to_string(q_loaded ? q.prefill_chunk() : -1) + " rows, " +
+                std::to_string(q_loaded ? q.kv_layout().device_positions : -1) + " positions): " + err);
     }
     // The estimate sizing the session (640 MiB of fixed state, its K/V in host memory) and the passes: the fit streams a
     // layer (7 of 8) or maps an expert a layer (7 of 8, mapped), and what the split leaves past the least session is
