@@ -545,9 +545,11 @@ blocks_round = [
 # moe_gate_up, passes of 8 rows: 1574 us with these rules, 1752 with the defaults (-10.2%), 1574 with the best for each
 # moe_gate_up, passes of 16 rows: 2917 us with these rules, 3301 with the defaults (-11.6%), 2917 with the best for each
 moe_gate_up = [
-  { types = ["IQ2_XXS", "IQ2_S"], rows = [1, 2], columns = 1, units = 1 },
+  { types = ["IQ2_XXS", "IQ2_S"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_XXS", "IQ2_S"], rows = [2, 2], columns = 1, units = 1 },
   { types = ["IQ2_XXS", "IQ2_S"], columns = 2, units = 1 },
-  { types = ["IQ2_XS"], rows = [1, 4], columns = 1, units = 1 },
+  { types = ["IQ2_XS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_XS"], rows = [2, 4], columns = 1, units = 1 },
   { types = ["IQ2_XS"], columns = 2, units = 1 },
   { types = ["IQ3_XXS"], columns = 1, units = 1 },
   { columns = 0, units = 0 },
