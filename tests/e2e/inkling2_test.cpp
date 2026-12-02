@@ -38,6 +38,7 @@
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
+#include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/plan/plans.h"
 #include "core/render/chat.h"
@@ -3620,16 +3621,29 @@ void test_prefill_loans_exec(const std::string& model_path) {
   // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every
   // expert plane (granularity over the smallest plane's bytes an expert, here more than the two resident: all of
   // them), each leg timed apart (the mock's shrink 2 ms and grow 8 ms an expert: asymmetric); the temporary
-  // workspace's line goes through two temporary plans lowered and freed at load (the mock's lowering 30 ms; the load's
-  // pass, 256 rows, does not fit beside the shared buffers and is tried again at 128), not the load's whole plan build.
+  // workspace's line goes through the temporary plans the load's pass probe lowers and frees past its own pass, after
+  // their lends (the mock's lowering 30 ms), not the load's whole plan build.  The strata profile cache is off for this
+  // load: the earlier subtests' loads of this configuration kept their probe's (Engine::time_loan_passes), lowered in
+  // no time, which a load would read instead of timing.
   {
     g_loan_mock.reset(2048);
     g_loan_mock.granularity = 1ull << 30;
     g_loan_mock.temporary_lower_ms = 30;
     std::string err;
+    auto set_profile_dir = [](const char* value) {
+#if defined(_WIN32)
+      _putenv_s(env::kStrataProfileDir, value);
+#else
+      if (*value) setenv(env::kStrataProfileDir, value, 1);
+      else unsetenv(env::kStrataProfileDir);
+#endif
+    };
     {
+      const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+      set_profile_dir("off");
       Engine e;
       check(e.load(model_path, make_opts("auto"), &err), "loan subtest H load: " + err);
+      set_profile_dir(saved_dir.c_str());
       const std::vector<int> seed(g_loan_mock.residency_history.begin(), g_loan_mock.residency_history.end());
       check(seed.size() >= 2 && seed[0] == 0 && seed[1] == 2,
             "loan subtest H: the seed stepped past a piece in every plane (2 -> 0 -> 2 experts)");
@@ -3640,7 +3654,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
       const plan::WorkspaceCost ws = e.loan_workspace_cost();
       check(ws.measured && ws.alloc.at(double(g_loan_mock.ws_for(256))) >= 25 &&
                 ws.alloc.at(double(g_loan_mock.ws_for(256))) < 120,
-            "loan subtest H: the workspace's lowering timed on two temporary plans (~30 ms each, " +
+            "loan subtest H: the workspace's lowering timed on the probe's temporary plans (~30 ms each, " +
                 std::to_string(ws.alloc.at(double(g_loan_mock.ws_for(256)))) + " ms at 256 rows)");
       GenerateResult r{};
       check(same_tokens(run_gen(e, prompt_1024, 12, &r), want_1024) && g_loan_mock.current_experts == 2,
