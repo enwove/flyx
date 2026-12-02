@@ -238,8 +238,10 @@ struct BackendOptions {
   // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
   bool expert_cpu_gpu_order = false;
   // Under expert_cpu_order=gpu with the bank archive kept, compute cold NVFP4 and Q8_0 experts directly from the bank
-  // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0.
-  bool expert_cpu_planes = false;
+  // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0, which
+  // keeps the copy (for comparison).  On by default: the same bits, no slower anywhere measured, and the cold experts
+  // held once (a pageable copy Windows paged out after the load, the first request then decoding at half speed).
+  bool expert_cpu_planes = true;
   // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
   // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
   bool expert_split_strict = false;
