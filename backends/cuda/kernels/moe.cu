@@ -3018,7 +3018,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   // A prefill pass of more than FLYX_MAX_ROWS rows (the pass's, Launch::pass_rows, where a caller splits one); a round
   // of any width (Launch::round_rows: a wide lookup round's 17..64 rows too) takes a round's kernels and inputs, every
   // row a 1..16-row round's bits
-  const bool pass = (L.pass_rows ? L.pass_rows : rows) > FLYX_MAX_ROWS && !L.round_rows;
+  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
+  const bool pass = pass_rows > FLYX_MAX_ROWS && !L.round_rows;
   // MXFP4 experts with MXFP8 inputs (every pass, or prefill passes alone): sm_120a's block-scaled tensor cores
   if (W.packed() && (W.blk.mxfp8 || (W.blk.mxfp8_q8 && pass))) {
     if (W.blk.dtype != FLYX_DT_GGML_MXFP4 || !sc || !sc->tasks || !sc->pairs || !sc->q8_a || !sc->q8_d ||
@@ -3116,10 +3117,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-    const int pass = L.pass_rows ? L.pass_rows : rows;
     const bool mmq = !W_up && ops->mmq && (!fuse_act || W.N == 2 * I);
     const int chunk =
-        moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(K), W.blk.q8 && mmq);
+        moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass_rows, W.n_experts, top_k, size_t(K), W.blk.q8 && mmq);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
@@ -3133,7 +3133,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
-      const int mma = (!W_up && can_q8 && has_sc && !ops->rounds_only) ? moe_mma_rows(L, pass, rc, M, W.n_experts, mmq) : 0;
+      const int mma =
+          (!W_up && can_q8 && has_sc && !ops->rounds_only) ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -3225,7 +3226,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     throw std::runtime_error("moe_down: pre-staged BF16 input requires an NVFP4 round or a pass on MXFP4 bf16 experts");
   if (act8 && !moe_mxfp4_act8_staged(W, rows, L, sc))
     throw std::runtime_error("moe_down: pre-staged 8-bit input requires a pass on MXFP4 experts");
-  const bool pass = (L.pass_rows ? L.pass_rows : rows) > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
+  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
+  const bool pass = pass_rows > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
   if (W.packed() && (W.blk.mxfp8 || (W.blk.mxfp8_q8 && pass))) {  // MXFP8 inputs (moe_gate_up)
     const bool has_down = sc && sc->down_buf && sc->tasks && sc->pairs && sc->q8_a && sc->q8_d &&
                           W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
@@ -3325,8 +3327,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     if (!ops) throw std::runtime_error("moe_down: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc =
         sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-    const int pass = L.pass_rows ? L.pass_rows : rows;
-    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(top_k) * K,
+    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass_rows, W.n_experts, top_k, size_t(top_k) * K,
                                        W.blk.q8 && ops->mmq);
     if (q8_ready && (rows > chunk || !W.blk.q8 || !sc || !sc->q8_a || !sc->q8_d || !sc->down_buf ||
                      (ops->mins && (!sc->q8_s || K % 128 != 0)) ||
@@ -3343,7 +3344,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (can_q8 && !q8_ready &&
           stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
-      const int mma = can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass, rc, M, W.n_experts, ops->mmq) : 0;
+      const int mma =
+          can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq) : 0;
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
