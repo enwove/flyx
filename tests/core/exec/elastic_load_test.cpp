@@ -8234,8 +8234,9 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               std::get<3>(jf_cold));
   }
 
-  // Item 6a: Runtime staleness self-healing (Engine::observe_prefill_compute): a bogus cached curve (500/600/700 ms)
-  // survives 2 consecutive mismatched clean full-width prompts and is automatically deleted on the 3rd.
+  // Item 6a: Runtime staleness self-healing (Engine::observe_prefill_compute): a bogus cached curve (5000/6000/7000 ms)
+  // survives 2 consecutive mismatched clean full-width prompts and is automatically deleted on the 3rd; prompts
+  // prefilled beside another generation under way are not compared at all.
   {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pr129-stale").string();
@@ -8312,6 +8313,22 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
           GenerateResult res;
           return generate(s, rq, {}, &res, &gerr) == 0;
         };
+        // Beside another generation under way (one begun on another session: a scheduler's second request, a C API
+        // caller's on another thread) the device is not a prefill's alone: three such prompts, each as far from the
+        // curve, count for nothing, the cache stays and the streak below starts from none.
+        bool shared_ok = true;
+        {
+          Session other(&e);
+          GenerateRequest ro;
+          ro.prompt.assign(8, 1);
+          ro.max_new_tokens = 1;
+          Generation running(&other, ro, {});
+          for (int i = 0; i < 3; ++i) shared_ok = shared_ok && run_clean();
+        }
+        const bool exists_shared = std::filesystem::exists(files[0], ec);
+        check(shared_ok && exists_shared,
+              "observe_prefill_compute counts no prompt prefilled beside another generation (exists: " +
+                  std::to_string(exists_shared) + ")");
         const bool p1 = run_clean();
         const bool exists1 = std::filesystem::exists(files[0], ec);
         const bool p2 = run_clean();

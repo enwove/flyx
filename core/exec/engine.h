@@ -593,8 +593,10 @@ class Engine {
   // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
   // change.  Returns the epoch it records under.
   uint64_t plan_record(PlanChange change);
-  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
-  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
+  // Compares a clean non-host-K/V prompt within the probed depth range, prefilled with the device to itself (its
+  // generation the engine's only one from its start to its first token, Generation::finish_prefill), against a
+  // disk-cached pass-compute curve, invalidating the cache file after consecutive large same-direction divergences so
+  // the next load re-measures.
   void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
  private:

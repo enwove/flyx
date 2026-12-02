@@ -200,6 +200,7 @@ bool Generation::start() {
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (req_.park_previous) s_->park_for(prompt, &result_.parked, media);
   started_ms_ = os::now_ms();
+  prefill_epoch_ = e_->generation_epoch();
   std::string err;
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
@@ -634,8 +635,12 @@ bool Generation::finish_prefill() {
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
-  if (!multimodal && !prefill_loaned_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
-      n_ <= s_->plan().layout.device_positions) {
+  // The pass-compute curve is one session's passes with the device to themselves: a prefill that shared it (another
+  // generation of the engine under way, the scheduler's other requests or a C API caller's on another thread, or
+  // begun or ended since its start) took their work's time too, and tells nothing of the curve.
+  const bool unshared = e_->generations() == 1 && e_->generation_epoch() == prefill_epoch_;
+  if (!multimodal && unshared && !prefill_loaned_ && result_.usage.reused_tokens == 0 && !replayed_first_ &&
+      tail_start_ < 0 && n_ <= s_->plan().layout.device_positions) {
     e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
   }
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint

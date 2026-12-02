@@ -274,6 +274,9 @@ class Generation {
   int n_ = 0;                      // prompt tokens
   int max_new_ = 0;
   double started_ms_ = 0, decoding_ms_ = 0;
+  // Engine::generation_epoch() at started_ms_: where it moved by the first token, another generation of the engine
+  // began or ended during the prefill (finish_prefill).
+  uint64_t prefill_epoch_ = 0;
   // prefill
   std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
   size_t cut_ = 0;
