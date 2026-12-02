@@ -2705,9 +2705,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ld_proj = n.proj;
   s->ld_act = n.act;
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
-  // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them.
+  // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them; none
+  // where no mapped layer gathers (gather_bytes: biased layers read their experts in place).
   if (s->own.gather_rows < 0)
-    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather
+    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather &&
+                                 m->offload->mapped_experts().gather_bytes(1)
                              ? m->offload->mapped_experts().planned_rows()
                              : 0;
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
