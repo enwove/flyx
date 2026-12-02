@@ -6,7 +6,8 @@
 #
 #   run_tiers.sh fetch  CONFIG [tiers|ref|drafters|oneoff]...  download into $MODELS and the Hugging Face cache
 #   run_tiers.sh speed  CONFIG    every tier x drafter on the four drafter workloads, $REPS reps (the timing GPU;
-#                                 CARD=<V> or <V>h on a real card: each loaded as fit loads that card)
+#                                 CARD=<V> or <V>h on a real card: each loaded as fit loads that card, into
+#                                 $OUT/speed.<V>G or speed.<V>hG)
 #   run_tiers.sh oneoff CONFIG    one short greedy prompt per ONEOFF file, output kept for reading
 #   run_tiers.sh kl     CONFIG    KL / top-1 / ppl of every tier against the reference (a GPU that holds it)
 #   run_tiers.sh fit    CONFIG    every tier x drafter loaded as on each card of VRAM_SIZES x RAM_SIZES (this GPU,
@@ -21,7 +22,7 @@
 #   run_tiers.sh manifest CONFIG  $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit): per card the
 #                                 tiers to publish it with, for flyx run to pick from (README step 7)
 #   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
-#                                 max, VRAM_OTHERS held, half of RANK_RAM for K/V), its drafter and context against
+#                                 max, VRAM_OTHERS held, half of RANK_RAM for flyx), its drafter and context against
 #                                 fit's for the card of this size
 #
 # A tier is one GGUF file (a split GGUF is not one).
@@ -30,7 +31,8 @@
 # with thinking, 2048), each configuration run as `flyx run` ships. The first rep of every drafted configuration that
 # ran must be plain decoding's first that ran, text byte for byte (greedy); a difference goes to $OUT/mismatches.txt
 # and is a bug to report, as does a workload no plain or no drafted rep ran (nothing compared). speed starts over:
-# it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all).
+# it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all);
+# with CARD, its own speed.<CARD>G and nothing else.
 # Peak VRAM: nvidia-smi's memory.used sampled every 200 ms over a configuration's runs.
 # KL: bench/quality/kld over KL_TEXTS (the config's, or texts/code.txt, texts/en.txt and bench/quality/texts/zh.txt;
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
@@ -38,18 +40,18 @@
 #
 # Fit: a card of V GB (as sold; card_mib gives the memory.total of the smallest common card of that size) with
 # VRAM_OTHERS GiB held by the system and other programs (Windows' desktop, a browser) is this GPU with --vram-reserve
-# holding back the rest; a machine of R GiB of RAM gives flyx half of it for K/V (--kv-ram R/2, the other half for
-# other programs). Each load is `flyx run --ctx max` with a short prompt: the context the model gets, how much of it
-# stays on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it, and whether flyx dropped the
-# drafter or kept it with 4-bit layers to fit are read from its log. Speed is each card's own: flyx streams layers to
-# hold the context where the card cannot, which slows every token whatever the prompt, so run_tiers.sh speed with
-# CARD=<V> (a desktop card) or <V>h (headless) loads each configuration as fit loads that card (--ctx max, the card's
-# memory, half of RANK_RAM for K/V; README step 6), and the timing GPU's speeds (marked *) stand in for a card not
-# timed so. A tier slower than MIN_TOK_S on a card is not offered for it. The GPU must be at least
-# the largest card, the machine's free RAM at least half the largest RAM size; a larger GPU does not model the runtime
-# flyx takes on a smaller one, so the card table's loads are each card's own (README step 6). table offers two tiers
-# per card, ranked at RANK_RAM: the best KL that gets MIN_CTX tokens, and the best KL that gets the model's own
-# context, each at MIN_TOK_S or more.
+# holding back the rest; a machine of R GiB of RAM gives flyx half of it (the other half for other programs) for its K/V
+# and the layers it streams from RAM together (ram_flags: --kv-ram and --ram-reserve). Each load is `flyx run --ctx max`
+# with a short prompt: the context the model gets, how much of it stays on the GPU, whether flyx streamed some of the
+# tier's layers from RAM to hold it, and whether flyx dropped the drafter or kept it with 4-bit layers to fit are read
+# from its log. Speed is each card's own: flyx streams layers to hold the context where the card cannot, which slows
+# every token whatever the prompt, so run_tiers.sh speed with CARD=<V> (a desktop card) or <V>h (headless) loads each
+# configuration as fit loads that card (--ctx max, the card's memory, half of RANK_RAM; README step 6), and the timing
+# GPU's speeds (marked *) stand in for a card not timed so. A drafted tier slower than MIN_TOK_S on a card is not
+# offered for it. The GPU must be at least the largest card, the machine's available RAM at least half the largest RAM
+# size (a load beyond it is skipped); a larger GPU does not model the runtime flyx takes on a smaller one, so the card
+# table's loads are each card's own (README step 6). table offers two tiers per card, ranked at RANK_RAM: the best KL
+# that gets MIN_CTX tokens, and the best KL that gets the model's own context, each drafted at MIN_TOK_S or more.
 #
 # speed and kl may run on two machines (an unquantized 27B is 55 GB, more than most timing GPUs hold): copy both
 # machines' $OUT into one directory (speed/, sizes.tsv, mismatches.txt, kl/) and run the table phase there.
@@ -70,7 +72,7 @@ VRAM_SIZES=(8 12 16 20 24 32)  # GB as sold: the cards to fit (the configuration
 RAM_SIZES=(16 32 48 64)        # GiB of the machine's RAM
 RANK_RAM=32                    # the RAM size (one of RAM_SIZES) the tiers offered for a card are ranked at
 MIN_CTX=32768                  # the fewest tokens of context a tier offered for a card gets
-MIN_TOK_S=100                  # the slowest decode (tok/s, the card's own) a tier offered for a card has
+MIN_TOK_S=100                  # the slowest decode (tok/s, the card's own) a drafted tier offered for a card has
 VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold (a desktop: Windows', a browser)
 HEADLESS=1                     # fit also loads each card headless (nothing else holds its memory: <V>hG in fit/)
 PPL_BASIS=                     # models with the same (one tokenizer) are ranked against each other by ppl (--cards)
@@ -159,25 +161,33 @@ trap 'stop_sampler; exit 130' INT TERM
 
 speed() {
   source "$FLYX_SRC/bench/drafters_27b_common.sh"  # set_workload_args: the drafter benchmark's workloads
-  local card_flags=() total kv
+  # The timing GPU's run: its tier directories in $OUT/speed, the rest in $OUT. A real card's (CARD): all of it in
+  # $OUT/speed.<CARD>G, the directory the table reads that card's speeds from, so that a timing run in the same $OUT
+  # stays.
+  local card_flags=() total ram root=$OUT/speed meta=$OUT
   if [ -n "${CARD:-}" ]; then  # a real card, each configuration loaded as fit loads it
+    if ! [[ $CARD =~ ^[0-9]+h?$ ]] || ! printf '%s\n' "${VRAM_SIZES[@]}" | grep -qx "${CARD%h}"; then
+      echo "speed: CARD=$CARD is no card of VRAM_SIZES (${VRAM_SIZES[*]}): <V> or <V>h (headless), as 16 or 16h" >&2
+      return 2
+    fi
     total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
-    kv=$(awk -v r="$RANK_RAM" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')
+    root=$OUT/speed.${CARD}G meta=$root
   fi
-  header | tee "$OUT/speed-header.txt"
-  [ -n "${CARD:-}" ] && echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" |
-    tee -a "$OUT/speed-header.txt"
-  : > "$OUT/sizes.tsv"
   # An earlier run's results would enter this one's medians and exclusions under this run's header.
-  rm -rf "$OUT/speed" "$OUT/failures.txt" "$OUT/mismatches.txt"
+  rm -rf "$root" "$meta/failures.txt" "$meta/mismatches.txt"
+  mkdir -p "$root"
+  header | tee "$meta/speed-header.txt"
+  [ -n "${CARD:-}" ] && echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" |
+    tee -a "$meta/speed-header.txt"
+  : > "$meta/sizes.tsv"
   local t d wl rep flags dir plain_text text
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     tier=$name tier_path=$path
-    dir=$OUT/speed/$tier
+    dir=$root/$tier
     mkdir -p "$dir"
-    if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$OUT/failures.txt"; continue; fi
-    printf '%s\t%s\n' "$tier" "$(stat -c %s "$tier_path")" >> "$OUT/sizes.tsv"
+    if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$meta/failures.txt"; continue; fi
+    printf '%s\t%s\n' "$tier" "$(stat -c %s "$tier_path")" >> "$meta/sizes.tsv"
     cat "$tier_path" > /dev/null  # into the page cache: every timed load reads it from memory
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
@@ -187,7 +197,10 @@ speed() {
         res=$(reserve "$total" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" \
           "$(card_mib "${CARD%h}")" "$others")
         [ -n "$res" ] || { echo "speed: this GPU has less free memory than a ${CARD}G card" >&2; return 1; }
-        card_flags=(--ctx max --vram-reserve "$res" --kv-ram "$kv")
+        ram=$(ram_flags "$RANK_RAM")
+        [ -n "$ram" ] || { echo "speed: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
+        # shellcheck disable=SC2206  # ram_flags' words
+        card_flags=(--ctx max --vram-reserve "$res" $ram)
       fi
       nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$dir/$d.vram" &
       sampler=$!
@@ -196,7 +209,7 @@ speed() {
           set_workload_args "$wl"
           # shellcheck disable=SC2086  # flags are words
           run "$dir" "$d" "$wl" "$rep" $flags "${card_flags[@]}" ||
-            echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$OUT/failures.txt"
+            echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$meta/failures.txt"
         done
       done
       stop_sampler
@@ -204,16 +217,16 @@ speed() {
       for wl in code cache list reason; do
         plain_text=$(first_ok "$dir" plain "$wl") text=$(first_ok "$dir" "$d" "$wl")
         if [ -z "$plain_text" ]; then
-          echo "$tier $d $wl: not compared, no plain rep ran" | tee -a "$OUT/mismatches.txt" >&2
+          echo "$tier $d $wl: not compared, no plain rep ran" | tee -a "$meta/mismatches.txt" >&2
         elif [ -z "$text" ]; then
-          echo "$tier $d $wl: not compared, no rep of it ran" | tee -a "$OUT/mismatches.txt" >&2
+          echo "$tier $d $wl: not compared, no rep of it ran" | tee -a "$meta/mismatches.txt" >&2
         elif ! cmp -s "$plain_text" "$text"; then
-          echo "$tier $d $wl: DIFFERENT from plain" | tee -a "$OUT/mismatches.txt" >&2
+          echo "$tier $d $wl: DIFFERENT from plain" | tee -a "$meta/mismatches.txt" >&2
         fi
       done
     done
   done
-  header | tee -a "$OUT/speed-header.txt"
+  header | tee -a "$meta/speed-header.txt"
 }
 
 oneoff() {
@@ -378,6 +391,22 @@ manifest() {
     { rm -f "$OUT/pack/flyx-tiers.json.tmp"; return 1; }
 }
 
+# ram_flags R: the flags giving flyx what a machine of R GiB of RAM gives it, half of it (the other half for other
+# programs), for its K/V and the layers it streams from RAM together: --kv-ram caps the K/V; --ram-reserve keeps the
+# rest of this machine's available memory free, which bounds the streamed layers (flyx's host room is the available
+# memory less it, and less the session's K/V there: core/plan/host_keep.cpp). Available: /proc/meminfo's
+# MemAvailable, within a cgroup v2 limit where one is set. Nothing when it is less than half of R.
+ram_flags() {
+  local cg=/sys/fs/cgroup headroom=
+  if [ -r "$cg/memory.max" ] && [ "$(cat "$cg/memory.max")" != max ]; then
+    headroom=$(awk -v max="$(cat "$cg/memory.max")" -v cur="$(cat "$cg/memory.current")" \
+      '$1 == "file" { printf "%d", max - (cur - $2) }' "$cg/memory.stat")
+  fi
+  awk -v r="$1" -v cg="$headroom" '/^MemAvailable:/ { a = $2 * 1024; if (cg != "" && cg + 0 < a) a = cg + 0
+                                     h = r / 2 * 1073741824; if (a < h) exit
+                                     printf "--kv-ram %.2f --ram-reserve %.2f", h / 1e9, (a - h) / 1e9 }' /proc/meminfo
+}
+
 # reserve TOTAL USED CARD_MIB OTHERS: the GB (10^9 bytes, what --vram-reserve takes) of this GPU's free memory beyond
 # what a card of CARD_MIB with OTHERS GiB held leaves flyx (MiB in), plus what flyx keeps free of that card by default
 # (--vram-reserve auto: the larger of 384 MiB and a 40th of the card, docs/server.md): an explicit --vram-reserve
@@ -392,7 +421,7 @@ reserve() {
 
 # verify: the packed files on this real card, loaded as fit loaded the tiers, against fit's card of this size
 verify() {
-  local dir=$OUT/verify t total used res card= v best= m kv tiers=("$@") known
+  local dir=$OUT/verify t total used res card= v best= m ram tiers=("$@") known
   total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
   for v in "${VRAM_SIZES[@]}"; do  # the card of VRAM_SIZES this one is: the nearest memory.total
     m=$(card_mib "$v")
@@ -411,8 +440,8 @@ verify() {
   done
   mkdir -p "$dir"
   header | tee "$dir/header.txt"
-  kv=$(awk -v r="$RANK_RAM" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')
-  echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (--kv-ram $kv)" | tee -a "$dir/header.txt"
+  echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (half of it for flyx)" |
+    tee -a "$dir/header.txt"
   for t in "${tiers[@]}"; do
     rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok"  # an earlier run's load is not this one's
     split_tier "$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')"
@@ -421,7 +450,10 @@ verify() {
     used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
     res=$(reserve "$total" "$used" "$(card_mib "$card")" "$VRAM_OTHERS")
     [ -n "$res" ] || { echo "verify: $used MiB of this GPU in use: less free than the card fit loaded" >&2; return 1; }
-    if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" --kv-ram "$kv" \
+    ram=$(ram_flags "$RANK_RAM")
+    [ -n "$ram" ] || { echo "verify: this machine has less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
+    # shellcheck disable=SC2086  # ram_flags' words
+    if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram \
          > "$dir/$t.out" 2> "$dir/$t.err"; then
       : > "$dir/$t.ok"
     fi
@@ -431,7 +463,7 @@ verify() {
 
 # fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
 fit() {
-  local dir=$OUT/fit t d v r flags res kv run_dir total used others
+  local dir=$OUT/fit t d v r flags res ram run_dir total used others
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
   mkdir -p "$dir"
   header | tee "$dir/header.txt"
@@ -453,16 +485,21 @@ fit() {
           continue
         fi
         for r in "${RAM_SIZES[@]}"; do
-          kv=$(awk -v r="$r" 'BEGIN { printf "%.2f", r / 2 * 1.073741824 }')  # half the RAM, in GB
+          ram=$(ram_flags "$r")
+          if [ -z "$ram" ]; then
+            echo "$tier $d ${v}G ${r}G: half of it larger than this machine's available RAM, skipped" |
+              tee -a "$dir/failures.txt"
+            continue
+          fi
           run_dir=$dir/${v}G.${r}G
           mkdir -p "$run_dir"
-          # shellcheck disable=SC2086  # flags are words
+          # shellcheck disable=SC2086  # flags and ram_flags' are words
           if "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$res" \
-               --kv-ram "$kv" > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
+               $ram > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
             : > "$run_dir/$tier.$d.ok"
             echo "$tier $d ${v}G ${r}G: $(grep -o 'context [0-9]* tokens' "$run_dir/$tier.$d.err" | tail -1)"
           else
-            echo "$tier $d ${v}G ${r}G: did not load" >&2  # more RAM may: flyx streams layers from it
+            echo "$tier $d ${v}G ${r}G: did not load" >&2  # more RAM may: flyx streams layers into it
           fi
         done
       done

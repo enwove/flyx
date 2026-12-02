@@ -7,8 +7,9 @@ comparison of packed files loaded on a real card with fit's loads; --fit's
 two tiers per card: the lowest KL above --min-ctx and the lowest KL that gets the model's own context (one row when
 they are one tier), a tier's drafter the longest context then the fastest, a drafter flyx kept in 4 bits a candidate
 and one it dropped, plain decoding, a chooser, a tier above --max-kl or one slower than --min-tok-s on the card (its
-own speed, a headless card's speed.<V>hG) none, the layers flyx kept on the GPU where it streamed the rest, a card
-larger than the GPU not measured.
+own speed, a headless card's speed.<V>hG; the no-drafter row not held to it) none, a configuration not compared on a
+real card left out there alone, a card timed without its headless twin warned of, the layers flyx kept on the GPU
+where it streamed the rest, a card larger than the GPU not measured.
 
     python tests/bench/tiers/tiers_table_test.py
 """
@@ -215,6 +216,8 @@ with tempfile.TemporaryDirectory() as out:
           "fit: a headless card's own rows; a real card's own tok/s, else the timing GPU's marked *", text)
     check("Timed on: 12 GB: RTX 5070; * the timing GPU." in text and cards["gpus"] == {"12": "RTX 5070"},
           "fit: the GPU each card size was timed on, from its speed-header.txt", text)
+    _, _, err = run("--fit", out, "--cards", "12", "--ram", "16 32", "--rank-ram", "32", "B", "--", "plain", "mtp")
+    check("speed.12G but no speed.12hG" in err, "fit: a card timed without its headless twin warned of", err)
     check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
           "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
     check("nothing gets 32K" in rows.get(8, [[""] * 9])[0][7], "fit: a card where nothing loads", rows.get(8))
@@ -247,6 +250,12 @@ with tempfile.TemporaryDirectory() as out:
     code, rows, text = picks()
     check(rows.get("12 headless", [[""] * 9])[0][6] == "90.0", "fit: a headless card's own speeds (speed.<V>hG)",
           rows.get("12 headless"))
+    write(os.path.join(out, "speed.12hG", "speed-header.txt"),
+          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070 Ti, 600.1, 2 MiB, 12227 MiB\n")
+    code, rows, text = picks()
+    check("Timed on: 12 GB: RTX 5070; 12 GB headless: RTX 5070 Ti; * the timing GPU." in text
+          and json.load(open(os.path.join(out, "cards.json")))["gpus"] == {"12": "RTX 5070", "12h": "RTX 5070 Ti"},
+          "fit: a desktop card and its headless twin timed on two GPUs, both named", text)
     code, rows, text = picks("--min-tok-s", "200")
     check(code == 0 and "nothing gets 32K at 200 tok/s" in rows.get(12, [[""] * 9])[0][7]
           and "nothing gets 32K at 200 tok/s" in rows.get("12 headless", [[""] * 9])[0][7]
@@ -254,8 +263,22 @@ with tempfile.TemporaryDirectory() as out:
           "fit: --min-tok-s leaves out what decodes slower on the card (its own speed), marked slow",
           (rows.get(12), rows.get("12 headless"), text))
     code, rows, _ = picks("--min-tok-s", "342")
-    check([r[1:4] for r in rows.get(24, [])] == [["both", "B", "df"]],
-          "fit: --min-tok-s on the timing GPU's speeds where the card has none (A's 340 under 342)", rows.get(24))
+    check([r[1:4] for r in rows.get(24, [])] == [["both", "B", "df"], ["no drafter", "A", "plain"]],
+          "fit: --min-tok-s on the timing GPU's speeds where the card has none (A's 340 under 342); the no-drafter "
+          "row (A plain, 100) not held to it", rows.get(24))
+    # a load that failed on the 12 GB card (not compared there) leaves B's MTP out on that card alone; a text that
+    # differed on it, on every card
+    write(os.path.join(out, "speed.12G", "mismatches.txt"), "B mtp code: not compared, no rep of it ran\n")
+    code, rows, text = picks()
+    check(code == 0 and "nothing gets 32K" in rows.get(12, [[""] * 9])[0][7]
+          and [r[1:4] for r in rows.get("12 headless", [])] == [["both", "B", "mtp"]]
+          and "| 12 | B | mtp (mismatch) |" in text and "| 12 headless | B | mtp | " in text,
+          "fit: a real card's not-compared configuration left out on that card only", (rows.get(12), text))
+    write(os.path.join(out, "speed.12G", "mismatches.txt"), "B mtp code: DIFFERENT from plain\n")
+    code, rows, _ = picks()
+    check(rows.get("12 headless", [[""] * 9])[0][1] == "-",
+          "fit: a real card's differing text leaves the configuration out on every card", rows.get("12 headless"))
+    os.remove(os.path.join(out, "speed.12G", "mismatches.txt"))
 
     # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit
     picks()

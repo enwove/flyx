@@ -21,11 +21,13 @@ tok/s is the geometric mean of its four workloads' medians (tokens/round: the ar
 (--rank-ram, default the first) with their context at every RAM size: quality, the lowest KL of the tiers that get
 --min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the model's own context
 (one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest context, then the
-fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding (the first DRAFTER, itself a
-candidate only for a tier no drafter runs on, its file then recording none), it was timed, and flyx did not drop it
-to fit (keeping it with 4-bit layers is fine); --max-kl leaves out tiers above that KL (and tiers without one);
---min-tok-s leaves out configurations slower than that on the card (where flyx streams some of a tier's layers from
-RAM to hold the context, decoding slows: a card's own speeds, OUT/speed.<V>G or speed.<V>hG, are timed as fit loads);
+fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding wherever they ran and were
+compared on the timing GPU and on that card (the first DRAFTER, itself a candidate only for a tier no drafter runs on,
+its file then recording none), it was timed, and flyx did not drop it to fit (keeping it with 4-bit layers is fine);
+--max-kl leaves out tiers above that KL (and tiers without one); --min-tok-s leaves out configurations slower than
+that on the card (where flyx streams some of a tier's layers from RAM to hold the context, decoding slows: a card's
+own speeds, OUT/speed.<V>G or speed.<V>hG, are timed as fit loads), but not the no-drafter row, which offers plain
+decoding's speed for its quality by design;
 --choosers names the configurations that choose a drafter as they run (auto), which a packed file cannot record and
 so are no candidates. Then every load: its context at each RAM size, or why it is not a candidate.
 
@@ -94,12 +96,21 @@ def peak_vram(out, tier, drafter):
     return max(xs) / 1024 if xs else None
 
 
-def mismatches(out):
-    """The (tier, drafter) pairs whose drafted text was not plain decoding's: the timing GPU's and every real card's
-    (speed.<V>G/mismatches.txt)."""
-    paths = [os.path.join(out, "mismatches.txt")] + [os.path.join(out, d, "mismatches.txt") for d in (
-        os.listdir(out) if os.path.isdir(out) else []) if d.startswith("speed.")]
-    return {tuple(line.split()[:2]) for p in paths if os.path.exists(p) for line in open(p) if len(line.split()) >= 2}
+def mismatches(out, card=None):
+    """The (tier, drafter) pairs not to offer: those whose drafted text was not plain decoding's on the timing GPU or
+    any real card (speed.<V>G/mismatches.txt), wherever they ran, and those not compared (a rep that did not run) on
+    the timing GPU or, with card, on that card (a load that failed on a small card says nothing of a larger one)."""
+    def lines(d):
+        try:
+            return [x.split() for x in open(os.path.join(d, "mismatches.txt")) if len(x.split()) >= 2]
+        except OSError:
+            return []
+    cards = sorted(d for d in os.listdir(out) if d.startswith("speed.")) if os.path.isdir(out) else []
+    bad = {tuple(f[:2]) for f in lines(out)}
+    bad |= {tuple(f[:2]) for d in cards for f in lines(os.path.join(out, d)) if "DIFFERENT" in f}
+    if card is not None:
+        bad |= {tuple(f[:2]) for f in lines(os.path.join(out, f"speed.{card}G"))}
+    return bad
 
 
 def order(out, tier, drafters, choosers=()):
@@ -174,7 +185,8 @@ def gpu_name(d):
 def timed_on(gpus, timing):
     """The tables' line naming the GPU each card size was timed on (a size no consumer card has was a workstation
     card's: its speeds are that card's, not a consumer card's)."""
-    named = "; ".join(f"{v} GB: {gpus[v]}" for v in sorted(gpus, key=int))
+    named = "; ".join(f"{card_size(v)} GB{' headless' if v.endswith('h') else ''}: {gpus[v]}"
+                      for v in sorted(gpus, key=lambda v: (card_size(v), v)))
     return f"Timed on: {named + '; ' if named else ''}* {timing or 'the timing GPU'}."
 
 
@@ -182,7 +194,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         ppl_basis="", min_tok_s=None):
     if rank_ram not in rams:
         sys.exit(f"--rank-ram {rank_ram} is none of --ram {' '.join(rams)}")
-    mismatched = mismatches(out)
+    mismatched = {c: mismatches(out, c) for c in cards}
     speed = {(t, d): config(out, t, d) for t in tiers for d in drafters}
     # A real card's own speeds where run_tiers.sh speed ran on it as fit loads the card (OUT/speed.<V>G, a headless
     # card's speed.<V>hG); else the timing GPU's (marked *).
@@ -193,8 +205,13 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
             sys.exit(f"{out}/{sub}/speed: copy the real card's speed/ as {sub} (its tier directories directly in it)")
         if os.path.isdir(os.path.join(out, sub)):
             card_speed[c] = {(t, d): config(out, t, d, sub) for t in tiers for d in drafters}
-    gpus = {str(card_size(c)): g for c in cards if (g := gpu_name(os.path.join(out, f"speed.{c}G")))}
+    gpus = {str(c): g for c in cards if (g := gpu_name(os.path.join(out, f"speed.{c}G")))}
     timing = gpu_name(out)
+    for c in cards:  # a card timed without its twin: the twin's speeds would be the timing GPU's, its picks too
+        twin = str(c)[:-1] if str(c).endswith("h") else f"{c}h"
+        if c in card_speed and twin in map(str, cards) and twin not in card_speed:
+            print(f"warning: speed.{c}G but no speed.{twin}G: card {twin} is ranked by the timing GPU's speeds (*), "
+                  f"card {c} by its own (time it: run_tiers.sh speed with CARD={twin})", file=sys.stderr)
 
     def tok_s(c, t, d):
         own = card_speed.get(c, {}).get((t, d))
@@ -212,12 +229,12 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
              for c in cards for r in rams for t in tiers for d in drafters}
     own = max((ld["own"] for ld in loads.values() if ld), default=None)
 
-    def why_not(t, d):  # why a configuration that loads is no candidate, or None
-        if d == drafters[0] and any(why_not(t, x) is None for x in drafters[1:]):
+    def why_not(c, t, d):  # why a configuration that loads on card c is no candidate, or None
+        if d == drafters[0] and any(why_not(c, t, x) is None for x in drafters[1:]):
             return "plain decoding"  # the reference (DRAFTERS' first): the pick only for a tier no drafter runs
         if d in choosers:
             return "chooser"
-        if (t, d) in mismatched:
+        if (t, d) in mismatched[c]:
             return "mismatch"
         if not speed[(t, d)]:
             return "not timed"
@@ -241,8 +258,9 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
           "fastest. No drafter: a tier of lower KL than the long-context one that gets the model's own context only "
           "decoding plainly (--drafter none: slower). Headless: a card no desktop holds memory of. tok/s: the card's "
           "own, or * the timing GPU's"
-          + (f"; a configuration slower than {min_tok_s:g} tok/s on the card is not offered" if min_tok_s is not None
-             else "") + ". Layers: the tier's layers flyx kept on the GPU where it streamed the rest from RAM.\n")
+          + (f"; a drafted configuration slower than {min_tok_s:g} tok/s on the card is not offered (no drafter is "
+             "the user's trade of speed for quality: not held to it)" if min_tok_s is not None else "")
+          + ". Layers: the tier's layers flyx kept on the GPU where it streamed the rest from RAM.\n")
     print("| card GB | pick | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams)
           + " | tok/s | KL | ppl |")
     print("|" + "---|" * (7 + len(rams)))
@@ -253,7 +271,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         best = {}  # tier -> (drafter, context at rank_ram): its longest context, then its fastest drafter
         for t in tiers:
             ds = [d for d in drafters
-                  if why_not(t, d) is None and ctx_of(c, rank_ram, t, d) >= min_ctx and not slow(c, t, d)]
+                  if why_not(c, t, d) is None and ctx_of(c, rank_ram, t, d) >= min_ctx and not slow(c, t, d)]
             if ds:
                 d = max(ds, key=lambda d: (ctx_of(c, rank_ram, t, d), tok_s(c, t, d)[0]))
                 best[t] = (d, ctx_of(c, rank_ram, t, d))
@@ -269,8 +287,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         plain = drafters[0]
         bare = [t for t in tiers if own and ctx_of(c, rank_ram, t, plain) >= own and speed[(t, plain)]
                 and kl[t] is not None and (max_kl is None or kl[t] <= max_kl)
-                and (long_ is None or kl[t] < kl_key(long_)) and best.get(t, (None, 0))[1] < own
-                and not slow(c, t, plain)]
+                and (long_ is None or kl[t] < kl_key(long_)) and best.get(t, (None, 0))[1] < own]
         no_drafter = min(bare, key=kl_key) if bare else None
         picks = [("both", quality, best[quality][0])] if long_ == quality else [
             ("quality", quality, best[quality][0])] + ([("long context", long_, best[long_][0])] if long_ else [])
@@ -319,7 +336,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
                 if all(x == "no" for x in cells):
                     measured = any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G")) for r in rams)
                     cells = ["does not load" if measured else "not measured"] + [""] * (len(rams) - 1)
-                note = why_not(t, d) or ("slow" if slow(c, t, d) else None)
+                note = why_not(c, t, d) or ("slow" if slow(c, t, d) else None)
                 print(f"| {card_label(c)} | {t} | {d}{' (' + note + ')' if note else ''} | " + " | ".join(cells)
                       + " |")
 
