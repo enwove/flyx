@@ -907,6 +907,11 @@ struct flyx_bmodel : ModelAllocations {
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
+  // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
+  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
+  // a success for the process).
+  bool host_copy_tried = false;
+  double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
