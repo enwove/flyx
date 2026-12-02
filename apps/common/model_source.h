@@ -53,8 +53,8 @@ struct Fetched {
   std::vector<std::string> notes;     // for the log: a drafter published for this model, the MTP file taken
   std::vector<DrafterSource> drafter_sources;  // what the model drafts with: its own MTP layer, the files above
   std::vector<KnownDrafter> suggested;         // the verified drafters for it (known_drafters) not named
-  // the --drafter word flyx-tiers.json measured its chosen tier with on this card ("none": plain decoding); "": no
-  // tier chosen by a manifest
+  // the --drafter word flyx-tiers.json measured its chosen tier with on this card ("none": plain decoding, --no-spec);
+  // "": no tier chosen by a manifest
   std::string tier_drafter;
 };
 
@@ -94,7 +94,7 @@ struct TierChoice {
 struct TierPick {
   std::string file;    // one of `files` (a .flyx at the repository's top where `files` is empty)
   std::string reason;  // "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp ..."
-  std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("none": plain decoding)
+  std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("none": --no-spec)
 };
 bool pick_tier(const std::string& manifest, const std::vector<std::string>& files, const Machine& m,
                bool prefer_quality, TierPick* out, std::string* err);
@@ -163,12 +163,11 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
 // flyx-tiers.json picks for this machine (eo->prefer_quality).
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier);
 
-// The drafter a load of `f` takes from flyx-tiers.json (f.tier_drafter), where the manifest decides it: the load drafts
-// (eo.speculative) and names none (eo.drafter, FLYX_DRAFTER, or a drafter file: drafters_named); else "".  flyx run's
-// and flyx serve's loads alike.
-std::string tier_drafter_for(const Fetched& f, const EngineOptions& eo, bool drafters_named);
-// The log's line for a load taking flyx-tiers.json's drafter `drafter`.
-std::string tier_drafter_note(const std::string& drafter);
+// Gives *eo the drafting flyx-tiers.json measured `f`'s tier with (f.tier_drafter), where the manifest decides it: the
+// load drafts (eo->speculative) and names no drafter (eo->drafter, FLYX_DRAFTER, or a drafter file: drafters_named).
+// A drafter word sets eo->drafter; "none" (measured with --no-spec) clears eo->speculative, prompt lookup with it.
+// Returns the log's line, or "" where nothing was given.  flyx run's and flyx serve's loads alike.
+std::string take_tier_drafter(const Fetched& f, bool drafters_named, EngineOptions* eo);
 
 // A model's name for the API from its path: the file's name without .gguf / .flyx.
 // Local paths recognize those extensions in any case; Hub model IDs keep their published spelling.

@@ -1320,19 +1320,20 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
   };
 }
 
-std::string tier_drafter_for(const Fetched& f, const EngineOptions& eo, bool drafters_named) {
+std::string take_tier_drafter(const Fetched& f, bool drafters_named, EngineOptions* eo) {
   // The file's own list takes its first drafter wherever that one reaches the context asked, at any speed, and since
   // flyx streams layers to reach it (#70) the first can be the slower on a smaller card (Qwen3.8-27B UD-IQ4_XS on a
   // headless 16 GB card: DSpine at 115 tok/s streaming layers from RAM, MTP at 164 streaming none).
-  if (f.tier_drafter.empty() || !eo.speculative || !eo.drafter.empty() || drafters_named ||
+  if (f.tier_drafter.empty() || !eo->speculative || !eo->drafter.empty() || drafters_named ||
       !os::getenv_str(env::kDrafter).empty())
     return "";
-  return f.tier_drafter;
-}
-
-std::string tier_drafter_note(const std::string& drafter) {
-  return (drafter == "none" ? std::string("decoding plainly") : "drafting with " + drafter) +
-         ", as flyx-tiers.json measured this tier on this card";
+  const std::string as_measured = ", as flyx-tiers.json measured this tier on this card";
+  if (f.tier_drafter == "none") {  // measured with --no-spec: no prompt lookup either (--drafter none keeps it)
+    eo->speculative = false;
+    return "decoding plainly (--no-spec)" + as_measured;
+  }
+  eo->drafter = f.tier_drafter;
+  return "drafting with " + f.tier_drafter + as_measured;
 }
 
 bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool choose_tier) {
@@ -1348,10 +1349,8 @@ bool fetch_named(std::string* model, EngineOptions* eo, std::string* err, bool c
     if (f.drafters[i] != eo->drafter_files[i])
       std::fprintf(stderr, "flyx: %s is %s\n", eo->drafter_files[i].c_str(), f.drafters[i].c_str());
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx: %s\n", n.c_str());
-  if (const std::string d = tier_drafter_for(f, *eo, !eo->drafter_files.empty()); !d.empty()) {
-    eo->drafter = d;
-    std::fprintf(stderr, "flyx: %s\n", tier_drafter_note(d).c_str());
-  }
+  if (const std::string note = take_tier_drafter(f, !eo->drafter_files.empty(), eo); !note.empty())
+    std::fprintf(stderr, "flyx: %s\n", note.c_str());
   *model = f.model;
   eo->drafter_files = f.drafters;
   eo->mmproj_file = f.mmproj;

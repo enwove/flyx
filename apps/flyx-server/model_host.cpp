@@ -783,12 +783,10 @@ bool ModelHost::work(const Want& w, std::string* err) {
   retire(std::move(old));
   std::string why;
   double load_s = 0;
-  // The drafter flyx-tiers.json measured the tier with, for this load alone: the settings kept say what was asked.
+  // The drafting flyx-tiers.json measured the tier with, for this load alone: the settings kept say what was asked.
   EngineOptions eo = w.eo;
-  if (const std::string d = apps::tier_drafter_for(f, w.eo, !w.drafters.empty()); !d.empty()) {
-    eo.drafter = d;
-    std::fprintf(stderr, "flyx-server: %s\n", apps::tier_drafter_note(d).c_str());
-  }
+  if (const std::string note = apps::take_tier_drafter(f, !w.drafters.empty(), &eo); !note.empty())
+    std::fprintf(stderr, "flyx-server: %s\n", note.c_str());
   auto sched = open(w.model, f, eo, &load_s, &why);
   if (!sched) {
     std::fprintf(stderr, "flyx-server: %s did not load: none served\n", w.model.c_str());

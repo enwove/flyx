@@ -271,6 +271,8 @@ function formOf(w) {
            vramres: typeof w.vram_reserve === "number" ? String(w.vram_reserve) : "",
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
            name: w.name || "", lora: w.lora || "", loraPicked: false,
+           // --prefer, the tier a repository's flyx-tiers.json picks: kept as loaded ("": the server's own)
+           prefer: w.prefer === "quality" || w.prefer === "context" ? w.prefer : "",
            spec: w.speculative !== false, ...draftingOf(w), draftPicked: false,
            width: w.width === null || w.width === undefined ? "" : String(w.width), trees: w.draft_trees === true ? "on" : w.draft_trees === false ? "off" : "", lookup: w.lookup !== false,
            head: w.draft_head === "full" ? "full" : "", weights: normDraftWeights(w.draft_weights),
@@ -305,7 +307,7 @@ function loadBody(chosen, f, hasLoaded = false) {
   return Object.assign({ model: chosen, ctx, kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
                          kv_gpu: kvGpu >= 0 ? kvGpu : blankReserve,
                          vram_reserve: vramRes >= 0 ? vramRes : blankReserve, ram_reserve: ramRes >= 0 ? ramRes : blankReserve,
-                         name: name || null, lora: lora || null, speculative: f.spec },
+                         name: name || null, lora: lora || null, prefer: f.prefer || null, speculative: f.spec },
                        draft, adv, vis);
 }
 
@@ -325,6 +327,7 @@ function commandOf(b, shell) {
   if (typeof b.kv_gpu === "number") parts.push("--kv-gpu " + b.kv_gpu);
   if (b.vram_reserve !== undefined && b.vram_reserve !== null && b.vram_reserve !== "auto") parts.push("--vram-reserve " + b.vram_reserve);
   if (b.ram_reserve !== undefined && b.ram_reserve !== null && b.ram_reserve !== "auto") parts.push("--ram-reserve " + b.ram_reserve);
+  if (b.prefer) parts.push("--prefer " + b.prefer);
   if (!b.speculative) parts.push("--no-spec");
   if (b.drafter) parts.push("--drafter " + b.drafter);
   for (const d of b.drafters) parts.push("--drafter-file " + q(d));

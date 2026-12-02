@@ -1,7 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Check the Model page with Playwright against a stubbed server: the model served with its load settings (what a
-reload posts, the command line as real shells read it), a context memory cut short and why, the library (Hugging
-Face; this machine's folders with their models), a server with nothing loaded, and the Overview's way to the library.
+reload posts, --prefer kept, the command line as real shells read it), a context memory cut short and why, the
+library (Hugging Face; this machine's folders with their models), a server with nothing loaded, and the Overview's way
+to the library.
 Use --browser msedge for Edge."""
 import argparse
 import base64
@@ -487,6 +488,19 @@ def check_commands(page, open_page, want):
         sh_text = p2.locator("#mf-cmd").inner_text()
         assert sh_text.startswith(want_sh), sh_text
         p2.close()
+
+
+def check_prefer(open_page, want):
+    """A load's --prefer (the tier a repository's flyx-tiers.json picks) kept by a reload of other settings."""
+    for prefer in ("quality", "context", None):
+        loaded = dict(want, prefer=prefer) if prefer else dict(want)
+        page, server = open_page(telemetry(loaded))
+        page.locator("#mf-ctx").fill("4096")
+        args = command(page)
+        assert (args[args.index("--prefer") + 1] if "--prefer" in args else None) == prefer, args
+        confirm(page, "#mf-reload", "Reload")
+        assert server.posted[-1]["prefer"] == prefer, server.posted[-1]
+        page.close()
 
 
 def check_drafters(page, server, want):
@@ -1771,6 +1785,7 @@ def check(browser):
     check_drafters(page, server, want)
     check_vision(page, server, open_page, want)
     page.close()
+    check_prefer(open_page, want)
     check_context_limit(open_page, want)
     check_degraded_and_draft_weights(open_page, want)
     check_vram_apps(open_page, want)

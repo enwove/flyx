@@ -855,30 +855,41 @@ int main(int argc, char** argv) {
   set_env("HF_HUB_CACHE", "");
   fs::remove_all(tmp, ec);
 
-  // The drafter a load takes from flyx-tiers.json (flyx run's and flyx serve's): only where it drafts and names none.
+  // The drafting a load takes from flyx-tiers.json (flyx run's and flyx serve's): only where it drafts and names none.
   {
-    using flyx::apps::tier_drafter_for, flyx::apps::tier_drafter_note;
+    using flyx::apps::take_tier_drafter;
     flyx::apps::Fetched tiered;
     tiered.tier_drafter = "mtp";
-    flyx::EngineOptions eo;
     set_env("FLYX_DRAFTER", "");
-    check(tier_drafter_for(tiered, eo, false) == "mtp", "nothing named: the manifest's drafter");
+    flyx::EngineOptions eo;
+    check(take_tier_drafter(tiered, false, &eo) ==
+                  "drafting with mtp, as flyx-tiers.json measured this tier on this card" &&
+              eo.drafter == "mtp" && eo.speculative,
+          "nothing named: the manifest's drafter");
     tiered.tier_drafter = "none";
-    check(tier_drafter_for(tiered, eo, false) == "none" &&
-              tier_drafter_note("none") == "decoding plainly, as flyx-tiers.json measured this tier on this card",
-          "a pick measured decoding plainly: none, logged as such");
+    eo = {};
+    check(take_tier_drafter(tiered, false, &eo) ==
+                  "decoding plainly (--no-spec), as flyx-tiers.json measured this tier on this card" &&
+              !eo.speculative && eo.drafter.empty(),
+          "a pick measured with --no-spec: no drafting, prompt lookup included (as --no-spec, not --drafter none)");
+    eo = {};
     eo.speculative = false;
-    check(tier_drafter_for(tiered, eo, false).empty(), "--no-spec: none taken, nor logged");
-    eo.speculative = true;
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty(), "--no-spec: nothing taken, nor logged");
+    tiered.tier_drafter = "mtp";
+    eo = {};
     eo.drafter = "dspine";
-    check(tier_drafter_for(tiered, eo, false).empty(), "--drafter named: it, not the manifest's");
-    eo.drafter.clear();
-    check(tier_drafter_for(tiered, eo, true).empty(), "a drafter file named: the manifest's not taken");
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter == "dspine",
+          "--drafter named: it, not the manifest's");
+    eo = {};
+    check(take_tier_drafter(tiered, true, &eo).empty() && eo.drafter.empty() && eo.speculative,
+          "a drafter file named: the manifest's not taken");
     set_env("FLYX_DRAFTER", "mtp");
-    check(tier_drafter_for(tiered, eo, false).empty(), "FLYX_DRAFTER set: the manifest's not taken");
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty(),
+          "FLYX_DRAFTER set: the manifest's not taken");
     set_env("FLYX_DRAFTER", "");
     tiered.tier_drafter.clear();
-    check(tier_drafter_for(tiered, eo, false).empty(), "no tier chosen by a manifest: nothing");
+    check(take_tier_drafter(tiered, false, &eo).empty() && eo.drafter.empty() && eo.speculative,
+          "no tier chosen by a manifest: nothing");
   }
   return flyx::test::finish("model_source_test");
 }
