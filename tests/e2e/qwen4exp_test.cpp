@@ -19,6 +19,7 @@
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/session/session.h"
+#include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -865,8 +866,9 @@ void test_mapped_separate(const std::string& dir, bool fused) {
   // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
   // 4 MiB); at 16 and 24 they come to about as much.
   for (const auto& [split, smaller] : std::vector<std::pair<std::string, bool>>{
-           {",gpu_experts=0", true}, {",gpu_experts=8", true}, {",gpu_experts=16,expert_prefill_min=2", false},
-           {",gpu_experts=24,expert_gather=0", false}, {",gpu_experts=4,expert_overlap=0", true}}) {
+           {",gpu_experts=0", true}, {",gpu_experts=0,expert_adapt=0", true}, {",gpu_experts=8", true},
+           {",gpu_experts=16,expert_prefill_min=2", false}, {",gpu_experts=24,expert_gather=0", false},
+           {",gpu_experts=4,expert_overlap=0", true}}) {
     Engine e;
     load(e, split);
     const auto est = estimate(e, split);
@@ -879,7 +881,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
   }
   {  // residency moved at quiescence: every count, full residency's tokens; a count and back, the bytes exactly.  At
-     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), its Q4_0 up none.
+     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), and its Q4_0 up keeps its page too so
+     // all 16 resident slots are complete across every plane.
     Engine e;
     load(e, ",gpu_experts=16");
     const auto* api = e.api();
@@ -1381,6 +1384,37 @@ void test_qwen4_chat(const std::string& dir) {
   check(!admits(tok.encode("<tool_call>" + body + "</tool_call>", &client)), "never the tags spelled out in text");
 }
 
+void test_default_expert_prior(const std::string& dir) {
+  // Model-owned Qwen3.8-Flash-Next routing prior table (ABI 66 flyx_moe_block::expert_prior).
+  constexpr uint64_t known_router_first = 0x03ce13aa144af275ull;
+  constexpr uint64_t known_router_last = 0xa6591a8e98ccf275ull;
+  for (uint64_t fp : {known_router_first, known_router_last}) {
+    const auto prior = models::qwen4exp::default_expert_scores(fp, 512);
+    check(prior.size() == 512 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+          "Flash-Next router has trained routing count prior in models/qwen4exp/");
+  }
+  check(models::qwen4exp::default_expert_scores(known_router_first + 1, 512).empty() &&
+            models::qwen4exp::default_expert_scores(known_router_first, 256).empty(),
+        "unrecognized router or expert count returns empty prior");
+
+  // Synthetic tiny Qwen4Exp model must not spuriously match Flash-Next's routers.
+  ModelFile mf;
+  std::string err;
+  require(mf.open(dir + "/qwen4exp_parent.gguf", &err), "open tiny qwen4exp_parent ModelFile: " + err);
+  interfaces::ModelOptions mo;
+  auto mod = models::qwen4exp::open(mf, mo, &err);
+  require(mod != nullptr, "open tiny qwen4exp_parent model: " + err);
+  int moe_blocks = 0;
+  bool all_null = true;
+  const auto& desc = mod->desc();
+  for (int i = 0; i < desc.n_blocks; ++i)
+    if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+      ++moe_blocks;
+      if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
+    }
+  check(moe_blocks > 0 && all_null, "synthetic tiny qwen4exp leaves flyx_moe_block::expert_prior NULL");
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -1389,6 +1423,7 @@ int main(int argc, char** argv) {
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
+    if (backend == "cpu_ref") test_default_expert_prior(dir);
     fixture(dir + "/qwen4exp_coder", false, backend, fused);
     fixture(dir + "/qwen4exp_parent", true, backend, fused);
     {  // the parent packed (flyx pack): its table read through the .flyx file in every placement, disk's too

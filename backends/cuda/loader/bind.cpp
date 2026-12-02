@@ -842,17 +842,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
       throw std::logic_error("separately stored gate and up take cold experts only on mapped pages, all at one split");
     std::shared_ptr<ColdMatrix> gate_cold, up_cold, down_cold;
-    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, gate_cold);
-    f.up = L.expert_mat(b.up, hot, plan.direct, up_cold);
-    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold);
+    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, gate_cold, plan.layer_max_stride[size_t(b.gate)]);
+    f.up = L.expert_mat(b.up, hot, plan.direct, up_cold, plan.layer_max_stride[size_t(b.up)]);
+    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, plan.layer_max_stride[size_t(b.down)]);
     if (plan.direct && hot < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate), L.t(b.down)},
                                                   b.up, L.t(b.up), b.expert_prior);
   } else {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down);
+    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu,
+                             plan.layer_max_stride[size_t(b.gate_up)]);
+    f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, plan.layer_max_stride[size_t(b.down)]);
     if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
