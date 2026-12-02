@@ -433,6 +433,27 @@ int main(int argc, char** argv) {
               !chat_from_anthropic(ojson::parse(R"({"tools": "bad", "messages": [{"role": "user", "content": "hi"}]})"),
                                    &bad_m, &bad_t, &err),
           "malformed Anthropic system / tools refused");
+    // Claude Code sends its environment block (working directory, platform, git state) as a system turn inside
+    // the history, beside the request's top-level system: it stays a system turn where the client put it.
+    std::vector<ChatMessage> env;
+    std::vector<ojson> env_tools;
+    const ojson env_req = ojson::parse(R"({
+      "system": "You are a coding agent.",
+      "messages": [{"role": "user", "content": "Fix the test."},
+                   {"role": "system", "content": [{"type": "text", "text": "# Environment"},
+                                                  {"type": "text", "text": "Platform: linux."}]},
+                   {"role": "developer", "content": "Be brief."},
+                   {"role": "assistant", "content": "Working on it."}]})");
+    check(chat_from_anthropic(env_req, &env, &env_tools, &err) && env.size() == 5 && env[1].role == "user" &&
+              env[2].role == "system" && env[2].content == "# Environment\nPlatform: linux." &&
+              env[3].role == "system" && env[3].content == "Be brief." && env[4].role == "assistant",
+          "a system turn inside the Anthropic history keeps its place (" + err + ")");
+    check(!chat_from_anthropic(ojson::parse(R"({"messages": [{"role": "tool", "content": "out"}]})"), &bad_m, &bad_t,
+                               &err) &&
+              !chat_from_anthropic(
+                  ojson::parse(R"({"messages": [{"role": "system", "content": [{"type": "image", "source": {}}]}]})"),
+                  &bad_m, &bad_t, &err),
+          "an Anthropic tool turn and a non-text system block refused");
   }
 
   // The tiny model's own template writes no tool calls: tools are refused, plain chat renders.

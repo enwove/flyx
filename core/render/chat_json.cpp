@@ -831,6 +831,24 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
   return true;
 }
 
+bool parse_anthropic_system_turn(const ojson& m, const ojson& content, const AnthropicCache& cache,
+                                 std::vector<ChatMessage>* out, std::string* err) {
+  // A system turn inside the history, not the request's top-level `system`: Claude Code sends its environment
+  // block (working directory, platform, git state) this way.  A template renders a system turn wherever it
+  // stands (models/formats), so it keeps the place the client gave it.
+  ChatMessage cm{"system", "", std::nullopt, {}, ""};
+  for (const auto& b : content) {
+    const std::string type = str_or(b, "type");
+    if (type != "text") return *err = "system content block of type '" + type + "' is not supported", false;
+    if (!cm.content.empty()) cm.content += "\n";
+    cm.content += str_or(b, "text");
+    cache.mark_end(b, out->size() + 1, cm);
+  }
+  out->push_back(std::move(cm));
+  cache.mark_end(m, out->size(), out->back());
+  return true;
+}
+
 bool parse_anthropic_tools(const ojson& req, const AnthropicCache& cache, std::vector<ojson>* tools, std::string* err) {
   const auto it = req.find("tools");
   if (it == req.end() || it->is_null()) return true;
@@ -866,8 +884,10 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
   if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].empty())
     return *err = "messages must be a non-empty list", false;
   for (const auto& m : req["messages"]) {
-    const std::string role = str_or(m, "role");
-    if (role != "user" && role != "assistant") return *err = "message role must be 'user' or 'assistant'", false;
+    std::string role = str_or(m, "role");
+    if (role == "developer") role = "system";  // OpenAI's name for the same turn
+    if (role != "user" && role != "assistant" && role != "system")
+      return *err = "message role must be 'user', 'assistant' or 'system'", false;
     const auto field = m.find("content");
     if (field == m.end() || (!field->is_string() && !field->is_array()))
       return *err = "message content must be a string or a list of blocks", false;
@@ -875,6 +895,8 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
     if (content.is_string()) {
       out->push_back({role, content.get<std::string>(), std::nullopt, {}, ""});
       cache.mark_end(m, out->size(), out->back());
+    } else if (role == "system") {
+      if (!parse_anthropic_system_turn(m, content, cache, out, err)) return false;
     } else if (role == "assistant") {
       if (!parse_anthropic_assistant(m, content, cache, out, err)) return false;
     } else {
