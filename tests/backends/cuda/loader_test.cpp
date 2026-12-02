@@ -2417,6 +2417,34 @@ void env_aliases() {
               (std::string("NVFP4 decode: the defaults before q8x, and no exact SiTU or auto f16 pairs: ") + what)
                   .c_str());
     }
+    // Separate gate/up NVFP4 blocks (separate_gate_up = 1) resolve to q8x and moe_pairs_f16=1 too.
+    flyx_tensor_view sep_views[3] = {};
+    flyx_weight sep_weights[3] = {};
+    for (int i = 0; i < 3; ++i) {
+      sep_views[i].dtype = FLYX_DT_GGML_NVFP4;
+      sep_views[i].nbytes = 3600;
+      sep_weights[i].t = &sep_views[i];
+    }
+    flyx_block sep_block{};
+    sep_block.kind = FLYX_BLOCK_MOE;
+    sep_block.moe.separate_gate_up = 1;
+    sep_block.moe.gate_up = -1;
+    sep_block.moe.gate = 0;
+    sep_block.moe.up = 1;
+    sep_block.moe.down = 2;
+    flyx_model_desc sep_desc{};
+    sep_desc.n_weights = 3;
+    sep_desc.weights = sep_weights;
+    sep_desc.n_blocks = 1;
+    sep_desc.blocks = &sep_block;
+    {
+      BackendOptions o = resolved("", {});
+      std::string why;
+      resolve_nvfp4_decode(sep_desc, &o, &why);
+      require(o.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8 && o.kernels.moe_situ == kSituExact &&
+                  o.expert_cpu_gpu_order && o.kernels.moe_pairs_f16 && why.rfind("q8x", 0) == 0,
+              "NVFP4 decode: separate_gate_up NVFP4 blocks resolve to q8x and moe_pairs_f16");
+    }
   }
 
   // The options' own values: strict.

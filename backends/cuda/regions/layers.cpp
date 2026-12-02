@@ -2714,32 +2714,37 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st,
                   moe_situ_exact(L, R, f.gate_up));
     } else if (f.separate_gate_up) {
-      const bool sep_q8 = fused && !gather && ps.round && moe_round_q8(gate, R, K, H, msc) &&
-                          moe_round_q8(f.up, R, K, H, msc);
-      const bool sep_fuse = sep_q8 && gate.blk.dtype == f.up.blk.dtype && gate.N == I && f.up.N == I &&
-                            R <= FLYX_MAX_ROWS && f.situ_beta == 0.f && f.situ_linear_beta == 0.f;
+      const bool sep_q8 = fused && !gather && ps.round && moe_round_q8(gate, R, K, H, msc, L) &&
+                          moe_round_q8(f.up, R, K, H, msc, L);
+      const bool same_q8_fmt = gate.packed() == f.up.packed() &&
+                               (gate.packed() ? gate.blk.dtype == f.up.blk.dtype : (gate.q && f.up.q));
+      const bool sep_fuse = sep_q8 && same_q8_fmt && gate.N == I && f.up.N == I && R <= FLYX_MAX_ROWS;
+      const bool exact_situ = moe_situ_exact(L, R, gate);
       if (sep_fuse) {
-        grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, true, rv.b.moe_act, I, msc, L, pre_q8, act_bf16,
-                              &f.up);
+        grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
+                              msc, L, pre_q8, act_bf16, &f.up);
       } else if (sep_q8) {
+        act_bf16 = nullptr;
         const bool need_mins = moe_q8_mins(gate) || moe_q8_mins(f.up);
         if (!(staged_ok && x_staged_moe_q8) || (need_mins && !x_staged_moe_mins))
           moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
         moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L, true);
         grouped = moe_gate_up(moe_in, H, f.up, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I, msc, L, true);
-        if (moe_round_q8_down(f.down, R, K, I, msc, L)) {
+        if (!exact_situ && f.situ_beta == 0.f && f.situ_linear_beta == 0.f &&
+            moe_round_q8_down(f.down, R, K, I, msc, L)) {
           swiglu_moe_q8(rv.b.moe_gu, 2 * I, I, R * K, *msc, moe_q8_mins(f.down), st);
           down_q8_ready = true;
         } else {
-          swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
+          situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st, exact_situ);
         }
       } else {
+        act_bf16 = nullptr;
         // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
         // Keep projection(f.up, 1) after gate's GEMM so gather's shared scratch is not overwritten before gate reads it.
         moe_gate_up(moe_in, H, gate, ids, R, K, I, H, 0, 0, false, rv.b.moe_gu, 2 * I, msc, L);
         grouped = moe_gate_up(moe_in, H, projection(f.up, 1), ids, R, K, I, H, 0, 0, false, rv.b.moe_gu + I, 2 * I,
                               msc, L);
-        swiglu(rv.b.moe_gu, 2 * I, I, rv.b.moe_act, I, R * K, st);
+        situ_rows(rv.b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, rv.b.moe_act, I, R * K, st, exact_situ);
       }
     } else if (fused) {
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.situ_beta, f.situ_linear_beta, true, rv.b.moe_act, I,
