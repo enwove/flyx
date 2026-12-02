@@ -3,7 +3,9 @@
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
 #include "ops/vision/ref.h"
 
@@ -387,8 +389,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
   // A split round's spans are graphs of their own (SplitRound::capture): copies started ahead on the stage stream
-  // would cross them, so its attentions stage in their own stream (the same copies, so the same bits).
-  if (ps.split) staged.clear();
+  // would cross them, so its attentions stage in their own stream (the same copies, so the same bits).  A sampled
+  // (audited) visit keeps its transfers with the consumer too; ordinary launches retain their staged overlap.
+  if (ps.split || ps.audit) staged.clear();
   s->stage_begin(std::move(staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
@@ -404,9 +407,18 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   Pass cur = ps;
   cur.res = &res_state;
+  const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
+  auto next = visits.begin();
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (ps.audit && next != visits.end()) {
+      if (i == next->end) {
+        ps.audit->charge(s, next->kind, next->represents);
+        ++next;
+      }
+      if (next != visits.end() && i == next->begin) ps.audit->mark(s);
+    }
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -454,6 +466,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
   s->stage_end(ps.v.L.st);
+  if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   if (!prof) return;
   CK(cudaEventSynchronize(s->prof_ev[nn]));
   const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";
@@ -467,9 +480,218 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   ++s->prof[phase + "(passes)"].calls;
 }
 
+// A layer-major pass's MoE node (LayerMajor): its offloaded cold experts staged once for all of its sub-passes (the
+// mapped path's prompt slots, the CPU path's layer slots), from before the nodes ahead of it (forward_layer_major),
+// and released after the last; the sub-passes' calls read them where they are.
+class ExpertNodeHold {
+ public:
+  ExpertNodeHold(const Pass& first, const flyx_node& n, const Block* b) {
+    const auto* f = n.kind == FLYX_NODE_RUN && b ? std::get_if<MoeBlock>(b) : nullptr;
+    if (!f || first.round) return;
+    if (f->mapped && first.rows >= f->mapped->stage_min_rows) {
+      mapped_ = f->mapped->owner;
+      mapped_->hold_prefill(*f, first.v.L.st);
+    } else if (f->cold_gu && hybrid_hold_prefill(first, *f)) {
+      ps_ = &first;
+      cold_ = f;
+    }
+  }
+  ExpertNodeHold(const ExpertNodeHold&) = delete;
+  ~ExpertNodeHold() {
+    try {
+      if (mapped_) mapped_->release_prefill();
+      if (cold_) hybrid_release_prefill(*ps_, *cold_);
+    } catch (...) {  // the pass already failed: its error is the one reported
+    }
+  }
+
+ private:
+  ExpertAddressSpace* mapped_ = nullptr;
+  const Pass* ps_ = nullptr;
+  const MoeBlock* cold_ = nullptr;
+};
+
+// A layer-major pass (LayerMajor): every node over the sub-passes in turn, each sub-pass a pass of its own rows at its
+// own position (s->position and s->P moved to it), with its slot of the buffers a node leaves to the next and its own
+// AttnRes counters.  A streamed layer's weights are leased and an offloaded MoE's cold experts staged once a node.
+// The attentions' stagings are ordered node by node, a node's sub-passes in turn, each item copying ahead what was
+// written before its own sub-pass.  A session with pageable K/V (whose GPU tail ring holds a sub-pass's rows) moves
+// each pageable cache's rows of a sub-pass to host memory right after its attention's sub-pass, and stages in turn on
+// the pass's stream (no copy ahead: the next sub-pass's staging reads host memory the flush before it wrote).
+void forward_layer_major(const Pass& ps) {
+  auto* s = ps.s;
+  const flyx_bmodel* m = s->m;
+  const LayerMajor& lm = m->layer_major;
+  const cudaStream_t st = ps.v.L.st;
+  const int rows = ps.rows, subs = layer_major_subs(rows, lm.sub_rows), H = m->hidden;
+  if (subs > lm.slots || !lm.params) throw std::logic_error("cuda: a layer-major pass past its buffers");
+  std::vector<int> first(static_cast<size_t>(subs) + 1);
+  for (int j = 0; j <= subs; ++j) first[size_t(j)] = layer_major_first(rows, subs, j);
+  const int pos0 = s->position;
+  DevParams* const P0 = s->P;
+  struct Restore {
+    flyx_seq* s;
+    int position;
+    DevParams* P;
+    ~Restore() {
+      s->position = position;
+      s->P = P;
+    }
+  } restore{s, pos0, P0};
+  std::vector<ResState> res(static_cast<size_t>(subs));
+  std::vector<Pass> sub(static_cast<size_t>(subs), ps);
+  for (int j = 0; j < subs; ++j) {
+    Pass& q = sub[size_t(j)];
+    q.rows = first[size_t(j) + 1] - first[size_t(j)];
+    if (q.rows <= FLYX_MAX_ROWS) throw std::logic_error("cuda: a layer-major sub-pass of a round's rows");
+    q.v.b = layer_major_slot(m, ps.v.b, j, first[size_t(j)]);
+    q.sample_last = ps.sample_last && j + 1 == subs;
+    q.sub = j;
+    q.subs = subs;
+    q.embed_lo = nullptr;
+    if (ps.embed_lo) {
+      const int lo = ps.embed_lo[j], hi = ps.embed_lo[j + 1];
+      q.n_embeds = hi - lo;
+      q.embeds = hi > lo ? ps.embeds + size_t(lo) * size_t(H) : nullptr;
+      q.embed_rows = hi > lo ? ps.embed_rows + lo : nullptr;
+    }
+    if (ps.pos_3d) q.pos_3d = ps.pos_3d + size_t(first[size_t(j)]) * 3;
+    if (ps.mtp_pos_3d) q.mtp_pos_3d = ps.mtp_pos_3d + size_t(first[size_t(j)]) * 3;
+    res[size_t(j)].x_cur = q.v.b.x;
+    q.res = &res[size_t(j)];
+    params_at(P0, lm.params + j, first[size_t(j)], st);  // P at the sub-pass's first row
+  }
+  auto at = [&](int j) {
+    s->position = pos0 + first[size_t(j)];
+    s->P = lm.params + j;
+  };
+  const size_t nodes = ps.p->nodes.size();
+  const bool pageable = !s->page_layers.empty();
+  auto kv_of = [&](size_t i) {
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i]) return -1;
+    if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) return a->kv;
+    if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) return r->kv;
+    return -1;
+  };
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(s->st, &cs));
+  const bool prof = s->profile && cs == cudaStreamCaptureStatusNone;
+  if (prof)
+    while (s->prof_ev.size() < nodes + 1) {
+      cudaEvent_t e;
+      CK(cudaEventCreate(&e));
+      s->prof_ev.push_back(e);
+    }
+  if (prof) CK(cudaEventRecord(s->prof_ev[0], s->st));
+  // The attentions' stagings in the order they read them: node by node, its sub-passes in turn (forward_nodes'
+  // stage_kv at each sub-pass's position and rows; a prefill reads no copy).
+  std::vector<flyx_seq::StageItem> staged;
+  int parity = 0;
+  for (size_t i = 0; i < nodes && !pageable; ++i) {
+    const int kv_idx = kv_of(i);
+    if (kv_idx < 0) continue;
+    const KvBuf& kb = s->kv[size_t(kv_idx)];
+    if (!kb.vk) continue;
+    for (int j = 0; j < subs; ++j) {
+      at(j);
+      const int r = sub[size_t(j)].rows;
+      if (const int windows = s->windows(kb, r)) {
+        const int from = s->window_from(kb), len = s->window_len(kb), end_pos = s->position + r;
+        for (int w = 0; w < windows; ++w) {
+          const int w0 = from + w * len;
+          flyx_seq::StageItem x{kv_idx, false, w0, std::min(end_pos, w0 + len), parity};
+          x.pass_at = s->position;
+          x.pass_params = s->P;
+          staged.push_back(x);
+          parity = kb.wslot[1] >= 0 ? parity ^ 1 : 0;
+        }
+      } else if (!s->reads_direct(kb, r, false)) {
+        flyx_seq::StageItem x{kv_idx, false};
+        x.pass_at = s->position;
+        x.pass_params = s->P;
+        staged.push_back(x);
+      }
+    }
+  }
+  s->position = pos0;
+  s->P = P0;
+  s->stage_begin(std::move(staged), st);
+  // A MoE node's cold experts start their copies as soon as the MoE node before it let their slots go (after its last
+  // sub-pass's use of each), beside the nodes between them: the attention over every sub-pass.
+  auto moe_at = [&](size_t from) {
+    for (size_t k = from; k < nodes; ++k)
+      if (ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] && std::holds_alternative<MoeBlock>(*ps.p->block[k]))
+        return k;
+    return nodes;
+  };
+  size_t held = moe_at(0);
+  std::unique_ptr<ExpertNodeHold> hold;
+  if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
+  for (size_t i = 0; i < nodes; ++i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    const Block* blk = ps.p->block[i];
+    const bool takes_pending =
+        nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+    // The head of the pass's last row: the last sub-pass's.
+    const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
+    const int flushed_kv = pageable ? kv_of(i) : -1;
+    auto run_subs = [&] {
+      for (int j = last_only ? subs - 1 : 0; j < subs; ++j) {
+        at(j);
+        Pass& cur = sub[size_t(j)];
+        if (!takes_pending) flush_pending_post_conv(cur, true);
+        ps.p->impl[i]->fn(cur, nd, blk);
+        if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
+      }
+    };
+    if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
+      auto lease = s->m->offload->lease_node(nd.block, false, st);
+      lease.wait();
+      run_subs();
+      lease.release();
+    } else {
+      run_subs();
+    }
+    s->position = pos0;
+    s->P = P0;
+    if (i == held) {
+      hold.reset();
+      held = moe_at(i + 1);
+      if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
+    }
+    if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
+  }
+  bool expert_work = false;
+  for (int j = 0; j < subs; ++j) {
+    at(j);
+    expert_work = expert_work || res[size_t(j)].expert_work;
+    flush_pending_post_conv(sub[size_t(j)], true);
+  }
+  s->position = pos0;
+  s->P = P0;
+  if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
+  s->stage_end(st);
+  if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
+  if (!prof) return;
+  CK(cudaEventSynchronize(s->prof_ev[nodes]));
+  for (size_t i = 0; i < nodes; ++i) {
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, s->prof_ev[i], s->prof_ev[i + 1]));
+    auto& e = s->prof["prefill: " + node_name(ps.p->nodes[i], ps.p->block[i])];
+    e.ms += ms;
+    ++e.calls;
+  }
+  ++s->prof["prefill: (passes)"].calls;
+}
+
 }  // namespace
 
-void forward(const Pass& ps, int copy_prefix) { forward_nodes(ps, 0, ps.p->nodes.size(), copy_prefix); }
+void forward(const Pass& ps, int copy_prefix) {
+  const int sub_rows = ps.s->m->layer_major.sub_rows;
+  if (!ps.round && ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
+  forward_nodes(ps, 0, ps.p->nodes.size(), copy_prefix);
+}
 
 void forward_target(const Pass& ps, int copy_prefix) {
   forward_nodes(ps, target_start(ps.p), ps.p->nodes.size(), copy_prefix);
@@ -685,6 +907,31 @@ bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::st
   return true;
 }
 
+namespace {
+// The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
+// run_node and the attentions keep: RES_RESET, a pushing attention, LOOP_PRELUDE, LOOP_NEXT): a layer-major pass's
+// slots hold these, not RowNeeds::max_bank.
+void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
+  int res = 0, prelude = 0, loop = 0;
+  for (size_t i = 0; i < p.nodes.size(); ++i) {
+    const flyx_node& n = p.nodes[i];
+    if (n.kind == FLYX_NODE_RES_RESET) {
+      res = prelude = loop = 0;
+    } else if (n.kind == FLYX_NODE_LOOP_PRELUDE) {
+      prelude = res;
+    } else if (n.kind == FLYX_NODE_LOOP_NEXT) {
+      loop = std::max(0, res - (prelude + 1));
+      res = prelude;
+    } else if (n.kind == FLYX_NODE_RUN && p.block[i]) {
+      if (const auto* a = std::get_if<RelAttnBlock>(p.block[i]); a && a->res_push) ++res;
+    }
+    lm->res_depth = std::max(lm->res_depth, res);
+    lm->prelude_depth = std::max(lm->prelude_depth, prelude);
+    lm->loop_depth = std::max(lm->loop_depth, loop);
+  }
+}
+}  // namespace
+
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1) return fail("lower: bad vision program");
@@ -717,8 +964,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     *out = p.release();
     return 0;
   }
+  // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
+  const bool layered =
+      prog->phase == FLYX_PHASE_PREFILL && m->opt.prefill_layer_major != 0 && layer_major_takes(m, nullptr);
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
-      prog->max_rows > kMaxPrefillRows)
+      prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
     return fail("bad row count");
   // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
   // 1..16-row bits (Launch::round_rows).
@@ -830,7 +1080,31 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         return fail("lower: tree rounds of more than " + std::to_string(FLYX_MAX_ROWS) +
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {
+    if (layered) {
+      LayerMajor depths = m->layer_major;
+      layer_major_depths(*p, &depths);
+      if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||
+          depths.loop_depth != m->layer_major.loop_depth) {
+        std::lock_guard<std::mutex> lock(m->prefill_mu);
+        m->layer_major.res_depth = depths.res_depth;
+        m->layer_major.prelude_depth = depths.prelude_depth;
+        m->layer_major.loop_depth = depths.loop_depth;
+        if (m->layer_major.sub_rows) m->prefill_rows = 0;  // laid out for shallower banks: ensure_prefill_rows again
+      }
+      m->layer_major.depths = true;
+    } else if (m->opt.prefill_layer_major != 0 && m->verbose) {
+      std::string why;
+      if (!layer_major_takes(m, &why))
+        std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
+    }
     if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+    if (m->verbose && m->layer_major.sub_rows)
+      std::fprintf(stderr,
+                   "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
+                   prog->max_rows, m->layer_major.sub_rows, m->layer_major.res_depth, m->layer_major.prelude_depth,
+                   m->layer_major.loop_depth);
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    m->prefill_plans.insert(prog->max_rows);
   }
   if (m->verbose && !used.empty()) {
     std::fprintf(stderr, "flyx-cuda: %s plan (%d rows):", p->phase == FLYX_PHASE_ROUND ? "round" : "prefill",
@@ -855,6 +1129,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
+    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
+      p->m->prefill_plans.erase(it);
+  }
   delete p;
 }
 

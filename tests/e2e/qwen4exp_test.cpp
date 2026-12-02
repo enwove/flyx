@@ -862,6 +862,31 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     const auto est = estimate(full, "");
     check(est.experts_per_layer == 32 && !est.cpu_experts,
           "the estimate counts the separately stored experts (" + std::to_string(est.experts_per_layer) + " a layer)");
+    // Non-NVFP4 Q8_0-down MoE GGUF (I=256, R=32 > 16): default moe_pairs_f16=auto stays off so prompt-pass logits
+    // match moe_pairs_f16=0 (float32 pairs) bit for bit, while explicit moe_pairs_f16=1 rounds down pairs to binary16.
+    auto pass_logits = [&](Engine& e) {
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      const auto* api = e.api();
+      flyx_gen_params gen{};
+      flyx_round_result res{};
+      require(api->prefill(e.prefill_plan(), s.seq(), prompt.data(), 32, &gen) == 0, api->last_error());
+      require(api->read(s.seq(), &res) == 0, api->last_error());
+      std::vector<float> logits(e.model().desc().vocab);
+      require(api->logits(s.seq(), 0, logits.data()) == 0, api->last_error());
+      return logits;
+    };
+    const auto full_logits = pass_logits(full);
+    Engine f32, f16;
+    load(f32, ",moe_pairs_f16=0");
+    load(f16, ",moe_pairs_f16=1");
+    const auto f32_logits = pass_logits(f32);
+    const auto f16_logits = pass_logits(f16);
+    check(same_bits(full_logits, f32_logits),
+          "qwen4exp_wide (Q8_0-down MoE): default moe_pairs_f16=auto == moe_pairs_f16=0 bit for bit");
+    check(!same_bits(full_logits, f16_logits) && f16_logits.size() == full_logits.size(),
+          "qwen4exp_wide (Q8_0-down MoE): explicit moe_pairs_f16=1 exercises binary16 down pairs");
   }
   // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
   // 4 MiB); at 16 and 24 they come to about as much.

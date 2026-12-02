@@ -1,0 +1,131 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The plan chooser's figures (flyx_plan_facts, ABI 67): the loaded cold-expert choice, the machine's rates for every
+// candidate choice (one expert_path probe, cached per machine), the shared DDR envelope where the load probed it, and
+// the loaded path's decode counters.  It reads; nothing here changes what runs.
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/offload_runtime.h"
+
+namespace flyx::cuda {
+namespace {
+// The hybrid's mode now for rounds of `rows` (the online take may choose it per row class: HybridPool::down_mode).
+int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down_mode(rows) ? 2 : 1) : 0; }
+}  // namespace
+
+int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  const OffloadRuntime* o = m->offload.get();
+  if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
+  try {
+    out->path = o->maps_experts() ? (o->hybrid() ? 2 : 1) : 3;
+    out->hybrid_mode = out->path == 2 ? hybrid_mode_of(o->hybrid(), 1) : 0;
+    out->hybrid_mode_wide = out->path == 2 ? hybrid_mode_of(o->hybrid(), kHybridTakeWideRows) : 0;
+    out->choice = 1;
+    out->rounds = nvfp4_rounds_of(m->opt.kernels);
+    out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
+    out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
+    PathRates r{};
+    uint64_t machine = 0;
+    {
+      std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+      if (!m->plan_rates_ready) {
+        m->plan_rates = expert_path_rates(m->opt);
+        m->plan_machine = expert_path_machine_key(m->opt);
+        m->plan_rates_ready = true;
+      }
+      r = m->plan_rates;
+      machine = m->plan_machine;
+    }
+    out->machine = machine;
+    out->link = r.link * 1e9;
+    out->cpu_dot[0] = r.cpu_ggml * 1e9;
+    out->cpu_dot[1] = r.cpu_gpu * 1e9;
+    out->hybrid_dot[kNvfp4RoundsVec] = r.exact_vec * 1e9;
+    out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
+    out->cpu_threads = r.cpu_threads;
+    out->hybrid_threads = r.hybrid_threads;
+    out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
+    for (int i = 0; i < out->n_ddr; ++i) {
+      out->ddr[i].cpu_threads = m->ddr.points[size_t(i)].cpu_threads;
+      out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
+      out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
+    }
+    uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
+    double seconds = 0, resident = 0;
+    o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
+    out->decode_cold_cpu_path = cpu_path_cold;
+    out->decode_pairs = pairs;
+    out->decode_cold = cold;
+    out->cpu_cold_bytes = bytes;
+    out->cpu_cold_seconds = seconds;
+    out->resident = resident;
+    o->switch_counts(&out->pool_start_seconds, &out->exchange_seconds, &out->exchanges, &out->redistribute_seconds,
+                     &out->redistributed_pages);
+    out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
+    out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(std::string("plan_facts: ") + e.what());
+  }
+}
+
+int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  out->hybrid_cap = out->hybrid_ceiling = -1;
+  const OffloadRuntime* o = m->offload.get();
+  HybridPool* pool = o ? o->hybrid() : nullptr;
+  try {
+    if (plan) {
+      if (plan->hybrid_mode > 0) {
+        if (plan->hybrid_mode != 1 && plan->hybrid_mode != 2)
+          return fail("plan_apply: hybrid_mode must be 0, 1, or 2");
+        if (!pool || !(pool->modes() & (1 << plan->hybrid_mode)))
+          return fail("plan_apply: this load does not hand visits in that hybrid mode (another needs another load)");
+      }
+      const bool needs_tuned = plan->hybrid_restart || plan->hybrid_start >= 0;
+      if (!pool || (needs_tuned && !pool->tuned()))
+        return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      if (plan->hybrid_restart) {
+        if (!pool->restart(plan->hybrid_start, plan->hybrid_cap, plan->hybrid_mode > 0 ? plan->hybrid_mode : 0))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      } else {
+        if (plan->hybrid_mode > 0)
+          for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
+        if (plan->hybrid_start >= 0 && !pool->seed(plan->hybrid_start))
+          return fail("plan_apply: this load has no online hybrid take to seed or restart");
+      }
+      m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
+    }
+    out->epoch = m->plan_epoch.load(std::memory_order_relaxed);
+    out->path = !o || (!o->maps_experts() && !o->experts()) ? 0 : o->maps_experts() ? (pool ? 2 : 1) : 3;
+    if (pool) {
+      const HybridTuner::Stats s = pool->tune_stats();
+      out->tuned = pool->tuned();
+      out->hybrid_cap = s.cap;
+      out->hybrid_ceiling = pool->ceiling();
+      out->hybrid_low = s.low;
+      out->hybrid_high = s.high;
+      out->hybrid_visits = s.visits;
+      out->hybrid_plain_rounds = s.plain_rounds;
+      out->hybrid_mode = hybrid_mode_of(pool, 1);
+      out->hybrid_mode_wide = hybrid_mode_of(pool, kHybridTakeWideRows);
+      out->hybrid_modes = pool->modes();
+      out->hybrid_mode_trials = s.mode_trials;
+      out->hybrid_mode_moves = s.mode_moves;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    return fail(std::string("plan_apply: ") + e.what());
+  }
+}
+
+}  // namespace flyx::cuda

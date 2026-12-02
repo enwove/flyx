@@ -277,7 +277,7 @@ if text and base:
           "the defaults end with the original tiles for every type", entries(base, "kMoeGateUp")[-1])
 
     def moe_reach(t):
-        body = re.search(r"kReachMoeDp4a\[7\]\[2\]\[21\] = \{(.*?)\n\};", t, re.S).group(1)
+        body = re.search(rf"kReachMoeDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
         rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
         assert len(rows) == 14
         return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]

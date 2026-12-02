@@ -24,6 +24,10 @@
 #include <dlfcn.h>
 #endif
 
+#if __has_include(<nvml.h>)
+#include <nvml.h>
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -67,6 +71,11 @@ struct Nvml {
   int (*fan)(NvmlDevice*, unsigned int*);          // percent
   int (*reasons)(NvmlDevice*, unsigned long long*) = nullptr;  // clock event reasons (optional)
   int (*memory2)(NvmlDevice*, NvmlMemory2*) = nullptr;         // nvmlDeviceGetMemoryInfo_v2 (optional)
+#ifdef NVML_FI_DEV_PCIE_COUNT_RX_BYTES
+  decltype(&nvmlDeviceGetFieldValues) fields = nullptr;
+  decltype(&nvmlDeviceGetMaxPcieLinkGeneration) max_gen = nullptr;
+  decltype(&nvmlDeviceGetMaxPcieLinkWidth) max_lanes = nullptr;
+#endif
   NvmlDevice* dev = nullptr;
 };
 
@@ -151,6 +160,11 @@ void open_nvml() {
   if (!bind(lib, "nvmlDeviceGetCurrentClocksEventReasons", &n.reasons))
     bind(lib, "nvmlDeviceGetCurrentClocksThrottleReasons", &n.reasons);  // its name before driver 535
   bind(lib, "nvmlDeviceGetMemoryInfo_v2", &n.memory2);
+#ifdef NVML_FI_DEV_PCIE_COUNT_RX_BYTES
+  bind(lib, "nvmlDeviceGetFieldValues", &n.fields);
+  bind(lib, "nvmlDeviceGetMaxPcieLinkGeneration", &n.max_gen);
+  bind(lib, "nvmlDeviceGetMaxPcieLinkWidth", &n.max_lanes);
+#endif
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -304,18 +318,52 @@ bool gpu_memory(size_t* free, size_t* total) {
   return true;
 }
 
+PcieCounters pcie_counters(bool query_cap) {
+  PcieCounters out{};
+#ifdef NVML_FI_DEV_PCIE_COUNT_RX_BYTES
+  std::lock_guard lock(g_nvml_mu);
+  if (!g_tried && !g_bus_id.empty()) {
+    g_tried = true;
+    open_nvml();
+  }
+  if (!g_ready || !g_nvml.fields) return out;
+  auto dev = reinterpret_cast<nvmlDevice_t>(g_nvml.dev);
+  nvmlFieldValue_t f[2]{};
+  f[0].fieldId = NVML_FI_DEV_PCIE_COUNT_RX_BYTES;
+  f[1].fieldId = NVML_FI_DEV_PCIE_COUNT_TX_BYTES;
+  if (g_nvml.fields(dev, 2, f) != NVML_SUCCESS) return out;
+  for (int i = 0; i < 2; ++i) {
+    if (f[i].nvmlReturn != NVML_SUCCESS) return {};
+    out.sample_us[i] = f[i].timestamp;
+    if (f[i].valueType == NVML_VALUE_TYPE_UNSIGNED_INT) {
+      out.value[i] = f[i].value.uiVal;
+      out.narrow[i] = true;
+    } else if (f[i].valueType == NVML_VALUE_TYPE_UNSIGNED_LONG_LONG) {
+      out.value[i] = f[i].value.ullVal;
+    } else return {};
+  }
+  unsigned gen, lanes;
+  if (query_cap && g_nvml.max_gen && g_nvml.max_lanes &&
+      !g_nvml.max_gen(dev, &gen) && !g_nvml.max_lanes(dev, &lanes) && gen > 0 && gen <= 7 && lanes > 0)
+    out.max_bytes_s = std::ldexp(250e6, int(gen) - 1) * lanes;
+  out.valid = true;
+#endif
+  return out;
+}
+
 int device_stats(flyx_device_stats* out) {
   *out = {};
   out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =
       out->mem_clock_mhz = -1;
   out->power_w = out->power_limit_w = -1;
+  out->bus_bill = latest_bus_bill();
   {
     std::lock_guard<std::mutex> lock(g_nvml_mu);
     if (!g_tried && !g_bus_id.empty()) {
       g_tried = true;
       open_nvml();
     }
-    if (!g_ready) return -1;
+    if (!g_ready) return out->bus_bill.present ? 0 : -1;
   }
   const Nvml& n = g_nvml;
   unsigned int v = 0;

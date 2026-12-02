@@ -2,6 +2,11 @@
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <set>
+
 namespace flyx::cuda {
 ExpertAddressSpace& OffloadRuntime::mapped_experts() {
   if (!mapped_) mapped_ = std::make_unique<ExpertAddressSpace>();
@@ -19,29 +24,75 @@ void OffloadRuntime::count_fully_resident(size_t routes) {
   std::lock_guard lock(cold_->mutex);
   stats_.decode_slots += routes;
 }
+void OffloadRuntime::decode_counts(uint64_t* pairs, uint64_t* cold, uint64_t* cpu_bytes, double* cpu_seconds,
+                                   double* resident, uint64_t* cpu_path_cold) const {
+  *pairs = *cold = *cpu_bytes = *cpu_path_cold = 0;
+  *cpu_seconds = *resident = 0;
+  if (mapped_) {
+    uint64_t hits = 0;
+    mapped_->decode_counts(pairs, &hits, cpu_path_cold);
+    *cold = *pairs - std::min(*pairs, hits);
+    return;
+  }
+  if (!cold_) return;
+  std::lock_guard lock(cold_->mutex);
+  *pairs = stats_.decode_slots;
+  *cold = stats_.decode_cold;
+  *cpu_bytes = stats_.decode_bytes;
+  *cpu_seconds = stats_.decode_cpu;
+  double hot = 0;
+  for (const auto& [_, p] : cold_->placements) hot += p.gate_up ? p.gate_up->first : 0;
+  if (!cold_->placements.empty()) *resident = hot / double(cold_->placements.size());
+}
+
+void OffloadRuntime::switch_counts(double* pool_seconds, double* exchange_seconds, uint64_t* exchanges,
+                                   double* redistribute_seconds, uint64_t* pages) const {
+  *pool_seconds = *exchange_seconds = *redistribute_seconds = 0;
+  *exchanges = *pages = 0;
+  if (mapped_) mapped_->switch_counts(redistribute_seconds, pages);
+  if (!cold_) return;
+  std::lock_guard lock(cold_->mutex);
+  *pool_seconds = stats_.pool_start_seconds;
+  *exchange_seconds = stats_.exchange_seconds;
+  *exchanges = stats_.exchanges;
+}
+
 void OffloadRuntime::report(FILE* file) {
+  if (cold_ && cold_->driver) cold_->driver->drain();  // its visits' counters
   if (mapped_) mapped_->report(file);
   if (layers_) layers_->finish_samples();
-  stats_.report(file, cold_ ? cold_->pool.threads() : 0);
+  stats_.report(file, cold_ ? (cold_->cold_pool ? size_t(cold_->cold_pool->threads()) : cold_->pool.threads()) : 0);
 }
 
 void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   const auto& shape = plan.cold;
   const size_t threads = m->opt.expert_threads ? std::min<size_t>(size_t(m->opt.expert_threads),
                                                                   std::max(1u, std::thread::hardware_concurrency()))
-                                               : RowPool::default_threads();
+                                               : row_pool_threads(m->opt);
   auto w = std::make_unique<ColdWorkspace>(threads, stats_);
+  if (m->opt.expert_cpu_pool) {
+    const int n = m->opt.expert_threads ? m->opt.expert_threads : cpu_pool_threads(m->opt.cpu_cap);
+    const auto started = std::chrono::steady_clock::now();
+    w->cold_pool = std::make_unique<ColdPool>(n, m->opt.expert_cpu_spin_us, m->opt.cpu_cap);
+    stats_.pool_start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    if (m->verbose)
+      std::fprintf(stderr, "flyx-cuda: CPU cold experts on %d threads (expert_cpu_pool, spin %d us)\n",
+                   w->cold_pool->threads(), m->opt.expert_cpu_spin_us);
+  }
   w->stats.verbose = m->verbose;
   w->stats.profile = m->opt.profile;
   if (w->stats.profile)
     for (auto& event : w->timer) event.create(cudaEventDefault);
-  if (shape.bank_bytes) w->staging.allocate(m, {shape.bank_bytes, shape.bank_bytes}, true, &w->pool);
+  if (shape.bank_bytes) w->staging.allocate(m, {shape.slot_bytes(0), shape.slot_bytes(1)}, shape.bounce, &w->pool);
   w->resident_ids = m->alloc<int>(shape.pairs);
   if (shape.bank_bytes && m->opt.expert_adapt) {
     for (int i : plan.placement_blocks) {
       auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(i)));
       auto [it, added] = w->placements.try_emplace(f->cold_gu.get(), *f);
-      if (!added) continue;
+      if (!added) {
+        ++it->second.visits;
+        continue;
+      }
       auto& placement = it->second;
       const size_t n = f->n_experts;
       placement.slots = m->alloc<int>(n);
@@ -59,6 +110,15 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->cpu_slots = m->host_pinned<float>(shape.outputs, can_map && m->opt.expert_mapped_output ? &w->mapped_output : nullptr);
   w->ticket = m->host_pinned<uint32_t>(1, can_map && m->opt.expert_ticket ? &w->mapped_ticket : nullptr);
   *w->ticket = 0;
+  if (can_map && m->opt.expert_ticket && m->opt.expert_mapped_output && m->opt.expert_cpu_handoff) {
+    w->published = m->host_pinned<uint32_t>(1, &w->mapped_published);
+    *w->published = 0;
+    if (m->opt.expert_cpu_driver)
+      w->driver = std::make_unique<ColdDriver>(w->ticket, w->published, m->opt.expert_cpu_spin_us,
+                                               [ws = w.get()](const ColdDriver::Visit& v, double waited) {
+                                                 cold_visit_host(*ws, v, waited);
+                                               });
+  }
   w->gpu_slots = m->alloc<float>(shape.outputs);
   w->ones = m->alloc<float>(shape.pairs);
   std::vector<float> ones(shape.pairs, 1.f);
@@ -73,6 +133,52 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->ready.create();
   CK(cudaEventRecord(w->ready, nullptr));
   cold_ = std::move(w);
+  if (m->opt.expert_cpu_profile) place_from_profile(m, plan);
+}
+
+// expert_cpu_profile: each layer's resident experts the ones the local decode profile routed to most, from the plan's
+// reading of the file (read_cpu_profile, before any session: plain decoding and speculation load the same placement).
+// A missing, untrained or other model's profile leaves the placement as it was.
+void OffloadRuntime::place_from_profile(flyx_bmodel* m, const OffloadPlan& plan) {
+  auto& ws = *cold_;
+  if (plan.cpu_profile.empty()) return;
+  std::lock_guard lock(ws.mutex);
+  size_t swaps = 0, layers = 0;
+  const auto started = std::chrono::steady_clock::now();
+  std::set<const ExpertResidency*> placed;
+  try {
+    for (size_t k = 0; k < plan.placement_blocks.size(); ++k) {
+      const auto* f = &std::get<MoeBlock>(m->blocks.at(size_t(plan.placement_blocks[k])));
+      const auto it = ws.placements.find(f->cold_gu.get());
+      const auto routes = plan.cpu_profile.find(plan.placement_weights[k]);
+      if (it == ws.placements.end() || routes == plan.cpu_profile.end() || !placed.insert(&it->second).second) continue;
+      auto& p = it->second;
+      if (routes->second.size() != p.order.scores.size()) continue;
+      p.order.scores = routes->second;
+      const int total = int(p.order.slot.size());
+      const size_t changed = p.order.update(
+          p.gate_up->first, p.order.scores.data(),
+          [&](int hot, int cold) {
+            p.gate_up->exchange(hot, cold, total, ws.staging.bounce(0));
+            p.down->exchange(hot, cold, total, ws.staging.bounce(0));
+          },
+          true);
+      if (changed)
+        CK(cudaMemcpy(p.slots, p.order.slot.data(), p.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+      swaps += changed;
+      ++layers;
+    }
+  } catch (...) {
+    ws.failed = true;
+    throw;
+  }
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  stats_.exchange_seconds += seconds;
+  stats_.exchanges += swaps;
+  if (m->verbose)
+    std::fprintf(stderr,
+                 "flyx-cuda: CPU cold experts placed from the local decode profile (%zu layers, %zu exchanges, "
+                 "%.1f ms)\n", layers, swaps, seconds * 1e3);
 }
 
 void OffloadRuntime::finish_prompt(cudaStream_t stream, int decode_limit, int context_room) {
@@ -87,8 +193,10 @@ uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_g
 
 HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
 
-void OffloadRuntime::hybrid_wake() const {
-  if (auto* pool = hybrid()) pool->wake();
+bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
+
+void OffloadRuntime::hybrid_wake(bool hands_off) const {
+  if (auto* pool = hybrid()) pool->wake(hands_off);
 }
 
 void OffloadRuntime::request_boundary(bool begin, cudaStream_t stream) {
@@ -103,6 +211,40 @@ int OffloadRuntime::set_expert_residency(flyx_bmodel* m, int experts, flyx_resid
   return mapped_ ? mapped_->set_resident(m, experts, out) : 2;  // cold experts on the CPU or exchanged
 }
 
+void OffloadRuntime::take_cold_error(const flyx_seq* sequence) {
+  if (cold_ && cold_->driver) cold_->driver->take_error(sequence);
+}
+
+void OffloadRuntime::reset_cold_driver(const flyx_seq* sequence) {
+  if (!cold_ || !cold_->driver) return;
+  std::lock_guard submit(cold_->submit_mutex);
+  cold_->driver->reset(sequence);
+}
+
+int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
+  if (mapped_) return mapped_->cold_routes(rows, out, n_out);
+  if (!cold_ || n_out <= 0 || rows <= 0) return 0;
+  // The CPU path's: each placed layer's experts in its placement's order (its scores, most first: the experts it keeps
+  // on the device at a count are the first ones), the routes past the first n that `rows` rows take, every visit of a
+  // layer counted, as ExpertAddressSpace::cold_routes counts the mapped path's.  A layer the placement does not track
+  // (expert_adapt off, no staging bank) is not counted: 0 where none is.
+  std::lock_guard lock(cold_->mutex);
+  int most = 0;
+  for (const auto& [_, p] : cold_->placements) most = std::max(most, int(p.order.scores.size()));
+  if (!most) return 0;
+  const int n = std::min(n_out, most + 1);
+  std::fill(out, out + n, 0.0);
+  for (const auto& [_, p] : cold_->placements) {
+    const std::vector<double> tail = route_tail(p.order.scores, p.top_k, rows);
+    const int e = int(tail.size()) - 1;
+    for (int experts = 0; experts < n; ++experts) out[experts] += double(p.visits) * tail[size_t(std::min(experts, e))];
+  }
+  return n;
+}
+
+ExpertResidency::ExpertResidency(const MoeBlock& f)
+    : gate_up(f.cold_gu), down(f.cold_down), order(f.n_experts), top_k(f.top_k) {}
+
 std::shared_lock<std::shared_mutex> OffloadRuntime::expert_reads() {
   return mapped_ ? mapped_->reading() : std::shared_lock<std::shared_mutex>();
 }
@@ -111,6 +253,8 @@ void OffloadRuntime::on_session_open(flyx_bmodel* m, cudaStream_t stream) {
   if (mapped_) mapped_->open();
   if (!cold_) return;
   auto& ws = *cold_;
+  std::lock_guard submit(ws.submit_mutex);
+  if (ws.driver) ws.driver->drain();
   std::lock_guard lock(ws.mutex);
   if (ws.failed) throw std::runtime_error("expert exchange failed on this model");
   maintain_locked(m, ws);
@@ -120,6 +264,8 @@ void OffloadRuntime::on_session_open(flyx_bmodel* m, cudaStream_t stream) {
 
 void OffloadRuntime::maintain(flyx_bmodel* m) {
   if (!cold_) return;
+  std::lock_guard submit(cold_->submit_mutex);
+  if (cold_->driver) cold_->driver->drain();
   std::lock_guard lock(cold_->mutex);
   maintain_locked(m, *cold_);
 }
@@ -137,6 +283,7 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     return;
   }
   size_t swaps = 0;
+  const auto started = std::chrono::steady_clock::now();
   try {
     for (auto& [_, p] : ws.placements) {
       auto& o = p.order;
@@ -161,6 +308,8 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     ws.failed = true;
     throw;
   }
+  ws.stats.exchange_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+  ws.stats.exchanges += swaps;
   if (ws.stats.verbose) std::fprintf(stderr, "flyx-cuda: promoted %zu experts between sessions\n", swaps);
   ws.pending_counts = false;
 }
@@ -184,10 +333,26 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
                    (t.high * 100 + 127) / 255, (t.cap * 100 + 127) / 255, (t.cap_low * 100 + 127) / 255,
                    (unsigned long long)t.trials, (unsigned long long)t.moves);
     }
+    if (m && m->verbose && pool->timed()) {
+      const auto t = pool->tune_stats();
+      std::fprintf(stderr,
+                   "flyx-cuda: hybrid per token: %llu rounds plain (%.3f s), %llu probes from zero, %llu trials, "
+                   "%llu moved, cap %d%%; the trials spent %.3f ms of their budget; mode %s, %llu mode trials, "
+                   "%llu moved, the last %d pairs, the other mode %+.2f%% (t %.1f)\n",
+                   (unsigned long long)t.plain_rounds, t.plain_ns * 1e-9, (unsigned long long)t.zero_probes,
+                   (unsigned long long)t.trials, (unsigned long long)t.moves, (t.cap * 100 + 127) / 255,
+                   t.explore_ns * 1e-6, t.whole ? "whole pairs" : "gate|up", (unsigned long long)t.mode_trials,
+                   (unsigned long long)t.mode_moves, t.mode_pairs, 100 * t.mode_effect, t.mode_t);
+    }
   }
   if (mapped_) mapped_->close(sequence);
   if (!cold_) return;
   auto& ws = *cold_;
+  std::lock_guard submit(ws.submit_mutex);
+  if (ws.driver) {
+    ws.driver->drain();  // its rounds' visits, before their stream and the owner's fence go
+    ws.driver->forget(sequence);
+  }
   std::lock_guard lock(ws.mutex);
   if (sequence && ws.owner_sequence == sequence) {
     if (cudaEventRecord(ws.ready, ws.owner) != cudaSuccess) {

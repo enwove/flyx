@@ -10,6 +10,7 @@
 #include <shared_mutex>
 
 #include "core/modelfile/modelfile.h"
+#include "core/resources/core_ledger.h"
 #include "utf8proc.h"
 
 namespace flyx {
@@ -593,7 +594,13 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
   }
 }
 
+// A text this long keeps a core busy for tens of milliseconds (a document's): its encoding holds a core of the
+// process's ledger, so under a CPU quota the backend's CPU pools give it up meanwhile (core_ledger.h).
+constexpr size_t kLeasedText = size_t(64) << 10;
+
 std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<TextSpan>* literal) const {
+  resources::CoreLedger::Lease core;
+  if (text.size() >= kLeasedText) core = resources::CoreLedger::process().lease();
   std::vector<int32_t> out;
   out.reserve(text.size() / 3 + 16);
   std::vector<std::string_view> pieces;

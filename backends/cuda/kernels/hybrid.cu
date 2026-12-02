@@ -96,8 +96,18 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     if (s_first[p] == p) {
       const int e = s_slot[p];
       box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
-      box->job[job].scales = uint64_t(uintptr_t(a.scales + size_t(e) * a.expert_scales));
+      box->job[job].scales = uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
       box->job[job].gain = a.gains ? a.gains[e] : 1.f;
+      if (a.down_dtype) {
+        box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
+        box->job[job].down_scales =
+            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
+        box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
+      } else {
+        box->job[job].down_payload = 0;
+        box->job[job].down_scales = 0;
+        box->job[job].down_gain = 1.f;
+      }
       box->job[job].rows = s_rows[p];
     }
   }
@@ -105,19 +115,31 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     if (t == 0) a.visit->count = 0;
     return;
   }
-  // The round's 8-bit inputs and their groups' scales, then the visit's shape.
-  const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
-  const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
-  uint4* xd = reinterpret_cast<uint4*>(box->x());
-  for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
-  float* dd = box->dx();
-  for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+  // The round's inputs (8-bit with their groups' scales, or float32), then the visit's shape.
+  if (a.xf) {
+    const int xv = a.rows * a.K / 4;
+    const float4* xs = reinterpret_cast<const float4*>(a.xf);
+    float4* xd = reinterpret_cast<float4*>(box->x());
+    for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
+  } else {
+    const int xv = a.rows * a.K / 16, dv = a.rows * (a.K / 32);
+    const uint4* xs = reinterpret_cast<const uint4*>(a.q8_a);
+    uint4* xd = reinterpret_cast<uint4*>(box->x());
+    for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
+    float* dd = box->dx();
+    for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+  }
   if (t == 0) {
     box->dtype = a.dtype;
     box->K = a.K;
     box->N = a.N;
     box->jobs = take;
     box->slot = a.slot;
+    box->down_dtype = a.down_dtype;
+    box->down_N = a.down_N;
+    box->I = a.I;
+    box->situ_beta = a.situ_beta;
+    box->situ_linear_beta = a.situ_linear_beta;
   }
   __threadfence_system();  // every thread's writes reach the host before the doorbell
   __syncthreads();
@@ -164,7 +186,7 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
 
 void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
   if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || a.K % 256 ||
-      a.N > int(a.box_N) || a.K > int(a.box_K))
+      a.N > int(a.box_N) || a.K > int(a.box_K) || (a.down_dtype && a.down_N > int(a.box_N)))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");
   k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
 }

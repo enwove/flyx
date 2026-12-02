@@ -232,9 +232,11 @@ flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
+flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
+flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
@@ -253,7 +255,16 @@ add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
+                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
 flyx_register_test(cold_expert_dot cold_dot_test)
 flyx_add_unit_test(cpu_gate_up_test backends/cuda/cpu_gate_up_test.cpp)
 target_sources(cpu_gate_up_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp)
@@ -261,11 +272,14 @@ if(NOT MSVC)
   target_compile_options(cpu_gate_up_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
-flyx_add_unit_test(cpu_budget_test backends/cuda/cpu_budget_test.cpp)
-target_sources(cpu_budget_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp
-                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
-                                       ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
+flyx_add_unit_test(core_ledger_test core/resources/core_ledger_test.cpp)
+flyx_register_test(core_ledger core_ledger_test)
+flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
+target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
+                                         ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
+flyx_register_test(hybrid_cache hybrid_cache_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -312,6 +326,10 @@ target_include_directories(window_ring_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_
 add_executable(strata_profile_test backends/cuda/strata_profile_test.cpp
                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/strata_profile.cpp)
 target_include_directories(strata_profile_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
+add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
+target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
+add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
+target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -503,6 +521,8 @@ add_test(NAME strata_snapshot COMMAND strata_snapshot_test)
 flyx_register_test(draft_ring draft_ring_test)
 flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
+flyx_register_test(copy_calendar copy_calendar_test)
+flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
@@ -520,6 +540,8 @@ add_test(NAME round_costs_learned COMMAND round_costs_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
+# The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
+add_test(NAME plan_chooser COMMAND plan_chooser_test)
 # The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
 # more link bytes than the experts they displace (no model, no GPU).
 add_test(NAME joint_fit COMMAND joint_fit_test)
@@ -529,6 +551,9 @@ add_test(NAME request_plan COMMAND request_plan_test)
 # Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
 # and pass width the load can take, the cheapest kept (no model, no GPU).
 add_test(NAME pass_width COMMAND pass_width_test)
+# The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
+# fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
+add_test(NAME load_fit COMMAND load_fit_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
@@ -784,16 +809,21 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_hybrid.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_budget.cpp)
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_driver.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   else()
-    # As in backends/cuda: the CPU gate|up's roundings as written.
+    # As in backends/cuda: the CPU gate|up's and the CPU path's 8-bit dots' roundings as written.
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cpu_gate_up.cpp
+                                ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
+  target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   add_test(NAME cuda_ops COMMAND cuda_op_test)

@@ -20,11 +20,20 @@ class Scratch {
  public:
   // Room past the prompt: the rounds a calibration runs (up to several rounds of FLYX_MAX_WIDE_ROWS tokens each).
   static constexpr int kRoom = 512;
+  // layout (where given): the sequence's placement and read method (its max_ctx the prompt's and the room's), as
+  // seq_new_in makes it; else seq_new's.
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
-          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by, size_t max_prompt_len = 0)
+          const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by,
+          const flyx_seq_layout* layout = nullptr, size_t max_prompt_len = 0)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(&prompt) {
     const int32_t ctx = static_cast<int32_t>(std::max(prompt.size(), max_prompt_len)) + kRoom;
-    if ((rc_ = api_->seq_new(bm, ctx, &seq_)) != 0) {
+    flyx_seq_layout l{};
+    if (layout) {
+      l = *layout;
+      l.max_ctx = ctx;
+    }
+    if ((rc_ = layout ? (api_->seq_new_in ? api_->seq_new_in(bm, &l, &seq_) : -1) : api_->seq_new(bm, ctx, &seq_)) !=
+        0) {
       seq_ = nullptr;
       // Refused for want of memory: what it asked (seq_new's layout: every position on the device, read exactly) and
       // the reserve, past the device's free memory, is what it lacks.
@@ -106,6 +115,22 @@ class Scratch {
     return true;
   }
 
+  // The prompt's prefill again from position 0, its passes and the read of their result timed (ms, wall clock): its
+  // kernels' modules loaded and the clocks up by then.  0 on an error.  The checkpoint start() restores stays.
+  double timed_prefill(const flyx_gen_params& g) {
+    const int n = static_cast<int>(prompt_->size());
+    if (!seq_ || api_->rewind(seq_, 0, 0) < 0) return 0;
+    flyx_round_result r{};
+    const double t0 = os::now_ms();
+    for (int at = 0; at < n; at += chunk_) {
+      const int len = std::min(chunk_, n - at);
+      if ((rc_ = api_->prefill(prefill_, seq_, prompt_->data() + at, len, at + len == n ? &g : nullptr)) != 0)
+        return 0;
+    }
+    if ((rc_ = api_->read(seq_, &r)) != 0) return 0;
+    return os::now_ms() - t0;
+  }
+
  private:
   static constexpr int32_t kSlot = 0;
   const flyx_backend_api* api_;
@@ -121,14 +146,16 @@ class Scratch {
 
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose, size_t plain,
-                uint64_t keep_free, uint64_t* short_by, ScratchTimes* times) {
+                uint64_t keep_free, uint64_t* short_by, double* prefill_ms, const flyx_seq_layout* layout,
+                ScratchTimes* times) {
+  if (prefill_ms) *prefill_ms = 0;
   if (times) *times = {};
   for (const TimedGroup& grp : groups) {
     grp.out->assign(grp.rounds->size(), 1.0);
     if (grp.timed) grp.timed->assign(grp.rounds->size(), false);
     if (grp.se) grp.se->assign(grp.rounds->size(), 0.0);
   }
-  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
+  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by, layout);
   flyx_seq* seq = scratch.seq();
   if (!seq) return scratch.rc() ? scratch.rc() : -1;
   flyx_gen_params g{};
@@ -279,6 +306,7 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
       log::info("%s", line.c_str());
     }
   }
+  if (prefill_ms && !fatal) *prefill_ms = scratch.timed_prefill(g);
   if (times && !fatal && !scratch.timed_state(times)) *times = {};
   return fatal;
 }
@@ -295,7 +323,8 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain,
-                uint64_t keep_free, uint64_t* short_by, ScratchTimes* times) {
+                uint64_t keep_free, uint64_t* short_by, double* prefill_ms, ScratchTimes* times) {
+  if (prefill_ms) *prefill_ms = 0;
   if (times) *times = {};
   if (rounds.empty()) return 0;
   Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
@@ -310,6 +339,7 @@ int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
     // A warm-up only, but for plain decoding's round: a request that fails the same way says so.
     if (rc != 0) return i == plain ? rc : 0;
   }
+  if (prefill_ms) *prefill_ms = scratch.timed_prefill(g);
   if (times && !scratch.timed_state(times)) *times = {};
   return 0;
 }
@@ -379,7 +409,7 @@ bool measure_drafter_acceptance(const flyx_backend_api* api, flyx_bmodel* bm, fl
   }
   if (first_nonempty == prompts.size()) return false;
 
-  Scratch scratch(api, bm, prefill, chunk, prompts[first_nonempty], keep_free, nullptr, max_prompt);
+  Scratch scratch(api, bm, prefill, chunk, prompts[first_nonempty], keep_free, nullptr, nullptr, max_prompt);
   flyx_seq* seq = scratch.seq();
   if (!seq) return false;
 

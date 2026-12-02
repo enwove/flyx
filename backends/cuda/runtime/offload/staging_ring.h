@@ -101,6 +101,68 @@ class StagingRing {
     bool released_ = false;
   };
 
+  // Multi-slot pipelined staging under a single ring lock so slot i+1 DMA overlaps with slot i compute.
+  class Pipeline {
+   public:
+    Pipeline(StagingRing& ring, cudaStream_t consumer) : ring_(ring), lock_(ring.mutex_), consumer_(consumer) {}
+    Pipeline(const Pipeline&) = delete;
+    ~Pipeline() {
+      bool any = false;
+      for (bool p : pending_) any |= p;
+      if (any) {
+        cudaStreamSynchronize(ring_.copy_);
+        cudaStreamSynchronize(consumer_);
+      }
+    }
+    uint8_t* enqueue(size_t index, const uint8_t* src, size_t bytes) {
+      auto& slot = ring_.slots_.at(index);
+      if (bytes > slot.capacity) throw std::logic_error("staging image exceeds slot");
+      if (slot.bounce) {
+        CK(cudaEventSynchronize(slot.uploaded));
+        ring_.copy_to_bounce(slot.bounce, src, bytes);
+        src = slot.bounce;
+      }
+      try {
+        CK(cudaStreamWaitEvent(ring_.copy_, slot.consumed));
+        CK(cudaMemcpyAsync(slot.device, src, bytes, cudaMemcpyHostToDevice, ring_.copy_));
+        CK(cudaEventRecord(slot.uploaded, ring_.copy_));
+      } catch (...) {
+        cudaStreamSynchronize(ring_.copy_);
+        throw;
+      }
+      pending_[index] = true;
+      return slot.device;
+    }
+    // A slot filled by `upload` (its device bytes, capacity and the copy stream: a projection's planes, a layer's
+    // banks), after its last reader.
+    template <class Upload>
+    uint8_t* enqueue_with(size_t index, Upload upload) {
+      auto& slot = ring_.slots_.at(index);
+      try {
+        CK(cudaStreamWaitEvent(ring_.copy_, slot.consumed));
+        upload(slot.device, slot.capacity, cudaStream_t(ring_.copy_));
+        CK(cudaEventRecord(slot.uploaded, ring_.copy_));
+      } catch (...) {
+        cudaStreamSynchronize(ring_.copy_);
+        throw;
+      }
+      pending_[index] = true;
+      return slot.device;
+    }
+    void wait(size_t index) { CK(cudaStreamWaitEvent(consumer_, ring_.slots_.at(index).uploaded)); }
+    void release(size_t index) {
+      CK(cudaEventRecord(ring_.slots_.at(index).consumed, consumer_));
+      pending_[index] = false;
+    }
+    bool pending(size_t index) const { return pending_.at(index); }
+
+   private:
+    StagingRing& ring_;
+    std::unique_lock<std::mutex> lock_;
+    cudaStream_t consumer_;
+    std::array<bool, N> pending_{};
+  };
+
   void allocate(flyx_bmodel* model, const std::array<size_t, N>& capacities, bool bounce, RowPool* pool = nullptr,
                 const std::array<uint8_t*, N>& backing = {}) {
     pool_ = pool;
@@ -120,6 +182,7 @@ class StagingRing {
       if (slot.consumed) cudaEventSynchronize(slot.consumed);
   }
   uint8_t* device(size_t i) const { return slots_[i].device; }
+  size_t capacity(size_t i) const { return slots_[i].capacity; }
   uint8_t* bounce(size_t i) const { return slots_[i].bounce; }
   cudaStream_t stream() const { return copy_; }
 

@@ -88,26 +88,40 @@ constexpr bool moe_mmq_type(int dtype) {
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
+  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact).
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
              float situ_beta, float situ_linear_beta, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
-             int max_tiles, int mma, int dp4a, cudaStream_t st, bf16* act_bf16, BankRange bank,
+             int max_tiles, int mma, int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
              const ExpertMat* W_up);
   bool (*down)(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
-               int dp4a, cudaStream_t st, BankRange bank);
+               int dp4a, const Launch& L, BankRange bank);
   // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
+  // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0).
+  void (*hybrid_finish_down)(const HybridFinish& a, int pairs, cudaStream_t st) = nullptr;
+  // Only the staged dp4a kernels (NVFP4's planes in 8 bits, moe_blocks_nvfp4.cu): rounds and passes of 16 rows or
+  // fewer, the dp4a tile's tasks whatever their density (moe_mma_rows does not apply).
+  bool rounds_only = false;
 };
 
 // The block types whose gate|up the CPU computes with the GPU's bits (runtime/offload/cpu_gate_up.h).
 constexpr bool moe_hybrid_type(int dtype) {
   return dtype == FLYX_DT_GGML_IQ1_S || dtype == FLYX_DT_GGML_IQ2_XXS || dtype == FLYX_DT_GGML_IQ2_XS ||
-         dtype == FLYX_DT_GGML_IQ2_S || dtype == FLYX_DT_GGML_IQ3_XXS;
+         dtype == FLYX_DT_GGML_IQ2_S || dtype == FLYX_DT_GGML_IQ3_XXS || dtype == FLYX_DT_GGML_Q8_0 ||
+         dtype == FLYX_DT_GGML_NVFP4;
+}
+
+// The block types whose down projection the CPU can compute with the GPU's 8-bit rounds bits.
+constexpr bool moe_hybrid_down_type(int dtype) {
+  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0;
 }
 
 const MoeBlockOps* moe_block_ops_legacy(int dtype);   // Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 MXFP4 Q2_0
 const MoeBlockOps* moe_block_ops_k(int dtype);        // Q2_K Q3_K Q4_K Q5_K Q6_K
 const MoeBlockOps* moe_block_ops_iq_low(int dtype);   // IQ1_S IQ1_M IQ2_XXS IQ2_XS IQ2_S
 const MoeBlockOps* moe_block_ops_iq_high(int dtype);  // IQ3_XXS IQ3_S IQ4_NL IQ4_XS
+// FLYX_DT_GGML_NVFP4: NVFP4 experts' planes in 8 bits (moe_nvfp4_rounds=q8; moe.cu's nvfp4_q8_view), rounds only.
+const MoeBlockOps* moe_block_ops_nvfp4(int dtype);
 
 }  // namespace flyx::cuda

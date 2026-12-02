@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <vector>
 
 #include "backends/cuda/runtime/offload/expert_archive.h"
@@ -22,7 +23,13 @@ struct ColdQ8 {
 // Bound the pinned buffers and scratch by chunk size, independently of prompt length.
 struct ColdShape {
   static constexpr int chunk = FLYX_MAX_ROWS;
-  size_t bank_bytes = 0;
+  size_t bank_bytes = 0, archive_bytes = 0;
+  // Option prefill_layer_major: the largest layer's cold gate|up experts (0) and down experts (1) as one bank (its
+  // payloads, then scales, then gains), staged whole for all of a layer-major pass's sub-passes (hybrid_hold_prefill)
+  // in the staging ring's slot of that index.
+  size_t layer_bytes[2] = {0, 0};
+  size_t slot_bytes(int i) const { return bank_bytes ? std::max(bank_bytes, layer_bytes[i]) : 0; }
+  bool bounce = false;
   size_t inputs = 0, pairs = 0, outputs = 0, activations = 0;
   void include(int hidden, int inter, int top_k) {
     size_t count = size_mul(chunk, size_t(top_k));
@@ -32,16 +39,18 @@ struct ColdShape {
     activations = std::max(activations, size_mul(count, size_t(inter)));
   }
   size_t device_bytes() const {
-    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_mul(2, bank_bytes));
+    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_add(slot_bytes(0), slot_bytes(1)));
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
   size_t pinned_bytes() const {
+    const size_t staging_host = bounce ? size_add(slot_bytes(0), slot_bytes(1)) : archive_bytes;
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
-                             size_add(size_mul(pairs, sizeof(int)), size_mul(2, bank_bytes))));
+                             size_add(size_mul(pairs, sizeof(int)), staging_host)));
   }
   size_t pageable_bytes() const {
-    return size_add(quant_bytes(), size_add(size_mul(activations, sizeof(float)), size_mul(pairs, sizeof(int))));
+    return size_add(bounce ? archive_bytes : 0,
+                    size_add(quant_bytes(), size_add(size_mul(activations, sizeof(float)), size_mul(pairs, sizeof(int)))));
   }
 };
 
@@ -55,6 +64,13 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = C
 void round_cold_q8(float* input, int cols, CpuIsa limit);
 
 using FloatDot = float (*)(const uint8_t*, const float*, int);
+
+// The cold dots' CPU: AVX2 with FMA; AVX-512 F, BW and DQ; AVX-512 VNNI; each with the operating system's vector state.
+struct ColdCpu {
+  bool avx2 = false, avx512 = false, vnni = false;
+};
+const ColdCpu& cold_cpu();
+const float* cold_half_values();  // every binary16 bit pattern's value as float32
 
 struct ActRows {
   const int* slots;
@@ -71,6 +87,26 @@ using ExpertKernel = void (*)(const uint8_t* weights, size_t stride, int begin, 
 QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512, ExpertKernel* shared = nullptr);
 FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
 
+// expert_cpu_kernels=1 (cold_q8.cpp): GGUF NVFP4 and Q8_0 in llama.cpp's CPU arithmetic.  The inputs are ggml's Q8_0
+// blocks (quantize_ggml_q8_0: per 32 values d = binary16(m / 127), q = the nearest integer, ties to even, of
+// value * (127 / m)); the dots are ggml's NVFP4 x Q8_0 (AVX-512 order) and Q8_0 x Q8_0 sums.  The scalar function
+// defines the bits, which every instruction set and every tile of up to eight input rows give.  Null for another type,
+// or a row that is not whole blocks.  vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
+void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
+QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
+float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
+// expert_cpu_order=gpu (cold_q8.cpp): GGUF NVFP4 and Q8_0 in the GPU's q8 rounds' order, on the GPU's 8-bit groups
+// (prepare_cold_q8): lane u % 32 adds unit u's exact integer sums (NVFP4: its two 16-value groups', low first) as
+// fmaf(float(sum), input d * weight factor, lane), then the warp's xor tree; the GPU's bits for the same inputs (the q8
+// rounds, moe_nvfp4_rounds=q8; Q8_0's rounds always).  The scalar function defines them; AVX2, AVX-512 BW and AVX-512
+// VNNI tiles of up to eight input rows give them too.  Null for another type, or a row that is not whole blocks.
+// vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
+QuantDot cold_gpu_q8_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
+float cold_gpu_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
+// The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: the GPU's bits for the
+// same gate and up values); built where nothing fuses its roundings (cold_q8.cpp).
+void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
+
 // Pageable, model-owned copy. The ABI caller may unmap the source immediately after open.
 struct ColdMatrix {
   int first, rows, cols, dtype;
@@ -80,21 +116,35 @@ struct ColdMatrix {
   QuantDot quant_dot = nullptr;
   FloatDot float_dot = nullptr;
   ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  void resolve(int simd, bool integer);
+  // ggml: GGUF NVFP4, and Q8_0 on 8-bit inputs, in llama.cpp's CPU arithmetic (cold_ggml_kernel), the default with
+  // expert_cpu_kernels; the inputs then go through quantize_ggml_q8_0 rather than prepare.
+  bool ggml = false;
+  // gpu_order: those types in the GPU's q8 order instead (cold_gpu_q8_kernel; expert_cpu_order=gpu), on the GPU's
+  // 8-bit groups; exact_situ: the gate|up activation as situ_exact.h computes it (moe_situ=exact).
+  bool gpu_order = false, exact_situ = false;
+  // fast: expert_cpu_kernels; gpu: expert_cpu_order=gpu; exact: moe_situ=exact.
+  void resolve(int simd, bool integer, bool fast = false, bool gpu = false, bool exact = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
   ExpertBankLayout bank{};
   std::vector<uint8_t> archive;
+  uint8_t* archive_pinned = nullptr;
+  size_t archive_size_ = 0;
+  uint8_t* archive_data() { return archive_pinned ? archive_pinned : archive.data(); }
+  const uint8_t* archive_data() const { return archive_pinned ? archive_pinned : archive.data(); }
+  size_t archive_bytes() const { return archive_size_; }
   struct DevicePlanes {
     void* payload = nullptr;
     void* scale = nullptr;
     float* gains = nullptr;
   } resident;
   void exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce);
-  void pack_banks(const ExpertLayout& layout, size_t all);
+  void pack_banks(const ExpertLayout& layout, size_t all, uint8_t* pinned = nullptr, size_t most = 0);
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout);
   size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
   void prepare(float* input, bool vector_nvfp4) const;
+  // The 8-bit inputs of quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
+  void quantize(const float* input, ColdQ8* out) const;
   struct Groups {
     const int* ids;      // physical expert for each routed slot
     const int* slots;    // cold slots grouped by expert
@@ -103,11 +153,43 @@ struct ColdMatrix {
   };
   void project(RowPool& pool, const Groups& groups, bool gate_up, float beta, float linear_beta, const float* values,
                const ColdQ8* quant, float* output) const;
+  // Output columns [j0, j1) of one group's expert (SiTU columns for gate|up), for every row of the group.
+  void project_columns(const Groups& groups, int group, int j0, int j1, bool gate_up, float beta, float linear_beta,
+                       const float* values, const ColdQ8* quant, float* output) const;
 };
+
+// One layer visit's cold experts on ColdPool (expert_cpu_pool): every expert's gate|up columns, then its down rows,
+// in small tasks of one batch; an expert's down tasks start once its gate|up tasks are done and the last of them has
+// prepared the down inputs (prepare_down(slot) for each of its slots), so the visit has no barrier between the two
+// projections.  Each output is the one ColdMatrix::project computes.
+struct ColdVisit {
+  const ColdMatrix* gate_up;
+  const ColdMatrix* down;
+  ColdMatrix::Groups groups;
+  float beta, linear_beta;
+  const float* values;
+  const ColdQ8* quant;
+  float* act;  // gate|up's output, down's input
+  const ColdQ8* down_quant;
+  float* output;
+  std::function<void(int slot)> prepare_down;
+};
+class ColdPool;
+void cold_visit(ColdPool& pool, const ColdVisit& visit);
 
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
+// A decode round's visit whose sum waits on the GPU for the host's word leaves its host side to the driver
+// (cold_driver.h) and returns.
 void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused);
+// A layer-major pass's MoE node on the CPU path (plan.cpp, LayerMajor): the layer's cold gate|up experts and its down
+// experts each staged as one bank (every bank's payloads, then scales, then gains, from the archive), once for all
+// its sub-passes, whose hybrid_experts calls launch each projection once over them (the bits of a launch a bank: a
+// pair's sums do not depend on the experts beside it); false where the staging's slots do not hold them or stage
+// through a bounce buffer (then each sub-pass stages its banks).  release: after the node, the slots the last sub-pass
+// did not release.
+bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f);
+void hybrid_release_prefill(const Pass& ps, const MoeBlock& f);
 
 }  // namespace flyx::cuda
