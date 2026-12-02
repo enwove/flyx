@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
          "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "ctx": {"16": 16384, "32": 32768}}}]})");
     const auto tiered = [&](const std::string& name, uint64_t gpu_mib, bool prefer_quality) {
       const flyx::apps::TierChoice tier{prefer_quality, [gpu_mib] {
-                                          return flyx::apps::Machine{gpu_mib, true, 32ull << 30};
+                                          return flyx::apps::Machine{gpu_mib, true, 32ull << 30, {}};
                                         }};
       return flyx::apps::fetch_model(name, {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, {}, tier);
     };
@@ -228,8 +228,48 @@ int main(int argc, char** argv) {
     manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
         "long_context": {"file": "Ink-Tiny-Q2_K.flyx", "ctx": {"16": 16384}}}]})");
     ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
-    check(!ok && err.find("names Ink-Tiny-Q2_K.flyx, which is no .flyx tier") != std::string::npos,
-          "a manifest naming a file the repository does not hold refused: " + err);
+    check(!ok && err.find("flyx-tiers.json picks Ink-Tiny-Q2_K.flyx for this machine (16 GB card") !=
+                     std::string::npos &&
+              err.find("which is not in the cache, and the Hub is not reached") != std::string::npos &&
+              err.find("acme/Ink-Tiers-flyx:Q8_0") != std::string::npos,
+          "from the cache: a pick not fetched refused, not another tier served; the cached tiers listed: " + err);
+    manifest(R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+        "long_context": {"file": "sub/Ink-Tiny-Q2_K.flyx", "ctx": {"16": 16384}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, false);
+    check(!ok && err.find("names sub/Ink-Tiny-Q2_K.flyx, which is no .flyx tier at the repository's top") !=
+                     std::string::npos,
+          "from the cache: a file that is no .flyx at the top refused: " + err);
+
+    // No GPU: the manifest is not read (a CPU-only load chooses nothing by it), a broken one included.
+    manifest(R"({"format": 2, "cards": []})");
+    ok = tiered("acme/Ink-Tiers-flyx", 0, false);
+    check(!ok && err.find("holds several .flyx files: name one") != std::string::npos &&
+              err.find("format 2") == std::string::npos,
+          "no GPU: the manifest not read, a tier to be named: " + err);
+    // A backend that did not open: its reason, not a bare request to name a tier.
+    const flyx::apps::TierChoice unprobed{false, [] {
+                                            flyx::apps::Machine m;
+                                            m.probe_error = "libcudart.so.13: cannot open shared object file";
+                                            return m;
+                                          }};
+    ok = flyx::apps::fetch_model("acme/Ink-Tiers-flyx", {}, false, {}, nullptr, &f, &err, "", false, false, "", {}, {},
+                                 unprobed);
+    check(!ok && err.find("no backend opened to tell it (libcudart.so.13: cannot open shared object file)") !=
+                     std::string::npos &&
+              err.find("holds several .flyx files: name one") != std::string::npos,
+          "a backend that did not open: why, then the tiers listed: " + err);
+
+    // From the cache with one tier fetched (another listed by the manifest only): the manifest still chooses, its
+    // drafter included, rather than the one cached file served as a repository's only tier.
+    fs::remove(snap / "Ink-Tiny-Q4_K_M.flyx");
+    manifest(R"({"format": 1, "rams": [16, 32], "cards": [
+        {"vram_gb": 16, "card_mib": 16303, "headless": false,
+         "quality": {"file": "Ink-Tiny-Q8_0.flyx", "drafter": "mtp", "ctx": {"16": 4096, "32": 8192}},
+         "long_context": {"file": "Ink-Tiny-Q4_K_M.flyx", "ctx": {"16": 16384, "32": 32768}}}]})");
+    ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+    check(ok && file_of() == "Ink-Tiny-Q8_0.flyx" && f.tier_drafter == "mtp" && !f.notes.empty(),
+          "from the cache, one tier fetched: the manifest's pick and its drafter, the tier it names not fetched "
+          "no refusal" + (ok ? ": " + f.tier_drafter : ": " + err));
   }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);

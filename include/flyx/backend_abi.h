@@ -1025,7 +1025,8 @@ typedef struct {
   int32_t max_prefill_rows;
   /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 75): whether a display
    * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
-   * (NVML's total, what the driver keeps for itself included; 0 unknown, as on a device without NVML). */
+   * (NVML's total, what the driver keeps for itself included; 0 unknown, as on a device without NVML or a MIG
+   * slice, whose card is larger than the device). */
   int32_t display;
   uint64_t mem_card;
 } flyx_device_info;

@@ -44,7 +44,7 @@ std::string manifest(const std::string& format = "1", const std::string& extra_c
 }
 
 Machine machine(uint64_t gpu_mib, std::optional<bool> display, double ram_gib) {
-  return {gpu_mib, display, uint64_t(ram_gib * double(kGiB))};
+  return {gpu_mib, display, uint64_t(ram_gib * double(kGiB)), {}};
 }
 
 struct Got {
@@ -85,6 +85,14 @@ int main() {
   check(g.ok && g.pick.file == "Qwen3.8-27B-UD-IQ3_XXS.flyx" &&
             g.pick.reason.starts_with("16 GB card (16303 MiB, headless), 16 GB RAM: UD-IQ3_XXS, 262144 tokens"),
         "headless: the headless entry's context: " + g.pick.reason);
+  // Of a card size, a headless card's own entry before one with a display that has more MiB.
+  std::string more_mib = m;
+  const std::string headless_entry = R"("card_mib": 16303, "headless": true)";
+  more_mib.replace(more_mib.find(headless_entry), headless_entry.size(), R"("card_mib": 16300, "headless": true)");
+  g = choose(more_mib, machine(16303, false, 16));
+  check(g.ok && g.pick.reason.starts_with("16 GB card (16303 MiB, measured on 16300, headless), 16 GB RAM: UD-IQ3_XXS, "
+                                          "262144 tokens"),
+        "headless: its own entry of the size before a display's with more MiB: " + g.pick.reason);
   g = choose(m, machine(16303, std::nullopt, 16));
   check(g.ok && g.pick.reason.starts_with("16 GB card (16303 MiB, a display taken to be on it), 16 GB RAM: "
                                           "UD-IQ3_XXS, 201728 tokens"),

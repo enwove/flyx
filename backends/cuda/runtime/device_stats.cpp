@@ -79,6 +79,8 @@ struct Nvml {
   // nvmlDeviceGetDisplayActive and nvmlDeviceGetDisplayMode (optional): an nvmlEnableState_t, 1 enabled
   int (*display_active)(NvmlDevice*, int*) = nullptr;
   int (*display_mode)(NvmlDevice*, int*) = nullptr;
+  // nvmlDeviceGetMigMode (optional): the current and pending mode, 1 enabled
+  int (*mig_mode)(NvmlDevice*, unsigned int*, unsigned int*) = nullptr;
   NvmlDevice* dev = nullptr;
 };
 
@@ -170,6 +172,7 @@ void open_nvml() {
 #endif
   bind(lib, "nvmlDeviceGetDisplayActive", &n.display_active);
   bind(lib, "nvmlDeviceGetDisplayMode", &n.display_mode);
+  bind(lib, "nvmlDeviceGetMigMode", &n.mig_mode);
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -358,7 +361,8 @@ PcieCounters pcie_counters(bool query_cap) {
 
 // Whether a display is active on the card: the desktop's memory on it is what a headless card of the same memory
 // has to spare, so a tier measured on one is not the other's.  Display mode (a monitor connected) where the driver
-// does not tell the active state.
+// does not tell the active state.  No card memory where MIG is on: the bus ID names the whole card, and the CUDA
+// device is a slice of it, whose memory is the runtime's total.
 void card_of(uint64_t* mem_card, int32_t* display) {
   *mem_card = 0;
   *display = -1;
@@ -372,7 +376,9 @@ void card_of(uint64_t* mem_card, int32_t* display) {
   }
   const Nvml& n = g_nvml;
   NvmlMemory m{};
-  if (n.memory(n.dev, &m) == 0) *mem_card = m.total;
+  unsigned int mig = 0, pending = 0;  // a card without MIG: the call not supported, or no such call
+  const bool sliced = n.mig_mode && n.mig_mode(n.dev, &mig, &pending) == 0 && mig != 0;
+  if (!sliced && n.memory(n.dev, &m) == 0) *mem_card = m.total;
   int state = 0;
   if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
       (n.display_mode && n.display_mode(n.dev, &state) == 0))

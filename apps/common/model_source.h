@@ -65,9 +65,10 @@ struct Machine {
   uint64_t gpu_mib = 0;         // the GPU's whole memory as nvidia-smi's memory.total says it; 0: no GPU
   std::optional<bool> display;  // whether a display is active on it; unknown is taken as one
   uint64_t ram_bytes = 0;       // the host's physical memory as the system reports it
+  std::string probe_error;      // why no backend opened, where none did ("": one did, or cpu_ref's: no GPU)
 };
 // The machine a load with `eo` would run on: the device its backend probes (probe_device: the CUDA backend's card,
-// none for cpu_ref or where no backend opens) and the host's memory.
+// none for cpu_ref or where no backend opens, probe_error its reason) and the host's memory.
 Machine this_machine(const EngineOptions& eo);
 
 // What a name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json at its top, chooses by.
@@ -78,16 +79,17 @@ struct TierChoice {
 
 // The .flyx tier a flyx-tiers.json (format 1, docs/models.md) picks for `m`, from the repository's tiers `files`
 // (their paths), with the line the log says why in.  The entry is the largest card (vram_gb) of those this GPU holds
-// (card_mib at most gpu_mib) measured with its display state: a card with a display, or whose state is unknown, takes
-// only entries with one; a headless card those without one, else those with.  The RAM column is the largest of the
-// manifest's rams the machine has (it reports at least 90% of it: the firmware and the kernel keep some), else the
-// smallest.  The pick is the entry's long_context one (quality's with prefer_quality), else the other one; one
+// (card_mib at most gpu_mib) measured with its display state: a card with a display, or whose state is unknown,
+// takes only entries with one; a headless card those without one, else those with.  The RAM column is the largest of
+// the manifest's rams the machine has (it reports at least 90% of it: the firmware and the kernel keep some), else
+// the smallest.  The pick is the entry's long_context one (quality's with prefer_quality), else the other one; one
 // absent or not loading at that RAM (ctx 0) gives way to the other, and neither to the next smaller entry.  false
 // with *err (a sentence of its own): a manifest not format 1 throughout (a field of the wrong type, a ctx key that
-// is no ram, a file not among `files`), or no entry that fits (a card smaller than every entry's: the manifest's
-// "smaller" repository named).  true with out->file empty: no GPU (gpu_mib 0), nothing picked.
+// is no ram, a file not among `files`; with `files` empty, where the repository's listing is not known (a snapshot
+// read offline), a file that is no .flyx at its top), or no entry that fits (a card smaller than every entry's: the
+// manifest's "smaller" repository named).  true with out->file empty: no GPU (gpu_mib 0), nothing picked.
 struct TierPick {
-  std::string file;    // one of `files`
+  std::string file;    // one of `files` (a .flyx at the repository's top where `files` is empty)
   std::string reason;  // "16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tokens with mtp ..."
   std::string drafter;  // the pick's drafter, the --drafter word it was measured with ("": none recorded)
 };

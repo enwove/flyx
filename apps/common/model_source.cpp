@@ -542,7 +542,7 @@ Machine this_machine(const EngineOptions& eo) {
   m.ram_bytes = os::system_memory().total;
   std::string backend, err;
   flyx_device_info info{};
-  if (!probe_device(eo, &backend, &info, &err)) return m;
+  if (!probe_device(eo, &backend, &info, &err)) return m.probe_error = err.empty() ? "no backend opened" : err, m;
   // Without NVML the card's memory is the runtime's, a little short of nvidia-smi's (the driver's own share).
   m.gpu_mib = (info.mem_card ? info.mem_card : info.mem_total) >> 20;
   if (info.display >= 0) m.display = info.display != 0;
@@ -571,7 +571,8 @@ std::string tier_label(const std::string& file) {
   return q.empty() ? file : q;
 }
 
-// flyx-tiers.json read and checked whole (format 1), every file it names one of `files`; rams in ascending order.
+// flyx-tiers.json read and checked whole (format 1), every file it names one of `files` (empty: a .flyx at the
+// repository's top); rams in ascending order.
 bool read_manifest(const std::string& text, const std::vector<std::string>& files, std::vector<uint64_t>* rams,
                    std::vector<ManifestCard>* cards, std::string* smaller, std::string* err) {
   const auto bad = [&](const std::string& what) { return *err = "flyx-tiers.json: " + what, false; };
@@ -617,7 +618,8 @@ bool read_manifest(const std::string& text, const std::vector<std::string>& file
       ManifestPick pick;
       pick.file = p["file"].get<std::string>();
       pick.drafter = p.value("drafter", "");
-      if (std::find(files.begin(), files.end(), pick.file) == files.end())
+      const bool at_top = pick.file.ends_with(".flyx") && pick.file.find('/') == std::string::npos;
+      if (files.empty() ? !at_top : std::find(files.begin(), files.end(), pick.file) == files.end())
         return bad(where + " names " + pick.file + ", which is no .flyx tier at the repository's top");
       if (!p.contains("ctx") || !p["ctx"].is_object()) return bad(where + ".ctx is no object");
       for (const auto& [ram, tokens] : p["ctx"].items()) {
@@ -654,10 +656,11 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
     measured_smaller = true;
     if (!c.headless || headless) fit.push_back(&c);
   }
+  // Of a card size, a headless card's own entries first (a display's are all a card with one has), then the most MiB.
   std::stable_sort(fit.begin(), fit.end(), [](const ManifestCard* a, const ManifestCard* b) {
     if (a->vram_gb != b->vram_gb) return a->vram_gb > b->vram_gb;
-    if (a->card_mib != b->card_mib) return a->card_mib > b->card_mib;
-    return a->headless && !b->headless;
+    if (a->headless != b->headless) return a->headless;
+    return a->card_mib > b->card_mib;
   });
   const std::string card_mib = std::to_string(m.gpu_mib) + " MiB";
   const std::string try_smaller = smaller.empty() ? "" : "; try " + smaller;
@@ -730,14 +733,16 @@ constexpr uint64_t kTiersMaxBytes = 1u << 20;
 // A name without a tier, of a repository of several .flyx tiers with a flyx-tiers.json: the tier it picks for this
 // machine in *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left
 // empty where the repository has no manifest or a tier alone, or the machine no GPU: select() then serves its tier or
-// asks for a name, as without a manifest.
+// asks for a name, as without a manifest.  A repository read from the cache (offline, or the Hub not reached) lists
+// the files fetched alone: its manifest, there, says it has several tiers, the files it names are taken at their
+// word, and a pick not in the cache is refused rather than another tier served.
 bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic<bool>* stop,
                  std::vector<hub::RepoFile>* files, std::string* note, std::string* drafter, std::string* err,
                  const PathAllowFn& allow_path) {
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
                                      [](const hub::RepoFile& f) { return f.path == kTiersFile; });
-  if (tiers.size() < 2 || manifest == r.files.end() || !choice.machine) return true;
+  if (tiers.size() < (r.from_cache ? 1u : 2u) || manifest == r.files.end() || !choice.machine) return true;
   // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal.
   const auto refuse = [&](const std::string& why) {
     std::vector<hub::RepoFile> ignored;
@@ -745,21 +750,34 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
     hub::select(r, {r.id}, &ignored, &listing);
     return *err = r.id + ": " + why + ". " + listing, false;
   };
+  // The card before the manifest: with no GPU (cpu_ref) no entry is this machine's, and nothing is fetched.
+  const Machine machine = choice.machine();
+  if (!machine.probe_error.empty())
+    return refuse("flyx-tiers.json chooses a tier by the card, and no backend opened to tell it (" +
+                  machine.probe_error + ")");
+  if (machine.gpu_mib == 0) return true;
   if (manifest->size > kTiersMaxBytes)
     return refuse(std::string(kTiersFile) + " is " + std::to_string(manifest->size) + " bytes, past 1 MiB");
+  // By its commit: the branch's ref moves once the tier is fetched, not for a manifest refused or nothing fitting.
+  hub::Repo at_commit = r;
+  at_commit.revision = r.commit;
   std::vector<std::string> paths;
-  if (!hub::fetch(r, {*manifest}, &paths, {}, stop, err, allow_path)) return false;
+  if (!hub::fetch(at_commit, {*manifest}, &paths, {}, stop, err, allow_path)) return false;
   if (allow_path && !allow_path(paths[0]))
     return *err = paths[0] + ": path is not allowed by remote path policy", false;
   std::ifstream in(to_path(paths[0]), std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  std::vector<std::string> names;
-  for (const hub::FlyxTier& t : tiers) names.push_back(t.file.path);
+  std::vector<std::string> names;  // empty from the cache: its tiers are the ones fetched, not the repository's
+  if (!r.from_cache)
+    for (const hub::FlyxTier& t : tiers) names.push_back(t.file.path);
   TierPick pick;
   std::string why;
-  if (!pick_tier(text, names, choice.machine(), choice.prefer_quality, &pick, &why)) return refuse(why);
+  if (!pick_tier(text, names, machine, choice.prefer_quality, &pick, &why)) return refuse(why);
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
+  if (files->empty())
+    return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason +
+                  "), which is not in the cache, and the Hub is not reached");
   *note = pick.reason;
   *drafter = pick.drafter;
   return true;
