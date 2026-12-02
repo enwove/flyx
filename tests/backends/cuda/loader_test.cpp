@@ -575,6 +575,213 @@ void generic_expert_prior() {
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
+// Multi-plane mapped experts (different payload strides and smaller scale planes): every plane of a layer is sized to
+// cover the same aligned resident slot count so resident() matches actual on-device slots instead of dropping to 0%
+// when a small scale plane's floor(hot * stride / granule) is 0.  Estimate and open agree, set_resident preserves
+// alignment and round-trips bytes, and priced BetweenRequests promotion does not evict scale pages backing hot payload
+// slots.
+void mapped_plane_alignment() {
+  constexpr size_t kGran = 2u << 20;
+  // Pure formula check on Flash-Next UD-IQ1_S geometry (E=512, down payload 475,136 B, gate/up payload 409,600 B,
+  // down scales 16,384 B, gate/up scales 12,800 B).
+  {
+    constexpr size_t E = 512, kDown = 475136, kGu = 409600, kDownS = 16384, kGuS = 12800;
+    const size_t r148 = mapped_layer_resident_slots(kDown, E, 148, kGran);
+    require(r148 == 145, "Flash-Next at hot=148 aligns to 145 resident slots (33 down payload pages)");
+    require(mapped_plane_device_pages((E * kDown + kGran - 1) / kGran, kDown, E, r148, kGran) == 33,
+            "down payload gets 33 device pages for 145 slots");
+    require(mapped_plane_device_pages((E * kGu + kGran - 1) / kGran, kGu, E, r148, kGran) == 29,
+            "gate/up payload gets 29 device pages to cover all 145 slots");
+    require(mapped_plane_device_pages((E * kDownS + kGran - 1) / kGran, kDownS, E, r148, kGran) == 2,
+            "down scales get 2 device pages to cover all 145 slots");
+    require(mapped_plane_device_pages((E * kGuS + kGran - 1) / kGran, kGuS, E, r148, kGran) == 1,
+            "gate/up scales get 1 device page instead of floor=0 so all 145 slots are complete");
+    const size_t r511 = mapped_layer_resident_slots(kDown, E, 511, kGran);
+    const size_t down_pages = (E * kDown + kGran - 1) / kGran;
+    require(r511 < E && mapped_plane_device_pages(down_pages, kDown, E, r511, kGran) < down_pages,
+            "hot=E-1 keeps at least one host page on the widest plane");
+  }
+
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() > kGran) {
+    std::printf("  skip mapped_plane_alignment (GPU): the driver maps no expert pages at <= 2 MiB granularity\n");
+    return;
+  }
+  const size_t gran = vmm_granularity();
+  // Separate gate/up (GGML NVFP4: payload stride 1 MiB, scale stride 128 KiB -> 2 pages at 2 MiB) and BF16 down
+  // (stride 4 MiB -> 64 pages).  At hot=3, floor(3 * 128 KiB / 2 MiB) == 0 and floor(3 * 1 MiB / 2 MiB) == 1, whereas
+  // aligned sizing gives R=3 slots across every plane (down: 6 pages, gate/up payload: 2 pages, gate/up scales: 1).
+  constexpr int H = 2048, I = 1024, E = 32, V = 64;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+  const std::vector<uint8_t> nvfp4_w(size_t(E) * I * (H / 64) * 36, 0);
+  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+  std::array<uint16_t, E> prior{};
+  for (int e = 0; e < E; ++e) prior[size_t(e)] = e >= E / 2 ? 1000 : 1;
+
+  flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+  flyx_tensor_view tv_gate{"gate", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_w.data(), nvfp4_w.size()};
+  flyx_tensor_view tv_up{"up", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, nvfp4_w.data(), nvfp4_w.size()};
+  flyx_tensor_view tv_down{"down", FLYX_DT_BF16, 3, {E, H, I}, down_w.data(), down_w.size() * 2};
+  flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+  flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate}, {&tv_up}, {&tv_down}, {&tv_head}};
+
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  auto& mb = blocks[1].moe;
+  mb.hidden = H;
+  mb.inter = I;
+  mb.n_experts = E;
+  mb.top_k = 2;
+  mb.gating = 1;
+  mb.norm_weights = 1;
+  mb.route_scale = 1.f;
+  mb.norm_eps = 1e-20f;
+  mb.norm = {1, 0, 0.0, 1e-6};
+  mb.router = 2;
+  mb.router_bias = -1;
+  mb.gate_up = 3;
+  mb.up = 4;
+  mb.down = 5;
+  mb.post_conv = mb.res_query = mb.sconv = -1;
+  mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.hidden = H;
+  d.vocab = V;
+  d.weights = weights;
+  d.n_weights = 7;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const size_t max_stride = size_t(H) * I * sizeof(uint16_t);
+  const size_t expect_r3 = mapped_layer_resident_slots(max_stride, E, 3, gran);
+  const size_t expect_r6 = mapped_layer_resident_slots(max_stride, E, 6, gran);
+  require(expect_r3 == 3 && expect_r6 == 6, "down stride (4 MiB) yields exact resident slot counts at 3 and 6");
+
+  auto read_resident = [](flyx_bmodel* m, std::vector<int>* slots_out) {
+    const auto& f = std::get<MoeBlock>(m->blocks[1]);
+    require(f.mapped != nullptr && f.route_slots != nullptr && f.mapped->resident != nullptr,
+            "separate_gate_up mapped block exposes route_slots and resident");
+    std::vector<uint8_t> res(E);
+    CK(cudaMemcpy(res.data(), f.mapped->resident, E * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+    if (slots_out) {
+      slots_out->resize(E);
+      CK(cudaMemcpy(slots_out->data(), f.route_slots, E * sizeof(int), cudaMemcpyDeviceToHost));
+    }
+    return res;
+  };
+
+  {  // Cold start without a prior: estimate == open, slots 0..R-1 all resident, set_resident preserves alignment.
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    opts.gpu_experts_plus_one = flyx_encode_cap(3);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate aligned multi-plane mapped model");
+    {
+      BackendOptions bo{};
+      std::string err;
+      require(parse_options(opts.options, &bo, &err), "parse options for aligned bind check");
+      bo.gpu_experts = 3;
+      bo.keep_expert_archive = bo.expert_prefill_min != 0;
+      flyx_bmodel m_bind(std::move(bo));
+      bind(&m_bind, d);
+      require(m_bind.bytes == est.weights_bytes && m_bind.pinned_bytes == est.offload_pinned_bytes &&
+                  m_bind.host_bytes - m_bind.pinned_bytes == est.offload_pageable_bytes,
+              ("aligned multi-plane estimate matches bind() device, pinned and pageable bytes (bytes=" +
+               std::to_string(m_bind.bytes) + "/" + std::to_string(est.weights_bytes) +
+               " pinned=" + std::to_string(m_bind.pinned_bytes) + "/" + std::to_string(est.offload_pinned_bytes) +
+               " page=" + std::to_string(m_bind.host_bytes - m_bind.pinned_bytes) + "/" +
+               std::to_string(est.offload_pageable_bytes) + ")")
+                  .c_str());
+    }
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open aligned multi-plane mapped model");
+    require(m->pinned_bytes == est.offload_pinned_bytes &&
+                m->host_bytes - m->pinned_bytes == est.offload_pageable_bytes,
+            "aligned multi-plane estimate matches open_model pinned and pageable bytes");
+    const size_t initial_bytes = m->bytes;
+    auto check_prefix = [&](size_t want, const char* msg) {
+      const auto res = read_resident(m, nullptr);
+      size_t count = 0;
+      for (size_t s = 0; s < E; ++s) {
+        require((res[s] != 0) == (s < want), msg);
+        count += res[s] != 0;
+      }
+      require(count == want, msg);
+    };
+    check_prefix(expect_r3, "initial hot=3 keeps slots 0..2 resident across every plane (not 0%)");
+    flyx_residency_cost cost{};
+    require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages > 0, "grow residency 3 -> 6");
+    check_prefix(expect_r6, "set_resident(6) keeps slots 0..5 resident across every plane");
+    require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0 && m->bytes == initial_bytes,
+            "shrink residency 6 -> 3 restores exact initial bytes");
+    check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
+    api->close(m);
+  }
+
+  {  // With a prior favoring upper half (e >= 16): promoted slots are complete across all planes, and a subsequent
+     // BetweenRequests promotion does not evict scale pages backing hot payload slots.
+    mb.expert_prior = prior.data();
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-plane-align";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const std::string opt_str = "head_cert=0,blocks=packed,expert_profile=" + tmp_dir.string();
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(3);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open prior-placed multi-plane mapped model");
+    std::vector<int> slots;
+    auto res = read_resident(m, &slots);
+    size_t hot_upper = 0, hot_total = 0;
+    for (int e = 0; e < E; ++e) {
+      if (res[size_t(slots[size_t(e)])] != 0) {
+        ++hot_total;
+        if (e >= E / 2) ++hot_upper;
+      }
+    }
+    require(hot_total == expect_r3 && hot_upper == expect_r3,
+            "prior placement keeps all 3 top-ranked experts complete across payload and scale planes");
+
+    const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+    const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 16, 3, pf_nodes, 0, nullptr, 0};
+    const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                  {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seq = nullptr;
+    require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0 &&
+                api->seq_new(m, 32, &seq) == 0 && seq != nullptr,
+            "lower plans and create sequence for BetweenRequests scale-page protection");
+    const std::vector<int32_t> prompt = {1, 2, 3, 4};
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 16;
+    flyx_round_result r{};
+    require(api->request_boundary(seq, 1) == 0 && api->prefill(pf, seq, prompt.data(), 4, &gen) == 0 &&
+                api->read(seq, &r) == 0 && api->launch(rd, seq, &gen) == 0 && api->read(seq, &r) == 0 &&
+                api->request_boundary(seq, 0) == 0,
+            "run one request through BetweenRequests boundary");
+    res = read_resident(m, nullptr);
+    const size_t after_hot = size_t(std::count_if(res.begin(), res.end(), [](uint8_t v) { return v != 0; }));
+    require(after_hot >= expect_r3, "BetweenRequests promotion does not evict scale pages backing hot experts");
+    api->seq_free(seq);
+    api->plan_free(rd);
+    api->plan_free(pf);
+    api->close(m);
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+}
+
 // A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
 // relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
 // the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
@@ -2496,6 +2703,7 @@ int main(int argc, char** argv) {
     graph_room_hosted();
     estimate_load_wide_rows();
     graph_host_copies();
+    mapped_plane_alignment();
     oom_paths();
     resource_oom_and_retry();
     memory_figures();

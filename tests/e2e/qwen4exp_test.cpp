@@ -879,7 +879,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
   }
   {  // residency moved at quiescence: every count, full residency's tokens; a count and back, the bytes exactly.  At
-     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), its Q4_0 up none.
+     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), and its Q4_0 up keeps its page too so
+     // all 16 resident slots are complete across every plane.
     Engine e;
     load(e, ",gpu_experts=16");
     const auto* api = e.api();

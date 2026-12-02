@@ -171,18 +171,22 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   }
 }
 
-void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot) {
+void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
+                                   size_t layer_max_stride) {
   if (!bytes) return nullptr;
   granule_ = vmm_granularity();
   // A small gain plane takes its exact number of bytes using the model allocator.
   auto& plane = planes_.emplace_back();
   plane.weight = weight;
   plane.stride = bytes / experts;
+  plane.layer_max_stride = layer_max_stride ? layer_max_stride : plane.stride;
   if (bytes < granule_ && hot) {
     plane.data = model->alloc<uint8_t>(bytes);
     return plane.data;
   }
-  const size_t device = size_mul(hot, plane.stride) / granule_ * granule_;
+  const size_t total = size_add(bytes, granule_ - 1) / granule_ * granule_;
+  const size_t slots = mapped_layer_resident_slots(plane.layer_max_stride, experts, hot, granule_);
+  const size_t device = mapped_plane_device_pages(total / granule_, plane.stride, experts, slots, granule_) * granule_;
   auto* address = expert_pages(bytes, device, &plane.memory);
   if (!address) throw std::runtime_error("mapped expert pages unavailable");
   plane.hot.resize(plane.memory.bytes / granule_);
@@ -234,12 +238,24 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
   {
     auto projection = [&](int weight, const ExpertMat& mat, MappedExpertPair::Projection& result) {
       result.mat = mat;
+      size_t payload_stride = 0;
       for (const auto& plane : planes_) {
         if (plane.weight != weight) continue;
         const size_t bytes = plane.stride * block.n_experts;
         const void* addr = plane.data;
-        if (addr == mat.w || addr == mat.q || addr == mat.blk.data) result.payload = bytes;
+        if (addr == mat.w || addr == mat.q || addr == mat.blk.data) {
+          result.payload = bytes;
+          payload_stride = plane.stride;
+        }
         if (addr == mat.s || addr == mat.blk.scales) result.scales = bytes;
+      }
+      for (auto& plane : planes_) {
+        if (plane.weight != weight) continue;
+        const void* addr = plane.data;
+        if (addr == mat.s || addr == mat.blk.scales || addr == mat.rs) {
+          plane.is_scale = true;
+          plane.payload_stride = payload_stride;
+        }
       }
     };
     auto& mapped = pairs_.emplace_back();
@@ -249,6 +265,12 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
       projection(up, block.up, mapped.up);
       mapped.separate = true;
     }
+    size_t max_stride = 0;
+    for (const auto& plane : planes_)
+      if (holds({gate, down}, plane.weight)) max_stride = std::max(max_stride, plane.stride);
+    for (auto& plane : planes_)
+      if (holds({gate, down}, plane.weight))
+        plane.layer_max_stride = std::max(plane.layer_max_stride, max_stride);
     mapped.weights = {gate, down};
     mapped.hidden = block.hidden;
     mapped.top_k = block.top_k;
@@ -480,7 +502,8 @@ void ExpertAddressSpace::rank_experts(bool all) {
   for (auto& [pair, h] : histograms_) {
     const auto up = ups_.find(pair.first);
     if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
-    const auto changed = h.order.update(int(h.desired), h.order.scores.data(), [&](int a, int b) {
+    const int desired = int(h.desired);
+    size_t changed = h.order.update(desired, h.order.scores.data(), [&](int a, int b) {
       // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
       for (const auto& plane : planes_) {
         if (!holds(pair, plane.weight)) continue;
@@ -494,6 +517,32 @@ void ExpertAddressSpace::rank_experts(bool all) {
         }
       }
     }, all);
+    if (all && desired > 0) {
+      // A multi-expert payload page straddling slot `desired - 1` shares its page score with the slots right after
+      // `desired`.  Pack the next highest-scoring experts into that boundary page so promote(Load) never evicts a
+      // payload page backing slot `desired - 1` in favor of a later unsorted host page.
+      size_t padded = size_t(desired);
+      for (const auto& plane : planes_) {
+        if (plane.hot.empty() || plane.is_scale || !plane.stride || !holds(pair, plane.weight)) continue;
+        const size_t last_pg = (size_t(desired) * plane.stride - 1) / granule_;
+        const size_t pg_end_slots = std::min(h.order.id.size(), ((last_pg + 1) * granule_ + plane.stride - 1) / plane.stride);
+        padded = std::max(padded, pg_end_slots);
+      }
+      if (padded > size_t(desired))
+        changed += h.order.update(int(padded), h.order.scores.data(), [&](int a, int b) {
+          for (const auto& plane : planes_) {
+            if (!holds(pair, plane.weight)) continue;
+            for (size_t i = 0; i < plane.stride; i += granule_) {
+              const size_t n = std::min(granule_, plane.stride - i);
+              auto* x = plane.data + size_t(a) * plane.stride + i;
+              auto* y = plane.data + size_t(b) * plane.stride + i;
+              copy_page_bytes(scratch_, x, n, nullptr);
+              copy_page_bytes(x, y, n, nullptr);
+              copy_page_bytes(y, scratch_, n, nullptr);
+            }
+          }
+        }, true);
+    }
     if (changed)
       CK(cudaMemcpy(h.slots, h.order.slot.data(), h.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
   }
@@ -533,6 +582,17 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
   };
   std::vector<Page> device, host;
   size_t order = 0;
+  auto payload_hot = [&](int weight, size_t slot) {
+    bool found = false;
+    for (const auto& p : planes_) {
+      if (p.weight != weight || p.is_scale || p.hot.empty()) continue;
+      found = true;
+      const size_t first = slot * p.stride / granule_, last = ((slot + 1) * p.stride - 1) / granule_;
+      for (size_t pg = first; pg <= last; ++pg)
+        if (!p.hot[pg]) return false;
+    }
+    return found;
+  };
   for (auto& plane : planes_) {
     std::vector<uint64_t> scores;
     // A priced page's demand in the decode's terms: each expert's share of its layer's routes by the bytes of it the
@@ -552,11 +612,28 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     for (size_t p = 0; p < plane.hot.size(); ++p) {
       const size_t start = p * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
       double demand = 0;
-      for (size_t offset = start; offset < end;) {
-        const size_t e = offset / plane.stride;
-        const size_t next = std::min(end, (e + 1) * plane.stride);
-        demand += double(scores[e]) * (next - offset);
-        offset = next;
+      if (plane.is_scale && !priced) {
+        // Unpriced (Load): a scale page packs many experts per granule; keep it on device whenever its hottest expert
+        // clears the global payload cutoff so resident payloads remain whole across all planes.
+        double peak = 0;
+        for (size_t offset = start; offset < end;) {
+          const size_t e = offset / plane.stride;
+          peak = std::max(peak, double(scores[e]));
+          offset = std::min(end, (e + 1) * plane.stride);
+        }
+        demand = peak * double(granule_);
+      } else {
+        for (size_t offset = start; offset < end;) {
+          const size_t e = offset / plane.stride;
+          const size_t next = std::min(end, (e + 1) * plane.stride);
+          // Priced: evicting a scale page whose paired payload is on device breaks full residency for that expert
+          // (forcing full-payload gather or host stalls), so count its payload stride beside its scale bytes.
+          const size_t eff =
+              (next - offset) +
+              (plane.is_scale && plane.payload_stride && payload_hot(plane.weight, e) ? plane.payload_stride : 0);
+          demand += double(scores[e]) * double(eff);
+          offset = next;
+        }
       }
       (plane.hot[p] ? device : host).push_back({demand * per_route, order++, &plane, p});
     }
@@ -908,13 +985,16 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   bool short_of_room = false;
   std::pair<Plane*, size_t> moving{};  // the page being moved
   std::string refusal;
-  // A plane's pages on the device at a split by the load's formula: floor(hot x stride), as the load sizes it; every
-  // page where the layer keeps every expert (the load's model memory), the last expert's tail among them.
+  // A plane's pages on the device at a split by the load's aligned formula: every plane of a layer covers the same
+  // complete resident slots (mapped_layer_resident_slots / mapped_plane_device_pages); every page where the layer
+  // keeps every expert (the load's model memory), the last expert's tail among them.
   auto formula = [&](const std::map<int, std::pair<int, int>>& split, int n, const Plane& plane) {
     const auto it = split.find(plane.weight);
     const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, INT_MAX};
     if (hot >= all) return plane.hot.size();
-    return std::min(plane.hot.size(), size_mul(size_t(std::max(hot, 0)), plane.stride) / granule_);
+    const size_t slots =
+        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
+    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
   };
   // Each plane takes the formula's change between the split its pages were set to (the load's at first) and this one,
   // from the pages it holds: a warm start's placement across layers (promote) and the exchanges since keep their
@@ -945,7 +1025,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
         const size_t target = targets[i];
         const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
         if (target == have || (target < have) != giving) continue;
-        // A page's demand: its experts' scores by the bytes of them it holds (promote's).
+        // A page's demand: its experts' scores by the bytes of them it holds (or peak expert score for scale planes).
         std::vector<uint64_t> scores;
         for (const auto& [pair, h] : histograms_)
           if (holds(pair, plane.weight)) {
@@ -958,18 +1038,29 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
           if (bool(plane.hot[pg]) != shrink) continue;
           const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
           double demand = 0;
-          for (size_t offset = start; offset < end;) {
-            const size_t e = offset / plane.stride;
-            const size_t next = std::min(end, (e + 1) * plane.stride);
-            demand += double(scores[e]) * double(next - offset);
-            offset = next;
+          if (plane.is_scale) {
+            double peak = 0;
+            for (size_t offset = start; offset < end;) {
+              const size_t e = offset / plane.stride;
+              peak = std::max(peak, double(scores[e]));
+              offset = std::min(end, (e + 1) * plane.stride);
+            }
+            demand = peak * double(granule_);
+          } else {
+            for (size_t offset = start; offset < end;) {
+              const size_t e = offset / plane.stride;
+              const size_t next = std::min(end, (e + 1) * plane.stride);
+              demand += double(scores[e]) * double(next - offset);
+              offset = next;
+            }
           }
           pages_by.emplace_back(demand, pg);
         }
-        // Shrink: the coldest device pages leave; grow: the hottest host pages come.  Ties by page order.
+        // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
+        // grow: the hottest host pages come (ties from the front).
         std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
           if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
-          return a.second < b.second;
+          return shrink ? a.second > b.second : a.second < b.second;
         });
         const size_t n = shrink ? have - target : target - have;
         for (size_t k = 0; k < n && k < pages_by.size(); ++k) {

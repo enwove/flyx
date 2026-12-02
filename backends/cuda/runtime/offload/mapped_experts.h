@@ -75,7 +75,8 @@ struct MappedExpertPair {
 
 class ExpertAddressSpace {
 public:
-  void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot);
+  void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
+                 size_t layer_max_stride = 0);
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
@@ -86,14 +87,14 @@ public:
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
-  // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each of its planes
-  // floor(hot x stride) bytes of pages, as the load sizes them, a layer the load gave no host pages keeping all of
-  // them and its share of the cold ones spread evenly over the group's layers that have host pages), so a warm
-  // start's placement across layers stays.  Within each plane the coldest device pages move to host memory, the
-  // hottest host pages to the device, addresses kept; planes giving pages back go first.  The same count again moves
-  // no page; a count and back restores every plane's page count (the bytes exactly).  1, refused, while a request is
-  // open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would move);
-  // FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
+  // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each plane covering the
+  // layer's aligned resident slots mapped_layer_resident_slots / mapped_plane_device_pages, a layer the load gave no
+  // host pages keeping all of them and its share of the cold ones spread evenly over the group's layers that have host
+  // pages), so a warm start's placement across layers stays.  Within each plane the coldest device pages move to host
+  // memory, the hottest host pages to the device, addresses kept; planes giving pages back go first.  The same count
+  // again moves no page; a count and back restores every plane's page count (the bytes exactly).  1, refused, while a
+  // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
+  // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
@@ -129,6 +130,9 @@ private:
     DevicePieces memory;
     int weight = 0;
     size_t stride = 0;
+    size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
+    size_t payload_stride = 0;    // paired payload plane stride for scale planes (priced residency protection)
+    bool is_scale = false;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
