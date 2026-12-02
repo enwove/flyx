@@ -130,10 +130,39 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
       }
     }
     if (plan) api->plan_free(plan);
+    // Close the first open before reopening with graphs=0 so the device never has to hold two copies of the model.
+    api->close(bm);
+    bm = nullptr;
 
     // Without CUDA graphs, seq_size beside the active 16-row round isolates base session + gather buffers.
+    // Preserve all other backend options while overriding only the graphs switch.
+    auto with_graphs_off = [](const char* base) {
+      std::string out;
+      if (base && *base) {
+        const std::string s(base);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+          const size_t comma = s.find(',', pos);
+          std::string tok = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+          const size_t eq = tok.find('=');
+          std::string key = eq == std::string::npos ? tok : tok.substr(0, eq);
+          while (!key.empty() && (key.front() == ' ' || key.front() == '\t')) key.erase(key.begin());
+          while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+          if (!tok.empty() && key != "graphs") {
+            if (!out.empty()) out += ',';
+            out += tok;
+          }
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      }
+      if (!out.empty()) out += ',';
+      out += "graphs=0";
+      return out;
+    };
+    const std::string ng_opts = with_graphs_off(oo.options);
     flyx_open_options oo_ng = oo;
-    oo_ng.options = "graphs=0";
+    oo_ng.options = ng_opts.c_str();
     flyx_bmodel* bm_ng = nullptr;
     if (api->open(&desc, &oo_ng, &bm_ng) != 0) {
       check(false, at + ": open (graphs=0): " + api->last_error());
@@ -156,7 +185,7 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
       api->close(bm_ng);
     }
   }
-  api->close(bm);
+  if (bm) api->close(bm);
 }
 
 bool supports_fp8_kv(const flyx_model_desc& d) {
