@@ -2111,7 +2111,10 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
-static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
+// launch: the round's wake of the hybrid's workers is a launch (HybridPool::wake): every round of launch()'s, the
+// first of a batch whose rounds run one after the other (the batch one launch).
+static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true,
+                        bool launch = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
     if (s->m->offload) {
@@ -2141,13 +2144,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const Pass& ps = r.ps;
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
-    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
-    auto wake = [&] {
+    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.  A round's first
+    // wake is its launch where `launch` says so; woken again for the class of the rows it runs, it is no other launch.
+    auto wake = [&](bool as_launch) {
       if (!s->m->offload) return;
       const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
-      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes, as_launch);
     };
-    wake();
+    wake(launch);
     const auto& key = r.key;
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
@@ -2272,7 +2276,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       at_checkpoint(&r, p);
       shape_round(&r, s, shared);
       row_class = ps.rows >= kHybridTakeWideRows;
-      wake();
+      wake(false);
     }
     flyx_seq::TimedHybridRound* timed = nullptr;
     if (s->hybrid_timing && !audit) {
@@ -2377,11 +2381,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   };
   // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
   // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other.
+  // models' rounds run one after the other.  Their MoE layers may ring the CPU's workers (hybrid experts): each round
+  // wakes them as launch()'s does, after every round is valid, the first as the batch's launch (HybridPool::wake takes
+  // the time between launches for a round's).
   if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0)
     return launch_serial_batch(
-        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
+        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false, i == 0); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
