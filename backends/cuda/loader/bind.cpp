@@ -2428,9 +2428,6 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
 
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
-  // The profile's per-layer counts keep the split's bytes (expert_path_rates.cpp): estimate_load runs on every trial
-  // split of ResidencyFitter and never reads offload.cpu_profile, so skip hashing every layer's router here.
-  bo.expert_cpu_profile = 0;
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
   auto offload = plan_offload(*desc, bo, open_models_pinned());

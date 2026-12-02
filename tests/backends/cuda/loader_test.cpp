@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
+#include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "core/plan/budget.h"
@@ -3787,6 +3788,210 @@ void cold_planes_drop_copy() {
         false);
   }
 }
+
+void cpu_profile_estimate_parity() {
+  // Under a non-uniform per-layer decode profile, expert_cpu_profile >= 2 redistributes hot experts across layers so
+  // cold layers hold more cold experts than the uniform split.  estimate_load() must keep expert_cpu_profile active so
+  // its cold bank_bytes, layer_bytes, bounce pinned-host bytes, and total weights_bytes match bind(), while repeated
+  // calls reuse the memoized fingerprint/profile and merge_expert_profile() invalidates the cache immediately.
+  constexpr int H = 256, I = 128, E = 8, V = 32;
+  const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+  const std::vector<float> norm_w(H, 1.f);
+  std::vector<uint16_t> router0_w(size_t(E) * H, 1), router1_w(size_t(E) * H, 2);
+  const std::vector<uint8_t> gu_stacked0(size_t(E) * (2 * I) * (H / 64) * 36, 3);
+  const std::vector<uint8_t> gu_stacked1(size_t(E) * (2 * I) * (H / 64) * 36, 4);
+  const std::vector<uint8_t> gate0(size_t(E) * I * (H / 64) * 36, 5);
+  const std::vector<uint8_t> up0(size_t(E) * I * (H / 64) * 36, 6);
+  const std::vector<uint8_t> gate1(size_t(E) * I * (H / 64) * 36, 7);
+  const std::vector<uint8_t> up1(size_t(E) * I * (H / 64) * 36, 8);
+  const std::vector<uint8_t> dn0(size_t(E) * H * (I / 64) * 36, 9);
+  const std::vector<uint8_t> dn1(size_t(E) * H * (I / 64) * 36, 10);
+  const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+
+  struct DirGuard {
+    std::filesystem::path dir;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } guard{std::filesystem::temp_directory_path() / "flyx-loader-test-cpu-profile-parity"};
+  {
+    std::error_code ec;
+    std::filesystem::remove_all(guard.dir, ec);
+  }
+
+  auto make_moe = [&](int router, int gate_up, int gate, int up, int down, bool separate) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MOE;
+    auto& mb = b.moe;
+    mb.hidden = H;
+    mb.inter = I;
+    mb.n_experts = E;
+    mb.top_k = 2;
+    mb.gating = 1;
+    mb.norm_weights = 1;
+    mb.route_scale = 1.f;
+    mb.norm_eps = 1e-20f;
+    mb.norm = {1, 0, 0.0, 1e-6};
+    mb.router = router;
+    mb.router_bias = -1;
+    mb.gate_up = gate_up;
+    mb.separate_gate_up = separate ? 1 : 0;
+    mb.gate = gate;
+    mb.up = up;
+    mb.down = down;
+    mb.post_conv = mb.res_query = mb.sconv = -1;
+    mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+    return b;
+  };
+
+  auto check_case = [&](const char* label, const flyx_model_desc& d, bool separate, int g0, int d0, int g1, int d1) {
+    uint64_t print = kFingerprintSeed;
+    for (int bi : {1, 2}) {
+      const auto& f = d.blocks[bi].moe;
+      const int g = f.separate_gate_up ? f.gate : f.gate_up;
+      const flyx_tensor_view* views[4] = {d.weights[f.router].t, nullptr, d.weights[g].t, d.weights[f.down].t};
+      for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
+      print = fingerprint_tensor(print, f.separate_gate_up ? d.weights[f.up].t : nullptr, false);
+    }
+    const auto file = expert_profile_file(guard.dir, print);
+    std::vector<ProfileLayer> initial = {
+        {{g0, d0}, std::vector<uint64_t>(E, 1000)},
+        {{g1, d1}, std::vector<uint64_t>(E, 1)},
+    };
+    require(merge_expert_profile(file, print, &initial), "write non-uniform CPU expert profile");
+
+    const std::string base = "head_cert=0,blocks=packed,embed=gpu,expert_direct=0,expert_bank_experts=8,"
+                             "prefill_layer_major=1,expert_profile=" +
+                             guard.dir.generic_string();
+    const std::string opt_uniform_str = base + ",expert_cpu_profile=0";
+    const std::string opt_profile_str = base + ",expert_cpu_profile=3";
+    std::string err;
+    BackendOptions bo_uniform{}, bo_profile{};
+    require(parse_options(opt_uniform_str.c_str(), &bo_uniform, &err), err.c_str());
+    require(parse_options(opt_profile_str.c_str(), &bo_profile, &err), err.c_str());
+    bo_uniform.gpu_experts = bo_profile.gpu_experts = 4;
+    bo_uniform.keep_expert_archive = bo_profile.keep_expert_archive = true;
+    resolve_nvfp4_decode(d, &bo_uniform);
+    resolve_nvfp4_decode(d, &bo_profile);
+
+    const OffloadPlan plan_uniform = plan_offload(d, bo_uniform);
+    const OffloadPlan plan_profile = plan_offload(d, bo_profile);
+    require(plan_uniform.hot[g0] == 4 && plan_uniform.hot[g1] == 4,
+            (std::string(label) + ": uniform split keeps 4/4").c_str());
+    require(plan_profile.hot[g0] == E && plan_profile.hot[g1] == 0,
+            (std::string(label) + ": non-uniform profile shifts hot experts to layer 0 (8/0)").c_str());
+    require(plan_profile.cold.bank_bytes > plan_uniform.cold.bank_bytes,
+            (std::string(label) + ": non-uniform profile grows cold bank_bytes").c_str());
+    if (!separate) {
+      require(plan_profile.cold.layer_bytes[0] > plan_uniform.cold.layer_bytes[0] &&
+                  plan_profile.cold.layer_bytes[1] > plan_uniform.cold.layer_bytes[1],
+              (std::string(label) + ": non-uniform profile grows cold layer_bytes").c_str());
+      const size_t bounce_profile = size_add(plan_profile.cold.slot_bytes(0), plan_profile.cold.slot_bytes(1));
+      const size_t bounce_uniform = size_add(plan_uniform.cold.slot_bytes(0), plan_uniform.cold.slot_bytes(1));
+      require(bounce_profile > bounce_uniform,
+              (std::string(label) + ": non-uniform profile grows bounce pinned-host bytes").c_str());
+    }
+
+    flyx_open_options oo_uniform{}, oo_profile{};
+    oo_uniform.options = opt_uniform_str.c_str();
+    oo_profile.options = opt_profile_str.c_str();
+    oo_uniform.gpu_experts_plus_one = oo_profile.gpu_experts_plus_one = flyx_encode_cap(4);
+    flyx_load_estimate est_uniform{}, est_profile{}, est_cached{};
+    require(estimate_load(&d, &oo_uniform, 0, 0, &est_uniform) == 0, "estimate_load uniform");
+    require(estimate_load(&d, &oo_profile, 0, 0, &est_profile) == 0, "estimate_load non-uniform profile");
+    require(estimate_load(&d, &oo_profile, 0, 0, &est_cached) == 0, "estimate_load cached non-uniform profile");
+    require(est_profile.weights_bytes > est_uniform.weights_bytes,
+            (std::string(label) + ": estimate_load reflects larger cold device bytes under non-uniform profile").c_str());
+    require(est_cached.weights_bytes == est_profile.weights_bytes &&
+                est_cached.offload_pinned_bytes == est_profile.offload_pinned_bytes &&
+                est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
+            (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
+
+    flyx_bmodel m(bo_profile);
+    bind(&m, d);
+    require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
+                m.host_bytes - m.pinned_bytes == est_profile.offload_pageable_bytes,
+            (std::string(label) + ": estimate_load matches bind() under non-uniform profile (dev=" +
+             std::to_string(m.bytes) + "/" + std::to_string(est_profile.weights_bytes) +
+             " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est_profile.offload_pinned_bytes) +
+             " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
+             std::to_string(est_profile.offload_pageable_bytes) + ")")
+                .c_str());
+
+    // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).
+    std::vector<ProfileLayer> flip = {
+        {{g0, d0}, std::vector<uint64_t>(E, 0)},
+        {{g1, d1}, std::vector<uint64_t>(E, 5000)},
+    };
+    require(merge_expert_profile(file, print, &flip), "merge flipped CPU expert profile");
+    const OffloadPlan plan_flipped = plan_offload(d, bo_profile);
+    require(plan_flipped.hot[g0] == 0 && plan_flipped.hot[g1] == E,
+            (std::string(label) + ": merge_expert_profile invalidates cached profile immediately").c_str());
+  };
+
+  // Stacked 2-layer MoE.
+  {
+    flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+    flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+    flyx_tensor_view tv_r0{"r0", FLYX_DT_BF16, 2, {E, H}, router0_w.data(), router0_w.size() * 2};
+    flyx_tensor_view tv_gu0{"gu0", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_stacked0.data(), gu_stacked0.size()};
+    flyx_tensor_view tv_dn0{"dn0", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn0.data(), dn0.size()};
+    flyx_tensor_view tv_r1{"r1", FLYX_DT_BF16, 2, {E, H}, router1_w.data(), router1_w.size() * 2};
+    flyx_tensor_view tv_gu1{"gu1", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_stacked1.data(), gu_stacked1.size()};
+    flyx_tensor_view tv_dn1{"dn1", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn1.data(), dn1.size()};
+    flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+    flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_r0},  {&tv_gu0}, {&tv_dn0},
+                             {&tv_r1},    {&tv_gu1},  {&tv_dn1}, {&tv_head}};
+    flyx_block blocks[4]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1] = make_moe(2, 3, -1, -1, 4, false);
+    blocks[2] = make_moe(5, 6, -1, -1, 7, false);
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 8, V, 0.f, 0};
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights;
+    d.n_weights = 9;
+    d.blocks = blocks;
+    d.n_blocks = 4;
+    check_case("stacked", d, false, 3, 4, 6, 7);
+  }
+
+  // Separate gate/up 2-layer MoE (Qwen4Exp).
+  {
+    flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+    flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+    flyx_tensor_view tv_r0{"r0", FLYX_DT_BF16, 2, {E, H}, router0_w.data(), router0_w.size() * 2};
+    flyx_tensor_view tv_g0{"g0", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, gate0.data(), gate0.size()};
+    flyx_tensor_view tv_u0{"u0", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, up0.data(), up0.size()};
+    flyx_tensor_view tv_dn0{"dn0", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn0.data(), dn0.size()};
+    flyx_tensor_view tv_r1{"r1", FLYX_DT_BF16, 2, {E, H}, router1_w.data(), router1_w.size() * 2};
+    flyx_tensor_view tv_g1{"g1", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, gate1.data(), gate1.size()};
+    flyx_tensor_view tv_u1{"u1", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, up1.data(), up1.size()};
+    flyx_tensor_view tv_dn1{"dn1", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn1.data(), dn1.size()};
+    flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+    flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_r0}, {&tv_g0}, {&tv_u0}, {&tv_dn0},
+                             {&tv_r1},    {&tv_g1},   {&tv_u1}, {&tv_dn1}, {&tv_head}};
+    flyx_block blocks[4]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1] = make_moe(2, -1, 3, 4, 5, true);
+    blocks[2] = make_moe(6, -1, 7, 8, 9, true);
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 10, V, 0.f, 0};
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights;
+    d.n_weights = 11;
+    d.blocks = blocks;
+    d.n_blocks = 4;
+    check_case("separate_gate_up", d, true, 3, 5, 7, 9);
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -3870,6 +4075,7 @@ int main(int argc, char** argv) {
     resolve_expert_path_guards();
     separate_gate_up_cpu_offload();
     separate_gate_up_cold_visit();
+    cpu_profile_estimate_parity();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

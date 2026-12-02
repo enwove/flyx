@@ -600,10 +600,13 @@ int main() {
                         ("flyx-cold-dot-profile-" + std::to_string(std::random_device{}()));
     const auto file = cuda::expert_profile_file(folder, print);
     auto increments = written;
+    const uint64_t gen0 = cuda::expert_profile_generation();
     test::check(!cuda::load_expert_profile(file, print, &increments), "cache miss");
-    test::check(cuda::merge_expert_profile(file, print, &increments), "create local profile");
+    test::check(cuda::merge_expert_profile(file, print, &increments) && cuda::expert_profile_generation() == gen0 + 1,
+                "create local profile");
     increments = written;
-    test::check(cuda::merge_expert_profile(file, print, &increments), "merge another engine's counts");
+    test::check(cuda::merge_expert_profile(file, print, &increments) && cuda::expert_profile_generation() == gen0 + 2,
+                "merge another engine's counts");
     layers = empty();
     test::check(cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 18 &&
                 layers[1].scores[3] == 8, "two writers accumulate routes once each");
@@ -636,11 +639,13 @@ int main() {
       const bool locked = held >= 0 && flock(held, LOCK_EX) == 0;
 #endif
       auto delta = written;
+      const uint64_t gen_before = cuda::expert_profile_generation();
       const auto t0 = std::chrono::steady_clock::now();
       const bool merged = cuda::merge_expert_profile(file, print, &delta);
       const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       layers = empty();
       test::check(locked && !merged && waited < 5 && delta[0].scores == written[0].scores &&
+                      cuda::expert_profile_generation() == gen_before &&
                       cuda::load_expert_profile(file, print, &layers) && layers[0].scores[0] == 36,
                   "a lock another process holds: no wait, the counts stay with the caller");
 #ifdef _WIN32
@@ -648,7 +653,8 @@ int main() {
 #else
       if (held >= 0) ::close(held);
 #endif
-      test::check(cuda::merge_expert_profile(file, print, &delta) && delta[0].scores[0] == 45,
+      test::check(cuda::merge_expert_profile(file, print, &delta) && delta[0].scores[0] == 45 &&
+                      cuda::expert_profile_generation() == gen_before + 1,
                   "the kept counts merge once the lock is free");
     }
     std::string corrupt = bytes;
