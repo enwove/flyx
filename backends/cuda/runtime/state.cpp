@@ -719,7 +719,7 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     max_row = std::max(max_row, k.nkv * k.hd * (k.fp8 ? 1 : 2));
     max_nkv = std::max(max_nkv, k.nkv);
     any_fp8 = any_fp8 || k.fp8;
-    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
+    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
     if (qsa_store_packed(mode)) {
       any_packed = true;
       if (!(mode == kQsaStoreK8V4 && k.fp8))
@@ -1642,7 +1642,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     } else if (m->states.kv[i].sparse) {
       const KvSpec& k = m->states.kv[i];
       const QsaShape qs = qsa_shape(m, int(i));
-      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
+      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
       if (qsa_hosted(m, s, qs) && qsa_store_packed(mode)) {
         const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
         add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16)), 2);
@@ -1941,7 +1941,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
       // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
       // (ablation).
-      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd);
+      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
       if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.exact_window = c.host_store ? qs.keep * qs.group : 0;

@@ -1159,8 +1159,8 @@ struct SparseIndex {
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
 // first row's position and selected groups, trace_cap tiles round.
-// QSA host store modes: auto (-1, resolves to k8v4 for power-of-two head dims 32..256 else exact), exact (0),
-// sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32 vals),
+// QSA host store modes: auto (-1, resolves by qsa_store_resolve: q4_0 over a binary16 cache, exact over an FP8 one),
+// exact (0), sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32 vals),
 // k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated: E2M1
 // codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
 // (docs/prior-art.md).
@@ -1169,9 +1169,12 @@ constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaSto
 __host__ __device__ inline bool qsa_store_packed(int mode) {
   return mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4;
 }
-inline int qsa_store_resolve(int opt_mode, int hd) {
+// auto: q4_0 over a binary16 cache (power-of-two head dims 32..256; exact otherwise); exact over an FP8 cache, whose
+// own rounding the 4-bit store would add to (docs/design/numerics.md: Flash-Next's KL with FP8 K/V and q4_0 or k8v4
+// past the owner's bar at 256K, with exact under it).
+inline int qsa_store_resolve(int opt_mode, int hd, bool fp8) {
   const bool valid_hd = hd >= 32 && hd <= 256 && (hd & (hd - 1)) == 0;
-  if (opt_mode == kQsaStoreAuto) return valid_hd ? kQsaStoreQ4_0 : kQsaStoreExact;
+  if (opt_mode == kQsaStoreAuto) return valid_hd && !fp8 ? kQsaStoreQ4_0 : kQsaStoreExact;
   return opt_mode;
 }
 __host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, bool fp8) {

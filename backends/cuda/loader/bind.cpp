@@ -2784,7 +2784,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     (state.window > 0 ? out->window_kv_bytes_per_position : out->target_kv_bytes_per_position) +=
         2ull * state.layers * state.n_kv * head_bytes;
     if (qsa_kv[size_t(i)] && bo.qsa_host != 0) {
-      const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim);
+      const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
       const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
       const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
       const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;

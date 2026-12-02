@@ -1512,7 +1512,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
                                                   std::to_string(width + 1) + " rows)");
   }
   // Query-relative exact window qsa_host_store rule (p < sink || q - W <= p <= q exact, sink <= p < q - W packed/rounded):
-  // Default qsa_host_store=auto resolves to packed q4_0; verify host RAM reduction, checkpoint/restore, rewind,
+  // Default qsa_host_store=auto resolves to packed q4_0 over binary16 K/V (exact over FP8); each store below is set
+  // explicitly: verify host RAM reduction, checkpoint/restore, rewind,
   // full + delta snapshots, Gate 4 (MTP + given-draft chain/tree rounds + wide=1 rounds with R > W), prompt chunk splits
   // (32 vs 64, both > W), window ablation (qsa_window=4 vs default), and cache-slot vs spill placement (qsa_slots=2).
   std::vector<int32_t> long_prompt;
@@ -1656,15 +1657,34 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_store(FLYX_KV_16, "k8v4", true, "bf16");
   check_store(FLYX_KV_FP8, "q4_0", false, "fp8");
   check_store(FLYX_KV_FP8, "k8v4", false, "fp8");
-  // Verify default qsa_host_store (auto) matches explicit q4_0 bit-for-bit on binary16 (default) and FP8.
+  // The default qsa_host_store (auto) is q4_0 over a binary16 cache and exact over an FP8 one (qsa_store_resolve:
+  // the 4-bit store on top of FP8's rounding measured past the KL bar, numerics.md): the same tokens bit for bit and
+  // the same host bytes as the explicit store.
   for (int kv_mode : {FLYX_KV_16, FLYX_KV_FP8}) {
-    Engine e_auto, e_q4;
-    EngineOptions oa = opts(",qsa_host=1"), oq = opts(",qsa_host=1,qsa_host_store=q4_0");
-    oa.kv = oq.kv = kv_mode;
+    const char* want = kv_mode == FLYX_KV_FP8 ? "exact" : "q4_0";
+    Engine e_auto, e_want;
+    EngineOptions oa = opts(",qsa_host=1"), ow = opts(std::string(",qsa_host=1,qsa_host_store=") + want);
+    oa.kv = ow.kv = kv_mode;
     load_or_throw(e_auto, moe, oa, "qwen4_moe default qsa_host_store (auto)");
-    load_or_throw(e_q4, moe, oq, "qwen4_moe explicit qsa_host_store=q4_0");
-    check(fresh_generate(e_auto, long_greedy) == fresh_generate(e_q4, long_greedy),
-          "default qsa_host_store=auto matches explicit q4_0");
+    load_or_throw(e_want, moe, ow, std::string("qwen4_moe explicit qsa_host_store=") + want);
+    const std::string kv_name = kv_mode == FLYX_KV_FP8 ? "FP8" : "binary16";
+    check(fresh_generate(e_auto, long_greedy) == fresh_generate(e_want, long_greedy),
+          "default qsa_host_store=auto matches explicit " + std::string(want) + " over a " + kv_name + " cache");
+    flyx_open_options o_auto{}, o_want{};
+    const std::string s_want = std::string("qsa_host=1,qsa_host_store=") + want;
+    o_auto.max_ctx = o_want.max_ctx = 2048;
+    o_auto.kv_fp8 = o_want.kv_fp8 = kv_mode == FLYX_KV_FP8 ? 1 : 0;
+    o_auto.options = "qsa_host=1";
+    o_want.options = s_want.c_str();
+    flyx_load_estimate est_auto{}, est_want{};
+    require(e_auto.api()->estimate_load(&e_auto.model().desc(), &o_auto, 0, 0, &est_auto) == 0,
+            e_auto.api()->last_error());
+    require(e_want.api()->estimate_load(&e_want.model().desc(), &o_want, 0, 0, &est_want) == 0,
+            e_want.api()->last_error());
+    check(est_auto.qsa_host_bytes_per_position > 0 &&
+              est_auto.qsa_host_bytes_per_position == est_want.qsa_host_bytes_per_position,
+          "auto's host bytes a position are " + std::string(want) + "'s over a " + kv_name + " cache (" +
+              std::to_string(est_auto.qsa_host_bytes_per_position) + ")");
   }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
   // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
