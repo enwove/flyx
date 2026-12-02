@@ -928,6 +928,44 @@ void test_hc() {
       for (int i = 0; i < H; ++i) base_ref[size_t(r) * H + i] = base_v[size_t(r) * H + i] + sg * se_v[size_t(r) * H + i];
     }
     expect("shared_expert_add in-place with base", down(d_inout, base_ref.size()), base_ref, 1e-6);
+
+    // shared_expert_add: real Flash-Next (H=2560), multi-CTA disjoint spread (H=5632), odd scalar fallback (H=139),
+    // and Gate 4 R=1 == R=8 bit-exact.
+    for (const int sh_h : {2560, 5632, 139}) {
+      const int sh_r = 8;
+      seed("shared_expert_add_shapes", sh_r, sh_h);
+      Vec sx = randv(size_t(sh_r) * sh_h), srot = randv(sh_h, 0.25), sexp = randv(size_t(sh_r) * sh_h),
+          sbase = randv(size_t(sh_r) * sh_h);
+      Vec sref(size_t(sh_r) * sh_h);
+      for (int r = 0; r < sh_r; ++r) {
+        double g = 0.0;
+        for (int i = 0; i < sh_h; ++i) g += sx[size_t(r) * sh_h + i] * srot[i];
+        const double sg = ops::sigmoid(g);
+        for (int i = 0; i < sh_h; ++i)
+          sref[size_t(r) * sh_h + i] = sbase[size_t(r) * sh_h + i] + sg * sexp[size_t(r) * sh_h + i];
+      }
+      auto* d_sx = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_sbase = up(sbase);
+      auto* d_disj = dev<float>(size_t(sh_r) * sh_h);
+      auto* d_inpl = up(sx);
+      auto* d_r1 = dev<float>(size_t(sh_h));
+      shared_expert_add(d_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
+      shared_expert_add(d_inpl, d_inpl, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
+      shared_expert_add(d_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, d_sbase, &TL);
+      const std::string tag = "shared_expert_add(H=" + std::to_string(sh_h) + ")";
+      expect(tag + " disjoint vs float64", down(d_disj, sref.size()), sref, 1e-5);
+      check_flag(same_f32_bits(d_disj, d_inpl, size_t(sh_r) * sh_h), tag + " disjoint == in-place bit-exact");
+      check_flag(same_f32_bits(d_r1, d_disj, size_t(sh_h)), tag + " Gate 4 R=1 == R=8 bit-exact");
+      CK(cudaFree(d_sx));
+      CK(cudaFree(d_srot));
+      CK(cudaFree(d_sexp));
+      CK(cudaFree(d_sbase));
+      CK(cudaFree(d_disj));
+      CK(cudaFree(d_inpl));
+      CK(cudaFree(d_r1));
+    }
   }
 }
 

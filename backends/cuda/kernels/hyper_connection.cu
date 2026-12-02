@@ -459,15 +459,60 @@ __global__ void __launch_bounds__(1024, 1)
   }
 }
 
-__global__ void k_shared_add(float* x, const float* input, const float* router, const float* expert, const float* base,
-                             int hidden) {
+template <bool SPREAD>
+__global__ void __launch_bounds__(512)
+    k_shared_add_vec4(float* x, const float* input, const float* __restrict__ router, const float* expert,
+                      const float* base, int hidden) {
   pdl_trigger();
+  const int tid = threadIdx.x;
+  const int r = SPREAD ? int(blockIdx.y) : int(blockIdx.x);
+  const int h4 = hidden >> 2;
+  const float4* r4 = reinterpret_cast<const float4*>(router);
+  const float4 r0 = tid < h4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  pdl_wait();
+
+  const size_t row4 = size_t(r) * h4;
+  const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
+  float dot = 0.f;
+  for (int i4 = tid; i4 < h4; i4 += 512) {
+    const float4 iv = in4[i4];
+    const float4 rv = i4 == tid ? r0 : r4[i4];
+    dot = __fmaf_rn(iv.x, rv.x, dot);
+    dot = __fmaf_rn(iv.y, rv.y, dot);
+    dot = __fmaf_rn(iv.z, rv.z, dot);
+    dot = __fmaf_rn(iv.w, rv.w, dot);
+  }
+  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
+  const float4* src4 = reinterpret_cast<const float4*>(base ? base : x) + row4;
+  const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
+  float4* dst4 = reinterpret_cast<float4*>(x) + row4;
+  if constexpr (SPREAD) {
+    const int i4 = int(blockIdx.x) * 512 + tid;
+    if (i4 < h4) {
+      const float4 sv = src4[i4], ev = exp4[i4];
+      dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, sv.x), __fmaf_rn(gate, ev.y, sv.y), __fmaf_rn(gate, ev.z, sv.z),
+                             __fmaf_rn(gate, ev.w, sv.w));
+    }
+  } else {
+    for (int i4 = tid; i4 < h4; i4 += 512) {
+      const float4 sv = src4[i4], ev = exp4[i4];
+      dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, sv.x), __fmaf_rn(gate, ev.y, sv.y), __fmaf_rn(gate, ev.z, sv.z),
+                             __fmaf_rn(gate, ev.w, sv.w));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(512)
+    k_shared_add_scalar(float* x, const float* input, const float* __restrict__ router, const float* expert,
+                        const float* base, int hidden) {
+  pdl_trigger();
+  pdl_wait();
   const size_t row = size_t(blockIdx.x) * hidden;
-  float dot = 0;
-  for (int i = threadIdx.x; i < hidden; i += blockDim.x) dot += input[row + i] * router[i];
-  const float gate = 1.f / (1.f + expf(-block_sum(dot)));
+  float dot = 0.f;
+  for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
+  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
   const float* src = base ? base : x;
-  for (int i = threadIdx.x; i < hidden; i += blockDim.x) x[row + i] = src[row + i] + gate * expert[row + i];
+  for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
 }
 
 }  // namespace
@@ -609,7 +654,28 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 }
 
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base) {
-  k_shared_add<<<rows, 256, 0, st>>>(x, input, router, expert, base, hidden);
+                       cudaStream_t st, const float* base, const Launch* L) {
+  if (rows <= 0 || hidden <= 0) return;
+  const uintptr_t px = reinterpret_cast<uintptr_t>(x);
+  const uintptr_t pi = reinterpret_cast<uintptr_t>(input);
+  const uintptr_t pr = reinterpret_cast<uintptr_t>(router);
+  const uintptr_t pe = reinterpret_cast<uintptr_t>(expert);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(base);
+  const bool vec4 = (hidden & 3) == 0 && ((px | pi | pr | pe | pb) & 15u) == 0;
+  const size_t span = size_t(rows) * size_t(hidden) * sizeof(float);
+  const bool disjoint = (px + span <= pi) || (pi + span <= px);
+  auto run = [&](auto kernel, dim3 grid) {
+    if (L) launch_dependent(kernel, grid, dim3(512), *L, x, input, router, expert, base, hidden);
+    else kernel<<<grid, 512, 0, st>>>(x, input, router, expert, base, hidden);
+  };
+  if (vec4) {
+    if (disjoint && hidden > 2048) {
+      run(k_shared_add_vec4<true>, dim3(ceil_div(hidden, 2048), rows));
+    } else {
+      run(k_shared_add_vec4<false>, dim3(rows));
+    }
+    return;
+  }
+  run(k_shared_add_scalar, dim3(rows));
 }
 }  // namespace flyx::cuda

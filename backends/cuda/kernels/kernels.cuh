@@ -1274,7 +1274,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base = nullptr);
+                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
 // ---- gated delta net ------------------------------------------------------------
 struct GdnDims {
