@@ -32,7 +32,10 @@ class CoreLedger {
   class Lease {
    public:
     Lease() = default;
-    Lease(Lease&& o) noexcept : ledger_(o.ledger_), owns_(o.owns_) { o.ledger_ = nullptr; }
+    Lease(Lease&& o) noexcept : ledger_(o.ledger_), owns_(o.owns_) {
+      o.ledger_ = nullptr;
+      o.owns_ = false;
+    }
     Lease& operator=(Lease&& o) noexcept;
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;

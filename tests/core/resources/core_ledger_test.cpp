@@ -78,16 +78,29 @@ void with_quota() {
   Holder other(led, true);
   check(led.pools() == 9 && led.leases() == 2, "  a read on another thread (a lease nested in it too): 9");
   CoreLedger::Lease moved = std::move(a);
-  check(!a.held() && moved.held() && led.pools() == 9, "  a lease moved keeps its core");
-  moved.release();
-  moved.release();
+  check(!a.held() && !a.owns_core() && moved.held() && moved.owns_core() && led.pools() == 9,
+        "  a lease moved keeps its core and clears the moved-from lease");
+  CoreLedger::Lease assigned;
+  assigned = std::move(moved);
+  check(!moved.held() && !moved.owns_core() && assigned.held() && assigned.owns_core() && led.pools() == 9,
+        "  a move-assigned lease clears the moved-from lease");
+  assigned.release();
+  assigned.release();
   check(led.pools() == 10 && led.leases() == 1, "  given back once, however often released");
   other.end();
   check(led.pools() == 11 && led.leases() == 0, "  the other thread's end gives its core back");
   auto again = led.lease();
   check(again.owns_core() && led.pools() == 10, "  this thread's next lease takes a core again");
+  {
+    CoreLedger separate({8, 4, 3.0});
+    auto sep = separate.lease();
+    check(sep.owns_core() && separate.leases() == 1 && separate.pools() == 2,
+          "  a lease on a distinct CoreLedger on the same thread owns its own core");
+  }
   again = CoreLedger::Lease();
   check(led.pools() == 11 && led.leases() == 0, "  a lease replaced by an empty one gives its core back");
+  CoreLedger huge({8, 4, 1e12});
+  check(huge.quota_milli() == INT32_MAX, "  huge quota clamps quota_milli to INT32_MAX");
 
   CoreLedger tight({8, 4, 1.5});
   std::vector<std::unique_ptr<Holder>> many;

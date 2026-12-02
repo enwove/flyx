@@ -42,7 +42,10 @@ class ColdPool {
 
  private:
   void worker(int index);
-  bool parked(int index) const { return cap_ && index >= std::clamp(int(*cap_), 1, 64); }
+  static int read_cpu_cap(const volatile int32_t* cap) {
+    return int(std::atomic_ref<int32_t>(*const_cast<int32_t*>(cap)).load(std::memory_order_acquire));
+  }
+  bool parked(int index) const { return cap_ && index >= std::clamp(read_cpu_cap(cap_), 1, 64); }
   void drain(uint32_t epoch);
   void batch(int base, int n, const std::function<void(int)>& fn);
   // One word holds the batch's epoch (bits 32..63), its task count (16..31) and its next unclaimed task (0..15), so a

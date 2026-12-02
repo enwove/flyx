@@ -290,7 +290,7 @@ struct BackendOptions {
   // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
   bool copy_calendar = true;
   int copy_lead = 0, copy_dma_us = 150;
-  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 65,
+  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 69,
   // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
   // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
   const volatile int32_t* cpu_cap = nullptr;
