@@ -593,11 +593,15 @@ int hook_round_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (meta.is_given && g && g->drafts && g->n_drafts > 0) ++g_given_non_null_drafts;
   if (g_round_delay_us_fn) {
     const int delay_us = g_round_delay_us_fn(meta.drafter_kind, meta.width, meta.is_adaptive);
-    if (delay_us > 0) {
+    if (g_fake_clock.load(std::memory_order_acquire)) {
+      advance_fake_clock(std::max(0.05, double(delay_us) / 1000.0));
+    } else if (delay_us > 0) {
       const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(delay_us);
       while (std::chrono::steady_clock::now() < until) {
       }
     }
+  } else if (g_fake_clock.load(std::memory_order_acquire)) {
+    advance_fake_clock(0.1);
   }
   const int rc = g_backend->launch(p, s, g);
   if (rc) g_err = g_backend->last_error();
@@ -3309,6 +3313,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     eo.plan_switch = "off";
     return eo;
   };
+  ScopedFakeClock fake_clock;
   int moe_visits = 0;
   std::vector<int32_t> plain_ref;
   {
@@ -4978,6 +4983,7 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
   }
 
   // 2) Finite mapped-read rate (ABI 67 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
+  ScopedFakeClock fake_clock;
   //    With 4 resident experts + 512 MiB DFlash2, reclaiming DFlash2 recovers 4 experts (512 MiB pinned).
   //    plain ~ 20.3 ms, drafter (8 ms delay + ~2.2 ms cpu_ref) ~ 10.2 ms (beats 20.3 ms plain at any p >= 0!).
   //    - At mapped_read_bytes_per_ms = 35e6 B/ms -> saved_ms = 15.3 ms -> plain_ms_est ~ 5.0 ms ->
@@ -9079,6 +9085,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       //     mtp's cache and drops to 7L pre-open in 1 open.
       clear_dir();
       const auto run_advance_canonical = [&](const std::string& force_drafter) {
+        ScopedFakeClock fake_clock;
         device(256ull << 10, 640ull << 20, 0);
         g_expert_caps = g_mapped_experts = false;
         g_layer_caps = true;

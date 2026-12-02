@@ -129,27 +129,14 @@ void RoundChooser::best_lookup_candidate(int max_lookup, int* out_pref, double* 
   int narrow = -1;
   double narrow_rate = -1.0;
   if (!lookup_tried_) {
-    // Before any lookup observation in this reply, probe the widest narrow width as long as a full hit can beat
-    // baseline (falling back to the highest full-hit-rate narrow width if not). This keeps untried probing invariant
-    // to sub-millisecond timing jitter across linear-cost backends like cpu_ref while skipping lookup immediately
-    // when even 100% acceptance cannot beat plain.
-    const double base_rate = lookup_baseline_rate(context_);
-    int widest = -1;
-    double widest_rate = -1.0;
+    // Before any lookup observation in this reply, probe the widest narrow width (matching how SpecController probes
+    // untried drafters once before judging them by observed acceptance). Once observed (lookup_tried_), every
+    // subsequent lookup decision compares (1 + lookup_accept_ * w) / lookup_cost(k) against the baseline rate.
     for (int k = 0; k <= max_lookup; ++k) {
       const int w = (*lookup_widths_)[size_t(k)];
       if (w > FLYX_MAX_ROWS - 1) continue;
-      const double rate = (1.0 + double(w)) / lookup_cost(size_t(k));
-      widest = k;
-      widest_rate = rate;
-      if (narrow < 0 || rate >= narrow_rate) {
-        narrow = k;
-        narrow_rate = rate;
-      }
-    }
-    if (widest >= 0 && (base_rate <= 0.0 || widest_rate > base_rate)) {
-      narrow = widest;
-      narrow_rate = widest_rate;
+      narrow = k;
+      narrow_rate = (1.0 + lookup_accept_ * double(w)) / lookup_cost(size_t(k));
     }
   } else {
     for (int k = 0; k <= max_lookup; ++k) {
@@ -209,7 +196,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     double best_rate = 0.0;
     best_lookup_candidate(max_lookup, &pref, &best_rate);
     const double base_rate = lookup_baseline_rate(context_);
-    if (base_rate <= 0.0 || best_rate > base_rate) {
+    if (!lookup_tried_ || base_rate <= 0.0 || best_rate > base_rate) {
       for (int k = 0; k <= max_lookup; ++k) {
         const int w = (*lookup_widths_)[size_t(k)];
         const bool wide = w > FLYX_MAX_ROWS - 1;
@@ -434,7 +421,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
         double best_rate = 0.0;
         best_lookup_candidate(max_lookup, &pref, &best_rate);
         const double base_rate = lookup_baseline_rate(static_cast<int>(tokens.size()));
-        lookup_mode_ = base_rate <= 0.0 || best_rate > base_rate;
+        lookup_mode_ = !lookup_tried_ || base_rate <= 0.0 || best_rate > base_rate;
       }
     }
   }

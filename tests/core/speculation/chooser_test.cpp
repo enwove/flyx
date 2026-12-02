@@ -1223,37 +1223,50 @@ int main() {
     const std::vector<double> plain_only_cost = {10.0};  // plain rate = 0.100 tok/ms
     const std::vector<int> lk_w = {3, 7, 15};
 
-    // Case 1: w=3 (20 ms -> 4/20 = 0.200) beats w=7 (50 ms -> 0.160) while w=15 (170 ms -> 16/170 = 0.094 <= 0.100)
-    // cannot even beat plain on a full hit -> picks w=3 directly, and stays on w=3 once observed.
+    // Case 1: w=3 (20 ms -> (1 + a*3)/20) beats w=7 (50 ms) and w=15 (170 ms) once lookup is observed -> after the
+    // initial probe, chooser switches to w=3 and stays on w=3 rather than always preferring the widest narrow width.
     {
       const std::vector<double> lk_ms = {20.0, 50.0, 170.0};
       RoundChooser c;
       c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
       c.begin(true);
-      const RoundChoice r = c.next(text, 0);
-      check(r.lookup && r.width == 3,
-            "cost-aware lookup picks highest-rate narrow width (w=3 over slower w=7/15, got w=" +
-                std::to_string(r.width) + ")");
+      const RoundChoice r0 = c.next(text, 0);
+      check(r0.lookup && r0.width == 15, "untried lookup probes widest narrow width first (got w=" +
+                                             std::to_string(r0.width) + ")");
       std::vector<int32_t> after = text;
+      append(&after, passage, 8, 16);
+      c.result(r0, true, 15, after, 0, true);
+      append(&after, range(7000, RoundChooser::kLookupRest));
+      append(&after, passage, 0, 8);
+      const RoundChoice r1 = c.next(after, 0);
+      check(r1.lookup && r1.width == 3,
+            "cost-aware lookup picks highest-rate narrow width after observation (w=3 over slower w=7/15, got w=" +
+                std::to_string(r1.width) + ")");
       append(&after, passage, 8, 4);
-      c.result(r, true, 3, after, 0, true);
+      c.result(r1, true, 3, after, 0, true);
       const RoundChoice r2 = c.next(after, 0);
       check(r2.lookup && r2.width == 3,
-            "cost-aware lookup stays on highest-rate narrow width after observation (got w=" +
-                std::to_string(r2.width) + ")");
+            "cost-aware lookup stays on highest-rate narrow width (got w=" + std::to_string(r2.width) + ")");
     }
 
     // Case 2: Even at 100% acceptance, no lookup width beats plain (w=3: 4/40=0.100, w=7: 8/80=0.100,
-    // w=15: 16/160=0.100 vs plain 0.100 tok/ms) -> skips lookup immediately AND keeps in_flight_limit() == 2.
+    // w=15: 16/160=0.100 vs plain 0.100 tok/ms) -> after the single untried probe observes lookup, chooser falls back
+    // to plain AND keeps in_flight_limit() == 2 even on in-flight repeats.
     {
       const std::vector<double> lk_ms = {40.0, 80.0, 160.0};
       RoundChooser c;
       c.configure(&plain_only_w, &plain_only_d, &plain_only_cost, &lk_w, nullptr, &lk_ms);
       c.begin(true);
-      const RoundChoice r0 = c.next(text, 0);
+      const RoundChoice probe = c.next(text, 0);
+      check(probe.lookup && probe.width == 15, "untried lookup runs one initial probe");
+      std::vector<int32_t> t = text;
+      append(&t, passage, 8, 16);
+      c.result(probe, true, 15, t, 0, true);
+      append(&t, range(7100, RoundChooser::kLookupRest));
+      append(&t, passage, 0, 8);
+      const RoundChoice r0 = c.next(t, 0);
       check(!r0.lookup && r0.drafter < 0 && c.in_flight_limit() == 2,
-            "cost-aware lookup falls back to plain when even full-hit rate <= plain rate");
-      std::vector<int32_t> t = passage;
+            "cost-aware lookup falls back to plain when observed rate <= plain rate");
       append(&t, filler);
       const RoundChoice r1 = c.next(t, 0);
       append(&t, passage, 0, 8);
