@@ -1470,8 +1470,9 @@ struct FlashWindow {
   bool history = false;  // Every key in the window precedes the first query.
   const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
-  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more); the per-head kernels take it
-  // (k_flash_prefill_pipe for heads of 64 on binary16 caches, else k_flash_prefill), the grouped ones do not.
+  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  The per-head kernels take it
+  // and sinks (k_flash_prefill_pipe for heads of 64 on binary16 caches, else k_flash_prefill's instance of their own),
+  // the grouped ones neither.
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
@@ -2479,8 +2480,10 @@ struct MoeAct {
   const float* bias = nullptr;
 };
 // Whether an activation is SwiGLU or SiTU with no biases: SiTU's two betas (moe_situ_beta, moe_situ_linear_beta: 0
-// for SwiGLU) say all of it, as the kernels taking betas (hybrid_finish, the CPU path, situ_rows) read it, and
-// moe_situ=exact's sequence applies to it.  The others (gpt-oss's clamped SwiGLU, gate|up biases) take a MoeAct.
+// for SwiGLU) say all of it, as the expert kernels' instances without a MoeAct and the kernels taking betas
+// (hybrid_finish, the CPU path, situ_rows) read it, and moe_situ=exact's sequence applies to it.  The others (gpt-oss's
+// clamped SwiGLU, gate|up biases) take instances of their own, on MXFP4 blocks, NVFP4 planes outside their q8 rounds
+// and bf16 rows alone (bind.cpp refuses them on the others).
 inline bool moe_act_base(const MoeAct& a) {
   return !a.bias && (a.kind == FLYX_MOE_SWIGLU || a.kind == FLYX_MOE_SITU);
 }

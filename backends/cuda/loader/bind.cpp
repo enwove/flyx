@@ -1010,6 +1010,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     biases(b.gate, plan.direct && hot < b.n_experts);
   }
   bind_mapped_moe(L, b, plan, &f);
+  // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
+  // NVFP4 planes and bf16 rows alone; the other GGML blocks' kernels take neither (moe_blocks_impl.cuh moe_blocks_own),
+  // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).
+  if (!moe_act_base(f.act) || f.down_b) {
+    const bool q8_rounds = nvfp4_rounds_of(L.model()->opt.kernels) == kNvfp4RoundsQ8;
+    auto own = [&](const ExpertMat& m) {
+      return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 : !(m.q && q8_rounds);
+    };
+    expect(own(f.gate_up) && own(f.down),
+           "an MoE block's clamped SwiGLU or expert biases on GGML blocks other than MXFP4, or on NVFP4 planes in q8 "
+           "rounds (moe_nvfp4_rounds=q8)");
+  }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
     f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});

@@ -83,7 +83,7 @@ By model:
 | Qwen4Exp (Qwen3.8-Flash-Coder, Flash-Next, Qwen4) | GGUF | `q8`; its Hyper-Connection projections as `BF16`, `F16` above (`hc_quant=1`: `Q8_0`, `q8`); binary16 K/V | `exact`, `nvfp4/bf16` |
 | Llama (MiniCPM5-1B) | `.flyx` `BF16` or `NVFP4` | as Qwen3's `.flyx`; binary16 K/V | `exact`, `nvfp4/bf16` |
 | Inkling-2 | GGUF (GGML blocks, GGML `NVFP4`) | GGML blocks `q8`; `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); its `F32` matrices as above | `exact`, `nvfp4/bf16` |
-| gpt-oss | GGUF (`MXFP4` experts) | `q8`; binary16 K/V | `bf16`, `mxfp8`, `mxfp8/q8`, `exact` |
+| gpt-oss | GGUF (`MXFP4` experts, or GGML `NVFP4` ones, not with backend option `moe_nvfp4_rounds=q8`, or float ones; experts of other block types load with backend option `blocks=bf16` alone) | `q8`; binary16 K/V | `bf16`, `mxfp8`, `mxfp8/q8`, `exact` |
 
 ---
 

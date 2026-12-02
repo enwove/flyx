@@ -389,6 +389,191 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   free_experts(w_dn);
 }
 
+// E NVFP4 experts [N][K] of random values as the loader holds a GGML NVFP4 file's (ExpertMat::q, s, rs: codes, e4m3
+// block scales, an expert's scale; each expert's scale a factor of its own), and their float64 values.
+ExpertMat nvfp4_experts(int E, int N, int K, Vec* f64) {
+  std::vector<uint8_t> q(size_t(E) * N * (K / 2)), s(size_t(E) * N * (K / 16));
+  std::vector<float> rs(static_cast<size_t>(E));
+  f64->resize(size_t(E) * N * K);
+  for (int e = 0; e < E; ++e) {
+    bf16* d_w = up_bf16(randv(size_t(N) * K, 0.2));
+    uint8_t* dq = dev<uint8_t>(size_t(N) * (K / 2));
+    uint8_t* ds = dev<uint8_t>(size_t(N) * (K / 16));
+    float* drs = dev<float>(size_t(N));
+    quantize_nvfp4(d_w, N, K, dq, ds, drs, 0);
+    CK(cudaDeviceSynchronize());
+    uint8_t* hq = q.data() + size_t(e) * N * (K / 2);
+    uint8_t* hs = s.data() + size_t(e) * N * (K / 16);
+    CK(cudaMemcpy(hq, dq, size_t(N) * (K / 2), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hs, ds, size_t(N) * (K / 16), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&rs[size_t(e)], drs, sizeof(float), cudaMemcpyDeviceToHost));  // the matrix's scale, every row's
+    rs[size_t(e)] *= 0.5f + 0.25f * float(e);
+    flyx_tensor_view qv{}, sv{}, s2v{};
+    qv.dtype = FLYX_DT_U8;
+    qv.ndim = 2;
+    qv.shape[0] = N;
+    qv.shape[1] = K;
+    qv.data = hq;
+    sv.dtype = FLYX_DT_U8;
+    sv.ndim = 2;
+    sv.shape[0] = N;
+    sv.shape[1] = K / 16;
+    sv.data = hs;
+    s2v.dtype = FLYX_DT_F32;
+    s2v.ndim = 1;
+    s2v.shape[0] = 1;
+    s2v.data = &rs[size_t(e)];
+    const Vec w = ops::dequant_nvfp4(&qv, &sv, &s2v);
+    std::copy(w.begin(), w.end(), f64->begin() + ptrdiff_t(e) * N * K);
+    for (void* p : {static_cast<void*>(d_w), static_cast<void*>(dq), static_cast<void*>(ds), static_cast<void*>(drs)})
+      CK(cudaFree(p));
+  }
+  ExpertMat W{};
+  W.n_experts = E;
+  W.N = N;
+  W.q = up_plane(q);
+  W.s = up_plane(s);
+  W.rs = up_plane(rs);
+  return W;
+}
+
+// gpt-oss's experts on NVFP4 planes (a GGML NVFP4 file's) at (E, top_k, H, I): each expert's gate|up and down biases
+// and the clamped activation, in the NVFP4 kernels' instances of their own.  On the tensor cores (bf16 inputs, option
+// moe_nvfp4=1), on the vector kernels (option moe_vec=1 with moe_nvfp4=1, float32 inputs) and, where sm_120a's FP4
+// tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; a GEMM of K % 128 == 0, the other bf16 inputs):
+// a round's row, a round of 5 rows and a pass of 37, each against float64 with its inputs' rounding, and the
+// activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor cores' and the vector kernels' rows
+// also each row's alone, and without a scratch (k_moe_nvfp4_down_serial, k_moe_nvfp4_vec_sum: the down biases in the
+// GEMM's own sum) as with one.
+void nvfp4_case(int E, int top_k, int H, int I) {
+  const float alpha = 1.702f, limit = 7.f;
+  constexpr int kR = 37;  // the most rows a call below takes
+  seed("gpt_oss_nvfp4", E, top_k, H, I);
+  Vec gu, dn;
+  const ExpertMat w_gu = nvfp4_experts(E, 2 * I, H, &gu), w_dn = nvfp4_experts(E, H, I, &dn);
+  // gate values of a few times the clamp's limit (7): the clamp both bites and does not
+  const Vec x = randv(size_t(kR) * H, 2.0);
+  const Vec gu_b = randv(size_t(E) * 2 * I, 1.0), dn_b = randv(size_t(E) * H, 1.0);
+  const Vec logits = randv(size_t(kR) * E, 1.0);
+  std::vector<int> eidx(size_t(kR) * top_k);
+  Vec ew(size_t(kR) * top_k);
+  for (int r = 0; r < kR; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k]);
+  float* d_x = up(x);
+  float* d_gub = up(gu_b);
+  float* d_dnb = up(dn_b);
+  float* d_ew = up(ew);
+  int* d_eidx = dev<int>(eidx.size());
+  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* d_raw = dev<float>(size_t(kR) * top_k * 2 * I);
+  float* d_act = dev<float>(size_t(kR) * top_k * I);
+  float* d_fused = dev<float>(size_t(kR) * top_k * I);
+  float* d_again = dev<float>(size_t(kR) * top_k * I);
+  float* d_y = dev<float>(size_t(kR) * H);
+  float* d_y2 = dev<float>(size_t(kR) * H);
+  MoeScratch msc = moe_scratch(kR, top_k, E, H, I);
+  msc.mxfp4_passes = false;
+  const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 128 == 0);
+  if (fp4_inputs) {
+    msc.a4_bytes = std::max(moe_a4_bytes(kR, H), moe_a4_bytes(kR * top_k, I));
+    msc.a4 = dev<uint8_t>(msc.a4_bytes);
+  }
+  const MoeAct act{FLYX_MOE_SWIGLU_OAI, alpha, limit, d_gub};
+  KernelOptions mma_opts = opts(TL), vec_opts = opts(TL), a4_opts = opts(TL);
+  mma_opts.moe_nvfp4 = vec_opts.moe_nvfp4 = 1;
+  vec_opts.moe_vec = true;
+  a4_opts.moe_nvfp4 = 2;
+  auto f32 = [](double v) { return double(float(v)); };
+  enum class Mode { tensor_cores, vector, fp4_inputs };
+  for (Mode mode : {Mode::tensor_cores, Mode::vector, Mode::fp4_inputs}) {
+    if (mode == Mode::fp4_inputs && !fp4_inputs) continue;
+    Launch L = TL;
+    L.opt = mode == Mode::vector ? &vec_opts : mode == Mode::fp4_inputs ? &a4_opts : &mma_opts;
+    // a GEMM's inputs of K as the kernels take them: bf16 on the tensor cores, NVFP4's two terms in a pass of FP4
+    // inputs (K % 128 == 0), float32 on the vector kernels
+    auto rounded = [&](double* row, int K) {
+      if (mode == Mode::vector) return;
+      if (mode == Mode::fp4_inputs && K % 128 == 0) {
+        ops::round_nvfp4_terms(row, K, kMoeA4Terms);
+        return;
+      }
+      for (int k = 0; k < K; ++k) row[k] = ops::round_bf16(row[k]);
+    };
+    const char* name = mode == Mode::tensor_cores ? "tensor cores" : mode == Mode::vector ? "moe_vec=1" : "moe_nvfp4=2";
+    for (int R : mode == Mode::fp4_inputs ? std::vector<int>{kR} : std::vector<int>{1, 5, kR}) {
+      const std::string tag = std::string(name) + " E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " +
+                              std::to_string(H) + " I " + std::to_string(I) + " R " + std::to_string(R);
+      const size_t pairs = size_t(R) * top_k;
+      Vec want_act(pairs * I);
+      for (int r = 0; r < R; ++r) {
+        Vec xr(static_cast<size_t>(H));
+        for (int c = 0; c < H; ++c) xr[size_t(c)] = f32(x[size_t(r) * H + c]);
+        rounded(xr.data(), H);
+        for (int k = 0; k < top_k; ++k) {
+          const int e = eidx[size_t(r) * top_k + k];
+          Vec g(size_t(2) * I);
+          ops::linear_expert_f64(xr.data(), H, gu.data(), e, 2 * I, g.data());
+          for (int i = 0; i < I; ++i)
+            want_act[size_t(r * top_k + k) * I + i] =
+                ops::swiglu_oai(g[size_t(i)] + f32(gu_b[size_t(e) * 2 * I + i]),
+                                g[size_t(I + i)] + f32(gu_b[size_t(e) * 2 * I + I + i]), alpha, limit);
+        }
+      }
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_raw, 2 * I, &msc, L);
+      moe_act_rows(d_raw, 2 * I, I, act, d_eidx, d_act, I, int(pairs), 0);
+      const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, L);
+      moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, L, nullptr, grouped, d_dnb);
+      const Vec unfused = down(d_act, pairs * I), fused = down(d_fused, pairs * I);
+      expect("gpt-oss NVFP4 experts' activation " + tag, unfused, want_act, 1e-4);
+      expect("gpt-oss NVFP4 experts' activation fused in the GEMM, as moe_act_rows' " + tag, fused, unfused, 0.0);
+      Vec want_y(size_t(R) * H, 0.0);
+      for (int r = 0; r < R; ++r)
+        for (int k = 0; k < top_k; ++k) {
+          const int e = eidx[size_t(r) * top_k + k];
+          Vec a(fused.begin() + ptrdiff_t(r * top_k + k) * I, fused.begin() + ptrdiff_t(r * top_k + k + 1) * I);
+          rounded(a.data(), I);
+          Vec y(static_cast<size_t>(H));
+          ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
+          for (int c = 0; c < H; ++c)
+            want_y[size_t(r) * H + c] += f32(ew[size_t(r) * top_k + k]) * (y[size_t(c)] + f32(dn_b[size_t(e) * H + c]));
+        }
+      const Vec y = down(d_y, want_y.size());
+      expect("gpt-oss NVFP4 experts' output " + tag, y, want_y, 5e-5);
+      if (mode == Mode::fp4_inputs) continue;
+      // without a scratch: the gate|up GEMM a row at a time (the vector kernels' pairs alone), the down GEMM's sum and
+      // its biases in one kernel
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_again, I, nullptr, L);
+      moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L, nullptr, 0, d_dnb);
+      expect("gpt-oss NVFP4 experts' activation without a scratch " + tag, down(d_again, pairs * I), fused, 0.0);
+      expect("gpt-oss NVFP4 experts' output without a scratch " + tag, down(d_y2, want_y.size()), y, 0.0);
+      if (R == 1) continue;
+      Vec act1(pairs * I), y1(size_t(R) * H);
+      for (int r = 0; r < R; ++r) {
+        const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H, act, true,
+                                   d_again, I, &msc, L);
+        moe_down(d_again, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y2, H,
+                 false, &msc, L, nullptr, g1, d_dnb);
+        const Vec a1 = down(d_again, size_t(top_k) * I), o1 = down(d_y2, size_t(H));
+        std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
+        std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
+      }
+      expect("gpt-oss NVFP4 experts' activation, each row alone " + tag, act1, fused, 0.0);
+      expect("gpt-oss NVFP4 experts' output, each row alone " + tag, y1, y, 0.0);
+    }
+  }
+  for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gub), static_cast<void*>(d_dnb),
+                  static_cast<void*>(d_ew), static_cast<void*>(d_eidx), static_cast<void*>(d_raw),
+                  static_cast<void*>(d_act), static_cast<void*>(d_fused), static_cast<void*>(d_again),
+                  static_cast<void*>(d_y), static_cast<void*>(d_y2), static_cast<void*>(msc.a4)})
+    CK(cudaFree(p));
+  free_scratch(msc);
+  for (const ExpertMat* W : {&w_gu, &w_dn})
+    for (const void* p : {static_cast<const void*>(W->q), static_cast<const void*>(W->s),
+                          static_cast<const void*>(W->rs)})
+      CK(cudaFree(const_cast<void*>(p)));
+}
+
 // Whether two device arrays of n floats hold the same bits.
 void expect_bits(const std::string& what, const float* a, const float* b, size_t n) {
   CK(cudaDeviceSynchronize());
@@ -1580,6 +1765,10 @@ void test_gpt_oss() {
       for (auto [R, tile] : {std::pair{136, 16}, {272, 64}, {816, 128}}) moe_tiles_case(32, 4, 2880, 2880, R, in, tile);
     if (in == In::mxfp8) mxfp8_without_e8_case();
   }
+  // NVFP4 experts (a GGML NVFP4 file's): spans of 128 in the gate|up GEMM and of 64 in the down GEMM, then the other
+  // way (FP4 inputs in the one GEMM of K % 128 == 0)
+  nvfp4_case(8, 2, 256, 192);
+  nvfp4_case(8, 2, 192, 256);
   // units odd in both GEMMs (scales one by one), part-full column blocks, the down GEMM's 136 outputs
   q8_pass_case(4, 2, 160, 96, 136, 324);
   q8_pass_case(4, 2, 256, 160, 256, 132);  // units even (scale pairs), I a part-full fused column block

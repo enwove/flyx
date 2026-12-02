@@ -77,11 +77,25 @@ __device__ __forceinline__ void flash_state(bool store, float* state, int nh, in
   }
 }
 
-template <int HD, bool FP8>
-__global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows,
-                                                       float scale, const DevParams* P, int pos_add,
-                                                       const float* __restrict__ gate, int ld_gate, Out out,
-                                                       int ld_out, FlashWindow win) {
+// The window of the kernels' instances without FlashWindow's sinks, sliding window and ring: its other fields in their
+// layout (those instances' parameters), the three none (constants).
+struct FlashKeys {
+  int k_lo = 0, k_hi = INT_MAX;
+  float* state = nullptr;
+  bool first = true, last = true;
+  bool history = false;
+  static constexpr const float* sinks = nullptr;
+  static constexpr int sliding = 0, ring = 0;
+};
+FlashKeys flash_keys(const FlashWindow& w) { return FlashKeys{w.k_lo, w.k_hi, w.state, w.first, w.last, w.history}; }
+
+// EXT: FlashWindow's sinks, sliding window and ring (gpt-oss's attention: launch_flash_general's instance of their
+// own); the other instance takes FlashKeys.
+template <int HD, bool FP8, bool EXT = false>
+__global__ void __launch_bounds__(128)
+    k_flash_prefill(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
+                    int pos_add, const float* __restrict__ gate, int ld_gate, Out out, int ld_out,
+                    std::conditional_t<EXT, FlashWindow, FlashKeys> win) {
   pdl_trigger();
   constexpr int KT = flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
   extern __shared__ __align__(16) unsigned char sm_raw[];
@@ -105,7 +119,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
   // a sliding window: from the tile of KT keys (counted from position 0) that holds the block's first row's first key,
   // so a row's tiles are the same whichever pass holds it (numerics.md K): its keys past the window masked, a tile of
   // them leaving the softmax's state as it is (the keys before the window, in the ring or not, are written: finite)
-  const int kfirst = win.sliding ? max(win.k_lo, max(0, base + r0 + 1 - win.sliding) / KT * KT) : win.k_lo;
+  const int kfirst = EXT && win.sliding ? max(win.k_lo, max(0, base + r0 + 1 - win.sliding) / KT * KT) : win.k_lo;
   const float sl2 = scale * 1.4426950408889634f;
   float o[NT][4];
 #pragma unroll
@@ -142,7 +156,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
       for (int i = tid; i < KT * HD / 8; i += 128) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
         const bool ok = pos < kwin;
-        const int slot = ok ? (win.ring ? pos % win.ring : pos) : kfirst;
+        const int slot = ok ? (EXT && win.ring ? pos % win.ring : pos) : kfirst;
         const size_t at = (size_t(slot) * nkv + kvh) * HD + c;
         cp_async16(&Ks[r][c], Kc + at, ok);
         cp_async16(&Vs[r][c], Vc + at, ok);
@@ -152,7 +166,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
     }
     __syncthreads();
     if (wrow0 >= rows || base + wrow0 + 15 < k0) continue;  // all of this warp's rows precede the tile
-    if (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding) continue;  // or are all past it
+    if (EXT && win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding) continue;  // or are all past it
     float s[ST][4];
 #pragma unroll
     for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
@@ -180,8 +194,8 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
         for (int e = 0; e < 2; ++e) {
           const int key = k0 + j * 8 + 2 * t + e;
           float& v = s[j][2 * half + e];
-          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
-                                                                                         : -INFINITY;
+          v = (row < rows && key <= qpos && (!EXT || !win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
+                                                                                                 : -INFINITY;
           mx = fmaxf(mx, v);
         }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -229,7 +243,7 @@ __global__ void __launch_bounds__(128) k_flash_prefill(const float* __restrict__
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
     // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum, one rounding)
-    if (win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
+    if (EXT && win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const float inv = sum > 0.f ? 1.f / sum : 0.f;
 #pragma unroll
     for (int n = 0; n < NT; ++n)
@@ -626,7 +640,7 @@ template <int HD, int HB, bool FP8, bool History = false>
 __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__ q, KvRef kv, int nh, int nkv,
                                                        int rows, float scale, const DevParams* P, int pos_add,
                                                        const float* __restrict__ gate, int ld_gate, Out out,
-                                                       int ld_out, FlashWindow win) {
+                                                       int ld_out, FlashKeys win) {
   static_assert(HD % 128 == 0, "gqa_swiz16 spans 8 16-byte chunks");
   pdl_trigger();
   constexpr int KT = kGqaKeys, LD = FP8 ? HD : HD + 8, NT = HD / 8, ST = KT / 8, KQ = HD / 16, QR = kGqaRows;
@@ -932,8 +946,6 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     sum += __shfl_xor_sync(0xffffffffu, sum, 2);
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
-    if (win.sinks)  // as k_flash_prefill
-      sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
     const int ve = ve_get(ve_pack, half);
     const float vback = FP8 && ve != kGqaVeUnset ? pow2_f32(ve - kGqaPTop) : 1.f;
     const float inv = (sum > 0.f ? 1.f / sum : 0.f) * vback;
@@ -960,23 +972,25 @@ void launch_flash_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, float
   static const bool attr = set_dynamic_smem(k_flash_gqa<HD, HB, FP8, History>, smem);
   (void)attr;
   k_flash_gqa<HD, HB, FP8, History><<<dim3(nkv, ceil_div(rows, kGqaRows), nh / nkv / HB), 32 * HB, smem, st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
+      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win));
 }
 
 // The heads other than gpt-oss's (heads of 64 on binary16 caches): the grouped kernels where they take the shape, else
-// k_flash_prefill.
+// k_flash_prefill; sinks or a sliding window (FlashWindow's) k_flash_prefill's instance of their own.
 template <int HD, bool FP8>
 void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
                           int pos_add, const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st,
                           const FlashWindow& win) {
   static const bool attr = set_dynamic_smem(k_flash_prefill<HD, FP8>, flash_smem<HD>());
   (void)attr;
+  if (win.sinks || win.sliding || win.ring) {  // the grouped kernels take none of them
+    static const bool ext_attr = set_dynamic_smem(k_flash_prefill<HD, FP8, true>, flash_smem<HD>());
+    (void)ext_attr;
+    k_flash_prefill<HD, FP8, true><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
+        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
+    return;
+  }
   if constexpr (HD == 256 || HD == 128) {
-    if (win.sliding) {  // the grouped kernels take no sliding window
-      k_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
-          q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
-      return;
-    }
     // The query heads of a KV head together: Qwen3.5's 16 over 4 and Qwen3's 32 over 8 (G 4), Qwen3's 64 over 8
     // (G 8: two blocks of 4), the 27B's 24 over 4 (G 6: two blocks of 3, two blocks an SM; 21K tokens of its shape
     // took 49.3 ms a layer against 51.9 with one block of 6 and 54.8 with a block a head: cuda_bench flash 24 4).
@@ -1013,7 +1027,7 @@ void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, f
     }
   }
   k_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win);
+      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win));
 }
 
 template <int HD, bool FP8>
@@ -1035,7 +1049,7 @@ void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float sca
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out_f, int ld_out,
                              const Launch& L, int pos_add, const FlashWindow& win) {
-  if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256) return false;
+  if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256 || win.sinks) return false;  // the grouped kernels take no sinks
   const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
   // A complete historical window uses one set of scales and has no partial or causal tile.
   if ((hb == 2 || hb == 3 || hb == 6) && win.history && rows % kGqaRows == 0 && win.k_lo % kGqaKeys == 0 &&
@@ -1077,7 +1091,7 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
                    reinterpret_cast<uintptr_t>(forms.cs) % 16 || reinterpret_cast<uintptr_t>(forms.q_bias) % 16))
     throw std::logic_error("attention_flash: the projection's rows, their bias and factors on 16 bytes");
   if (kv.fp8() && win.sliding) return false;  // a sliding window's caches are binary16
-  if (kv.fp8()) {
+  if (kv.fp8() && !win.sinks) {  // the grouped kernels' table (they take no sinks)
     const int sku = opts(L).tuning, keys = win.k_hi - win.k_lo;
     if (win.state) {
       for (const auto& r : tables::kFlashGqa)

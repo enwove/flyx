@@ -7,13 +7,26 @@
 
 namespace flyx::cuda {
 
+// SiTU of gate value g and up value u with its betas (beta > 0), else SwiGLU: the activation of the expert kernels'
+// instances without a MoeAct (kernels.cuh moe_act_base; moe_situ_beta and moe_situ_linear_beta give a MoeAct's betas).
+__device__ __forceinline__ float situ_val(float g, float u, float beta, float linear_beta) {
+  if (beta > 0.f) {
+    const float act = beta * tanhf(g / beta) * sigm(g);
+    const float lin = linear_beta > 0.f ? (linear_beta * tanhf(u / linear_beta)) : u;
+    return act * lin;
+  }
+  return silu(g) * u;
+}
+
 // mact's activation (kernels.cuh MoeAct) of expert e's gate value g and up value u at column col of I, its biases
 // added first where it has them; SITU with no beta is SWIGLU.
 __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float u, int e, int col, int I) {
+  // The biases in roundings of their own, as moe_act_rows adds them to the stored rows: a caller's product (an NVFP4
+  // GEMM's acc * rs) is not fused into an fma with them.
   if (mact.bias) {
     const float* br = mact.bias + size_t(e) * 2 * I;
-    g += br[col];
-    u += br[I + col];
+    g = __fadd_rn(g, br[col]);
+    u = __fadd_rn(u, br[I + col]);
   }
   if (mact.kind == FLYX_MOE_SWIGLU_OAI) {
     const float gc = fminf(g, mact.b), uc = fminf(fmaxf(u, -mact.b), mact.b);
@@ -24,6 +37,15 @@ __device__ __forceinline__ float moe_act_val(const MoeAct& mact, float g, float 
     return act * (mact.b > 0.f ? mact.b * tanhf(u / mact.b) : u);
   }
   return silu(g) * u;
+}
+
+// An expert kernel's activation by its instance: MACT (gpt-oss's instances, kernels.cuh moe_act_base false) mact's
+// (moe_act_val), else SiTU's of the two betas (situ_val).
+template <bool MACT>
+__device__ __forceinline__ float moe_act_of(const MoeAct& mact, float beta, float linear_beta, float g, float u, int e,
+                                            int col, int I) {
+  if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
+  else return situ_val(g, u, beta, linear_beta);
 }
 
 // The down GEMM's 8-bit inputs from a swap-AB pass kernel's fused gate|up tile (moe_mxfp4_mxfp8.cu, moe_mxfp4_q8.cu):

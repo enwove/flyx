@@ -130,13 +130,16 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only (numerics
 // classes R and K).  Rows: the planes' row of a pair (gate|up: its token row, down: the
 // pair).  K % 128 == 0.
-// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.
-template <int TERMS, bool PAIRED, bool OUT16 = false>
+// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.  MACT: the
+// fused activation mact's (moe_act_of: gpt-oss's instance), mact at the end where the other instances read none.
+template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
                      int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, const int* pairs,
-                     int pairs_a_row, MoeAct mact, float* __restrict__ out, int ld_out, int fuse) {
+                     int pairs_a_row, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
+                     int fuse, MoeAct mact) {
+  static_assert(!MACT || (PAIRED && !OUT16));
   pdl_trigger();
   pdl_wait();  // the planes, the experts and the tasks: the kernels before
   const int task = int(blockIdx.y);
@@ -270,7 +273,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           if constexpr (PAIRED) {
             const float u = acc[mi][i + 2][2 * hr + c] * rs * ar;
             if (fuse) {
-              o[col] = moe_act_val(mact, v, u, e, col, I_or_H);
+              o[col] = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v, u, e, col, I_or_H);
             } else {
               o[col] = v;
               o[col + I_or_H] = u;
@@ -415,16 +418,18 @@ __global__ void __launch_bounds__(THREADS)
   }
 }
 
-template <int TERMS, bool PAIRED, bool OUT16 = false>
+template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false>
 bool prepare_one() {
   cudaFuncAttributes a{};
-  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16>) == cudaSuccess;
+  const bool image = cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT>) == cudaSuccess;
   cudaGetLastError();
-  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16>,
+  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        int(sizeof(Smem<TERMS>))) == cudaSuccess;
 }
 
+// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where the fused one is not gpt-oss's
+// (moe_act_base: the MACT instance).
 template <int TERMS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
                   const ExpertMat& W, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse, float* out,
@@ -432,11 +437,14 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
   const int N_work = paired ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
   const size_t smem = sizeof(Smem<TERMS>);
+  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   auto go = [&](auto kernel) {
     launch_dependent_smem(kernel, grid, dim3(kThreads), smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K,
-                          sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, mact, out, ld_out, int(fuse));
+                          sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out,
+                          int(fuse), mact);
   };
-  if (paired) go(k_moe_w4a4_tiles<TERMS, true>);
+  if (paired && fuse && !moe_act_base(mact)) go(k_moe_w4a4_tiles<TERMS, true, false, true>);
+  else if (paired) go(k_moe_w4a4_tiles<TERMS, true>);
   else if (out16) go(k_moe_w4a4_tiles<TERMS, false, true>);
   else go(k_moe_w4a4_tiles<TERMS, false>);
 }
@@ -450,7 +458,7 @@ bool moe_w4a4_supported() {
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
     return major == 12 && minor == 0 && prepare_one<kMoeA4Terms, true>() && prepare_one<kMoeA4Terms, false>() &&
-           prepare_one<kMoeA4Terms, false, true>();
+           prepare_one<kMoeA4Terms, false, true>() && prepare_one<kMoeA4Terms, true, false, true>();
   }();
   return ok;
 }

@@ -46,15 +46,13 @@ __device__ __forceinline__ float moe_situ(float g, float u, float beta, float li
 __device__ __forceinline__ float moe_situ(float g, float u, float beta, float linear_beta, bool exact) {
   return exact ? situ_exact::situ(g, u, beta, linear_beta) : moe_situ(g, u, beta, linear_beta);
 }
-// The rounds' activation of mact (moe_act.cuh moe_act_val), or with moe_situ=exact (exact: of SwiGLU or SiTU alone,
-// moe_act_base) moe_situ's exact sequence of SiTU's betas.
-__device__ __forceinline__ float moe_act_round(const MoeAct& mact, float g, float u, int e, int col, int I,
-                                               bool exact) {
-  if (exact) {
-    const bool situ = mact.kind == FLYX_MOE_SITU;
-    return moe_situ(g, u, situ ? mact.a : 0.f, situ ? mact.b : 0.f, true);
-  }
-  return moe_act_val(mact, g, u, e, col, I);
+// The rounds' activation by instance: MACT (gpt-oss's instances, kernels.cuh moe_act_base false) mact's
+// (moe_act.cuh moe_act_val, which has no exact form), else moe_situ's of SiTU's two betas, exact as asked.
+template <bool MACT>
+__device__ __forceinline__ float moe_act_round(const MoeAct& mact, float situ_beta, float situ_linear_beta, float g,
+                                               float u, int e, int col, int I, bool exact) {
+  if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
+  else return moe_situ(g, u, situ_beta, situ_linear_beta, exact);
 }
 
 __device__ __forceinline__ float moe_a16h_scale(float m) {
@@ -83,14 +81,16 @@ template <class F>
 constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> = F::kNoExternalScale;
 
 // ---- Fast pre-staged Q8 dp4a MoE kernel (R=1 direct or R>=2 compacted tasks, BT <= 4) ----------
+// MACT: the fused activation mact's (moe_act_round: gpt-oss's instances), else SiTU's of the two betas.
 template <class F, bool FUSE_ACT, int C, int U, int BT, bool SWAP_GRID = false, int WARPS = kMoeDp4aWarps,
-          class Local = typename F::Local>
+          bool MACT = false, class Local = typename F::Local>
 __device__ __forceinline__ void moe_dp4a_tile(
     const Tables& T, const Local& local, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
     const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
     const float* __restrict__ RS, const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
     const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, int e, int nb, const int* s_pids, const int* s_rids,
-    MoeAct mact, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16, bool exact_situ) {
+    float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
+    bool exact_situ, const MoeAct& mact) {
   static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
@@ -227,7 +227,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
       if constexpr (FUSE_ACT) {
         const float u = warp_tree_sum(acc[b][C + c]) * rs_u;
         if (lane == 0 && col0 + c < N_work) {
-          const float v = moe_act_round(mact, g, u, e, col0 + c, I_or_H, exact_situ);
+          const float v =
+              moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col0 + c, I_or_H, exact_situ);
           if (act_bf16) act_bf16[out_row + col0 + c] = __float2bfloat16_rn(v);
           else out[out_row + col0 + c] = v;
         }
@@ -238,7 +239,9 @@ __device__ __forceinline__ void moe_dp4a_tile(
   }
 }
 
-template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG>
+// MACT: gpt-oss's fused activation (moe_dp4a_tile), mact at the end where the other instances read no MoeAct.
+template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG,
+          bool MACT = false>
 __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps))
     k_moe_blocks_q8_dp4a(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                          const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
@@ -246,9 +249,10 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                          const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
                          const float* __restrict__ RS_up, int N_exp, int I_or_H, int K,
                          const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
-                         const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, MoeAct mact,
-                         float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16, int exact_situ,
-                         int bank_first, int bank_count) {
+                         const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
+                         float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
+                         int exact_situ, int bank_first, int bank_count, MoeAct mact) {
+  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -283,9 +287,10 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
         const int pid = __ldg(pairs + tk.p0);
         pids[0] = pid;
         rids[0] = IS_DOWN ? pid : (pid / top_k);
-        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, true, WARPS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                         I_or_H, K, e, 1, pids, rids, mact, out, ld_out, act_bf16,
-                                                         exact_situ != 0);
+        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, true, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
+                                                               N_exp, I_or_H, K, e, 1, pids, rids, situ_beta,
+                                                               situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
+                                                               mact);
         return;
       }
 #pragma unroll
@@ -295,9 +300,10 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
         rids[b] = IS_DOWN ? pid : (pid / top_k);
       }
     }
-    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, true, WARPS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                      I_or_H, K, e, nb, pids, rids, mact, out, ld_out, act_bf16,
-                                                      exact_situ != 0);
+    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, true, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
+                                                            N_exp, I_or_H, K, e, nb, pids, rids, situ_beta,
+                                                            situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
+                                                            mact);
     return;
   } else {
     // IQ3_XXS at one column (gate/up pair) a warp decodes its units from the global table of signed rows instead of
@@ -342,13 +348,15 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
 
     if constexpr (EXPLICIT_CONFIG && !DIRECT_R1) {
       if (nb == 1) {
-        moe_dp4a_tile<F, FUSE_ACT, C, U, 1>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K,
-                                            e, 1, s_pids, s_rids, mact, out, ld_out, act_bf16, exact_situ != 0);
+        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, false, kMoeDp4aWarps, MACT>(
+            T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e, 1, s_pids, s_rids, situ_beta,
+            situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0, mact);
         return;
       }
     }
-    moe_dp4a_tile<F, FUSE_ACT, C, U, BT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e,
-                                         nb, s_pids, s_rids, mact, out, ld_out, act_bf16, exact_situ != 0);
+    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, false, kMoeDp4aWarps, MACT>(
+        T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e, nb, s_pids, s_rids, situ_beta,
+        situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0, mact);
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
@@ -368,14 +376,16 @@ struct MoeMmaSmem {
   typename F::Local local;
 };
 
-template <class F, bool FUSE_ACT, bool IS_DOWN, int CT>
+// MACT: gpt-oss's fused activation (moe_act_round), mact at the end where the other instances read none.
+template <class F, bool FUSE_ACT, bool IS_DOWN, int CT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
     k_moe_blocks_q8_mma(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                         const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                        const int* __restrict__ pairs, int top_k, MoeAct mact, float* __restrict__ out,
-                        int ld_out, int exact_situ) {
+                        const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                        float* __restrict__ out, int ld_out, int exact_situ, MoeAct mact) {
+  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
   pdl_trigger();
   using S = MoeMmaSmem<F, CT>;
   static constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub;
@@ -600,7 +610,8 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
           const float vu = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
                             (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
                            rs;
-          out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round(mact, vg[e4], vu, e, col, I_or_H, exact_situ != 0);
+          out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, vg[e4], vu, e,
+                                                                       col, I_or_H, exact_situ != 0);
         }
       }
     }
@@ -738,12 +749,13 @@ __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F
   }
 }
 
-template <class F, bool FUSE_ACT, bool Q8>
+template <class F, bool FUSE_ACT, bool Q8, bool MACT = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_gu_nostage(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                             const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I, int K,
-                            const int* __restrict__ eidx, int top_k, MoeAct mact,
-                            float* __restrict__ out, int ld_out) {
+                            const int* __restrict__ eidx, int top_k, float situ_beta, float situ_linear_beta,
+                            float* __restrict__ out, int ld_out, MoeAct mact) {
+  static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
   __shared__ typename F::Local local;
   F::tables(T, local);
@@ -796,14 +808,18 @@ __global__ void __launch_bounds__(128)
     const float g = warp_tree_sum(ag[0]) * rs;
     if constexpr (FUSE_ACT) {
       const float u = warp_tree_sum(au[0]) * rs;
-      if (lane == 0) out[size_t(r * top_k + k_slot) * ld_out + col] = moe_act_val(mact, g, u, e, col, I);
+      if (lane == 0)
+        out[size_t(r * top_k + k_slot) * ld_out + col] =
+            moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
   }
 }
 
-template <class F, bool Q8>
+// BIAS: the down biases (bias [E, H]) added to each expert's row before its weight, as k_moe_weighted_sum adds them
+// (gpt-oss's instances); the others read no bias.
+template <class F, bool Q8, bool BIAS = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_down_nostage(Tables T, const float* __restrict__ act, int ld_act, const uint8_t* __restrict__ W,
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int H, int K,
@@ -851,7 +867,7 @@ __global__ void __launch_bounds__(128)
     }
     if (col < H) {
       float v = warp_tree_sum(acc[0]) * rs;
-      if (bias) v += bias[size_t(e) * H + col];  // as k_moe_weighted_sum adds it
+      if (BIAS && bias) v += bias[size_t(e) * H + col];  // as k_moe_weighted_sum adds it
       if (lane == 0) total = __fmaf_rn(ew[r * top_k + k_slot], v, total);
     }
   }
@@ -861,13 +877,14 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-template <class F, bool FUSE_ACT, bool IS_DOWN>
+template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_a16h_grouped(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H,
                               int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                              const int* __restrict__ pairs, int top_k, MoeAct mact,
-                              float* __restrict__ out, int ld_out) {
+                              const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                              float* __restrict__ out, int ld_out, MoeAct mact) {
+  static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
   constexpr int BT = 4;
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
@@ -924,7 +941,9 @@ __global__ void __launch_bounds__(128)
         const float g = warp_tree_sum(ag[b]) * rs;
         if constexpr (FUSE_ACT) {
           const float u = warp_tree_sum(au[b]) * rs;
-          if (lane == 0) out[size_t(pids[b]) * ld_out + col] = moe_act_val(mact, g, u, e, col, I_or_H);
+          if (lane == 0)
+            out[size_t(pids[b]) * ld_out + col] =
+                moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H);
         } else if (lane == 0) {
           out[size_t(pids[b]) * ld_out + col] = g;
         }
@@ -940,17 +959,20 @@ __global__ void __launch_bounds__(128)
 template <class F>
 constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 
-template <class F, bool FUSE_ACT, bool IS_DOWN>
+// mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where MACT is not set.
+template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact, float* out, int ld_out,
                    const MoeScratch* sc, int max_tiles, cudaStream_t st, bool exact_situ = false) {
   constexpr size_t smem = sizeof(MoeMmaSmem<F, kMoeMmaCT<F>>);
-  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>>, smem);
+  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>, MACT>, smem);
   (void)ready;
   const int N_work = FUSE_ACT ? I_or_H : W.N;
   const dim3 grid(ceil_div(N_work, 8 * kMoeMmaCT<F>), max_tiles);
-  k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>><<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT<F>, smem, st>>>(
-      block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-      sc->n_tasks, sc->pairs, top_k, mact, out, ld_out, int(exact_situ));
+  k_moe_blocks_q8_mma<F, FUSE_ACT, IS_DOWN, kMoeMmaCT<F>, MACT>
+      <<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT<F>, smem, st>>>(
+          block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
+          sc->n_tasks, sc->pairs, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact), out, ld_out,
+          int(exact_situ), mact);
 }
 
 // ---- Prompt passes of more than 16 rows: 64-row tiles (moe_mmq) -------------------------------------------------
@@ -975,14 +997,16 @@ struct MoeMmqSmem {
   typename F::Local local;
 };
 
-template <class F, bool IS_DOWN>
+// MACT: gpt-oss's activation where it fuses one (moe_act_of), mact at the end where the other instances read none.
+template <class F, bool IS_DOWN, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMmqWarps)
     k_moe_blocks_q8_mmq(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
                         const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
-                        const int* __restrict__ pairs, int top_k, MoeAct mact, float* __restrict__ out, int ld_out,
-                        int fuse) {
+                        const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
+                        float* __restrict__ out, int ld_out, int fuse, MoeAct mact) {
+  static_assert(!(MACT && IS_DOWN));
   pdl_trigger();
   using S = MoeMmqSmem<F>;
   static constexpr int GROUPS = F::kValues / 32, BPS = kMmqUnits / GROUPS, SUB = F::kSub;
@@ -1237,7 +1261,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
       if constexpr (IS_DOWN) {
         o[col] = v;
       } else if (fuse) {
-        o[col] = moe_act_val(mact, v, acc[NP - 1][sl][e4] * rs, e, col, I_or_H);
+        o[col] = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v, acc[NP - 1][sl][e4] * rs, e, col, I_or_H);
       } else {
         o[col] = v;
         if (col + I_or_H < N_exp) o[col + I_or_H] = acc[NP - 1][sl][e4] * rs;  // an odd count's last half is short
@@ -1247,17 +1271,17 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 }
 
 // fuse (gate|up): mact's activation of the pair into `out`, else the raw gate and up columns (I_or_H apart).
-template <class F, bool IS_DOWN>
+template <class F, bool IS_DOWN, bool MACT = false>
 void launch_mmq_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact, float* out, int ld_out,
                    const MoeScratch* sc, int max_tiles, bool fuse, cudaStream_t st) {
   constexpr size_t smem = sizeof(MoeMmqSmem<F>);
-  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mmq<F, IS_DOWN>, smem);
+  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mmq<F, IS_DOWN, MACT>, smem);
   (void)ready;
   const int N_work = IS_DOWN ? W.N : I_or_H;
   const dim3 grid(ceil_div(N_work, 8 * kMmqWarps), max_tiles);
-  k_moe_blocks_q8_mmq<F, IS_DOWN><<<grid, 32 * kMmqWarps, smem, st>>>(
+  k_moe_blocks_q8_mmq<F, IS_DOWN, MACT><<<grid, 32 * kMmqWarps, smem, st>>>(
       block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-      sc->n_tasks, sc->pairs, top_k, mact, out, ld_out, int(fuse));
+      sc->n_tasks, sc->pairs, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact), out, ld_out, int(fuse), mact);
 }
 
 // Fast FQ8_0 prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async pipeline for both A and B,
@@ -1519,7 +1543,7 @@ struct MoeDp4aTile {
 
 // The dp4a kernel in configuration `cfg` (moe.cu's moe_dp4a_cfg: the options', the rules' or the original tiles;
 // always one this build compiles for the type, op and row band, moe_dp4a_cfg_compiled).
-template <class F, bool FUSE_ACT, bool IS_DOWN>
+template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
                     int top_k, MoeAct mact, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
                     const Launch& L, bf16* act_bf16, bool exact_situ = false, BankRange bank = {},
@@ -1545,10 +1569,11 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       constexpr int WARPS = kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps;
       const int nx = ceil_div(N_work, WARPS * C), ny = DIRECT_R1 ? top_k : max_tiles;
       const dim3 grid = kNoLocalTable<F> ? dim3(ny, nx) : dim3(nx, ny);
-      launch_dependent(k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG>, grid,
+      launch_dependent(k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG, MACT>, grid,
                        dim3(32 * WARPS), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
-                       w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k, mact,
-                       out, ld_out, act_bf16, int(exact_situ), bank_first, bank_count);
+                       w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
+                       moe_situ_beta(mact), moe_situ_linear_beta(mact), out, ld_out, act_bf16, int(exact_situ),
+                       bank_first, bank_count, mact);
       return true;
     } else {
       return false;
@@ -1568,6 +1593,15 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                            std::to_string(F::kDtype));
 }
 
+// run(std::bool_constant<own>): an expert kernel's launch, own for gpt-oss's instances (the clamped SwiGLU, expert
+// biases), which MXFP4 blocks alone compile (bind.cpp refuses them on the other types).
+template <class F, class Run>
+void moe_blocks_own(bool own, const char* what, Run&& run) {
+  if (!own) return run(std::false_type{});
+  if constexpr (std::is_same_v<F, FMXFP4>) run(std::true_type{});
+  else throw std::logic_error(std::string(what) + ": the clamped SwiGLU and expert biases on MXFP4 blocks alone");
+}
+
 template <class F>
 void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                    MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
@@ -1576,6 +1610,8 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   cudaStream_t st = L.st;
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
+  // The fused activation gpt-oss's (kernels.cuh moe_act_base): the kernels' instances of their own
+  const bool own = fuse_act && !moe_act_base(mact);
   const bool has_q8 = W.blk.q8 && sc && sc->q8_a && sc->q8_capacity() >= size_t(rows) * size_t(K);
   // Only the dp4a kernels that apply the activation write it in bf16: a round's, which moe_round_q8 promises.
   if (act_bf16 && !(fuse_act && has_q8 && !mma && (rows == 1 || (sc->tasks && max_tiles > 0))))
@@ -1583,8 +1619,8 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
     if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
       if constexpr (std::is_same_v<F, FQ8_0>) {
-        // Its fused activation SiTU's of two betas: another (moe_act_base) takes launch_mmq_q8's, of the same sums.
-        if (opts(L).moe_q8_fast && K % kQ8FastBK == 0 && (!fuse_act || moe_act_base(mact))) {
+        // Its fused activation SiTU's of two betas: gpt-oss's (own) has no instance of it.
+        if (opts(L).moe_q8_fast && K % kQ8FastBK == 0 && !own) {
           launch_mmq_q8_0_fast<false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, moe_situ_beta(mact),
                                       moe_situ_linear_beta(mact), out, ld_out, sc, max_tiles, fuse_act, L);
           return;
@@ -1593,18 +1629,24 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
       if constexpr (moe_mmq_type(F::kDtype))
         // Raw columns: the matrix's W.N columns as two halves a warp computes side by side, the stacked gate|up's I
         // and I, a separate gate's or up's (W.N + 1) / 2 and the rest; each column the same sum either way.
-        launch_mmq_q8<F, false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, mact, out, ld_out, sc, max_tiles,
-                                fuse_act, st);
+        moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
+          launch_mmq_q8<F, false, o.value>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, mact, out, ld_out, sc,
+                                           max_tiles, fuse_act, st);
+        });
       else
         throw std::runtime_error("moe_gate_up: no prompt kernel for this block type");
     } else if (rows > 1 && mma) {
       if (fuse_act)
-        launch_mma_q8<F, true, false>(W, I, K, top_k, mact, out, ld_out, sc, max_tiles, st, exact_situ);
+        moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
+          launch_mma_q8<F, true, false, o.value>(W, I, K, top_k, mact, out, ld_out, sc, max_tiles, st, exact_situ);
+        });
       else
         launch_mma_q8<F, false, false>(W, I, K, top_k, mact, out, ld_out, sc, max_tiles, st);
     } else if (fuse_act) {
-      launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
-                                     act_bf16, exact_situ, bank, W_up);
+      moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
+        launch_dp4a_q8<F, true, false, o.value>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles,
+                                                L, act_bf16, exact_situ, bank, W_up);
+      });
     } else {
       launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
                                       nullptr, false, bank, nullptr);
@@ -1612,33 +1654,35 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     return;
   }
   if (W_up) throw std::runtime_error("moe_gate_up: separate W_up requires Q8 staging scratch");
+  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
     if (fuse_act)
-      k_moe_blocks_a16h_grouped<F, true, false><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, mact, out,
-              ld_out);
+      moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
+        k_moe_blocks_a16h_grouped<F, true, false, o.value><<<grid, 128, 0, st>>>(
+            T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
+            lbeta, out, ld_out, mact);
+      });
     else
       k_moe_blocks_a16h_grouped<F, false, false><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, mact, out,
-              ld_out);
+          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta,
+          out, ld_out, mact);
     return;
   }
   const dim3 grid(ceil_div(N_work, 4), top_k, rows);
+  auto nostage = [&](auto fuse, auto q8, auto o) {
+    k_moe_blocks_gu_nostage<F, fuse.value, q8.value, o.value><<<grid, 128, 0, st>>>(
+        T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, beta, lbeta, out, ld_out, mact);
+  };
+  auto fused = [&](auto q8) {
+    moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) { nostage(std::true_type{}, q8, o); });
+  };
   if (W.blk.q8) {
-    if (fuse_act)
-      k_moe_blocks_gu_nostage<F, true, true><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, mact, out, ld_out);
-    else
-      k_moe_blocks_gu_nostage<F, false, true><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, mact, out, ld_out);
+    if (fuse_act) fused(std::true_type{});
+    else nostage(std::false_type{}, std::true_type{}, std::false_type{});
   } else {
-    if (fuse_act)
-      k_moe_blocks_gu_nostage<F, true, false><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, mact, out, ld_out);
-    else
-      k_moe_blocks_gu_nostage<F, false, false><<<grid, 128, 0, st>>>(
-          T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, mact, out, ld_out);
+    if (fuse_act) fused(std::false_type{});
+    else nostage(std::false_type{}, std::false_type{}, std::false_type{});
   }
 }
 
@@ -1682,20 +1726,21 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   }
   if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
     k_moe_blocks_a16h_grouped<F, false, true><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
-        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, MoeAct{},
-        sc->down_buf, H);
+        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f, 0.f,
+        sc->down_buf, H, MoeAct{});
     return true;
   }
-  // Fallback (sc == nullptr or !down_buf): writes directly to out with weighted sum.
+  // Fallback (sc == nullptr or !down_buf): writes directly to out with weighted sum (the down biases gpt-oss's
+  // instances add).
   const dim3 grid(ceil_div(H, 4), rows);
-  if (W.blk.q8)
-    k_moe_blocks_down_nostage<F, true><<<grid, 128, 0, st>>>(
-        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate),
-        bias);
-  else
-    k_moe_blocks_down_nostage<F, false><<<grid, 128, 0, st>>>(
-        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate),
-        bias);
+  auto nostage = [&](auto q8) {
+    moe_blocks_own<F>(bias != nullptr, "moe_down", [&](auto b) {
+      k_moe_blocks_down_nostage<F, q8.value, b.value><<<grid, 128, 0, st>>>(
+          T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate), bias);
+    });
+  };
+  if (W.blk.q8) nostage(std::true_type{});
+  else nostage(std::false_type{});
   return false;
 }
 
@@ -1736,9 +1781,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   }
   __syncthreads();
   moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.W_up, a.D_up, a.RS_up,
-                                      a.N, a.I, a.K, slot, 1, s_pid, s_rid,
-                                      MoeAct{FLYX_MOE_SITU, a.situ_beta, a.situ_linear_beta, nullptr}, a.out,
-                                      a.ld_out, a.act_bf16, a.exact_situ);
+                                      a.N, a.I, a.K, slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta, a.out,
+                                      a.ld_out, a.act_bf16, a.exact_situ, MoeAct{});
 }
 
 template <class F>
@@ -1772,7 +1816,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish_down(Table
   }
   __syncthreads();
   moe_dp4a_tile<F, false, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, nullptr, nullptr, nullptr, a.N,
-                                   a.N, a.K, slot, 1, s_pid, s_rid, MoeAct{}, a.out, a.ld_out, nullptr, false);
+                                   a.N, a.K, slot, 1, s_pid, s_rid, 0.f, 0.f, a.out, a.ld_out, nullptr, false,
+                                   MoeAct{});
 }
 
 template <class F>

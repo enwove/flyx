@@ -72,6 +72,10 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
+  // The tile's instances here apply SiTU's two betas alone (kernels.cuh moe_act_base): bind.cpp refuses the clamped
+  // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
+  if (fuse_act && !moe_act_base(mact))
+    throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
   const Tables T = block_tables();
   if (fuse_act)
     launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, act_bf16,

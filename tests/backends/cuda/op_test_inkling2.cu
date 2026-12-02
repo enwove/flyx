@@ -2383,10 +2383,10 @@ void test_inkling2_moe() {
     auto* compact = dev<int>(ids.size());
     CK(cudaMemcpy(routes, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
     GatherPlanes planes;
-    const size_t strides[] = {4096, 33, 4};
-    std::vector<uint8_t> sources[3], expected[3];
-    uint8_t* inputs[3];
-    for (int j = 0; j < 3; ++j) {
+    const size_t strides[] = {4096, 33, 4, 8};  // four planes: the first three a launch, the fourth one of its own
+    std::vector<uint8_t> sources[4], expected[4];
+    uint8_t* inputs[4];
+    for (int j = 0; j < 4; ++j) {
       const size_t stride = strides[j];
       sources[j].resize(5 * stride);
       for (size_t k = 0; k < sources[j].size(); ++k) sources[j][k] = uint8_t(k + 31 * (k / stride));
@@ -2404,7 +2404,7 @@ void test_inkling2_moe() {
     }
     gather_expert_planes(planes, routes, compact, int(ids.size()), 0);
     if (down_i(compact, ids.size()) != first) throw std::runtime_error("first occurrence of each gathered expert");
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < 4; ++j) {
       std::vector<uint8_t> got(expected[j].size());
       CK(cudaMemcpy(got.data(), planes.plane[j].target, got.size(), cudaMemcpyDeviceToHost));
       if (got != expected[j]) throw std::runtime_error("gathered expert plane bytes or duplicate slot");
@@ -2437,19 +2437,28 @@ void test_inkling2_moe() {
     std::copy_n(source.data() + 5 * stride, stride, want.data());
     std::copy_n(source.data() + 7 * stride, stride, want.data() + stride);
     auto* input = dev<uint8_t>(source.size());
-    auto* target = dev<uint8_t>(want.size() + 64);
     CK(cudaMemcpy(input, source.data(), source.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemset(target, 0xee, want.size() + 64));
-    GatherPlanes planes;
-    planes.plane[planes.count++] = {input, target, stride, 3};
-    planes.blocks = 3;
-    gather_copy(planes, routes, slot, pairs, 0);  // the invalid id's pair has no copy slot: its id is never read
-    std::vector<uint8_t> got(want.size() + 64);
-    CK(cudaMemcpy(got.data(), target, got.size(), cudaMemcpyDeviceToHost));
-    if (!std::equal(want.begin(), want.end(), got.begin()) ||
-        std::any_of(got.begin() + ptrdiff_t(want.size()), got.end(), [](uint8_t b) { return b != 0xee; }))
-      throw std::runtime_error("gathered copy bytes or a write past the copies");
-    for (void* q : {(void*)routes, (void*)bank, (void*)out, (void*)slot, (void*)input, (void*)target}) cudaFree(q);
+    for (int count : {1, 4}) {  // one plane; four (the first three a launch, the fourth one of its own)
+      GatherPlanes planes;
+      uint8_t* targets[4];
+      for (int j = 0; j < count; ++j) {
+        targets[j] = dev<uint8_t>(want.size() + 64);
+        CK(cudaMemset(targets[j], 0xee, want.size() + 64));
+        const int blocks = j ? 1 : 3;
+        planes.plane[planes.count++] = {input, targets[j], stride, blocks};
+        planes.blocks += blocks;
+      }
+      gather_copy(planes, routes, slot, pairs, 0);  // the invalid id's pair has no copy slot: its id is never read
+      for (int j = 0; j < count; ++j) {
+        std::vector<uint8_t> got(want.size() + 64);
+        CK(cudaMemcpy(got.data(), targets[j], got.size(), cudaMemcpyDeviceToHost));
+        if (!std::equal(want.begin(), want.end(), got.begin()) ||
+            std::any_of(got.begin() + ptrdiff_t(want.size()), got.end(), [](uint8_t b) { return b != 0xee; }))
+          throw std::runtime_error("gathered copy bytes or a write past the copies");
+        cudaFree(targets[j]);
+      }
+    }
+    for (void* q : {(void*)routes, (void*)bank, (void*)out, (void*)slot, (void*)input}) cudaFree(q);
   }
   test_inkling2_moe_norm();
   test_moe_gate_up_rules();
