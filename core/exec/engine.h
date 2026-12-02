@@ -334,6 +334,10 @@ class Engine {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }
   int prefill_end(int pos, int tokens, int next_cut) const;
+  // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
+  // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
+  // load's pass size each where it fails to.
+  flyx_seq_limits pass_limits(Session& s) const;
   // Temporary prefill expert loan (core/plan/prefill_loan.h, core/exec/request_plans.cpp): while a sole generation
   // prefills, temporarily lend cold resident experts to widen passes and return them before decode or between passes
   // if another request arrives.  The loan is the session's whose generation took it: only that session's passes run

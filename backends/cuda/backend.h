@@ -964,8 +964,12 @@ struct flyx_seq {
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
-  int max_ctx = 0, cap = 0, rows_cap = 0, max_pass_rows = flyx::cuda::kMaxPrefillRows;
-  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;  // max distance from pass end to pass_snap before a ring wraps
+  int max_ctx = 0, cap = 0, rows_cap = 0;
+  // The most rows one prefill pass takes on this session (a pageable K/V layer's ring of slots holds that many, beside
+  // its recent window), and the most rows a pass may run past its intra-pass snapshot before a window ring wraps
+  // over the window there: what seq_limits reports, each at least rows_cap.
+  int max_pass_rows = flyx::cuda::kMaxPrefillRows;
+  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -1746,6 +1750,7 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n);
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
+int seq_limits(flyx_seq* s, flyx_seq_limits* out);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);

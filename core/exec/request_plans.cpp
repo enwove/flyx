@@ -761,6 +761,13 @@ int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_c
   return end;
 }
 
+flyx_seq_limits Engine::pass_limits(Session& s) const {
+  flyx_seq_limits lim{INT32_MAX, INT32_MAX};
+  if (api_ && api_->seq_limits && s.seq() && api_->seq_limits(s.seq(), &lim) != 0)
+    lim = {prefill_chunk_, prefill_chunk_};  // the load's passes, which the session was built to take
+  return lim;
+}
+
 bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note) {
   if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return false;
   std::lock_guard<std::mutex> loan_lock(loan_mu_);
@@ -775,7 +782,9 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   if (loan_.active.load(std::memory_order_acquire) || loan_.owner.load(std::memory_order_acquire)) return false;
   if (to - from <= prefill_chunk_) return false;
 
-  const int max_rows = std::min(opt_.max_ctx, backend_max_prefill_rows());
+  // The device's pass cap and the session's own (CUDA: a pageable K/V layer's ring of slots holds a pass's rows
+  // beside its recent window, some 2K at default options, where the device's is 65,535).
+  const int max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
   if (max_rows <= prefill_chunk_) return false;
 
   // Probe residency availability before planning.

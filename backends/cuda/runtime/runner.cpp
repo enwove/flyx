@@ -450,6 +450,17 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   const int sample_last = sample != nullptr;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
   if (n <= 0 || n > p->max_rows || n > s->max_pass_rows) return fail("prefill chunk size out of range");
+  // A snapshot prefill_snapshot asked for further back than the session's rings keep its window (seq_limits'
+  // max_snap_lag): refused, never dropped (its checkpoint would hold the pass end's state).
+  const int align = s->m->prefill_align;
+  if (align > 1 && s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0 &&
+      s->position + n - s->want_snap > s->ring_snap_cap) {
+    const int lag = s->position + n - s->want_snap;
+    s->want_snap = -1;
+    return fail("prefill: the snapshot asked for at " + std::to_string(s->position + n - lag) + " lies " +
+                std::to_string(lag) + " rows before the pass end, past the session's " +
+                std::to_string(s->ring_snap_cap) + " (seq_limits)");
+  }
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   return guarded([&] {
@@ -490,7 +501,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // A multiple of prefill_align inside the pass (the pass then ends past it): the last one, or prefill_snapshot's;
     // its GDN state and window go to the round slot after the current one, for checkpoint() (the bits a pass ending
     // there gives: numerics.md, K).  That slot held the oldest round's start; it is no longer a rollback source.
-    const int align = m->prefill_align;
     const bool suppress = s->want_snap == FLYX_PREFILL_SNAP_NONE;
     const bool wanted = s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0;
     const int boundary = suppress ? -1 : wanted ? s->want_snap : (s->position + n) / align * align;
@@ -2284,6 +2294,14 @@ int checkpoint(flyx_seq* s, int32_t c) {
 int prefill_snapshot(flyx_seq* s, int32_t pos) {
   if (!s) return no_sequence("prefill_snapshot");
   s->want_snap = pos;
+  return 0;
+}
+
+int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
+  if (!s) return no_sequence("seq_limits");
+  if (!out) return fail("seq_limits: null output");
+  out->max_rows = s->max_pass_rows;
+  out->max_snap_lag = s->ring_snap_cap;
   return 0;
 }
 

@@ -2594,6 +2594,7 @@ struct LoanMockState {
   int total_experts = 4;
   int current_experts = 2;
   int max_prefill_rows = 2048;
+  int seq_max_rows = 0;  // seq_limits' max_rows (0: INT32_MAX), above which prefill fails as CUDA's does
   int base_prefill_rows = 0;
   uint64_t base_ws = 0;
   uint64_t loan_ws = 0;
@@ -2631,6 +2632,7 @@ struct LoanMockState {
     free_vram = reserve + base_weights + 2 * expert_bytes + ws_for(256) + 2 * session_bytes + (32ull << 20);
     current_experts = 2;
     max_prefill_rows = max_rows;
+    seq_max_rows = 0;
     base_prefill_rows = 0;
     base_ws = 0;
     loan_ws = 0;
@@ -2878,12 +2880,23 @@ int loan_mock_set_expert_residency(flyx_bmodel*, int32_t experts, flyx_residency
   return 0;
 }
 
+int loan_mock_seq_limits(flyx_seq*, flyx_seq_limits* out) {
+  std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+  out->max_rows = g_loan_mock.seq_max_rows > 0 ? g_loan_mock.seq_max_rows : INT32_MAX;
+  out->max_snap_lag = INT32_MAX;
+  return 0;
+}
+
 int loan_mock_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t n, const flyx_gen_params* gen) {
   bool is_loan = false;
   int call_idx = 0;
   std::function<void(int, bool, int)> cb;
   {
     std::lock_guard<std::mutex> lock(g_loan_mock.mu);
+    if (g_loan_mock.seq_max_rows > 0 && n > g_loan_mock.seq_max_rows) {
+      g_loan_mock.last_err = "prefill chunk size out of range";
+      return -1;
+    }
     g_loan_mock.prefill_quiesced = false;
     if (const auto it = g_loan_mock.plans.find(plan); it != g_loan_mock.plans.end()) is_loan = it->second.second;
     call_idx = int(g_loan_mock.prefill_calls.size());
@@ -2943,6 +2956,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
   g_loan_mock_api.prefill = loan_mock_prefill;
   g_loan_mock_api.launch = loan_mock_launch;
   g_loan_mock_api.launch_batch = loan_mock_launch_batch;
+  g_loan_mock_api.seq_limits = loan_mock_seq_limits;
   register_builtin_backend("test-prefill-loan", loan_mock_entry);
 
   auto make_opts = [](const std::string& plan_switch) {
@@ -3291,6 +3305,27 @@ void test_prefill_loans_exec(const std::string& model_path) {
     check(same_tokens(again, want_1536) && !g_loan_mock.prefill_calls.empty() && g_loan_mock.prefill_calls[0].is_loan &&
               g_loan_mock.current_experts == 2 && !e.prefill_loan_active(),
           "loan subtest F: a later request takes its own loan from the base split and returns it");
+  }
+
+  // Subtest G: the session's own pass cap (seq_limits; CUDA: a pageable K/V layer's ring of slots) bounds the loan's
+  // width below the device's (max_prefill_rows 2048, which alone gives subtest A's one 1024-row pass): two 512-row
+  // loaned passes, as the backend refuses a pass above it.
+  {
+    g_loan_mock.reset(2048);
+    g_loan_mock.seq_max_rows = 512;
+    Engine e;
+    std::string err;
+    check(e.load(model_path, make_opts("auto"), &err), "loan subtest G load: " + err);
+    g_loan_mock.prefill_calls.clear();
+    GenerateResult r{};
+    const auto got = run_gen(e, prompt_1024, 12, &r);
+    bool within = !g_loan_mock.prefill_calls.empty();
+    for (const auto& c : g_loan_mock.prefill_calls) within = within && c.rows <= 512;
+    check(same_tokens(got, want_1024) && within && g_loan_mock.prefill_calls.size() == 2 &&
+              g_loan_mock.prefill_calls[0].is_loan && g_loan_mock.prefill_calls[0].rows == 512,
+          "loan subtest G: the session's 512-row cap gives two 512-row loaned passes, the no-loan tokens");
+    check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
+          "loan subtest G: restored base experts and freed loan plan");
   }
 }
 
@@ -4424,6 +4459,57 @@ int main(int argc, char** argv) {
         const auto want_long = fresh_gen(*gpu_strata, long_prompt, 24, false);
         check(same_tokens(fresh_gen(*win_dspark, long_prompt, 24, false), want_long),
               "RelAttn windowed prefill (stage_window=64) + DSpark Full ring (mtp_window=16) == GPU strata");
+
+        // 5f. seq_limits: a session's own caps on one pass, below the device's 65,535 rows.  Pageable host K/V
+        // (pageable_kv=on) reads its layers through a ring of slots, which holds max_rows of a pass beside the recent
+        // window; the DSpark Full ring holds a snapshot's window max_snap_lag rows behind a pass end.  A pass of more
+        // rows (a plan lowered wider, as a prefill loan's) is refused, and so is a snapshot asked for further back:
+        // never dropped, whose checkpoint would hold the pass end's state.
+        auto paged = load_engine(bf16_gguf.string(), "cuda",
+                                 {.speculative = true,
+                                  .max_ctx = 512,
+                                  .prefill_chunk = 32,
+                                  .kv = FLYX_KV_FP8,
+                                  .kv_gpu = 0,
+                                  .kv_ram = ram,
+                                  .kv_method = "strata",
+                                  .drafter = "dspark",
+                                  .drafter_files = {dspark_bf16.string()},
+                                  .backend_opts = narrow + ",stage_window=64,mtp_window=16,pageable_kv=on"});
+        {
+          const auto* api = paged->api();
+          Session s(paged.get());
+          std::string err;
+          check(s.init(&err), "seq_limits: Session::init: " + err);
+          flyx_seq_limits lim{};
+          check(api->seq_limits && api->seq_limits(s.seq(), &lim) == 0, "seq_limits: the CUDA backend reports them");
+          const int align = std::max(1, int(api->prefill_align(paged->bmodel())));
+          std::printf("seq_limits: max_rows %d, max_snap_lag %d, align %d\n", lim.max_rows, lim.max_snap_lag, align);
+          check(lim.max_rows >= paged->prefill_chunk() && lim.max_rows < 400,
+                "seq_limits: pageable K/V caps a pass at its ring (" + std::to_string(lim.max_rows) + " rows)");
+          check(lim.max_snap_lag >= paged->prefill_chunk() && lim.max_snap_lag < 400,
+                "seq_limits: the DSpark ring caps a snapshot's lag (" + std::to_string(lim.max_snap_lag) + " rows)");
+          const int over = (lim.max_rows / align + 1) * align;  // aligned, past the session's cap
+          flyx_plan* wide = nullptr;
+          check(plan::lower_prefill(api, paged->bmodel(), paged->model(), over, &wide) == 0,
+                "seq_limits: a plan " + std::to_string(over) + " rows wide lowers");
+          std::vector<int32_t> toks(static_cast<size_t>(over));
+          for (int i = 0; i < over; ++i) toks[size_t(i)] = 12 + (i * 29) % 230;
+          check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
+                "seq_limits: a pass past the session's max_rows is refused");
+          const int n = std::min(lim.max_rows, (lim.max_snap_lag / align + 2) * align);
+          if (align > 1 && n - lim.max_snap_lag > align && api->prefill_snapshot) {
+            check(api->prefill_snapshot(s.seq(), 0) == 0 && api->prefill(wide, s.seq(), toks.data(), n, nullptr) != 0 &&
+                      std::string(api->last_error()).find("seq_limits") != std::string::npos,
+                  "seq_limits: a snapshot asked for " + std::to_string(n) + " rows before the pass end is refused");
+            check(api->prefill_snapshot(s.seq(), n / align * align - align) == 0 &&
+                      api->prefill(wide, s.seq(), toks.data(), n, nullptr) == 0 && api->checkpoint(s.seq(), 0) >= 0,
+                  "seq_limits: one within max_snap_lag is kept");
+          } else {
+            std::printf("seq_limits: no pass between the lag and the row cap to ask a snapshot in (skipped)\n");
+          }
+          if (wide) api->plan_free(wide);
+        }
       }
 
       // ---- 6. DSpark's two-stage draft head: 1-bit copies of the head and of the Markov head pick the candidates ----

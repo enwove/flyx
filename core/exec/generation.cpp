@@ -313,11 +313,14 @@ bool Generation::prefill() {
   // passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token chat whose
   // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
   // first (one kept state a pass).
+  // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
+  // (seq_limits' max_snap_lag; a wide prefill loan's pass may run further): a cut further back ends the pass there.
   int crossed = -1;
   if (cut_ < cuts_.size() && cuts_[cut_] < end) {
     const int c = cuts_[cut_];
     const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
-    if (align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone))) crossed = c;
+    const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
+    if (kept && end - c <= e_->pass_limits(*s_).max_snap_lag) crossed = c;
     else end = c;
   }
   // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
@@ -384,7 +387,8 @@ bool Generation::prefill() {
     if (nat >= pos_ && nat < end && vision::inside_media_span(req_.media_spans, nat)) {
       int b = nat - align;
       while (b >= pos_ && vision::inside_media_span(req_.media_spans, b)) b -= align;
-      snap_pos = (b > 0 && b >= pos_) ? b : FLYX_PREFILL_SNAP_NONE;
+      // (no further back than the session's rings keep a snapshot's window: seq_limits)
+      snap_pos = (b > 0 && b >= pos_ && end - b <= e_->pass_limits(*s_).max_snap_lag) ? b : FLYX_PREFILL_SNAP_NONE;
     }
   }
   if (align > 1 && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), snap_pos) != 0)

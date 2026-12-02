@@ -35,7 +35,8 @@ extern "C" {
  *         flyx_device_info::max_prefill_rows (int32_t, backend prefill row cap, 0 = unlimited), and
  *         flyx_memory_info::trimmable / granularity (all trim() copies and device piece granularity).
  * Placeholder ABI 68 on pmzzs/prefill-loans-r2 (67 is queued ahead): request_boundary begin=2 prefill
- * quiescence barrier (takes the next unused ABI number on merge). */
+ * quiescence barrier, optional flyx_backend_api::seq_limits (flyx_seq_limits) (takes the next unused ABI number on
+ * merge). */
 #define FLYX_BACKEND_ABI_VERSION 68u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1144,6 +1145,17 @@ typedef struct {
   double ms;
 } flyx_residency_cost;
 
+/* Placeholder ABI 68 (see the version note): what a session's own state lets one prefill pass take
+ * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
+ * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
+ * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
+ * prefill_snapshot asked it to keep (a window ring holds the window there behind that many); prefill fails where the
+ * snapshot asked for lies further back.  INT32_MAX where nothing limits it. */
+typedef struct {
+  int32_t max_rows;
+  int32_t max_snap_lag;
+} flyx_seq_limits;
+
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
 typedef struct {
   uint64_t weights;     /* taken by the model (weights, norms, tables) */
@@ -1496,6 +1508,9 @@ typedef struct flyx_backend_api {
    * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
    * which case the planner falls back to kDefaultLinkBytesPerMs. */
   int (*link_rate)(double* bytes_per_ms);
+  /* Placeholder ABI 68: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
+   * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
+  int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
