@@ -10,9 +10,7 @@ namespace flyx::plan {
 
 namespace {
 
-double effective_link_rate(const LoanRates& rates) {
-  return rates.link_bytes_per_ms > 0 ? rates.link_bytes_per_ms : kDefaultLinkBytesPerMs;
-}
+double link_rate_of(const LinkModel& link) { return link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs; }
 
 double prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, double link_rate) {
   const int c = std::max(1, chunk);
@@ -31,67 +29,54 @@ double prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, do
   return ms;
 }
 
-int align_up_int(int v, int step) {
-  if (step <= 1) return v;
-  const int64_t r = (int64_t(v) + step - 1) / step * step;
-  return r > INT32_MAX ? INT32_MAX : int(r);
-}
-
-std::vector<int> candidate_widths(int rem, int base_chunk, int align, int max_rows) {
-  const int64_t l = std::lcm<int64_t>(base_chunk, std::max(1, align));
-  if (l <= 0 || l > max_rows) return {};
-  const int step = int(l);
-  const int max_step = max_rows / step * step;
-  if (max_step <= base_chunk) return {};
-  const int top = std::min(max_step, align_up_int(rem, step));
-  if (top <= base_chunk) return {};
-
-  std::vector<int> widths;
-  auto add = [&](int w) {
-    if (w > base_chunk && w <= max_step) widths.push_back(w);
-  };
-
-  // Exact minimum-workspace widths for small pass counts k so the planner evaluates every pass-count plateau cleanly.
-  for (int k = 1; k <= 16; ++k) {
-    const int need = (rem + k - 1) / k;
-    add(std::min(max_step, align_up_int(need, step)));
-  }
-  for (int k : {20, 24, 32, 48, 64, 96, 128}) {
-    const int need = (rem + k - 1) / k;
-    add(std::min(max_step, align_up_int(need, step)));
-  }
-
-  // Geometric multiples of step (2x, 3x, 4x, 6x, 8x, ...) for smooth OOM backoff on very long prompts.
-  for (int64_t m = 2; m * step <= top; m *= 2) {
-    add(int(m * step));
-    if (m * 3 / 2 * step <= top) add(int(m * 3 / 2 * step));
-  }
-  add(top);
-
-  std::sort(widths.begin(), widths.end());
-  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
-  return widths;
-}
-
 }  // namespace
 
-double loan_lend_ms(uint64_t bytes, const LoanRates& rates) {
-  if (bytes == 0) return 0.0;
-  const double rate = rates.lend_bytes_per_ms > 0 ? rates.lend_bytes_per_ms : effective_link_rate(rates);
-  return std::max(0.0, rates.lend_fixed_ms) + double(bytes) / rate;
+CostLine fit_cost_line(const std::vector<std::pair<double, double>>& points) {
+  CostLine line;
+  if (points.empty()) return line;
+  double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (const auto& [x, y] : points) {
+    n += 1;
+    sx += x;
+    sy += y;
+    sxx += x * x;
+    sxy += x * y;
+  }
+  const double mx = sx / n, my = sy / n, vxx = sxx - n * mx * mx, vxy = sxy - n * mx * my;
+  if (points.size() > 1 && vxx > 0) {
+    line.ms_per_byte = vxy / vxx;
+    line.fixed_ms = my - line.ms_per_byte * mx;
+  } else {
+    line.fixed_ms = sxx > 0 ? 0 : my;
+    line.ms_per_byte = sxx > 0 ? sxy / sxx : 0;
+  }
+  if (line.ms_per_byte < 0) {
+    line.ms_per_byte = 0;
+    line.fixed_ms = my;
+  } else if (line.fixed_ms < 0) {
+    line.fixed_ms = 0;
+    line.ms_per_byte = sxx > 0 ? std::max(0.0, sxy / sxx) : 0;
+  }
+  line.fixed_ms = std::max(0.0, line.fixed_ms);
+  return line;
 }
 
-double loan_return_ms(uint64_t bytes, const LoanRates& rates) {
-  if (bytes == 0) return 0.0;
-  const double rate = rates.return_bytes_per_ms > 0 ? rates.return_bytes_per_ms : effective_link_rate(rates);
-  return std::max(0.0, rates.return_fixed_ms) + double(bytes) / rate;
+double loan_lend_ms(uint64_t bytes, const LinkModel& link) {
+  return bytes ? pages_ms(bytes, link, PageWay::shrink) * std::max(1.0, link.switch_scale) : 0.0;
 }
 
-double loan_alloc_free_ms(uint64_t ws_bytes, const LoanRates& rates) {
-  if (ws_bytes == 0) return 0.0;
-  const double alloc_ms = std::max(0.0, rates.alloc_fixed_ms) +
-                          (rates.alloc_bytes_per_ms > 0 ? double(ws_bytes) / rates.alloc_bytes_per_ms : 0.0);
-  return alloc_ms + std::max(0.0, rates.free_ms);
+double loan_return_ms(uint64_t bytes, const LinkModel& link) {
+  return bytes ? pages_ms(bytes, link, PageWay::grow) * std::max(1.0, link.switch_scale) : 0.0;
+}
+
+std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows) {
+  std::vector<int> widths;
+  if (rem <= 0 || base_chunk <= 0 || max_rows <= base_chunk) return widths;
+  const int64_t step = std::lcm<int64_t>(base_chunk, std::max(1, align));
+  const int64_t top = std::min<int64_t>(int64_t(max_rows) / step * step, (int64_t(rem) + step - 1) / step * step);
+  for (int64_t w = step; w <= top; w += step)
+    if (w > base_chunk) widths.push_back(int(w));
+  return widths;
 }
 
 LoanChoice plan_prefill_loan(const LoanRequest& req) {
@@ -106,7 +91,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return out;
   }
   if (req.max_rows <= req.base_chunk) {
-    out.why = "backend max_prefill_rows does not exceed base pass width";
+    out.why = "the backend's or the session's pass cap does not exceed the base pass width";
     return out;
   }
   if (!req.weights_at || !req.workspace_at) {
@@ -114,16 +99,21 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return out;
   }
 
-  const double link_rate = effective_link_rate(req.rates);
+  if (!req.workspace.measured) {
+    out.why = "the temporary workspace's lowering was never timed";
+    return out;
+  }
+
+  const double link_rate = link_rate_of(req.link);
   out.base_ms = prefill_time_ms(req, req.base_chunk, req.base_point, link_rate);
   if (out.base_ms <= 0.0) {
     out.why = "base prefill moves no bytes over the link";
     return out;
   }
 
-  const std::vector<int> widths = candidate_widths(rem, req.base_chunk, req.align, req.max_rows);
+  const std::vector<int> widths = loan_widths(rem, req.base_chunk, req.align, req.max_rows);
   if (widths.empty()) {
-    out.why = "no wider aligned pass width fits within backend max_prefill_rows";
+    out.why = "no wider aligned pass width fits within the pass cap";
     return out;
   }
 
@@ -199,9 +189,9 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     c.host_bytes = host_bytes;
     c.ws_bytes = ws_bytes;
     c.prefill_ms = prefill_time_ms(req, w, loan_point, link_rate);
-    c.lend_ms = loan_lend_ms(lend_bytes, req.rates);
-    c.return_ms = loan_return_ms(lend_bytes, req.rates);
-    c.alloc_free_ms = loan_alloc_free_ms(ws_bytes, req.rates);
+    c.lend_ms = loan_lend_ms(lend_bytes, req.link);
+    c.return_ms = loan_return_ms(lend_bytes, req.link);
+    c.alloc_free_ms = req.workspace.ms(ws_bytes);
     c.total_ms = c.prefill_ms + c.lend_ms + c.return_ms + c.alloc_free_ms;
     feasible.push_back(c);
   }

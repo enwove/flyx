@@ -2595,6 +2595,8 @@ struct LoanMockState {
   int current_experts = 2;
   int max_prefill_rows = 2048;
   int seq_max_rows = 0;  // seq_limits' max_rows (0: INT32_MAX), above which prefill fails as CUDA's does
+  uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
+  double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
   int base_prefill_rows = 0;
   uint64_t base_ws = 0;
   uint64_t loan_ws = 0;
@@ -2633,6 +2635,8 @@ struct LoanMockState {
     current_experts = 2;
     max_prefill_rows = max_rows;
     seq_max_rows = 0;
+    granularity = 0;
+    temporary_lower_ms = 0;
     base_prefill_rows = 0;
     base_ws = 0;
     loan_ws = 0;
@@ -2731,6 +2735,7 @@ int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
   out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
+  out->granularity = g_loan_mock.granularity;
   const uint64_t used = out->weights + out->workspace + g_loan_mock.live_session_bytes;
   out->free = g_loan_mock.free_vram > used ? g_loan_mock.free_vram - used : 0;
   return 0;
@@ -2795,7 +2800,7 @@ int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         g_loan_mock.last_err = "mock: injected OOM for wide loan plan";
         return FLYX_ERR_OOM;
       }
-      const bool is_loan = g_loan_mock.live_sessions > 0 && prog->max_rows > g_loan_mock.base_prefill_rows;
+      const bool is_loan = prog->temporary != 0;
       const uint64_t ws = g_loan_mock.ws_for(prog->max_rows);
       const uint64_t weights =
           g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
@@ -2808,11 +2813,13 @@ int loan_mock_lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
     }
   }
+  if (prog->phase == FLYX_PHASE_PREFILL && prog->temporary && g_loan_mock.temporary_lower_ms > 0)
+    os::sleep_us(int64_t(g_loan_mock.temporary_lower_ms * 1000));
   const int rc = g_loan_mock.cpu->lower(m, prog, out);
   if (rc != 0) return rc;
   std::lock_guard<std::mutex> lock(g_loan_mock.mu);
   if (prog->phase == FLYX_PHASE_PREFILL) {
-    const bool is_loan = g_loan_mock.live_sessions > 0 && prog->max_rows > g_loan_mock.base_prefill_rows;
+    const bool is_loan = prog->temporary != 0;
     if (is_loan) {
       g_loan_mock.loan_ws += g_loan_mock.ws_for(prog->max_rows);
       ++g_loan_mock.loan_plans_live;
@@ -3326,6 +3333,42 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "loan subtest G: the session's 512-row cap gives two 512-row loaned passes, the no-loan tokens");
     check(g_loan_mock.current_experts == 2 && g_loan_mock.loan_plans_live == 0 && !e.prefill_loan_active(),
           "loan subtest G: restored base experts and freed loan plan");
+  }
+
+  // Subtest H: what a loan is priced from is measured on the load.  The seed steps past one device piece in every
+  // expert plane (granularity over the smallest plane's bytes an expert, here more than the two resident: all of
+  // them), each leg timed apart (the mock's shrink 2 ms and grow 8 ms an expert: asymmetric); the temporary
+  // workspace's line goes through two temporary plans lowered and freed at load (the mock's lowering 30 ms; the load's
+  // pass, 256 rows, does not fit beside the shared buffers and is tried again at 128), not the load's whole plan build.
+  {
+    g_loan_mock.reset(2048);
+    g_loan_mock.granularity = 1ull << 30;
+    g_loan_mock.temporary_lower_ms = 30;
+    std::string err;
+    {
+      Engine e;
+      check(e.load(model_path, make_opts("auto"), &err), "loan subtest H load: " + err);
+      const std::vector<int> seed(g_loan_mock.residency_history.begin(), g_loan_mock.residency_history.end());
+      check(seed.size() >= 2 && seed[0] == 0 && seed[1] == 2,
+            "loan subtest H: the seed stepped past a piece in every plane (2 -> 0 -> 2 experts)");
+      const plan::LinkModel link = e.loan_link();
+      check(link.shrink.bytes_per_ms > 0 && link.grow.bytes_per_ms > 0 &&
+                std::abs(link.shrink.bytes_per_ms / link.grow.bytes_per_ms - 4.0) < 0.01,
+            "loan subtest H: shrink and grow timed apart (the mock's 2 and 8 ms an expert)");
+      const plan::WorkspaceCost ws = e.loan_workspace_cost();
+      check(ws.measured && ws.alloc.at(double(g_loan_mock.ws_for(256))) >= 25 &&
+                ws.alloc.at(double(g_loan_mock.ws_for(256))) < 120,
+            "loan subtest H: the workspace's lowering timed on two temporary plans (~30 ms each, " +
+                std::to_string(ws.alloc.at(double(g_loan_mock.ws_for(256)))) + " ms at 256 rows)");
+      GenerateResult r{};
+      check(same_tokens(run_gen(e, prompt_1024, 12, &r), want_1024) && g_loan_mock.current_experts == 2,
+            "loan subtest H: a loan priced from them gives the no-loan tokens");
+    }
+    g_loan_mock.reset(2048);
+    Engine plain_seed;
+    check(plain_seed.load(model_path, make_opts("auto"), &err), "loan subtest H load (no granularity): " + err);
+    check(!g_loan_mock.residency_history.empty() && g_loan_mock.residency_history[0] == 1,
+          "loan subtest H: without a granularity the seed steps one expert");
   }
 }
 
@@ -4477,7 +4520,21 @@ int main(int argc, char** argv) {
                                   .drafter_files = {dspark_bf16.string()},
                                   .backend_opts = narrow + ",stage_window=64,mtp_window=16,pageable_kv=on"});
         {
+          // A temporary plan (flyx_program::temporary, a loan's; the load's workspace probe lowers two with no session
+          // live): its own row buffers, the shared ones and their width as they were once it is freed.
           const auto* api = paged->api();
+          flyx_memory_info m0{}, m1{}, m2{};
+          flyx_plan* probe = nullptr;
+          const int probe_rows = 4 * paged->prefill_chunk();
+          check(api->memory(paged->bmodel(), &m0) == 0 &&
+                    plan::lower_prefill(api, paged->bmodel(), paged->model(), probe_rows, &probe, true) == 0 &&
+                    api->memory(paged->bmodel(), &m1) == 0 && m1.workspace > m0.workspace,
+                "temporary plan: its own buffers, lowered with no session live");
+          if (probe) api->plan_free(probe);
+          const int got = api->memory(paged->bmodel(), &m2);  // before the message (MSVC builds it first)
+          check(got == 0 && m2.workspace == m0.workspace,
+                "temporary plan: freed, the shared workspace is as it was (" + std::to_string(m0.workspace) + " -> " +
+                    std::to_string(m2.workspace) + " bytes)");
           Session s(paged.get());
           std::string err;
           check(s.init(&err), "seq_limits: Session::init: " + err);
@@ -4491,7 +4548,7 @@ int main(int argc, char** argv) {
                 "seq_limits: the DSpark ring caps a snapshot's lag (" + std::to_string(lim.max_snap_lag) + " rows)");
           const int over = (lim.max_rows / align + 1) * align;  // aligned, past the session's cap
           flyx_plan* wide = nullptr;
-          check(plan::lower_prefill(api, paged->bmodel(), paged->model(), over, &wide) == 0,
+          check(plan::lower_prefill(api, paged->bmodel(), paged->model(), over, &wide, /*temporary=*/true) == 0,
                 "seq_limits: a plan " + std::to_string(over) + " rows wide lowers");
           std::vector<int32_t> toks(static_cast<size_t>(over));
           for (int i = 0; i < over; ++i) toks[size_t(i)] = 12 + (i * 29) % 230;
@@ -4741,7 +4798,7 @@ int main(int argc, char** argv) {
               const int loan_w = 4096;
               flyx_plan* loan_plan = nullptr;
               check(flyx::plan::lower_prefill(eng_narrow->api(), eng_narrow->bmodel(), eng_narrow->model(), loan_w,
-                                              &loan_plan) == 0 &&
+                                              &loan_plan, /*temporary=*/true) == 0 &&
                         loan_plan != nullptr,
                     "loan workspace: lower temporary wide plan");
               check(eng_narrow->api()->memory(eng_narrow->bmodel(), &mi_loan) == 0 &&
@@ -4839,7 +4896,7 @@ int main(int argc, char** argv) {
           check(api->memory(eng_ref->bmodel(), &m_lent) == 0 && m_lent.weights < m0.weights,
                 "mapped loan: weight bytes decreased after lend");
           flyx_plan* wide_plan = nullptr;
-          check(flyx::plan::lower_prefill(api, eng_ref->bmodel(), eng_ref->model(), 4096, &wide_plan) == 0 &&
+          check(flyx::plan::lower_prefill(api, eng_ref->bmodel(), eng_ref->model(), 4096, &wide_plan, true) == 0 &&
                     wide_plan != nullptr,
                 "mapped loan: lower 4096-row temporary prefill plan");
           check(api->memory(eng_ref->bmodel(), &m_wide) == 0 && m_wide.workspace > m0.workspace,

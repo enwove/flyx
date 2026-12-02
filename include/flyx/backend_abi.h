@@ -920,6 +920,10 @@ typedef struct {
    * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
    * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
   int32_t earlier_checkpoints;
+  /* Placeholder ABI 68: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
+   * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
+   * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
+  int32_t temporary;
 } flyx_program;
 
 /* Drafter-agnostic online confidence stopping parameters (ABI 41): computed by core/speculation/ from observed

@@ -830,7 +830,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         return fail("lower: tree rounds of more than " + std::to_string(FLYX_MAX_ROWS) +
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {
-    if (m->live_sessions.load(std::memory_order_relaxed) > 0 && prog->max_rows > m->prefill_rows) {
+    // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
+    // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).
+    if (prog->temporary) {
       if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
     } else {
       if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;

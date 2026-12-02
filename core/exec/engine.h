@@ -353,6 +353,16 @@ class Engine {
   // A return end_prefill_loan could not make: made now if no request is open (after a request_boundary(seq, 0)).
   void settle_loan_return();
   bool prefill_loan_active() const { return loan_.active.load(std::memory_order_acquire); }
+  // What a loan is priced from (telemetry and tests): the link's and residency changes' measured prices, and the
+  // temporary workspace's fitted lines.
+  plan::LinkModel loan_link() const {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    return dyn_.link;
+  }
+  plan::WorkspaceCost loan_workspace_cost() const {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    return dyn_.workspace;
+  }
   bool owns_prefill_loan(const Session& s) const { return loan_.owner.load(std::memory_order_acquire) == &s; }
   // Another session's generation holds a loan: a request starting on `s` waits for its next pass boundary.
   bool loan_held_elsewhere(const Session& s) const {
@@ -524,10 +534,13 @@ class Engine {
     uint64_t estimate_free = 0, estimate_total = 0;
     uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary loan workspaces
     plan::LinkModel link;
-    plan::LoanRates loan_rates;
     plan::PassCompute pass_compute;  // load-time measured/cached C(rows) curve (from pass_width.h)
     double streamed_bytes = 0;       // per-pass streamed dense-layer bytes when dense layers are offloaded
-    std::deque<double> lend_rate_samples, return_rate_samples, alloc_rate_samples, free_ms_samples;
+    // A prefill loan's temporary workspace: its lowering and its free, each a line in its bytes through the load's
+    // timed temporary plans (time_loan_workspace) and the recent loans' own (bytes, ms).
+    plan::WorkspaceCost workspace;
+    std::vector<std::pair<double, double>> ws_alloc_load, ws_free_load;
+    std::deque<std::pair<double, double>> ws_alloc_recent, ws_free_recent;
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first
     std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
@@ -577,7 +590,15 @@ class Engine {
   // Back to `base` from `from` experts a layer (the backend refusing a count for a moment tries it three times, and
   // one short of room the next lower one): 0 landed (*landed), 1 refused while a request is open (nothing moved), 2
   // residency changes stopped for the load, negative where the pages' split is unknown.  Under loan_mu_.
-  int return_lent_experts(int base, int from, int* landed, double* ms);
+  int return_lent_experts(int base, int from, int* landed, flyx_residency_cost* cost);
+  // A residency change from `from` to `to` experts that took the backend `ms`: a sample of the link's switch_scale
+  // against its pages' price (the estimates' difference, the way's rate and fixed time), as a request plan's move.
+  void note_page_price(int from, int to, double ms);
+  void note_page_price_locked(uint64_t planned, double ms, plan::PageWay way);  // under plan_mu_
+  // Times two temporary prefill plans (the alignment's rows and the load's pass) lowered and freed at load: the first
+  // points of the workspace's cost lines (without them no loan is priced).
+  void time_loan_workspace();
+  void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
@@ -603,8 +624,6 @@ class Engine {
   DynamicPlans dyn_;
   PrefillLoan loan_;
   mutable std::mutex loan_mu_;
-  double prefill_lower_ms_ = 0;
-  uint64_t prefill_lower_bytes_ = 0;
 
   // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
   // where such a load fails).

@@ -553,9 +553,9 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   return 0;
 }
 
-// Temporary wide prefill buffers owned by a single plan: allocated when a wider prefill plan is lowered while
-// sessions are already live, leaving m->prefill_slab and existing sessions' Strata VMM mappings untouched.
-// Freed immediately on plan_free() so device memory returns before lent expert pages are restored.
+// A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's wider passes), leaving the shared
+// prefill buffers and the sessions' mappings of them untouched.  Freed on plan_free() so the device memory returns
+// before lent expert pages are restored.
 int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
   void* base = nullptr;
@@ -1047,7 +1047,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     s.reset();
     return fail_exception(e, "seq_new: ");
   }
-  if (!capture_only) m->live_sessions.fetch_add(1, std::memory_order_relaxed);
   *out = s.release();
   return 0;
 }
@@ -2168,7 +2167,6 @@ void seq_free(flyx_seq* s) {
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);
-  if (m) m->live_sessions.fetch_sub(1, std::memory_order_relaxed);
   delete s;
 }
 

@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Unit tests for core/plan/prefill_loan.{h,cpp}: asymmetric lend/return pricing, temporary workspace alloc/free
-// overhead, 2 MiB VMM plateau binary search, host RAM budget, kJointTie margin, compute_ms hook, and OOM backoff.
+// Unit tests for core/plan/prefill_loan.{h,cpp}: lend/return priced as the request plans' moves (each way's rate and
+// fixed time, scaled by switch_scale), the temporary workspace's fitted alloc/free lines (none: no loan), every
+// multiple of the pass grid's step as a width, 2 MiB VMM plateau binary search, host RAM budget, kJointTie margin,
+// PassCompute C(rows), and OOM backoff.
 #include "core/plan/prefill_loan.h"
 
 #include <cmath>
@@ -47,14 +49,12 @@ LoanRequest flash_next_request(int prompt_tokens) {
   req.free_vram = 256ull << 20;      // 256 MiB slack
   req.host_free = 24ull << 30;       // 24 GiB free host RAM
 
-  req.rates.link_bytes_per_ms = 24e6;    // 24 GB/s PCIe Gen4/5 mapped read
-  req.rates.lend_bytes_per_ms = 200e6;   // fast shrink (unmap/remap + D2H)
-  req.rates.lend_fixed_ms = 10.0;
-  req.rates.return_bytes_per_ms = 22e6;  // H2D copy + remap back
-  req.rates.return_fixed_ms = 15.0;
-  req.rates.alloc_bytes_per_ms = 500e6;  // cudaMalloc + memset
-  req.rates.alloc_fixed_ms = 5.0;
-  req.rates.free_ms = 2.0;
+  req.link.bytes_per_ms = 24e6;        // 24 GB/s PCIe Gen4/5 mapped read
+  req.link.shrink = {200e6, 10.0};     // fast shrink (unmap/remap + D2H)
+  req.link.grow = {22e6, 15.0};        // H2D copy + remap back
+  req.workspace.measured = true;
+  req.workspace.alloc = {5.0, 1.0 / 500e6};  // cudaMalloc + memset
+  req.workspace.free = {2.0, 0.0};
 
   constexpr uint64_t kPerExpert = 48ull * 1000 * 1000;  // 48 MB per expert-per-layer across 40 layers
   constexpr uint64_t kFixedDev = 3ull << 30;            // 3 GiB non-expert resident weights
@@ -132,44 +132,102 @@ void test_short_prompt_and_all_resident_declined() {
 }
 
 void test_asymmetric_lend_return_rates() {
-  // Verify lend and return are priced independently, not assumed symmetric or 2x either direction.
-  LoanRates r;
-  r.link_bytes_per_ms = 20e6;
-  r.lend_bytes_per_ms = 100e6;   // 100 GB/s -> 1 GB takes 10 ms + 5 ms fixed = 15 ms
-  r.lend_fixed_ms = 5.0;
-  r.return_bytes_per_ms = 10e6;  // 10 GB/s -> 1 GB takes 100 ms + 20 ms fixed = 120 ms
-  r.return_fixed_ms = 20.0;
-  r.alloc_bytes_per_ms = 500e6;  // 1 GB takes 2 ms + 3 ms fixed + 4 ms free = 9 ms
-  r.alloc_fixed_ms = 3.0;
-  r.free_ms = 4.0;
+  // Lend and return are the request plans' residency changes: each way at its own measured rate and fixed time
+  // (LinkModel::shrink, grow), scaled by what changes took against that price (switch_scale).
+  LinkModel l;
+  l.bytes_per_ms = 20e6;
+  l.shrink = {100e6, 5.0};  // 100 GB/s -> 1 GB takes 10 ms + 5 ms fixed = 15 ms
+  l.grow = {10e6, 20.0};    // 10 GB/s -> 1 GB takes 100 ms + 20 ms fixed = 120 ms
+  WorkspaceCost w;
+  w.measured = true;
+  w.alloc = {3.0, 1.0 / 500e6};  // 1 GB takes 2 ms + 3 ms fixed
+  w.free = {4.0, 0.0};           // + 4 ms free = 9 ms
 
   const uint64_t one_gb = 1000000000ull;
-  CHECK(std::fabs(loan_lend_ms(one_gb, r) - 15.0) < 1e-6, "lend cost should use lend rate + fixed");
-  CHECK(std::fabs(loan_return_ms(one_gb, r) - 120.0) < 1e-6, "return cost should use return rate + fixed");
-  CHECK(std::fabs(loan_alloc_free_ms(one_gb, r) - 9.0) < 1e-6, "alloc/free cost should use alloc rate + fixed + free");
-  CHECK(loan_lend_ms(0, r) == 0.0 && loan_return_ms(0, r) == 0.0, "zero lent bytes must cost 0 ms");
+  CHECK(std::fabs(loan_lend_ms(one_gb, l) - 15.0) < 1e-6, "lend cost should use the shrink rate + fixed");
+  CHECK(std::fabs(loan_return_ms(one_gb, l) - 120.0) < 1e-6, "return cost should use the grow rate + fixed");
+  CHECK(std::fabs(w.ms(one_gb) - 9.0) < 1e-6, "alloc/free cost should follow the fitted lines");
+  CHECK(loan_lend_ms(0, l) == 0.0 && loan_return_ms(0, l) == 0.0, "zero lent bytes must cost 0 ms");
+  CHECK(std::fabs(loan_return_ms(one_gb, l) - pages_ms(one_gb, l, PageWay::grow)) < 1e-9 &&
+            std::fabs(loan_lend_ms(one_gb, l) - pages_ms(one_gb, l, PageWay::shrink)) < 1e-9,
+        "a loan's lend and return are priced as the request plans' page moves");
+  l.switch_scale = 3.0;  // residency changes took three times their price
+  CHECK(std::fabs(loan_lend_ms(one_gb, l) - 45.0) < 1e-6 && std::fabs(loan_return_ms(one_gb, l) - 360.0) < 1e-6,
+        "a loan's lend and return follow switch_scale, as a request plan's move");
 
   // Make return rate extremely slow on a tiny 512-token (2-pass) prompt with no free VRAM: loan must be declined.
   LoanRequest req = flash_next_request(512);
   req.free_vram = 0;
-  req.rates.lend_bytes_per_ms = 200e6;
-  req.rates.return_bytes_per_ms = 0.2e6;  // 0.2 GB/s return -> ~1000+ ms to return ~240 MB
+  req.link.shrink.bytes_per_ms = 200e6;
+  req.link.grow.bytes_per_ms = 0.2e6;  // 0.2 GB/s return -> ~1000+ ms to return ~240 MB
   const LoanChoice c = plan_prefill_loan(req);
   CHECK(!c.go, "slow return rate must reject loan when return cost exceeds saved pass time");
+
+  // Lending the measured scale makes unprofitable: a 4K prompt's loan lends experts at scale 1; at a large one it only
+  // widens within the free memory (256 MiB: 512 rows), lending none.
+  LoanRequest big = flash_next_request(4096);
+  const LoanChoice at1 = plan_prefill_loan(big);
+  CHECK(at1.go && at1.lend_bytes > 0, "4K loan lends experts at switch_scale 1");
+  big.link.switch_scale = 1e4;
+  const LoanChoice at_big = plan_prefill_loan(big);
+  CHECK(at_big.go && at_big.lend_bytes == 0 && at_big.experts == big.base_point.experts && at_big.rows == 512,
+        "the measured switch_scale prices a loan's page moves");
+}
+
+void test_workspace_fit_and_unmeasured() {
+  // Two load probes: 10 ms at 1 MB, 30 ms at 101 MB -> 9.8 ms + 0.2 ms/MB.
+  const CostLine l = fit_cost_line({{1e6, 10.0}, {101e6, 30.0}});
+  CHECK(std::fabs(l.fixed_ms - 9.8) < 1e-9 && std::fabs(l.ms_per_byte - 0.2e-6) < 1e-15, "two points give their line");
+  const CostLine flat = fit_cost_line({{1e6, 30.0}, {101e6, 10.0}});
+  CHECK(flat.ms_per_byte == 0 && std::fabs(flat.fixed_ms - 20.0) < 1e-9, "a negative slope gives the mean");
+  const CostLine origin = fit_cost_line({{1e6, 0.0}, {101e6, 100.0}});
+  CHECK(origin.fixed_ms == 0 && origin.ms_per_byte > 0, "a negative intercept gives the line through the origin");
+  const CostLine one = fit_cost_line({{50e6, 25.0}});
+  CHECK(one.fixed_ms == 0 && std::fabs(one.at(50e6) - 25.0) < 1e-9, "one point: through the origin and it");
+  // Never timed: no loan is priced.
+  LoanRequest req = flash_next_request(32768);
+  req.workspace.measured = false;
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(!c.go && c.why.find("never timed") != std::string::npos, "an untimed workspace takes no loan");
+}
+
+void test_every_width_multiple() {
+  // Every multiple of lcm(base, align) above the base, up to the cap and the prompt.
+  const std::vector<int> w = loan_widths(5000, 256, 64, 65535);
+  CHECK(w.size() == 19 && w.front() == 512 && w.back() == 5120, "base 256, align 64: 512..5120 by 256");
+  for (size_t i = 1; i < w.size(); ++i) CHECK(w[i] - w[i - 1] == 256, "consecutive multiples of the step");
+  const std::vector<int> odd = loan_widths(5000, 256, 384, 65535);
+  CHECK(odd.size() > 1 && odd[0] == 768 && odd[1] == 1536, "lcm(256, 384) = 768");
+  CHECK(loan_widths(5000, 256, 1, 1000) == std::vector<int>({512, 768}), "capped at max_rows' multiple");
+  // A width only the full grid holds: the room allows 2,304 rows (9 x 256) and no wider, where a grid of pass counts
+  // (1..16, 20..128) and doublings (2x, 1.5x) offers 2,048 at most below it.
+  LoanRequest req = flash_next_request(65536);
+  req.free_vram = 0;
+  req.workspace_at = [](int rows) -> uint64_t { return uint64_t(rows) * 1000000ull; };  // 1 MB a row
+  constexpr uint64_t kPerExpert = 48ull * 1000 * 1000;
+  req.weights_at = [=](int e) -> std::optional<std::pair<uint64_t, uint64_t>> {
+    if (e < 0 || e > 512) return std::nullopt;
+    // Lending every one of 48 resident experts frees 2,304 MB (2,304 rows), and no more.
+    const uint64_t dev = (3ull << 30) + uint64_t(std::min(e, 48)) * kPerExpert;
+    return std::make_pair(dev, uint64_t(512 - e) * kPerExpert);
+  };
+  req.base_point.experts = 48;
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(c.go && c.rows == 2304, "the widest feasible multiple (2,304 rows) is a candidate and wins");
 }
 
 void test_alloc_free_overhead_rejects_unprofitable_loan() {
   // Large fixed alloc/free overhead must make a small-gain loan unprofitable.
   LoanRequest req = flash_next_request(512);
   req.free_vram = 2ull << 30;  // enough free VRAM without lending any experts
-  req.rates.alloc_fixed_ms = 5000.0;
-  req.rates.free_ms = 5000.0;
+  req.workspace.alloc.fixed_ms = 5000.0;
+  req.workspace.free.fixed_ms = 5000.0;
   const LoanChoice c = plan_prefill_loan(req);
   CHECK(!c.go, "large alloc/free overhead must reject loan");
 
   // With realistic small alloc/free overhead and free_vram covering 512 rows, it should widen with 0 experts lent.
-  req.rates.alloc_fixed_ms = 1.0;
-  req.rates.free_ms = 1.0;
+  req.workspace.alloc.fixed_ms = 1.0;
+  req.workspace.free.fixed_ms = 1.0;
   const LoanChoice c2 = plan_prefill_loan(req);
   CHECK(c2.go, "free_vram covering wider workspace should widen without lending experts");
   CHECK(c2.experts == req.base_point.experts && c2.lend_bytes == 0,
@@ -213,9 +271,8 @@ void test_k_joint_tie_boundary() {
   // Construct a scenario where widening from 256 -> 512 saves slightly less than kJointTie (0.5%) vs slightly more.
   LoanRequest req = flash_next_request(512);
   req.free_vram = 10ull << 30;  // zero lending needed
-  req.rates.alloc_bytes_per_ms = 0;
-  req.rates.free_ms = 0;
-  req.rates.alloc_fixed_ms = 0;
+  req.workspace.alloc = {};
+  req.workspace.free = {};
 
   const LoanChoice probe = plan_prefill_loan(req);
   CHECK(probe.go, "probe with 0 overhead should succeed");
@@ -223,12 +280,12 @@ void test_k_joint_tie_boundary() {
   CHECK(raw_gain > 0, "raw gain must be positive");
 
   // Leave only 0.4% net gain (< kJointTie = 0.5%): must decline.
-  req.rates.alloc_fixed_ms = raw_gain - probe.base_ms * (kJointTie * 0.8);
+  req.workspace.alloc.fixed_ms = raw_gain - probe.base_ms * (kJointTie * 0.8);
   const LoanChoice c_below = plan_prefill_loan(req);
   CHECK(!c_below.go, "net gain below kJointTie (0.5%) must be declined");
 
   // Leave 0.6% net gain (> kJointTie = 0.5%): must accept.
-  req.rates.alloc_fixed_ms = raw_gain - probe.base_ms * (kJointTie * 1.2);
+  req.workspace.alloc.fixed_ms = raw_gain - probe.base_ms * (kJointTie * 1.2);
   const LoanChoice c_above = plan_prefill_loan(req);
   CHECK(c_above.go, "net gain above kJointTie (0.5%) must be accepted");
 }
@@ -283,7 +340,7 @@ void test_pass_compute_curve() {
     CHECK(c.go && c.rows > 4096, "32K prompt with linear-slope PassCompute should widen past 4096");
     // Exact check on base_ms: link + 128 * C(256).
     const double link_only = prefill_link_bytes(req.shape, req.base_chunk, req.base_point, 0, 32768) /
-                             req.rates.link_bytes_per_ms;
+                             req.link.bytes_per_ms;
     CHECK(std::fabs(c.base_ms - (link_only + 128.0 * 50.0)) < 1e-3,
           "base_ms must equal link time plus 128 * PassCompute::at(256)");
   }
@@ -314,6 +371,8 @@ int main() {
   test_flash_next_lengths();
   test_short_prompt_and_all_resident_declined();
   test_asymmetric_lend_return_rates();
+  test_workspace_fit_and_unmeasured();
+  test_every_width_multiple();
   test_alloc_free_overhead_rejects_unprofitable_loan();
   test_host_budget_and_vmm_plateau();
   test_k_joint_tie_boundary();

@@ -1074,7 +1074,7 @@ void snapshot_lag(const std::string& model, const std::string& backend, const st
   while (int(p.size()) < n) p.insert(p.end(), base.begin(), base.end());
   p.resize(size_t(n));
   flyx_plan* wide = nullptr;
-  bool ok = plan::lower_prefill(api, e->bmodel(), e->model(), n, &wide) == 0;
+  bool ok = plan::lower_prefill(api, e->bmodel(), e->model(), n, &wide, /*temporary=*/true) == 0;
   const bool refused = ok && api->prefill_snapshot(s.seq(), 0) == 0 &&
                        api->prefill(wide, s.seq(), p.data(), n, nullptr) != 0 &&
                        std::string(api->last_error()).find("seq_limits") != std::string::npos;
