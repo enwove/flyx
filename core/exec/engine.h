@@ -506,6 +506,8 @@ class Engine {
     uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary loan workspaces
     plan::LinkModel link;
     plan::LoanRates loan_rates;
+    plan::PassCompute pass_compute;  // load-time measured/cached C(rows) curve (from pass_width.h)
+    double streamed_bytes = 0;       // per-pass streamed dense-layer bytes when dense layers are offloaded
     std::deque<double> lend_rate_samples, return_rate_samples, alloc_rate_samples, free_ms_samples;
     plan::SwitchPolicy policy;
     std::deque<plan::RequestSpan> recent;  // newest first

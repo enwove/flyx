@@ -779,12 +779,15 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   }
 
   plan::LoanRequest req;
+  plan::PassCompute pass_compute;
   int base_experts = -1;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     base_experts = dyn_.experts;
     req.shape = dyn_.shape;
     req.rates = dyn_.loan_rates;
+    pass_compute = dyn_.pass_compute;
+    req.streamed_bytes = dyn_.streamed_bytes;
     if (dyn_.link.bytes_per_ms > 0) req.rates.link_bytes_per_ms = dyn_.link.bytes_per_ms;
   }
   if (base_experts < 0) return false;
@@ -796,19 +799,20 @@ bool Engine::begin_prefill_loan(Session& s, int from, int to, std::string* note)
   req.align = prefill_align_;
   req.max_rows = max_rows;
   req.free_vram = ledger_.available();
-  const auto ram = os::system_memory();
+  const auto ram = os::host_memory();
   const uint64_t os_host_room =
-      plan::ResidencyFitter::host_room(ram.total, ram.available, opt_.host_reserved, opt_.ram_reserve);
+      plan::ResidencyFitter::host_room(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   req.host_free = std::min(host_ledger_.available(), os_host_room);
   req.weights_at = [this](int e) { return plan_weights_at(e); };
   req.workspace_at = [this](int r) { return loan_workspace_at(r); };
+  req.pass_compute = pass_compute.empty() ? nullptr : &pass_compute;
 
   const plan::LoanChoice choice = plan::plan_prefill_loan(req);
   if (!choice.go || choice.candidates.empty()) return false;
 
   auto record_sample = [](std::deque<double>& q, double v) {
     q.push_back(v);
-    while (q.size() > kRecentMoves) q.pop_back();
+    while (q.size() > kRecentMoves) q.pop_front();
     return lower_median(q);
   };
 
@@ -962,7 +966,7 @@ void Engine::end_prefill_loan(Session& s, bool inside_request) {
 
   auto record_sample = [](std::deque<double>& q, double v) {
     q.push_back(v);
-    while (q.size() > kRecentMoves) q.pop_back();
+    while (q.size() > kRecentMoves) q.pop_front();
     return lower_median(q);
   };
 

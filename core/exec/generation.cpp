@@ -181,9 +181,12 @@ bool Generation::start() {
   // opening the request boundary while the backend is still at quiescence.
   if (reused < n_) {
     std::string loan_note;
-    if (e_->begin_prefill_loan(*s_, reused, n_, &loan_note) && !loan_note.empty()) {
-      if (!result_.plan_note.empty()) result_.plan_note += "; ";
-      result_.plan_note += loan_note;
+    if (e_->begin_prefill_loan(*s_, reused, n_, &loan_note)) {
+      prefill_loaned_ = true;
+      if (!loan_note.empty()) {
+        if (!result_.plan_note.empty()) result_.plan_note += "; ";
+        result_.plan_note += loan_note;
+      }
     }
   }
   // From here prompt passes' routes move experts (request_boundary).
@@ -567,7 +570,7 @@ bool Generation::finish_prefill() {
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
-  if (!multimodal && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
+  if (!multimodal && !prefill_loaned_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
       n_ <= s_->plan().layout.device_positions) {
     e_->observe_prefill_compute(n_, result_.usage.prefill_ms);
   }

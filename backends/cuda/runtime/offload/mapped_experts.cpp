@@ -1249,7 +1249,7 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
 void ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
   if (!scratch_) return;
   if (begin == 2) {
-    // Prefill quiescence barrier (placeholder ABI 67): when this is the sole open request and no rounds are in flight,
+    // Prefill quiescence barrier (placeholder ABI 68): when this is the sole open request and no rounds are in flight,
     // permit set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");

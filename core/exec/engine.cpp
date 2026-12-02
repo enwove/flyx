@@ -3938,6 +3938,28 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
                       session_limit);
   {
+    double load_streamed_bytes = 0;
+    flyx_load_estimate now{};
+    bool have_now = false;
+    if (api_->estimate_load && ((!pass_compute.empty()) || resident_layers >= 0)) {
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      have_now = query_estimate(free, total, &now) && !now.cpu_experts;
+      if (have_now && resident_layers >= 0 && now.dense_layers > resident_layers) {
+        auto every = make_open_options();
+        every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+        flyx_load_estimate all{};
+        if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+          const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+          load_streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> plan_lock(plan_mu_);
+      dyn_.pass_compute = pass_compute;
+      dyn_.streamed_bytes = load_streamed_bytes;
+    }
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
     pass_compute_from_cache_ = false;
     pass_compute_cache_dir_.clear();
@@ -3950,29 +3972,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     pass_compute_stale_streak_ = 0;
     pass_compute_stale_dir_ = 0;
     if (pass_compute_loaded_from_disk && !room_dir.empty() && !pass_compute_key.empty() && !pass_compute.empty() &&
-        api_->estimate_load) {
-      uint64_t free = 0, total = 0;
-      query_vram(&free, &total);
-      flyx_load_estimate now{};
-      if (query_estimate(free, total, &now) && !now.cpu_experts) {
-        pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
-        pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
-        if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
-          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
-          flyx_load_estimate all{};
-          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
-            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
-            pass_compute_streamed_bytes_ =
-                double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
-          }
-        }
-        pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
-        pass_compute_cache_dir_ = room_dir;
-        pass_compute_cache_key_ = pass_compute_key;
-        pass_compute_cached_ = pass_compute;
-        pass_compute_from_cache_ = true;
-      }
+        have_now) {
+      pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg);
+      pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
+      pass_compute_streamed_bytes_ = load_streamed_bytes;
+      pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
+      pass_compute_cache_dir_ = room_dir;
+      pass_compute_cache_key_ = pass_compute_key;
+      pass_compute_cached_ = pass_compute;
+      pass_compute_from_cache_ = true;
     }
   }
   if (opt_.verbose)
@@ -4424,62 +4432,70 @@ void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
     std::lock_guard<std::mutex> plan_lock(plan_mu_);
     active_experts = dyn_.experts;
   }
-  std::lock_guard<std::mutex> lock(pass_compute_mu_);
-  if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
-      pass_compute_cached_.empty())
-    return;
-  // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
-  if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
-  // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
-  // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
-  // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
-  const int min_probed = pass_compute_cached_.points.front().rows;
-  const int max_probed = pass_compute_cached_.points.back().rows;
-  if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
-  const int width = prefill_chunk_;
-  const int full_passes = prompt_tokens / width;
-  const int rem = prompt_tokens % width;
-  double expected_ms = 0;
-  bool any_clamped_zero = false;
-  auto pass_ms = [&](int rows) {
-    const double compute_ms = pass_compute_cached_.at(rows);
-    if (compute_ms <= 0) any_clamped_zero = true;
-    const double link_bytes =
-        plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
-    return compute_ms + link_bytes / pass_compute_rate_;
-  };
-  if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
-  if (rem > 0) expected_ms += pass_ms(rem);
-  if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
-  const double diff = prefill_ms - expected_ms;
-  const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
-  if (std::abs(diff) <= thresh) {
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
-    return;
+  bool invalidated = false;
+  {
+    std::lock_guard<std::mutex> lock(pass_compute_mu_);
+    if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
+        pass_compute_cached_.empty())
+      return;
+    // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
+    if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
+    // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
+    // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
+    // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
+    const int min_probed = pass_compute_cached_.points.front().rows;
+    const int max_probed = pass_compute_cached_.points.back().rows;
+    if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
+    const int width = prefill_chunk_;
+    const int full_passes = prompt_tokens / width;
+    const int rem = prompt_tokens % width;
+    double expected_ms = 0;
+    bool any_clamped_zero = false;
+    auto pass_ms = [&](int rows) {
+      const double compute_ms = pass_compute_cached_.at(rows);
+      if (compute_ms <= 0) any_clamped_zero = true;
+      const double link_bytes =
+          plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
+      return compute_ms + link_bytes / pass_compute_rate_;
+    };
+    if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
+    if (rem > 0) expected_ms += pass_ms(rem);
+    if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
+    const double diff = prefill_ms - expected_ms;
+    const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
+    if (std::abs(diff) <= thresh) {
+      pass_compute_stale_streak_ = 0;
+      pass_compute_stale_dir_ = 0;
+      return;
+    }
+    // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
+    // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
+    if (diff < 0 && any_clamped_zero) {
+      pass_compute_stale_streak_ = 0;
+      pass_compute_stale_dir_ = 0;
+      return;
+    }
+    const int dir = diff > 0 ? 1 : -1;
+    if (dir == pass_compute_stale_dir_) {
+      ++pass_compute_stale_streak_;
+    } else {
+      pass_compute_stale_dir_ = dir;
+      pass_compute_stale_streak_ = 1;
+    }
+    if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
+      std::error_code ec;
+      std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
+      log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
+                pass_compute_stale_streak_, expected_ms, prefill_ms);
+      pass_compute_from_cache_ = false;
+      pass_compute_stale_streak_ = 0;
+      pass_compute_stale_dir_ = 0;
+      invalidated = true;
+    }
   }
-  // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
-  // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
-  if (diff < 0 && any_clamped_zero) {
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
-    return;
-  }
-  const int dir = diff > 0 ? 1 : -1;
-  if (dir == pass_compute_stale_dir_) {
-    ++pass_compute_stale_streak_;
-  } else {
-    pass_compute_stale_dir_ = dir;
-    pass_compute_stale_streak_ = 1;
-  }
-  if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
-    std::error_code ec;
-    std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
-    log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
-              pass_compute_stale_streak_, expected_ms, prefill_ms);
-    pass_compute_from_cache_ = false;
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
+  if (invalidated) {
+    std::lock_guard<std::mutex> plan_lock(plan_mu_);
+    dyn_.pass_compute.points.clear();
   }
 }
 

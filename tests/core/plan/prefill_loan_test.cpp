@@ -233,15 +233,71 @@ void test_k_joint_tie_boundary() {
   CHECK(c_above.go, "net gain above kJointTie (0.5%) must be accepted");
 }
 
-void test_compute_hook() {
-  // Verify the optional pass_compute_ms hook C(rows) is included in both base and loan cost.
-  LoanRequest req = flash_next_request(4096);
-  // Suppose huge quadratic compute cost at wide rows makes wide passes slower than narrow ones.
-  req.pass_compute_ms = [](int rows) -> double {
-    return rows > 512 ? 1e6 : 0.0;
-  };
-  const LoanChoice c = plan_prefill_loan(req);
-  CHECK(!c.go || c.rows <= 512, "pass_compute_ms penalty on wide passes must steer planner away from >512");
+void test_pass_compute_curve() {
+  // Verify #129 PassCompute C(rows) is priced on both base and loan candidates, including interpolation and
+  // extrapolation past the widest probed point.
+
+  // 1) Superlinear compute curve (e.g. quadratic attention past 512 rows): PassCompute::at extrapolates the steep
+  // slope past 512 and steers the planner away from >512.
+  {
+    LoanRequest req = flash_next_request(4096);
+    PassCompute pc;
+    pc.set(256, 10.0);
+    pc.set(512, 20.0);
+    pc.set(1024, 50000.0);
+    req.pass_compute = &pc;
+    const LoanChoice c = plan_prefill_loan(req);
+    CHECK(!c.go || c.rows <= 512, "steep PassCompute C(rows) penalty must steer planner away from >512");
+  }
+
+  // 2) Sublinear compute curve (fixed per-pass compute overhead amortized by wider passes) can justify a loan even
+  // when all experts are resident (zero link bytes) and free VRAM covers the wider workspace.
+  {
+    LoanRequest req = flash_next_request(4096);
+    req.base_point.experts = 512;  // 0 cold experts -> 0 link bytes
+    req.free_vram = 2ull << 30;    // enough free VRAM for 4096 rows without lending experts
+    PassCompute pc;
+    pc.set(256, 40.0);    // 16 passes * 40 ms = 640 ms
+    pc.set(512, 55.0);
+    pc.set(1024, 85.0);
+    pc.set(2048, 145.0);
+    pc.set(4096, 265.0);  // 1 pass * 265 ms = 265 ms (saves 375 ms!)
+    req.pass_compute = &pc;
+    const LoanChoice c = plan_prefill_loan(req);
+    CHECK(c.go && c.rows == 4096, "sublinear PassCompute C(rows) should widen even with 0 link bytes");
+    CHECK(c.experts == 512 && c.lend_bytes == 0, "no experts need lending when free_vram covers workspace");
+    CHECK(std::fabs(c.base_ms - 640.0) < 1e-6, "base_ms should match summed PassCompute C(256) * 16");
+  }
+
+  // 3) Extrapolation past max probed width (probed 256..4096, prompt 32768 -> loan widens past 4096 using linear
+  // slope from [2048, 4096]).
+  {
+    LoanRequest req = flash_next_request(32768);
+    PassCompute pc;
+    pc.set(256, 50.0);
+    pc.set(1024, 125.0);
+    pc.set(2048, 225.0);
+    pc.set(4096, 425.0);  // 25 ms fixed + 0.09765625 ms/row
+    req.pass_compute = &pc;
+    const LoanChoice c = plan_prefill_loan(req);
+    CHECK(c.go && c.rows > 4096, "32K prompt with linear-slope PassCompute should widen past 4096");
+    // Exact check on base_ms: link + 128 * C(256).
+    const double link_only = prefill_link_bytes(req.shape, req.base_chunk, req.base_point, 0, 32768) /
+                             req.rates.link_bytes_per_ms;
+    CHECK(std::fabs(c.base_ms - (link_only + 128.0 * 50.0)) < 1e-3,
+          "base_ms must equal link time plus 128 * PassCompute::at(256)");
+  }
+
+  // 4) Streamed dense-layer bytes per pass are added alongside cold-expert link bytes and PassCompute.
+  {
+    LoanRequest req = flash_next_request(4096);
+    req.base_point.experts = 512;  // 0 cold experts
+    req.free_vram = 2ull << 30;
+    req.streamed_bytes = 240e6;  // 240 MB/pass -> 10 ms/pass at 24 GB/s (160 ms at 256 vs 10 ms at 4096)
+    const LoanChoice c = plan_prefill_loan(req);
+    CHECK(c.go && c.rows == 4096, "streamed dense-layer bytes per pass should drive widening");
+    CHECK(std::fabs(c.base_ms - 160.0) < 1e-6, "base_ms should equal 16 passes * streamed_bytes / link_rate");
+  }
 }
 
 void test_max_rows_cap() {
@@ -261,7 +317,7 @@ int main() {
   test_alloc_free_overhead_rejects_unprofitable_loan();
   test_host_budget_and_vmm_plateau();
   test_k_joint_tie_boundary();
-  test_compute_hook();
+  test_pass_compute_curve();
   test_max_rows_cap();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);

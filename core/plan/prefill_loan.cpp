@@ -15,12 +15,16 @@ double effective_link_rate(const LoanRates& rates) {
 }
 
 double prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, double link_rate) {
-  double ms = prefill_link_bytes(req.shape, chunk, p, req.from, req.to) / link_rate;
-  if (req.pass_compute_ms) {
-    const int c = std::max(1, chunk);
+  const int c = std::max(1, chunk);
+  double ms = prefill_link_bytes(req.shape, c, p, req.from, req.to) / link_rate;
+  if (req.streamed_bytes > 0) {
+    const int passes = (req.to - req.from + c - 1) / c;
+    ms += double(passes) * req.streamed_bytes / link_rate;
+  }
+  if (req.pass_compute && !req.pass_compute->empty()) {
     for (int at = req.from; at < req.to;) {
       const int end = std::min(req.to, at + c);
-      ms += std::max(0.0, req.pass_compute_ms(end - at));
+      ms += req.pass_compute->at(end - at);
       at = end;
     }
   }
