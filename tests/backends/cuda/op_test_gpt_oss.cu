@@ -752,10 +752,17 @@ void route_case() {
 // gpt-oss-20b's (32 experts over 2880, the router's logit bias, the 4 best of a softmax) and gpt-oss-120b's (128
 // experts) with float32 and bf16 weights; Inkling-2's (128 experts over 2304, the 8 best by sigmoid gating with a
 // selection bias); other counts of experts and choices; a round's rows refused.
-void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
+// nan 1: rows 3 and R - 2 all NaN (each logit of theirs NaN); 2: one value of expert E / 2's weights NaN too (its logit
+// NaN in every row).  Their experts and weights are moe_route's as well: a NaN score ranks last, ties to the lower
+// expert (a NaN row's experts 0 .. top_k - 1), the weights the same bits.
+void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16, int nan = 0) {
   seed("gpt_oss_route_pass", E, K, R, top_k, int(sigmoid), int(b16));
-  const Vec x = randv(size_t(R) * K, 1.0), w = randv(size_t(E) * K, 0.05), lb = randv(size_t(E), 0.5),
-            sb = randv(size_t(E), 0.1);
+  Vec x = randv(size_t(R) * K, 1.0), w = randv(size_t(E) * K, 0.05);
+  const Vec lb = randv(size_t(E), 0.5), sb = randv(size_t(E), 0.1);
+  const int nan_rows[] = {3, R - 2};
+  if (nan)
+    for (int r : nan_rows) std::fill_n(x.begin() + ptrdiff_t(r) * K, K, std::nan(""));
+  if (nan == 2) w[size_t(E / 2) * K + 5] = std::nan("");
   float* dx = up(x);
   float* dlb = up(lb);
   float* dsb = sigmoid ? up(sb) : nullptr;
@@ -773,15 +780,29 @@ void route_pass_case(int E, int K, int R, int top_k, bool sigmoid, bool b16) {
   const bool ran =
       moe_route_pass(dx, K, rw, R, E, K, top_k, dsb, sigmoid, true, 1e-20f, 2.5f, i2, w2, scratch, TL, dlb);
   const std::string tag = std::to_string(E) + "x" + std::to_string(K) + " rows " + std::to_string(R) + " top " +
-                          std::to_string(top_k) + (sigmoid ? " sigmoid" : " softmax") + (b16 ? " bf16" : " f32");
+                          std::to_string(top_k) + (sigmoid ? " sigmoid" : " softmax") + (b16 ? " bf16" : " f32") +
+                          (nan == 1 ? ", NaN rows" : nan == 2 ? ", NaN rows and an expert's NaN logits" : "");
   if (R <= FLYX_MAX_ROWS) {
     std::printf("  %-4s %-48s\n", ran ? "FAIL" : "ok", ("moe_route_pass refuses a round's rows " + tag).c_str());
     g_fail += ran;
   } else {
-    const bool same = ran && down_i(i2, size_t(R) * top_k) == down_i(i1, size_t(R) * top_k);
+    const std::vector<int> ids = down_i(i2, size_t(R) * top_k);
+    bool same = ran && ids == down_i(i1, size_t(R) * top_k);
+    if (nan)
+      for (int r : nan_rows)
+        for (int k = 0; k < top_k; ++k) same = same && ids[size_t(r) * top_k + size_t(k)] == k;
     std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", ("moe_route_pass: linear_f32_pass's experts " + tag).c_str());
     g_fail += !same;
-    expect("moe_route_pass: the weights " + tag, down(w2, size_t(R) * top_k), down(w1, size_t(R) * top_k), 0.0);
+    const Vec got_w = down(w2, size_t(R) * top_k), want_w = down(w1, size_t(R) * top_k);
+    if (nan) {  // NaN weights: expect's error measure takes finite values alone
+      bool bits = true;
+      for (size_t i = 0; i < got_w.size(); ++i)
+        bits = bits && (got_w[i] == want_w[i] || (std::isnan(got_w[i]) && std::isnan(want_w[i])));
+      std::printf("  %-4s %-48s\n", bits ? "ok" : "FAIL", ("moe_route_pass: the weights " + tag).c_str());
+      g_fail += !bits;
+    } else {
+      expect("moe_route_pass: the weights " + tag, got_w, want_w, 0.0);
+    }
   }
   for (void* p : {static_cast<void*>(dx), static_cast<void*>(dlb), dw, static_cast<void*>(logits),
                   static_cast<void*>(scratch), static_cast<void*>(i1), static_cast<void*>(i2), static_cast<void*>(w1),
@@ -1640,6 +1661,14 @@ void test_gpt_oss() {
   route_pass_case(100, 520, 1023, 6, true, false);
   route_pass_case(128, 64, 1024, 32, false, false);
   route_pass_case(128, 2880, 16, 4, false, true);
+  // NaN scores (k_moe_route's choice): a warp's experts (gpt-oss-20b's router; 9 experts, 8 choices) and four a lane
+  // (gpt-oss-120b's and Inkling-2's; 64 experts, more choices than a lane's two)
+  route_pass_case(32, 2880, 300, 4, false, false, 1);
+  route_pass_case(9, 64, 40, 8, true, false, 2);
+  route_pass_case(9, 64, 40, 8, false, false, 1);
+  route_pass_case(128, 2880, 300, 4, false, false, 2);
+  route_pass_case(128, 2304, 1100, 8, true, true, 2);
+  route_pass_case(64, 200, 300, 3, false, false, 1);
   {  // more experts or more choices than it takes: the router's GEMM and moe_route instead
     float* dx = dev<float>(size_t(64) * 64);
     float* dw = dev<float>(size_t(129) * 64);

@@ -294,7 +294,7 @@ __device__ __forceinline__ void route_warp(float logit, int E, const float* logi
     const float v = on ? expf(lg - mx) : 0.f;
     prob = v * (1.f / warp_sum(v));
   }
-  if (on) sel = prob + (bias ? bias[lane] : 0.f);
+  if (on) sel = fmaxf(prob + (bias ? bias[lane] : 0.f), -INFINITY);  // k_moe_route's: a NaN score the lower endpoint
   int before = 0;
   for (int j = 0; j < E; ++j) {
     const float sj = __shfl_sync(0xffffffffu, sel, j);
@@ -450,7 +450,8 @@ __device__ __forceinline__ void route_warp4(const float (&logit)[4], int E, cons
     for (int j = 0; j < 4; ++j) prob[j] = v[j] * inv_z;
   }
 #pragma unroll
-  for (int j = 0; j < 4; ++j) sel[j] = lane + 32 * j < E ? prob[j] + (bias ? bias[lane + 32 * j] : 0.f) : 0.f;
+  for (int j = 0; j < 4; ++j)  // k_moe_route's scores: a NaN one the lower endpoint
+    sel[j] = lane + 32 * j < E ? fmaxf(prob[j] + (bias ? bias[lane + 32 * j] : 0.f), -INFINITY) : 0.f;
   float sum_w = 0.f, my_w = 0.f;
   int my_i = 0;
   unsigned taken = 0u;  // bit j: expert lane + 32 j chosen
