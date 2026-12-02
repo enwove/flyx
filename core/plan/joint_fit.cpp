@@ -88,25 +88,50 @@ std::optional<double> prior_cold_reclaim_fraction(const flyx_model_desc& desc,
   if (cand_experts <= resident_experts || resident_experts < 0) return 0.0;
   std::vector<int> visits(size_t(desc.n_blocks), 0);
   for (const flyx_node& n : round_program) {
-    if (n.block >= 0 && n.block < desc.n_blocks && desc.blocks[n.block].kind == FLYX_BLOCK_MOE)
+    if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < desc.n_blocks &&
+        desc.blocks[n.block].kind == FLYX_BLOCK_MOE)
       ++visits[size_t(n.block)];
   }
-  struct Slot {
-    double density;  // routed demand per expert byte (global placement priority)
-    double traffic;  // routed bytes per decode token
+  struct Bank {
+    int primary_w = -1;
+    int down_w = -1;
+    int n_experts = 0;
+    double stride = 1.0;
+    std::vector<double> routes;
   };
-  std::vector<Slot> slots;
+  std::vector<Bank> banks;
+  auto find_or_add_bank = [&](int primary_w, int down_w, int fallback_key) -> Bank& {
+    const int k0 = (primary_w >= 0 || down_w >= 0) ? primary_w : fallback_key;
+    const int k1 = (primary_w >= 0 || down_w >= 0) ? down_w : -1;
+    for (Bank& bank : banks)
+      if (bank.primary_w == k0 && bank.down_w == k1) return bank;
+    banks.push_back(Bank{k0, k1, 0, 1.0, {}});
+    return banks.back();
+  };
+  auto weight_bytes = [&](int w) -> double {
+    if (w < 0 || w >= desc.n_weights || !desc.weights) return 0.0;
+    double b = 0.0;
+    if (desc.weights[w].t) b += double(desc.weights[w].t->nbytes);
+    if (desc.weights[w].scale) b += double(desc.weights[w].scale->nbytes);
+    return b;
+  };
   bool has_any_prior = false;
-  size_t res_slots = 0, cand_slots = 0;
   for (int b = 0; b < desc.n_blocks; ++b) {
     if (visits[size_t(b)] <= 0) continue;
     const flyx_moe_block& f = desc.blocks[b].moe;
     if (f.n_experts <= 0) continue;
-    double bytes = 0.0;
-    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1}) {
-      if (w >= 0 && w < desc.n_weights && desc.weights && desc.weights[w].t) bytes += double(desc.weights[w].t->nbytes);
+    const int primary_w = f.separate_gate_up ? f.gate : f.gate_up;
+    const int up_w = f.separate_gate_up ? f.up : -1;
+    Bank& bank = find_or_add_bank(primary_w, f.down, -1 - b);
+    if (bank.n_experts == 0) {
+      bank.n_experts = f.n_experts;
+      bank.routes.assign(size_t(f.n_experts), 0.0);
+      const double total_bytes = weight_bytes(primary_w) + weight_bytes(up_w) + weight_bytes(f.down);
+      bank.stride = total_bytes > 0.0 ? total_bytes / double(f.n_experts) : 1.0;
+    } else if (f.n_experts > bank.n_experts) {
+      bank.n_experts = f.n_experts;
+      bank.routes.resize(size_t(f.n_experts), 0.0);
     }
-    const double expert_bytes = bytes > 0.0 ? bytes / double(f.n_experts) : 1.0;
     double prior_sum = 0.0;
     if (f.expert_prior) {
       for (int e = 0; e < f.n_experts; ++e) prior_sum += double(f.expert_prior[e]);
@@ -114,25 +139,47 @@ std::optional<double> prior_cold_reclaim_fraction(const flyx_model_desc& desc,
     const bool block_has_prior = prior_sum > 0.0;
     has_any_prior = has_any_prior || block_has_prior;
     const double routes = double(visits[size_t(b)]) * double(std::max(1, f.top_k));
-    res_slots += size_t(std::min(resident_experts, f.n_experts));
-    cand_slots += size_t(std::min(cand_experts, f.n_experts));
     for (int e = 0; e < f.n_experts; ++e) {
       const double p = block_has_prior ? double(f.expert_prior[e]) / prior_sum : 1.0 / double(f.n_experts);
-      const double density = routes * p;
-      slots.push_back({density, density * expert_bytes});
+      bank.routes[size_t(e)] += routes * p;
     }
   }
-  if (!has_any_prior || slots.empty()) return std::nullopt;
-  if (cand_slots <= res_slots) return 0.0;
-  if (cand_slots >= slots.size()) return 1.0;
-  std::stable_sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.density > b.density; });
-  double reclaimed = 0.0, cold = 0.0;
-  for (size_t i = res_slots; i < slots.size(); ++i) {
-    cold += slots[i].traffic;
-    if (i < cand_slots) reclaimed += slots[i].traffic;
+  if (!has_any_prior || banks.empty()) return std::nullopt;
+  struct Slot {
+    double density;  // routed demand per expert byte (global placement priority, matching rank_experts)
+    double bytes;    // physical per-expert byte stride
+    double traffic;  // expected routed bytes per decode token
+  };
+  std::vector<Slot> slots;
+  double res_budget = 0.0, cand_budget = 0.0;
+  for (const Bank& bank : banks) {
+    res_budget += double(std::min(resident_experts, bank.n_experts)) * bank.stride;
+    cand_budget += double(std::min(cand_experts, bank.n_experts)) * bank.stride;
+    for (int e = 0; e < bank.n_experts; ++e) {
+      const double r = bank.routes[size_t(e)];
+      slots.push_back({r / bank.stride, bank.stride, r * bank.stride});
+    }
   }
-  if (cold <= 0.0) return std::nullopt;
-  return std::clamp(reclaimed / cold, 0.0, 1.0);
+  if (cand_budget <= res_budget) return 0.0;
+  std::stable_sort(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) { return a.density > b.density; });
+  double rem_res = res_budget, rem_cand = cand_budget;
+  double cold_before = 0.0, cold_after = 0.0;
+  for (const Slot& s : slots) {
+    const double tol = 1e-9 * s.bytes;
+    bool in_res = false, in_cand = false;
+    if (s.bytes <= rem_res + tol) {
+      rem_res = std::max(0.0, rem_res - s.bytes);
+      in_res = true;
+    }
+    if (s.bytes <= rem_cand + tol) {
+      rem_cand = std::max(0.0, rem_cand - s.bytes);
+      in_cand = true;
+    }
+    if (!in_res) cold_before += s.traffic;
+    if (!in_cand) cold_after += s.traffic;
+  }
+  if (cold_before <= 0.0) return std::nullopt;
+  return std::clamp((cold_before - cold_after) / cold_before, 0.0, 1.0);
 }
 
 }  // namespace flyx::plan
