@@ -1081,7 +1081,10 @@ constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
 // prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
 // 5070 Ti, PCIe 4.0 x16 and 5.0 x8; report: layer-major/report.md): a sub-pass costs ~50 ms of launches beside a pass
 // and a cold read 170-340 ms, so 2 to 4 a pass were within a few percent of each other on both links, 3 the best on
-// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.
+// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.  One GPU measured,
+// so auto stays opt-in (prefill_layer_major=0 by default) and a fixed prefill_layer_major=N names the sub-pass rows on
+// another; a GPU that measures otherwise needs a rule from the sub-pass's launch cost and the link's cold reads, not a
+// second constant.
 constexpr int kLayerMajorAutoSubs = 3;
 
 
