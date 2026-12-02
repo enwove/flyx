@@ -168,8 +168,8 @@ with `CARD=<V>` (and again with `CARD=<V>h` for its headless rows; `REPS=1` is e
 configuration as `fit` loads that card (`--ctx max`, the card's memory less flyx's default reserve and `VRAM_OTHERS`
 or nothing, half of `RANK_RAM` for K/V), and copy its `speed/` into the timing machine's `$OUT` as `speed.<V>G/` or
 `speed.<V>hG/` (its tier directories directly in it: `cp -r card-out/speed OUT/speed.16G`), with its
-`mismatches.txt` and `speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with `*`, and
-names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
+`mismatches.txt` and `speed-header.txt` beside them; the table gives that card's tok/s, marks the timing GPU's with
+`*`, and names the GPU each size was timed on (a size no consumer card has, such as 20 GB, is a workstation card's: say so). A
 smaller card has less memory bandwidth: the order of the drafters mostly holds, the tok/s do not. What a desktop holds
 is a fixed number, `VRAM_OTHERS`; the headless rows are the other end. A card's two tiers are often a tier apart, and
 the long-context tier of one card the quality tier of the next smaller: the files to publish are the distinct tiers of
