@@ -1181,9 +1181,9 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               " rows, opens " + std::to_string(std::get<3>(m2_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m2_warm)) + "): " + std::get<6>(m2_warm));
 
-    // Mode 1 (mild W4A16-like compute: ~24/44/89 ms after ~1.1 ms link subtraction, linear from 512 to 1024):
-    // distinct cache key, leaves 19 experts @ 512 rows on both loads.
-    const std::vector<std::pair<int, int>> linear = {{256, 25}, {512, 45}, {1024, 90}};
+    // Mode 1 (W4A16-like compute where 512 rows stays well cheaper than both 256 and 1,024 even under busy-host
+    // sleep_for oversleep jitter): distinct cache key, leaves 19 experts @ 512 rows on both loads.
+    const std::vector<std::pair<int, int>> linear = {{256, 28}, {512, 45}, {1024, 110}};
     const auto m1_cold = run_mode("moe_nvfp4=1", linear);
     check(std::get<0>(m1_cold) && std::get<1>(m1_cold) == 19 && std::get<2>(m1_cold) == 512 &&
               std::get<3>(m1_cold) == 2 && std::get<4>(m1_cold) >= 9,
@@ -3699,7 +3699,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
       g_free_vram = reserve16 + g_target_bytes + 6 * g_expert_bytes + g_mtp_bytes + g_seq_fixed_bytes +
                     256 * g_ws_per_row + (256ull << 20);
       g_link_rate_bytes_per_ms = 16e6;
-      g_pass_ms = {{256, 25}, {512, 45}, {1024, 90}};
+      g_pass_ms = {{256, 28}, {512, 45}, {1024, 110}};
       g_pass_ms_mock = true;
       g_prefill_module_bytes = 64ull << 20;
       EngineOptions eo;
