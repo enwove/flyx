@@ -1935,6 +1935,223 @@ void flyx_seq::reload_page_ring(int pos) {
   }
 }
 
+void flyx_seq::qsa_copy(const QsaCache& c, const KvRef& r, int lo, int hi, bool to_host, cudaStream_t on) {
+  const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+  auto move = [&](void* dev, void* host, size_t dev_at, size_t host_at, size_t bytes) {
+    uint8_t* d = static_cast<uint8_t*>(dev) + dev_at;
+    uint8_t* h = static_cast<uint8_t*>(host) + host_at;
+    CK(cudaMemcpyAsync(to_host ? h : d, to_host ? d : h, bytes, kind, on));
+  };
+  for (int p = lo; p < hi;) {
+    const int cell = r.slot_of(p), chunk = std::min(hi, p < c.sink ? c.sink : p + (r.ring - cell)) - p;
+    const size_t at = size_t(cell) * c.row, from = size_t(p) * c.row, bytes = size_t(chunk) * c.row;
+    move(r.k, c.host_k, at, from, bytes);
+    move(r.v, c.host_v, at, from, bytes);
+    if (c.host_ks) {
+      const size_t row = size_t(c.nkv) * sizeof(float);
+      move(r.ks, c.host_ks, size_t(cell) * row, size_t(p) * row, size_t(chunk) * row);
+      move(r.vs, c.host_vs, size_t(cell) * row, size_t(p) * row, size_t(chunk) * row);
+    }
+    p += chunk;
+  }
+}
+
+void flyx_seq::qsa_copy_packed(const QsaCache& c, const KvRef& r, int lo, int hi, cudaStream_t on) {
+  lo = std::max(lo, c.sink);
+  if (hi <= lo) return;
+  const int count = hi - lo;
+  const bool native_k = c.host_store == kQsaStoreK8V4 && r.ks != nullptr;
+  if (!native_k) {
+    CK(cudaMemcpyAsync(static_cast<uint8_t*>(c.host_k) + size_t(lo) * size_t(c.host_k_row), qsa_enc_k,
+                       size_t(count) * size_t(c.host_k_row), cudaMemcpyDeviceToHost, on));
+  }
+  CK(cudaMemcpyAsync(static_cast<uint8_t*>(c.host_v) + size_t(lo) * size_t(c.host_v_row), qsa_enc_v,
+                     size_t(count) * size_t(c.host_v_row), cudaMemcpyDeviceToHost, on));
+  if (!native_k && !c.host_ks) return;
+  for (int p = lo; p < hi;) {
+    const int cell = r.slot_of(p), chunk = std::min(hi, p + (r.ring - cell)) - p;
+    if (native_k) {
+      CK(cudaMemcpyAsync(static_cast<uint8_t*>(c.host_k) + size_t(p) * size_t(c.host_k_row),
+                         static_cast<const uint8_t*>(r.k) + size_t(cell) * size_t(c.row),
+                         size_t(chunk) * size_t(c.host_k_row), cudaMemcpyDeviceToHost, on));
+    }
+    if (c.host_ks) {
+      const size_t srow = size_t(c.nkv) * sizeof(float);
+      CK(cudaMemcpyAsync(c.host_ks + size_t(p) * c.nkv, r.ks + size_t(cell) * c.nkv, size_t(chunk) * srow,
+                         cudaMemcpyDeviceToHost, on));
+      CK(cudaMemcpyAsync(c.host_vs + size_t(p) * c.nkv, r.vs + size_t(cell) * c.nkv, size_t(chunk) * srow,
+                         cudaMemcpyDeviceToHost, on));
+    }
+    p += chunk;
+  }
+}
+
+void flyx_seq::qsa_join() noexcept {
+  if (!qsa_copying) return;
+  // No CK: a failed pass's cleanup calls this too; an error here is the device's, which the next call reports.
+  if (cudaEventRecord(qsa_side.join, qsa_side.st) == cudaSuccess) cudaStreamWaitEvent(st, qsa_side.join, 0);
+  qsa_copying = false;
+}
+
+void flyx_seq::qsa_stage_copy(int kv_idx, int slot) {
+  const KvBuf& b = kv[size_t(kv_idx)];
+  const QsaCache& c = b.qsa;
+  const int n = position - c.sink;
+  if (n <= 0) return;
+  const KvRef& dst = m->qsa_stage_kv[slot];
+  if (c.packed_host()) {
+    const bool native_k = c.host_store == kQsaStoreK8V4 && dst.ks != nullptr;
+    size_t copied = 0;
+    if (c.host_ks && dst.ks) {
+      const size_t sc_from = size_t(c.sink) * c.nkv, sc_bytes = size_t(n) * c.nkv * sizeof(float);
+      CK(cudaMemcpyAsync(dst.ks, c.host_ks + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
+      CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
+      copied += 2 * sc_bytes;
+    }
+    if (native_k) {
+      const size_t k_from = size_t(c.sink) * size_t(c.host_k_row), k_bytes = size_t(n) * size_t(c.host_k_row);
+      CK(cudaMemcpyAsync(dst.k, static_cast<const uint8_t*>(c.host_k) + k_from, k_bytes, cudaMemcpyHostToDevice,
+                         qsa_stage_side.st));
+      copied += k_bytes;
+    }
+    const int step = std::max(1, m->qsa_stage_chunk);
+    for (int off = 0; off < n; off += step) {
+      const int cnt = std::min(step, n - off);
+      if (!native_k) {
+        const size_t kb = size_t(cnt) * size_t(c.host_k_row);
+        CK(cudaMemcpyAsync(m->qsa_stage_enc_k[slot],
+                           static_cast<const uint8_t*>(c.host_k) + size_t(c.sink + off) * size_t(c.host_k_row), kb,
+                           cudaMemcpyHostToDevice, qsa_stage_side.st));
+        copied += kb;
+      }
+      const size_t vb = size_t(cnt) * size_t(c.host_v_row);
+      CK(cudaMemcpyAsync(m->qsa_stage_enc_v[slot],
+                         static_cast<const uint8_t*>(c.host_v) + size_t(c.sink + off) * size_t(c.host_v_row), vb,
+                         cudaMemcpyHostToDevice, qsa_stage_side.st));
+      copied += vb;
+      qsa_stage_decode(c, dst, m->qsa_stage_enc_k[slot], m->qsa_stage_enc_v[slot], off, cnt, native_k,
+                       qsa_stage_side.st);
+    }
+    ++qsa_staged_passes;
+    qsa_staged_bytes += copied;
+    return;
+  }
+  const size_t from = size_t(c.sink) * c.row, bytes = size_t(n) * c.row;
+  CK(cudaMemcpyAsync(dst.k, static_cast<const uint8_t*>(c.host_k) + from, bytes, cudaMemcpyHostToDevice,
+                     qsa_stage_side.st));
+  CK(cudaMemcpyAsync(dst.v, static_cast<const uint8_t*>(c.host_v) + from, bytes, cudaMemcpyHostToDevice,
+                     qsa_stage_side.st));
+  size_t copied = 2 * bytes;
+  if (c.host_ks && dst.ks) {
+    const size_t sc_from = size_t(c.sink) * c.nkv, sc_bytes = size_t(n) * c.nkv * sizeof(float);
+    CK(cudaMemcpyAsync(dst.ks, c.host_ks + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
+    CK(cudaMemcpyAsync(dst.vs, c.host_vs + sc_from, sc_bytes, cudaMemcpyHostToDevice, qsa_stage_side.st));
+    copied += 2 * sc_bytes;
+  }
+  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, qsa_stage_side.st);
+  ++qsa_staged_passes;
+  qsa_staged_bytes += copied;
+}
+
+void flyx_seq::qsa_stage_begin(std::vector<int> order, cudaStream_t on) {
+  qsa_stage_on = false;
+  qsa_stage_order.clear();
+  qsa_stage_next = qsa_stage_issued = 0;
+  if (order.empty() || !qsa_stage_side.st || !m->qsa_stage_ready() || m->qsa_stage_slots <= 0) return;
+  // Decode rounds write into the device ring without copying to host memory; flush any round rows before DMA reads
+  // [sink, position) from host memory.
+  if (qsa_round_dirty) {
+    for (int idx : qsa_layers) {
+      const KvBuf& b = kv[size_t(idx)];
+      qsa_flush(b.qsa, b.ref(), P, 0, 0, on);
+    }
+    qsa_round_dirty = false;
+  }
+  qsa_stage_order = std::move(order);
+  qsa_stage_on = true;
+  CK(cudaEventRecord(qsa_stage_side.fork, on));
+  CK(cudaStreamWaitEvent(qsa_stage_side.st, qsa_stage_side.fork, 0));
+  const size_t prefetch = std::min(qsa_stage_order.size(), size_t(m->qsa_stage_slots));
+  for (size_t i = 0; i < prefetch; ++i) {
+    const int slot = int(i % size_t(m->qsa_stage_slots));
+    qsa_stage_copy(qsa_stage_order[i], slot);
+    CK(cudaEventRecord(qsa_stage_ready[slot], qsa_stage_side.st));
+  }
+  qsa_stage_issued = prefetch;
+}
+
+void flyx_seq::qsa_stage_wait(cudaStream_t on) {
+  const int slot = qsa_stage_slot();
+  CK(cudaStreamWaitEvent(on, qsa_stage_ready[slot], 0));
+}
+
+void flyx_seq::qsa_stage_after(cudaStream_t on) {
+  const int slot = qsa_stage_slot();
+  CK(cudaEventRecord(qsa_stage_free[slot], on));
+  if (qsa_stage_issued < qsa_stage_order.size()) {
+    CK(cudaStreamWaitEvent(qsa_stage_side.st, qsa_stage_free[slot], 0));
+    qsa_stage_copy(qsa_stage_order[qsa_stage_issued++], slot);
+    CK(cudaEventRecord(qsa_stage_ready[slot], qsa_stage_side.st));
+  }
+  ++qsa_stage_next;
+}
+
+void flyx_seq::qsa_stage_end(cudaStream_t on) noexcept {
+  if (!qsa_stage_on) return;
+  qsa_stage_on = false;
+  if (qsa_stage_side.st && cudaEventRecord(qsa_stage_side.join, qsa_stage_side.st) == cudaSuccess)
+    cudaStreamWaitEvent(on, qsa_stage_side.join, 0);
+}
+
+void flyx_seq::qsa_resync(int committed, int pos, int reload) {
+  qsa_join();
+  qsa_round_dirty = false;
+  for (int idx : qsa_layers) {
+    const KvBuf& b = kv[size_t(idx)];
+    const QsaCache& c = b.qsa;
+    const KvRef r = b.ref();
+    qsa_sync(c, r, committed, pos, st);
+    if (!c.packed_host()) {
+      qsa_copy(c, r, std::min(reload, c.sink), std::min(c.sink, pos), false, st);
+      const int reload_w = std::max(c.ring_window(1), c.exact_window);
+      qsa_copy(c, r, std::max(c.sink, pos - reload_w), pos, false, st);  // the window the next pass reads
+    }
+  }
+}
+
+void flyx_seq::qsa_collect() {
+  if (qsa_layers.empty() || dry || capture_only) return;
+  qsa_seen.resize(qsa_layers.size());
+  std::vector<QsaCtl> now(qsa_layers.size());
+  for (size_t i = 0; i < qsa_layers.size(); ++i)
+    CK(cudaMemcpyAsync(&now[i], kv[size_t(qsa_layers[i])].qsa.ctl, sizeof(QsaCtl), cudaMemcpyDeviceToHost, st));
+  CK(cudaStreamSynchronize(st));
+  flyx_bmodel::QsaReuse add, prompt;
+  for (size_t i = 0; i < qsa_layers.size(); ++i) {
+    const QsaCtl &a = now[i], &b = qsa_seen[i];
+    for (int k = 0; k < kQsaReuseBuckets; ++k) {
+      add.hist[k] += a.reuse[k] - b.reuse[k];
+      prompt.hist[k] += a.prompt_reuse[k] - b.prompt_reuse[k];
+    }
+    add.cold += a.reuse_cold - b.reuse_cold, add.n += a.reuse_n - b.reuse_n;
+    add.tiles += a.round_tiles - b.round_tiles, add.rows += a.round_tiles - b.round_tiles;
+    prompt.cold += a.prompt_cold - b.prompt_cold, prompt.n += a.prompt_n - b.prompt_n;
+    prompt.tiles += a.prompt_tiles - b.prompt_tiles, prompt.rows += a.prompt_rows - b.prompt_rows;
+    qsa_seen[i] = a;
+  }
+  std::lock_guard<std::mutex> lock(m->qsa_mu);
+  for (auto [r, d] : {std::pair{&m->qsa_reuse, &add}, std::pair{&m->qsa_prompt_reuse, &prompt}}) {
+    for (int k = 0; k < kQsaReuseBuckets; ++k) r->hist[k] += d->hist[k];
+    r->cold += d->cold, r->n += d->n, r->tiles += d->tiles, r->rows += d->rows;
+  }
+}
+
+void flyx_seq::qsa_settle(int pos) {
+  qsa_join();
+  qsa_round_dirty = false;
+  for (int idx : qsa_layers) qsa_sync(kv[size_t(idx)].qsa, kv[size_t(idx)].ref(), pos, pos, st);
+}
+
 void flyx_seq::release_mapped() {
   if (st) cudaStreamSynchronize(st);
   if (!mapped.empty() || !staging.empty()) {

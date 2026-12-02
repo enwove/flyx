@@ -820,7 +820,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     else rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
     if (gemm_staged_bf16(g.w_in.q, g.w_in.s, g.w_in.rs, g.n_in(), H, p16, rv.ld_proj, R, L)) {
-      const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd};
+      const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
       const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
       gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st, snap_sel,
@@ -878,7 +878,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
                                " (16 to 128 with an aligned state are taken)");
     }
   } else {
-    const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd};  // the shared prefill scratch, this block's dims
+    const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};  // the shared prefill scratch, this block's dims
     // The pass's chunk boundary for checkpoint() (runner.cpp): window and state there to the snapshot slot.
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
@@ -1134,9 +1134,33 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
+  // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
+  // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
+  // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
+  // qsa_host_store, the ring and host store stay exact while qsa_prepare rounds fetched groups for [sink, q - W).
+  const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
+  const bool qsa_copies = qsa && !ps.round && s->qsa_side.st;
+  if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
   attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf, kv, st, 0, tree,
             use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d));
+  if (qsa_copies) {
+    CK(cudaEventRecord(s->qsa_side.fork, st));
+    CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));
+    if (qsa->packed_host()) {
+      const int step = std::max(1, s->qsa_enc_cap);
+      for (int off = 0; off < R; off += step) {
+        const int lo = s->position + off, hi = std::min(s->position + R, lo + step);
+        qsa_encode(*qsa, kv, s->qsa_enc_k, s->qsa_enc_v, lo, hi, s->qsa_side.st);
+        s->qsa_copy_packed(*qsa, kv, lo, hi, s->qsa_side.st);
+      }
+    } else {
+      s->qsa_copy(*qsa, kv, s->position, s->position + R, true, s->qsa_side.st);
+    }
+    s->qsa_copying = true;
+  } else if (qsa && !ps.round) {
+    qsa_flush(*qsa, kv, s->P, R, 0, st);
+  }
   if (use_stage) {
     const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
     CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
@@ -1160,7 +1184,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                    a.index_k_norm.w,
                    a.index_q_norm.eps,
                    a.index_q_norm.offset};
-    float* keys = s->index_keys.at(a.index_state);
+    const IndexCache cache = s->index_bufs.at(a.index_state).ref();
     // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
     // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
     // after them.  The kernel is the pass's, never by how many of its rows are such (numerics.md: K): a pass of more
@@ -1168,10 +1192,14 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
     // positions), whatever they see.
     const int keep = a.budget / a.group;
+    // An FP8 cache whose shape the causal kernels do not take (kv_fp8_supported: Flash-Next's 12 query heads a K/V
+    // head) runs every row of its passes through the indexed path, whatever the pass: still the pass's kernel (the
+    // wide pass's tensor cores, a round's split-K), never its rows'.
+    const bool causal = !kb.ks || kv_fp8_supported(opts(L), nh, nkv, hd);
     const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
-    const int dense = wide ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
+    const int dense = wide && causal ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {
-      index_keys(ix, rv.b.index_proj, keys, dense, s->P, st);
+      index_keys(ix, rv.b.index_proj, cache, dense, s->P, st);
       const float scale = 1.f / std::sqrt(float(hd));
       const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
       const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
@@ -1188,10 +1216,44 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         if (ix.rope.pos_3d) ix.rope.pos_3d += 3 * dense;
       }
       const size_t q_row = size_t(nh) * hd;
-      indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, keys, s->index_scores,
-                        s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
-                        nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                        rv.b.act + dense * q_row, R - dense, P, tree, st);
+      const bool prefill_tc = wide && opts(L).attention != kAttnSplit;
+      const int max_splits = prefill_tc ? 1 : kQsaDecodeSplits;
+      if (dense == 0 && qsa && !tree && s->qsa_stage_matches(a.kv)) {
+        const int score_stride = s->cap / s->m->need.index_group + 1;
+        const int slot = s->qsa_stage_slot();
+        const int step = std::max(1, s->index_tile);
+        const int stage_hi =
+            (qsa->host_store && R > qsa->exact_window) ? std::max(s->position, s->position + R - qsa->exact_window) : s->position;
+        QsaExactWindow ew{};
+        if (qsa->host_store) {
+          ew.sink = qsa->sink;
+          ew.window = qsa->exact_window;
+          ew.host_store = qsa->host_store;
+        }
+        qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
+        qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
+        for (int first = 0; first < R; first += step) {
+          const int n = std::min(step, R - first);
+          qsa_score_and_select(ix, rv.b.index_proj, cache, first, n, s->index_scores, score_stride, s->index_selected,
+                               P, nullptr, st, prefill_tc, s->index_select_scratch);
+          if (first == 0) {
+            s->qsa_stage_wait(st);
+            if (stage_hi > s->position)
+              qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
+          }
+          qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
+                                 a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
+                                 st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
+                                 s->m->qsa_stage_kv[slot], ew);
+        }
+        s->qsa_stage_after(st);
+      } else {
+        indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores,
+                          s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
+                          nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
+                          rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
+                          prefill_tc, s->index_select_scratch, qsa);
+      }
     }
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
@@ -3212,8 +3274,26 @@ void compact_path(const Pass& ps) {
       const auto& sc = s->sconv.at(p->state);
       ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, st);
     }
-  for (size_t i = 0; i < s->index_keys.size(); ++i)
-    compact_index(s->index_keys[i], m->states.index_width[i], s->P, s->tree, st);
+  if (!s->index_bufs.empty()) {
+    std::vector<bool> compacted(s->index_bufs.size(), false);
+    for (const auto& blk : m->blocks)
+      if (const auto* a = std::get_if<AttnBlock>(&blk);
+          a && a->index_state >= 0 && !compacted[size_t(a->index_state)]) {
+        compacted[size_t(a->index_state)] = true;
+        SparseIndex ix{a->index_dim,
+                       a->index_heads,
+                       a->group,
+                       a->budget / a->group,
+                       a->rot,
+                       a->theta,
+                       a->mrope(nullptr),
+                       a->index_q_norm.w,
+                       a->index_k_norm.w,
+                       a->index_q_norm.eps,
+                       a->index_q_norm.offset};
+        compact_index(ix, s->index_bufs.at(a->index_state).ref(), s->P, s->tree, st);
+      }
+  }
   compact_kv(s->tree_kv, s->n_tree_kv, s->tree_kv_bytes, s->P, s->tree, st);
   if (s->gdn_layers) {
     gdn_compact(s->gdn_layers, int(s->gdn.size()), s->gdn[0].replay, s->P, s->tree, st);

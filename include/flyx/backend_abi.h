@@ -41,13 +41,15 @@ extern "C" {
  * ABI 71: flyx_memory_info::workspace_kept, flyx_backend_api::expert_cold_routes, host_copy_rate.
  * ABI 72: flyx_load_estimate::cold_path / cold_pad / link_rate / cold_dot_rate, estimate_cold_routes.
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
- * ABI 74: flyx_open_options::device_reserve, prefill_rows, and lookup_plans (0 = default, < 0 = off);
+ * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
+ *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
+ * ABI 75: flyx_open_options::device_reserve, prefill_rows, and lookup_plans (0 = default, < 0 = off);
  *         flyx_load_estimate::graph_room_bytes (estimated round-graph headroom from graph_prices(cc) and model
  *         blocks/drafters/lookup plans); flyx_memory_info::mapped_read_bytes_per_ms (measured mapped cold-expert read
  *         rate in bytes/ms, 0 = none), mapped_cold_host_share (actual cold-route share in [0, 1] from placement
  *         histograms / decode observations, < 0 = unmeasured), and mapped_resident_visit_ms (measured 1-row all-device
  *         MoE visit time in ms, 0 = unmeasured). */
-#define FLYX_BACKEND_ABI_VERSION 74u
+#define FLYX_BACKEND_ABI_VERSION 75u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1212,12 +1214,12 @@ typedef struct {
   const volatile int32_t* cpu_cap;
   const char* cpu_brand;
   int32_t cpu_quota_milli, cpu_pad;
-  /* ABI 74: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
+  /* ABI 75: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
    * --vram-reserve, and backend floor) and planned prefill pass width, so optional open-time allocations (such as
    * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  0 = unset. */
   uint64_t device_reserve;
   int32_t prefill_rows;
-  /* ABI 74: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
+  /* ABI 75: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
    * 0 = default (3 narrow lookup plans when no neural drafter is active), < 0 = lookup off (0 lookup plans),
    * > 0 = that many narrow lookup plans. */
   int32_t lookup_plans;
@@ -1264,7 +1266,14 @@ typedef struct {
    * copies, and the CPU's cold-expert dots in the options' order. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
-  /* ABI 74: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
+  /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
+   * disabled or absent) and device grouped index-key bytes per position under the active index_prec. */
+  uint64_t qsa_host_bytes_per_position;
+  uint64_t qsa_index_bytes_per_position;
+  /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
+   * 0 where no QSA layer is hosted). */
+  int32_t qsa_tile_rows, qsa_tile_pad;
+  /* ABI 75: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
    * (graph_prices(cc)) and the model's blocks and active drafters, separate from session_bytes (which sizes only the
    * session's own buffers) and min_runtime_bytes (which AUTO's switch keeps reading).  0 where graphs are off or not
    * sized. */
@@ -1304,14 +1313,14 @@ typedef struct {
    * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
    * past max(its own, this).  0: all of it. */
   uint64_t workspace_kept;
-  /* ABI 74: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
+  /* ABI 75: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
    * millisecond (0 when unmeasured or no mapped experts). */
   double mapped_read_bytes_per_ms;
-  /* ABI 74: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
+  /* ABI 75: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
    * linearly across mapped layers by program visits and bounded below by observed decode hits (< 0 when unmeasured
    * or no mapped experts; 0.0 means all scored/observed routes are resident). */
   double mapped_cold_host_share;
-  /* ABI 74: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
+  /* ABI 75: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
    * measure_reads() (0 when unmeasured). */
   double mapped_resident_visit_ms;
 } flyx_memory_info;
@@ -1370,6 +1379,11 @@ typedef struct {
    * the device's part, ABI 39).  No process memory figure counts it (Linux's resident set, Windows' working set and
    * private bytes); the rest of host is page-locked memory the process maps, which they do. */
   uint64_t host_mapped;
+  /* ABI 74: the bytes a decode round of one row is expected to read from host memory into the device's cache of
+   * the QSA layers whose K/V the layout puts in host memory (the working set of the reuse distances the backend
+   * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
+   * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
+  uint64_t qsa_round_bytes, qsa_prompt_bytes;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -1691,6 +1705,13 @@ typedef struct flyx_backend_api {
    * (a prefix of `depths`; 0 where none: the model keeps no copy, no memory for the shortest depth, the budget). */
   int32_t (*measure_attention)(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
                                flyx_attention_point* out);
+  /* ABI 74: optional, before any open.  The rate, in bytes of host K/V a millisecond, at which a prompt pass that does
+   * not stage its QSA layers' host K/V fetches a scoring tile's selected groups (flyx_load_estimate::qsa_tile_rows) from
+   * page-locked host memory, under these options' store (qsa_host_store, --kv): measured with the fetch's own access
+   * pattern on a tile's worth of groups at scattered places, once a process for each shape (some milliseconds).  0 with
+   * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
+   * (the planner then prices the fetch at the link's rate). */
+  int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

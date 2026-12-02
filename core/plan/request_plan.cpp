@@ -48,8 +48,12 @@ double cold_bytes(const JointShape& shape, int rows, int experts) {
 // below the switch alone, past it the copy stands in).
 double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
   const int end = through_copy ? std::min(at, p.strata_from) : at;
-  return end > p.device_positions ? double(end - p.device_positions) * double(shape.kv_bytes) : 0.0;
+  const uint64_t exact = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
+  return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
 }
+
+// The QSA layers' cache reads of a round at `at`: none while every position before it is on the device.
+double qsa_round_bytes(const PlanPoint& p, int at) { return at > p.device_positions ? p.qsa_round : 0.0; }
 
 }  // namespace
 
@@ -58,7 +62,8 @@ double round_cold_bytes(const JointShape& shape, int rows, int experts) { return
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
-  return cold_cost * cold_bytes(shape, rows, p.experts) + other_cost * (scan + exact_host_bytes(shape, p, at, true));
+  return cold_cost * cold_bytes(shape, rows, p.experts) +
+         other_cost * (scan + exact_host_bytes(shape, p, at, true) + qsa_round_bytes(p, at));
 }
 
 namespace {
@@ -138,7 +143,8 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
   // read the cache, never the copy.
   for (int at = from; at < to;) {
     const int end = std::min(to, at + c);
-    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
+    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false) +
+             double(std::max(0, end - std::max(at, p.device_positions))) * p.qsa_prompt;
     at = end;
   }
   return bytes;

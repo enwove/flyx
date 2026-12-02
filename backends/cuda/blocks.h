@@ -75,9 +75,12 @@ struct ShortConvSpec {
 // fold and rewinds, and a copy per checkpoint.
 // Hidden ring: vectors of `ring_width` floats for the last kHring positions;
 // a checkpoint keeps the one before its position.
+struct IndexSpec {
+  int dim = 0, group = 0;
+};
 struct StateTable {
   std::vector<KvSpec> kv;
-  std::vector<int> index_width;
+  std::vector<IndexSpec> index;
   std::vector<GdnDims> gdn;
   std::vector<ShortConvSpec> sconv;
   int ring_width = 0;  // 0: none
@@ -563,12 +566,20 @@ struct KvBuf {
   float *ks_page = nullptr, *vs_page = nullptr;
   int page_ring_base = 0, page_ring = 0, page_safe = 0;
   PageGatherCtx* page_ctx = nullptr;
+  // A QSA layer's K/V in host memory (QsaCache; qsa.host_k null: on the device whole): every position there, and k, v
+  // (ks, vs) the device cells its passes write and its attention reads: positions [0, qsa.sink) in place, then the
+  // cache's slots, then the ring (ref(): KvRef::ring).  `ring` stays 0: a snapshot holds its positions in order.
+  QsaCache qsa;
+  bool qsa_host() const { return qsa.host_k != nullptr; }
+  int qsa_cells() const { return qsa.sink + qsa.slots * qsa.group + qsa.tail; }
+  int qsa_ckp_rows() const { return qsa_host() && qsa.packed_host() ? qsa.exact_window : 0; }
   KvRef ref() const {  // where a pass writes
     KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
             vk ? device_positions : INT32_MAX, pageable ? page_ring : ring, pageable ? device_positions : sink};
     if (ks_host) r.ks_far = ks_host, r.vs_far = vs_host, r.scale_split = device_positions;
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
+    if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
     r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host);
     return r;
   }
@@ -624,6 +635,21 @@ struct ShortConvBuf {
   float *win = nullptr, *replay = nullptr;  // FLYX_ROUND_SLOTS and kGdnReplaySlots slots each
   size_t w_stride = 0, r_stride = 0;        // floats per slot
   float* ckp_win[FLYX_CHECKPOINTS]{};       // host checkpoints
+};
+// Pre-cached materialized QSA group keys + bounded raw-key ring for incomplete tail groups and speculative trees.
+struct IndexBuf {
+  void* groups = nullptr;               // [max_groups, dim] in prec (float / kv16 / uint8_t)
+  float* group_scales = nullptr;        // [max_groups] for kIndexFp8; null otherwise
+  float* raw = nullptr;                 // [raw_ring, dim + 3] raw unpooled keys + 3 MRoPE coords
+  int raw_ring = 0;                     // multiple of group
+  int max_groups = 0;
+  int dim = 0, group = 0;
+  int prec = kIndexFp32;
+  float* ckp_tail[FLYX_CHECKPOINTS]{};  // host checkpoint copy of incomplete tail group [group, dim + 3]
+  IndexCache ref() const { return {groups, group_scales, raw, raw_ring, max_groups, prec}; }
+  size_t group_bytes() const {
+    return prec == kIndexFp8 ? size_t(dim) : size_t(dim) * (prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
+  }
 };
 
 }  // namespace flyx::cuda
