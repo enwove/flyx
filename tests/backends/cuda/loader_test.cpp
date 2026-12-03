@@ -3073,8 +3073,10 @@ void env_aliases() {
     desc.n_weights = 4, desc.weights = weights, desc.n_blocks = 2, desc.blocks = blocks;
     auto layers = [&](int gu0, int dn0, int gu1, int dn1) {
       const int dt[4] = {gu0, dn0, gu1, dn1};
-      for (int i = 0; i < 4; ++i)
+      for (int i = 0; i < 4; ++i) {
         views[i].dtype = dt[i], views[i].nbytes = (i % 2 ? 1 : 2) * (dt[i] == FLYX_DT_GGML_NVFP4 ? 3600 : 68);
+        weights[i].activations = dt[i] == FLYX_DT_GGML_Q8_0 ? FLYX_ACT_Q8 : FLYX_ACT_FORMAT;
+      }
     };
     auto load = [&](const char* text) {
       BackendOptions o = resolved(text, {});
@@ -3092,6 +3094,10 @@ void env_aliases() {
     layers(FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0);
     require(is(load(""), q8x) && std::get<4>(load("")).rfind("q8x", 0) == 0,
             "NVFP4 decode: an NVFP4 expert file (NVFP4 and Q8_0 experts) takes q8x and moe_pairs_f16 by default");
+    weights[2].activations = FLYX_ACT_FORMAT;
+    require(is(load(""), q8x) && std::get<4>(load("")).rfind("not q8x", 0) == 0,
+            "NVFP4 decode: exact Q8_0 inputs keep the GPU defaults without advertising placement invariance");
+    weights[2].activations = FLYX_ACT_Q8;
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, false, true}) &&
                 is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false, true}) &&
