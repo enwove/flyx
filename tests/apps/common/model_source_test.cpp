@@ -281,7 +281,8 @@ int main(int argc, char** argv) {
     fs::rename(snap / "Ink-Tiny-Q8_0.flyx", snap / "sub" / "Ink-Tiny-Q8_0.flyx");
     ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
     check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
-              err.find("none is at the repository's top") != std::string::npos,
+              err.find("No name loads its .flyx file, sub/Ink-Tiny-Q8_0.flyx: download it and run it by its path") !=
+                  std::string::npos,
           "from the cache, a file in a directory alone: the manifest's pick refused, not that file served: " + err);
   }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});

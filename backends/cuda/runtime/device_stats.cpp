@@ -262,13 +262,15 @@ uint64_t host_pinned_budget() {
 
 namespace {
 
-// Whether the device NVML opened (the CUDA device's bus ID) is the whole card: it has no MIG (no such call, as in
-// drivers from before MIG, or NVML_ERROR_NOT_SUPPORTED) or MIG is off.  With MIG on, or its state not known, the CUDA
-// device may be a slice of it, whose memory is the runtime's and not NVML's (g_nvml_mu need not be held: NVML is open).
+// Whether the device NVML opened (the CUDA device's bus ID) is the whole card: NVML says it has no MIG
+// (NVML_ERROR_NOT_SUPPORTED) or MIG is off.  With MIG on, or its state not known (no such call, another error), the
+// CUDA device may be a slice of it, whose memory is the runtime's and not NVML's (g_nvml_mu need not be held: NVML is
+// open).
 bool whole_card() {
   constexpr int kNvmlNotSupported = 3;
   unsigned int mig = 0, pending = 0;
-  const int status = g_nvml.mig_mode ? g_nvml.mig_mode(g_nvml.dev, &mig, &pending) : kNvmlNotSupported;
+  if (!g_nvml.mig_mode) return false;
+  const int status = g_nvml.mig_mode(g_nvml.dev, &mig, &pending);
   return status == kNvmlNotSupported || (status == 0 && mig == 0);
 }
 

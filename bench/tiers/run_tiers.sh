@@ -342,11 +342,14 @@ manifest() {
     split_tier "$t"
     files+=("$name=$(basename "${file%.gguf}").flyx")
   done
-  for d in "${DRAFTERS[@]}"; do  # each configuration's --drafter word, which flyx-tiers.json names
+  for d in "${DRAFTERS[@]}"; do  # each configuration's --drafter word, which flyx-tiers.json names (none: --no-spec)
     flags=$(drafter_flags "$d") || continue
     # shellcheck disable=SC2086  # flags are words
     set -- $flags
-    [ "${1:-}" != --drafter ] || words+=("$d=$2")
+    case ${1:-} in
+      --drafter) words+=("$d=$2") ;;
+      --no-spec) words+=("$d=none") ;;
+    esac
   done
   for v in "${VRAM_SIZES[@]}"; do mibs+=("$v=$(card_mib "$v")"); done
   mkdir -p "$OUT/pack"

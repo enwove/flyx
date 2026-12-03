@@ -252,6 +252,19 @@ with tempfile.TemporaryDirectory() as out:
           and (12, True) in by and (8, False) not in by and "M-A.flyx M-B.flyx" in err,
           "--manifest: per card its two picks' files, drafters and context by RAM; no no-drafter row; a card with "
           "none left out; every commit measured with", (text, err))
+    # a plain pick (--no-spec) as "none", the word flyx run reads as --no-spec (model_source_test loads one)
+    with open(os.path.join(out, "cards.json")) as f:
+        cards = json.load(f)
+    plain_picks = next(iter(cards["cards"].values()))
+    for p in plain_picks:
+        p["drafter"] = "plain"
+    write(os.path.join(out, "cards.json"), json.dumps(cards))
+    code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--words",
+                          "plain=none df=dflash2", "--", "A=M-A.flyx", "B=M-B.flyx")
+    drafters = [p["drafter"] for c in json.loads(text)["cards"] for p in (c.get("quality"), c.get("long_context"))
+                if p] if code == 0 else []
+    check("none" in drafters and "plain" not in drafters, "--manifest: a plain pick written as none", (text, err))
+    picks()
     code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--", "A=M-A.flyx")
     check(code != 0 and "B: no .flyx file named" in err, "--manifest: a pick with no file named refused", err)
     code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303", "--", "A=M-A.flyx", "B=M-B.flyx")

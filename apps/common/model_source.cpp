@@ -772,9 +772,12 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
     std::string listing;
     if (hub::select(r, {r.id, "", r.revision}, &ignored, &listing)) {
       const std::string rev = r.revision.empty() || r.revision == "main" ? "" : "@" + r.revision;
-      listing = "Name a tier (" + r.id + ":QUANT" + rev + ")";
-      listing += tiers.empty() ? std::string(": none is at the repository's top") : "; it has:";
-      for (const hub::FlyxTier& t : tiers) listing += "\n  " + r.id + ":" + t.selector + rev;
+      if (tiers.empty()) {  // its one .flyx file, which no name loads (in a directory, say): by path alone
+        listing = "No name loads its .flyx file, " + ignored[0].path + ": download it and run it by its path";
+      } else {
+        listing = "Name a tier (" + r.id + ":QUANT" + rev + "); it has:";
+        for (const hub::FlyxTier& t : tiers) listing += "\n  " + r.id + ":" + t.selector + rev;
+      }
     }
     return *err = r.id + ": " + why + ". " + listing, false;
   };

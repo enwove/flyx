@@ -342,18 +342,33 @@ void choices() {
       nested.id = "acme/Nested-flyx";
       nested.files = {file("a/Tiny-Q8_0.flyx", 1), file("b/Tiny-Q4_K_M.flyx", 1)};
       check(!flyx::hub::select(nested, {nested.id}, &files, &err) &&
-                err.find("none at its top, and no name loads one there") != std::string::npos &&
+                err.find("holds several .flyx files, and no name loads one:") != std::string::npos &&
                 err.find("\n  a/Tiny-Q8_0.flyx  (") != std::string::npos &&
-                err.find("0.0 GB; no name loads it)") != std::string::npos &&
+                err.find("0.0 GB; no name loads it: in a directory)") != std::string::npos &&
                 err.find(nested.id + ":") == std::string::npos,
             ".flyx files: several in directories alone, listed by path, no name offered (" + err + ")");
-      // two files whose names differ in case alone: each by its file name as written
+      // two files whose names differ in case alone: neither loads (a case-insensitive cache keeps one of them), both
+      // listed with why; another tier still does
       flyx::hub::Repo cased;
       cased.id = "acme/Cased-flyx";
-      cased.files = {file("Tiny-Q8_0.flyx", 1), file("tiny-q8_0.flyx", 2)};
-      for (const std::string& f : {"Tiny-Q8_0.flyx", "tiny-q8_0.flyx"})
-        check(flyx::hub::select(cased, {cased.id, f}, &files, &err) && files.size() == 1 && files[0].path == f,
-              ".flyx files: a file name as written before any case (" + f + ": " + err + ")");
+      cased.files = {file("Tiny-Q8_0.flyx", 1), file("tiny-q8_0.flyx", 1), file("Tiny-Q4_K_M.flyx", 1)};
+      for (const std::string& f : {"Tiny-Q8_0.flyx", "tiny-q8_0.flyx", "Q8_0"})
+        check(!flyx::hub::select(cased, {cased.id, f}, &files, &err) &&
+                  err.find("Tiny-Q8_0.flyx  (0.0 GB; no name loads it: beside tiny-q8_0.flyx, which differs in case "
+                           "alone)") != std::string::npos &&
+                  err.find(cased.id + ":Q4_K_M  (") != std::string::npos,
+              ".flyx files: names that differ in case alone load neither (" + f + ": " + err + ")");
+      check(flyx::hub::select(cased, {cased.id, "Q4_K_M"}, &files, &err) && files.size() == 1 &&
+                files[0].path == "Tiny-Q4_K_M.flyx",
+            ".flyx files: beside names that differ in case alone, another tier loads (" + err + ")");
+      // a quantization that is another tier's file name: that tier by its file name, as select() reads the name
+      flyx::hub::Repo clash;
+      clash.id = "acme/Clash-flyx";
+      clash.files = {file("Q8_0.flyx", 1), file("Tiny-Q8_0.flyx.flyx", 1)};
+      for (const flyx::hub::FlyxTier& t : flyx::hub::flyx_tiers(clash))
+        check(flyx::hub::select(clash, {clash.id, t.selector}, &files, &err) && files.size() == 1 &&
+                  files[0].path == t.file.path,
+              ".flyx files: each tier's selector loads it (" + t.selector + " -> " + t.file.path + ": " + err + ")");
     }
     {  // a file no name can take (a space) is no tier: its quantization is no other's, listed once
       flyx::hub::Repo spaced;
@@ -401,7 +416,9 @@ void choices() {
     }
     // Files in directories only: the one is what a name without a quantization picks, and a quantization finds none.
     tiers.files = {file("aux/Other-Q8_0.flyx", 1)};
-    check(picked("F16").empty() && err.find("no .flyx file for \"F16\" at its top") != std::string::npos,
+    check(picked("F16").empty() &&
+              err.find("no .flyx file for \"F16\" a name loads; it has:\n  aux/Other-Q8_0.flyx  (") !=
+                  std::string::npos,
           ".flyx files: none at the top, a quantization finds none (" + err + ")");
     check(picked("") == "aux/Other-Q8_0.flyx", ".flyx files: none at the top, the one in a directory unnamed");
     tiers.files = {file("Base-F16.flyx", 1), file("aux/Other-Q8_0.flyx", 1)};
