@@ -1722,6 +1722,8 @@ void test_unresolved_layer_major_limit(const std::filesystem::path& dir) {
   check(rc != 0 && std::string(api->last_error()).find("prefill passes of 65536 rows") != std::string::npos,
         "unresolved auto layer-major refuses an oversized pass before allocating its buffers");
   if (pass) api->plan_free(pass);
+  check(api->prefill_rows_like(e->bmodel(), 4096, 1) > 4096,
+        "lowering a legal plain pass still prepares the automatic layer-major width probe");
 }
 
 // Layer-major prompt passes (option prefill_layer_major; numerics class K): a pass of more rows than a sub-pass runs
