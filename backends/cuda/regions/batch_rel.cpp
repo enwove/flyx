@@ -83,7 +83,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<RelAttnBlock>(&blk))
       B.seq_kernels.push_back(
-          static_cast<signed char>(rel_seqs_kernels(host + size_t(a->sconv) * FLYX_MAX_ROWS, bp->rows, a->hd)));
+          static_cast<signed char>(rel_seqs_kernels(host + size_t(a->sconv) * FLYX_MAX_ROWS, bp->rows, a->hd,
+                                                    kRoundSplits)));
   CK(cudaMemcpyAsync(B.seq_dev, host, B.seq_entries * sizeof(RelSeq), cudaMemcpyHostToDevice, B.st));
   CK(cudaEventRecord(B.seq_ev[slot], B.st));
   bp->seqs = host;

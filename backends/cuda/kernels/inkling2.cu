@@ -6013,12 +6013,28 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
   }
   return k;
 }
+// What of a table's caches picks rel_attention_seqs' round kernels for `slots` splits a row: whether the lean key
+// loop takes every one (rel_round_steps), and whether every one holds a slot a position (rel_round_far_least).
+struct RelSeqsRound {
+  bool steps = true, slot_a_position = true;
+};
+RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
+  RelSeqsRound k;
+  for (int r = 0; r < rows; ++r) {
+    if (seqs[r].rows <= 0) continue;
+    k.steps = k.steps && rel_round_steps(seqs[r].kv, slots);
+    k.slot_a_position = k.slot_a_position && seqs[r].kv.ring <= 0;
+  }
+  return k;
+}
 }  // namespace
 
-int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd) {
+int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits) {
   const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_seqs_kernels");
   if (kind.mixed_fp8 || kind.mixed_copy) return -1;
-  return int(kind.any) | int(kind.fp8) << 1 | int(kind.copy) << 2 | int(kind.compact) << 3;
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, std::min(std::max(1, splits), kAttnRelMaxSplits));
+  return int(kind.any) | int(kind.fp8) << 1 | int(kind.copy) << 2 | int(kind.compact) << 3 | int(round.steps) << 4 |
+         int(round.slot_a_position) << 5;
 }
 
 bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
@@ -6077,12 +6093,8 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
-  const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
-  bool steps = true, slot_a_position = true;
-  for (int i = 0; i < rows; ++i) {
-    steps = steps && (seqs[i].rows <= 0 || rel_round_steps(seqs[i].kv, slots));
-    slot_a_position = slot_a_position && (seqs[i].rows <= 0 || seqs[i].kv.ring <= 0);
-  }
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, std::min(std::max(1, splits), kAttnRelMaxSplits));
+  const bool steps = round.steps, slot_a_position = round.slot_a_position;
   switch (hd) {
     case 32:
       dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,

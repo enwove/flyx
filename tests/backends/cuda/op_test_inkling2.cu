@@ -6598,13 +6598,20 @@ void test_inkling2_rel_seqs() {
     a2.first = 1, b0.first = 0;
     c.kv.kq = c.kv.vq = reinterpret_cast<uint32_t*>(buf);  // a cache with a low-bit copy
     c.kv.bits = 2, c.kv.words = 4;
+    RelSeq ring = a, sunk = a;
+    ring.kv.ring = 4096;  // a ring the lean key loop takes: no step of a split laps it
+    sunk.kv.ring = 4096, sunk.kv.sink = 1;  // a ring with a sink: the loop with its tests
     const RelSeq two16[2] = {a, a2}, two8[2] = {b0, b}, one16[2] = {a, RelSeq{}}, copied[2] = {c, RelSeq{}};
-    const int k16 = rel_seqs_kernels(two16, 2, 32), k8 = rel_seqs_kernels(two8, 2, 32);
+    const RelSeq ringed[2] = {ring, RelSeq{}}, sinked[2] = {sunk, RelSeq{}};
+    const int k16 = rel_seqs_kernels(two16, 2, 32, 64), k8 = rel_seqs_kernels(two8, 2, 32, 64);
+    const int kring = rel_seqs_kernels(ringed, 2, 32, 64), ksunk = rel_seqs_kernels(sinked, 2, 32, 64);
     seqs_expect("rel_seqs_kernels: a kind for binary16 caches, another for FP8 ones, another with a low-bit copy, "
-                "none for FP8 and binary16 together; the same whichever rows are a sequence's",
-                k16 >= 0 && k8 >= 0 && k16 != k8 && rel_seqs_kernels(mixed, 2, 32) == -1 &&
-                    rel_seqs_kernels(one16, 2, 32) == k16 && rel_seqs_kernels(copied, 2, 32) >= 0 &&
-                    rel_seqs_kernels(copied, 2, 32) != k16);
+                "another for a ring, another for a ring the lean key loop does not take, none for FP8 and binary16 "
+                "together; the same whichever rows are a sequence's",
+                k16 >= 0 && k8 >= 0 && k16 != k8 && rel_seqs_kernels(mixed, 2, 32, 64) == -1 &&
+                    rel_seqs_kernels(one16, 2, 32, 64) == k16 && rel_seqs_kernels(copied, 2, 32, 64) >= 0 &&
+                    rel_seqs_kernels(copied, 2, 32, 64) != k16 && kring >= 0 && ksunk >= 0 && kring != k16 &&
+                    ksunk != k16 && ksunk != kring);
     RelSeq torn[2] = {a, a};
     torn[1].first = 1;  // row 1 names a sequence of one row from row 1 with row 0's cache: but row 0 says rows [0, 1)
     torn[0].rows = 2;   // ... and row 0 a sequence of two rows whose second row disagrees
