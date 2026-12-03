@@ -607,23 +607,27 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     said(plan, why);
     fell_back_to_cpu = plan.cold.pairs != 0;
   }
-  if (!plan.direct && !plan.pinned_bytes && !fell_back_to_cpu) return plan;
+  const bool auto_cpu = options.expert_path_chosen && !options.expert_direct;
+  if (!plan.direct && !plan.pinned_bytes && !fell_back_to_cpu && !auto_cpu) return plan;
   if (plan.direct || plan.pinned_bytes) plan.fit_pinned(budget);
-  // Enforce the same host-room / Windows-commit guard on any implicit mapped -> CPU fallback so an unmappable split
-  // cannot silently enter a CPU path whose host or commit footprint violates the guard.
-  if (fell_back_to_cpu && plan.cold.pairs) {
+  // Enforce the host-room / Windows-commit guard on every implicit mapped -> CPU fallback (regardless of weight
+  // format) and every automatic CPU placement so no automatic/fallback path can exceed the guard; explicit
+  // expert_path=cpu / expert_direct=0 remains exempt.
+  if ((fell_back_to_cpu || auto_cpu) && plan.cold.pairs) {
     const uint64_t cpu_host_bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
     std::string guard_why;
-    if (options.expert_cpu_refused) {
+    if (fell_back_to_cpu && options.expert_cpu_refused) {
       guard_why = options.expert_cpu_refusal.empty() ? "the host/commit guard refused the CPU path"
                                                      : options.expert_cpu_refusal;
-    } else if (nvfp4_expert_offload(desc, options.gpu_experts) &&
-               !check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
+    } else if (!check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
       if (guard_why.empty()) guard_why = "the host/commit guard refused the CPU path";
     }
     if (!guard_why.empty()) {
-      throw std::runtime_error("cannot fall back from mapped experts to the CPU path (" + plan.cpu_why + "): " +
-                               guard_why);
+      if (fell_back_to_cpu) {
+        throw std::runtime_error("cannot fall back from mapped experts to the CPU path (" + plan.cpu_why + "): " +
+                                 guard_why);
+      }
+      throw std::runtime_error("cannot place cold experts on the CPU path (expert_path=auto): " + guard_why);
     }
   }
   return plan;

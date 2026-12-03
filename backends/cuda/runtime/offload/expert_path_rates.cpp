@@ -1198,14 +1198,14 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
         r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
     const bool check_guard = path == ExpertPath::cpu && (o->host_room || commit_headroom().has_value());
     if (check_guard) {
-      // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned
-      // bank planes and the CPU kernels' copy of the cold experts); the profile's per-layer counts keep the split's
-      // bytes, so the count reads no profile.  A plan that cannot be made (its staging past the pinned budget) fits
-      // nowhere.
+      // Price the CPU path's host bytes with the same profiling / profile mode as the final plan_offload: with
+      // unequal per-expert sizes across layers, expert_cpu_profile >= 2 can leave different cold bytes than the
+      // unprofiled uniform split.  Clear expert_path_chosen on this dry plan so plan_offload returns the exact byte
+      // totals for resolve_expert_path to check and fall back to hybrid/mapped cleanly.
       BackendOptions cpu_path = *o;
       cpu_path.expert_direct = false;
       cpu_path.expert_hybrid = 0;
-      cpu_path.expert_cpu_profile = 0;
+      cpu_path.expert_path_chosen = false;
       uint64_t bytes = 0;
       bool plan_failed = false;
       try {

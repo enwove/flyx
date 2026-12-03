@@ -4979,6 +4979,167 @@ void probe_fatal_cuda_error_routing() {
   require(api->plan_apply(m, nullptr, &st) == FLYX_ERR_DEVICE,
           "latched device_lost makes later plan_apply return FLYX_ERR_DEVICE");
 }
+
+// R2-H2:
+// (1) Every format's implicit mapped -> CPU fallback (including BF16 / Q8_0 non-NVFP4 models) must honor the 75%
+//     host/commit guard, while explicit expert_path=cpu stays exempt.
+// (2) expert_path=auto's dry CPU plan must keep expert_cpu_profile so heterogeneous-size profiled plans that leave
+//     more cold bytes than the unprofiled split cannot slip past the 75% host/commit guard.
+void host_commit_guard_all_formats_and_profiled_auto() {
+  // (1) Non-NVFP4 (BF16) MoE with small planes (< vmm_granularity()): implicit mapped -> CPU fallback must be refused
+  //     under tight host_room, succeed with ample host_room, and explicit expert_path=cpu must remain allowed.
+  {
+    constexpr int H = 128, I = 128, E = 4;
+    std::vector<uint16_t> gu_bf16(size_t(E) * (2 * I) * H, 0);
+    std::vector<uint16_t> dn_bf16(size_t(E) * H * I, 0);
+    std::vector<uint16_t> rt_bf16(size_t(E) * H, 0);
+    flyx_tensor_view views[] = {
+        {"gu_bf16", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_bf16.data(), gu_bf16.size() * 2},
+        {"dn_bf16", FLYX_DT_BF16, 3, {E, H, I}, dn_bf16.data(), dn_bf16.size() * 2},
+        {"rt_bf16", FLYX_DT_BF16, 2, {E, H}, rt_bf16.data(), rt_bf16.size() * 2},
+    };
+    flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}};
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_MOE;
+    blk.moe.hidden = H;
+    blk.moe.inter = I;
+    blk.moe.n_experts = E;
+    blk.moe.top_k = 2;
+    blk.moe.gate_up = 0;
+    blk.moe.down = 1;
+    blk.moe.router = 2;
+    blk.moe.router_bias = -1;
+    blk.moe.gate = blk.moe.up = -1;
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.weights = weights;
+    d.n_weights = 3;
+    d.blocks = &blk;
+    d.n_blocks = 1;
+    require(!nvfp4_expert_offload(d, 2), "BF16 MoE is not NVFP4 expert offload");
+
+    flyx_open_options oo{};
+    oo.options = "expert_profile=0,expert_path=mapped";
+    oo.gpu_experts_plus_one = flyx_encode_cap(2);
+    oo.ple_host_room = 1ull << 12;  // 4 KiB: far below BF16 cold host footprint
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) != 0,
+            "R2-H2: BF16 mapped->CPU fallback is refused under tight host_room");
+
+    oo.ple_host_room = 1ull << 30;  // ample host room -> fallback succeeds
+    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
+            "R2-H2: BF16 mapped->CPU fallback succeeds with ample host_room");
+
+    // Explicit expert_path=cpu remains allowed even under tight host_room.
+    oo.options = "expert_profile=0,expert_path=cpu";
+    oo.ple_host_room = 1ull << 12;
+    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
+            "R2-H2: explicit expert_path=cpu stays exempt from automatic host_room refusal");
+  }
+
+  // (2) Heterogeneous 2-layer NVFP4 MoE (inter=256 vs inter=384, ratio 2:3) with n_experts=2, gpu_experts=1,
+  //     expert_cpu_profile=3, and prior ranking both smaller layer-0 experts first:
+  //     uniform split keeps hot=[1,1] (cold=5 units), profiled split packs hot=[2,0] (cold=6 units > 5 units).
+  if (expert_pages_supported()) {
+    constexpr int H = 256, I0 = 256, I1 = 384, E = 2;
+    const size_t row_h = size_t(H) / 64 * 36;
+    const size_t row_i0 = size_t(I0) / 64 * 36;
+    const size_t row_i1 = size_t(I1) / 64 * 36;
+    std::vector<uint8_t> gu0(size_t(E) * (2 * I0) * row_h, 0), dn0(size_t(E) * H * row_i0, 0);
+    std::vector<uint8_t> gu1(size_t(E) * (2 * I1) * row_h, 0), dn1(size_t(E) * H * row_i1, 0);
+    std::vector<uint16_t> rt0(size_t(E) * H, 0), rt1(size_t(E) * H, 1);
+    const uint16_t prior0[E] = {1000, 1000};
+    const uint16_t prior1[E] = {1, 1};
+    flyx_tensor_view views[] = {
+        {"gu0", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I0, H}, gu0.data(), gu0.size()},
+        {"dn0", FLYX_DT_GGML_NVFP4, 3, {E, H, I0}, dn0.data(), dn0.size()},
+        {"rt0", FLYX_DT_BF16, 2, {E, H}, rt0.data(), rt0.size() * 2},
+        {"gu1", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I1, H}, gu1.data(), gu1.size()},
+        {"dn1", FLYX_DT_GGML_NVFP4, 3, {E, H, I1}, dn1.data(), dn1.size()},
+        {"rt1", FLYX_DT_BF16, 2, {E, H}, rt1.data(), rt1.size() * 2},
+    };
+    flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}, {&views[5]}};
+    flyx_block blks[2]{};
+    for (int l = 0; l < 2; ++l) {
+      blks[l].kind = FLYX_BLOCK_MOE;
+      blks[l].moe.hidden = H;
+      blks[l].moe.inter = l == 0 ? I0 : I1;
+      blks[l].moe.n_experts = E;
+      blks[l].moe.top_k = 1;
+      blks[l].moe.gate_up = 3 * l;
+      blks[l].moe.down = 3 * l + 1;
+      blks[l].moe.router = 3 * l + 2;
+      blks[l].moe.router_bias = -1;
+      blks[l].moe.gate = blks[l].moe.up = -1;
+      blks[l].moe.expert_prior = l == 0 ? prior0 : prior1;
+    }
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.weights = weights;
+    d.n_weights = 6;
+    d.blocks = blks;
+    d.n_blocks = 2;
+
+    BackendOptions unprof = resolved("gpu_experts=1,expert_direct=0,expert_cpu_profile=0,expert_profile_dir=none", {});
+    unprof.keep_expert_archive = true;
+    resolve_nvfp4_decode(d, &unprof);
+    const OffloadPlan p_unprof = plan_offload(d, unprof);
+    const uint64_t bytes_unprof = uint64_t(p_unprof.pinned_bytes) + uint64_t(p_unprof.pageable_bytes);
+
+    BackendOptions prof = resolved("gpu_experts=1,expert_direct=0,expert_cpu_profile=3,expert_profile_dir=none", {});
+    prof.keep_expert_archive = true;
+    resolve_nvfp4_decode(d, &prof);
+    const OffloadPlan p_prof = plan_offload(d, prof);
+    const uint64_t bytes_prof = uint64_t(p_prof.pinned_bytes) + uint64_t(p_prof.pageable_bytes);
+    require(p_prof.hot[0] == 2 && p_prof.hot[3] == 0 && bytes_prof > bytes_unprof,
+            "R2-H2: mode-3 profile on heterogeneous layers leaves strictly more cold host bytes than unprofiled split");
+
+    // Choose host_room strictly between unprofiled and profiled 75% thresholds.
+    const uint64_t mid_room = uint64_t(double(bytes_unprof) / kCpuPathHostShare) + 1024;
+    require(cpu_path_fits_host(bytes_unprof, mid_room) && !cpu_path_fits_host(bytes_prof, mid_room),
+            "R2-H2: mid_room separates unprofiled dry plan from profiled final plan");
+
+    PathRates cpu_win{};
+    cpu_win.link = cpu_win.link_mapped = 20.0;
+    cpu_win.cpu_gpu = cpu_win.cpu_ggml = 100.0;
+    cpu_win.cpu_gpu_r1 = cpu_win.cpu_ggml_r1 = 100.0;
+    cpu_win.cpu_gpu_r4 = cpu_win.cpu_ggml_r4 = 100.0;
+    cpu_win.cpu_threads = 8;
+    cpu_win.hybrid_threads = 7;
+    struct RatesGuard {
+      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
+      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
+    } rg(cpu_win);
+
+    BackendOptions auto_prof = resolved("gpu_experts=1,expert_cpu_profile=3,expert_profile_dir=none", {});
+    auto_prof.keep_expert_archive = true;
+    auto_prof.host_room = mid_room;
+    resolve_nvfp4_decode(d, &auto_prof);
+    std::string why;
+    resolve_expert_path(d, &auto_prof, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
+    require(auto_prof.expert_direct && auto_prof.expert_cpu_refused,
+            ("R2-H2: resolve_expert_path honors expert_cpu_profile=3 and refuses CPU under mid_room: " + why).c_str());
+
+    // Automatic CPU placement in plan_offload also enforces the guard, whereas explicit CPU remains exempt.
+    BackendOptions auto_cpu = prof;
+    auto_cpu.expert_path_chosen = true;
+    auto_cpu.host_room = mid_room;
+    bool auto_threw = false;
+    try {
+      (void)plan_offload(d, auto_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
+    } catch (const std::exception&) {
+      auto_threw = true;
+    }
+    require(auto_threw, "R2-H2: plan_offload enforces host/commit guard on automatic CPU placement");
+
+    BackendOptions explicit_cpu = prof;
+    explicit_cpu.expert_path_chosen = false;
+    explicit_cpu.host_room = mid_room;
+    const OffloadPlan p_explicit = plan_offload(d, explicit_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
+    require(!p_explicit.direct && p_explicit.cold.pairs > 0,
+            "R2-H2: explicit CPU placement remains allowed under tight mid_room");
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -5069,6 +5230,7 @@ int main(int argc, char** argv) {
     ddr_handoff_bounded_cancel();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
+    host_commit_guard_all_formats_and_profiled_auto();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
