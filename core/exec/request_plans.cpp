@@ -888,6 +888,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   std::lock_guard generation_lock(generations_mu_);
   if (generations() > 1) return out->why = "other generations run", false;
   std::lock_guard admission_lock(session_mu_);
+  if (session_allocations_ > 0) return out->why = "a session allocation is in progress", false;
   if (!dyn_.on || !s.seq()) return out->why = dyn_.on ? "the session has no sequence" : dyn_.off_why, false;
   const plan::PlanPoint now = plan_point(s.plan(), dyn_.experts);
   const int before_experts = dyn_.experts;

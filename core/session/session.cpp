@@ -23,7 +23,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     *err = std::move(why);
     return false;
   };
-  std::lock_guard admission_lock(e_->session_mu_);
+  std::unique_lock admission_lock(e_->session_mu_);
   std::string why;
   // A plan can have been selected before the permanent pass width changed. Charge the width seq_new_in will use.
   plan::SessionPlan plan = requested;
@@ -34,6 +34,12 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     return refused(std::move(why));
   }
   const auto hk_before = e_->begin_host_keep_measure(plan);
+  struct PendingAllocation {
+    std::atomic<int>& count;
+    explicit PendingAllocation(std::atomic<int>& n) : count(n) { ++count; }
+    ~PendingAllocation() { --count; }
+  } pending(e_->session_allocations_);
+  admission_lock.unlock();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     e_->release_host_usage(plan.size.host, plan.size.host_mapped);
     host_lease_.release();
@@ -49,7 +55,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   }
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
-  seq_rows_ = e_->prefill_chunk();
+  seq_rows_ = plan.prefill_rows;
   init_error_.clear();
   return true;
 }

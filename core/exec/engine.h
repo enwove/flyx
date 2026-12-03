@@ -856,9 +856,10 @@ class Engine {
   ResourceLedger host_ledger_;
   uint64_t host_pageable_budget_ = 0;
   friend class Session;
-  // Serializes session sizing and allocation with permanent replanning and loan reservation transfers.
-  // A permanent move can reenter it to attach the replacement sequence.
+  // Serializes session sizing and reservation with replanning and loan transfers. A permanent move can
+  // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
+  std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
   std::unique_ptr<PlanShadow> plan_shadow_;
   std::atomic<uint64_t> host_unmapped_{0};
