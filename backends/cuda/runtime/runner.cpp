@@ -2324,17 +2324,18 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
 
 // Whether these sequences' round on a stack of relative-position attention runs as one (regions/batch_rel.cpp):
 // FLYX_MAX_ROWS rows at most, each sequence's a chain of a fixed width under the plain acceptance rule, whose
-// attention reads its K/V on the device and exactly this round (no cache in tiers or in pageable memory, no row past
-// the switch to a low-bit copy).
+// attention reads its K/V on the device and exactly this round (no cache in tiers, in pageable memory or behind a
+// QSA cache, no pool shared with the prefill buffers, no row past the switch to a low-bit copy).
 bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];
     const flyx_seq* s = seqs[i];
     if (p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
-    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty()) return false;
+    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill())
+      return false;
     for (const KvBuf& kb : s->kv)
-      if (kb.vk) return false;
+      if (kb.vk || kb.pageable || kb.qsa_host()) return false;
     rows += p->width + 1;
   }
   return rows <= FLYX_MAX_ROWS;
