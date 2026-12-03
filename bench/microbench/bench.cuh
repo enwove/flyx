@@ -56,6 +56,13 @@ static __global__ void k_fill_f(float* p, size_t n, uint32_t seed, float lo, flo
     p[i] = lo + span * float(h >> 8) * (1.f / 16777216.f);
   }
 }
+// binary16 values in [lo, lo + span) (K/V caches).
+static __global__ void k_fill_f16(kv16* p, size_t n, uint32_t seed, float lo, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint32_t h = weight_hash(i, seed);
+    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
+  }
+}
 // bf16 values in [lo, lo + span).
 static __global__ void k_fill_bf16(bf16* p, size_t n, uint32_t seed, float lo, float span) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -190,5 +197,6 @@ struct MoeBenchBuffers {
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
 int bench_paging(int argc, char** argv);   // paging.cu
+void bench_relflash(int argc, char** argv);  // relflash.cu
 
 }  // namespace flyx::bench

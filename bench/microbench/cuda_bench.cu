@@ -10,6 +10,8 @@
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
+//   cuda_bench relflash [ROWS [CTX [probe]]]  Inkling-2-Mini's relative-position attention in a prompt pass: a
+//                          sliding-window visit, a global one and its far key tiles, per block shape (relflash.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
@@ -3646,6 +3648,7 @@ int main(int argc, char** argv) {
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4();
   else if (what == "flash") bench_flash(argc, argv);
+  else if (what == "relflash") bench_relflash(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);
   else if (what == "qsa") bench_qsa(argc, argv);
@@ -3668,10 +3671,9 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
-                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
-                "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|moe_pass|route|glu|pass|stack|group|mma|host_read|stream|graphs|paging|mt|"
-                "qsa|planes|planes4\n");
+                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|relflash|strata|mlp|w4a4|w12|pick|dots|"
+                "blocks|q8runs|rounds|round|moe|moepf|cold_dot|moe_pass|route|glu|pass|stack|group|mma|host_read|"
+                "stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;
