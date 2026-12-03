@@ -35,6 +35,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -1050,6 +1051,39 @@ void mid_pass_checkpoint(const std::string& model, const std::string& backend, c
   };
   run_mode(false, "", "plain");
   run_mode(true, "mtp", "mtp");
+}
+
+// A snapshot a pass keeps lies no further back from the pass end than the session's rings hold its window
+// (seq_limits' max_snap_lag: here the MTP layer's ring, past 8 of mtp_window's windows).  One asked for further back,
+// in a pass wider than the session was built for (a prefill loan's), is refused, not dropped (its checkpoint would hold
+// the pass end's state); one within it is kept.
+void snapshot_lag(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
+  auto e = make(model, backend, true, "mtp", false, "mtp_window=16", false, 512, 0, false, -1, "exact", -1, 64);
+  const auto* api = e->api();
+  const int align = e->prefill_align();
+  if (align <= 1 || !api->prefill_snapshot) return;
+  Session s(e.get());
+  if (!init_checked(s)) return;
+  flyx_seq_limits lim{};
+  const bool reported = api->seq_limits && api->seq_limits(s.seq(), &lim) == 0;
+  check(reported && lim.max_snap_lag >= e->prefill_chunk() && lim.max_snap_lag < 512,
+        "seq_limits: the MTP ring keeps a snapshot's window " + std::to_string(lim.max_snap_lag) + " rows back");
+  const int n = std::min(lim.max_rows, (lim.max_snap_lag / align + 2) * align);
+  if (n > 512) return;
+  std::vector<int32_t> p;
+  while (int(p.size()) < n) p.insert(p.end(), base.begin(), base.end());
+  p.resize(size_t(n));
+  flyx_plan* wide = nullptr;
+  bool ok = plan::lower_prefill(api, e->bmodel(), e->model(), n, &wide, /*temporary=*/true) == 0;
+  const bool refused = ok && api->prefill_snapshot(s.seq(), 0) == 0 &&
+                       api->prefill(wide, s.seq(), p.data(), n, nullptr) != 0 &&
+                       std::string(api->last_error()).find("seq_limits") != std::string::npos;
+  const int near = (n - 1) / align * align;
+  const bool kept = ok && api->prefill_snapshot(s.seq(), near) == 0 &&
+                    api->prefill(wide, s.seq(), p.data(), n, nullptr) == 0 && api->checkpoint(s.seq(), 0) == near;
+  if (wide) api->plan_free(wide);
+  check(refused && kept, "a snapshot " + std::to_string(n) + " rows before a " + std::to_string(n) +
+                             "-row pass's end is refused, one " + std::to_string(n - near) + " rows back kept");
 }
 
 // Rewinding partway into a committed round must clamp that slot's valid row count so a later prefill + rewind past the
@@ -5565,6 +5599,7 @@ int main(int argc, char** argv) {
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (variant.empty()) {
     dspark_checks(dir, backend);

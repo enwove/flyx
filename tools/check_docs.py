@@ -275,6 +275,14 @@ def main(root: str) -> int:
                 bad.append(f"include/flyx/backend_abi.h: {name} ({code}) must document its ABI version as `{name} ({code}, ABI <N>)`")
             elif not (1 <= int(m_tag.group(1)) <= abi_ver):
                 bad.append(f"include/flyx/backend_abi.h: {name} ABI tag {m_tag.group(1)} exceeds FLYX_BACKEND_ABI_VERSION ({abi_ver})")
+        # The version the design docs tell external backends and readers to build against is the header's.
+        for doc, pattern in (("docs/design/architecture.md", r"rebuild against ABI `(\d+)u`"),
+                             ("docs/design/weight-offload.md", r"The public backend ABI is version (\d+)\b")):
+            m_doc = re.search(pattern, _read(os.path.join(root, doc)))
+            if not m_doc:
+                bad.append(f"{doc}: names no backend ABI version (`{pattern}`)")
+            elif int(m_doc.group(1)) != abi_ver:
+                bad.append(f"{doc}: says backend ABI {m_doc.group(1)}, include/flyx/backend_abi.h is {abi_ver}")
 
     for b in bad:
         print("FAIL", b)

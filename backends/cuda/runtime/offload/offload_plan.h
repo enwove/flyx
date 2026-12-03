@@ -62,14 +62,10 @@ struct OffloadPlan {
   size_t mapped_expert_bytes = 0, post_bind_workspace_bytes = 0;
   size_t pinned_bytes = 0, pageable_bytes = 0;
   bool bounce_layers = false, direct = false;
-  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split) or
-  // separate_resident layers stay whole, why:
+  // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split), why:
   // expert_direct=0, or what keeps them off mapped pages (the driver's VMM, the pinned budget, a plane under its
   // granularity).  Empty otherwise.
   std::string cpu_why;
-  // MoE layers whose gate and up are stored apart, kept whole on the device where fewer experts were asked for: off
-  // the mapped path, the CPU path's kernels take only stacked gate|up.
-  int separate_resident = 0;
   void fit_pinned(uint64_t budget);
 };
 // held_pinned: pinned host bytes the models open in this process hold, where the open this plans comes after they

@@ -74,9 +74,10 @@ struct MappedExpertPair {
   const volatile uint8_t* hybrid_share = nullptr;
   int hybrid_index = 0;
   int hybrid_slot(int rows) const { return 2 * hybrid_index + (rows >= kHybridTakeWideRows); }
-  // The gate|up block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the mapped plane, or a host copy of a plane
-  // small enough to sit in device memory (ExpertAddressSpace::allocate; scales never change).
+  // The gate|up (or gate, and separately stored up) block scales the CPU reads (binary16, NVFP4's e4m3 bytes): the
+  // mapped plane, or a host copy of a plane small enough to sit in device memory (ExpertAddressSpace::allocate).
   const void* cpu_scales = nullptr;
+  const void* up_cpu_scales = nullptr;
   // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;
@@ -92,7 +93,9 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
   void load_profile();
-  void request_boundary(bool begin, cudaStream_t stream);
+  // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
+  // where it is not set (another request open, or no residency changes: set_resident refuses either way).
+  bool request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
@@ -176,6 +179,10 @@ private:
     bool is_scale = false;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
+    // Pages evicted by set_resident() since the last promote(), in eviction order (LIFO). Returning a temporary
+    // prefill loan before promote() runs restores these exact pages so gate/up/down stay aligned across 2 MiB VMM
+    // pages and pending ColdPrompt expert exchanges (start_rounds) pack hot experts cleanly.
+    std::vector<size_t> lent_pages;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
@@ -292,6 +299,7 @@ private:
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
+  std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication

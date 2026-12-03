@@ -2,8 +2,11 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <filesystem>
 #include <map>
+#include <mutex>
 #include <set>
 #include <span>
 #include <string>
@@ -41,23 +44,223 @@ void OffloadPlan::fit_pinned(uint64_t budget) {
 // visits three times keeps more.
 constexpr uint64_t kPriorWeight = 2;  // ExpertAddressSpace's (mapped_experts.cpp)
 
+namespace {
+
+constexpr size_t kProfileCacheEntries = 8;
+
+struct TensorSig {
+  bool present = false;
+  const void* data = nullptr;
+  int dtype = 0;
+  int ndim = 0;
+  std::array<int64_t, 3> shape = {0, 0, 0};
+  size_t nbytes = 0;
+  uint64_t sample = 0;
+  bool operator==(const TensorSig&) const = default;
+};
+
+struct LayerSig {
+  std::array<TensorSig, 5> tensors;
+  bool operator==(const LayerSig&) const = default;
+};
+
+TensorSig make_tensor_sig(const flyx_tensor_view* v, bool whole) {
+  TensorSig s{};
+  if (!v) return s;
+  s.present = true;
+  s.data = v->data;
+  s.dtype = v->dtype;
+  s.ndim = v->ndim;
+  s.shape[0] = v->shape[0];
+  s.shape[1] = v->shape[1];
+  s.shape[2] = v->shape[2];
+  s.nbytes = v->nbytes;
+  if (v->data && v->nbytes) {
+    const auto* bytes = static_cast<const unsigned char*>(v->data);
+    constexpr size_t kSample = 32;
+    if (v->nbytes <= 3 * kSample) {
+      s.sample = fingerprint_bytes(kFingerprintSeed, bytes, v->nbytes);
+    } else {
+      uint64_t h = fingerprint_bytes(kFingerprintSeed, bytes, kSample);
+      if (whole) h = fingerprint_bytes(h, bytes + (v->nbytes - kSample) / 2, kSample);
+      s.sample = fingerprint_bytes(h, bytes + v->nbytes - kSample, kSample);
+    }
+  }
+  return s;
+}
+
+struct FingerprintCacheEntry {
+  std::vector<LayerSig> key;
+  uint64_t print = 0;
+};
+
+struct ProfileCacheKey {
+  std::filesystem::path file;
+  uint64_t print = 0;
+  uint64_t generation = 0;
+  uint64_t file_size = 0;
+  std::filesystem::file_time_type::rep mtime = 0;
+  std::vector<std::tuple<int, int, size_t>> shape;
+  bool operator==(const ProfileCacheKey&) const = default;
+};
+
+struct ProfileCacheEntry {
+  ProfileCacheKey key;
+  bool local = false;
+  std::vector<std::vector<uint64_t>> scores;
+};
+
+std::mutex& cpu_profile_cache_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::vector<FingerprintCacheEntry>& fingerprint_cache() {
+  static std::vector<FingerprintCacheEntry> cache;
+  return cache;
+}
+
+std::vector<ProfileCacheEntry>& profile_file_cache() {
+  static std::vector<ProfileCacheEntry> cache;
+  return cache;
+}
+
+uint64_t cached_offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
+  auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
+  std::vector<LayerSig> sigs;
+  sigs.reserve(ordered.size());
+  for (const flyx_moe_block* f : ordered) {
+    const int g = first(*f);
+    sigs.push_back({{
+        make_tensor_sig(d.weights[f->router].t, true),
+        make_tensor_sig(f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr, true),
+        make_tensor_sig(d.weights[g].t, false),
+        make_tensor_sig(d.weights[f->down].t, false),
+        make_tensor_sig(f->separate_gate_up ? d.weights[f->up].t : nullptr, false),
+    }});
+  }
+  {
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& cache = fingerprint_cache();
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if (it->key == sigs) {
+        const uint64_t hit = it->print;
+        if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
+        return hit;
+      }
+    }
+  }
+  uint64_t print = kFingerprintSeed;
+  for (const flyx_moe_block* f : ordered) {
+    const int g = first(*f);
+    const flyx_tensor_view* views[4] = {d.weights[f->router].t,
+                                        f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr,
+                                        d.weights[g].t, d.weights[f->down].t};
+    for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
+    print = fingerprint_tensor(print, f->separate_gate_up ? d.weights[f->up].t : nullptr, false);
+  }
+  {
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& cache = fingerprint_cache();
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const FingerprintCacheEntry& e) { return e.key == sigs; });
+    if (it != cache.end()) {
+      it->print = print;
+      if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
+    } else {
+      cache.insert(cache.begin(), {std::move(sigs), print});
+      if (cache.size() > kProfileCacheEntries) cache.pop_back();
+    }
+  }
+  return print;
+}
+
+bool cached_load_expert_profile(const std::filesystem::path& file, uint64_t print, std::vector<ProfileLayer>* profile) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const auto status = fs::status(file, ec);
+  if (ec || !fs::is_regular_file(status)) return false;
+  const uint64_t fsize = fs::file_size(file, ec);
+  if (ec) return false;
+  const auto mtime = fs::last_write_time(file, ec);
+  if (ec) return false;
+
+  ProfileCacheKey key;
+  key.file = file;
+  key.print = print;
+  key.generation = expert_profile_generation();
+  key.file_size = fsize;
+  key.mtime = mtime.time_since_epoch().count();
+  key.shape.reserve(profile->size());
+  for (const auto& layer : *profile)
+    key.shape.emplace_back(layer.weights.first, layer.weights.second, layer.scores.size());
+
+  {
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& cache = profile_file_cache();
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if (it->key == key) {
+        const bool local = it->local;
+        if (local) {
+          for (size_t i = 0; i < profile->size(); ++i) (*profile)[i].scores = it->scores[i];
+        }
+        if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
+        return local;
+      }
+    }
+  }
+
+  const bool local = load_expert_profile(file, print, profile) &&
+                     std::any_of(profile->begin(), profile->end(), [](const ProfileLayer& l) {
+                       return std::any_of(l.scores.begin(), l.scores.end(), [](uint64_t n) { return n != 0; });
+                     });
+  std::vector<std::vector<uint64_t>> scores;
+  if (local) {
+    scores.reserve(profile->size());
+    for (const auto& layer : *profile) scores.push_back(layer.scores);
+  }
+  {
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& cache = profile_file_cache();
+    auto it = std::find_if(cache.begin(), cache.end(), [&](const ProfileCacheEntry& e) { return e.key == key; });
+    if (it != cache.end()) {
+      it->local = local;
+      it->scores = std::move(scores);
+      if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
+    } else {
+      cache.insert(cache.begin(), {std::move(key), local, std::move(scores)});
+      if (cache.size() > kProfileCacheEntries) cache.pop_back();
+    }
+  }
+  return local;
+}
+
+}  // namespace
+
 static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
                              std::map<int, int>& partner, OffloadPlan& plan) {
   if (o.expert_profile == "0") return;
   const auto folder = expert_profile_folder(o.expert_profile);
-  uint64_t print = kFingerprintSeed;
+  auto projections = [](const flyx_moe_block& f) {
+    return f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
+  };
+  auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
+  auto own = [&](const flyx_moe_block& f) {
+    const auto ws = projections(f);
+    return std::all_of(ws.begin(), ws.end() - 1, [&](int w) { return w != f.down && partner[w] == f.down; }) &&
+           partner[f.down] == first(f);
+  };
   std::map<std::pair<int, int>, const flyx_moe_block*> layers;
+  std::vector<const flyx_moe_block*> ordered;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || d.blocks[i].moe.separate_gate_up) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.gate_up == f.down || partner[f.gate_up] != f.down || partner[f.down] != f.gate_up ||
-        plan.hot[f.gate_up] >= f.n_experts || !layers.try_emplace({f.gate_up, f.down}, &f).second)
+    const int g = first(f);
+    if (!own(f) || plan.hot[g] >= f.n_experts || !layers.try_emplace({g, f.down}, &f).second)
       continue;
-    const flyx_tensor_view* views[4] = {d.weights[f.router].t, f.router_bias >= 0 ? d.weights[f.router_bias].t : nullptr,
-                                        d.weights[f.gate_up].t, d.weights[f.down].t};
-    for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
+    ordered.push_back(&f);
   }
   if (layers.empty()) return;
+  const uint64_t print = cached_offload_fingerprint(d, ordered);
   std::vector<ProfileLayer> profile;
   bool has_prior = true;
   std::vector<std::span<const uint16_t>> priors;
@@ -69,10 +272,7 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
                               : std::span<const uint16_t>{});
     has_prior &= ok_prior;
   }
-  bool local = !folder.empty() && load_expert_profile(expert_profile_file(folder, print), print, &profile) &&
-               std::any_of(profile.begin(), profile.end(), [](const ProfileLayer& l) {
-                 return std::any_of(l.scores.begin(), l.scores.end(), [](uint64_t n) { return n != 0; });
-               });
+  const bool local = !folder.empty() && cached_load_expert_profile(expert_profile_file(folder, print), print, &profile);
   if (!local && !has_prior) return;
   for (size_t l = 0; l < profile.size(); ++l)
     for (size_t e = 0; e < profile[l].scores.size(); ++e) {
@@ -85,9 +285,9 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
   std::vector<size_t> bytes;
   size_t budget = 0;
   for (const auto& [weights, f] : layers) {
-    bytes.push_back(size_add(expert_layout(d.weights[weights.first], o.packed_blocks).bytes(),
-                             expert_layout(d.weights[weights.second], o.packed_blocks).bytes()) /
-                    size_t(f->n_experts));
+    size_t sum = 0;
+    for (int w : projections(*f)) sum = size_add(sum, expert_layout(d.weights[w], o.packed_blocks).bytes());
+    bytes.push_back(sum / size_t(f->n_experts));
     budget = size_add(budget, size_mul(size_t(plan.hot[weights.first]), bytes.back()));
   }
   // 2: most routes a byte first (the most routes served on the GPU, as the mapped path ranks); 3: most routes first,
@@ -110,7 +310,8 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
   }
   size_t l = 0;
   for (const auto& [weights, f] : layers) {
-    plan.hot[weights.first] = plan.hot[weights.second] = keep[l++];
+    const int k = keep[l++];
+    for (int w : projections(*f)) plan.hot[w] = k;
   }
 }
 
@@ -153,8 +354,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     if (!t.data || t.ndim != int(shape.size()) || !std::equal(shape.begin(), shape.end(), t.shape))
       throw std::runtime_error("MoE projection dimensions do not match block");
   };
-  // A layer's expert projections: stacked gate|up and down, or gate, up and down stored apart (the GPU's kernels take
-  // either, the CPU path's only the stacked form).  The first names the layer (OffloadPlan::groups, the histograms).
+  // A layer's expert projections: stacked gate|up and down, or gate, up and down stored apart.  The first names the
+  // layer (OffloadPlan::groups, the histograms, placement).
   auto projections = [](const flyx_moe_block& f) {
     return f.separate_gate_up ? std::vector<int>{f.gate, f.up, f.down} : std::vector<int>{f.gate_up, f.down};
   };
@@ -208,12 +409,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.separate_gate_up && !mapped) {
-      // Off the mapped path every expert stays on the device: the CPU path computes only stacked gate|up.
-      if (o.gpu_experts < f.n_experts && seen.insert(f.gate).second) ++plan.separate_resident;
-      for (int w : projections(f)) plan.hot[w] = f.n_experts;
-      continue;
-    }
     if (own(f) && seen.insert(first(f)).second && o.gpu_experts < f.n_experts)
       groups[{f.n_experts, f.top_k}].push_back(&f);
   }
@@ -245,7 +440,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     size_t remaining = size_mul(group.size(), size_t(cold));
     for (const auto* f : group) {
       const int n = int(std::min(remaining, size_t(per_layer)));
-      plan.hot[f->gate_up] = plan.hot[f->down] = experts - n;
+      for (int w : projections(*f)) plan.hot[w] = experts - n;
       remaining -= n;
     }
   }
@@ -310,7 +505,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       if (o.keep_expert_archive) {
         const auto bank = ExpertBankLayout::from(layout, e, e - hot, size_t(o.expert_bank_experts));
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
-        if (o.prefill_layer_major != 0) {  // the layer's cold experts as one bank (hybrid_hold_prefill)
+        if (o.prefill_layer_major != 0 && !f.separate_gate_up) {  // the layer's cold experts as one bank (hybrid_hold_prefill)
           size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : 0];
           layer = std::max(layer, bank.bytes(e - hot));
         }
@@ -344,18 +539,17 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
   }
   std::set<int> placed;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || d.blocks[i].moe.separate_gate_up) continue;
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (plan.direct || !o.keep_expert_archive || !o.expert_adapt || !plan.hot[f.gate_up] ||
-        plan.hot[f.gate_up] >= f.n_experts || f.gate_up == f.down || partner[f.gate_up] != f.down ||
-        partner[f.down] != f.gate_up || !placed.insert(f.gate_up).second)
+    const int g = first(f);
+    if (plan.direct || !o.keep_expert_archive || !o.expert_adapt || !plan.hot[g] || plan.hot[g] >= f.n_experts ||
+        !own(f) || !placed.insert(g).second)
       continue;
     plan.placement_blocks.push_back(i);
-    plan.placement_weights.emplace_back(f.gate_up, f.down);
+    plan.placement_weights.emplace_back(g, f.down);
     int visits = 0;
     for (int j = i; j < d.n_blocks; ++j)
-      visits += d.blocks[j].kind == FLYX_BLOCK_MOE && !d.blocks[j].moe.separate_gate_up &&
-                d.blocks[j].moe.gate_up == f.gate_up && d.blocks[j].moe.down == f.down;
+      visits += d.blocks[j].kind == FLYX_BLOCK_MOE && first(d.blocks[j].moe) == g && d.blocks[j].moe.down == f.down;
     plan.placement_visits.push_back(visits);
     const size_t n = f.n_experts;
     const size_t place_bytes = n * (sizeof(int) + sizeof(uint32_t));
@@ -375,18 +569,18 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
 }
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned) {
   auto plan = make_plan(desc, options);
-  // Cold experts on the CPU, or layers of separately stored gate and up kept whole: expert_path=cpu (or auto's choice
-  // from the machine's rates) or expert_direct=0 asks for it, else what keeps them off mapped pages (said at load).
+  // Cold experts on the CPU: expert_path=cpu (or auto's choice from the machine's rates) or expert_direct=0 asks for
+  // it, else what keeps them off mapped pages (said at load).
   auto said = [&](OffloadPlan& p, std::string why) {
-    if (p.cold.pairs || p.separate_resident) p.cpu_why = std::move(why);
+    if (p.cold.pairs) p.cpu_why = std::move(why);
   };
-  // The refusal is asked only where it is said: asking it probes the driver, which a plan with no cold expert and no
-  // layer kept whole must not (make_plan's rule).
+  // The refusal is asked only where it is said: asking it probes the driver, which a plan with no cold expert must not
+  // (make_plan's rule).
   if (!options.expert_direct)
     said(plan, options.expert_path == 3      ? "expert_path=cpu asks for it"
                : options.expert_path_chosen ? "expert_path=auto chose it from this machine's measured rates"
                                             : "expert_direct=0 asks for it");
-  else if (!plan.direct && (plan.cold.pairs || plan.separate_resident)) said(plan, expert_pages_refusal());
+  else if (!plan.direct && plan.cold.pairs) said(plan, expert_pages_refusal());
   if (!plan.direct && !plan.pinned_bytes) return plan;
   const uint64_t live = query_pinned_budget(options);
   const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);

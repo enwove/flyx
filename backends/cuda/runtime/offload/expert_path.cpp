@@ -99,9 +99,8 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.separate_gate_up) continue;
     cold |= gpu_experts < f.n_experts;
-    for (int w : {f.gate_up, f.down}) {
+    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
       if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
       const size_t bytes = d.weights[w].t->nbytes;
       all += bytes;

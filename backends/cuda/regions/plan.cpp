@@ -707,7 +707,7 @@ void forward_layer_major(const Pass& ps) {
 }  // namespace
 
 void forward(const Pass& ps, int copy_prefix) {
-  const int sub_rows = ps.s->m->layer_major.sub_rows;
+  const int sub_rows = layer_major_rows_of(ps.p);
   if (!ps.round && ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
   forward_nodes(ps, 0, ps.p->nodes.size(), copy_prefix);
 }
@@ -984,8 +984,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
-  const bool layered =
-      prog->phase == FLYX_PHASE_PREFILL && m->opt.prefill_layer_major != 0 && layer_major_takes(m, nullptr);
+  // A temporary plan (a prefill loan's) runs its passes as one: its row buffers hold none of the layer-major banks.
+  const bool layered = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && m->opt.prefill_layer_major != 0 &&
+                       layer_major_takes(m, nullptr);
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
@@ -1110,31 +1111,38 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         return fail("lower: tree rounds of more than " + std::to_string(FLYX_MAX_ROWS) +
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {
-    if (layered) {
-      LayerMajor depths = m->layer_major;
-      layer_major_depths(*p, &depths);
-      if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||
-          depths.loop_depth != m->layer_major.loop_depth) {
-        std::lock_guard<std::mutex> lock(m->prefill_mu);
-        m->layer_major.res_depth = depths.res_depth;
-        m->layer_major.prelude_depth = depths.prelude_depth;
-        m->layer_major.loop_depth = depths.loop_depth;
-        if (m->layer_major.sub_rows) m->prefill_rows = 0;  // laid out for shallower banks: ensure_prefill_rows again
+    // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
+    // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
+    // one of prefill_plans: the shared buffers' rows are the other plans'.
+    if (prog->temporary) {
+      if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
+    } else {
+      if (layered) {
+        LayerMajor depths = m->layer_major;
+        layer_major_depths(*p, &depths);
+        if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||
+            depths.loop_depth != m->layer_major.loop_depth) {
+          std::lock_guard<std::mutex> lock(m->prefill_mu);
+          m->layer_major.res_depth = depths.res_depth;
+          m->layer_major.prelude_depth = depths.prelude_depth;
+          m->layer_major.loop_depth = depths.loop_depth;
+          if (m->layer_major.sub_rows) m->prefill_rows = 0;  // laid out for shallower banks: ensure_prefill_rows again
+        }
+        m->layer_major.depths = true;
+      } else if (m->opt.prefill_layer_major != 0 && m->verbose) {
+        std::string why;
+        if (!layer_major_takes(m, &why))
+          std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
       }
-      m->layer_major.depths = true;
-    } else if (m->opt.prefill_layer_major != 0 && m->verbose) {
-      std::string why;
-      if (!layer_major_takes(m, &why))
-        std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
+      if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
+      if (m->verbose && m->layer_major.sub_rows)
+        std::fprintf(stderr,
+                     "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
+                     prog->max_rows, m->layer_major.sub_rows, m->layer_major.res_depth, m->layer_major.prelude_depth,
+                     m->layer_major.loop_depth);
+      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      m->prefill_plans.insert(prog->max_rows);
     }
-    if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
-    if (m->verbose && m->layer_major.sub_rows)
-      std::fprintf(stderr,
-                   "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
-                   prog->max_rows, m->layer_major.sub_rows, m->layer_major.res_depth, m->layer_major.prelude_depth,
-                   m->layer_major.loop_depth);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
-    m->prefill_plans.insert(prog->max_rows);
   }
   if (m->verbose && !used.empty()) {
     std::fprintf(stderr, "flyx-cuda: %s plan (%d rows):", p->phase == FLYX_PHASE_ROUND ? "round" : "prefill",
@@ -1159,7 +1167,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
-  if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
+  if (p && p->loan_alloc) {
+    free_loan_prefill(p->m, p);
+  } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
     std::lock_guard<std::mutex> lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
       p->m->prefill_plans.erase(it);

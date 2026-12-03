@@ -12,7 +12,7 @@ namespace flyx::cuda {
 // Own the mutable planes as a projection pair. A MoeBlock's kernel-facing ExpertMat views stay read-only.
 struct ExpertResidency {
   explicit ExpertResidency(const MoeBlock& f);
-  std::shared_ptr<ColdMatrix> gate_up, down;
+  std::shared_ptr<ColdMatrix> gate_up, up, down;
   ExpertOrder order;
   int top_k = 0, visits = 1;  // a token's visits of the layer: a program can visit one layer's weights twice
   int* slots = nullptr;
@@ -50,8 +50,8 @@ struct ColdWorkspace {
   uint32_t *published = nullptr, *mapped_published = nullptr;  // expert_cpu_handoff: the CPU's rows are written
   uint32_t next_ticket = 0;
   float *input = nullptr, *cpu_slots = nullptr, *gpu_slots = nullptr, *ones = nullptr;
-  std::vector<float> act;
-  std::vector<ColdQ8> gu_q8, down_q8;
+  std::vector<float> act, up_input;
+  std::vector<ColdQ8> gu_q8, up_q8, down_q8;
   std::vector<int> cold;
   CudaEvent ready, handoff, timer[5];
   const flyx_seq* owner_sequence = nullptr;

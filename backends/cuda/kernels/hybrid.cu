@@ -98,6 +98,16 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
       box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
       box->job[job].scales = uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
       box->job[job].gain = a.gains ? a.gains[e] : 1.f;
+      if (a.up_dtype) {
+        box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
+        box->job[job].up_scales =
+            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
+        box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
+      } else {
+        box->job[job].up_payload = 0;
+        box->job[job].up_scales = 0;
+        box->job[job].up_gain = 1.f;
+      }
       if (a.down_dtype) {
         box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
         box->job[job].down_scales =
@@ -131,6 +141,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   }
   if (t == 0) {
     box->dtype = a.dtype;
+    box->up_dtype = a.up_dtype;
     box->K = a.K;
     box->N = a.N;
     box->jobs = take;

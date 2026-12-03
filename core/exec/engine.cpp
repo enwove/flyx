@@ -196,6 +196,11 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
 
 Engine::~Engine() {
   if (api_) {
+    if (loan_.wide_plan) {
+      api_->plan_free(loan_.wide_plan);
+      loan_.wide_plan = nullptr;
+    }
+    loan_.ws_lease.release();
     plans_.free(api_);
     if (bm_) api_->close(bm_);
   }
@@ -456,6 +461,22 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       s.qsa_group_bytes = double(s.qsa_group) * double(est.qsa_host_bytes_per_position) / double(s.qsa_layers);
   }
   return s;
+}
+
+// The fewest bytes one expert takes in any expert plane the target's rounds read (a routed expert tensor's bytes over
+// its experts); 0 where there is none.
+uint64_t expert_plane_stride(const interfaces::Model& model) {
+  const flyx_model_desc& d = model.desc();
+  uint64_t least = 0;
+  for (const flyx_node& n : model.round_program(0, -1, false)) {
+    if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[n.block].moe;
+    if (f.n_experts <= 0) continue;
+    for (int w : {f.gate_up, f.down, f.separate_gate_up ? f.gate : -1, f.separate_gate_up ? f.up : -1})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t)
+        if (const uint64_t s = d.weights[w].t->nbytes / uint64_t(f.n_experts); s && (!least || s < least)) least = s;
+  }
+  return least;
 }
 
 std::mutex& builtin_backends_mu() {
@@ -3693,6 +3714,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
 
   int asked_ctx = 0;
+  flyx_open_options opened_options{};
+  std::string opened_backend_opts;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -3771,6 +3794,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     uint64_t attempt_free = 0, attempt_total = 0;  // the device before this attempt's open (a fit after it opened)
     query_vram(&attempt_free, &attempt_total);
     const os::HostMemory before_open = os::host_memory();
+    opened_backend_opts = clean_backend_opts;
     bool opened = false;  // the weights fit: what ran short came after them
     if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
@@ -3832,37 +3856,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
         const int active_experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         int temp_experts = active_experts;
-        std::vector<int32_t> seed = tok_.encode(
-            "In numerical linear algebra, dense matrix multiplication achieves peak throughput when tile "
-            "dimensions align with tensor-core warp shapes and shared memory bank layouts. Consider a "
-            "sparse mixture-of-experts transformer layer routing each token to k=8 of 128 specialists "
-            "across 48 blocks: at batch width 256, 512, or 1024 rows, grouped GEMM launch overhead and "
-            "quantization scale unpacking amortize differently across FP4 and BF16 kernels. "
-            "Meanwhile, PCIe Gen5 x16 pinned host-to-device DMA sustains roughly 50.6 GB/s, whereas a "
-            "Gen4 x8 link delivers closer to 24 GB/s. For a long-context session holding 32,768 tokens "
-            "in paged key-value cache slabs, placing hot positions in VRAM while streaming cold weights "
-            "requires balancing transfer latency against per-pass compute. "
-            "def schedule_passes(tokens: int, width: int, cold_bytes: float, rate_gbps: float) -> float:\n"
-            "    passes = (tokens + width - 1) // width\n"
-            "    return passes * (cold_bytes / (rate_gbps * 1e6))\n"
-            "Historians studying medieval trade routes noted how Venetian merchants reconciled silver "
-            "florins, Florentine ledgers, and Baltic amber shipments across seasonal convoys. In "
-            "contrast, modern oceanic telemetry buoys log salinity, barometric pressure (1013.25 hPa), "
-            "thermocline depth, and dissolved oxygen every ninety seconds via low-orbit satellites. "
-            "Botanists classifying alpine lichens along granite ridges above 3,400 meters catalog "
-            "crustose colonies thriving under intense ultraviolet radiation and freeze-thaw cycles. "
-            "Architects restoring timber-framed guildhalls combine mortise-and-tenon joinery with "
-            "ultrasonic tomography to detect hidden heartwood decay without disturbing painted plaster. "
-            "SELECT region, COUNT(*) AS active_nodes, AVG(latency_ms) FROM telemetry_2026 "
-            "WHERE status = 'healthy' AND packet_loss < 0.002 GROUP BY region ORDER BY 3 ASC; "
-            "Finally, acoustic engineers tuning concert halls measure reverberation decay RT60 across "
-            "octave bands from 63 Hz to 8 kHz, adjusting suspended oak canopies and pleated velvet "
-            "draperies so orchestral strings remain warm while percussion stays crisp and articulate.");
-        if (seed.empty()) seed.push_back(0);
-        std::vector<int32_t> tok_buf;
-        tok_buf.reserve(static_cast<size_t>(compute_wide) + seed.size());
-        while (static_cast<int>(tok_buf.size()) < compute_wide) tok_buf.insert(tok_buf.end(), seed.begin(), seed.end());
-        tok_buf.resize(static_cast<size_t>(compute_wide));
+        const std::vector<int32_t> tok_buf = probe_pass_tokens(compute_wide);
         plan::PassCompute probed;
         bool grew_workspace = false;
         bool probe_failed = false;
@@ -4753,6 +4747,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (ok) {
       loaded_tiers = attempt_tiers;
+      opened_options = oo;
+      opened_options.options = opened_backend_opts.c_str();
       break;
     }
 
@@ -4970,9 +4966,30 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     measure_link_rate();
   }
   if (!layer_major_passes(err)) return false;
-  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), clean_backend_opts,
+  setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), opened_options,
                       session_limit);
   {
+    double load_streamed_bytes = 0;
+    flyx_load_estimate now{};
+    bool have_now = false;
+    if (api_->estimate_load && ((!pass_compute.empty()) || resident_layers >= 0)) {
+      uint64_t free = 0, total = 0;
+      query_vram(&free, &total);
+      have_now = query_estimate(free, total, &now) && !now.cpu_experts;
+      if (have_now && resident_layers >= 0 && now.dense_layers > resident_layers) {
+        auto every = make_open_options();
+        every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+        flyx_load_estimate all{};
+        if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+          const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+          load_streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+        }
+      }
+    }
+    {
+      std::lock_guard<std::mutex> plan_lock(plan_mu_);
+      dyn_.streamed_bytes = load_streamed_bytes;
+    }
     std::lock_guard<std::mutex> lock(pass_compute_mu_);
     pass_compute_from_cache_ = false;
     pass_compute_cache_dir_.clear();
@@ -4985,30 +5002,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     pass_compute_stale_streak_ = 0;
     pass_compute_stale_dir_ = 0;
     if (pass_compute_loaded_from_disk && !room_dir.empty() && !pass_compute_key.empty() && !pass_compute.empty() &&
-        api_->estimate_load) {
-      uint64_t free = 0, total = 0;
-      query_vram(&free, &total);
-      flyx_load_estimate now{};
-      if (query_estimate(free, total, &now) && !now.cpu_experts) {
-        pass_compute_shape_ =
-            joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
-        pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
-        if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
-          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
-          flyx_load_estimate all{};
-          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
-            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
-            pass_compute_streamed_bytes_ =
-                double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
-          }
-        }
-        pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
-        pass_compute_cache_dir_ = room_dir;
-        pass_compute_cache_key_ = pass_compute_key;
-        pass_compute_cached_ = pass_compute;
-        pass_compute_from_cache_ = true;
-      }
+        have_now) {
+      pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg,
+                                       opt_.kv == FLYX_KV_FP8);
+      pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
+      pass_compute_streamed_bytes_ = load_streamed_bytes;
+      pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
+      pass_compute_cache_dir_ = room_dir;
+      pass_compute_cache_key_ = pass_compute_key;
+      pass_compute_cached_ = pass_compute;
+      pass_compute_from_cache_ = true;
     }
   }
   if (opt_.verbose)
@@ -5092,7 +5095,7 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& open, const std::string& open_text, int session_limit) {
+                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
@@ -5107,12 +5110,12 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (!fit_experts) return off("--gpu-experts gives the split");
   if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
   if (!opt_.elastic_load) return off("the elastic load is off");
-  dyn_.open = open;
-  dyn_.open_text = open_text;
+  dyn_.open = estimate;
+  dyn_.open_text = estimate.options;
+  dyn_.open.options = dyn_.open_text.c_str();
   dyn_.estimate_free = device_.mem_free;
   dyn_.estimate_total = device_.mem_total;
-  flyx_open_options o = open;
-  o.options = dyn_.open_text.c_str();
+  flyx_open_options o = dyn_.open;
   flyx_load_estimate est{}, whole{};
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &est) != 0 ||
       est.experts_per_layer <= 0)
@@ -5128,6 +5131,8 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
   dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
+  dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
+  dyn_.prefill_row_bytes = est.prefill_row_bytes;
   dyn_.tiers = tiers;
   dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
   dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
@@ -5159,8 +5164,16 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   dyn_.widths = opt_.prefill_chunk <= 0 && !layer_major_widened_ && budget_.workspace.bytes() > 0;
   if (!workspace_at_.count(prefill_chunk_)) workspace_at_[prefill_chunk_] = held.workspace;
   plan_refresh_routes();
+  // The residency seed's step: past one device piece (flyx_memory_info::granularity) in every expert plane.  A plane's
+  // pages move by whole pieces, so a step of fewer experts than a piece holds of the plane an expert takes least of
+  // moves none of that plane's pages (Flash-Next's 512 experts a layer: a 2 MiB piece holds several of a plane), and
+  // the seed timed a call's fixed cost against no bytes.  1 where the backend reports no granularity or the model no
+  // expert planes.
+  int seed_step = 1;
+  if (const uint64_t stride = expert_plane_stride(*model_); held.granularity > 0 && stride > 0)
+    seed_step = int(std::min<uint64_t>(uint64_t(std::max(1, dyn_.shape.experts)), (held.granularity + stride - 1) / stride));
   std::string seed_err;
-  if (!plan_seed_link(&seed_err)) return off(seed_err.c_str());
+  if (!plan_seed_link(seed_step, opened, &seed_err)) return off(seed_err.c_str());
   dyn_.on = true;
   if (opt_.verbose) {
     const double rate_gb_s =
@@ -5416,6 +5429,41 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   vision_cache_.put(key, cv);
   *out = std::move(cv);
   return true;
+}
+
+std::vector<int32_t> Engine::probe_pass_tokens(int n) const {
+  std::vector<int32_t> seed = tok_.encode(
+      "In numerical linear algebra, dense matrix multiplication achieves peak throughput when tile "
+      "dimensions align with tensor-core warp shapes and shared memory bank layouts. Consider a "
+      "sparse mixture-of-experts transformer layer routing each token to k=8 of 128 specialists "
+      "across 48 blocks: at batch width 256, 512, or 1024 rows, grouped GEMM launch overhead and "
+      "quantization scale unpacking amortize differently across FP4 and BF16 kernels. "
+      "Meanwhile, PCIe Gen5 x16 pinned host-to-device DMA sustains roughly 50.6 GB/s, whereas a "
+      "Gen4 x8 link delivers closer to 24 GB/s. For a long-context session holding 32,768 tokens "
+      "in paged key-value cache slabs, placing hot positions in VRAM while streaming cold weights "
+      "requires balancing transfer latency against per-pass compute. "
+      "def schedule_passes(tokens: int, width: int, cold_bytes: float, rate_gbps: float) -> float:\n"
+      "    passes = (tokens + width - 1) // width\n"
+      "    return passes * (cold_bytes / (rate_gbps * 1e6))\n"
+      "Historians studying medieval trade routes noted how Venetian merchants reconciled silver "
+      "florins, Florentine ledgers, and Baltic amber shipments across seasonal convoys. In "
+      "contrast, modern oceanic telemetry buoys log salinity, barometric pressure (1013.25 hPa), "
+      "thermocline depth, and dissolved oxygen every ninety seconds via low-orbit satellites. "
+      "Botanists classifying alpine lichens along granite ridges above 3,400 meters catalog "
+      "crustose colonies thriving under intense ultraviolet radiation and freeze-thaw cycles. "
+      "Architects restoring timber-framed guildhalls combine mortise-and-tenon joinery with "
+      "ultrasonic tomography to detect hidden heartwood decay without disturbing painted plaster. "
+      "SELECT region, COUNT(*) AS active_nodes, AVG(latency_ms) FROM telemetry_2026 "
+      "WHERE status = 'healthy' AND packet_loss < 0.002 GROUP BY region ORDER BY 3 ASC; "
+      "Finally, acoustic engineers tuning concert halls measure reverberation decay RT60 across "
+      "octave bands from 63 Hz to 8 kHz, adjusting suspended oak canopies and pleated velvet "
+      "draperies so orchestral strings remain warm while percussion stays crisp and articulate.");
+  if (seed.empty()) seed.push_back(0);
+  std::vector<int32_t> tokens;
+  tokens.reserve(size_t(std::max(0, n)) + seed.size());
+  while (int(tokens.size()) < n) tokens.insert(tokens.end(), seed.begin(), seed.end());
+  tokens.resize(size_t(std::max(0, n)));
+  return tokens;
 }
 
 void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {

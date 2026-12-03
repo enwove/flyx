@@ -253,21 +253,24 @@ bool HybridPool::take_chunk() {
 }
 
 void HybridPool::run_chunk(Visit& v, int chunk) {
-  const int j = chunk / v.per_job, c0 = (chunk % v.per_job) * v.columns, c1 = std::min(v.N, c0 + v.columns);
+  const int j = chunk / v.per_job, local = chunk % v.per_job;
+  const bool is_up = v.up_dtype != 0 && local >= v.half_per_job;
+  const int half = v.up_dtype ? v.N / 2 : v.N;
+  const int c0 = (is_up ? local - v.half_per_job : local) * v.columns, c1 = std::min(half, c0 + v.columns);
   const HybridJob& hj = v.job[j];
   CpuGateUpJob job;
-  job.dtype = v.dtype;
+  job.dtype = is_up ? v.up_dtype : v.dtype;
   job.K = v.K;
-  job.payload = reinterpret_cast<const uint8_t*>(uintptr_t(hj.payload));
-  job.scales = reinterpret_cast<const uint16_t*>(uintptr_t(hj.scales));
-  job.gain = hj.gain;
+  job.payload = reinterpret_cast<const uint8_t*>(uintptr_t(is_up ? hj.up_payload : hj.payload));
+  job.scales = reinterpret_cast<const void*>(uintptr_t(is_up ? hj.up_scales : hj.scales));
+  job.gain = is_up ? hj.up_gain : hj.gain;
   job.x = v.box->x();
   job.dx = v.box->dx();
-  if (cpu_gate_up_f32(v.dtype)) job.xf = reinterpret_cast<const float*>(v.box->x());
+  if (cpu_gate_up_f32(job.dtype)) job.xf = reinterpret_cast<const float*>(v.box->x());
   job.rows = hj.rows;
   job.x_rows = hj.x_rows;
   job.out_rows = hj.out_rows;
-  job.out = v.down_dtype ? v.gu_scratch.data() : v.box->out();
+  job.out = (v.down_dtype ? v.gu_scratch.data() : v.box->out()) + (is_up ? half : 0);
   job.ld_out = v.down_dtype ? size_t(v.N) : size_t(v.box->ld_out);
   try {
     cpu_gate_up(job, c0, c1, isa_);
@@ -864,12 +867,18 @@ std::vector<std::pair<int, int>> HybridTuner::probe(int64_t now) {
 // rows and outputs within its arrays, and every byte of the experts' rows in pages marked readable.
 bool HybridPool::start(Box& b, uint32_t bell) {
   HybridMailbox& m = *b.box;
-  const int dtype = m.dtype, K = m.K, N = m.N, jobs = m.jobs;
+  const int dtype = m.dtype, up_dtype = m.up_dtype, K = m.K, N = m.N, jobs = m.jobs;
   const int down_dtype = m.down_dtype, down_N = m.down_N, I = m.I;
-  const int k_align = (dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
+  auto align_of = [](int dt) { return (dt == FLYX_DT_GGML_NVFP4 || dt == FLYX_DT_GGML_Q8_0) ? 32 : 256; };
+  const int k_align = align_of(dtype);
   if (!cpu_gate_up_type(dtype) || K <= 0 || K % k_align || uint32_t(K) > m.K_max || N <= 0 || jobs <= 0 ||
       jobs > kHybridMaxJobs)
     return false;
+  if (up_dtype) {
+    if (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) || N % 2 != 0 ||
+        K % align_of(up_dtype))
+      return false;
+  }
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
@@ -878,8 +887,11 @@ bool HybridPool::start(Box& b, uint32_t bell) {
       return false;
   }
   Visit& v = visits_[(visit_id_ + 1) & 1];
-  const size_t gu_p_bytes = size_t(N) * size_t(K) * size_t(cpu_gate_up_stride(dtype)) / 256,
-               gu_s_bytes = size_t(N) * size_t(K) * size_t(cpu_gate_up_scale_bytes(dtype)) / 256;
+  const int half = up_dtype ? N / 2 : N;
+  const size_t gu_p_bytes = size_t(half) * size_t(K) * size_t(cpu_gate_up_stride(dtype)) / 256,
+               gu_s_bytes = size_t(half) * size_t(K) * size_t(cpu_gate_up_scale_bytes(dtype)) / 256;
+  const size_t up_p_bytes = up_dtype ? size_t(half) * size_t(K) * size_t(cpu_gate_up_stride(up_dtype)) / 256 : 0,
+               up_s_bytes = up_dtype ? size_t(half) * size_t(K) * size_t(cpu_gate_up_scale_bytes(up_dtype)) / 256 : 0;
   const size_t down_p_bytes =
                    down_dtype ? size_t(down_N) * size_t(I) * size_t(cpu_gate_up_stride(down_dtype)) / 256 : 0,
                down_s_bytes =
@@ -893,6 +905,9 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     if (!readable(reinterpret_cast<const void*>(uintptr_t(job.payload)), gu_p_bytes) ||
         !readable(reinterpret_cast<const void*>(uintptr_t(job.scales)), gu_s_bytes))
       return false;
+    if (up_dtype && (!readable(reinterpret_cast<const void*>(uintptr_t(job.up_payload)), up_p_bytes) ||
+                     !readable(reinterpret_cast<const void*>(uintptr_t(job.up_scales)), up_s_bytes)))
+      return false;
     if (down_dtype && (!readable(reinterpret_cast<const void*>(uintptr_t(job.down_payload)), down_p_bytes) ||
                        !readable(reinterpret_cast<const void*>(uintptr_t(job.down_scales)), down_s_bytes)))
       return false;
@@ -900,14 +915,16 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.box = b.box;
   v.gen = bell;
   v.dtype = dtype;
+  v.up_dtype = up_dtype;
   v.K = K;
   v.N = N;
   v.jobs = jobs;
   // About three chunks a worker, of whole 32-column runs.
   const int target = std::max(1, int(workers_.size()) * 3);
-  const int columns = std::clamp(((N * jobs + target - 1) / target + 31) / 32 * 32, 32, N);
+  const int columns = std::clamp(((N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, half), half);
   v.columns = columns;
-  v.per_job = (N + columns - 1) / columns;
+  v.half_per_job = (half + columns - 1) / columns;
+  v.per_job = up_dtype ? 2 * v.half_per_job : v.half_per_job;
   v.gu_chunks = jobs * v.per_job;
   v.down_dtype = down_dtype;
   v.down_N = down_N;
@@ -915,7 +932,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.situ_beta = m.situ_beta;
   v.situ_linear_beta = m.situ_linear_beta;
   if (down_dtype) {
-    const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, 32, down_N);
+    const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, down_N), down_N);
     v.down_columns = dcols;
     v.down_per_job = (down_N + dcols - 1) / dcols;
     v.down_chunks = jobs * v.down_per_job;

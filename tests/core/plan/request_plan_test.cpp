@@ -174,7 +174,7 @@ int main() {
     // plan, but a request like it moves back at its boundary, for a switch's time: each later one loses that at most.
     const plan::RequestSpan doc_then_shorts[] = {span(524288, 256), span(2884, 256), span(2884, 256)};
     const double uncapped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma);
-    const double back_ms = plan::switch_ms(pages, link);
+    const double back_ms = plan::switch_ms(pages, link, plan::PageWay::shrink);
     const double capped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma, back_ms);
     check(uncapped < -10 * back_ms && capped >= -back_ms && capped < 0,
           "later requests' losses capped at the switch back (" + std::to_string(uncapped) + " ms uncapped, " +
@@ -182,18 +182,19 @@ int main() {
     {  // A move that took longer than its price scales the next ones' (LinkModel::switch_scale, the most measured).
       plan::LinkModel scaled = link;
       scaled.switch_scale = 2.8;
-      check(std::abs(plan::switch_ms(pages, scaled) - 2.8 * plan::switch_ms(pages, link)) < 1e-6 &&
-                plan::switch_ms(pages, link) == back_ms,
+      check(std::abs(plan::switch_ms(pages, scaled, plan::PageWay::shrink) -
+                     2.8 * plan::switch_ms(pages, link, plan::PageWay::shrink)) < 1e-6 &&
+                plan::switch_ms(pages, link, plan::PageWay::shrink) == back_ms,
             "a move's price scaled by the most a move took against it");
     }
     plan::LinkModel measured = link;  // a switch's remaps as measured on the mapped path: 1.5 s besides its copies
-    measured.switch_fixed_ms = 1500;
+    measured.grow.fixed_ms = 1500;
     const auto fewer = plan::judge_switch(shape, kJoint, kElastic, span(2884, 16), pages, 0, measured, policy, false);
     check(!fewer.go && fewer.gain_ms > 0,
           "a 16-token reply alone does not pay for a 1.8 s switch (" + fewer.why + ")");
     // the margin: just above 3x the switch's time over the horizon goes, just below it does not; a reversal needs twice
     plan::LinkModel exact = link;
-    exact.switch_fixed_ms = 0;
+    exact.grow.fixed_ms = 0;
     const double over = back.gain_ms + (policy.horizon - 1) * after_shorts;
     const uint64_t at_margin = uint64_t(over / policy.cost_factor * plan::kDefaultLinkBytesPerMs);
     auto judge = [&](uint64_t bytes, bool reverses, const plan::SwitchPolicy& p) {
@@ -213,13 +214,13 @@ int main() {
     // and back at the state's own rate, which the scale leaves alone (a long state's legs are not a page's overrun).
     {
       plan::LinkModel m = link;
-      m.switch_bytes_per_ms = 4e6;  // 4 GB/s
-      m.switch_fixed_ms = 50;
+      m.grow = {4e6, 50};    // 4 GB/s
+      m.shrink = {8e6, 25};  // another way's price: what a grow costs is the grow's
       m.state_bytes_per_ms = 1e6;   // 1 GB/s out and back
       const uint64_t gb = 1000000000ull;
-      const double plain = plan::switch_ms(gb, m), with_state = plan::switch_ms(gb, m, 2 * gb);
+      const double plain = plan::switch_ms(gb, m, plan::PageWay::grow), with_state = plan::switch_ms(gb, m, plan::PageWay::grow, 2 * gb);
       m.switch_scale = 4;
-      const double scaled = plan::switch_ms(gb, m), scaled_state = plan::switch_ms(gb, m, 2 * gb);
+      const double scaled = plan::switch_ms(gb, m, plan::PageWay::grow), scaled_state = plan::switch_ms(gb, m, plan::PageWay::grow, 2 * gb);
       check(std::abs(plain - 300) < 1e-6 && std::abs(with_state - plain - 4000) < 1e-6 &&
                 std::abs(scaled - 1200) < 1e-6 && std::abs(scaled_state - scaled - 4000) < 1e-6,
             "a move's price: pages scaled by the worst overrun, the state at its own rate (" +
@@ -227,8 +228,8 @@ int main() {
                 std::to_string(scaled_state) + " ms)");
       m.switch_scale = 1;
       m.relayout_ms = 100;  // the rest of a move, unscaled, beside the pages and the state
-      check(std::abs(plan::switch_ms(gb, m) - 400) < 1e-6 && std::abs(plan::switch_ms(0, m) - 150) < 1e-6,
-            "a move's relayout time added once, unscaled (" + std::to_string(plan::switch_ms(gb, m)) + " ms)");
+      check(std::abs(plan::switch_ms(gb, m, plan::PageWay::grow) - 400) < 1e-6 && std::abs(plan::switch_ms(0, m, plan::PageWay::grow) - 150) < 1e-6,
+            "a move's relayout time added once, unscaled (" + std::to_string(plan::switch_ms(gb, m, plan::PageWay::grow)) + " ms)");
       m.relayout_ms = 0;
       const auto light = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
                                             policy, false);

@@ -154,6 +154,9 @@ uint64_t g_seq_alloc_on_prefill = 0, g_seq_alloc_live = 0;
 int g_prefill_fail_rows = 0;
 std::function<int(int, int)> g_pass_ms_fn;
 int g_pass_call_idx = 0;
+// Passes of more rows than this (0: none) are the load's prefill loan probe's (Engine::time_loan_passes) in tests
+// whose prompts are all narrower: counted, their compute skipped, timed at a constant cost a row.
+int g_probe_rows = 0;
 bool g_fault_under_reserve = false, g_faulted = false;
 // And a device whose allocator refuses the scratch sequence where the free memory less its floor does not hold it.
 bool g_scratch_refuse = false;
@@ -809,7 +812,10 @@ int hook_seq_new(flyx_bmodel* m, int32_t capacity, flyx_seq** out) {
   return rc;
 }
 
+flyx_seq* g_mock_read_seq = nullptr;  // the sequence whose next read a mocked pass answers
+
 void hook_seq_free(flyx_seq* s) {
+  if (s == g_mock_read_seq) g_mock_read_seq = nullptr;  // a pass never read (no sampling): not a later sequence's
   g_backend->seq_free(s);
   g_scratch_live -= std::min(g_scratch_live, g_scratch_bytes);
   g_seq_alloc_live = 0;
@@ -817,7 +823,6 @@ void hook_seq_free(flyx_seq* s) {
 
 std::vector<std::pair<int, int>> g_pass_ms;  // (rows, sleep ms) for pass-compute timing tests
 bool g_pass_ms_mock = false;                 // skip cpu_ref work during mocked timing passes
-flyx_seq* g_mock_read_seq = nullptr;
 uint64_t g_prefill_module_bytes = 0;         // persistent driver/module VRAM consumed on first >=256-row prefill
 bool g_prefill_module_charged = false;
 
@@ -849,6 +854,10 @@ int hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, co
       if (target - os::now_ms() > 20.0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   };
+  if (g_probe_rows > 0 && n > g_probe_rows) {
+    wait_or_advance_ms(std::max(1, n / 1024));
+    return 0;
+  }
   if (g_pass_ms_fn) {
     const int ms = g_pass_ms_fn(n, g_pass_call_idx++);
     if (ms >= 0) {
@@ -1027,6 +1036,7 @@ void reset_hooks() {
   g_prefill_fail_rows = 0;
   g_pass_ms_fn = nullptr;
   g_pass_call_idx = 0;
+  g_probe_rows = 0;
   g_fault_under_reserve = g_faulted = false;
   g_scratch_refuse = false;
   g_ws_rows = 0;
@@ -1107,6 +1117,7 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     eo.speculative = false;
     eo.drafter = "none";
     eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+    g_probe_rows = 1024;  // these loads' prompts take at most 510 rows
     return eo;
   };
   std::string err;

@@ -25,7 +25,9 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   // writes the stage buffer here, and every gate|up call comes before the first down call (begin_down resets this).
   MoeStaged staged = MoeStaged::none;
   MoeStaged* const stage_record = opts(L).moe_stage_once ? &staged : nullptr;
-  auto launch = [&](bool down, const ExpertMat& mat, int first) {
+  enum class Proj { gate, up, down };
+  const bool stacked_fused = fused && !f.separate_gate_up;
+  auto launch = [&](Proj proj, const ExpertMat& mat, int first) {
     const int capacity = mat.q && moe_nvfp4_vec(L, ps.rows) ? std::min(whole, FLYX_MAX_ROWS) : whole;
     for (int base = 0; base < ps.rows;) {
       int rows = std::min(ps.rows - base, capacity);
@@ -39,9 +41,13 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
       // A call over part of the pass (vec kernels' 16 rows) has other rows: it neither reuses nor leaves a staging.
       if (rows != ps.rows) staged = MoeStaged::none;
       const BankRange bank{first, mat.n_experts, rows == ps.rows ? stage_record : nullptr};
-      if (down) {
+      if (proj == Proj::down) {
         moe_bank_down(act, I, mat, ids, b.moe_w + size_t(base) * K, rows, K, H, I, out + size_t(base) * H, H,
                       accumulate, &sc, L, nullptr, 0, {bank, true});
+      } else if (f.separate_gate_up) {
+        float* gu = b.moe_gu + size_t(base) * K * 2 * I + (proj == Proj::up ? I : 0);
+        moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, 0.f, 0.f, false, gu, 2 * I, &sc, L, false,
+                         nullptr, bank);
       } else {
         float* gu = b.moe_gu + size_t(base) * K * 2 * I;
         moe_bank_gate_up(b.h + size_t(base) * H, H, mat, ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
@@ -51,26 +57,32 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     }
   };
   struct BankJob {
-    bool down;
+    Proj proj;
     int first, count;
     const uint8_t* src;
     size_t bytes;
   };
+  auto cold_of = [&](Proj proj) -> const ColdMatrix& {
+    return proj == Proj::down ? *f.cold_down : proj == Proj::up ? *f.cold_up : *f.cold_gu;
+  };
   std::vector<BankJob> jobs;
-  for (bool down : {false, true}) {
-    const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
+  auto push_jobs = [&](Proj proj) {
+    const ColdMatrix& cold = cold_of(proj);
     const auto& bank = cold.bank;
     size_t offset = 0;
     for (int first = cold.first; first < f.n_experts;) {
       const int n = std::min<int>(int(bank.count), f.n_experts - first);
       const size_t bytes = bank.bytes(n);
-      jobs.push_back({down, first, n, cold.archive_data() + offset, bytes});
+      jobs.push_back({proj, first, n, cold.archive_data() + offset, bytes});
       offset += bytes;
       first += n;
     }
-  }
+  };
+  push_jobs(Proj::gate);
+  if (f.separate_gate_up) push_jobs(Proj::up);
+  push_jobs(Proj::down);
   auto make_mat = [&](const BankJob& job, uint8_t* dev) {
-    const ColdMatrix& cold = job.down ? *f.cold_down : *f.cold_gu;
+    const ColdMatrix& cold = cold_of(job.proj);
     const auto& bank = cold.bank;
     ExpertMat mat{};
     mat.N = cold.rows;
@@ -101,22 +113,22 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
   // bank, launched once in the order staging them a bank at a time takes.
   if (auto& hold = ws.layer_hold; hold.f == &f && hold.pipe && ps.sub >= 0) {
     const bool last = ps.sub + 1 == ps.subs;
-    auto held = [&](bool down) {
-      const int i = down ? 1 : 0;
+    auto held = [&](Proj proj) {
+      const int i = proj == Proj::down ? 1 : 0;
       if (!hold.waited[i]) hold.pipe->wait(size_t(i));
       hold.waited[i] = true;
-      const ColdMatrix& cold = down ? *f.cold_down : *f.cold_gu;
-      const BankJob every{down, cold.first, f.n_experts - cold.first, nullptr, 0};
-      launch(down, make_mat(every, hold.dev[i]), cold.first);
+      const ColdMatrix& cold = cold_of(proj);
+      const BankJob every{proj, cold.first, f.n_experts - cold.first, nullptr, 0};
+      launch(proj, make_mat(every, hold.dev[i]), cold.first);
       if (last && hold.pipe->pending(size_t(i))) hold.pipe->release(size_t(i));
     };
-    if (f.gate_up.n_experts) launch(false, f.gate_up, 0);
-    held(false);
+    if (f.gate_up.n_experts) launch(Proj::gate, f.gate_up, 0);
+    held(Proj::gate);
     staged = MoeStaged::none;  // down reads the activations, not the normed rows (as begin_down below)
-    if (!fused)
+    if (!stacked_fused)
       situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
-    if (f.down.n_experts) launch(true, f.down, 0);
-    held(true);
+    if (f.down.n_experts) launch(Proj::down, f.down, 0);
+    held(Proj::down);
     moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
                   scratch.down16);
     return;
@@ -130,34 +142,52 @@ void streamed_prefill(ColdWorkspace& ws, const Pass& ps, const MoeBlock& f, cons
     cur_slot = ws.next_slot++ % 2;
     cur_dev = pipe.enqueue(cur_slot, jobs[0].src, jobs[0].bytes);
   }
-  if (f.gate_up.n_experts) launch(false, f.gate_up, 0);
+  if (f.gate_up.n_experts) launch(Proj::gate, f.gate_up, 0);
   if (bounce && !jobs.empty()) {
     cur_slot = ws.next_slot++ % 2;
     cur_dev = pipe.enqueue(cur_slot, jobs[0].src, jobs[0].bytes);
   }
-  bool started_down = false;
+  bool started_up = !f.separate_gate_up, started_down = false;
+  auto begin_up = [&] {
+    if (started_up) return;
+    started_up = true;
+    if (f.up.n_experts) launch(Proj::up, f.up, 0);
+  };
   auto begin_down = [&] {
     if (started_down) return;
     started_down = true;
     staged = MoeStaged::none;  // down reads the activations, not the normed rows
-    if (!fused)
+    if (!stacked_fused)
       situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, ps.rows * K, L.st, exact_situ);
-    if (f.down.n_experts) launch(true, f.down, 0);
+    if (f.down.n_experts) launch(Proj::down, f.down, 0);
   };
   for (size_t i = 0; i < jobs.size(); ++i) {
     const auto& job = jobs[i];
-    if (job.down) begin_down();
+    if (job.proj == Proj::up) begin_up();
+    if (job.proj == Proj::down) {
+      begin_up();
+      begin_down();
+    }
     pipe.wait(cur_slot);
-    launch(job.down, make_mat(job, cur_dev), job.first);
+    launch(job.proj, make_mat(job, cur_dev), job.first);
     pipe.release(cur_slot);
     if (i + 1 < jobs.size()) {
       cur_slot = ws.next_slot++ % 2;
       cur_dev = pipe.enqueue(cur_slot, jobs[i + 1].src, jobs[i + 1].bytes);
     }
   }
+  begin_up();
   begin_down();
   moe_sum_slots(scratch.down_buf, b.moe_w, ps.rows, K, H, out, accumulate, L.st, opts(L).moe_q8_fast,
                 scratch.down16);
+}
+bool same_cold_input(const ColdMatrix& a, const ColdMatrix& b, bool vec) {
+  const bool aq = a.uses_quant(), bq = b.uses_quant();
+  if (aq != bq) return false;
+  if (aq) return a.ggml == b.ggml && a.max_isa == b.max_isa;
+  if (a.q8 != b.q8 || a.a16h != b.a16h) return false;
+  if (a.q8 && a.max_isa != b.max_isa) return false;
+  return vec || a.nvfp4 == b.nvfp4;
 }
 // The host side of one chunk of a visit once its routes and inputs are in host memory (ws.ids, ws.input): the cold
 // pairs' rows into ws.cpu_slots, and the counters.  The launching thread runs it for the visits it waits on itself, the
@@ -170,10 +200,13 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
     if (e < 0 || e >= f.n_experts) throw std::runtime_error("invalid MoE router expert ID");
     if (e >= f.cold_gu->first) ws.cold.push_back(slot);
   }
+  const size_t expert_bytes = f.cold_gu->stride * f.cold_gu->rows +
+                              (f.cold_up ? f.cold_up->stride * f.cold_up->rows : 0) +
+                              f.cold_down->stride * f.cold_down->rows;
   if (t) {
     t->pairs += rows * K;
     t->cold += ws.cold.size();
-    t->bytes += ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
+    t->bytes += ws.cold.size() * expert_bytes;
   }
   // A round's routed and cold pairs, counted always: the plan chooser reads them (plan_facts).
   if (round) {
@@ -188,17 +221,39 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
   if (ws.cold.empty()) return;
   auto start = ws.stats.verbose || t || round ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
+  const bool distinct_up = f.cold_up && !same_cold_input(*f.cold_gu, *f.cold_up, vec);
+  if (distinct_up) {
+    if (f.cold_up->uses_quant()) {
+      const size_t need = size_t(rows) * size_t(H / 32);
+      if (ws.up_q8.size() < need) ws.up_q8.resize(need);
+    } else {
+      const size_t need = size_t(rows) * size_t(H);
+      if (ws.up_input.size() < need) ws.up_input.resize(need);
+    }
+  }
   int last_row = -1;
   for (int slot : ws.cold) {
     const int row = slot / K;
     if (row != last_row) {
+      float* in_row = ws.input + size_t(row) * H;
+      if (distinct_up) {
+        if (f.cold_up->uses_quant()) {
+          f.cold_up->quantize(in_row, ws.up_q8.data() + size_t(row) * (H / 32));
+        } else {
+          float* u_row = ws.up_input.data() + size_t(row) * H;
+          std::copy_n(in_row, H, u_row);
+          f.cold_up->prepare(u_row, vec);
+        }
+      }
       if (f.cold_gu->uses_quant())
-        f.cold_gu->quantize(ws.input + size_t(row) * H, ws.gu_q8.data() + size_t(row) * (H / 32));
+        f.cold_gu->quantize(in_row, ws.gu_q8.data() + size_t(row) * (H / 32));
       else
-        f.cold_gu->prepare(ws.input + size_t(row) * H, vec);
+        f.cold_gu->prepare(in_row, vec);
     }
     last_row = row;
   }
+  const float* up_values = distinct_up && !f.cold_up->uses_quant() ? ws.up_input.data() : ws.input;
+  const ColdQ8* up_q8 = distinct_up && f.cold_up->uses_quant() ? ws.up_q8.data() : ws.gu_q8.data();
   // Group identical weight reads while preserving the router's slot order in the output.
   if (rows > 1) std::sort(ws.cold.begin(), ws.cold.end(), [&](int a, int b) { return ws.ids[a] < ws.ids[b]; });
   std::array<int, ColdShape::chunk * kMoeRouteMaxTopK + 1> starts;
@@ -216,10 +271,11 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
   };
   if (ws.cold_pool) {
     cold_visit(*ws.cold_pool, {f.cold_gu.get(), f.cold_down.get(), group, f.situ_beta, f.situ_linear_beta, ws.input,
-                               ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots, prepare_down});
+                               ws.gu_q8.data(), ws.act.data(), ws.down_q8.data(), ws.cpu_slots, prepare_down,
+                               f.cold_up.get(), up_values, up_q8});
   } else {
-    f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(),
-                       ws.act.data());
+    f.cold_gu->project(ws.pool, group, true, f.situ_beta, f.situ_linear_beta, ws.input, ws.gu_q8.data(), ws.act.data(),
+                       f.cold_up.get(), up_values, up_q8);
     for (int slot : ws.cold) prepare_down(slot);
     f.cold_down->project(ws.pool, group, false, 0.f, 0.f, ws.act.data(), ws.down_q8.data(), ws.cpu_slots);
   }
@@ -229,8 +285,7 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
     ws.stats.cpu_seconds += dt;
     if (round) {
       ws.stats.decode_cpu += dt;
-      ws.stats.decode_bytes +=
-          ws.cold.size() * (f.cold_gu->stride * f.cold_gu->rows + f.cold_down->stride * f.cold_down->rows);
+      ws.stats.decode_bytes += ws.cold.size() * expert_bytes;
     }
     if (t) t->cpu += dt * 1e6;
   }
@@ -239,7 +294,9 @@ void cold_rows(ColdWorkspace& ws, const MoeBlock& f, int rows, bool vec, bool ro
 
 bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f) {
   auto* ws = ps.s->m->offload ? ps.s->m->offload->experts() : nullptr;
-  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || !f.cold_gu || !f.cold_down) return false;
+  if (!ws || ps.round || !ws->staging.stream() || ws->staging.bounce(0) || f.separate_gate_up || !f.cold_gu ||
+      !f.cold_down)
+    return false;
   const ColdMatrix* cold[2] = {f.cold_gu.get(), f.cold_down.get()};
   for (int i = 0; i < 2; ++i) {
     const size_t n = size_t(f.n_experts - cold[i]->first);
@@ -384,11 +441,35 @@ void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, flo
       if (t) CK(cudaEventRecord(ws.timer[0], L.st));
       if (f.gate_up.n_experts) {
         if (!mapped_chunk) moe_resident_ids(ids, ws.resident_ids, rows * K, f.gate_up.n_experts, L.st);
-        moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
-                    fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, L);
-        if (!fused)
-          situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st,
-                    moe_situ_exact(L, ps.rows, f.gate_up));
+        if (f.separate_gate_up) {
+          const bool sep_q8 = fused && ps.round && moe_round_q8(f.gate_up, rows, K, H, sc, L) &&
+                              moe_round_q8(f.up, rows, K, H, sc, L);
+          const bool same_q8_fmt =
+              f.gate_up.packed() == f.up.packed() &&
+              (f.gate_up.packed() ? f.gate_up.blk.dtype == f.up.blk.dtype : (f.gate_up.q && f.up.q));
+          const bool sep_fuse = sep_q8 && same_q8_fmt && f.gate_up.N == I && f.up.N == I && rows <= FLYX_MAX_ROWS;
+          const bool exact_situ = moe_situ_exact(L, ps.rows, f.gate_up);
+          if (sep_fuse) {
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, true,
+                        b.moe_act, I, sc, L, false, nullptr, &f.up);
+          } else if (sep_q8) {
+            const bool need_mins = moe_q8_mins(f.gate_up) || moe_q8_mins(f.up);
+            moe_stage_q8(input, H, H, rows, *sc, need_mins, L.st);
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu, 2 * I, sc, L, true);
+            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu + I, 2 * I, sc, L, true);
+            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st, exact_situ);
+          } else {
+            moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu, 2 * I, sc, L);
+            moe_gate_up(input, H, f.up, ws.resident_ids, rows, K, I, H, 0, 0, false, b.moe_gu + I, 2 * I, sc, L);
+            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st, exact_situ);
+          }
+        } else {
+          moe_gate_up(input, H, f.gate_up, ws.resident_ids, rows, K, I, H, f.situ_beta, f.situ_linear_beta, fused,
+                      fused ? b.moe_act : b.moe_gu, fused ? I : 2 * I, sc, L);
+          if (!fused)
+            situ_rows(b.moe_gu, 2 * I, I, f.situ_beta, f.situ_linear_beta, b.moe_act, I, rows * K, L.st,
+                      moe_situ_exact(L, ps.rows, f.gate_up));
+        }
         // One down projection per pair. The scratch holds chunk_rows * max_top_k pairs and all their input rows.
         MoeScratch pairs{};
         if (sc) {

@@ -55,18 +55,6 @@ void say_cpu_path(const std::string& why) {
                why.empty() ? "mapped expert pages unavailable" : why.c_str());
 }
 
-// MoE layers of separately stored gate and up off the mapped path: every expert on the device (OffloadPlan).
-void say_separate_resident(int layers, const std::string& why) {
-  static std::mutex mu;
-  static std::set<std::string> said;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!said.insert(std::to_string(layers) + why).second) return;
-  std::fprintf(stderr,
-               "flyx-cuda: %d MoE layers whose gate and up are stored apart keep every expert on the GPU: their cold "
-               "experts take mapped expert pages only, the CPU path's kernels stack gate|up (%s)\n",
-               layers, why.empty() ? "mapped expert pages unavailable" : why.c_str());
-}
-
 // The state indices of the description -> this backend's tables.
 struct StateMap {
   std::vector<int> kv, gdn, sconv, index;  // per description state: index in StateTable::kv / ::gdn / ::sconv, else -1
@@ -850,15 +838,12 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   f.separate_gate_up = b.separate_gate_up != 0;
   if (f.separate_gate_up) {
-    // Gate, up and down take mapped pages as stacked gate|up and down do (the same kernels, any split's tokens); off
-    // the mapped path they stay whole on the device (OffloadPlan::separate_resident: the CPU path stacks gate|up).
     const int hot = plan.hot[b.gate];
-    if (hot < b.n_experts && (!plan.direct || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
-      throw std::logic_error("separately stored gate and up take cold experts only on mapped pages, all at one split");
-    std::shared_ptr<ColdMatrix> gate_cold, up_cold, down_cold;
-    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, gate_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
-    f.up = L.expert_mat(b.up, hot, plan.direct, up_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
-    f.down = L.expert_mat(b.down, hot, plan.direct, down_cold, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
+    if (hot < b.n_experts && (plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+      throw std::logic_error("separately stored gate, up and down must share one expert split");
+    f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
+    f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
+    f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
     if (plan.direct && hot < b.n_experts)
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
@@ -1958,7 +1943,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
 
   auto offload = plan_offload(d, m->opt);
   if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt)) say_cpu_path(offload.cpu_why);
-  if (offload.separate_resident) say_separate_resident(offload.separate_resident, offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2015,10 +1999,11 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         p.state = state_of(sm.sconv, b.ple.state, "PLE");
         const auto& t = *L.t(b.ple.table);
         p.dtype = t.dtype;
+        p.scale = t.dtype == FLYX_DT_F8E4M3 ? float(L.scale_of(b.ple.table)) : 1.f;
         p.stride = size_t(t.nbytes / t.shape[0]);
         expect(t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ||
-                   t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 || t.dtype == FLYX_DT_GGML_Q8_0 ||
-                   t.dtype == FLYX_DT_GGML_IQ4_NL,
+                   t.dtype == FLYX_DT_F8E4M3 || t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 ||
+                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL,
                "unsupported packed PLE table dtype");
         auto upload = [&](const uint64_t* src, int count) {
           auto* dst = m->alloc<uint64_t>(count);
@@ -2537,11 +2522,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       }
     } else if (b.kind == FLYX_BLOCK_MOE) {
       // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
-      // Separately stored gate and up give up experts on mapped pages only (OffloadPlan::separate_resident); whether the
-      // driver maps them is asked only where the split leaves the layer cold experts, as make_plan asks it.
-      if (!b.moe.separate_gate_up || bo.gpu_experts >= b.moe.n_experts ||
-          (bo.expert_direct && expert_pages_supported()))
-        out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
+      out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
       if (is_mtp_blk[size_t(i)]) {
         mark_norm(is_drafter, b.moe.norm);
         for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router, b.moe.shared_gate, b.moe.shared_up,
