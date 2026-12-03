@@ -4831,6 +4831,48 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
   }
 }
 
+// Sequences whose caches keep a low-bit copy for the rounds past a switch (kv_method auto, the switch at 48
+// positions): the rounds before it share, and write each sequence's copy as they go; the rounds that reach it read
+// the copy, each sequence's own (launch_batch runs those one after the other).  Each sequence gets the entries of
+// its rounds alone throughout and ends in their state: the copy its shared rounds wrote is the one its own write.
+void test_shared_copy(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  const flyx_gen_params greedy = greedy_params();
+  for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
+    const std::string what =
+        std::string("a low-bit copy past 48 positions, ") + (kv == FLYX_KV_FP8 ? "FP8" : "binary16") + " K/V";
+    StderrCapture log(dir / "shared_copy.log");
+    int launched = 0;
+    {
+      auto e = load_engine(model, "cuda",
+                           {.speculative = true,
+                            .lookup = true,
+                            .prefill_chunk = 32,
+                            .width = kChosen,
+                            .kv = kv,
+                            .kv_method = "auto",
+                            .drafter = "dspark",
+                            .drafter_files = {dspark},
+                            .backend_opts = "strata_denom=8,strata_least=1,strata_from=48",
+                            .verbose = 1});
+      auto width = [&](int w) -> flyx_plan* {
+        for (size_t i = 0; i < e->widths().size(); ++i)
+          if (e->widths()[i] == w) return e->round_plan(i);
+        throw std::runtime_error("no round of " + std::to_string(w) + " drafts");
+      };
+      launched = shared_rounds(e.get(),
+                               {{seeded_prompt(20, 10, 7), width(0), 0, greedy},
+                                {seeded_prompt(16, 30, 11), width(2), 0, greedy},
+                                {seeded_prompt(9, 50, 13), width(1), 0, greedy},
+                                {seeded_prompt(12, 70, 17), width(0), 0, greedy}},
+                               what, 44);
+    }
+    const long ran = shared_rounds_reported(log.finish());
+    check(ran > 0 && ran < launched,
+          what + ": the rounds before the switch ran together, those that read the copy one after the other (" +
+              std::to_string(ran) + " of " + std::to_string(launched) + ")");
+  }
+}
+
 // Requests through the scheduler, whose sessions share rounds: four at once, one of them sampling with a seed, each
 // give the reply they give alone, plain decoding and with DSpark.
 void test_scheduler_shared(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
@@ -6024,6 +6066,7 @@ int main(int argc, char** argv) {
                   " paired batches) == fresh");
       }
       test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
+      test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
       test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());
 
       // ---- 4. Mixed quantization GGUF with BF16 and F32 sinks/taps, plus Q8 DSpark ----
