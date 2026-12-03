@@ -3086,6 +3086,14 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
+  // A stack of relative-position attention whose sequences share rounds: the tables its sequences' kernels find
+  // their rows' sequence in (regions/batch_rel.cpp seq_tables).
+  if (m->need.max_bank > 0 && !m->states.sconv.empty() && !serial_batch_model(m)) {
+    B->seq_entries = m->states.sconv.size() * size_t(FLYX_MAX_ROWS);
+    B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
+    B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
+    for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));
+  }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));

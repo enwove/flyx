@@ -732,6 +732,14 @@ struct BatchRounds {
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
+  // A stack of relative-position attention (regions/batch_rel.cpp): the round's tables on the device, seq_entries
+  // RelSeq (FLYX_MAX_ROWS a ShortConv state: a row's sequence in that state's launches), written for each round from
+  // one of kSeqSlots page-locked copies in turn; seq_ev: a slot's last upload has run.  Null: none.
+  static constexpr int kSeqSlots = 4;
+  RelSeq *seq_dev = nullptr, *seq_host = nullptr;
+  size_t seq_entries = 0;
+  unsigned seq_slot = 0;
+  cudaEvent_t seq_ev[kSeqSlots]{};
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
@@ -741,6 +749,8 @@ struct BatchRounds {
   std::mutex mu;
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
+    for (cudaEvent_t e : seq_ev)
+      if (e) cudaEventDestroy(e);
     if (done) cudaEventDestroy(done);
     destroy_side(side);
     if (st) cudaStreamDestroy(st);
@@ -2212,6 +2222,8 @@ struct BatchPass {
   RowView v;               // all the rows
   int rows = 0;
   bool cert = false;       // every sequence chooses with the certified head
+  // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's.
+  const RelSeq *seqs = nullptr, *seqs_dev = nullptr;
 };
 void run_batch(const BatchPass& bp);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,

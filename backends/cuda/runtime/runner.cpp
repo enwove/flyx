@@ -2486,6 +2486,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
                          ((copy_epoch + 1) << 5)};
     }
     key.cert = bp.cert;
+    seq_tables(B, &bp);  // (a stack of relative-position attention: its sequences' tables, ahead of the round)
     ++B.launched;
     B.rows += rows;
     B.sequences += n;

@@ -102,16 +102,27 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // regions/batch_rel.cpp: a round of several sequences through relative-position attention and MoE blocks.  Their
 // layers run once on every row of the round (rel_attn_layer and moe_layer on SharedRows::all, a pass with
-// Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that pass:
+// Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that pass, in
+// one launch for all of them (one_launch: the fused layers; the round's table says which sequence a row is, seq_tables)
+// or a launch a sequence (the generic ones):
 // shortconv_seqs: the ShortConv of rows x (ldx apart; C channels from ch_off of the ShortConv state `sconv`; dyn: a
 // global layer's taps, n_heads x conv a row) into out, each sequence's rows through its own window and replay as its
 // own round's shortconv_pass takes them (plain decoding writes the next window, a round with drafts the replay);
-// rel_attention_seqs: rel_attn_prep and rel_attention on each sequence's rows of the round's projections (k_dyn,
-// v_dyn: a global layer's taps), its K/V written to and read from its own cache at its positions, the attention's
-// float32 rows in the round's act (kv_conv: K's and V's ShortConv in the prep kernel, rel_attn_layer's fuse_kv_sc).
+// rel_attn_seqs: rel_attn_prep and rel_attention on each sequence's rows of the round's projections (k_dyn, v_dyn: a
+// global layer's taps; kv_conv: K's and V's ShortConv in the prep kernel, rel_attn_layer's fuse_kv_sc), its K/V
+// written to and read from its own cache at its positions.  The attention's rows: float32 in the round's act (false),
+// or where one launch writes every sequence's, the out projection's own input rows in the scratch (true: its 8-bit
+// rows with q8_rows, else with split_rows its three bf16 parts).
 void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
-                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src);
-void rel_attention_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv);
+                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src,
+                    bool one_launch);
+bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,
+                   bool one_launch, bool q8_rows, bool split_rows);
+// The round's tables for those launches, an entry a row for each ShortConv state (a block's visit: its K/V cache
+// too): written for this round's sequences and sent to the device on the batch's stream ahead of the round
+// (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.  Nothing where the model
+// has none (BatchRounds::seq_dev).
+void seq_tables(BatchRounds& B, BatchPass* bp);
 // The round's rows all together, for run_batch: the pass its row-by-row layers take, with the residual's state
 // between the nodes as a sequence's own pass keeps it (forward_nodes' ResState; a stack with an AttnRes bank).
 // before: a sublayer's pending ShortConv lands in x ahead of a node that does not take it itself; bank_node: the
