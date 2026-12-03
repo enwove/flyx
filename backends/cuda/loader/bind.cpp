@@ -2786,6 +2786,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   out->draft_compact_savings = cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0;
   out->offload_pinned_bytes = offload.pinned_bytes;
   out->offload_pageable_bytes = offload.pageable_bytes;
+  out->offload_stream_bytes = streamed.host_bytes;
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split;
   // not under q8x on an NVFP4 expert file (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the
   // GPU's order give the GPU's bits at every placement), unless expert_split_strict asks for the report before q8x.

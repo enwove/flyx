@@ -1291,6 +1291,10 @@ typedef struct {
    * session's own buffers) and min_runtime_bytes (which AUTO's switch keeps reading).  0 where graphs are off or not
    * sized. */
   uint64_t graph_room_bytes;
+  /* ABI 75: logical host bytes of streamed dense-layer weight images transferred per token (excluding pinned
+   * bounce-ring staging capacity and host PLE tables, which remain in offload_pinned_bytes / offload_pageable_bytes
+   * for host-memory admission).  0 when no dense layers are streamed or the backend does not report it separately. */
+  uint64_t offload_stream_bytes;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the

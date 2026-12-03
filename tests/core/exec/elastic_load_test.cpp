@@ -259,6 +259,8 @@ uint64_t g_est_oracle_per_tok = 0;
 uint64_t g_est_session_more = 0;
 // Separate per-layer weight size when both g_expert_caps and g_layer_caps are active (hybrid MoE+dense).
 uint64_t g_layer_bytes = 0;
+// Pinned bounce-ring capacity reported in offload_pinned_bytes when pageable dense layers are offloaded.
+uint64_t g_layer_bounce_bytes = 0;
 // Number of prefill hook_lower calls to fail with OOM immediately after hook_trim releases speed memory.
 int g_lower_oom_after_trim = 0;
 double g_link_rate_bytes_per_ms = 0;
@@ -403,7 +405,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     } else {
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
+      if (g_layer_caps && !g_expert_caps && g_layer_bounce_bytes > 0 && off_bytes > 0)
+        out->offload_pinned_bytes = g_layer_bounce_bytes;
     }
+    if (g_layer_caps && !g_expert_caps) out->offload_stream_bytes = off_bytes;
     out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
     if (g_auto_cpu_path) {
       const std::string_view o = opts->options ? opts->options : "";
@@ -1129,6 +1134,7 @@ void reset_hooks() {
   g_est_oracle_per_tok = 0;
   g_est_session_more = 0;
   g_layer_bytes = 0;
+  g_layer_bounce_bytes = 0;
   g_lower_oom_after_trim = 0;
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
@@ -6913,6 +6919,47 @@ void test_offload_policy_reclaim_h2(const std::string& model) {
   };
   run_dense_reclaim(/*pinned_only=*/false, "pageable");
   run_dense_reclaim(/*pinned_only=*/true, "pinned-only");
+  {  // Pageable dense offload with a pinned bounce ring: promoting the last offloaded layer (7 -> 8) releases both
+     // the 256 MiB pageable image and the 256 MiB pinned bounce ring (512 MiB host capacity), but saves only 256 MiB
+     // (~16.8 ms at default 16 GB/s) of per-token DMA, leaving plain_ms_est ~13.2 ms > 10.0 ms/tok dflash2 -> keeps
+     // drafter. Pricing offload_pinned_bytes + offload_pageable_bytes would double-count the ring (~27.0 ms capped,
+     // plain_ms_est ~3.0 ms) and falsely drop dflash2.
+    reset_hooks();
+    g_total_vram = 16ull << 30;
+    g_layer_caps = true;
+    g_expert_caps = false;
+    g_pinned_only_offload = false;
+    g_model_experts = 8;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_layer_bounce_bytes = 256ull << 20;
+    g_dflash_bytes = 256ull << 20;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 8 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 30000 : 10000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.lookup = false;
+    eo.lookup_given = true;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_dflash, eo, &err);
+    const int kept_layers = g_used_layers ? int(g_used_layers) - 1 : 8;
+    check(loaded && std::string_view(e.drafter()) == "dflash2" && kept_layers == 7 && g_open_calls == 1,
+          "h2 pageable bounce-ring capacity not double-counted as per-token DMA savings (drafter=" +
+              std::string(e.drafter()) + ", layers=" + std::to_string(kept_layers) +
+              ", opens=" + std::to_string(g_open_calls) + "): " + err);
+  }
   {
     std::error_code ec;
     std::filesystem::remove(packed_dflash, ec);

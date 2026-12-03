@@ -3988,12 +3988,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
         double streamed_bytes = 0;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
-          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
-          flyx_load_estimate all{};
-          if (api_->estimate_load(&model_->desc(), &every, attempt_free, attempt_total, &all) == 0) {
-            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
-            streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          if (now.offload_stream_bytes > 0) {
+            streamed_bytes = double(now.offload_stream_bytes);
+          } else {
+            auto every = make_open_options();
+            every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+            flyx_load_estimate all{};
+            if (api_->estimate_load(&model_->desc(), &every, attempt_free, attempt_total, &all) == 0) {
+              const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+              streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+            }
           }
         }
         const int active_experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
@@ -4854,12 +4858,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         p.compute = pass_compute;
         // The layers left in host memory, streamed whole every pass: the split's offloaded bytes past every layer's.
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
-          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
-          flyx_load_estimate all{};
-          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
-            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
-            p.streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          if (now.offload_stream_bytes > 0) {
+            p.streamed_bytes = double(now.offload_stream_bytes);
+          } else {
+            auto every = make_open_options();
+            every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+            flyx_load_estimate all{};
+            if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+              const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+              p.streamed_bytes = double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+            }
           }
         }
         const bool price_uses_link = (now.experts_per_layer > 0 && p.experts < now.experts_per_layer) ||
@@ -5220,23 +5228,32 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               }
               saved_ms += std::min(exp_saved_ms, std::clamp(exp_cold_frac, 0.0, 1.0) * max_reclaim_ms);
             }
-            const uint64_t after_exp_off = after_exp.offload_pinned_bytes + after_exp.offload_pageable_bytes;
-            const uint64_t best_off = best_e.offload_pinned_bytes + best_e.offload_pageable_bytes;
+            const bool have_stream_bytes = after_exp.offload_stream_bytes > 0 || best_e.offload_stream_bytes > 0;
+            const uint64_t after_exp_off =
+                have_stream_bytes ? after_exp.offload_stream_bytes
+                                  : (after_exp.offload_pinned_bytes + after_exp.offload_pageable_bytes);
+            const uint64_t best_off = have_stream_bytes
+                                          ? best_e.offload_stream_bytes
+                                          : (best_e.offload_pinned_bytes + best_e.offload_pageable_bytes);
             if (cand_lay > resident_layers && after_exp_off > best_off) {
               const double lay_saved_bytes = double(after_exp_off - best_off);
               const double lay_saved_ms = lay_saved_bytes / dma_rate;
               double lay_frac = 1.0;
               if (cand_lay < cur_est.dense_layers) {
-                auto all_lay_opts = base_oo;
-                if (cand_exp >= 0) all_lay_opts.gpu_experts_plus_one = flyx_encode_cap(cand_exp);
-                all_lay_opts.gpu_layers_plus_one = flyx_encode_cap(cur_est.dense_layers);
-                flyx_load_estimate all_lay_e{};
-                if (api_->estimate_load(&target_m.desc(), &all_lay_opts, eval_free, eval_total, &all_lay_e) == 0) {
-                  const uint64_t all_lay_off = all_lay_e.offload_pinned_bytes + all_lay_e.offload_pageable_bytes;
-                  const uint64_t lay_total = after_exp_off > all_lay_off ? after_exp_off - all_lay_off : 0;
-                  lay_frac = lay_total > 0 ? lay_saved_bytes / double(lay_total) : 1.0;
-                } else if (cur_est.dense_layers > resident_layers) {
-                  lay_frac = double(cand_lay - resident_layers) / double(cur_est.dense_layers - resident_layers);
+                if (have_stream_bytes) {
+                  lay_frac = after_exp_off > 0 ? lay_saved_bytes / double(after_exp_off) : 1.0;
+                } else {
+                  auto all_lay_opts = base_oo;
+                  if (cand_exp >= 0) all_lay_opts.gpu_experts_plus_one = flyx_encode_cap(cand_exp);
+                  all_lay_opts.gpu_layers_plus_one = flyx_encode_cap(cur_est.dense_layers);
+                  flyx_load_estimate all_lay_e{};
+                  if (api_->estimate_load(&target_m.desc(), &all_lay_opts, eval_free, eval_total, &all_lay_e) == 0) {
+                    const uint64_t all_lay_off = all_lay_e.offload_pinned_bytes + all_lay_e.offload_pageable_bytes;
+                    const uint64_t lay_total = after_exp_off > all_lay_off ? after_exp_off - all_lay_off : 0;
+                    lay_frac = lay_total > 0 ? lay_saved_bytes / double(lay_total) : 1.0;
+                  } else if (cur_est.dense_layers > resident_layers) {
+                    lay_frac = double(cand_lay - resident_layers) / double(cur_est.dense_layers - resident_layers);
+                  }
                 }
               }
               saved_ms += std::min(lay_saved_ms, std::clamp(lay_frac, 0.0, 1.0) * max_reclaim_ms);
@@ -5925,13 +5942,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
         pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
-          auto every = make_open_options();
-          every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
-          flyx_load_estimate all{};
-          if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
-            const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
-            pass_compute_streamed_bytes_ =
-                double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+          if (now.offload_stream_bytes > 0) {
+            pass_compute_streamed_bytes_ = double(now.offload_stream_bytes);
+          } else {
+            auto every = make_open_options();
+            every.gpu_layers_plus_one = flyx_encode_cap(now.dense_layers);
+            flyx_load_estimate all{};
+            if (api_->estimate_load(&model_->desc(), &every, free, total, &all) == 0) {
+              const uint64_t off = now.offload_pinned_bytes + now.offload_pageable_bytes;
+              pass_compute_streamed_bytes_ =
+                  double(off - std::min(off, all.offload_pinned_bytes + all.offload_pageable_bytes));
+            }
           }
         }
         pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;

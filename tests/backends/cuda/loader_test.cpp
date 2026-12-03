@@ -3112,6 +3112,52 @@ void layer_estimates() {
   options.gpu_layers = 0;
   auto plan = plan_offload(d, options);
   require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
+
+  {  // offload_stream_bytes tracks logical streamed dense images (excluding bounce-ring staging capacity).
+    constexpr int bh = 512;  // 7 BF16 matrices * 512*512*2 B = 3.5 MiB/layer; 2 layers = 7 MiB > 4 MiB ring
+    std::vector<uint16_t> bvals(bh * bh, 0x3f80);
+    const flyx_tensor_view bview{"dense_big", FLYX_DT_BF16, 2, {bh, bh}, bvals.data(), bvals.size() * 2};
+    std::vector<flyx_weight> bweights(14, flyx_weight{&bview});
+    std::vector<flyx_block> bblocks(4);
+    for (int i = 0; i < 2; ++i) {
+      const int w = 7 * i;
+      bblocks[2 * i].kind = FLYX_BLOCK_ATTN;
+      bblocks[2 * i].attn.q = w;
+      bblocks[2 * i].attn.k = w + 1;
+      bblocks[2 * i].attn.v = w + 2;
+      bblocks[2 * i].attn.o = w + 3;
+      bblocks[2 * i].attn.hidden = bblocks[2 * i].attn.head_dim = bh;
+      bblocks[2 * i].attn.n_heads = bblocks[2 * i].attn.n_kv = 1;
+      bblocks[2 * i + 1].kind = FLYX_BLOCK_MLP;
+      bblocks[2 * i + 1].mlp.gate = w + 4;
+      bblocks[2 * i + 1].mlp.up = w + 5;
+      bblocks[2 * i + 1].mlp.down = w + 6;
+      bblocks[2 * i + 1].mlp.hidden = bblocks[2 * i + 1].mlp.inter = bh;
+    }
+    flyx_model_desc bd{};
+    bd.blocks = bblocks.data();
+    bd.n_blocks = int(bblocks.size());
+    bd.weights = bweights.data();
+    bd.n_weights = int(bweights.size());
+    flyx_open_options o_pin{}, o_bounce{}, o_all{};
+    o_pin.gpu_layers_plus_one = flyx_encode_cap(0);
+    o_pin.options = "pinned_host_mb=64";
+    o_bounce.gpu_layers_plus_one = flyx_encode_cap(0);
+    o_bounce.options = "pinned_host_mb=5";  // < 7 MiB host images, >= 4 MiB ring -> triggers bounce_layers
+    o_all.gpu_layers_plus_one = flyx_encode_cap(2);
+    flyx_load_estimate e_pin{}, e_bounce{}, e_all{};
+    require(estimate_load(&bd, &o_pin, 0, 0, &e_pin) == 0 && estimate_load(&bd, &o_bounce, 0, 0, &e_bounce) == 0 &&
+                estimate_load(&bd, &o_all, 0, 0, &e_all) == 0,
+            "estimate_load dense stream pinned vs bounced");
+    require(e_pin.offload_stream_bytes > 0 && e_pin.offload_stream_bytes == e_pin.offload_pinned_bytes &&
+                e_pin.offload_pageable_bytes == 0,
+            "pinned dense stream reports exact offload_stream_bytes");
+    require(e_bounce.offload_pageable_bytes == e_pin.offload_stream_bytes && e_bounce.offload_pinned_bytes > 0 &&
+                e_bounce.offload_stream_bytes == e_pin.offload_stream_bytes &&
+                e_bounce.offload_stream_bytes < e_bounce.offload_pinned_bytes + e_bounce.offload_pageable_bytes,
+            "bounced dense stream excludes bounce-ring pinned capacity from offload_stream_bytes");
+    require(e_all.offload_stream_bytes == 0, "fully resident dense layers report 0 offload_stream_bytes");
+  }
 }
 
 void packed_drafter(bool compact) {
