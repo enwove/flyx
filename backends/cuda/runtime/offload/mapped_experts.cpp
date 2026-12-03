@@ -1157,6 +1157,60 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
   return n;
 }
 
+// Shared page priority order for set_resident() and cold_bytes():
+// - Grow (!shrink): restore non-resident valid pages from lent_pages in LIFO order first (deduplicated),
+//   then remaining host pages by descending demand (ascending page tie-break).
+// - Shrink (shrink): evict device pages by ascending demand (descending page tie-break).
+static std::vector<std::pair<size_t, bool>> order_plane_pages(const std::vector<uint8_t>& hot,
+                                                              const std::vector<size_t>& lent_pages, size_t stride,
+                                                              bool is_scale, const std::vector<uint64_t>& scores,
+                                                              size_t granule, bool shrink) {
+  std::vector<std::pair<size_t, bool>> order;
+  order.reserve(hot.size());
+  std::vector<uint8_t> queued(hot.size(), 0);
+  if (!shrink && !lent_pages.empty()) {
+    for (auto it = lent_pages.rbegin(); it != lent_pages.rend(); ++it) {
+      const size_t pg = *it;
+      if (pg < hot.size() && hot[pg] == 0 && !queued[pg]) {
+        queued[pg] = 1;
+        order.emplace_back(pg, true);
+      }
+    }
+  }
+  std::vector<std::pair<double, size_t>> pages_by;
+  pages_by.reserve(hot.size());
+  for (size_t pg = 0; pg < hot.size(); ++pg) {
+    if (bool(hot[pg]) != shrink || queued[pg]) continue;
+    const size_t start = pg * granule, end = std::min(start + granule, scores.size() * stride);
+    double demand = 0.0;
+    if (is_scale) {
+      double peak = 0.0;
+      for (size_t offset = start; offset < end;) {
+        const size_t e = offset / stride;
+        peak = std::max(peak, double(scores[e]));
+        offset = std::min(end, (e + 1) * stride);
+      }
+      demand = peak * double(granule);
+    } else {
+      for (size_t offset = start; offset < end;) {
+        const size_t e = offset / stride;
+        const size_t next = std::min(end, (e + 1) * stride);
+        demand += double(scores[e]) * double(next - offset);
+        offset = next;
+      }
+    }
+    pages_by.emplace_back(demand, pg);
+  }
+  // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
+  // grow: the hottest remaining host pages come (ties from the front).
+  std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
+    if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
+    return shrink ? a.second > b.second : a.second < b.second;
+  });
+  for (const auto& [_, pg] : pages_by) order.emplace_back(pg, false);
+  return order;
+}
+
 int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
@@ -1203,8 +1257,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
     return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
   };
 
-  // Precompute per-plane page-move order (identical to set_resident()) and prefix cold-byte deltas so evaluating
-  // every candidate cap n = 0 .. n - 1 is O(1) per plane.
+  // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return) and prefix
+  // cold-byte deltas so evaluating every candidate cap n = 0 .. n - 1 is O(1) per plane.
   struct PlaneCurve {
     size_t idx = 0;
     size_t had = 0;
@@ -1212,8 +1266,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
     int64_t clamped = 0;
     int64_t stopped = 0;
     double base_host_bytes = 0.0;
-    std::vector<double> grow_save;   // grow_save[k]: host bytes saved by promoting k hottest host pages
-    std::vector<double> shrink_add;  // shrink_add[k]: host bytes added by evicting k coldest device pages
+    std::vector<double> grow_save;   // grow_save[k]: host bytes saved by promoting first k pages in grow order
+    std::vector<double> shrink_add;  // shrink_add[k]: host bytes added by evicting first k pages in shrink order
   };
   std::vector<PlaneCurve> curves;
   curves.reserve(planes_.size());
@@ -1241,7 +1295,6 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
     pc.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
 
     std::vector<double> page_bytes(plane.hot.size(), 0.0);
-    std::vector<std::pair<double, size_t>> dev_by, host_by;
     for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
       const size_t p_start = pg * granule_;
       const size_t p_end_w = std::min(p_start + granule_, slot_w.size() * plane.stride);
@@ -1253,43 +1306,21 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
         off = next;
       }
       page_bytes[pg] = b;
-
-      const size_t p_end_s = std::min(p_start + granule_, scores.size() * plane.stride);
-      double demand = 0.0;
-      if (plane.is_scale) {
-        double peak = 0.0;
-        for (size_t off = p_start; off < p_end_s;) {
-          const size_t s = off / plane.stride;
-          peak = std::max(peak, double(scores[s]));
-          off = std::min(p_end_s, (s + 1) * plane.stride);
-        }
-        demand = peak * double(granule_);
-      } else {
-        for (size_t off = p_start; off < p_end_s;) {
-          const size_t s = off / plane.stride;
-          const size_t next = std::min(p_end_s, (s + 1) * plane.stride);
-          demand += double(scores[s]) * double(next - off);
-          off = next;
-        }
-      }
       if (plane.hot[pg]) {
-        dev_by.emplace_back(demand, pg);
+        ++pc.had;
       } else {
         pc.base_host_bytes += b;
-        host_by.emplace_back(demand, pg);
       }
     }
-    pc.had = dev_by.size();
-    std::sort(dev_by.begin(), dev_by.end(), [](const auto& a, const auto& b) {
-      return a.first != b.first ? a.first < b.first : a.second > b.second;
-    });
-    std::sort(host_by.begin(), host_by.end(), [](const auto& a, const auto& b) {
-      return a.first != b.first ? a.first > b.first : a.second < b.second;
-    });
-    pc.grow_save.assign(host_by.size() + 1, 0.0);
-    for (size_t k = 0; k < host_by.size(); ++k) pc.grow_save[k + 1] = pc.grow_save[k] + page_bytes[host_by[k].second];
-    pc.shrink_add.assign(dev_by.size() + 1, 0.0);
-    for (size_t k = 0; k < dev_by.size(); ++k) pc.shrink_add[k + 1] = pc.shrink_add[k] + page_bytes[dev_by[k].second];
+    const auto grow_order =
+        order_plane_pages(plane.hot, plane.lent_pages, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/false);
+    const auto shrink_order =
+        order_plane_pages(plane.hot, plane.lent_pages, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/true);
+    pc.grow_save.assign(grow_order.size() + 1, 0.0);
+    for (size_t k = 0; k < grow_order.size(); ++k) pc.grow_save[k + 1] = pc.grow_save[k] + page_bytes[grow_order[k].first];
+    pc.shrink_add.assign(shrink_order.size() + 1, 0.0);
+    for (size_t k = 0; k < shrink_order.size(); ++k)
+      pc.shrink_add[k + 1] = pc.shrink_add[k] + page_bytes[shrink_order[k].first];
     curves.push_back(std::move(pc));
   }
 
@@ -1392,54 +1423,15 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
           }
         const bool shrink = target < have;
         const size_t n = shrink ? have - target : target - have;
-        std::vector<std::pair<size_t, bool>> chosen;  // (page, came from plane.lent_pages LIFO)
-        chosen.reserve(n);
-        std::vector<uint8_t> queued(plane.hot.size(), 0);
         if (!shrink && !plane.lent_pages.empty()) {
           // Drop any stale entries already resident while preserving LIFO eviction order.
           plane.lent_pages.erase(std::remove_if(plane.lent_pages.begin(), plane.lent_pages.end(),
                                                 [&](size_t pg) { return pg >= plane.hot.size() || plane.hot[pg] != 0; }),
                                  plane.lent_pages.end());
-          for (auto it = plane.lent_pages.rbegin(); it != plane.lent_pages.rend() && chosen.size() < n; ++it) {
-            if (!queued[*it]) {
-              queued[*it] = 1;
-              chosen.emplace_back(*it, true);
-            }
-          }
         }
-        if (chosen.size() < n) {
-          std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
-          for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-            if (bool(plane.hot[pg]) != shrink || queued[pg]) continue;
-            const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
-            double demand = 0;
-            if (plane.is_scale) {
-              double peak = 0;
-              for (size_t offset = start; offset < end;) {
-                const size_t e = offset / plane.stride;
-                peak = std::max(peak, double(scores[e]));
-                offset = std::min(end, (e + 1) * plane.stride);
-              }
-              demand = peak * double(granule_);
-            } else {
-              for (size_t offset = start; offset < end;) {
-                const size_t e = offset / plane.stride;
-                const size_t next = std::min(end, (e + 1) * plane.stride);
-                demand += double(scores[e]) * double(next - offset);
-                offset = next;
-              }
-            }
-            pages_by.emplace_back(demand, pg);
-          }
-          // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
-          // grow: the hottest remaining host pages come (ties from the front).
-          std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
-            if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
-            return shrink ? a.second > b.second : a.second < b.second;
-          });
-          for (size_t k = 0; k < pages_by.size() && chosen.size() < n; ++k)
-            chosen.emplace_back(pages_by[k].second, false);
-        }
+        auto chosen =
+            order_plane_pages(plane.hot, plane.lent_pages, plane.stride, plane.is_scale, scores, granule_, shrink);
+        if (chosen.size() > n) chosen.resize(n);
         for (const auto& [pg, from_lent] : chosen) {
           moving = {&plane, pg};
           relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);

@@ -5331,20 +5331,25 @@ void mapped_cold_bytes_curve() {
         b.moe.n_experts = E;
         b.moe.top_k = top_k;
         b.moe.gating = 1;
+        b.moe.norm_weights = 1;
+        b.moe.route_scale = 1.f;
+        b.moe.norm_eps = 1e-20f;
+        b.moe.norm = {1, 0, 0.0, 1e-6};
         b.moe.router = 2;
         b.moe.router_bias = -1;
         b.moe.gate_up = 3;
         b.moe.down = down_w;
+        b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+        b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
         b.moe.expert_prior = flat_prior.data();
         return b;
       };
       blocks[1] = make_shared_m(4);
       blocks[2] = make_shared_m(5);
       blocks[3].kind = FLYX_BLOCK_HEAD;
-      blocks[3].head = {H, V, 1, 6, 1e-6f, 0, 0.f, 0.f};
+      blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 6, V, 0.f, 0};
 
       flyx_model_desc d{};
-      d.abi_version = FLYX_BACKEND_ABI_VERSION;
       d.hidden = H;
       d.vocab = V;
       d.weights = weights;
@@ -5376,6 +5381,144 @@ void mapped_cold_bytes_curve() {
       require(curve[step] < curve[step - 1] * 0.99,
               "mapped_cold_bytes_curve: shared gate|up drops cleanly across first page boundary");
       require(curve[E] == 0.0, "mapped_cold_bytes_curve: shared gate|up reaches 0.0 cold bytes at full residency");
+    }
+  }
+
+  // 4) M1: cold_bytes() grow order honors plane.lent_pages LIFO return before hotter non-lent host pages,
+  //    matching set_expert_residency() exactly when demand shifts while pages are lent.
+  {
+    constexpr int H = 256, E = 32, V = 64, top_k = 4;
+    constexpr size_t step = 4;
+    if (gran >= step * size_t(H) * 2 * sizeof(uint16_t) && gran % (step * size_t(H) * 2 * sizeof(uint16_t)) == 0) {
+      const int I = int(gran / (step * size_t(H) * 2 * sizeof(uint16_t)));  // gu_stride == gran/4, dn_stride == gran/8
+      // BF16 1.0 == 0x3f80, +4.0 == 0x4080, -4.0 == 0xc080.
+      const std::vector<uint16_t> embed_w(size_t(V) * H, 0x3f80);
+      const std::vector<float> norm_w(H, 1.f);
+      // Route decode tokens exclusively to experts 16..19 (gu page 4), never to experts 12..15 (gu page 3).
+      std::vector<uint16_t> router_w(size_t(E) * H, 0xc080);
+      for (int e = 16; e < 20; ++e) std::fill(router_w.begin() + size_t(e) * H, router_w.begin() + size_t(e + 1) * H, 0x4080);
+      const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+      const std::vector<uint16_t> dn_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+      // Monotonically non-increasing prior so identity slot ordering keeps page 3 = slots 12..15 and page 4 = slots 16..19.
+      // High scores on pages 0..2 ensure promote() does not swap pages for a short decode burst.
+      std::array<uint16_t, E> prior{};
+      for (int e = 0; e < 12; ++e) prior[size_t(e)] = 50000;
+      for (int e = 12; e < 16; ++e) prior[size_t(e)] = 100;  // gu page 3 (will be evicted into lent_pages)
+      for (int e = 16; e < 20; ++e) prior[size_t(e)] = 99;   // gu page 4 (non-lent host page; becomes hotter via decode)
+      for (int e = 20; e < E; ++e) prior[size_t(e)] = 1;
+
+      flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+      flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+      flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+      flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+      flyx_tensor_view tv_dn{"dn", FLYX_DT_BF16, 3, {E, H, I}, dn_w.data(), dn_w.size() * 2};
+      flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+      flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_dn}, {&tv_head}};
+
+      flyx_block blocks[3]{};
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      blocks[1].kind = FLYX_BLOCK_MOE;
+      blocks[1].moe.hidden = H;
+      blocks[1].moe.inter = I;
+      blocks[1].moe.n_experts = E;
+      blocks[1].moe.top_k = top_k;
+      blocks[1].moe.gating = 1;
+      blocks[1].moe.norm_weights = 1;
+      blocks[1].moe.route_scale = 1.f;
+      blocks[1].moe.norm_eps = 1e-20f;
+      blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+      blocks[1].moe.router = 2;
+      blocks[1].moe.router_bias = -1;
+      blocks[1].moe.gate_up = 3;
+      blocks[1].moe.down = 4;
+      blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+      blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+      blocks[1].moe.expert_prior = prior.data();
+      blocks[2].kind = FLYX_BLOCK_HEAD;
+      blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+
+      flyx_model_desc d{};
+      d.hidden = H;
+      d.vocab = V;
+      d.weights = weights;
+      d.n_weights = 6;
+      d.blocks = blocks;
+      d.n_blocks = 3;
+
+      const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-lent-lifo";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(16);  // gu pages {0,1,2,3}, dn pages {0,1} resident
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, "M1 lent_pages LIFO: open model at cap=16");
+
+      // Shrink 16 -> 12: evicts gu page 3 (slots 12..15) into lent_pages (dn page 1 also evicted).
+      flyx_residency_cost cost{};
+      require(api->set_expert_residency(m, 12, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: shrink 16 -> 12");
+
+      // Open 2 sessions so request_boundary(0) runs observe(true) and updates order.scores from heat.
+      const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0}};
+      const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 4, 3, pf_nodes, 0, nullptr, 0};
+      const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                    {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+      const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+      flyx_plan *pf = nullptr, *rd = nullptr;
+      flyx_seq *seq0 = nullptr, *seq1 = nullptr;
+      require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0 &&
+                  api->seq_new(m, 256, &seq0) == 0 && api->seq_new(m, 256, &seq1) == 0,
+              "M1 lent_pages LIFO: lower plans and create two sessions");
+      const std::vector<int32_t> prompt = {1, 2};
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 220;
+      flyx_round_result rr{};
+      require(api->request_boundary(seq0, 1) == 0 && api->prefill(pf, seq0, prompt.data(), 2, &gen) == 0 &&
+                  api->read(seq0, &rr) == 0,
+              "M1 lent_pages LIFO: prefill");
+      // 200 decode rounds routing to experts 16..19 raise page 4 heat from 198 -> 398 (> page 3's 200).
+      for (int t = 0; t < 200; ++t) {
+        require(api->launch(rd, seq0, &gen) == 0 && api->read(seq0, &rr) == 0, "M1 lent_pages LIFO: decode round");
+      }
+      require(api->request_boundary(seq0, 0) == 0, "M1 lent_pages LIFO: request_boundary(0) updates scores");
+      double sw_sec = 0.0;
+      uint64_t sw_pages = 0;
+      m->offload->mapped_experts().switch_counts(&sw_sec, &sw_pages);
+      require(sw_pages == 0, "M1 lent_pages LIFO: short burst does not redistribute pages");
+
+      std::vector<double> pred(size_t(E) + 1, -1.0);
+      require(api->expert_cold_bytes(m, pred.data(), E + 1) == E + 1,
+              "M1 lent_pages LIFO: expert_cold_bytes before grow");
+      require(api->set_expert_residency(m, 16, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: grow 12 -> 16");
+      std::vector<double> after(size_t(E) + 1, -1.0);
+      require(api->expert_cold_bytes(m, after.data(), E + 1) == E + 1,
+              "M1 lent_pages LIFO: expert_cold_bytes after grow");
+      const auto res_after = read_resident(m, nullptr);
+      // LIFO return must have restored page 3 (experts 12..15), leaving hotter page 4 (experts 16..19) on host.
+      require(res_after[12] != 0 && res_after[15] != 0 && res_after[16] == 0 && res_after[19] == 0,
+              "M1 lent_pages LIFO: set_expert_residency restores lent page 3 rather than hotter page 4");
+      require(std::abs(pred[16] - after[16]) <= 1.0,
+              "M1 lent_pages LIFO: predicted cold_bytes[16] matches actual cold_bytes[16] after LIFO restore");
+      // Sanity: pred[12] - pred[16] must reflect page 3's weight (~200/slot), NOT page 4's (~398/slot, ~2x larger).
+      const double gu_stride = double(2 * I) * H * sizeof(uint16_t);
+      const double dn_stride = double(H) * I * sizeof(uint16_t);
+      const double total_heat = 12.0 * 100000.0 + 4.0 * 200.0 + 4.0 * 398.0 + 12.0 * 2.0;
+      const double expect_drop =
+          double(top_k) * ((4.0 * 200.0 * gu_stride + (4.0 * 100000.0 + 4.0 * 200.0) * dn_stride) / total_heat);
+      const double got_drop = pred[12] - pred[16];
+      require(std::abs(got_drop - expect_drop) <= 0.05 * expect_drop,
+              "M1 lent_pages LIFO: predicted grow saving matches exact lent page 3 + dn page 1 byte weight");
+
+      api->seq_free(seq1);
+      api->seq_free(seq0);
+      api->plan_free(rd);
+      api->plan_free(pf);
+      api->close(m);
+      std::filesystem::remove_all(tmp_dir, ec);
     }
   }
 }
