@@ -17,7 +17,8 @@ Session::~Session() {
 
 void Session::release_leases(const flyx_seq_size& size) {
   std::lock_guard lock(e_->session_mu_);
-  e_->release_host_usage(size.host, size.host_mapped);
+  e_->release_mapped(size.host_mapped);
+  pageable_lease_.release();
   host_lease_.release();
   lease_.release();
 }
@@ -37,7 +38,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   if (plan.sizing_epoch != e_->session_bill_epoch_ && !e_->session_plan(requested.layout, &plan, &why))
     return refused(std::move(why));
   const int rows = e_->prefill_chunk();
-  if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
+  if (!e_->reserve_session(plan, &lease_, &host_lease_, &pageable_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
   }

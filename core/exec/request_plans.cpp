@@ -407,24 +407,32 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   }
   const uint64_t own_unmapped =
       own_held && session.size.host > session.size.host_mapped ? session.size.host - session.size.host_mapped : 0;
-  const uint64_t used_unmapped = host_unmapped_.load();
+  const uint64_t used_unmapped = host_unmapped_in_use();
   const uint64_t other_unmapped = used_unmapped - std::min(used_unmapped, own_unmapped);
   uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
                                        ? host_pageable_budget_ - other_unmapped
                                        : 0);
-  // The ledgers already charge occupied slots at their own bills. Give each vacant slot the current full bill.
+  // The ledgers charge each live sequence its allocation. Preserve the rest of the full bill for a short slot's
+  // growth, and the whole bill for a vacant slot. A wide live sequence cannot cover another slot's shortfall.
   const int occupied = ledger_.reservations("session") + (own_held ? 0 : 1);
   const int vacant = std::max(0, dyn_.planned - occupied);
   const auto& full = full_session_.size;
   const uint64_t full_pg = full.host - std::min(full.host, full.host_mapped);
-  auto keep_room = [&](uint64_t bill, uint64_t& left) {
+  auto keep_room = [&](const ResourceLedger& ledger, uint64_t bill, uint64_t own, uint64_t& left) {
+    if (dyn_.planned == 0) return true;
     if (vacant && bill > left / uint64_t(vacant)) return false;
     left -= bill * uint64_t(vacant);
+    const uint64_t shortfall = ledger.shortfall("session", bill);
+    const uint64_t own_shortfall = own_held ? bill - std::min(bill, own) : 0;
+    const uint64_t other_shortfall = shortfall - std::min(shortfall, own_shortfall);
+    if (other_shortfall > left) return false;
+    left -= other_shortfall;
     // A move that takes room also leaves the current slot able to grow to the load's full layout.
-    return grows < 0 || dyn_.planned == 0 || bill <= left;
+    return grows < 0 || bill <= left;
   };
-  if ((ledger_.budget() && !keep_room(full.device, room)) || !keep_room(full.host, host) ||
-      !keep_room(full_pg, host_pg)) return false;
+  if ((ledger_.budget() && !keep_room(ledger_, full.device, session.size.device, room)) ||
+      !keep_room(host_ledger_, full.host, session.size.host, host) ||
+      !keep_room(pageable_ledger_, full_pg, own_unmapped, host_pg)) return false;
   flyx_seq_layout l{};
   flyx_seq_size sz{};
   if (keep) {
@@ -1014,12 +1022,12 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // planner's tie): a residency that took more room than its estimate undoes the move, never leaves the session on
   // less than was chosen.
   if (rows_ok && residency_ok && !narrower) rows_ok = set_rows(target.rows);
-  if (rows_ok && residency_ok && in_place && prefill_chunk_ > rows_before) {
+  if (rows_ok && residency_ok && in_place && (moved_to > before_experts || prefill_chunk_ > rows_before)) {
     plan::PlanPoint p;
     plan::SessionPlan placed;
     uint64_t room_left = 0;
     rows_ok = plan_candidate(s.plan(), true, moved_to, prefill_chunk_, &p, &placed, &room_left, /*keep=*/true);
-    if (!rows_ok) residency_note += "; the wider passes leave too little room for the planned sessions";
+    if (!rows_ok) residency_note += "; the move leaves too little room for the planned sessions";
   }
   Session::Relayout r;
   bool ok = in_place && residency_ok && rows_ok;

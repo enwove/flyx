@@ -49,6 +49,18 @@ int ResourceLedger::reservations(const std::string& category) const {
   return count;
 }
 
+uint64_t ResourceLedger::shortfall(const std::string& category, uint64_t bytes) const {
+  const std::string prefix = category + ": ";
+  std::lock_guard lock(mu_);
+  uint64_t total = 0;
+  for (auto it = held_.lower_bound(prefix); it != held_.end() && it->first.starts_with(prefix); ++it) {
+    const uint64_t extra = bytes - std::min(bytes, it->second);
+    if (extra > UINT64_MAX - total) return UINT64_MAX;
+    total += extra;
+  }
+  return total;
+}
+
 uint64_t ResourceLedger::available() const {
   std::lock_guard<std::mutex> lock(mu_);
   const uint64_t u = used_locked();

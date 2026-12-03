@@ -445,19 +445,15 @@ class Engine {
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
-  bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
+  bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
-  void release_host_usage(uint64_t host_bytes, uint64_t mapped_bytes) {
-    host_mapped_.fetch_sub(mapped_bytes);
-    host_unmapped_.fetch_sub(host_bytes > mapped_bytes ? host_bytes - mapped_bytes : 0);
-  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
   }
-  uint64_t host_unmapped_in_use() const { return host_unmapped_.load(); }
+  uint64_t host_unmapped_in_use() const { return pageable_ledger_.used(); }
   plan::HostKeepProfile host_keep_profile() const {
     std::lock_guard<std::mutex> lock(host_keep_mu_);
     return host_keep_profile_;
@@ -854,6 +850,7 @@ class Engine {
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
   ResourceLedger host_ledger_;
+  ResourceLedger pageable_ledger_;  // the pageable subset of each host lease
   uint64_t host_pageable_budget_ = 0;
   friend class Session;
   // Serializes session sizing and reservation with replanning and loan transfers. A permanent move can
@@ -862,7 +859,6 @@ class Engine {
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
   std::unique_ptr<PlanShadow> plan_shadow_;
-  std::atomic<uint64_t> host_unmapped_{0};
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

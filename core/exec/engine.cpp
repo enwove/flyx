@@ -5208,7 +5208,7 @@ bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out,
   return true;
 }
 
-bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err) {
+bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err) {
   static std::atomic<uint64_t> next_id{1};
   const auto owner = std::to_string(next_id++);
   std::lock_guard lock(session_mu_);
@@ -5217,7 +5217,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
     return false;
   }
   const uint64_t unmapped = plan.size.host - plan.size.host_mapped;
-  const uint64_t pg_used = host_unmapped_.load();
+  const uint64_t pg_used = host_unmapped_in_use();
   const uint64_t pg_avail = host_pageable_budget_ > pg_used ? host_pageable_budget_ - pg_used : 0;
   // A zero host budget means no host bytes (the device ledger also supports an unknown budget).
   if (plan.size.host > host_ledger_.available() || unmapped > pg_avail) {
@@ -5229,11 +5229,13 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
     *err = "not enough GPU memory for another session: " + *err;
     return false;
   }
-  *host = host_ledger_.reserve("session", owner, plan.size.host, err);
-  if (!*host) return false;
+  Lease total_host = host_ledger_.reserve("session", owner, plan.size.host, err);
+  if (!total_host) return false;
+  *pageable = pageable_ledger_.reserve("session", owner, unmapped, err);
+  if (!*pageable) return false;
+  *host = std::move(total_host);
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
-  host_unmapped_.fetch_add(unmapped);
   return true;
 }
 
@@ -5328,7 +5330,7 @@ int Engine::sessions_that_fit() const {
                                 ? budget_.session_host_bytes - budget_.session_host_mapped
                                 : 0;
   if (unmapped) {
-    const uint64_t pg_used = host_unmapped_.load();
+    const uint64_t pg_used = host_unmapped_in_use();
     const uint64_t pg_avail = host_pageable_budget_ > pg_used ? host_pageable_budget_ - pg_used : 0;
     n = std::min(n, pg_avail / unmapped);
   }

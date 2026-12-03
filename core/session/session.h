@@ -258,7 +258,7 @@ class Session {
   bool needs_reset_ = false;  // device rewind(0) failed after an error; retry before next prepare
   RoundChooser rounds_;  // which round next; what the session has learned about its drafts
   plan::SessionPlan plan_;
-  Lease lease_, host_lease_;
+  Lease lease_, host_lease_, pageable_lease_;
   SnapshotStore* store_ = nullptr;
   uint64_t disk_tip_ = 0;       // latest capture on this sequence's still-unchanged execution path
   struct Ckpt {

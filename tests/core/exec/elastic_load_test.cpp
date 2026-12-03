@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -24,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/cuda/runtime/prefill_width.h"
 #include "core/exec/engine.h"
 #include "core/plan/residency_fitter.h"
 #include "core/exec/generation.h"
@@ -149,6 +151,8 @@ int g_ws_rows = 0;
 bool g_keep_prefill_buffers = false;
 int g_layer_major_base = 0;
 uint64_t g_wide_session_host_bytes = 0;
+std::map<flyx_plan*, std::multiset<int>::iterator> g_session_prefill_plans;
+std::multiset<int> g_session_prefill_rows;
 std::function<void()> g_on_lower_prefill;
 uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
 flyx_plan* g_temp_plan = nullptr;
@@ -586,10 +590,16 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   }
   const int rc = g_backend->lower(m, p, out);
   if (rc) g_err = g_backend->last_error();
+  if (!rc && g_wide_session_host_bytes && p->phase == FLYX_PHASE_PREFILL && !p->temporary)
+    g_session_prefill_plans.emplace(*out, g_session_prefill_rows.insert(p->max_rows));
   return rc;
 }
 
 void hook_plan_free(flyx_plan* p) {
+  if (const auto it = g_session_prefill_plans.find(p); it != g_session_prefill_plans.end()) {
+    g_session_prefill_rows.erase(it->second);
+    g_session_prefill_plans.erase(it);
+  }
   if (p == g_temp_plan) {
     g_temp_plan = nullptr;
     g_temp_live_bytes = 0;
@@ -643,7 +653,10 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
       out->device = base + extra;
     }
   }
-  if (!rc) out->host += g_session_host_bytes + (g_ws_rows > 512 ? g_wide_session_host_bytes : 0);
+  if (!rc) {
+    const int width = cuda::sequence_prefill_width(g_session_prefill_rows, g_ws_rows);
+    out->host += g_session_host_bytes + (width > 512 ? g_wide_session_host_bytes : 0);
+  }
   if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
   if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
@@ -1046,6 +1059,8 @@ void reset_hooks() {
   g_keep_prefill_buffers = false;
   g_layer_major_base = 0;
   g_wide_session_host_bytes = 0;
+  g_session_prefill_plans.clear();
+  g_session_prefill_rows.clear();
   g_on_lower_prefill = {};
   g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
   g_temp_plan = nullptr;
@@ -3251,11 +3266,54 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
               (pageable_only ? e.host_room() >= (220ull << 20) : e.host_room() == (200ull << 20)),
           "host fixture caps the intended host pool");
     g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
     Engine::PlanChange change;
     move(e, s, 4, 1024, false, &change);
-    check(s.seq() && e.prefill_chunk() == 512 && change.epoch == 0,
+    check(s.seq() && e.prefill_chunk() == 512 && g_ws_rows == 1024 && change.epoch == 0,
           pageable_only ? "widening leaves both planned sessions room in pageable host memory"
                         : "widening leaves both planned sessions room in total host memory");
+    Session second(&e);
+    const bool admitted = second.init(&err);
+    check(admitted, std::string("the second full session opens after a widen exceeds the ") +
+                        (pageable_only ? "pageable" : "total") + " host budget: " + (admitted ? "" : err));
+  }
+  {
+    const EngineOptions eo = setup(310);
+    Engine e;
+    Session active(&e), second(&e);
+    if (!e.load(model, eo, &err, 2) || !active.init(&err)) return check(false, "in-place grow setup: " + err);
+    Engine::PlanChange change;
+    move(e, active, 3, 512, true, &change);
+    if (e.plan_facts(active.plan()).experts != 3 || !e.plan_fits(active.plan(), 4, 512))
+      return check(false, "the in-place grow fits its estimate at the unchanged width");
+    g_sticky_bytes = 128ull << 20;
+    move(e, active, 4, 512, true, &change);
+    const bool admitted = second.init(&err);
+    check(change.pages > 0 && change.epoch == 0 && e.plan_facts(active.plan()).experts == 3 && admitted,
+          "an in-place grow exceeding its estimate is undone and the second session opens: " + change.why +
+              (admitted ? "" : "; " + err));
+  }
+  {
+    const EngineOptions eo = setup(160);
+    g_allocator_experts = 3;
+    g_seq_fixed_bytes = 11ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 16ull << 10;
+    Engine e;
+    Session active(&e);
+    if (!e.load(model, eo, &err, 2) || !active.init(&err)) return check(false, "short idle slot setup: " + err);
+    {
+      Session idle(&e);
+      if (!idle.init(e.plan_for_capacity(896), &err)) return check(false, "short idle slot admission: " + err);
+      if (e.plan_facts(active.plan()).experts != 3 || idle.plan().size.device != (50ull << 20) ||
+          active.plan().size.device != (100ull << 20))
+        return check(false, "the short idle slot has a 50 MiB lease and the full slot needs 100 MiB");
+      check(!e.plan_fits(active.plan(), 4, 512), "the short idle slot keeps enough room to grow to full context");
+      Engine::PlanChange change;
+      move(e, active, 4, 512, true, &change);
+    }
+    Session replacement(&e);
+    const bool admitted = replacement.init(&err);
+    check(admitted, "the short idle slot can be replaced by a full session: " + (admitted ? "" : err));
   }
   {
     const EngineOptions eo = setup(310);
@@ -3421,10 +3479,10 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     auto started = attempting.get_future();
     admission = std::async(std::launch::async, [&, attempting = std::move(attempting)]() mutable {
       attempting.set_value();
-      Lease device, host;
+      Lease device, host, pageable;
       std::string why;
-      const bool ok = e.reserve_session(bill, &device, &host, &why);
-      if (ok) e.release_host_usage(bill.size.host, bill.size.host_mapped);
+      const bool ok = e.reserve_session(bill, &device, &host, &pageable, &why);
+      if (ok) e.release_mapped(bill.size.host_mapped);
       return ok;
     });
     started.wait();
@@ -5037,9 +5095,9 @@ void test_host_keep_engine_path(const std::string& model) {
         big_pg.size.device = 0;
         big_pg.size.host = 10ull << 30;
         big_pg.size.host_mapped = 0;
-        Lease g0, h0;
+        Lease g0, h0, p0;
         std::string rerr;
-        check(!e_pg_ok.reserve_session(big_pg, &g0, &h0, &rerr),
+        check(!e_pg_ok.reserve_session(big_pg, &g0, &h0, &p0, &rerr),
               "Linux 7.0 warm pool: pageable_kv=on refuses 10 GiB unmapped session via host_mapped=0");
       }
     }
@@ -5070,21 +5128,22 @@ void test_host_keep_engine_path(const std::string& model) {
         unmapped_plan.size.device = 0;
         unmapped_plan.size.host = 10ull << 30;
         unmapped_plan.size.host_mapped = 0;
-        Lease g1, h1;
+        Lease g1, h1, p1;
         std::string rerr;
-        check(!e_map.reserve_session(unmapped_plan, &g1, &h1, &rerr),
+        check(!e_map.reserve_session(unmapped_plan, &g1, &h1, &p1, &rerr),
               "Linux 7.0 warm pool: reserve_session rejects 10 GiB unmapped host plan (> 6 GiB pageable)");
 
         plan::SessionPlan mapped_plan = e_map.full_session();
         mapped_plan.size.device = 0;
         mapped_plan.size.host = 10ull << 30;
         mapped_plan.size.host_mapped = 10ull << 30;
-        Lease g2, h2;
+        Lease g2, h2, p2;
         rerr.clear();
-        const bool ok_map = e_map.reserve_session(mapped_plan, &g2, &h2, &rerr);
+        const bool ok_map = e_map.reserve_session(mapped_plan, &g2, &h2, &p2, &rerr);
         check(ok_map, "Linux 7.0 warm pool: reserve_session accepts 10 GiB mapped host plan (<= 24 GiB pool): " + rerr);
         if (ok_map) {
-          e_map.release_host_usage(mapped_plan.size.host, mapped_plan.size.host_mapped);
+          e_map.release_mapped(mapped_plan.size.host_mapped);
+          p2 = {};
           g2 = {};
           h2 = {};
         }
