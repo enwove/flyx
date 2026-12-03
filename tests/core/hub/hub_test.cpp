@@ -337,6 +337,24 @@ void choices() {
       check(err.find(tiers.id + ":IQ4_XS  (") != std::string::npos && err.find('@') == std::string::npos,
             ".flyx files: no @ for main (" + err + ")");
     }
+    {  // only in directories: no name loads one, and the listing says so rather than offering names that fail
+      flyx::hub::Repo nested;
+      nested.id = "acme/Nested-flyx";
+      nested.files = {file("a/Tiny-Q8_0.flyx", 1), file("b/Tiny-Q4_K_M.flyx", 1)};
+      check(!flyx::hub::select(nested, {nested.id}, &files, &err) &&
+                err.find("none at its top, and no name loads one there") != std::string::npos &&
+                err.find("\n  a/Tiny-Q8_0.flyx  (") != std::string::npos &&
+                err.find("0.0 GB; no name loads it)") != std::string::npos &&
+                err.find(nested.id + ":") == std::string::npos,
+            ".flyx files: several in directories alone, listed by path, no name offered (" + err + ")");
+      // two files whose names differ in case alone: each by its file name as written
+      flyx::hub::Repo cased;
+      cased.id = "acme/Cased-flyx";
+      cased.files = {file("Tiny-Q8_0.flyx", 1), file("tiny-q8_0.flyx", 2)};
+      for (const std::string& f : {"Tiny-Q8_0.flyx", "tiny-q8_0.flyx"})
+        check(flyx::hub::select(cased, {cased.id, f}, &files, &err) && files.size() == 1 && files[0].path == f,
+              ".flyx files: a file name as written before any case (" + f + ": " + err + ")");
+    }
     {  // a file no name can take (a space) is no tier: its quantization is no other's, listed once
       flyx::hub::Repo spaced;
       spaced.id = "acme/Tiny-flyx";

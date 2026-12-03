@@ -744,21 +744,27 @@ std::string gigabytes(uint64_t n) {
 constexpr const char* kTiersFile = "flyx-tiers.json";
 constexpr uint64_t kTiersMaxBytes = 1u << 20;
 
-// A name without a tier, of a repository of .flyx tiers with a flyx-tiers.json: the tier it picks for this machine in
-// *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left empty where
-// the repository has no manifest, or no tier (a GGUF model's, say), or the machine no GPU: select() then serves its
-// tier or asks for a name, as without a manifest.  A repository read from the cache (offline, or the Hub not reached)
-// lists the files fetched alone, its tiers fetched or not: the files the manifest names are taken at their word (a
-// tier's name, flyx_tier_path), and a pick not in the cache is refused rather than another file served.
+// A name without a tier, of a repository of .flyx tiers with a flyx-tiers.json: the tier it picks for this machine
+// in *files, the reason in *note, the drafter it was measured with on this card in *drafter.  *files is left empty
+// where the repository has no manifest, or a model select() reads before .flyx files (a GGUF's, a checkpoint's), or
+// the machine no GPU: select() then serves its tier or asks for a name, as without a manifest.  A manifest beside no
+// tier at the top (a .flyx in a directory alone) still picks, and its pick is refused rather than that file served.
+// A repository read from the cache (offline, or the Hub not reached) lists the files fetched alone, its tiers
+// fetched or not: the files the manifest names are taken at their word (a tier's name, flyx_tier_path), and a pick
+// not in the cache is refused rather than another file served.
 bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic<bool>* stop,
                  std::vector<hub::RepoFile>* files, std::string* note, std::string* drafter, std::string* err,
                  const PathAllowFn& allow_path) {
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
                                      [](const hub::RepoFile& f) { return f.path == kTiersFile; });
-  if (manifest == r.files.end() || !choice.machine || !hub::gguf_choices(r).empty() ||
-      (tiers.empty() && !r.from_cache))
-    return true;
+  // select() reads a GGUF model, or config.json with safetensors, before any .flyx file: no manifest of tiers there.
+  const auto has = [&](auto is) { return std::any_of(r.files.begin(), r.files.end(), is); };
+  const bool checkpoint = has([](const hub::RepoFile& f) { return f.path == "config.json"; }) &&
+                          has([](const hub::RepoFile& f) {
+                            return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
+                          });
+  if (manifest == r.files.end() || !choice.machine || !hub::gguf_choices(r).empty() || checkpoint) return true;
   // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
   // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
   const auto refuse = [&](const std::string& why) {
@@ -798,8 +804,9 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
   if (files->empty())
-    return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason +
-                  "), which is not in the cache, and the Hub is not reached");
+    return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
+                  (r.from_cache ? "is not in the cache, and the Hub is not reached"
+                                : "the repository does not hold at its top"));
   *note = pick.reason;
   *drafter = pick.drafter;
   return true;

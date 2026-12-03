@@ -260,6 +260,19 @@ uint64_t host_pinned_budget() {
   return UINT64_MAX;
 }
 
+namespace {
+
+// Whether the device NVML opened (the CUDA device's bus ID) is the whole card: it has no MIG (no such call, as in
+// drivers from before MIG, or NVML_ERROR_NOT_SUPPORTED) or MIG is off.  With MIG on, or its state not known, the CUDA
+// device may be a slice of it, whose memory is the runtime's and not NVML's (g_nvml_mu need not be held: NVML is open).
+bool whole_card() {
+  constexpr int kNvmlNotSupported = 3;
+  unsigned int mig = 0, pending = 0;
+  const int status = g_nvml.mig_mode ? g_nvml.mig_mode(g_nvml.dev, &mig, &pending) : kNvmlNotSupported;
+  return status == kNvmlNotSupported || (status == 0 && mig == 0);
+}
+
+}  // namespace
 
 // On an RTX 5060 Ti 8 GB under Windows 11 (driver 610.88), buffers allocated one after another: cudaMemGetInfo's free
 // memory is NVML's to 5.1 GB held, 650 MB below it at 5.4, 0 at 6.7 GB held with 645 MiB free by NVML.  Buffers of
@@ -306,7 +319,7 @@ bool gpu_memory(size_t* free, size_t* total) {
       g_tried = true;
       open_nvml();
     }
-    ready = g_ready;
+    ready = g_ready && whole_card();  // a MIG slice's memory is the runtime's
   }
   NvmlFigures n;
   NvmlMemory2 m2{};
@@ -376,13 +389,7 @@ void card_of(uint64_t* mem_card, int32_t* display) {
   }
   const Nvml& n = g_nvml;
   NvmlMemory m{};
-  // The whole card where it has no MIG (no such call, NVML_ERROR_NOT_SUPPORTED) or MIG is off; MIG on, or a query
-  // that failed otherwise, leaves the runtime's total to stand in.
-  constexpr int kNvmlNotSupported = 3;
-  unsigned int mig = 0, pending = 0;
-  const int mig_status = n.mig_mode ? n.mig_mode(n.dev, &mig, &pending) : kNvmlNotSupported;
-  const bool whole_card = mig_status == kNvmlNotSupported || (mig_status == 0 && mig == 0);
-  if (whole_card && n.memory(n.dev, &m) == 0) *mem_card = m.total;
+  if (whole_card() && n.memory(n.dev, &m) == 0) *mem_card = m.total;
   int state = 0;
   if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
       (n.display_mode && n.display_mode(n.dev, &state) == 0))

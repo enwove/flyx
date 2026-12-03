@@ -525,15 +525,15 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   for (const RepoFile* f : flyx)
     if (flyx_tier_path(f->path)) tiers.push_back(f);
   const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
-  const std::vector<FlyxTier> named = flyx_tiers(r);  // a tier's selector: its file name where two share a quantization
+  std::map<std::string, std::string> selector;  // a tier's: its file name where two share a quantization
+  for (const FlyxTier& t : flyx_tiers(r)) selector[t.file.path] = t.selector;
+  // Each file by the name that loads it; one no name loads (in a directory, or named as none can be) by its path.
   auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
     std::string s;
     for (const RepoFile* f : listed) {
-      const auto t =
-          std::find_if(named.begin(), named.end(), [&](const FlyxTier& n) { return n.file.path == f->path; });
-      const std::string q = quant_in_name(f->path);
-      s += "\n  " + r.id + ":" + (t != named.end() ? t->selector : q.empty() ? detail::base_name(f->path) : q) + rev +
-           "  (" + detail::format_gb(f->size) + ")";
+      const auto t = selector.find(f->path);
+      s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f->path) + "  (" +
+           detail::format_gb(f->size) + (t != selector.end() ? ")" : "; no name loads it)");
     }
     return s;
   };
@@ -547,7 +547,10 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
         if (matches(detail::lower(f->path), detail::lower(quant_in_name(f->path)))) m.push_back(f);
       return m;
     };
-    auto pick = matching([&](const std::string& path, const std::string&) { return path == want; });
+    std::vector<const RepoFile*> pick;  // a file name as written first: two may differ in case alone
+    for (const RepoFile* f : tiers)
+      if (f->path == name.quant) pick.push_back(f);
+    if (pick.empty()) pick = matching([&](const std::string& path, const std::string&) { return path == want; });
     if (pick.empty()) pick = matching([&](const std::string&, const std::string& q) { return q == want; });
     if (pick.empty())
       pick = matching([&](const std::string&, const std::string& q) {
@@ -571,8 +574,10 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     return true;
   }
   if (unnamed.size() > 1)
-    return *err = r.id + " holds several .flyx files: name one (" + r.id + ":QUANT" + rev +
-                  "):" + flyx_listing(unnamed),
+    return *err = tiers.empty() ? r.id + " holds several .flyx files, none at its top, and no name loads one there:" +
+                                      flyx_listing(unnamed)
+                                : r.id + " holds several .flyx files: name one (" + r.id + ":QUANT" + rev +
+                                      "):" + flyx_listing(unnamed),
            false;
   return *err = r.id + ": no model flyx reads there (a GGUF file, a drafter's config.json and safetensors, a .flyx file)",
          false;
