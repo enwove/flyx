@@ -2473,6 +2473,16 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
                         int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
                         int splits, const Launch& L, bool q8 = false);
 
+// shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as
+// rel_attn_prep_seqs' (an entry a row, the host's copy and the device's): row r of a sequence is row first + r of x,
+// dyn, out and res_src, convolved through the sequence's own window and replay (RelSeq::win, replay) by its next_sel
+// and skip, with its parameters; the other operands are shortconv_pass's.  Each row, replay row and window the bits
+// shortconv_pass gives in a launch of the sequence's own.
+void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
+                         const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
+                         int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
+                         bool accumulate = false, const float* res_src = nullptr);
+
 // Sparse MoE routing, SiTU activation, and row-independent expert GEMMs (ops/moe/ref.h, ops/activation/ref.h).
 struct ExpertMat {
   int n_experts = 0;

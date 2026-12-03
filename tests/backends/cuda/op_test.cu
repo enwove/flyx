@@ -19,6 +19,11 @@
 using namespace flyx::optest;
 
 namespace {
+void test_shortconv() {
+  test_inkling2_shortconv();
+  test_inkling2_shortconv_seqs();
+}
+
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_rel_attn();
@@ -64,7 +69,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
-    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
+    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
@@ -291,7 +296,7 @@ int main(int argc, char** argv) {
   test_inkling2_loop_control();
   test_inkling2_linear_f32();
   test_linear_f32_pass();
-  test_inkling2_shortconv();
+  test_shortconv();
   test_inkling2_sublayer_fusion();
   test_inkling2_sublayer_seqs();
   test_rel_attention();

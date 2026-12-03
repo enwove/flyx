@@ -1079,18 +1079,21 @@ __device__ __forceinline__ float shortconv_output(float x, float taps, float inv
   return __fmul_rn(x + taps, inv_scale);
 }
 
-__global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const float* __restrict__ w,
-                                 const float* __restrict__ dyn, float* __restrict__ win, size_t win_stride, int in_sel,
-                                 int next_sel, int skip, float* __restrict__ replay, size_t replay_stride,
-                                 int replay_sel, int ch_off, int ch_total, int C, int conv, int n_heads,
-                                 const DevParams* P, int rows, int tile_rows, float* __restrict__ out, int ldo,
-                                 int accumulate, const float* __restrict__ res_src) {
+// k_shortconv_pass's block: channel c of the rows of tile `tile` (tile_rows rows a tile), the code of
+// k_shortconv_pass and of k_shortconv_pass_seqs for its sequence (the same in both kernels).
+__device__ __forceinline__ void shortconv_pass_block(const float* __restrict__ x, int ldx, const float* __restrict__ w,
+                                                     const float* __restrict__ dyn, float* __restrict__ win,
+                                                     size_t win_stride, int in_sel, int next_sel, int skip,
+                                                     float* __restrict__ replay, size_t replay_stride, int replay_sel,
+                                                     int ch_off, int ch_total, int C, int conv, int n_heads,
+                                                     const DevParams* P, int rows, int tile_rows,
+                                                     float* __restrict__ out, int ldo, int accumulate,
+                                                     const float* __restrict__ res_src, int c, int tile) {
   pdl_trigger();
   const bool skip_state = (skip == kSkipIfStopped && P->stopped) || (skip == kSkipIfNoop && P->noop);
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   const int hist = conv - 1;
-  const int r0 = blockIdx.y * tile_rows;
+  const int r0 = tile * tile_rows;
   const int r1 = min(rows, r0 + tile_rows);
   const float inv_scale = rsqrtf(float((dyn ? 2 : 1) * conv + 1));
   const int head_idx = dyn ? (c / (C / n_heads)) : 0;
@@ -1100,7 +1103,7 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
   for (int k = 0; k < conv; ++k) wc[k] = wrow[k];
 
   float old_h[kMaxShortConv];
-  if (blockIdx.y == 0) {
+  if (tile == 0) {
     const float* win_in = win + size_t(slot_of(P, in_sel)) * win_stride;
     for (int k = 0; k < hist; ++k) old_h[k] = win_in[size_t(k) * ch_total + ch_off + c];
   }
@@ -1131,9 +1134,9 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
     *dst = accumulate ? (base + y) : y;
   }
 
-  // Only blockIdx.y == 0 reads win_in (tile_rows >= hist), so writing win_out after computing its tile is race-free
+  // Only tile 0 reads win_in (tile_rows >= hist), so writing win_out after computing its tile is race-free
   // even when next_sel == in_sel (prefill in-place update).
-  if (!skip_state && next_sel >= 0 && blockIdx.y == 0) {
+  if (!skip_state && next_sel >= 0 && tile == 0) {
     float* win_out = win + size_t(slot_of(P, next_sel)) * win_stride;
     for (int k = 0; k < hist; ++k) {
       const int src_r = rows - hist + k;
@@ -1141,6 +1144,37 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
       win_out[size_t(k) * ch_total + ch_off + c] = v;
     }
   }
+}
+
+__global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const float* __restrict__ w,
+                                 const float* __restrict__ dyn, float* __restrict__ win, size_t win_stride, int in_sel,
+                                 int next_sel, int skip, float* __restrict__ replay, size_t replay_stride,
+                                 int replay_sel, int ch_off, int ch_total, int C, int conv, int n_heads,
+                                 const DevParams* P, int rows, int tile_rows, float* __restrict__ out, int ldo,
+                                 int accumulate, const float* __restrict__ res_src) {
+  shortconv_pass_block(x, ldx, w, dyn, win, win_stride, in_sel, next_sel, skip, replay, replay_stride, replay_sel,
+                       ch_off, ch_total, C, conv, n_heads, P, rows, tile_rows, out, ldo, accumulate, res_src,
+                       int(blockIdx.x * blockDim.x + threadIdx.x), int(blockIdx.y));
+}
+
+// shortconv_pass_seqs: grid (C / 256, the launch's rows).  The blocks of a sequence's first row are k_shortconv_pass's
+// of the sequence's own launch (a round's rows: one tile): its rows of x, dyn, out and res_src from its first, its
+// window and replay, its next_sel and skip, its parameters.  The other rows' blocks do nothing.
+__global__ void k_shortconv_pass_seqs(const RelSeq* seqs, const float* __restrict__ x, int ldx,
+                                      const float* __restrict__ w, const float* __restrict__ dyn, size_t win_stride,
+                                      int in_sel, size_t replay_stride, int replay_sel, int ch_off, int ch_total, int C,
+                                      int conv, int n_heads, int tile_rows, float* __restrict__ out, int ldo,
+                                      int accumulate, const float* __restrict__ res_src) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0 || s.first != int(blockIdx.y)) {
+    pdl_trigger();
+    return;
+  }
+  const size_t first = size_t(s.first);
+  shortconv_pass_block(x + first * ldx, ldx, w, dyn ? dyn + first * n_heads * conv : nullptr, s.win, win_stride, in_sel,
+                       s.next_sel, s.skip, s.replay, replay_stride, replay_sel, ch_off, ch_total, C, conv, n_heads, s.P,
+                       s.rows, tile_rows, out + first * ldo, ldo, accumulate,
+                       res_src ? res_src + first * ldo : nullptr, int(blockIdx.x * blockDim.x + threadIdx.x), 0);
 }
 
 // Prefill conv==4 ShortConv: 4 channels per thread with float4 loads/stores and a 3-row sliding register window
@@ -4712,6 +4746,31 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
   k_shortconv_pass<<<dim3(ceil_div(C, 256), ceil_div(rows, tile_rows)), 256, 0, st>>>(
       x, ldx, w, dyn, win, win_stride, in_sel, next_sel, skip, replay, replay_stride, replay_sel, ch_off, ch_total, C,
       conv, n_heads, P, rows, tile_rows, out, ldo, int(accumulate), res_src);
+}
+
+void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
+                         const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
+                         int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
+                         bool accumulate, const float* res_src) {
+  if (conv < 2 || conv > kMaxShortConv) throw std::invalid_argument("shortconv_pass_seqs: conv out of range");
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_ROWS)
+    throw std::invalid_argument("shortconv_pass_seqs: a round's rows, with their table");
+  if (C <= 0) return;
+  for (int r = 0; r < rows; ++r) {  // every row of a sequence names it, and it has a window
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows && e.P && e.win;
+    for (int i = 0; whole && i < e.rows; ++i) {
+      const RelSeq& o = seqs[e.first + i];
+      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.win == e.win && o.replay == e.replay &&
+              o.next_sel == e.next_sel && o.skip == e.skip;
+    }
+    if (!whole) throw std::invalid_argument("shortconv_pass_seqs: the table's entries are not whole sequences' rows");
+  }
+  const int tile_rows = std::max(16, conv - 1);  // shortconv_pass's: a round's rows are one tile
+  k_shortconv_pass_seqs<<<dim3(ceil_div(C, 256), rows), 256, 0, st>>>(
+      dev, x, ldx, w, dyn, win_stride, in_sel, replay_stride, replay_sel, ch_off, ch_total, C, conv, n_heads, tile_rows,
+      out, ldo, int(accumulate), res_src);
 }
 
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }

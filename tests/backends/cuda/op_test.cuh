@@ -410,6 +410,7 @@ void test_inkling2_loop_control();
 void test_inkling2_linear_f32();
 void test_linear_f32_pass();
 void test_inkling2_shortconv();
+void test_inkling2_shortconv_seqs();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_sublayer_seqs();
 void test_inkling2_rel_prep_kv_sc();

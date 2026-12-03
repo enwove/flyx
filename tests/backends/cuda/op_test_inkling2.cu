@@ -909,6 +909,130 @@ void test_inkling2_shortconv() {
   }
 }
 
+// shortconv_pass_seqs: a round's rows of several sequences in one launch against shortconv_pass a sequence, byte for
+// byte: the output rows (assigned, accumulated onto out, added to res_src), each sequence's replay rows and every
+// window slot.  Sequences of 1 to 16 rows at different rounds (window slots) with and without dynamic taps: plain
+// rounds (the next window written in the pass, one of them stopped: nothing written), rounds with drafts (the replay
+// alone), and rows of no sequence left as they were.
+void test_inkling2_shortconv_seqs() {
+  std::printf("inkling2 shortconv_pass_seqs\n");
+  struct Spec {
+    int rows, round;
+    bool plain, stopped;
+  };
+  const std::vector<std::pair<const char*, std::vector<Spec>>> sets = {
+      {"one row", {{1, 0, true, false}}},
+      {"3 + 8 + 1 + 4 rows", {{3, 1, false, false}, {8, 2, false, false}, {1, 4, true, false}, {4, 0, false, false}}},
+      {"16 sequences of a row", {}},
+      {"16 rows of one sequence", {{16, 5, false, false}}},
+      {"2 + 5 + 1 rows and 3 of none", {{2, 3, false, false}, {5, 7, false, false}, {1, 2, true, false}}},
+  };
+  for (int with_dyn : {0, 1})
+    for (const auto& set : sets) {
+      std::vector<Spec> specs = set.second;
+      if (specs.empty())
+        for (int i = 0; i < 16; ++i) specs.push_back({1, i, true, i % 5 == 4});
+      const int conv = 4, hist = conv - 1, nh = with_dyn ? 4 : 0;
+      const int C = 320, ch_off = 64, ch_total = 448, kReplayRows = 16;
+      int used = 0;
+      for (const Spec& q : specs) used += q.rows;
+      const int R = std::string(set.first).find("of none") != std::string::npos ? used + 3 : used;
+      seed("inkling2_shortconv_seqs", with_dyn, R, int(specs.size()));
+      const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(kReplayRows) * ch_total;
+      const Vec x = randv(size_t(R) * C, 1.0), w = randv(size_t(C) * conv, 0.3);
+      const Vec dyn = with_dyn ? randv(size_t(R) * nh * conv, 0.2) : Vec{};
+      const Vec base = randv(size_t(R) * C, 0.7), res = randv(size_t(R) * C, 0.6);
+      float* d_x = up(x);
+      float* d_w = up(w);
+      float* d_dyn = with_dyn ? up(dyn) : nullptr;
+      float* d_res = up(res);
+      const size_t n = specs.size();
+      std::vector<Vec> win0(n), rep0(n);
+      std::vector<DevParams*> P(n);
+      std::vector<float*> d_win(n), d_rep(n);
+      for (size_t i = 0; i < n; ++i) {
+        win0[i] = randv(FLYX_ROUND_SLOTS * w_stride, 0.5);
+        rep0[i] = randv(kGdnReplaySlots * r_stride, 0.4);
+        P[i] = params(40 + 9 * int(i), specs[i].round);
+        if (specs[i].stopped) {
+          DevParams h{};
+          CK(cudaMemcpy(&h, P[i], sizeof h, cudaMemcpyDeviceToHost));
+          h.stopped = 1;
+          CK(cudaMemcpy(P[i], &h, sizeof h, cudaMemcpyHostToDevice));
+        }
+        d_win[i] = dev<float>(win0[i].size());
+        d_rep[i] = dev<float>(rep0[i].size());
+      }
+      auto reset = [&] {
+        for (size_t i = 0; i < n; ++i) {
+          const std::vector<float> hw(win0[i].begin(), win0[i].end()), hr(rep0[i].begin(), rep0[i].end());
+          CK(cudaMemcpy(d_win[i], hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_rep[i], hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+      };
+      std::vector<RelSeq> table(static_cast<size_t>(R), RelSeq{});
+      for (size_t i = 0, at = 0; i < n; at += size_t(specs[i].rows), ++i) {
+        RelSeq e;
+        e.P = P[i];
+        e.win = d_win[i];
+        e.replay = d_rep[i];
+        e.first = int(at);
+        e.rows = specs[i].rows;
+        e.next_sel = specs[i].plain ? kSlotNext : -1;
+        e.skip = specs[i].plain ? kSkipIfStopped : kSkipNever;
+        for (int r = 0; r < specs[i].rows; ++r) table[at + size_t(r)] = e;
+      }
+      RelSeq* d_table = dev<RelSeq>(size_t(R));
+      CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+      for (int mode : {0, 1, 2}) {  // assign, accumulate onto out, add to res_src
+        Vec outs[2], wins[2], reps[2];
+        for (int together : {0, 1}) {
+          reset();
+          float* o = up(base);
+          if (together) {
+            shortconv_pass_seqs(table.data(), d_table, R, d_x, C, d_w, d_dyn, w_stride, kSlotCur, r_stride, kSlotCur,
+                                ch_off, ch_total, C, conv, nh, o, C, 0, mode != 0, mode == 2 ? d_res : nullptr);
+          } else {
+            for (size_t i = 0, at = 0; i < n; at += size_t(specs[i].rows), ++i) {
+              const RelSeq& q = table[at];  // the sequence's entry, at its first row
+              const size_t f = size_t(q.first);
+              shortconv_pass(d_x + f * C, C, d_w, d_dyn ? d_dyn + f * nh * conv : nullptr, q.win, w_stride, kSlotCur,
+                             q.next_sel, q.skip, q.replay, r_stride, kSlotCur, ch_off, ch_total, C, conv, nh, q.P,
+                             q.rows, o + f * C, C, 0, mode != 0, mode == 2 ? d_res + f * C : nullptr);
+            }
+          }
+          outs[together] = down(o, size_t(R) * C);
+          for (size_t i = 0; i < n; ++i) {  // every sequence's window slots and replay rows, one after the other
+            const Vec win = down(d_win[i], win0[i].size()), rep = down(d_rep[i], rep0[i].size());
+            wins[together].insert(wins[together].end(), win.begin(), win.end());
+            reps[together].insert(reps[together].end(), rep.begin(), rep.end());
+          }
+          CK(cudaFree(o));
+        }
+        const std::string tag = std::string(set.first) + (mode == 0 ? ", assign" : mode == 1 ? ", accumulate" : ", res_src") +
+                                " dyn=" + std::to_string(with_dyn);
+        expect_bits("shortconv_pass_seqs == a launch a sequence, " + tag, outs[1], outs[0]);
+        expect_bits("shortconv_pass_seqs: every sequence's window slots, " + tag, wins[1], wins[0]);
+        expect_bits("shortconv_pass_seqs: every sequence's replay rows, " + tag, reps[1], reps[0]);
+        if (R > used) {  // the rows of no sequence keep what they held
+          const Vec tail(outs[1].begin() + size_t(used) * C, outs[1].end());
+          expect_bits("shortconv_pass_seqs: rows of no sequence untouched, " + tag, tail,
+                      Vec(base.begin() + size_t(used) * C, base.end()));
+        }
+      }
+      for (size_t i = 0; i < n; ++i) {
+        cudaFree(P[i]);
+        cudaFree(d_win[i]);
+        cudaFree(d_rep[i]);
+      }
+      cudaFree(d_table);
+      cudaFree(d_x);
+      cudaFree(d_w);
+      if (d_dyn) cudaFree(d_dyn);
+      cudaFree(d_res);
+    }
+}
+
 namespace {
 // The spacing of binary16 values at x (2^-24 below 2^-14, its subnormals').
 double f16_spacing(double x) {
