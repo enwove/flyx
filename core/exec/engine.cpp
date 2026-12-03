@@ -1327,7 +1327,12 @@ void Engine::log_memory_plan(int asked_ctx) const {
 }
 
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
-  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true)) return true;
+  return load_with_expert_fit(path, opt, err, session_limit, nullptr);
+}
+
+bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                                  std::optional<ExpertArithmetic>* expert_fit) {
+  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, expert_fit)) return true;
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
@@ -1336,7 +1341,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
-  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false);
+  return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, expert_fit);
 }
 
 void Engine::measure_link_rate() {
@@ -1356,7 +1361,7 @@ void Engine::measure_link_rate() {
 }
 
 bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                       bool warn_deprecated) {
+                       bool warn_deprecated, std::optional<ExpertArithmetic>* expert_fit) {
   // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
   // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
   // the device and pinned memory, and this load's fit would count what the first holds.
@@ -1735,7 +1740,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   std::optional<int> joint_split;
   std::optional<flyx_load_estimate> joint_estimate;
   const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
-  auto joint_host_rooms = [&] {
+  auto physical_host_rooms = [&] {
     const auto ram = os::host_memory();
     return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   };
@@ -1753,7 +1758,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       return std::nullopt;
     const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
-    const auto host = joint_host_rooms();
+    const auto host = physical_host_rooms();
     using FitEstimate = std::pair<flyx_load_estimate, plan::ResidencyFitter::HostRoom>;
     auto estimate_at = [&](int experts) -> std::optional<FitEstimate> {
       auto opts = make_open_options();
@@ -1782,9 +1787,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           auto candidate = plan::joint_candidate(shape, req, n, {e.weights_bytes, e.min_runtime_bytes});
           if (!candidate.fits) return candidate;
           const auto bill = plan::joint_host_bill(shape, e, std::max(1, req.ctx), candidate);
-          // The arena and hosted low-bit copies use ordinary RAM. Only mapped K/V can reuse the driver pool.
-          candidate.fits = host_left.fits(tiers.pageable_host ? 0 : bill.ordinary,
-                                         bill.qsa + bill.copies + (tiers.pageable_host ? bill.ordinary : 0));
+          // Only mapped K/V data can reuse driver-pool pages. The scales, QSA and hosted copies use ordinary RAM.
+          const uint64_t mapped = tiers.pageable_host ? 0 : bill.ordinary_mapped;
+          candidate.fits = host_left.capped(opt_.kv_ram).fits(mapped, bill.ordinary - mapped + bill.qsa + bill.copies);
           return candidate;
         },
         all);
@@ -1819,6 +1824,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // automatic wide pass (and host K/V tiering is allowed): computed from the target alone so plain decoding and any
   // named drafter make identical pass-boundary choices (Gate 4), and unconstrained resident loads skip the probe.
   bool target_resident_auto = false;
+  std::optional<ExpertArithmetic> plain_probe_experts;
   // Resolve target arithmetic from the same text-only, drafter-free description as plain decoding.
   {
     std::unique_ptr<interfaces::Model> plain;
@@ -1867,7 +1873,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         target_options.drafter_files.clear();
         target_options.speculative = target_options.lookup = false;
         Engine target_engine;
-        if (!target_engine.load(path, target_options, err, session_limit)) return false;
+        if (!target_engine.load_with_expert_fit(path, target_options, err, session_limit, &plain_probe_experts))
+          return false;
         const bool rounded = target_engine.qsa_rounds(target_engine.kv_layout());
         const char* const key = rounded ? "qsa_host" : "qsa_host_store";
         clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
@@ -2312,14 +2319,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // on the split, so beside a neural drafter the target keeps the split plain decoding fits from its own weights
   // (AGENTS.md rule 4, numerics.md), as it keeps plain decoding's K/V precision: the drafter fits beside it or goes
   // down its own ladder, and a load that names it fails, as one that cannot keep a named drafter does.
-  struct PlainExpertFit {
-    int experts;
-    bool cpu_arithmetic;
-  };
-  std::optional<PlainExpertFit> plain_experts;
+  std::optional<ExpertArithmetic> plain_experts = plain_probe_experts;
   auto matches_plain_experts = [&](const flyx_load_estimate& est, int experts) {
     const bool cpu = est.cpu_experts != 0;
-    return plain_experts ? cpu == plain_experts->cpu_arithmetic && (!cpu || experts == plain_experts->experts) : !cpu;
+    return plain_experts ? plain_experts->matches({experts, cpu}) : !cpu;
   };
   bool kept_split_for_drafter = false;
   // fits: the split the drafter loaded at, its own (-1: none found).
@@ -2333,6 +2336,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            "settle elsewhere from, as free memory differs)";
     else if (probe == Probe::plain)  // plain decoding's own load failed: it names no split
       s += " (plain decoding does not load here either)";
+    else if (plain_probe_experts)
+      s += " (" + split(plain_probe_experts->experts) + " in the target-only QSA load)";
     else
       s += " (" + split(plain_experts ? plain_experts->experts : -1) + " by the load's estimate)";
     s += ": changing which experts use the CPU's arithmetic would change the tokens.";
@@ -2355,7 +2360,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   std::optional<StartState> start;
   auto take_mapped_path = [&](const std::string& why) {
-    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start) return false;
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start ||
+        (plain_probe_experts && plain_probe_experts->cpu_arithmetic))
+      return false;
     cold_path_mapped = true;
     if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
     resident_experts = start->resident_experts;
@@ -2370,7 +2377,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     probe_split = kept_for_drafter = kept_split_for_drafter = false;
     plain_loaded = -1;
     before_probe.reset();
-    plain_experts.reset();
+    plain_experts = plain_probe_experts;
     fitter = plan::ResidencyFitter{};
     session_host_least = 0;
     const std::string extra = "expert_path=exact";
@@ -2427,7 +2434,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const bool beside_drafter = fit_experts && model_->drafters() > 0 && !probe_split;
     if (beside_drafter && !plain_experts) {
       // Plain decoding's fit: the same model and options without a drafter, from the same free memory.
-      plain_experts = PlainExpertFit{before[0], false};
+      plain_experts = ExpertArithmetic{before[0], false};
       interfaces::ModelOptions base = mo;
       base.drafter = "none";
       base.speculative = false;
@@ -2445,7 +2452,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               reclaim, mapped_pinned_for(*plain, whole.dense_layers));
           if (cap) {
             const auto at_cap = estimate_at(*plain, *cap, whole, 0);
-            plain_experts = PlainExpertFit{(*cap)[0], at_cap && at_cap->cpu_experts != 0};
+            plain_experts = ExpertArithmetic{(*cap)[0], at_cap && at_cap->cpu_experts != 0};
           }
         }
       }
@@ -2625,7 +2632,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       return runtime <= room && e.weights_bytes <= room - runtime;
     };
     std::vector<plan::PassWidth> widths;
+    const ExpertArithmetic before_widths{resident_experts < 0 ? est.experts_per_layer : resident_experts,
+                                          est.cpu_experts != 0};
     auto add_width = [&](int n, int rows, bool staged, const flyx_load_estimate& e) {
+      // The staging workspace can move experts past the pin budget and onto a different dot product.
+      if (model_->drafters() > 0 && !plain_experts.value_or(before_widths).matches({n, e.cpu_experts != 0}))
+        return false;
       const int positions = device_positions(e, rows);
       const bool hosted = e.qsa_host_bytes_per_position && shape.hosts_qsa(positions, fit_ctx);
       widths.push_back({n, rows, staged, hosted, positions});
@@ -2953,7 +2965,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // sessions' room the load has, moved by the weights the split gives back or takes and by the passes' buffers
     // (taken to grow with their rows, the fixed part too: it errs toward narrower), placed as account() places it at
     // the switch this load froze.
-    const Fitter::HostRoom host{budget_.host_budget, budget_.host_pageable_budget};
+    const auto host = physical_host_rooms();
     std::map<int, WeightEstimate> held;
     auto weights_at = [&](int n) -> const WeightEstimate* {
       if (auto it = held.find(n); it != held.end()) return &it->second;
@@ -3083,8 +3095,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     priced_cut = false;
     // Beside a drafter, where a split would leave experts to the CPU, the split plain decoding keeps is the target's joint
     // split: plain decoding's own load takes it (below), and fit_weights holds the drafter to it.
-    if (joint_split && joint_estimate && model_->drafters() > 0 && !cold_path_mapped)
-      plain_experts = PlainExpertFit{*joint_split, joint_estimate->cpu_experts != 0};
+    if (!plain_probe_experts && joint_split && joint_estimate && model_->drafters() > 0 && !cold_path_mapped)
+      plain_experts = ExpertArithmetic{*joint_split, joint_estimate->cpu_experts != 0};
 
     // Pre-flight backend-reported VRAM check (avoids wasting seconds uploading weights that cannot fit).
     if (opt_.elastic_load && api_->estimate_load) {
@@ -3515,7 +3527,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.elastic_load && fit_experts && joint_split && api_->estimate_load) {
       int split = *joint_split;
       std::vector<plan::JointCandidate> all;
-      if (model_->drafters() > 0 && joint_estimate && !joint_estimate->cpu_experts) {
+      if (model_->drafters() > 0 && plain_experts && plain_experts->cpu_arithmetic) {
+        split = plain_experts->experts;
+      } else if (model_->drafters() > 0 && joint_estimate && !joint_estimate->cpu_experts) {
         // One row's cold experts, as plain decoding's: uniform routing counts a drafter's rows as if each chose its own,
         // where consecutive tokens route much alike (a marginal NVFP4 expert saves a DSpark w3 round on PCIe 5.0 x16
         // 3.0-4.4 ms a GB, RFC 1.5: about 0.19 link bytes a byte of residency, against 0.45 at four independent rows
@@ -3559,11 +3573,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto size = std::filesystem::file_size(os::to_path(path), ec);
     const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
     std::ostringstream key;
-    key << "flyx cost fit 4|cost_fit_long=" << std::hexfloat << cost_long << std::defaultfloat << '|' << path << '|'
+    key << "flyx cost fit 5|cost_fit_long=" << std::hexfloat << cost_long << std::defaultfloat << '|' << path << '|'
         << (ec ? 0 : size) << '|' << time << '|' << device_.name << '|' << device_.mem_total << "|ctx "
         << initial_max_ctx << (opt_.ctx_max ? " max" : "") << "|kv " << tiers.method << '/' << tiers.method_arg
-        << " gpu " << opt_.kv_gpu << " ram " << opt_.kv_ram << " copy " << opt_.kv_copy_gpu << "|vram "
-        << opt_.vram_reserve << " ram " << opt_.ram_reserve << "|auto_from " << auto_from << '|' << clean_backend_opts;
+        << " dtype " << opt_.kv << " gpu " << opt_.kv_gpu << " ram " << opt_.kv_ram << " copy " << opt_.kv_copy_gpu
+        << "|vram " << opt_.vram_reserve << " ram " << opt_.ram_reserve << "|auto_from " << auto_from << '|'
+        << clean_backend_opts;
     cost_key = key.str();
   }
   const bool plain_only = model_->drafters() == 0 && !(opt_.lookup && opt_.speculative);
@@ -3773,7 +3788,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     before_probe.reset();
     kept_for_drafter = false;
     kept_split_for_drafter = false;
-    plain_experts.reset();
+    plain_experts = plain_probe_experts;
     session_host_least = 0;
     retry_wide_rows = 0;
     joint_placed = false;
@@ -3821,6 +3836,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int asked_ctx = 0;
   flyx_open_options opened_options{};
   std::string opened_backend_opts;
+  std::optional<ExpertArithmetic> opened_expert_fit;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -3861,16 +3877,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     bool wide_prefill = false;
     bool fully_resident = false;
     uint64_t open_pinned = 0, open_pageable = 0;
+    opened_expert_fit.reset();
     {
       // Probe before open: the load estimate tests its host backing against available pinned RAM.
       flyx_load_estimate est{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
       if (query_estimate(free, total, &est)) {
-        // The chosen count can stay the same while streamed layers push mapped experts past the pin budget.
+        // Check the final options after width pricing, joint fitting and any cached cost-fit decision.
         const int experts = resident_experts < 0 ? est.experts_per_layer : resident_experts;
-        if (fit_experts && probe == Probe::none && model_->drafters() > 0 && plain_experts &&
-            experts == plain_experts->experts && !matches_plain_experts(est, experts)) {
+        if (est.experts_per_layer > 0) opened_expert_fit = ExpertArithmetic{experts, est.cpu_experts != 0};
+        if ((fit_experts || plain_probe_experts) && probe == Probe::none && model_->drafters() > 0 && plain_experts &&
+            !matches_plain_experts(est, experts)) {
           if (restart_mapped(split_name(plain_experts->experts) + ", whose arithmetic the retained placement changes"))
             continue;
           fast_fail_err =
@@ -4453,7 +4471,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                                    std::min(budget_.layout.copy_host, placed.copies),
                                                    placed.strata_from, bytes);
           // A split's device bytes (weights and runtime) and the host bytes its offloaded weights take.
-          const Fitter::HostRoom host{budget_.host_budget, budget_.host_pageable_budget};
+          const auto host = physical_host_rooms();
           auto weights_at = [&](int experts) -> std::optional<WeightEstimate> {
             auto opts = make_open_options();
             opts.gpu_experts_plus_one = flyx_encode_cap(experts);
@@ -4993,7 +5011,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (!fitted && host_ctx_oom && opened && !prefill_insufficient) fitted = smaller_prefill(/*least=*/true);
     if (!fitted) fitted = (!prefill_insufficient && !host_ctx_oom && opened && smaller_prefill()) || fits();
     // Plain decoding's own load first: the target alone, from the split it was held to.
-    if (!fitted && kept_split_for_drafter && probe == Probe::none) fitted = begin_plain_probe();
+    if (!fitted && kept_split_for_drafter && probe == Probe::none && !plain_probe_experts)
+      fitted = begin_plain_probe();
     if (!fitted && kept_split_for_drafter && plain_experts &&
         restart_mapped(probe == Probe::plain ? std::string("where plain decoding does not load either")
                                              : split_name(plain_experts->experts) + ", which leaves it no room"))
@@ -5226,6 +5245,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               (t[6] - t[0]) / 1000, (t[1] - t[0]) / 1000, ahead.what().c_str(), (t[2] - t[1]) / 1000,
               (t[3] - t[2]) / 1000, (t[4] - t[3]) / 1000, (t[5] - t[4]) / 1000, lower_ms_ / 1000, timed_ms_ / 1000,
               std::max(0.0, t[6] - t[5] - lower_ms_ - timed_ms_) / 1000);
+  if (expert_fit) {
+    // The mapped residency moves keep the open's arithmetic and may change the resident count.
+    if (opened_expert_fit && resident_experts >= 0) opened_expert_fit->experts = resident_experts;
+    *expert_fit = opened_expert_fit;
+  }
   return true;
 }
 

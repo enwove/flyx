@@ -114,6 +114,30 @@ int main() {
           "wide binary16 QSA bills both host planes for 192 positions at context 128");
   }
 
+  {
+    flyx_state states[2]{};
+    for (auto& state : states) {
+      state.kind = FLYX_STATE_KV;
+      state.layers = 1;
+      state.n_kv = 2;
+      state.head_dim = 64;
+    }
+    flyx_model_desc desc{};
+    desc.n_states = 2;
+    desc.states = states;
+    flyx_load_estimate estimate{};
+    const uint64_t scale_row = 2 * 2 * sizeof(float);  // K and V, each for two heads
+    estimate.target_kv_bytes_per_position = 2 * (2 * 2 * 64 + scale_row);
+    const auto fp8 = plan::joint_cache_shape(desc, estimate, FLYX_KV_READ_ALL, 0, true, "pageable_kv=off");
+    plan::JointCandidate placement;
+    placement.device_positions = 65536;
+    const int ctx = 131072;
+    const auto bill = plan::joint_host_bill(fp8, estimate, ctx, placement);
+    const uint64_t expected = 2 * (uint64_t(ctx - placement.device_positions) * 2 * 2 * 64 +
+                                   (uint64_t(ctx) + fp8.capacity_padding) * scale_row);
+    check(bill.ordinary == expected, "mapped FP8 ordinary caches bill their complete padded host scale arrays");
+  }
+
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the
   // joint fit keeps the most experts (no regression).
   for (int ctx : {4096, 32768}) {

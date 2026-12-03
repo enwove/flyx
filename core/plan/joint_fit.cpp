@@ -70,33 +70,34 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
       s.qsa_arenas.push_back(qsa_arena(st, a, kv_fp8, store));
     }
   }
-  if (method != FLYX_KV_READ_ALL) {
-    // A low-bit copy exists only for an ordinary, single-layer cache that shares stagings with another row of
-    // the same size. Sparse caches stay out of these tiers even when QSA hosting is disabled.
-    std::vector<const flyx_state*> ordinary;
-    std::map<uint64_t, int> row_counts;
-    auto row = [kv_fp8](const flyx_state& st) { return kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8); };
-    for (int i = 0; i < d.n_states; ++i) {
-      const auto& st = d.states[i];
-      if (st.kind != FLYX_STATE_KV ||
-          !kv_storage::tier_candidate(st.layers, st.draft, st.window, sparse[size_t(i)])) continue;
-      ordinary.push_back(&st);
-      ++row_counts[row(st)];
-    }
-    const int copy_bits = bits ? bits : 2;
-    const bool compact = interfaces::backend_opt_get(options, "strata_compact") == "1" &&
-                         interfaces::backend_opt_get(options, "strata_scan") != "cores";
-    for (const auto* kv : ordinary) {
-      if (row_counts[row(*kv)] < 2) continue;
+  // A tiered cache shares stagings with another ordinary cache of the same row size, even under exact attention.
+  std::vector<const flyx_state*> ordinary;
+  std::map<uint64_t, int> row_counts;
+  auto row = [kv_fp8](const flyx_state& st) { return kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8); };
+  for (int i = 0; i < d.n_states; ++i) {
+    const auto& st = d.states[i];
+    if (st.kind != FLYX_STATE_KV ||
+        !kv_storage::tier_candidate(st.layers, st.draft, st.window, sparse[size_t(i)])) continue;
+    ordinary.push_back(&st);
+    ++row_counts[row(st)];
+  }
+  s.pageable_kv = interfaces::backend_opt_get(options, "pageable_kv") == "on";
+  const int copy_bits = bits ? bits : 2;
+  const bool compact = interfaces::backend_opt_get(options, "strata_compact") == "1" &&
+                       interfaces::backend_opt_get(options, "strata_scan") != "cores";
+  for (const auto* kv : ordinary) {
+    if (row_counts[row(*kv)] < 2) continue;
+    if (kv_fp8) s.tiered_scale_rows.push_back(uint64_t(kv->n_kv) * sizeof(float));
+    if (method != FLYX_KV_READ_ALL) {
       const uint64_t word = uint64_t(kv->n_kv) * sizeof(uint32_t);
       const int words = copy_words(kv->head_dim, copy_bits);
       const int hosted_words = kv_storage::hosted_copy_words(words, kv->head_dim, copy_bits, compact);
       s.copy_rows.push_back({word * hosted_words, word});
       s.copy_bytes += 2 * word * (words + 1);
     }
-    s.states = int(s.copy_rows.size());
-    if (s.states) s.copy_bytes /= uint64_t(s.states);
   }
+  s.states = int(s.copy_rows.size());
+  if (s.states) s.copy_bytes /= uint64_t(s.states);
   s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
   s.qsa_tile_rows = est.qsa_tile_rows;
   const auto host = interfaces::backend_opt_get(options, "qsa_host");
@@ -115,10 +116,23 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
 JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate& est, int ctx,
                              const JointCandidate& candidate) {
   JointHostBill bill;
-  bill.ordinary = uint64_t(ctx - candidate.device_positions) *
+  const uint64_t host_positions = uint64_t(ctx - candidate.device_positions);
+  bill.ordinary = host_positions *
       (est.target_kv_bytes_per_position - std::min(est.target_kv_bytes_per_position, shape.qsa_bytes));
   // The dry layout includes explicitly requested wide rounds. The backend resolves automatic width at open.
   const uint64_t capacity = uint64_t(ctx) + shape.capacity_padding;
+  if (host_positions) {
+    const bool pageable = shape.pageable_kv && candidate.copies_gpu + candidate.copies_host > 0;
+    const uint64_t scale_positions = pageable ? capacity - candidate.device_positions : capacity;
+    uint64_t scales = 0;
+    for (const uint64_t row : shape.tiered_scale_rows) {
+      // The estimate includes suffix scales. Mapped K/V keeps both full-capacity arrays in the host arena.
+      bill.ordinary -= std::min(bill.ordinary, 2 * host_positions * row);
+      scales += 2 * host_aligned(scale_positions * row);
+    }
+    bill.ordinary_mapped = pageable ? 0 : bill.ordinary;
+    bill.ordinary += scales;
+  }
   if (est.qsa_host_bytes_per_position && shape.qsa_host != JointShape::QsaHost::off &&
       (shape.qsa_host == JointShape::QsaHost::on || candidate.device_positions < ctx)) {
     for (const auto& arena : shape.qsa_arenas) {
