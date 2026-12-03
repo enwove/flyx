@@ -5424,10 +5424,13 @@ void mapped_offload_abi_metrics() {
             "mapped_offload_abi_metrics: M4(a) complete coverage reports exact weighted cold_host_share (2/3)");
   }
   {
-    // (b) Mixed split host bank (E=32, top_k=4; prefill routes 0..3 resident -> hist_cold=1/6, decode routes 16..19
-    //     100% cold -> obs_cold=0.5, strictly observation-dominated) + fully resident layer (E_res=16, top_k=4)
-    //     opened at cap=16: verbose=1 (which arms resident_routes=4 and increments full_routes_) and verbose=0 must
-    //     report identical mapped_cold_host_share == 0.5 (not the old double-diluted 0.3333).
+    // (b) Mixed split host bank (E=32, top_k=4) + fully resident layer (E_res=16, top_k=4) opened at cap=16:
+    //     4 resident-routing prompt tokens give each resident pick initial score llround(16 * (0.5/4 + 0.5/32)) = 2,
+    //     which integer halving on observe() reduces to 1 (resident score 4 vs cold decode score 4 -> bank score
+    //     share 0.5 -> whole-model score share 0.25), while decode observes 4/4 cold slots (whole-model observed
+    //     share 0.5).  Thus verbose=1 (which arms resident_routes=4 and increments full_routes_) and verbose=0 must
+    //     both report mapped_cold_host_share == 0.5, strictly separating the fixed path from the old double-diluted
+    //     0.25 path that 2 prompt tokens masked via 1 / 2 = 0.
     constexpr int E_res = E / 2;
     std::vector<uint16_t> embed1(size_t(V) * H, 0xbf80u);  // prompt tokens 1..V-1: bf16 -1.0 -> route 0..3 (resident)
     std::fill(embed1.begin(), embed1.begin() + H, 0x3f80u);  // greedy decode token 0: bf16 +1.0 -> route 16..19 (host)
@@ -5483,12 +5486,12 @@ void mapped_offload_abi_metrics() {
               "mapped_offload_abi_metrics: M4(b) lower + seq_new");
       require(rp->resident_routes == size_t(verbose ? 4 : 0),
               "mapped_offload_abi_metrics: M4(b) verbose=1 arms resident_routes=4 to exercise full_routes_");
-      const int32_t prompt[] = {1, 2};
+      const int32_t prompt[] = {1, 2, 3, 4};
       flyx_gen_params gen{};
       gen.top_p = 1.f;
       gen.limit = 8;
       flyx_round_result rr{};
-      require(api->request_boundary(seq0, 1) == 0 && api->prefill(pf, seq0, prompt, 2, &gen) == 0 &&
+      require(api->request_boundary(seq0, 1) == 0 && api->prefill(pf, seq0, prompt, 4, &gen) == 0 &&
                   api->read(seq0, &rr) == 0 && api->launch(rp, seq0, &gen) == 0 && api->read(seq0, &rr) == 0 &&
                   api->request_boundary(seq0, 0) == 0,
               "mapped_offload_abi_metrics: M4(b) run decode");
