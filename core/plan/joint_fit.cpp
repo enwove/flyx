@@ -44,6 +44,8 @@ JointShape::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn
 JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate& est, int method, int bits,
                              bool kv_fp8, std::string_view options) {
   JointShape s;
+  if (interfaces::backend_opt_get(options, "wide") == "1")
+    s.capacity_padding = std::max(s.capacity_padding, FLYX_MAX_WIDE_ROWS);
   std::vector<bool> sparse(size_t(d.n_states), false);
   const auto store = interfaces::backend_opt_get(options, "qsa_host_store");
   s.kv_bytes = est.target_kv_bytes_per_position;
@@ -115,8 +117,8 @@ JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate&
   JointHostBill bill;
   bill.ordinary = uint64_t(ctx - candidate.device_positions) *
       (est.target_kv_bytes_per_position - std::min(est.target_kv_bytes_per_position, shape.qsa_bytes));
-  // The dry layout keeps room for speculative rows. The open may negotiate wider rounds in addition to this minimum.
-  const uint64_t capacity = uint64_t(ctx) + 2 * FLYX_MAX_ROWS;
+  // The dry layout includes explicitly requested wide rounds. The backend resolves automatic width at open.
+  const uint64_t capacity = uint64_t(ctx) + shape.capacity_padding;
   if (est.qsa_host_bytes_per_position && shape.qsa_host != JointShape::QsaHost::off &&
       (shape.qsa_host == JointShape::QsaHost::on || candidate.device_positions < ctx)) {
     for (const auto& arena : shape.qsa_arenas) {

@@ -40,6 +40,7 @@ struct JointShape {
   uint64_t copy_bytes = 0;  // one state's low-bit copy, a position (0: no copy, --kv-method exact)
   int states = 0;           // full-attention states with a copy
   uint64_t kv_bytes = 0;    // the exact target K/V a position on the device, every full-attention state
+  int capacity_padding = 2 * FLYX_MAX_ROWS;  // speculative positions known before the open
   int qsa_states = 0;       // QSA layers (full-attention states with an indexer)
   int qsa_keep = 0;         // groups a QSA row keeps (budget / group)
   int qsa_group = 0;        // positions per QSA group

@@ -107,6 +107,11 @@ int main() {
     const auto full = plan::joint_candidate(hosted, req, 0, {});
     check(full.fits && plan::joint_host_bill(hosted, estimate, req.ctx, full).qsa == 80 * 1024,
           "binary16 QSA bills the two host planes at the padded minimum capacity");
+
+    const auto wide = plan::joint_cache_shape(desc, estimate, FLYX_KV_READ_ALL, 0, false,
+                                               "wide=1,qsa_host=1,qsa_host_store=exact");
+    check(full.fits && plan::joint_host_bill(wide, estimate, req.ctx, full).qsa == 96 * 1024,
+          "wide binary16 QSA bills both host planes for 192 positions at context 128");
   }
 
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the
