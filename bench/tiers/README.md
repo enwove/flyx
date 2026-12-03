@@ -37,7 +37,9 @@ Two GPUs, usually two rented machines, Linux with the CUDA 13 toolkit:
   as the timing GPU when possible.
 
 On each, build flyx at the commit being measured (`setup_box.sh`, its header has the commands) and record the commit
-in `FLYX_COMMIT`. Rented machines bill until they are destroyed: **destroy every machine as soon as its phase is
+in `FLYX_COMMIT`. On a machine of several GPUs, name the one measured in `CUDA_VISIBLE_DEVICES` (with
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`, or its `GPU-<UUID>`, so that it is the one `nvidia-smi` reads); the phases that run
+flyx refuse to guess. Rented machines bill until they are destroyed: **destroy every machine as soon as its phase is
 done, and when the work stops for any reason**, then check that none is left running. Keep a log of what was
 created and destroyed.
 
@@ -119,7 +121,8 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   the K/V takes what the streamed layers leave of it. An explicit `--kv-ram` would be granted beside the layers, and
   without `--ram-reserve` a 16 GiB row on a large machine would stream gigabytes of layers a 16 GiB machine has no room
   for. A RAM size of which this machine has not half available is skipped (an error reading its memory stops the
-  phase instead): the tables say "not measured", not "does not load", as of a load with no record at all. A card
+  phase instead), as is a card larger than the GPU's free memory: the tables say "not measured", not "does not load",
+  as of a load with no record at all or one that loaded with its log cut short (no context in it). A card
   missing one at `RANK_RAM` that could change its picks (a candidate of a tier whose KL is no higher than the
   long-context pick's, or any where it has none) offers nothing, and `manifest` refuses it, as it refuses a pick not
   measured at every RAM size;

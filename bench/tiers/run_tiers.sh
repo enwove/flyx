@@ -58,6 +58,8 @@
 #
 # Environment: FLYX_SRC (the flyx checkout, default this script's), BIN (default $FLYX_SRC/build/bin), MODELS
 # (default $HOME/models), OUT (default $HOME/tiers-out), REPS (2), KL_TOKENS (1024), FLYX_COMMIT (recorded).
+# CUDA_VISIBLE_DEVICES names the GPU measured on a machine of several (one; with CUDA_DEVICE_ORDER=PCI_BUS_ID, or its
+# GPU-<UUID>, so that it is the GPU nvidia-smi reads), else the phases that run flyx refuse.
 # FLYX_DRAFTER is unset: it would choose the drafter of every run that names none (auto, a packed file).
 set -uo pipefail
 unset FLYX_DRAFTER
@@ -123,10 +125,39 @@ fetch() {
   done
 }
 
+# gpu_id: the GPU flyx runs on, as nvidia-smi -i names it: CUDA_VISIBLE_DEVICES's one, else this machine's only one.
+# CUDA counts GPUs fastest first unless CUDA_DEVICE_ORDER=PCI_BUS_ID, nvidia-smi by bus: an index names the same GPU in
+# both only then (a GPU-<UUID> always).
+gpu_id() {
+  local vis=${CUDA_VISIBLE_DEVICES-} count
+  count=$(nvidia-smi -L | grep -c '^GPU ')
+  if [ -z "$vis" ]; then
+    [ "$count" = 1 ] && { echo 0; return; }
+    echo "this machine has $count GPUs: name the one to measure in CUDA_VISIBLE_DEVICES" >&2
+    return 1
+  fi
+  case $vis in *,*) echo "CUDA_VISIBLE_DEVICES=$vis: name one GPU" >&2; return 1 ;; GPU-*) echo "$vis"; return ;; esac
+  if [ "$count" != 1 ] && [ "${CUDA_DEVICE_ORDER-}" != PCI_BUS_ID ]; then
+    echo "CUDA_VISIBLE_DEVICES=$vis: set CUDA_DEVICE_ORDER=PCI_BUS_ID (or give its GPU-<UUID>), so that CUDA's GPU" \
+      "$vis is nvidia-smi's" >&2
+    return 1
+  fi
+  echo "$vis"
+}
+
+# gpu_mib FIELD: memory.total or memory.used of the GPU measured ($GPU), in MiB; an error where nvidia-smi gives none
+gpu_mib() {
+  local v
+  v=$(nvidia-smi -i "$GPU" --query-gpu="$1" --format=csv,noheader,nounits) ||
+    { echo "nvidia-smi could not read $1 of GPU $GPU" >&2; return 1; }
+  [[ $v =~ ^[0-9]+$ ]] || { echo "nvidia-smi gave $1 of GPU $GPU as '$v', no MiB" >&2; return 1; }
+  echo "$v"
+}
+
 header() {
   echo "# $(date -u +%Y-%m-%dT%H:%MZ), flyx ${FLYX_COMMIT:-unknown}, config $(basename "$CONFIG")"
-  nvidia-smi --query-gpu=name,driver_version,clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.used,memory.total \
-    --format=csv,noheader
+  nvidia-smi -i "$GPU" --format=csv,noheader \
+    --query-gpu=name,driver_version,clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.used,memory.total
 }
 
 # run DIR NAME WORKLOAD REP flags...: one `flyx run`, its stdout (the text) and stderr (the report) kept, and a
@@ -155,7 +186,10 @@ first_ok() {
 
 # The VRAM sampler running, stopped when the script ends or is stopped (a nohup run killed).
 sampler=
-stop_sampler() { if [ -n "$sampler" ]; then kill "$sampler" 2> /dev/null; wait "$sampler" 2> /dev/null; sampler=; fi; }
+# (wait gives the kill's status: no failure, under bash -e too)
+stop_sampler() {
+  if [ -n "$sampler" ]; then kill "$sampler" 2> /dev/null; wait "$sampler" 2> /dev/null || true; sampler=; fi
+}
 trap stop_sampler EXIT
 trap 'stop_sampler; exit 130' INT TERM
 
@@ -164,13 +198,13 @@ speed() {
   # The timing GPU's run: its tier directories in $OUT/speed, the rest in $OUT. A real card's (CARD): all of it in
   # $OUT/speed.<CARD>G, the directory the table reads that card's speeds from, so that a timing run in the same $OUT
   # stays.
-  local card_flags=() total ram st root=$OUT/speed meta=$OUT
+  local card_flags=() total used ram st root=$OUT/speed meta=$OUT
   if [ -n "${CARD:-}" ]; then  # a real card, each configuration loaded as fit loads it
     if ! [[ $CARD =~ ^[0-9]+h?$ ]] || ! printf '%s\n' "${VRAM_SIZES[@]}" | grep -qx "${CARD%h}"; then
       echo "speed: CARD=$CARD is no card of VRAM_SIZES (${VRAM_SIZES[*]}): <V> or <V>h (headless), as 16 or 16h" >&2
       return 2
     fi
-    total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+    total=$(gpu_mib memory.total) || return 1
     local m
     st=0
     m=$(card_mib "${CARD%h}")
@@ -204,8 +238,8 @@ speed() {
       if [ -n "${CARD:-}" ]; then
         local others=$VRAM_OTHERS res
         case $CARD in *h) others=0 ;; esac
-        res=$(reserve "$total" "$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)" \
-          "$(card_mib "${CARD%h}")" "$others")
+        used=$(gpu_mib memory.used) || return 1
+        res=$(reserve "$total" "$used" "$(card_mib "${CARD%h}")" "$others")
         [ -n "$res" ] || { echo "speed: this GPU has less free memory than a ${CARD}G card" >&2; return 1; }
         st=0
         ram=$(ram_flags "$RANK_RAM") || st=$?
@@ -214,7 +248,7 @@ speed() {
         # shellcheck disable=SC2206  # ram_flags' words
         card_flags=(--ctx max --vram-reserve "$res" $ram)
       fi
-      nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$dir/$d.vram" &
+      nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$dir/$d.vram" &
       sampler=$!
       for rep in $(seq 1 "$REPS"); do
         for wl in code cache list reason; do
@@ -515,7 +549,7 @@ fit() {
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
   mkdir -p "$dir"
   header | tee "$dir/header.txt"
-  total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+  total=$(gpu_mib memory.total) || return 1
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     tier=$name tier_path=$path
@@ -524,12 +558,16 @@ fit() {
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
       for v in "${VRAM_SIZES[@]}" $( [ "$HEADLESS" = 1 ] && printf '%sh ' "${VRAM_SIZES[@]}"); do
-        used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)  # MiB, before the load
+        used=$(gpu_mib memory.used) || return 1  # before the load
         others=$VRAM_OTHERS
         case $v in *h) others=0 ;; esac  # a headless card (<V>h) holds back no desktop
         res=$(reserve "$total" "$used" "$(card_mib "${v%h}")" "$others")
-        if [ -z "$res" ]; then
+        if [ -z "$res" ]; then  # not measured (the tables say so, and manifest refuses the card), not "does not load"
           echo "$tier $d ${v}G: larger than this GPU's free memory, skipped" | tee -a "$dir/failures.txt"
+          for r in "${RAM_SIZES[@]}"; do
+            mkdir -p "$dir/${v}G.${r}G"
+            echo "larger than this GPU's free memory ($used MiB in use)" > "$dir/${v}G.${r}G/$tier.$d.skipped"
+          done
           continue
         fi
         for r in "${RAM_SIZES[@]}"; do
@@ -557,6 +595,8 @@ fit() {
     done
   done
 }
+
+case $PHASE in speed | oneoff | kl | fit | verify) GPU=$(gpu_id) || exit 1 ;; esac  # the GPU they measure
 
 case $PHASE in
   fetch) fetch "$@" ;;

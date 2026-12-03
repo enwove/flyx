@@ -4,7 +4,7 @@ CmaTotal and CmaFree, the tightest memory.max or memory.high of the process's cg
 and reclaimable slab not held; anonymous, shared and unreclaimable kernel memory held where the tightest level has
 kernel memory), a limit of 2^62 or more as none (v2 then v1's), cgroup v1's hierarchical limit, byte counts past 32
 bits, the --ram-reserve leaving half of a RAM size, and its exit status: 3 where there is not half, 1 where /proc gives
-no MemAvailable.
+no MemAvailable, 2 for a RAM size that is no positive number or more arguments than it takes.
 
     python tests/bench/tiers/host_ram_test.py
 """
@@ -58,6 +58,11 @@ with tempfile.TemporaryDirectory() as root:
     with contextlib.redirect_stdout(out):
         code = host_ram.main(["32", proc, cg])
     check(code == 0 and out.getvalue() == "--ram-reserve 85.90\n", "exit 0, --ram-reserve printed", out.getvalue())
+    for bad in (["nan"], ["inf"], ["-32"], ["0"], ["x"], [], ["32", proc, cg, "extra"]):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = host_ram.main(bad)
+        check(code == 2 and "usage" in err.getvalue(), f"a RAM size or arguments refused (exit 2): {bad}", code)
     write(os.path.join(proc, "meminfo"), "MemTotal: 1 kB\n")
     try:
         host_ram.main(["32", proc, cg])

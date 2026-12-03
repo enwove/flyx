@@ -200,13 +200,14 @@ def load(path):
 
 def measured(path):
     """Whether fit measured a load (path its .err): it ran it, loaded or not. Not where fit skipped it (.skipped: this
-    machine had less than half the RAM size) or left nothing; a .skipped beside a load's own files is refused (fit
-    directories of two runs laid over one another)."""
+    machine had less than half the RAM size, or the GPU less free memory than the card) or left nothing, nor where it
+    loaded (.ok) and its log gives no context (cut short: what it got is not known); a .skipped beside a load's own
+    files is refused (fit directories of two runs laid over one another)."""
     base = path[:-len(".err")]
     ran = os.path.exists(path) or os.path.exists(base + ".ok")
     if ran and os.path.exists(base + ".skipped"):
         sys.exit(f"{base}: both loaded and skipped (fit directories of two runs in one: copy one run's)")
-    return ran
+    return ran and not (os.path.exists(base + ".ok") and load(path) is None)
 
 
 def card_size(c):

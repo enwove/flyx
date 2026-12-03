@@ -402,6 +402,17 @@ with tempfile.TemporaryDirectory() as out:
     for name in os.listdir(held):
         os.rename(os.path.join(held, name), os.path.join(out, "fit", "24G.32G", name))
     os.rmdir(held)
+    # a load that loaded (.ok) with its log cut short, no context in it: not measured, not "does not load" (0)
+    cut = os.path.join(out, "fit", "16G.16G", "B.df.err")
+    whole = open(cut).read()
+    write(cut, "flyx: loading\n")
+    picks()
+    cards = json.load(open(os.path.join(out, "cards.json")))
+    long16 = next(p for p in cards["cards"]["16"] if p["pick"] == "long context")
+    code, _, err = run("--manifest", out, "--mib", mib, "--words", words, "--", "A=M-A.flyx", "B=M-B.flyx")
+    check(long16["ctx"]["16"] is None and code != 0 and "16 GB, B: not measured at RAM 16" in err,
+          "fit: a load whose log was cut short (no context) not measured, --manifest refusing it", (long16, err))
+    write(cut, whole)
     # a pick with no context at a RAM size (a cards.json made otherwise): not measured, not 0 ("does not load")
     picks()
     cards = json.load(open(os.path.join(out, "cards.json")))

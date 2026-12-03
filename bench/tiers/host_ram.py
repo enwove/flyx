@@ -3,7 +3,8 @@
 fit, speed with CARD, verify).
 
     python3 bench/tiers/host_ram.py R    prints "--ram-reserve GB"; exit 3 (nothing printed) where this machine has
-                                         less than R/2 GiB available, 1 where its memory could not be read
+                                         less than R/2 GiB available, 1 where its memory could not be read, 2 for
+                                         an R that is no positive number
 
 flyx's room in RAM, for the layers it streams and (--kv-ram auto) the K/V after them, is the available memory less
 --ram-reserve (core/plan/host_keep.cpp host_room_for). Available is read as flyx reads it for pinned memory
@@ -16,6 +17,7 @@ anonymous, shared and unreclaimable kernel memory where that is more. With no v2
 cuMemCreate(HOST) (Linux 7.0's KReclaimable less SReclaimable) and a cgroup flyx's profile has seen charge pinned memory
 to `kernel`, which only change how much more or less than R/2 flyx gets where they apply.
 """
+import math
 import os
 import sys
 
@@ -141,7 +143,15 @@ def ram_reserve(r_gib, proc="/proc", cgroup="/sys/fs/cgroup"):
 
 
 def main(argv):
-    reserve = ram_reserve(float(argv[0]), *argv[1:3])
+    """argv: R, then (tests) the /proc and /sys/fs/cgroup to read. A usage error is exit 2."""
+    try:
+        r_gib = float(argv[0]) if 1 <= len(argv) <= 3 else math.nan
+    except ValueError:
+        r_gib = math.nan
+    if not (math.isfinite(r_gib) and r_gib > 0):
+        print("usage: host_ram.py R (a RAM size in GiB, a positive number)", file=sys.stderr)
+        return 2
+    reserve = ram_reserve(r_gib, *argv[1:3])
     if reserve is None:
         return SHORT
     print(f"--ram-reserve {reserve:.2f}")
