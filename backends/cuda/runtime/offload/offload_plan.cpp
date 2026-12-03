@@ -611,7 +611,7 @@ int mapped_profile_routes(const flyx_model_desc& d, const BackendOptions& option
     }
   }
   if (ordered.empty()) return 0;
-  const auto print = cached_offload_fingerprint(d, ordered);
+  const auto print = offload_fingerprint(d, ordered);
   std::map<std::pair<int, int>, const uint16_t*> priors;
   bool has_prior = true;
   std::vector<ProfileLayer> profile;
