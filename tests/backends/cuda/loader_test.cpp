@@ -2536,13 +2536,32 @@ void graph_room_estimate_and_keep() {
       require(ddr_envelope_measure_count() == meas_before,
               "M6: estimate_graph_room does not run live DDR calibration on a cold cache");
       const flyx_backend_api* api = flyx_backend_get_api();
+      cudaDeviceProp est_prop{};
+      const int est_cc =
+          cudaGetDeviceProperties(&est_prop, 0) == cudaSuccess ? est_prop.major * 10 + est_prop.minor : 90;
+      (void)cudaGetLastError();
+      const uint64_t expected_base_room =
+          estimate_graph_room(mix_desc, bo, est_cc, true, true, 0, 0, false, /*hybrid_mult_override=*/1);
+      const uint64_t expected_untimed_room =
+          estimate_graph_room(mix_desc, bo_cold, est_cc, true, true, 0, 0, false, /*hybrid_mult_override=*/2);
+      const uint64_t expected_timed_room =
+          estimate_graph_room(mix_desc, bo_cold, est_cc, true, true, 0, 0, false, /*hybrid_mult_override=*/3);
       flyx_open_options est_base_opts{};
       est_base_opts.options = "head_cert=0,expert_path=mapped,expert_hybrid=0";
       est_base_opts.gpu_experts_plus_one = flyx_encode_cap(4);
       flyx_load_estimate est_base{};
       require(api->estimate_load(&mix_desc, &est_base_opts, 8ull << 30, 8ull << 30, &est_base) == 0 &&
-                  est_base.graph_room_bytes > 0,
-              "M6: baseline mapped estimate_load succeeds with nonzero graph room");
+                  est_base.graph_room_bytes == expected_base_room && est_base.graph_room_bytes > 0,
+              "M6: baseline mapped estimate_load succeeds with hybrid_mult=1 graph room");
+      flyx_open_options est_untimed_opts{};
+      est_untimed_opts.options =
+          "head_cert=0,expert_path=hybrid,expert_hybrid=2,expert_hybrid_share=-1,moe_nvfp4_rounds=q8,moe_situ=exact";
+      est_untimed_opts.gpu_experts_plus_one = flyx_encode_cap(4);
+      flyx_load_estimate est_untimed{};
+      require(api->estimate_load(&mix_desc, &est_untimed_opts, 8ull << 30, 8ull << 30, &est_untimed) == 0 &&
+                  est_untimed.graph_room_bytes == expected_untimed_room &&
+                  est_untimed.graph_room_bytes > est_base.graph_room_bytes,
+              "M6: untimed hybrid estimate_load succeeds with hybrid_mult=2 graph room");
       const std::string est_opt_str =
           "head_cert=0,expert_path=hybrid,expert_hybrid=2,expert_hybrid_share=-3,moe_nvfp4_rounds=q8,moe_situ=exact,"
           "expert_path_cache=" +
@@ -2552,8 +2571,9 @@ void graph_room_estimate_and_keep() {
       est_opts.gpu_experts_plus_one = flyx_encode_cap(4);
       flyx_load_estimate est_out{};
       require(api->estimate_load(&mix_desc, &est_opts, 8ull << 30, 8ull << 30, &est_out) == 0 &&
-                  est_out.graph_room_bytes == 3 * est_base.graph_room_bytes,
-              "M6: cold-DDR hybrid estimate_load succeeds with conservative 3x graph room");
+                  est_out.graph_room_bytes == expected_timed_room &&
+                  est_out.graph_room_bytes > est_untimed.graph_room_bytes,
+              "M6: cold-DDR hybrid estimate_load succeeds with conservative hybrid_mult=3 graph room");
       require(ddr_envelope_measure_count() == meas_before,
               "M6: estimate_load with expert_hybrid_share=-3 does not run live DDR calibration on a cold cache");
       require(std::filesystem::is_empty(fresh_ddr, ddr_ec),
@@ -5241,7 +5261,10 @@ void mapped_offload_abi_metrics() {
     //     Step 1 runs decode through bank 0 only -> proves bank 0 recorded nonzero decode routes while bank 1 stays
     //     unobserved, so cold_host_share() and cold_bytes_per_token() must remain -1.0.
     //     Step 2 then observes bank 1 -> both host banks are covered and cold_host_share() becomes exact 8/(8+4) = 2/3.
-    const std::vector<uint16_t> embed_pos(size_t(V) * H, 0x3f80u);  // bf16 +1.0
+    std::vector<uint16_t> embed_pos(size_t(V) * H, 0);
+    // Prompt tokens {1, 2} stay 0.0 so prefill routes resident experts 0..3 (avoiding finish_prompt() pre-promotion),
+    // while the predicted decode token 0 (argmax of zero head logits) embeds +1.0 and routes cold experts 16..19.
+    std::fill(embed_pos.begin(), embed_pos.begin() + H, 0x3f80u);  // bf16 +1.0 for token 0 only
     std::vector<uint16_t> router_cold0(size_t(E) * H, 0);
     for (int e = E / 2; e < E / 2 + 4; ++e)
       std::fill(router_cold0.begin() + size_t(e) * H, router_cold0.begin() + size_t(e + 1) * H, 0x3f80u);
