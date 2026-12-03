@@ -83,6 +83,27 @@ int main() {
     qsa.qsa_bytes = qsa.kv_bytes;
     check(near(plan::round_link_bytes(qsa, 1, at, 10000) - cold, 3.0e6), "a model of QSA layers alone: the cache's");
   }
+  {
+    plan::JointShape qsa;
+    qsa.qsa_states = 2;
+    qsa.qsa_group = 128;
+    qsa.qsa_keep = 3;
+    qsa.qsa_kv_bytes = 128;
+    constexpr int sink = 512;
+    const plan::PlanPoint forced{0, 8192, 0, 8192, 256, 4096, 1024};
+    check(plan::round_link_bytes(qsa, 1, forced, sink) == 0 &&
+              plan::round_link_bytes(qsa, 1, forced, 1024) == 4096,
+          "forced host QSA charges selected groups after its sink with full device positions");
+    check(plan::prefill_link_bytes(qsa, 256, forced, 384, 640) == 128 * 1024,
+          "unstaged host QSA prices only prompt rows past the sink");
+    qsa.qsa_host = plan::JointShape::QsaHost::on;
+    qsa.qsa_stage = true;
+    auto staged = forced;
+    staged.max_ctx = 8192;
+    check(plan::prefill_link_bytes(qsa, 256, staged, 768, 1024) == (768 - sink) * 2 * 128 &&
+              plan::prefill_link_bytes(qsa, 256, staged, 768, 776) == 8 * 1024,
+          "staged QSA prices the old host prefix for a wide pass and selected groups for a short tail");
+  }
   {  // prefill: a pass's cold experts (nearly all of them at 1,024 rows) and the exact host positions before its end
     check(plan::prefill_link_bytes(shape, 1024, kJoint, 5000, 5000) == 0, "no prompt rows: no bytes");
     const double one = plan::prefill_link_bytes(shape, 1024, kJoint, 0, 1024);

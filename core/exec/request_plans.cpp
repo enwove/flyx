@@ -232,7 +232,7 @@ plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts
   const flyx_seq_layout& l = session.layout;
   return {experts, std::min(l.device_positions, l.max_ctx), std::min(l.copy_host, session.size.copies),
           session.size.strata_from, prefill_chunk_, double(session.size.qsa_round_bytes),
-          double(session.size.qsa_prompt_bytes)};
+          double(session.size.qsa_prompt_bytes), l.max_ctx};
 }
 
 std::vector<int> Engine::plan_widths() const {
@@ -445,6 +445,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
                                   session.layout.strata_from, host_pg)) {
     return false;
   }
+  if (qsa_rounds(l) != qsa_rounds(session.layout)) return false;
   placed->layout = l;
   placed->size = sz;
   placed->sizing_epoch = keep && !reallocate ? session.sizing_epoch : session_bill_epoch_;
@@ -858,7 +859,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
   const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows,
-                             est.qsa_round, est.qsa_prompt};
+                             est.qsa_round, est.qsa_prompt, current.layout.max_ctx};
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
@@ -1259,7 +1260,7 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   const double rate = dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs;
   const plan::PlanPoint point{ran.experts, std::min(ran.layout.device_positions, ran.layout.max_ctx),
                               std::min(ran.layout.copy_host, ran.copies), ran.strata_from, ran.rows, ran.qsa_round,
-                              ran.qsa_prompt};
+                              ran.qsa_prompt, ran.layout.max_ctx};
   const int at = prompt + std::max(0, output) / 2;
   const int r = std::max(1, int(std::lround(rows)));
   const plan::RoundSample sample{usage.decode_ms / usage.rounds,

@@ -849,6 +849,10 @@ class Engine {
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
+  int qsa_auto_rounded_sink_ = 0;
+  bool qsa_rounds(const flyx_seq_layout& l) const {
+    return qsa_auto_rounded_sink_ > 0 && l.max_ctx > qsa_auto_rounded_sink_ && l.device_positions < l.max_ctx;
+  }
   ResourceLedger host_ledger_;
   ResourceLedger pageable_ledger_;  // the pageable subset of each host lease
   uint64_t host_pageable_budget_ = 0;

@@ -677,6 +677,8 @@ set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
 # expert for 512-row passes at 4,096 tokens and at 32K, one open, the tokens of the least passes'.
 add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
 set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/qwen4_moe.gguf)
+set_tests_properties(qsa_load_plans PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.

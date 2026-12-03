@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <vector>
 
+#include "flyx/backend_abi.h"
+
 namespace flyx::plan {
 
 namespace {
@@ -52,8 +54,11 @@ double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, boo
   return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
 }
 
-// The QSA layers' cache reads of a round at `at`: none while every position before it is on the device.
-double qsa_round_bytes(const PlanPoint& p, int at) { return at > p.device_positions ? p.qsa_round : 0.0; }
+// Backend-reported QSA reads start beyond the sink, independently of the ordinary K/V boundary.
+int qsa_start(const JointShape& shape, const PlanPoint& p) {
+  const int sink = shape.qsa_sink();
+  return sink > 0 ? sink : p.device_positions;
+}
 
 }  // namespace
 
@@ -63,7 +68,7 @@ double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, i
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
   return cold_cost * cold_bytes(shape, rows, p.experts) +
-         other_cost * (scan + exact_host_bytes(shape, p, at, true) + qsa_round_bytes(p, at));
+         other_cost * (scan + exact_host_bytes(shape, p, at, true) + (at > qsa_start(shape, p) ? p.qsa_round : 0.0));
 }
 
 namespace {
@@ -138,13 +143,18 @@ RoundFit fit_rounds(const RoundSample* s, int n) {
 double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p, int from, int to) {
   if (to <= from) return 0;
   const int c = std::max(1, chunk);
+  const int sink = qsa_start(shape, p);
+  const bool stage = shape.qsa_stage && shape.hosts_qsa(p.device_positions, p.max_ctx);
   double bytes = 0;
   // Each pass reads its cold experts and every exact position before its end that is in host memory: prompt passes
   // read the cache, never the copy.
   for (int at = from; at < to;) {
     const int end = std::min(to, at + c);
-    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false) +
-             double(std::max(0, end - std::max(at, p.device_positions))) * p.qsa_prompt;
+    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
+    if (stage && end - at > FLYX_MAX_ROWS && at > sink)
+      bytes += double(at - sink) * shape.qsa_states * double(shape.qsa_kv_bytes);
+    else
+      bytes += double(std::max(0, end - std::max(at, sink))) * p.qsa_prompt;
     at = end;
   }
   return bytes;
