@@ -47,13 +47,14 @@ def write(path, text):
         f.write(text)
 
 
-def packed(out, name, words=None, confs=None):
+def packed(out, name, words=None, confs=None, header=None, magic=b"FLYX\0\0\0\0"):
     """OUT/pack/<name>: a .flyx file's magic and header alone (flyx pack's "recommended" where words is given)."""
-    header = {} if words is None else {"recommended": {"drafter": words, "measured": {"configurations": confs}}}
+    if header is None:
+        header = {} if words is None else {"recommended": {"drafter": words, "measured": {"configurations": confs}}}
     text = json.dumps(header).encode()
     os.makedirs(os.path.join(out, "pack"), exist_ok=True)
     with open(os.path.join(out, "pack", name), "wb") as f:
-        f.write(b"FLYX\0\0\0\0" + struct.pack("<IIQ", 2, 0, len(text)) + text)
+        f.write(magic + struct.pack("<IIQ", 2, 0, len(text)) + text)
 
 
 def made_up(out):
@@ -367,14 +368,18 @@ with tempfile.TemporaryDirectory() as out:
     code_held, _, err_held = run(*manifest_args)
     packed(out, "M-B.flyx", ["dflash2", "mtp"], ["df"])
     code_uneven, _, err_uneven = run(*manifest_args)
+    packed(out, "M-B.flyx", ["dflash2", "mtp"], ["df", "mtp"], magic=b"GGUF\0\0\0\0")
+    code_magic, _, err_magic = run(*manifest_args)
     os.remove(os.path.join(out, "pack", "M-B.flyx"))
     code_unpacked, _, err_unpacked = run(*manifest_args)
     packed(out, "M-B.flyx", ["dflash2", "mtp"], ["df", "mtp"])
     check(code_held != 0 and "B: drafted with mtp, which its packed file does not hold (df)" in err_held
           and code_uneven != 0 and "2 drafters recommended (dflash2 mtp) and 1 configurations (df)" in err_uneven
+          and code_magic != 0 and "M-B.flyx: no .flyx file" in err_magic
           and code_unpacked != 0 and "B: not packed (no pack/M-B.flyx" in err_unpacked,
           "--manifest: a pick drafted with what its tier's packed file does not hold (its header's), a header whose "
-          "lists differ, or no packed file, refused", (err_held, err_uneven, err_unpacked))
+          "lists differ, a file that is no .flyx, or no packed file, refused",
+          (err_held, err_uneven, err_magic, err_unpacked))
     check(code == 0 and doc["format"] == 1 and doc["smaller"] == "S/small" and doc["rams"] == [16, 32]
           and doc["measured"]["flyx"] == "abc1234, abc" and doc["measured"]["date"] == "2026-11-30"
           and by[(16, False)]["card_mib"] == 16303
@@ -650,7 +655,8 @@ with tempfile.TemporaryDirectory() as out:
     words = "df=dflash2 mtp=mtp plain=none"
     for t in "TU":
         packed(out, f"{t}.flyx", ["dflash2", "mtp"], ["df", "mtp"])
-    packed(out, "P.flyx")  # a file recording no drafter: plain decoding's pick, packed all the same
+    # a file recording no drafter (other settings alone): plain decoding's pick, packed all the same
+    packed(out, "P.flyx", header={"recommended": {"temperature": 0.6}})
     vdir = os.path.join(out, "verify")
     took = "flyx: the model file's recommended settings: drafter dflash2 (then mtp for a longer context)\n"
     drafted = "[prompt 4 (reused 0) | prefill 9.0 ms | 16 tokens in 80.0 ms = 200.0 tok/s | 6 rounds, 2.67 tokens/" \

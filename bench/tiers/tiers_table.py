@@ -237,9 +237,9 @@ FLYX_MAGIC = (b"FLYX\0\0\0\0", b"FASTEST\0")  # a .flyx file's first 8 bytes (fi
 
 def packed_drafters(out, file):
     """A packed file's drafters, from its own header (flyx pack's "recommended": the --drafter words in the order flyx
-    tries them, and measured.configurations, each one's configuration): (words, configurations), ([], []) where it
-    records none, None where OUT/pack/<file> is not there. A header that is not one, or whose lists differ in length,
-    exits."""
+    tries them, and measured.configurations, each one's configuration): (words, configurations), ([], []) where
+    it records no drafter, None where OUT/pack/<file> is not there. A header that is not one, or whose lists
+    differ in length, exits."""
     path = os.path.join(out, "pack", file)
     try:
         with open(path, "rb") as f:
@@ -255,7 +255,7 @@ def packed_drafters(out, file):
     except (OSError, ValueError) as e:
         sys.exit(f"{path}: {e}")
     rec = header.get("recommended") if isinstance(header, dict) else None
-    if rec is None:
+    if not isinstance(rec, dict) or "drafter" not in rec:  # other settings alone, or none: no drafter recorded
         return [], []
     try:
         words = rec["drafter"] if isinstance(rec["drafter"], list) else [rec["drafter"]]
@@ -464,12 +464,14 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
                     if d in files and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]):
                         fastest[t] = (tok_s(c, t, d)[0], d)
         # It is incomplete below, whatever its picks of what the files hold, where its vote could change a tier's
-        # file: a drafter of --files it could pick (a tier no higher in KL than its long-context pick's) faster on
-        # it than the tier's fastest vote.
+        # file: a drafter of --files it could pick (not measured, or loading min_ctx or more, at a tier no higher in
+        # KL than its long-context pick's) faster on it than the tier's fastest vote.
+        def could_vote(c, t, d, long_):
+            return (why_not(c, t, d) is None and not slow(c, t, d) and (long_ is None or kl_key(t) <= kl_key(long_))
+                    and ((c, rank_ram, t, d) in unmeasured or ctx_of(c, rank_ram, t, d) >= min_ctx)
+                    and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]))
         for c, (long_, missing) in unvoted.items():
-            if missing and not any(
-                    why_not(c, t, d) is None and not slow(c, t, d) and (long_ is None or kl_key(t) <= kl_key(long_))
-                    and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]) for t in tiers for d in files):
+            if missing and not any(could_vote(c, t, d, long_) for t in tiers for d in files):
                 unvoted[c] = (long_, [])
         bad = mismatches(out)
         for t in tiers:

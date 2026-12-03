@@ -236,9 +236,10 @@ drafter instead. A failure goes to `$OUT/pack/mismatches.txt`, the phase exits n
 drafter moves there at once), and a pack of the tier starts by removing the one there. Its speeds are a check that the
 packed file drafts about as fast as the GGUF with the drafter named, not a measurement: the table's numbers are.
 
-A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
-such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the
-Hub is the people's decision: say where they are and their sizes in `results.md`.
+A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser such as
+`auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine (not `unverified/`: files whose texts
+did not match). Uploading the files to the Hub is the people's decision: say where they are and their sizes in
+`results.md`.
 
 Then write the repository's manifest, `flyx-tiers.json`, for `flyx run <org>/<name>` to pick the tier for the user's
 card (flyx reads it from a follow-up pull request on; until then a tier is named, `<org>/<name>:UD-IQ3_S`):
