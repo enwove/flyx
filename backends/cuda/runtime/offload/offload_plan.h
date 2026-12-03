@@ -56,6 +56,7 @@ struct OffloadPlan {
   // weights (read once, here: the plan and the placement at load take the same reading); empty where none was read.
   std::map<std::pair<int, int>, std::vector<uint64_t>> cpu_profile;
   std::array<size_t, 3> prefill_slots{};
+  const char* layer_major_refusal = nullptr;  // descriptor restrictions shared with layer_major_takes
   size_t largest_plane = 0;
   size_t resident_expert_bytes = 0, workspace_bytes = 0;
   // Subsets of resident_expert_bytes and workspace_bytes not carved from DeviceArena: mapped expert pages

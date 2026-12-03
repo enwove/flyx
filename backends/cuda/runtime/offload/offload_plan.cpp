@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -199,6 +200,7 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
       if (!local) n = 0;
       if (!priors[l].empty()) n += std::min<uint64_t>(UINT64_MAX - n, uint64_t(priors[l][e]) * kPriorWeight);
     }
+    if (std::none_of(profile[l].scores.begin(), profile[l].scores.end(), [](uint64_t n) { return n != 0; })) continue;
     plan.cpu_profile[profile[l].weights] = profile[l].scores;
     trained.push_back(std::move(profile[l]));
   }
@@ -253,10 +255,35 @@ std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int g
   return split;
 }
 
+// The planner and the bound model share the topology check. A bf16 residual is checked after binding and is
+// incompatible with any MoE block, so it cannot affect the expert staging estimate.
+static const char* layer_major_refusal(const flyx_model_desc& d) {
+  for (int i = 0; i < d.n_states; ++i)
+    if (d.states[i].kind == FLYX_STATE_GDN) return "gated delta nets (snapshots inside a pass)";
+  auto adapted = [](const auto& linears) {
+    return std::any_of(std::begin(linears), std::end(linears), [](const flyx_lora& lora) { return lora.rank > 0; });
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
+      return "an MTP, EAGLE-4 or DV drafter";
+    if (b.kind == FLYX_BLOCK_HC || b.kind == FLYX_BLOCK_PLE || (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer))
+      return "hyper-connections, PLE or an index projection";
+    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)))
+      return "adapters";
+  }
+  return nullptr;
+}
+
 static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights))
     throw std::runtime_error("invalid offload model tables");
   OffloadPlan plan;
+  if (o.prefill_layer_major != 0) {
+    if (d.n_states < 0 || (d.n_states && !d.states)) throw std::runtime_error("invalid offload model states");
+    plan.layer_major_refusal = layer_major_refusal(d);
+  }
+  const bool hold_prefill = o.prefill_layer_major != 0 && !plan.layer_major_refusal;
   plan.experts.resize(size_t(d.n_weights));
   std::vector<char> draft(size_t(d.n_blocks), 0);
   std::map<int, int> partner;
@@ -389,8 +416,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       if (plan.direct && o.keep_expert_archive && plan.hot[w] < f.n_experts &&
           expects_cold_route(f.n_experts, f.n_experts - plan.hot[w], f.top_k)) {
         const auto projection = expert_layout(weight(w), o.packed_blocks);
-        auto& slot = plan.prefill_slots[size_t(prompt_slot(f.separate_gate_up, w == f.down ? 2 : int(k),
-                                                         o.prefill_layer_major != 0))];
+        auto& slot = plan.prefill_slots[size_t(prompt_slot(f.separate_gate_up, w == f.down ? 2 : int(k), hold_prefill))];
         // Each plane starts on a VMM granule so its resident pages can appear in the prompt view.
         const size_t gran = vmm_granularity();
         auto rounded = [gran](size_t n) { return size_add(n, gran - 1) / gran * gran; };
@@ -425,7 +451,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       if (o.keep_expert_archive) {
         const auto bank = ExpertBankLayout::from(layout, e, e - hot, size_t(o.expert_bank_experts));
         plan.cold.bank_bytes = std::max(plan.cold.bank_bytes, bank.bytes(bank.count));
-        if (o.prefill_layer_major != 0) {
+        if (hold_prefill) {
           size_t& layer = plan.cold.layer_bytes[w == f.down ? 1 : k == 0 ? 0 : 2];
           layer = std::max(layer, bank.bytes(e - hot));
         }

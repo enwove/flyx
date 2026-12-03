@@ -27,6 +27,7 @@
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "core/modelfile/readers.h"
+#include "core/os/os.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
 #include "models/qwen4exp/qwen4exp.h"
@@ -4681,9 +4682,58 @@ void official_moe_plan(const char* path, const std::string& check_name) {
     require(found != partial.cpu_profile.end() && found->second.back() > found->second.front(),
             "one trained trunk prior survives a missing MTP prior");
     require(partial.hot == uniform.hot, "untrained layers keep their share of the resident budget");
-  } else if (check_name == "hold") {
-    options.prefill_layer_major = 64;
-    auto layered = plan_offload(program, options);
+    return;
+  }
+  if (check_name == "local") {
+    struct ProfileDir {
+      std::filesystem::path path;
+      ~ProfileDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+      }
+    } folder{std::filesystem::temp_directory_path() / ("flyx-official-moe-" + std::to_string(os::process_id()))};
+    options.expert_profile = folder.path.generic_string();
+    uint64_t fingerprint = kFingerprintSeed;
+    std::vector<ProfileLayer> layers;
+    for (const auto* f : experts) {
+      const int weights[] = {f->router, f->router_bias, f->gate, f->down, f->up};
+      for (size_t i = 0; i < std::size(weights); ++i)
+        fingerprint = fingerprint_tensor(fingerprint, weights[i] >= 0 ? program.weights[weights[i]].t : nullptr, i < 2);
+      layers.push_back({{f->gate, f->down}, std::vector<uint64_t>(512, f != experts.back())});
+    }
+    std::sort(layers.begin(), layers.end(), [](const auto& a, const auto& b) { return a.weights < b.weights; });
+    require(merge_expert_profile(expert_profile_file(folder.path, fingerprint), fingerprint, &layers),
+            "write a local profile with no MTP traffic");
+    const auto local = plan_offload(program, options);
+    require(local.cpu_profile.size() == 2 && local.hot[experts.back()->gate] == uniform.hot[experts.back()->gate],
+            "a saved profile redistributes only the trained layers' share");
+    return;
+  }
+
+  options.prefill_layer_major = 64;
+  const auto official = plan_offload(program, options);
+  require(official.cold.device_bytes() == uniform.cold.device_bytes() && official.workspace_bytes == uniform.workspace_bytes,
+          "Qwen4 uses ordinary staging even with layer-major prefill requested");
+
+  // Keep the fixture's actual expert weights and use an embedding, MoE layers and head that can run layer-major.
+  flyx_model_desc simple = program;
+  std::vector<flyx_block> simple_blocks{blocks.at(size_t(mtp->mtp.embed))};
+  for (const auto* f : experts) {
+    flyx_block expert{};
+    expert.kind = FLYX_BLOCK_MOE;
+    expert.moe = *f;
+    expert.moe.body_only = false;
+    expert.moe.norm = mtp->mtp.norm_emb;
+    simple_blocks.push_back(expert);
+  }
+  simple_blocks.push_back(blocks.at(size_t(mtp->mtp.head)));
+  simple.blocks = simple_blocks.data();
+  simple.n_blocks = int(simple_blocks.size());
+  simple.states = nullptr;
+  simple.n_states = 0;
+
+  if (check_name == "hold") {
+    auto layered = plan_offload(simple, options);
     const auto& first = *experts.front();
     const size_t cold = size_t(first.n_experts - uniform.hot[first.gate]);
     auto bytes = [&](int projection) {
@@ -4699,10 +4749,11 @@ void official_moe_plan(const char* path, const std::string& check_name) {
             "a pageable archive needs just the bank workspace even with layer-major prefill enabled");
   } else {
     options.prefill_layer_major = 64;
-    resolve_nvfp4_decode(program, &options);
+    resolve_nvfp4_decode(simple, &options);
     flyx_bmodel backend(options);
-    bind(&backend, program);
-    const size_t index = size_t(mtp->mtp.mlp);
+    bind(&backend, simple);
+    require(layer_major_takes(&backend, nullptr), "the test model can run layer-major prefill");
+    const size_t index = simple_blocks.size() - 2;
     const auto& moe = std::get<MoeBlock>(backend.blocks.at(index));
     CudaStream stream;
     stream.create();
@@ -4731,10 +4782,14 @@ void official_moe_plan(const char* path, const std::string& check_name) {
 
     options.expert_direct = true;
     options.expert_gather = false;
-    const auto mapped_plan = plan_offload(program, options);
-    if (!mapped_plan.direct) return;  // this driver's page granularity or pinning does not fit the fixture
+    const auto mapped_plan = plan_offload(simple, options);
+    if (!mapped_plan.direct) {
+      std::printf("Skipped the mapped hold subcase. The fixture could not use host-backed virtual memory.\n");
+      return;
+    }
+    require(plan_offload(program, options).prefill_slots[2] == 0, "Qwen4 never reserves a mapped hold slot");
     flyx_bmodel mapped(options);
-    bind(&mapped, program);
+    bind(&mapped, simple);
     const auto& mapped_moe = std::get<MoeBlock>(mapped.blocks.at(index));
     require(mapped_moe.mapped != nullptr, "plan and binding both map the MTP experts");
     const auto& pair = *mapped_moe.mapped;

@@ -947,7 +947,7 @@ if(TARGET flyx-cuda)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
   flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
-  foreach(check IN ITEMS hold prior)
+  foreach(check IN ITEMS hold prior local)
     flyx_register_test(cuda_official_moe_${check}_plan cuda_loader_test official-moe-plan
                        ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
     set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)

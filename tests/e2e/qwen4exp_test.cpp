@@ -2486,8 +2486,14 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
   const std::string path = dir + "/qwen4exp_official_moe.gguf";
   std::vector<int32_t> prompt;
   for (int i = 0; i < 24; ++i) prompt.push_back((i * 37 + 11) % 250);
+  struct Trace {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<int32_t>> drafts;
+    std::vector<int32_t> accepted;
+    bool operator==(const Trace&) const = default;
+  };
   for (const bool sampled : {false, true}) {
-    auto run = [&](bool draft, bool graphs) {
+    auto run = [&](bool draft, bool graphs, bool adapt) {
       auto options = base_opts(backend, fused);
       options.drafter = draft ? "mtp" : "none";
       options.width = draft ? 3 : 0;
@@ -2496,7 +2502,8 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       options.lookup_given = options.adaptive_given = true;
       if (backend == "cuda") {
         options.gpu_experts = 128;
-        options.backend_options += ",expert_path=cpu,expert_adapt=0,expert_profile=0,qsa_host=0";
+        options.backend_options += ",expert_path=cpu,expert_profile=0,qsa_host=0";
+        if (!adapt) options.backend_options += ",expert_adapt=0";
         if (!graphs) options.backend_options += ",graphs=0";
       }
       Engine engine;
@@ -2513,12 +2520,17 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       require(api->prefill(engine.prefill_plan(), session.seq(), prompt.data(), int(prompt.size()), &gen) == 0,
               api->last_error());
       require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
-      std::vector<int32_t> tokens{result.tokens[0]};
+      Trace trace;
+      trace.tokens.push_back(result.tokens[0]);
       for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
         require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
         require(api->read(session.seq(), &result) == 0, api->last_error());
         require(!draft || result.n_drafts == 3, "the MoE MTP executed three draft steps");
-        tokens.insert(tokens.end(), result.tokens, result.tokens + result.n_tokens);
+        trace.tokens.insert(trace.tokens.end(), result.tokens, result.tokens + result.n_tokens);
+        if (draft) {
+          trace.drafts.emplace_back(result.drafts, result.drafts + result.n_drafts);
+          trace.accepted.push_back(result.n_accepted);
+        }
       }
       if (backend == "cuda" && draft && graphs) {
         flyx_graph_stats stats{};
@@ -2526,14 +2538,19 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
         check(stats.captured > 0 && stats.from_graph == 6 && stats.without_graph == 0,
               "CPU cold experts in the Qwen4 MTP draft capture and replay split graphs");
       }
-      return tokens;
+      return trace;
     };
-    const auto plain = run(false, false);
-    const auto eager = run(true, false);
-    check(plain.size() >= eager.size() && std::equal(eager.begin(), eager.end(), plain.begin()),
-          "official Qwen4 MoE MTP reproduces plain decoding");
-    if (backend == "cuda")
-      check(run(true, true) == eager, "official Qwen4 MoE MTP split graphs reproduce eager decoding");
+    const auto plain = run(false, false, false).tokens;
+    for (bool adapt : {false, true}) {
+      if (adapt && backend != "cuda") continue;
+      const auto eager = run(true, false, adapt);
+      check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
+            "official Qwen4 MoE MTP reproduces plain decoding");
+      if (backend == "cuda")
+        check(run(true, true, adapt) == eager,
+              adapt ? "MTP split graphs with adaptation reproduce eager drafts, acceptance and output"
+                    : "MTP split graphs without adaptation reproduce eager drafts, acceptance and output");
+    }
   }
 }
 
