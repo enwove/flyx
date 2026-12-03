@@ -63,10 +63,11 @@ struct Mode {
   SublayerNorm norm;
   int queries;
 };
+constexpr Mode kAttnRows{"the attention's 8-bit rows", SublayerNorm::AttnQ8, 1};  // what the projections read
 constexpr Mode kModes[] = {{"no norm, 1 query", SublayerNorm::None, 1},
                            {"no norm, 3 queries", SublayerNorm::None, 3},
                            {"the MoE's norm and 8-bit rows", SublayerNorm::MoeQ8, 1},
-                           {"the attention's 8-bit rows", SublayerNorm::AttnQ8, 1},
+                           kAttnRows,
                            {"its 8-bit rows and bf16 parts, 3 q", SublayerNorm::AttnQ8Split, 3}};
 
 // A visit's weights and its sequences' states: the first sequence's window and replay hold a round's 16 rows (one
@@ -158,7 +159,7 @@ struct Bench {
     }
     if (const char* e = std::getenv("FLYX_BENCH_WARM")) warm = std::atoi(e);
     // Once outside a graph: what the launches set up on their first call (a capture allocates nothing).
-    one(visits[0], kModes[3], 1, 0);
+    one(visits[0], kAttnRows, 1, 0);
     project(1);
     CK(cudaDeviceSynchronize());
   }
@@ -308,7 +309,7 @@ void bench_sublayer(int argc, char** argv) {
       std::fflush(stdout);
     }
     // the attention's boundary and the projections that read its rows
-    const Mode& attn = kModes[3];
+    const Mode& attn = kAttnRows;
     b.one(b.visits[0], attn, rows, 0);  // the rows the projections alone read
     const double proj = per_visit(visits_us([&](const Visit&, int) { b.project(rows); }));
     const double pair = per_visit(visits_us([&](const Visit& v, int from) {

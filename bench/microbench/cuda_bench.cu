@@ -15,6 +15,9 @@
 //   cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV]]]]]]  Inkling-2-Mini's relative-position attention
 //                          core in a round: the prep, the attention and the pair, us a visit by rows, and the
 //                          attention's kernel in other forms (relround.cu)
+//   cuda_bench sublayer [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]  Inkling-2-Mini's fused sublayer boundary in a graph of a
+//                          round's visits: us a visit by norm mode and rows, for one sequence, for several in one
+//                          launch and in a launch each, and with the projections that read its rows (sublayer.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
@@ -34,9 +37,6 @@
 //                          moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows)
 //   cuda_bench route E K TOP softmax|sigmoid [ROWS ...]  a prefill pass's router and its routing: moe_route_pass,
 //                          its fusion=0 launches and the bf16 GEMM with moe_route (behind moe_route_pass's shapes)
-//   cuda_bench sublayer [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]  Inkling-2-Mini's fused sublayer boundary in a graph of a
-//                          round's visits: us a visit by norm mode and rows, for one sequence, for several in one
-//                          launch and in a launch each, and with the projections that read its rows (sublayer.cu)
 //   cuda_bench round T LAYER ROWS [KERNEL [CFG]]  one round on one layer, 43 launches (for a profiler)
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
