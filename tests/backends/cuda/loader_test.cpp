@@ -3522,7 +3522,12 @@ void resolve_expert_path_guards() {
   // (1) host_room=0 still honors Windows commit_headroom() when device_vram is huge (no silent bypass);
   // (2) plan_offload failure logs cleanly without formatting UINT64_MAX ("17179869184.00 GiB").
   if (!expert_pages_supported()) return;
-  constexpr int e = 32, hidden = 256, inter = 256;
+  const size_t gran = vmm_granularity();
+  constexpr int hidden = 256, inter = 256;
+  // Size e dynamically from vmm_granularity() so every payload plane (down >= gran, gate_up/separate >= 2*gran) is
+  // guaranteed mappable regardless of device VMM page size (64 KiB, 2 MiB, 4 MiB, ...).
+  const size_t down_payload_per_expert = size_t(hidden) * (inter / 2);
+  const int e = std::max(32, int((gran + down_payload_per_expert - 1) / down_payload_per_expert));
   const size_t gu_bytes = size_t(e) * (2 * inter) * (hidden / 2 + hidden / 16);
   const size_t dn_bytes = size_t(e) * hidden * (inter / 2 + inter / 16);
   const size_t rt_bytes = size_t(e) * hidden * 2;
@@ -3751,6 +3756,68 @@ void resolve_expert_path_guards() {
       require(estimate_load(&s_desc, &s_oo1, 0, 0, &se1) == 0 && se1.cold_path == 2 &&
                   estimate_load(&s_desc, &s_oo4, 0, 0, &se4) == 0 && se4.cold_path == 3,
               "L3: separate gate/up auto-eligible NVFP4 crosses hybrid (1r) -> cpu (4r) in estimate_load");
+
+      // R2-M7: real auto estimate_load -> api->open -> api->plan_facts parity across both sides of a forced 1r/4r
+      // crossover on a mappable, hybrid-eligible NVFP4 MoE model (embed + moe + head).
+      {
+        constexpr int V = 32;
+        std::vector<uint16_t> emb(size_t(V) * hidden, 0), hd(size_t(V) * hidden, 0);
+        std::vector<float> nrm(hidden, 1.f);
+        flyx_tensor_view ov[6]{};
+        ov[0] = {"emb", FLYX_DT_BF16, 2, {V, hidden}, emb.data(), emb.size() * 2};
+        ov[1] = {"nrm", FLYX_DT_F32, 1, {hidden}, nrm.data(), nrm.size() * 4};
+        ov[2] = views[0];
+        ov[3] = views[1];
+        ov[4] = views[2];
+        ov[5] = {"hd", FLYX_DT_BF16, 2, {V, hidden}, hd.data(), hd.size() * 2};
+        flyx_weight ow[6] = {{&ov[0]}, {&ov[1]}, {&ov[2]}, {&ov[3]}, {&ov[4]}, {&ov[5]}};
+        flyx_block ob[3]{};
+        ob[0].kind = FLYX_BLOCK_EMBED;
+        ob[0].embed = {hidden, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+        ob[1].kind = FLYX_BLOCK_MOE;
+        ob[1].moe = blk.moe;
+        ob[1].moe.gating = 1;
+        ob[1].moe.norm = {1, 0, 0.0, 1e-6};
+        ob[1].moe.gate_up = 2;
+        ob[1].moe.down = 3;
+        ob[1].moe.router = 4;
+        ob[1].moe.post_conv = ob[1].moe.res_query = ob[1].moe.sconv = -1;
+        ob[1].moe.loop_ctrl_down = ob[1].moe.loop_ctrl_gain = ob[1].moe.loop_ctrl_forget = -1;
+        ob[2].kind = FLYX_BLOCK_HEAD;
+        ob[2].head = {hidden, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+        flyx_model_desc od{};
+        od.hidden = hidden;
+        od.vocab = V;
+        od.weights = ow;
+        od.n_weights = 6;
+        od.blocks = ob;
+        od.n_blocks = 3;
+        const flyx_backend_api* api = flyx_backend_get_api();
+        for (const auto [rr, want_path] : {std::pair{1, int32_t(ExpertPath::hybrid)},
+                                           std::pair{4, int32_t(ExpertPath::cpu)}}) {
+          flyx_open_options oo{};
+          oo.options = "head_cert=0,expert_profile=0,embed=gpu,expert_path=auto";
+          oo.gpu_experts_plus_one = flyx_encode_cap(4);
+          oo.round_rows = rr;
+          oo.ple_host_room = 1ull << 30;
+          flyx_load_estimate est{};
+          require(estimate_load(&od, &oo, 0, 0, &est) == 0 && est.cold_path == want_path,
+                  ("R2-M7: auto estimate_load picks expected path at round_rows=" + std::to_string(rr) +
+                   " (got " + std::to_string(est.cold_path) + ", want " + std::to_string(want_path) + ")")
+                      .c_str());
+          flyx_bmodel* bm = nullptr;
+          require(api->open(&od, &oo, &bm) == 0 && bm != nullptr,
+                  ("R2-M7: auto open succeeds at round_rows=" + std::to_string(rr)).c_str());
+          flyx_plan_facts facts{};
+          const int frc = api->plan_facts(bm, &facts);
+          api->close(bm);
+          require(frc == 0 && facts.path == est.cold_path && facts.path == want_path,
+                  ("R2-M7: opened plan_facts.path matches estimate_load.cold_path at round_rows=" +
+                   std::to_string(rr) + " (facts=" + std::to_string(facts.path) +
+                   ", est=" + std::to_string(est.cold_path) + ")")
+                      .c_str());
+        }
+      }
     }
     // Verify round_rows propagates into resolve_expert_path and estimate_load.
     BackendOptions o6 = resolved("gpu_experts=0", {});
@@ -4072,8 +4139,8 @@ void separate_gate_up_cpu_offload() {
           "expert_cpu_planes=1 drops exact 3-projection pageable copy for separate_gate_up");
 
   // With a tight host_room, resolve_expert_path rejects the CPU path for separate_gate_up, and an unmappable
-  // small-plane split cannot silently fall back from mapped to the CPU path past that guard; with ample room, the
-  // fallback succeeds and estimate_load reports the actual cold path (cpu, not mapped).
+  // small-plane split (< vmm_granularity()) cannot silently fall back from mapped to the CPU path past that guard;
+  // with ample room, the fallback succeeds and estimate_load reports the actual cold path (cpu, not mapped).
   if (expert_pages_supported()) {
     PathRates cpu_favored{};
     cpu_favored.link = 20.0;
@@ -4096,24 +4163,55 @@ void separate_gate_up_cpu_offload() {
     require(auto_opt.expert_direct && auto_opt.expert_cpu_refused,
             ("resolve_expert_path rejects CPU path for separate_gate_up when host_room is tight: " + why).c_str());
 
-    flyx_open_options oo_tight{};
-    oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=auto";
-    oo_tight.gpu_experts_plus_one = flyx_encode_cap(4);
-    oo_tight.ple_host_room = 1ull << 16;
-    flyx_load_estimate est_tight{};
-    require(estimate_load(&d, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
-            "H2: unmappable small-plane split with tight host_room refuses auto mapped->CPU fallback");
+    // Build an explicitly sub-granularity separate_gate_up fixture (16 KiB payload < 64 KiB <= vmm_granularity())
+    // so mapped->CPU fallback is guaranteed on 64 KiB-granularity devices too.
+    constexpr int Hs = 128, Is = 64, Es = 4;
+    const size_t small_payload = size_t(Es) * Is * (Hs / 2);  // 16 KiB
+    if (vmm_granularity() > small_payload) {
+      std::vector<uint16_t> s_emb(size_t(V) * Hs, 0), s_rt(size_t(Es) * Hs, 0), s_hd(size_t(V) * Hs, 0);
+      std::vector<float> s_nrm(Hs, 1.f);
+      std::vector<uint8_t> s_gu(size_t(Es) * Is * (Hs / 64) * 36, 0);
+      std::vector<uint8_t> s_dn(size_t(Es) * Hs * (Is / 64) * 36, 0);
+      flyx_tensor_view stv[] = {
+          {"emb", FLYX_DT_BF16, 2, {V, Hs}, s_emb.data(), s_emb.size() * 2},
+          {"nrm", FLYX_DT_F32, 1, {Hs}, s_nrm.data(), s_nrm.size() * 4},
+          {"rt", FLYX_DT_BF16, 2, {Es, Hs}, s_rt.data(), s_rt.size() * 2},
+          {"gate", FLYX_DT_GGML_NVFP4, 3, {Es, Is, Hs}, s_gu.data(), s_gu.size()},
+          {"up", FLYX_DT_GGML_NVFP4, 3, {Es, Is, Hs}, s_gu.data(), s_gu.size()},
+          {"down", FLYX_DT_GGML_NVFP4, 3, {Es, Hs, Is}, s_dn.data(), s_dn.size()},
+          {"hd", FLYX_DT_BF16, 2, {V, Hs}, s_hd.data(), s_hd.size() * 2},
+      };
+      flyx_weight sw[] = {{&stv[0]}, {&stv[1]}, {&stv[2]}, {&stv[3]}, {&stv[4]}, {&stv[5]}, {&stv[6]}};
+      flyx_block sblks[3] = {blocks[0], blocks[1], blocks[2]};
+      sblks[0].embed.hidden = Hs;
+      sblks[1].moe.hidden = Hs;
+      sblks[1].moe.inter = Is;
+      sblks[1].moe.n_experts = Es;
+      sblks[2].head.hidden = Hs;
+      flyx_model_desc ds = d;
+      ds.hidden = Hs;
+      ds.weights = sw;
+      ds.blocks = sblks;
 
-    oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=mapped";
-    require(estimate_load(&d, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
-            "H2: unmappable small-plane split with tight host_room refuses mapped->CPU fallback");
+      flyx_open_options oo_tight{};
+      oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=auto";
+      oo_tight.gpu_experts_plus_one = flyx_encode_cap(2);
+      oo_tight.ple_host_room = 1ull << 12;  // 4 KiB: far below 3-projection cold bytes
+      flyx_load_estimate est_tight{};
+      require(estimate_load(&ds, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
+              "H2: unmappable small-plane split with tight host_room refuses auto mapped->CPU fallback");
 
-    flyx_open_options oo_ample = oo_tight;
-    oo_ample.ple_host_room = 1ull << 30;  // 1 GiB: ample host room
-    flyx_load_estimate est_ample{};
-    require(estimate_load(&d, &oo_ample, 1ull << 24, 1ull << 28, &est_ample) == 0 &&
-                est_ample.cold_path == int32_t(ExpertPath::cpu),
-            "H2: mapped->CPU fallback with ample room succeeds and reports cold_path == cpu");
+      oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=mapped";
+      require(estimate_load(&ds, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
+              "H2: unmappable small-plane split with tight host_room refuses mapped->CPU fallback");
+
+      flyx_open_options oo_ample = oo_tight;
+      oo_ample.ple_host_room = 1ull << 30;  // 1 GiB: ample host room
+      flyx_load_estimate est_ample{};
+      require(estimate_load(&ds, &oo_ample, 1ull << 24, 1ull << 28, &est_ample) == 0 &&
+                  est_ample.cold_path == int32_t(ExpertPath::cpu),
+              "H2: mapped->CPU fallback with ample room succeeds and reports cold_path == cpu");
+    }
   }
 
   // GGML mixed gate (Q8_0) + up (Q4_0) + down (Q8_0) separate_gate_up CPU offload: cpu_experts > 0 and bind matches est.
@@ -4989,7 +5087,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
   // (1) Non-NVFP4 (BF16) MoE with small planes (< vmm_granularity()): implicit mapped -> CPU fallback must be refused
   //     under tight host_room, succeed with ample host_room, and explicit expert_path=cpu must remain allowed.
   {
-    constexpr int H = 128, I = 128, E = 4;
+    constexpr int H = 64, I = 64, E = 2;
     std::vector<uint16_t> gu_bf16(size_t(E) * (2 * I) * H, 0);
     std::vector<uint16_t> dn_bf16(size_t(E) * H * I, 0);
     std::vector<uint16_t> rt_bf16(size_t(E) * H, 0);
@@ -5004,7 +5102,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     blk.moe.hidden = H;
     blk.moe.inter = I;
     blk.moe.n_experts = E;
-    blk.moe.top_k = 2;
+    blk.moe.top_k = 1;
     blk.moe.gate_up = 0;
     blk.moe.down = 1;
     blk.moe.router = 2;
@@ -5016,25 +5114,27 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     d.n_weights = 3;
     d.blocks = &blk;
     d.n_blocks = 1;
-    require(!nvfp4_expert_offload(d, 2), "BF16 MoE is not NVFP4 expert offload");
+    require(!nvfp4_expert_offload(d, 1), "BF16 MoE is not NVFP4 expert offload");
 
-    flyx_open_options oo{};
-    oo.options = "expert_profile=0,expert_path=mapped";
-    oo.gpu_experts_plus_one = flyx_encode_cap(2);
-    oo.ple_host_room = 1ull << 12;  // 4 KiB: far below BF16 cold host footprint
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) != 0,
-            "R2-H2: BF16 mapped->CPU fallback is refused under tight host_room");
+    if (vmm_granularity() > views[0].nbytes) {
+      flyx_open_options oo{};
+      oo.options = "expert_profile=0,expert_path=mapped";
+      oo.gpu_experts_plus_one = flyx_encode_cap(1);
+      oo.ple_host_room = 1ull << 12;  // 4 KiB: far below BF16 cold host footprint
+      flyx_load_estimate est{};
+      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) != 0,
+              "R2-H2: BF16 mapped->CPU fallback is refused under tight host_room");
 
-    oo.ple_host_room = 1ull << 30;  // ample host room -> fallback succeeds
-    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
-            "R2-H2: BF16 mapped->CPU fallback succeeds with ample host_room");
+      oo.ple_host_room = 1ull << 30;  // ample host room -> fallback succeeds
+      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
+              "R2-H2: BF16 mapped->CPU fallback succeeds with ample host_room");
 
-    // Explicit expert_path=cpu remains allowed even under tight host_room.
-    oo.options = "expert_profile=0,expert_path=cpu";
-    oo.ple_host_room = 1ull << 12;
-    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
-            "R2-H2: explicit expert_path=cpu stays exempt from automatic host_room refusal");
+      // Explicit expert_path=cpu remains allowed even under tight host_room.
+      oo.options = "expert_profile=0,expert_path=cpu";
+      oo.ple_host_room = 1ull << 12;
+      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
+              "R2-H2: explicit expert_path=cpu stays exempt from automatic host_room refusal");
+    }
   }
 
   // (2) Heterogeneous 2-layer NVFP4 MoE (inter=256 vs inter=384, ratio 2:3) with n_experts=2, gpu_experts=1,
@@ -5146,9 +5246,10 @@ void host_commit_guard_all_formats_and_profiled_auto() {
 // (2) When a mapped plan falls back to CPU (e.g. planes smaller than VMM granularity) with a routing profile,
 //     estimate_cold_routes returns the same nonzero cold routes as expert_cold_routes on the opened model.
 void estimate_cold_path_and_fallback_routes() {
-  constexpr int H = 256, I = 128, E = 4, V = 16;
+  constexpr int H = 128, I = 64, E = 4, V = 16;
   const size_t gu_row = size_t(H) / 64 * 36;
   const size_t dn_row = size_t(I) / 64 * 36;
+  const size_t gu_payload = size_t(E) * (2 * I) * (H / 2);  // 32 KiB < 64 KiB <= vmm_granularity()
   std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
   std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
   std::vector<uint16_t> rt_data(size_t(E) * H, 0);
@@ -5215,7 +5316,7 @@ void estimate_cold_path_and_fallback_routes() {
 
   // (2) Small planes (< vmm_granularity()) with expert_path=mapped force mapped -> CPU fallback:
   //     estimate_load reports cold_path == cpu, and estimate_cold_routes matches open's expert_cold_routes.
-  {
+  if (vmm_granularity() > gu_payload) {
     flyx_open_options oo{};
     oo.options = "head_cert=0,expert_path=mapped,expert_cpu_profile=3,expert_profile_dir=none";
     oo.gpu_experts_plus_one = flyx_encode_cap(2);
