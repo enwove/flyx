@@ -118,6 +118,69 @@ int main() {
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
                   "M7: machine ID hash stays pinned to v3 seed (decoupled from v4 rates key) and maps empty to 0");
     }
+    // L1: v4 decoder rejects trailing junk, extra fields, invalid versions/threads, and implausible extreme rates
+    // (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-range inputs; arithmetic
+    // degrades cleanly on extreme finite values.
+    {
+      auto with_sum = [](const std::string& body) {
+        char sum[40];
+        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                      static_cast<unsigned long long>(
+                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
+        return body + sum;
+      };
+      char key_hex[32];
+      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
+      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* visits,
+                           const char* hybrid) {
+        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
+               choices + "\nvisits " + visits + "\nhybrid " + hybrid + "\n";
+      };
+      const std::string valid_body =
+          make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5", "42.5 55.25 38.0 49.5",
+                    "26.5 21.0 31.5 22.5 35.0");
+      PathRates sentinel;
+      sentinel.link = 123.5;
+      auto rejected = [&](const std::string& bad) {
+        PathRates dst = sentinel;
+        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
+      };
+      test::check(rejected(text + "trailing\n") &&
+                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
+                      rejected(with_sum(valid_body + "extra 1\n")) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0 99.0"))),
+                  "L1: v4 decoder rejects trailing data after checksum or inside body without mutating *out");
+      test::check(rejected(with_sum(make_body("4", "1e300 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                              "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "1e9 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "-1.0 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 0 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 99999", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("40", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4junk", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))),
+                  "L1: v4 decoder rejects implausible rates, invalid thread counts, and bad versions even with valid sum");
+      PathRates bad_enc = r;
+      bad_enc.link = 1e9;
+      PathRates bad_thr = r;
+      bad_thr.cpu_threads = 0;
+      PathRates extreme{};
+      extreme.link = extreme.link_mapped = std::numeric_limits<double>::max();
+      extreme.cpu = extreme.cpu_r1 = extreme.cpu_r4 = std::numeric_limits<double>::max();
+      extreme.hybrid_link = extreme.hybrid_exact = std::numeric_limits<double>::max();
+      double em = 0, eh = 0, ec = 0;
+      cuda::expert_path_times(extreme, 4, &em, &eh, &ec);
+      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty() &&
+                      cuda::cpu_rate_at(extreme, 4) == 0.0 && std::isinf(em) && std::isinf(eh) && std::isinf(ec) &&
+                      cuda::choose_expert_path(extreme, 4) == ExpertPath::mapped,
+                  "L1: encoder refuses out-of-range inputs and arithmetic degrades safely on DBL_MAX");
+    }
 
     // Round-shape pricing: visit-level CPU rate interpolates linearly in 1/R between R=1 and R=4, bounded by r.cpu.
     // On a PCIe 5.0 x16 Windows host with DDR5 headroom, R=1 picks hybrid while R=4 picks cpu; saturated DDR stays
