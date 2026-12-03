@@ -5,9 +5,10 @@
 // them: its own arithmetic, so the output depends on the placement and on the machine).  auto, the default, chooses
 // for a model whose offloaded experts are mostly NVFP4 from this machine's measured rates: the link's (pinned host
 // to device copies), the CPU path's NVFP4 dots on its threads over host memory, and the hybrid's exact NVFP4 gate|up
-// on its workers.  They are measured once a machine (about 0.3 s) and kept in a versioned, checksummed file keyed by
-// the GPU, its PCI slot and driver, the CPU and the thread counts (option expert_path_cache), so every load on the
-// machine, every estimate and the load itself, takes the same choice: it holds for the model's lifetime.
+// on its workers.  They are measured once per machine configuration, kept in process memory and persisted in a
+// versioned, checksummed disk file keyed by the GPU, its PCI slot and driver, the CPU, thread counts, and runtime mode
+// flags (option expert_path_cache), so every estimate and load for the same round shape takes the same choice for the
+// model's lifetime.
 #pragma once
 
 #include <cstdint>
@@ -81,8 +82,8 @@ double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c,
 // per-visit GPU<->Host handoff and small-batch pool dispatch lower the effective visit rate (especially on Windows
 // WDDM); at wider verify rounds (e.g. DSpark 4 rows), handoff amortizes and larger batches raise the visit rate.
 constexpr double kCpuPathRatio = 0.7, kCpuVsHybridRatio = 0.85, kHybridPathMargin = 1.25;
-// Visit-level CPU path rate (GB/s) interpolated in 1/round_rows between cpu_r1 and cpu_r4 (falling back to r.cpu when
-// visit rates are not populated).
+// Visit-level CPU path rate (GB/s): interpolates reciprocal rate (1/rate) linearly in 1/round_rows between cpu_r1 and
+// cpu_r4, capped at max(r.cpu, r.cpu_r1, r.cpu_r4) (falling back to available endpoints or r.cpu when missing).
 double cpu_rate_at(const PathRates& r, int round_rows = 1);
 // The choice from the rates at round_rows.  cpu false: the faster of mapped and hybrid (CPU path refused).
 ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu = true, double gu_share = 2.0 / 3.0);

@@ -1250,8 +1250,10 @@ typedef struct {
    * mapped. */
   uint64_t gather_row_bytes;
   /* ABI 72: the cold-expert path these options take (1 mapped, 2 hybrid, 3 the CPU path; 0: none offloaded or not
-   * chosen by the machine's rates) and the rates auto chose it by, bytes/s (0: not measured): pinned host-to-device
-   * copies, and the CPU's cold-expert dots in the options' order. */
+   * chosen by the machine's rates) and the streaming reference rates in bytes/s (0: not measured): pinned
+   * host-to-device copies (`link_rate`) and streaming CPU cold-expert dots in the options' order (`cold_dot_rate`).
+   * `expert_path=auto` also uses visit-level (1-row/4-row) and concurrent hybrid rates internally to choose
+   * `cold_path`. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
   /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
