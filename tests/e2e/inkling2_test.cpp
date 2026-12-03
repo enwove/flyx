@@ -4545,6 +4545,16 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                               {{seeded_prompt(20, 10, 7), adaptive, 0, greedy},
                                {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
                               "an adaptive round beside a plain one, one after the other" + tag, 4);
+        // More rows than a round of several sequences holds: one after the other as well, each what it is alone.
+        (void)shared_rounds(e.get(),
+                            {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
+                             {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
+                            "a lookup round of 15 beside a plain one (17 rows), one after the other" + tag, 4);
+        (void)shared_rounds(e.get(),
+                            {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
+                             {seeded_prompt(16, 30, 11), lookup(7), 7, greedy},
+                             {seeded_prompt(9, 50, 13), width(3), 0, seeded}},
+                            "lookup rounds of 15 and 7 beside DSpark 3 (28 rows), one after the other" + tag, 4);
       }
       const long ran = shared_rounds_reported(log.finish());
       check(ran == together, "DSpark" + tag + ": every round of several sequences with fixed widths ran their rows " +

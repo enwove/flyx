@@ -2322,16 +2322,50 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
   return true;
 }
 
+// Whether a round plan's target is one a shared round of a relative-position attention stack runs (run_batch with
+// regions/batch_rel.cpp): its embedding, relative attention and MoE blocks and its head on every row, the AttnRes
+// bank's and the loop's nodes, a DSpark drafter's taps and context, each sequence's accept and commit, and no other.
+bool rel_round_target(const flyx_plan* p) {
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    const Block* b = p->block[k];
+    switch (n.kind) {
+      case FLYX_NODE_RUN:
+        if (!b || !(std::holds_alternative<EmbedBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
+                    std::holds_alternative<MoeBlock>(*b) || (std::holds_alternative<HeadBlock>(*b) && !n.arg0)))
+          return false;
+        break;
+      case FLYX_NODE_TAP:
+      case FLYX_NODE_CONTEXT:
+        if (!b || !std::holds_alternative<DSparkBlock>(*b)) return false;
+        break;
+      case FLYX_NODE_RES_RESET:
+      case FLYX_NODE_LOOP_PRELUDE:
+      case FLYX_NODE_LOOP_NEXT:
+      case FLYX_NODE_RES_MIX:
+      case FLYX_NODE_ACCEPT:
+      case FLYX_NODE_COMMIT:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 // Whether these sequences' round on a stack of relative-position attention runs as one (regions/batch_rel.cpp):
-// FLYX_MAX_ROWS rows at most, each sequence's a chain of a fixed width under the plain acceptance rule, whose
-// attention reads its K/V on the device and exactly this round (no cache in tiers, in pageable memory or behind a
-// QSA cache, no pool shared with the prefill buffers, no row past the switch to a low-bit copy).
+// FLYX_MAX_ROWS rows at most, the plans' targets the same nodes and those a shared round runs (rel_round_target),
+// each sequence's a chain of a fixed width under the plain acceptance rule, whose attention reads its K/V on the
+// device and exactly this round (no cache in tiers, in pageable memory or behind a QSA cache, no pool shared with
+// the prefill buffers, no row past the switch to a low-bit copy).  It runs before the sequences are validated: a
+// round without its request shares none, and is refused where the rounds are then validated.
 bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];
     const flyx_seq* s = seqs[i];
-    if (p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (i == 0 ? !rel_round_target(p) : !same_target(plans[0], p)) return false;
     if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill())
       return false;
     for (const KvBuf& kb : s->kv)
