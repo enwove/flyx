@@ -4230,6 +4230,7 @@ struct RoundMember {
   int given = 0;        // a lookup plan's drafts a round
   flyx_gen_params g{};  // sampling, penalties, stop ids, limit
   bool masked = false;  // each round's first row chooses among the even tokens only
+  bool oracle = false;  // its drafter drafts the tokens plain greedy decoding gives it, one in seven of them changed
 };
 
 flyx_gen_params greedy_params() {
@@ -4246,9 +4247,11 @@ std::vector<int32_t> seeded_prompt(int n, int first, int step) {
 
 // Rounds of several sequences (launch_batch): the sequences, each at the end of its own prompt, run `rounds` rounds
 // together, each by its own plan and request, and each gets, round after round, the ring entry (tokens, drafts, how
-// many accepted, position, stopped) the same rounds give it alone.  rewind_at: before that round every sequence goes
-// back to where its last round started, with another anchor; checkpoint_at and restore_at: the state every sequence
-// keeps before the one round, it takes back before the other.  Returns the rounds launched together.
+// many accepted, position, stopped) the same rounds give it alone, and is left in the state they leave it in alone:
+// the bytes a checkpoint of it saves (its K/V, its ShortConv windows, its drafter's caches and ring).  rewind_at:
+// before that round every sequence goes back to where its last round started, with another anchor; checkpoint_at and
+// restore_at: the state every sequence keeps before the one round, it takes back before the other.  Returns the
+// rounds launched together.
 int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
                   int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1) {
   const auto* api = e->api();
@@ -4284,22 +4287,28 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
     q.next = r.tokens[0];
   };
   // A lookup sequence's reply by plain greedy rounds: its rounds are given those tokens as drafts, one in five of
-  // them changed, so that a round accepts some of its drafts and rejects the rest.
-  std::vector<std::vector<int32_t>> reply(n);
+  // them changed, so that a round accepts some of its drafts and rejects the rest.  A sequence with an oracle: its
+  // drafter's drafts are that reply's tokens, one in seven changed (its rounds accept runs of drafts, where the
+  // drafter's own are mostly rejected).
+  std::vector<std::vector<int32_t>> reply(n), oracle(n);
   std::vector<std::vector<uint32_t>> mask(n);
   for (size_t i = 0; i < n; ++i) {
     if (members[i].masked) mask[i].assign(size_t(vocab + 31) / 32, 0x55555555u);
-    if (members[i].given <= 0) continue;
+    if (members[i].given <= 0 && !members[i].oracle) continue;
     must(e->widths()[0] == 0, "the engine's first round is plain decoding");
     const flyx_gen_params g = greedy_params();
     Seq q;
     start(q, members[i], g);
     reply[i].push_back(q.next);
-    for (int t = 0; t < (rounds + 2) * (members[i].given + 1); ++t) {
+    const int each = members[i].oracle ? FLYX_MAX_ROWS : members[i].given + 1;  // a round's tokens at most
+    for (int t = 0; t < (rounds + 2) * each; ++t) {
       flyx_round_result r{};
       must(api->launch(e->round_plan(0), q.s->seq(), &g) == 0 && api->read(q.s->seq(), &r) == 0, "a plain round");
       reply[i].push_back(r.tokens[0]);
     }
+    if (!members[i].oracle) continue;
+    oracle[i] = members[i].prompt;  // a draft for position p is oracle[p]
+    for (const int32_t t : reply[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
   }
   auto params = [&](Seq& q, size_t i) {
     flyx_gen_params g = members[i].g;
@@ -4328,6 +4337,9 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
     start(together[i], members[i], members[i].g);
     plans[i] = members[i].plan;
     seqs[i] = together[i].s->seq();
+    if (members[i].oracle)
+      for (Seq* q : {&alone[i], &together[i]})
+        must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
   }
   int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0;
   for (int r = 0; r < rounds; ++r) {
@@ -4386,10 +4398,31 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
     flyx_graph_stats st{};
     if (api->graph_stats && api->graph_stats(seqs[i], &st) == 0) rooms = rooms && st.held <= st.room;
   }
+  // Each sequence's state after its rounds: a checkpoint of it saved, byte for byte the one of the sequence that ran
+  // the rounds alone (equal tokens alone would not show a cache row, a window or a drafter's ring written amiss).
+  auto saved = [&](Seq& q, std::vector<uint8_t>* out) {
+    flyx_seq* s = q.s->seq();
+    const int pos = api->checkpoint(s, 0);
+    uint64_t bytes = 0;
+    if (pos < 0 || api->snapshot_bytes(s, 0, 0, &bytes) != 0) return -1;
+    out->resize(size_t(bytes));
+    void* at = out->data();
+    const flyx_host_pieces pieces{&at, 1, 0, std::max<uint64_t>(4096, bytes)};
+    return api->snapshot_save(s, 0, 0, &pieces, bytes) == pos ? pos : -1;
+  };
+  int states = 0;
+  for (size_t i = 0; i < n; ++i) {
+    std::vector<uint8_t> x, y;
+    const int px = saved(alone[i], &x), py = saved(together[i], &y);
+    must(px >= 0 && py >= 0, "a checkpoint's bytes");
+    states += px == py && x == y;
+  }
   check(total > 0 && same == total && rooms,
         what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
             " ring entries, " + std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) +
             " stopped), its graphs within its room");
+  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
+                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
   return launched;
 }
 
@@ -4421,9 +4454,11 @@ long shared_rounds_by_sequence(const std::string& log) {
 
 // Sequences of an Inkling-2 target share rounds (regions/batch_rel.cpp): plain decoding, DSpark's rounds of every
 // width and lookup rounds together; requests that sample, with penalties, under a mask; past the sliding windows'
-// rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on.  With the fused
-// layers and the generic ones (fusion=0), with and without graphs.  The backend's report says each of those rounds
-// ran its sequences' rows together; a round with an adaptive plan among its sequences' runs them one after the other.
+// rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on; sequences whose
+// drafts are accepted in runs (an oracle's) beside ones whose drafts are rejected.  With the fused layers and the
+// generic ones (fusion=0), with and without graphs.  The backend's report says each of those rounds ran its
+// sequences' rows together, in one launch for all of them where the layers are fused; a round with an adaptive plan
+// among its sequences', or of more than FLYX_MAX_ROWS rows, runs them one after the other.
 void test_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
   std::printf("Inkling-2 rounds of several sequences (launch_batch)\n");
   flyx_gen_params sampled = greedy_params();
@@ -4555,6 +4590,14 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                                    {seeded_prompt(16, 30, 11), width(3), 0, limited},
                                    {seeded_prompt(9, 50, 13), width(0), 0, seeded}},
                                   "a drafted sequence stopping among others" + tag, rounds);
+        together += shared_rounds(e.get(),
+                                  {{seeded_prompt(20, 10, 7), width(5), 0, greedy, false, true},
+                                   {seeded_prompt(16, 30, 11), width(2), 0, greedy},
+                                   {seeded_prompt(9, 50, 13), width(3), 0, greedy, false, true},
+                                   {seeded_prompt(14, 70, 17), width(1), 0, seeded}},
+                                  "sequences whose drafts are accepted in runs beside ones whose drafts are " +
+                                      std::string("rejected (15 rows), and after a rewind") + tag,
+                                  rounds + 2, 7);
         // An adaptive plan's round stops drafting on the device: its sequence's rows are not known at the launch, so
         // such a round's sequences run one after the other (as they do alone).
         if (flyx_plan* adaptive = e->adaptive_plan(0))
