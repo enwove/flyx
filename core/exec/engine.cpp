@@ -3902,6 +3902,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       lookup_max_width_ = req_lookup_max_width;
       return true;
     }
+    std::string restore_why;
     for (;;) {
       Drafted* longest = nullptr;
       for (Drafted& d : drafted)
@@ -3912,8 +3913,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const Drafted back = *longest;
       std::string why;
       if (!draft_with(back.drafter, back.dw, back.adjustments, &why)) {
-        if (why_out) *why_out = std::move(why);
-        return false;
+        if (restore_why.empty() && !why.empty()) restore_why = std::move(why);
+        continue;
       }
       restoring = true;  // its load can fail where it loaded before (free memory moved): the next best then
       vdev = back.vdev;
@@ -3929,7 +3930,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     std::string why;
     if (!draft_with("none", req_dw, kept, &why)) {
-      if (why_out) *why_out = std::move(why);
+      if (why_out) *why_out = !why.empty() ? std::move(why) : std::move(restore_why);
       return false;
     }
     settled = true;  // the load to make is the last

@@ -7518,9 +7518,10 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
                   ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
                   ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
       }
-      {  // (3) Same unequal-context candidates (dflash2 ctx=5120, mtp ctx=4096), but restoring the longest candidate
-         //     (dflash2) fails descriptor open: must propagate the restore error instead of reopening mtp with
-         //     dflash2's saved lookup state and reporting success.
+      {  // (3) Same unequal-context candidates (dflash2 ctx=5120 lookup max 3, mtp ctx=4096 lookup off): when
+         //     restoring the longest candidate (dflash2) fails descriptor open, next_or_longest must skip dflash2 and
+         //     reopen the remaining viable saved candidate (mtp) against mtp's own saved lookup state (off), NOT
+         //     dflash2's saved lookup state (max 3), and record dflash2 as not loading again.
         int mtp_lookup_timed = 0;
         setup_rec_lk(
             640ull << 20, 768ull << 20,
@@ -7554,13 +7555,116 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
         Engine e;
         std::string rerr;
         const bool loaded = e.load(packed_rec_lk, eo, &rerr);
-        check(!loaded && mtp_lookup_timed > 0 && restore_fails == 1 &&
-                  rerr.find("injected longest-candidate restore failure") != std::string::npos,
-              "longest-candidate restore descriptor failure propagates error instead of reopening shorter candidate "
+        const LoadAdjustment* da = find_adj(e, "drafter");
+        check(loaded && mtp_lookup_timed > 0 && restore_fails == 1 && std::string_view(e.drafter()) == "mtp" &&
+                  e.options().max_ctx == 4096 && e.lookup_widths().empty() && da &&
+                  da->detail.find("dflash2 5120, not loading again") != std::string::npos &&
+                  tokens(e) == plain_ref_tokens,
+              "longest-candidate restore descriptor failure falls back to viable saved mtp with mtp's own lookup state "
               "(loaded=" +
                   std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
-                  ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
+                  ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) +
                   ", restore_fails=" + std::to_string(restore_fails) + "): " + rerr);
+      }
+      {  // (4) When all saved candidates AND plain fallback ("none") fail descriptor open on restore, propagate the
+         //     descriptor failure diagnostic cleanly instead of succeeding or dropping the error.
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) return 50000;
+              return 100;
+            });
+        int restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (g_open_calls >= 2) {
+                ++restore_fails;
+                if (e) *e = "injected all-restore failure (" + mo.drafter + ")";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_lk, eo, &rerr);
+        check(!loaded && restore_fails == 3 && rerr.find("injected all-restore failure") != std::string::npos,
+              "all saved candidates + none failing descriptor reopen propagates error (loaded=" +
+                  std::to_string(loaded) + ", fails=" + std::to_string(restore_fails) + "): " + rerr);
+      }
+      {  // (5) 3-candidate restore fallback ([dflash2, dspark, mtp]):
+         //     dflash2 gets ctx=5120 (lookup max 3), dspark gets ctx=4608 (lookup max 7), mtp gets ctx=4096 (lookup
+         //     off). When restoring longest dflash2 fails descriptor open, next_or_longest must skip dflash2 and
+         //     restore the 2nd-ranked saved candidate (dspark, ctx=4608) with dspark's own lookup state ({3, 7}),
+         //     neither aborting nor inheriting dflash2's max 3 or mtp's lookup off.
+        const std::filesystem::path dspark_src = std::filesystem::path(tiny_base).parent_path() / "dspark-tiny-q8.gguf";
+        if (std::filesystem::exists(dspark_src)) {
+          const std::string packed_rec_3 =
+              (std::filesystem::temp_directory_path() /
+               ("elastic_load_offload_rec3-" + std::to_string(os::process_id()) + ".flyx"))
+                  .string();
+          {
+            ModelFile three;
+            std::string werr;
+            check(three.open(tiny_base, &werr) &&
+                      three.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                      three.add(dspark_src.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                      modelfile::write_packed(three, {{"recommended", {{"drafter", {"dflash2", "dspark", "mtp"}}}}},
+                                              packed_rec_3, &werr),
+                  "write packed 3-candidate [dflash2, dspark, mtp] fixture: " + werr);
+          }
+          setup_rec_lk(
+              640ull << 20, 768ull << 20,
+              [&](int dk, int w, bool) {
+                if (dk == 0 && w == 0) return 2000;
+                if (dk == 0) {
+                  if (g_opened_dflash) return w <= 3 ? 100 : 50000;
+                  if (g_opened_mtp) return 50000;
+                  return w <= 7 ? 100 : 50000;  // dspark: lookup fast up to 7
+                }
+                return 100;
+              });
+          g_dspark_bytes = 704ull << 20;  // dflash2=5120 ctx, dspark=4608 ctx, mtp=4096 ctx
+          int df_restore_fails = 0;
+          ScopedOpenModelForTest hook(
+              [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                  std::string* e) -> std::unique_ptr<interfaces::Model> {
+                if (g_open_calls >= 3 && mo.drafter == "dflash2") {
+                  ++df_restore_fails;
+                  if (e) *e = "injected 3-cand dflash2 reopen failure";
+                  return nullptr;
+                }
+                return interfaces::open_model(f, mo, e);
+              });
+          EngineOptions eo = base_opts();
+          eo.max_ctx = 8192;
+          eo.kv_ram = 0;
+          eo.lookup = true;
+          eo.lookup_given = false;
+          Engine e;
+          std::string rerr;
+          const bool loaded = e.load(packed_rec_3, eo, &rerr);
+          const std::vector<int> expect_w = {3, 7};
+          const LoadAdjustment* da = find_adj(e, "drafter");
+          check(loaded && df_restore_fails == 1 && std::string_view(e.drafter()) == "dspark" &&
+                    e.options().max_ctx == 4608 && e.lookup_widths() == expect_w && da &&
+                    da->detail.find("dflash2 5120, not loading again") != std::string::npos &&
+                    tokens(e) == plain_ref_tokens,
+                "3-candidate restore skips failed dflash2 and restores 2nd-ranked dspark with its own lookup {3,7} "
+                "(loaded=" +
+                    std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
+                    ", ctx=" + std::to_string(e.options().max_ctx) +
+                    ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + rerr);
+          std::error_code ec3;
+          std::filesystem::remove(packed_rec_3, ec3);
+        }
       }
       std::error_code ec;
       std::filesystem::remove(packed_rec_lk, ec);
