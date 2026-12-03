@@ -5725,9 +5725,10 @@ void mapped_cold_bytes_curve() {
       flyx_bmodel* m = nullptr;
       require(api->open(&d, &opts, &m) == 0 && m != nullptr, "M1 lent_pages LIFO: open model at cap=16");
 
-      // Shrink 16 -> 12: evicts gu page 3 (slots 12..15) into lent_pages (dn page 1 also evicted).
+      // Shrink 16 -> 12: evicts only gu page 3 (slots 12..15) into lent_pages; dn page 1 (slots 8..15) stays resident.
       flyx_residency_cost cost{};
-      require(api->set_expert_residency(m, 12, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: shrink 16 -> 12");
+      require(api->set_expert_residency(m, 12, &cost) == 0 && cost.pages == 1,
+              "M1 lent_pages LIFO: shrink 16 -> 12 evicts exactly 1 gu page");
 
       // Open 2 sessions so request_boundary(0) runs observe(true) and updates order.scores from heat.
       const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0}};
@@ -5761,7 +5762,8 @@ void mapped_cold_bytes_curve() {
       std::vector<flyx_cold_bytes_point> pred(size_t(E) + 1);
       require(api->expert_cold_bytes(m, 0, pred.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes before grow");
-      require(api->set_expert_residency(m, 16, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: grow 12 -> 16");
+      require(api->set_expert_residency(m, 16, &cost) == 0 && cost.pages == 1,
+              "M1 lent_pages LIFO: grow 12 -> 16 restores exactly 1 lent gu page");
       std::vector<flyx_cold_bytes_point> after(size_t(E) + 1);
       require(api->expert_cold_bytes(m, 0, after.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes after grow");
