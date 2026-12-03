@@ -9264,20 +9264,20 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         const auto w1_cold = run_costfit(1, false);
         const auto files_w1 = read_costfit_files();
         check(std::get<0>(w1_cold) && std::get<1>(w1_cold) == 2 && files_w1.size() == 2,
-              "M8 cold width=1 writes plain + width=1 v2 costfit records (files=" + std::to_string(files_w1.size()) +
+              "M8 cold width=1 writes plain + width=1 v4 costfit records (files=" + std::to_string(files_w1.size()) +
                   ", rows=" + std::to_string(std::get<1>(w1_cold)) + "): " + std::get<5>(w1_cold));
         std::filesystem::path w1_file;
-        bool saw_plain_v2 = false, saw_w1_key = false;
+        bool saw_plain_v4 = false, saw_w1_key = false;
         for (const auto& [p, k] : files_w1) {
-          if (k.rfind("flyx cost fit 2|", 0) != 0) continue;
-          if (k.find("|drafter ") == std::string::npos) saw_plain_v2 = true;
+          if (k.rfind("flyx cost fit 4|", 0) != 0) continue;
+          if (k.find("|drafter ") == std::string::npos) saw_plain_v4 = true;
           if (k.find("|rows 2|width 1|adapt 0") != std::string::npos) {
             saw_w1_key = true;
             w1_file = p;
           }
         }
-        check(saw_plain_v2 && saw_w1_key && !w1_file.empty(),
-              "M8 costfit keys use v2 header and encode rows/width/adapt only on drafter key");
+        check(saw_plain_v4 && saw_w1_key && !w1_file.empty(),
+              "M8 costfit keys use v4 header and encode rows/width/adapt only on drafter key");
         // Mutate width=1's own record to a picked split (2 experts, 512 rows) so a cross-width replay is unmistakable.
         if (!w1_file.empty()) {
           std::string key;
