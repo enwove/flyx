@@ -5886,7 +5886,7 @@ int main(int argc, char** argv) {
         std::printf("Inkling-2 Mini's heads: prompt passes\n");
         TinySpec heads_q8 = heads;
         heads_q8.gguf_experts = true, heads_q8.q8_attn = true;
-        const auto heads_q8_gguf = dir / "tiny_inkling2_mini_heads_q8_proj.gguf";
+        const auto heads_q8_gguf = dir / "tiny_inkling2_mini_heads_q8_proj_passes.gguf";
         write_tiny_inkling2(heads_q8_gguf, heads_q8, true, 2006);
         test_heads_prompt_passes(heads_gguf.string(), what);
         test_heads_prompt_passes(heads_q8_gguf.string(), what + ", Q8_0 projections");
