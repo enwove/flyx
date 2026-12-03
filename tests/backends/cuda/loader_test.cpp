@@ -4069,7 +4069,7 @@ void cpu_profile_estimate_parity() {
   // Under a non-uniform per-layer decode profile, expert_cpu_profile >= 2 redistributes hot experts across layers so
   // cold layers hold more cold experts than the uniform split.  estimate_load() must keep expert_cpu_profile active so
   // its cold bank_bytes, layer_bytes, bounce pinned-host bytes, and total weights_bytes match bind(), while repeated
-  // calls reuse the memoized fingerprint/profile and merge_expert_profile() invalidates the cache immediately.
+  // calls give the same profile and merge_expert_profile() invalidates the cache immediately.
   constexpr int H = 256, I = 128, E = 8, V = 32;
   const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
   const std::vector<float> norm_w(H, 1.f);
@@ -4184,16 +4184,31 @@ void cpu_profile_estimate_parity() {
                 est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
             (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
 
-    flyx_bmodel m(bo_profile);
-    bind(&m, d);
-    require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
-                m.host_bytes - m.pinned_bytes == est_profile.offload_pageable_bytes,
-            (std::string(label) + ": estimate_load matches bind() under non-uniform profile (dev=" +
-             std::to_string(m.bytes) + "/" + std::to_string(est_profile.weights_bytes) +
-             " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est_profile.offload_pinned_bytes) +
-             " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
-             std::to_string(est_profile.offload_pageable_bytes) + ")")
-                .c_str());
+    {
+      flyx_bmodel m(bo_profile);
+      bind(&m, d);
+      require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
+                  m.host_bytes - m.pinned_bytes == est_profile.offload_pageable_bytes,
+              (std::string(label) + ": estimate_load matches bind() under non-uniform profile (dev=" +
+               std::to_string(m.bytes) + "/" + std::to_string(est_profile.weights_bytes) +
+               " pin=" + std::to_string(m.pinned_bytes) + "/" + std::to_string(est_profile.offload_pinned_bytes) +
+               " page=" + std::to_string(m.host_bytes - m.pinned_bytes) + "/" +
+               std::to_string(est_profile.offload_pageable_bytes) + ")")
+                  .c_str());
+    }
+
+    // Simulate a second mapping at the same address. Change one interior byte outside the old memo's samples.
+    auto* router = reinterpret_cast<unsigned char*>(router0_w.data());
+    router[d.weights[d.blocks[1].moe.router].t->nbytes / 4] ^= 1;
+    flyx_load_estimate est_replaced{};
+    require(estimate_load(&d, &oo_profile, 0, 0, &est_replaced) == 0, "estimate_load after router replacement");
+    {
+      flyx_bmodel m(bo_profile);
+      bind(&m, d);
+      require(est_replaced.weights_bytes == est_uniform.weights_bytes && m.bytes == est_uniform.weights_bytes,
+              "a second load with an interior router edit must ignore the previous model's profile");
+    }
+    router[d.weights[d.blocks[1].moe.router].t->nbytes / 4] ^= 1;
 
     // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).
     std::vector<ProfileLayer> flip = {
@@ -4304,6 +4319,10 @@ int main(int argc, char** argv) {
       require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
               "CUDA probe reports max_prefill_rows == kMaxPrefillRows");
     }
+    if (argc > 1 && std::string(argv[1]) == "cpu-profile") {
+      cpu_profile_estimate_parity();
+      return 0;
+    }
     expert_page_refusals();
     vision_estimates();
     companion_estimates();
@@ -4354,7 +4373,6 @@ int main(int argc, char** argv) {
     resolve_expert_path_guards();
     separate_gate_up_cpu_offload();
     separate_gate_up_cold_visit();
-    cpu_profile_estimate_parity();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
