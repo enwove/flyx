@@ -99,17 +99,6 @@ namespace {
 const Shape kShapes[] = {{"attn qkv", 10240, 2560}, {"gdn in", 12352, 2560},    {"mlp gate|up", 18432, 2560},
                          {"mlp down", 2560, 9216},  {"attn/gdn out", 2560, 4096}, {"lm_head", 248320, 2560}};
 
-// K/V cache values (binary16) in [lo, lo + span).
-__global__ void k_fill_kv(kv16* p, size_t n, uint32_t seed, float lo, float span) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
-  }
-}
-
 // Random 32-bit words (codes of a low-bit copy).
 __global__ void k_fill_words(uint32_t* p, size_t n, uint32_t seed) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {

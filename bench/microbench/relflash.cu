@@ -148,10 +148,10 @@ void bench_relflash(int argc, char** argv) {
   k_fill_f<<<256, 256>>>(r, size_t(rows) * nh * d_rel, 5u, -1.f, 2.f);
   k_fill_f<<<64, 256>>>(sink, size_t(rows) * nh, 7u, -0.5f, 1.f);
   k_fill_f<<<64, 256>>>(bias, size_t(extent) * d_rel, 9u, -0.3f, 0.6f);
-  k_fill_f16<<<1024, 256>>>(K, kv_n, 11u, -1.f, 2.f);
-  k_fill_f16<<<1024, 256>>>(V, kv_n, 13u, -1.f, 2.f);
-  k_fill_f16<<<1024, 256>>>(Kr, ring_n, 17u, -1.f, 2.f);
-  k_fill_f16<<<1024, 256>>>(Vr, ring_n, 19u, -1.f, 2.f);
+  k_fill_kv<<<1024, 256>>>(K, kv_n, 11u, -1.f, 2.f);
+  k_fill_kv<<<1024, 256>>>(V, kv_n, 13u, -1.f, 2.f);
+  k_fill_kv<<<1024, 256>>>(Kr, ring_n, 17u, -1.f, 2.f);
+  k_fill_kv<<<1024, 256>>>(Vr, ring_n, 19u, -1.f, 2.f);
   k_fill<<<1024, 256>>>(K8, kv_n, 23u, 8, 104);  // finite e4m3
   k_fill<<<1024, 256>>>(V8, kv_n, 29u, 8, 104);
   k_fill_f<<<256, 256>>>(ks, size_t(total) * nkv, 31u, 0.002f, 0.004f);

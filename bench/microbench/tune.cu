@@ -922,8 +922,8 @@ void tune_rel_flash_cache(bool fp8) {
     kv.ks = scales;
     kv.vs = scales + cells;
   } else {
-    k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
-    k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
+    k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
+    k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
   }
   // The blocks, each forced by option attn_gqa_block (the group's 32 rows as a GPU without a rule takes them).
   constexpr int kBlocks = 3;
