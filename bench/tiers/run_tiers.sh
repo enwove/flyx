@@ -99,6 +99,8 @@ OUT=${OUT:-$HOME/tiers-out}
 REPS=${REPS:-2}
 KL_TOKENS=${KL_TOKENS:-1024}
 mkdir -p "$OUT"
+# an earlier table's: a table that fails (here on too) leaves none for pack, manifest or verify to read
+[ "$PHASE" != table ] || rm -f "$OUT/cards.json"
 if [ "${DRAFTERS[0]}" != plain ]; then
   echo "$CONFIG: DRAFTERS must start with plain, the text every drafted run is compared with" >&2
   exit 2
@@ -194,6 +196,10 @@ first_ok() {
   done
 }
 
+# run_start FILE WHAT: FILE (a flyx run's stderr, appended to it next) begun with the line tiers_table.py reads the
+# log's last run from (RUN_START: flyx prints no line every run starts with)
+run_start() { echo "run_tiers.sh: flyx run, $2" > "$1"; }
+
 # The VRAM sampler running, stopped when the script ends or is stopped (a nohup run killed).
 sampler=
 # start_sampler FILE: the GPU's memory.used every 200 ms into FILE, in the background
@@ -255,8 +261,9 @@ speed() {
     split_tier "$t"
     tier=$name tier_path=$path
     dir=$root/$tier
-    mkdir -p "$dir"
+    # its directory once its file is there: none for a tier speed runs nothing of
     if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$meta/failures.txt"; continue; fi
+    mkdir -p "$dir"
     printf '%s\t%s\n' "$tier" "$(stat -c %s "$tier_path")" >> "$meta/sizes.tsv"
     cat "$tier_path" > /dev/null  # into the page cache: every timed load reads it from memory
     for d in "${DRAFTERS[@]}"; do
@@ -429,33 +436,35 @@ pack() {
     words+=("$word") named+=("$d=$word") files+=("$@")
     [ -n "$first_flags" ] || first_flags=$flags
   done
-  mkdir -p "$dir"
-  if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go
-    grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
-    mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
-  fi
-  # The file is packed into unverified/<this run's PID>/ (another pack of the tier running beside it has its own) and
-  # moved into pack/ (what manifest and verify read, its drafters from its own header) once its texts matched: a pack
-  # that fails leaves no file of the tier there.
+  # The file is packed into unverified/<this run's PID>/ (another pack of the tier running beside it has its own),
+  # beside the logs of its runs, and moved into pack/ (what manifest and verify read, its drafters from its own header)
+  # once its texts matched: a pack that fails leaves no file of the tier there. Its logs move to pack/ once it has
+  # decided, under the names the messages give.
   local flyx_name rec=() stage=$dir/unverified/$$
   flyx_name=$(basename "${file%.gguf}").flyx
   local packed=$stage/$flyx_name
   rm -rf "$stage"
-  rm -f "$dir/$flyx_name"
   mkdir -p "$stage"
+  if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go
+    grep -v "^  $tier " "$dir/mismatches.txt" > "$stage/mismatches.txt"
+    mv "$stage/mismatches.txt" "$dir/mismatches.txt"
+  fi
+  rm -f "$dir/$flyx_name"
   if [ ${#named[@]} -gt 0 ]; then
     python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
       > "$stage/$tier.json" || return 1
     rec=(--recommended "$stage/$tier.json")
   fi
   if ! "$BIN/flyx" pack "$path" "${files[@]}" "${rec[@]}" -o "$packed" \
-       > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
+       > "$stage/$tier.pack.out" 2> "$stage/$tier.pack.err"; then
+    pack_logs "$stage" "$dir" "$tier"
     echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
     return 1
   fi
   echo "$tier: $packed (${words[*]}), $(wc -c < "$packed" | tr -d ' ') bytes"
   if [ ${#named[@]} -eq 0 ]; then
     echo "$tier: packed with no drafter, nothing to compare it with"
+    pack_logs "$stage" "$dir" "$tier" || return 1
     mv "$packed" "$dir/$flyx_name" ||
       { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
     rm -rf "$stage"
@@ -467,17 +476,19 @@ pack() {
     set_workload_args "$wl"
     # prompt lookup off in both drafted runs: the packed file's drafts are then its drafter's (--drafted), and the two
     # speeds compare
-    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup > "$dir/$tier.packed.$wl.out" \
-      2> "$dir/$tier.packed.$wl.err"
+    run_start "$stage/$tier.packed.$wl.err" "pack $tier $wl: the packed file"
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup > "$stage/$tier.packed.$wl.out" \
+      2>> "$stage/$tier.packed.$wl.err"
     a=$?
     # shellcheck disable=SC2086  # flags are words
-    "$BIN/flyx" run "$path" "${workload_args[@]}" $flags --no-lookup > "$dir/$tier.gguf.$wl.out" \
-      2> "$dir/$tier.gguf.$wl.err"
+    "$BIN/flyx" run "$path" "${workload_args[@]}" $flags --no-lookup > "$stage/$tier.gguf.$wl.out" \
+      2> "$stage/$tier.gguf.$wl.err"
     b=$?
-    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-spec > "$dir/$tier.plain.$wl.out" 2> "$dir/$tier.plain.$wl.err"
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-spec > "$stage/$tier.plain.$wl.out" \
+      2> "$stage/$tier.plain.$wl.err"
     c=$?
-    if [ "$a$b$c" != 000 ] || ! cmp -s "$dir/$tier.packed.$wl.out" "$dir/$tier.gguf.$wl.out" ||
-       ! cmp -s "$dir/$tier.packed.$wl.out" "$dir/$tier.plain.$wl.out"; then
+    if [ "$a$b$c" != 000 ] || ! cmp -s "$stage/$tier.packed.$wl.out" "$stage/$tier.gguf.$wl.out" ||
+       ! cmp -s "$stage/$tier.packed.$wl.out" "$stage/$tier.plain.$wl.out"; then
       echo "  $tier $wl: exit $a/$b/$c, the packed file's text is not the GGUF's or plain decoding's" |
         tee -a "$dir/mismatches.txt" >&2
       ok=
@@ -486,19 +497,26 @@ pack() {
     # must say it took its first recommended drafter (this GPU gives every drafter the context asked) and neither
     # dropped it nor took another, and its decode's report must be complete and give drafts, no round of prompt
     # lookup's (tiers_table.py --drafted).
-    if ! python3 "$HERE/tiers_table.py" --drafted "$dir/$tier.packed.$wl.err" "$word"; then
+    if ! python3 "$HERE/tiers_table.py" --drafted "$stage/$tier.packed.$wl.err" "$word"; then
       echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
         "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
       ok=
     fi
-    echo "$tier $wl: packed $(tok_s "$dir/$tier.packed.$wl.err") tok/s," \
-      "GGUF with $drafter $(tok_s "$dir/$tier.gguf.$wl.err") tok/s"
+    echo "$tier $wl: packed $(tok_s "$stage/$tier.packed.$wl.err") tok/s," \
+      "GGUF with $drafter $(tok_s "$stage/$tier.gguf.$wl.err") tok/s"
   done
+  pack_logs "$stage" "$dir" "$tier" || return 1
   [ -n "$ok" ] || { echo "pack: $tier: $packed stays unverified, not in $dir" >&2; return 1; }
   mv "$packed" "$dir/$flyx_name" ||
     { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
   rm -rf "$stage"
   echo "$tier: $dir/$flyx_name"
+}
+
+# pack_logs STAGE DIR TIER: a pack's logs of TIER (flyx pack's, its runs'), written in its STAGE, moved to DIR under
+# the same names; 1 where they could not be
+pack_logs() {
+  mv -f "$1/$3".*.out "$1/$3".*.err "$2/" || { echo "pack: $3: its logs not moved from $1 into $2" >&2; return 1; }
 }
 
 # drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
@@ -599,9 +617,10 @@ verify() {
     ram=$(ram_flags "$RANK_RAM") || st=$?
     ram_status "$st" verify "$RANK_RAM" ||
       { [ "$st" != 3 ] || echo "verify: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
+    run_start "$dir/$t.err" "verify $t"
     # shellcheck disable=SC2086  # ram_flags' and --pick-flags' words
     if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram $flags \
-         > "$dir/$t.out" 2> "$dir/$t.err"; then
+         > "$dir/$t.out" 2>> "$dir/$t.err"; then
       : > "$dir/$t.ok"
     fi
   done
@@ -701,7 +720,6 @@ case $PHASE in
   oneoff) oneoff ;;
   kl) kl ;;
   table)
-    rm -f "$OUT/cards.json"  # an earlier table's: a table that fails leaves none for pack, manifest or verify to read
     python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" || exit 1
     if [ -d "$OUT/fit" ]; then
       echo
