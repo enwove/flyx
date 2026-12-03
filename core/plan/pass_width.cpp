@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+#include "flyx/backend_abi.h"
+
 namespace flyx::plan {
 
 void reference_spans(int ctx, int chunk, RequestSpan out[3]) {
@@ -92,7 +94,7 @@ double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, con
     const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
     const double fetch_rate = link.qsa_fetch_bytes_per_ms > 0 ? link.qsa_fetch_bytes_per_ms : rate;
     const int tile_rows = std::max(1, shape.qsa_tile_rows);
-    const int sink = (shape.qsa_keep + 1) * shape.qsa_group;
+    const int sink = shape.qsa_sink();
     RequestSpan spans[3];
     reference_spans(ctx, w.rows, spans);
     double qsa_ms = 0;
@@ -101,7 +103,7 @@ double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, con
         if (at <= sink) continue;
         const int r = std::min(s.chunk, s.begin - at);
         const int host_pos = at - sink;
-        if (w.qsa_stage) {
+        if (w.qsa_stage && r > FLYX_MAX_ROWS) {
           qsa_ms += double(shape.qsa_states) * double(host_pos) * double(shape.qsa_kv_bytes) / rate;
         } else {
           const int tiles = (r + tile_rows - 1) / tile_rows;

@@ -836,6 +836,10 @@ class Engine {
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
+  int qsa_auto_rounded_sink_ = 0;
+  bool qsa_rounds(const flyx_seq_layout& l) const {
+    return qsa_auto_rounded_sink_ > 0 && l.max_ctx > qsa_auto_rounded_sink_ && l.device_positions < l.max_ctx;
+  }
   ResourceLedger host_ledger_;
   uint64_t host_pageable_budget_ = 0;
   std::mutex session_mu_;

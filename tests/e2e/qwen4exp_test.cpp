@@ -18,6 +18,7 @@
 #include "core/grammar/grammar.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
+#include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
@@ -1467,6 +1468,172 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
 // the backend's calls: 300 rounds the same tokens, the state after them byte for byte, a snapshot of each placement
 // loaded into the other going on as it would, and the prompt's checkpoint restored after them (the ring and the cache
 // read back from host memory) giving the same 300 tokens again.
+void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
+  const std::string moe = dir + "/qwen4_moe.gguf";
+  auto opt = base_opts("cuda", fused);
+  opt.max_ctx = 512;
+  opt.kv = FLYX_KV_16;
+  opt.kv_gpu = 256;
+  opt.backend_options += ",qsa_window=4";
+  Engine plain;
+  load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
+  const auto small = plain.plan_for_capacity(128);
+  check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
+        "shortening below the device split keeps the full plan's rounded QSA reads");
+  std::vector<int32_t> prompt(80);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
+  auto drafted_opt = opt;
+  drafted_opt.drafter = "mtp";
+  Engine drafted;
+  load_or_throw(drafted, moe, drafted_opt, "QSA: the same device split beside MTP");
+  for (const bool sampled : {false, true}) {
+    const auto req = make_text_req(prompt, 16, sampled);
+    Session s(&plain);
+    std::string err;
+    require(s.init(small, &err), err);
+    const auto want = fresh_generate(plain, req);
+    check(run_generate(plain, s, req) == want && fresh_generate(drafted, req) == want,
+          std::string("short-capacity and drafted QSA preserve the full session's ") + (sampled ? "sampled" : "greedy") +
+              " tokens");
+  }
+  {
+    auto rounded = opt, exact = opt;
+    rounded.backend_options += ",qsa_host=1,qsa_host_store=sym4";
+    exact.backend_options += ",qsa_host=1,qsa_host_store=exact";
+    Engine emulated, unrounded;
+    load_or_throw(emulated, moe, rounded, "QSA snapshot: emulated rounding");
+    load_or_throw(unrounded, moe, exact, "QSA snapshot: exact host store");
+    Session from(&emulated), to(&unrounded);
+    std::string err;
+    require(from.init(&err) && to.init(&err), err);
+    run_generate(emulated, from, make_text_req(prompt, 1, false));
+    const auto* api = emulated.api();
+    const int at = api->checkpoint(from.seq(), 0);
+    uint64_t bytes = 0;
+    require(at > 0 && api->snapshot_bytes(from.seq(), 0, 0, &bytes) == 0, api->last_error());
+    std::vector<uint8_t> blob(size_t(bytes), 0);
+    void* data = blob.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(api->snapshot_save(from.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
+    check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
+          "an exact hosted QSA sequence refuses a snapshot from an emulated rounded store");
+  }
+
+  // Give the existing model an index group larger than GDN's alignment. Group size changes no weight shapes.
+  const auto* api = plain.api();
+  auto desc = plain.model().desc();
+  std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
+  constexpr int group = 128, base_rows = 256, wide_rows = 1024, capacity = 2048;
+  for (auto& b : blocks) {
+    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer) continue;
+    b.attn.group_size = group;
+    b.attn.token_budget = 2 * group;
+  }
+  desc.blocks = blocks.data();
+  flyx_open_options oo{};
+  oo.max_ctx = capacity;
+  oo.options = "qsa_host=0,head_cert=0,graphs=0";
+  flyx_bmodel* bm = nullptr;
+  require(api->open(&desc, &oo, &bm) == 0, api->last_error());
+  const std::unique_ptr<flyx_bmodel, decltype(api->close)> model(bm, api->close);
+  auto lower = [&](int rows, bool temporary) {
+    flyx_plan* p = nullptr;
+    require(plan::lower_prefill(api, bm, plain.model(), rows, &p, temporary) == 0, api->last_error());
+    return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
+  };
+  const auto base = lower(base_rows, false), wide = lower(wide_rows, true);
+  const flyx_seq_layout layout{capacity, capacity, FLYX_KV_READ_ALL};
+  auto make_seq = [&] {
+    flyx_seq* s = nullptr;
+    require(api->seq_new_in(bm, &layout, &s) == 0, api->last_error());
+    return std::unique_ptr<flyx_seq, decltype(api->seq_free)>(s, api->seq_free);
+  };
+  const auto a = make_seq(), b = make_seq();
+  const int pos = 2 * api->prefill_align(bm);
+  require(pos > 2 && pos < group, "a GDN-aligned position inside the first QSA group");
+  flyx_seq_limits lim{};
+  require(api->seq_limits(a.get(), &lim) == 0, api->last_error());
+  check(lim.max_rows >= wide_rows && lim.max_snap_lag >= base_rows && lim.max_snap_lag < wide_rows - pos,
+        "resident QSA caps snapshot lag at the raw index ring while allowing wide passes");
+  prompt.resize(wide_rows);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
+  auto pass = [&](flyx_plan* p, flyx_seq* s, int at, int n) {
+    flyx_gen_params g{};
+    require(api->prefill(p, s, prompt.data() + at, n, &g) == 0, api->last_error());
+    flyx_round_result r{};
+    require(api->read(s, &r) == 0, api->last_error());
+    return r.tokens[0];
+  };
+  require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
+  const int rc = api->prefill(wide.get(), a.get(), prompt.data(), wide_rows, nullptr);
+  check(rc != 0 && std::string(api->last_error()).find("seq_limits") != std::string::npos,
+        "a wide pass refuses a snapshot whose partial index group would be overwritten");
+  if (rc != 0 && lim.max_snap_lag < wide_rows - pos) {
+    const int anchor = pass(base.get(), b.get(), 0, pos);
+    require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
+    pass(wide.get(), a.get(), 0, pos + lim.max_snap_lag);
+    require(api->checkpoint(a.get(), 0) == pos && api->restore(a.get(), 0, anchor) == pos, api->last_error());
+    check(pass(base.get(), a.get(), pos, base_rows) == pass(base.get(), b.get(), pos, base_rows),
+          "restoring an in-range partial index group reproduces the continuation of a pass ending at the snapshot");
+    const int vocab = desc.vocab;
+    std::vector<float> got(vocab), want(vocab);
+    require(api->logits(a.get(), 0, got.data()) == 0 && api->logits(b.get(), 0, want.data()) == 0,
+            api->last_error());
+    check(same_bits(got, want), "the restored QSA index yields the same continuation logits bit for bit");
+  }
+
+  // Add two ordinary global attention caches beside QSA. Only seq_size is needed, so reuse the existing projections.
+  Engine parent;
+  load_or_throw(parent, dir + "/qwen4exp_parent.gguf", base_opts("cuda", fused), "QSA: mixed cache fixture");
+  auto mixed = parent.model().desc();
+  std::vector<flyx_state> states(mixed.states, mixed.states + mixed.n_states);
+  std::vector<flyx_block> mixed_blocks(mixed.blocks, mixed.blocks + mixed.n_blocks);
+  const auto qsa = std::find_if(mixed_blocks.begin(), mixed_blocks.end(), [](const flyx_block& b) {
+    return b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer;
+  });
+  require(qsa != mixed_blocks.end(), "the mixed layout has a QSA layer");
+  flyx_block ordinary = *qsa;
+  flyx_state state = states[size_t(ordinary.attn.kv)];
+  ordinary.attn.has_indexer = 0;
+  ordinary.attn.group_size = ordinary.attn.token_budget = 0;
+  ordinary.attn.index_state = -1;
+  for (int i = 0; i < 2; ++i) {
+    ordinary.attn.kv = int(states.size());
+    states.push_back(state);
+    mixed_blocks.push_back(ordinary);
+  }
+  mixed.states = states.data();
+  mixed.n_states = int(states.size());
+  mixed.blocks = mixed_blocks.data();
+  mixed.n_blocks = int(mixed_blocks.size());
+  auto size = [&](const std::string& options) {
+    flyx_open_options open{};
+    open.max_ctx = 32768;
+    open.options = options.c_str();
+    flyx_bmodel* m = nullptr;
+    require(api->open(&mixed, &open, &m) == 0, api->last_error());
+    const std::unique_ptr<flyx_bmodel, decltype(api->close)> owned(m, api->close);
+    const flyx_seq_layout l{open.max_ctx, 0, FLYX_KV_STRATA, 2};
+    flyx_seq_size bill{};
+    require(api->seq_size(m, &l, &bill) == 0, api->last_error());
+    return bill;
+  };
+  const auto pinned = size("pageable_kv=off,qsa_host=0");
+  const auto pageable = size("pageable_kv=on,qsa_host=0");
+  require(pinned.host_mapped > pageable.host_mapped, "the mixed layout can spill its ordinary K/V");
+  // Find the smallest whole-MiB room in which both ordinary caches stay pinned.
+  const std::string automatic = "pageable_kv=auto,pinned_host_mb=";
+  int lo = 0, hi = int((pinned.host >> 20) + 64);
+  while (hi - lo > 1) {
+    const int mid = (lo + hi) / 2;
+    if (size(automatic + std::to_string(mid) + ",qsa_host=0").host_mapped == pinned.host_mapped) hi = mid;
+    else lo = mid;
+  }
+  const auto packed = size(automatic + std::to_string(hi) + ",qsa_host=1");
+  check(packed.host_mapped < pinned.host_mapped,
+        "the packed QSA arena makes pageable_kv=auto spill ordinary K/V at the same pinned budget");
+}
+
 void test_qsa_host(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   std::vector<int32_t> prompt;
@@ -2092,10 +2259,15 @@ void test_default_expert_prior(const std::string& dir) {
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
-  if (argc == 4 && std::string(argv[3]) != "unfused") return 2;
+  const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
+  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only) return 2;
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
+    if (qsa_only) {
+      test_qsa_layout_and_lag(dir, true);
+      return flyx::test::finish("qsa-layout");
+    }
     if (backend == "cpu_ref") test_default_expert_prior(dir);
     fixture(dir + "/qwen4exp_coder", false, backend, fused);
     fixture(dir + "/qwen4exp_parent", true, backend, fused);
@@ -2119,7 +2291,10 @@ int main(int argc, char** argv) {
     if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", {}, "", -1, true, ",moe_mmq=0");
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
-    if (backend == "cuda") test_qsa_host(dir, fused);
+    if (backend == "cuda") {
+      test_qsa_layout_and_lag(dir, fused);
+      test_qsa_host(dir, fused);
+    }
     test_qwen4_family(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);

@@ -42,6 +42,14 @@ struct JointShape {
   int qsa_group = 0;        // positions per QSA group
   uint64_t qsa_kv_bytes = 0;  // one QSA layer's K/V (+ FP8 scales) bytes per position
   int qsa_tile_rows = 0;      // a prompt pass's rows a host fetch serves (flyx_load_estimate; 0: one a row)
+  enum class QsaHost { automatic, off, on };
+  QsaHost qsa_host = QsaHost::automatic;
+  bool qsa_stage = false;    // the opened backend stages history during wide passes
+  int qsa_sink() const { return qsa_keep > 0 && qsa_group > 0 ? (qsa_keep + 1) * qsa_group : 0; }
+  bool hosts_qsa(int device_positions, int ctx) const {
+    return qsa_host != QsaHost::off && qsa_sink() > 0 && ctx > qsa_sink() &&
+           (qsa_host == QsaHost::on || device_positions < ctx);
+  }
   // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
   // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
   uint64_t qsa_bytes = 0;

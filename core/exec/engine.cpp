@@ -334,6 +334,19 @@ std::string sanitize_key_field(std::string s) {
   return s;
 }
 
+int first_qsa_sink(const flyx_model_desc& d) {
+  int sink = INT32_MAX;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_ATTN) continue;
+    const auto& a = d.blocks[i].attn;
+    if (!a.has_indexer || a.group_size <= 0 || a.token_budget < a.group_size || a.kv < 0 || a.kv >= d.n_states ||
+        d.states[a.kv].draft)
+      continue;
+    sink = std::min(sink, (a.token_budget / a.group_size + 1) * a.group_size);
+  }
+  return sink == INT32_MAX ? 0 : sink;
+}
+
 // 0 when fully resident; otherwise 1..8 (octile of offloaded fraction) so distinct offload regimes never share a
 // pass-compute cache entry whose DMA-compute overlap differs.
 int offload_bucket(int active, int total) {
@@ -398,7 +411,7 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
 // layers' (their K/V `kv_fp8` or binary16, and their index keys).  `kv_fp8` has no default: a call that left it out
 // priced FP8 K/V's QSA layers as binary16 (#140's cost_fit, before 00744d73).
 plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
-                             bool kv_fp8) {
+                             bool kv_fp8, std::string_view options) {
   plan::JointShape s;
   const flyx_model_desc& d = model.desc();
   double experts = 0;
@@ -455,6 +468,10 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   }
   s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
   s.qsa_tile_rows = est.qsa_tile_rows;
+  const auto host = interfaces::backend_opt_get(options, "qsa_host");
+  s.qsa_host = host == "1" ? plan::JointShape::QsaHost::on
+                           : host == "0" ? plan::JointShape::QsaHost::off : plan::JointShape::QsaHost::automatic;
+  s.qsa_stage = interfaces::backend_opt_get(options, "qsa_stage") == "1";
   if (est.qsa_host_bytes_per_position > 0) {
     if (s.qsa_states > 0) s.qsa_kv_bytes = est.qsa_host_bytes_per_position / uint64_t(s.qsa_states);
     if (s.qsa_layers > 0 && s.qsa_group > 0)
@@ -958,7 +975,8 @@ bool Engine::widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& r
                             .hosted = std::min(l.copy_host, s.copies),
                             .strata_from = std::min(s.strata_from, ctx),
                             .qsa_round = double(s.qsa_round_bytes),
-                            .qsa_prompt = double(s.qsa_prompt_bytes)};
+                            .qsa_prompt = double(s.qsa_prompt_bytes),
+                            .max_ctx = ctx};
     return plan::reference_cost(restore->shape, p, ctx, r, restore->streamed_bytes, restore->link,
                                 restore->compute.empty() ? nullptr : &restore->compute);
   };
@@ -1407,6 +1425,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
+  qsa_auto_rounded_sink_ = 0;
   layer_major_widened_ = false;
   workspace_at_.clear();
   whole_session_at_.clear();
@@ -1676,8 +1695,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   const std::string req_qsa_stage = interfaces::backend_opt_get(clean_backend_opts, "qsa_stage");
   const bool qsa_stage_auto = req_qsa_stage.empty() || req_qsa_stage == "auto";
-  const std::string req_qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
-  const std::string base_backend_opts = clean_backend_opts;
   const bool fit_experts = resident_experts < 0, fit_layers = resident_layers < 0;
   // The cold-expert path the backend picks for itself (expert_path auto, neither of the older expert_direct and
   // expert_hybrid given): beside a named drafter its pick must load (take_mapped_path, below).
@@ -1758,21 +1775,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
       return std::nullopt;
-    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8);
+    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
     // The host memory the split's offloaded weights may take beside the session's K/V at the context (every position
-    // of it, the most a session keeps there; packed QSA host store where reported).  When host K/V is mapped
-    // (`!tiers.pageable_host`), deduct it from pinned and clamp `pageable <= pinned` so a long context over a warm
-    // driver pool does not clamp pageable room to 0 and turn pre-open joint-fit off for mapped splits carrying small
-    // pageable offload bytes.
-    const uint64_t host_kv_per_pos =
-        whole.qsa_host_bytes_per_position > 0
-            ? (whole.target_kv_bytes_per_position - std::min(whole.target_kv_bytes_per_position, shape.qsa_bytes)) +
-                  whole.qsa_host_bytes_per_position
-            : whole.target_kv_bytes_per_position;
-    const uint64_t session_host = uint64_t(std::max(1, joint_ctx)) * host_kv_per_pos;
-    const plan::ResidencyFitter::HostRoom host = tiers.pageable_host ? joint_host_rooms().minus(session_host)
-                                                                     : joint_host_rooms().minus_mapped(session_host);
+    // of it, the most a session keeps there). Ordinary mapped K/V can reuse the driver pool. The QSA host arena
+    // takes ordinary pin-able memory, and the grouped index keys stay on the device.
+    const uint64_t positions = uint64_t(std::max(1, joint_ctx));
+    const uint64_t ordinary_kv = positions *
+        (whole.target_kv_bytes_per_position - std::min(whole.target_kv_bytes_per_position, shape.qsa_bytes));
+    const auto after_qsa = joint_host_rooms().minus(positions * whole.qsa_host_bytes_per_position);
+    const auto host = tiers.pageable_host ? after_qsa.minus(ordinary_kv) : after_qsa.minus_mapped(ordinary_kv);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
@@ -1855,6 +1867,44 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= 32000000000ull;
     if (opt_.kv == FLYX_KV_DEFAULT)
       opt_.kv = roomy() || !target.kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
+    const auto qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
+    const auto qsa_store = interfaces::backend_opt_get(clean_backend_opts, "qsa_host_store");
+    const int sink = first_qsa_sink(target.desc());
+    if (sink > 0 && joint_ctx > sink && device_.mem_total > 0 && api_->estimate_load && opt_.kv_ram != 0 &&
+        (qsa_host.empty() || qsa_host == "auto") && qsa_store != "exact" && qsa_store != "0") {
+      flyx_load_estimate est{};
+      auto oo = make_open_options();
+      oo.max_ctx = joint_ctx;
+      if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &est) == 0 &&
+          est.qsa_host_bytes_per_position > 0) {
+        bool rounds = true;
+        if (qsa_store.empty() || qsa_store == "auto") {
+          // The backend resolves auto to either an exact or a packed store. Ask it to size both.
+          const std::string base = interfaces::backend_opt_strip(clean_backend_opts, "qsa_host_store");
+          const std::string exact = base.empty() ? "qsa_host_store=exact" : base + ",qsa_host_store=exact";
+          oo.options = exact.c_str();
+          flyx_load_estimate exact_est{};
+          if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &exact_est) == 0)
+            rounds = est.qsa_host_bytes_per_position != exact_est.qsa_host_bytes_per_position;
+        }
+        if (rounds) qsa_auto_rounded_sink_ = sink;
+        if (rounds && model_->drafters() > 0) {
+          // Draft weights can move the K/V boundary. Resolve the target's arithmetic with its actual plain fit.
+          EngineOptions target_options = opt;
+          target_options.drafter = "none";
+          target_options.drafter_files.clear();
+          target_options.speculative = target_options.lookup = false;
+          Engine target_engine;
+          if (!target_engine.load(path, target_options, err, session_limit)) return false;
+          const bool rounded = target_engine.qsa_rounds(target_engine.kv_layout());
+          const char* const key = rounded ? "qsa_host" : "qsa_host_store";
+          clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
+          if (!clean_backend_opts.empty()) clean_backend_opts += ',';
+          clean_backend_opts += rounded ? "qsa_host=1" : "qsa_host_store=exact";
+          qsa_auto_rounded_sink_ = 0;
+        }
+      }
+    }
     if (target.file_drafts_trees() && tiers.method == FLYX_KV_AUTO) tiers.method = FLYX_KV_READ_ALL;
     // The target's joint split: plain decoding's rows, the target's weights (an explicit --gpu-experts keeps its own).
     if (joint_on && opt_.elastic_load && fit_experts && api_->estimate_load && device_.mem_total) {
@@ -1960,6 +2010,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
   }
+  const std::string base_backend_opts = clean_backend_opts;
 
   // The load's estimates, at the context the load fits its weights beside (joint_ctx; shortened under --ctx max where
   // even minimum GPU weights do not hold joint_ctx and whole weights do not fit on the GPU).
@@ -2562,20 +2613,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto price_widths = [&](const flyx_load_estimate& est, uint64_t free_vram, uint64_t total_vram, int least,
                           int wide, bool vary_rows) {
     const plan::JointShape shape =
-        joint_shape(*model_, est, tiers.method, tiers.method_arg, opt_.kv == FLYX_KV_FP8);
+        joint_shape(*model_, est, tiers.method, tiers.method_arg, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
     const uint64_t room = free_vram - std::min(free_vram, device_reserve(total_vram));
     const bool offloaded = fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                            est.offload_pinned_bytes && !est.cpu_experts && shape.moe_visits > 0;
-    const int qsa_sink = shape.qsa_keep > 0 && shape.qsa_group > 0 ? (shape.qsa_keep + 1) * shape.qsa_group : 0;
-    const bool qsa_eligible =
-        qsa_stage_auto && req_qsa_host != "0" && shape.qsa_states > 0 && qsa_sink > 0 && joint_ctx > qsa_sink &&
-        (req_qsa_host == "1" || offloaded ||
-         (est.target_kv_bytes_per_position > 0 &&
-          uint64_t(joint_ctx) * est.target_kv_bytes_per_position >
-              room - std::min(room, est.weights_bytes + runtime_at(est, least))));
-    if (!offloaded && !qsa_eligible) return;
+    auto hosts_qsa = [&](const flyx_load_estimate& e, int rows) {
+      int positions = fit_ctx;
+      if (opt_.kv_ram != 0) {
+        if (opt_.kv_gpu >= 0) positions = std::min(positions, opt_.kv_gpu);
+        if (e.target_kv_bytes_per_position) {
+          const uint64_t left = room - std::min(room, e.weights_bytes + runtime_at(e, rows));
+          positions = int(std::min(uint64_t(positions), left / e.target_kv_bytes_per_position));
+        }
+      }
+      return e.qsa_host_bytes_per_position > 0 && shape.hosts_qsa(positions, fit_ctx);
+    };
+    const bool qsa_hosted = hosts_qsa(est, least);
+    const bool try_staging = qsa_stage_auto && !shape.qsa_stage &&
+                             (qsa_hosted || (offloaded && hosts_qsa(est, wide)));
+    if (!offloaded && !try_staging) return;
 
-    const std::string staged_opts = qsa_eligible ? with_qsa_stage(clean_backend_opts) : std::string();
+    const std::string staged_opts = try_staging ? with_qsa_stage(clean_backend_opts) : std::string();
     auto at_opt = [&](int n, bool staged) -> std::optional<flyx_load_estimate> {
       auto opts = estimate_options();
       if (n >= 0) opts.gpu_experts_plus_one = flyx_encode_cap(n);
@@ -2613,7 +2671,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
         }
         per_expert = double(freed) / double(step);
-      } else if (!qsa_eligible) {
+      } else if (!try_staging && !qsa_hosted) {
         return;
       }
       const int max_rows = vary_rows ? wide : least;
@@ -2627,7 +2685,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           else break;
         return n;
       };
-      const auto est_stg = qsa_eligible ? at_opt(resident_experts, true) : std::nullopt;
+      const auto est_stg = try_staging ? at_opt(resident_experts, true) : std::nullopt;
       const uint64_t stg_more =
           est_stg && runtime_at(*est_stg, least) > runtime_at(est, least)
               ? runtime_at(*est_stg, least) - runtime_at(est, least)
@@ -2644,8 +2702,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (!fitted) break;
           n = *fitted;
         }
-        widths.push_back({n, rows, false, qsa_eligible});
-        if (qsa_eligible && est_stg) {
+        const auto at_width = n == resident_experts ? std::optional{est} : at_opt(n, false);
+        const bool hosted = at_width && hosts_qsa(*at_width, rows);
+        widths.push_back({n, rows, shape.qsa_stage, hosted});
+        if (hosted && est_stg) {
           if (n == resident_experts && fits(*est_stg, rows)) {
             widths.push_back({n, rows, true, true});
           } else if (const auto at_n = n < resident_experts ? at_opt(n, true) : std::nullopt;
@@ -2662,6 +2722,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     } else {
       const int rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : wide;
+      if (!hosts_qsa(est, rows)) return;
       const auto est_stg = at_opt(-1, true);
       if (!est_stg || !fits(*est_stg, rows)) return;
       const int all_exp = est.experts_per_layer;
@@ -2702,7 +2763,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (pick <= 0) return;
     const plan::PassWidth w = widths[size_t(pick)];
-    if (w.qsa_stage) {
+    if (w.qsa_stage && try_staging) {
       clean_backend_opts = staged_opts;
       upsert_adj("qsa_stage", "auto", "1", "QSA prefill host K/V staged on GPU (released for decode)");
     }
@@ -2757,7 +2818,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const int have = resident < 0 ? now.experts_per_layer : resident;
     const uint64_t ws_now = budget_.workspace.bytes();
     plan::JointShape shape =
-        joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
+        joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
+                    clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0 || !ws_now || prefill_chunk_ <= 0 || ctx <= 0) return keep;
     // The placement's routing profile at a decoded token's rows to a wide pass's (uniform routing where none).
     if (api_->expert_cold_routes) {
@@ -2936,6 +2998,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       c.point.rows = rows;
       c.point.qsa_round = double(s.qsa_round_bytes);
       c.point.qsa_prompt = double(s.qsa_prompt_bytes);
+      c.point.max_ctx = l.max_ctx;
       c.fits = true;
       return c;
     };
@@ -3843,7 +3906,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate now{};
       if (api_->estimate_load && query_estimate(attempt_free, attempt_total, &now) && !now.cpu_experts) {
         const plan::JointShape shape =
-            joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
+            joint_shape(*model_, now, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8,
+                        clean_backend_opts);
         double streamed_bytes = 0;
         if (resident_layers >= 0 && now.dense_layers > resident_layers) {
           auto every = make_open_options();
@@ -4342,7 +4406,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         flyx_seq_size placed{};
         const int have = resident_experts < 0 ? now.experts_per_layer : resident_experts;
         const plan::JointShape shape =
-            joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
+            joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
+                        clean_backend_opts);
         plan::JointRequest req;
         req.ctx = budget_.layout.max_ctx;
         req.rows = 1;
@@ -4499,7 +4564,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                            ? 0
                                            : std::min(budget_.layout.copy_host, sz.copies),
                                        std::min(sz.strata_from, ctx), prefill_chunk_, double(sz.qsa_round_bytes),
-                                       double(sz.qsa_prompt_bytes)};
+                                       double(sz.qsa_prompt_bytes), ctx};
         placed.fits = true;
         std::vector<plan::LoadFitPriced> priced;
         const int verdict = plan::choose_load_fit(c.shape, c.link, {c.incumbent, placed}, 0, c.ctx, c.guard,
@@ -4645,7 +4710,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate now{};
       if (query_estimate(free, total, &now) && !now.cpu_experts) {
         PassPrice p;
-        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
+        p.shape = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
+                              clean_backend_opts);
         p.experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         p.rows = passes_before_cut;
         p.prefill_row_bytes = now.prefill_row_bytes;
@@ -5004,7 +5070,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (pass_compute_loaded_from_disk && !room_dir.empty() && !pass_compute_key.empty() && !pass_compute.empty() &&
         have_now) {
       pass_compute_shape_ = joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg,
-                                       opt_.kv == FLYX_KV_FP8);
+                                       opt_.kv == FLYX_KV_FP8, opened_options.options);
       pass_compute_experts_ = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
       pass_compute_streamed_bytes_ = load_streamed_bytes;
       pass_compute_rate_ = link_bytes_per_ms_ > 0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
@@ -5089,9 +5155,11 @@ std::string Engine::round_name(size_t i) const {
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
   // ABI 56 permits draft windows and their rollback policy to depend on the sequence capacity.
   if (model_->drafters() > 0) return full_session_;
-  return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
-                                 ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room(),
-                                 host_pageable_room());
+  const auto shorter = plan::plan_for_capacity(api_, bm_, full_session_, capacity,
+                                               ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room(),
+                                               host_pageable_room());
+  if (qsa_rounds(full_session_.layout) != qsa_rounds(shorter.layout)) return full_session_;
+  return shorter;
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
@@ -5129,7 +5197,8 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
     return off("cold experts on the CPU path: the backend moves mapped experts' residency alone");
   o.gpu_experts_plus_one = flyx_encode_cap(-1);
   if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
-  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8);
+  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
+                           opened.options);
   if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
   dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
   dyn_.prefill_row_bytes = est.prefill_row_bytes;

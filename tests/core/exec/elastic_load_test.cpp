@@ -23,12 +23,13 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "core/plan/residency_fitter.h"
 #include "core/exec/generation.h"
+#include "core/interfaces/options.h"
 #include "core/modelfile/readers.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
 #include "core/os/path.h"
+#include "core/plan/residency_fitter.h"
 #include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
@@ -91,6 +92,7 @@ uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its chec
 // A QSA model's session (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes): a round's reads into the QSA layers'
 // device caches and a prompt row's (0: the backend's).
 uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
+uint64_t g_qsa_host_row = 0;
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -383,6 +385,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     }
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
+  if (g_qsa_host_row && interfaces::backend_opt_get(opts->options, "qsa_host") != "0") {
+    const bool exact = interfaces::backend_opt_get(opts->options, "qsa_host_store") == "exact";
+    out->qsa_host_bytes_per_position = g_qsa_host_row * (exact ? 2 : 1);
+  }
   out->window_kv_bytes_per_position = g_window_kv_row_bytes;
   out->draft_weights_bytes = draft_b;
   out->draft_compact_savings = savings;
@@ -977,6 +983,7 @@ void reset_hooks() {
   g_expert_page_bytes = 0;
   g_session_host_bytes = 0;
   g_seq_qsa_round_bytes = g_seq_qsa_prompt_bytes = 0;
+  g_qsa_host_row = 0;
   g_session_bytes = 0;
   g_est_runtime = false;
   g_est_ctx.clear();
@@ -1143,6 +1150,31 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     if (loaded)
       check(!least_tokens.empty() && tokens(e, 300) == least_tokens,
             "pass widths: the tokens of the split at the least passes (" + std::to_string(ctx) + ")");
+  }
+  // Both explicit modes price QSA when the user forces it on with nominally full device positions.
+  const std::string indexed_model = (std::filesystem::path(model).parent_path() / "qwen4_moe.gguf").string();
+  for (const int stage : {0, 1}) {
+    EngineOptions eo = setup(32768);
+    eo.backend_options = "qsa_host=1,qsa_stage=" + std::to_string(stage);
+    eo.verbose = true;
+    g_qsa_host_row = 4096;
+    static std::string pricing;
+    pricing.clear();
+    log::set_sink([](log::Level, std::string_view msg) {
+      if (msg.starts_with("flyx: prefill passes priced against resident experts")) pricing = msg;
+    });
+    delegated->qsa_fetch_rate = [](const flyx_model_desc*, const flyx_open_options*, double* rate) {
+      *rate = 250000.0;
+      return 0;
+    };
+    Engine e;
+    const bool loaded = e.load(indexed_model, eo, &err);
+    delegated->qsa_fetch_rate = nullptr;
+    log::set_sink(nullptr);
+    check(loaded && e.kv_layout().device_positions == eo.max_ctx &&
+              (stage ? pricing.find("rows +qsa_stage") != std::string::npos
+                     : pricing.find("unstaged QSA fetch 0.25 GB/s measured") != std::string::npos),
+          "full device positions price forced hosted QSA with qsa_stage=" + std::to_string(stage) + ": " + pricing);
   }
   // Prompt lookup on (its widest round FLYX_MAX_ROWS rows): the device's session of 128 MiB holds 64 MiB of expert
   // gather buffers, which the estimate gives a round row at a time (4 MiB) beside a session of 64 MiB.  The fit counts
@@ -1824,6 +1856,58 @@ EngineOptions request_plans_options(const std::string& backend_options) {
   eo.backend_options = backend_options;
   eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
   return eo;
+}
+
+void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
+  // The mock draft upload consumes the slack that kept all positions resident for the plain target.
+  reset_hooks();
+  g_strata = true;
+  g_target_bytes = 1ull << 30;
+  g_qsa_host_row = 144;
+  g_seq_per_ctx_bytes = g_kv_row_bytes = 512ull << 10;
+  g_ws_per_row = 1ull << 20;
+  g_total_vram = 16ull << 30;
+  g_free_vram = g_target_bytes + (2ull << 30) + (224ull << 20) +
+                plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+  auto opt = request_plans_options("");
+  opt.kv = FLYX_KV_16;
+  opt.prefill_chunk = 32;
+  opt.ctx_given = true;
+  opt.drafter = "none";
+  opt.plan_switch = "off";
+  std::string err;
+  {
+    Engine plain;
+    const bool ok = plain.load(model, opt, &err);
+    check(ok && plain.kv_layout().device_positions == opt.max_ctx, "QSA target alone fits all of its K/V: " + err);
+  }
+  {
+    Engine drafted;
+    opt.speculative = true;
+    opt.drafter = "mtp";
+    const bool ok = drafted.load(model, opt, &err);
+    check(ok && drafted.model().drafters() > 0 && drafted.kv_layout().device_positions < opt.max_ctx &&
+              interfaces::backend_opt_get(g_opaque_options, "qsa_host_store") == "exact",
+          "QSA: fitting the draft weights keeps plain decoding's exact arithmetic when positions move to the host: " +
+              err);
+  }
+
+  request_plans_setup();
+  g_expert_bytes = 1ull << 30;
+  g_free_vram += 3ull << 30;
+  g_qsa_host_row = 144;
+  delegated.set_expert_residency = hook_set_residency;
+  opt = request_plans_options("");
+  opt.kv = FLYX_KV_16;
+  opt.drafter = "none";
+  Engine e;
+  const bool loaded = e.load(model, opt, &err);
+  delegated.set_expert_residency = nullptr;
+  check(loaded && e.plan_dynamic() && e.kv_layout().device_positions < opt.max_ctx,
+        "QSA: start the request planner with a partially hosted layout: " + err);
+  if (loaded && e.plan_dynamic())
+    check(!e.plan_fits(e.full_session(), 0, e.prefill_chunk()),
+          "QSA: request placement cannot exchange hosted rounded K/V for fully resident exact K/V");
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
@@ -3462,13 +3546,14 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
       return m;
     });
     // Pre-open joint_fit_of with warm driver pool + 8 GiB mapped K/V + mapped experts carrying pageable offload bytes.
-    {
+    for (const bool qsa : {false, true}) {
       reset_hooks();
       g_expert_caps = g_mapped_experts = g_split_memory = g_strata = true;
       g_pinned_only_offload = false;  // each offloaded expert reports both offload_pinned and offload_pageable bytes
       g_model_experts = 4;
       g_target_bytes = 1ull << 30;
-      g_expert_bytes = 512ull << 20;
+      g_expert_bytes = qsa ? 1536ull << 20 : 512ull << 20;
+      g_qsa_host_row = qsa ? 320ull << 10 : 0;  // 5 GiB of ordinary host memory for QSA, leaving < 1 GiB
       g_seq_per_ctx_bytes = g_kv_row_bytes = 512ull << 10;  // 16K ctx = 8 GiB mapped K/V (> 6 GiB pageable)
       g_seq_fixed_bytes = 64ull << 20;
       g_total_vram = 16ull << 30;
@@ -3485,14 +3570,26 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
       eo.speculative = false;
       eo.drafter = "none";
       eo.plan_switch = "off";
+      static uint32_t first_open;
+      first_open = UINT32_MAX;
+      delegated->open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
+        if (!g_open_calls) first_open = o->gpu_experts_plus_one;
+        return hook_open(d, o, m);
+      };
       Engine e_jf;
       std::string err;
       const bool ok = e_jf.load(model, eo, &err);
+      delegated->open = hook_open;
       const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
-      check(ok && kept < 4 && g_open_calls == 1,
-            "Linux 7.0 warm pool: pre-open joint_fit_of uses minus_mapped so 8 GiB mapped K/V still lowers experts "
-            "with pageable offload bytes in 1 open (kept=" +
-                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+      if (qsa)
+        check(first_open == 0 || first_open == 5,
+              "Linux 7.0 warm pool: hosted QSA leaves too little ordinary RAM to lower the pre-open split (first cap " +
+                  std::to_string(first_open) + "): " + err);
+      else
+        check(ok && kept < 4 && g_open_calls == 1,
+              "Linux 7.0 warm pool: pre-open joint_fit_of uses minus_mapped so 8 GiB mapped K/V still lowers experts "
+              "with pageable offload bytes in 1 open (kept=" +
+                  std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
     // Post-open joint-fit loop: pre-open estimate omits 768 MiB real session VRAM (g_extra_fn), so open #1 keeps 4
     // experts; post-open joint-fit tries fewer experts with pg_left (~1.25 GiB > 0 as int) and must reopen at < 4.
@@ -5563,6 +5660,7 @@ int main(int argc, char** argv) {
   }
   if (widths_only) {
     pass_widths(model, &delegated);
+    qsa_placement((std::filesystem::path(model).parent_path() / "qwen4_moe.gguf").string(), delegated);
     return flyx::test::finish("elastic_load_test --widths");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
