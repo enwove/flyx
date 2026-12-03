@@ -87,8 +87,10 @@ std::vector<PrefillPass> cut_runs(const std::vector<PrefillPass>& passes, const 
       continue;
     }
     // The run: the passes of more rows up to one that ends at a cut or at a read, and before a second that crosses a
-    // cut (a pass keeps one state inside it).  Each of its cuts then lies at the end of a pass cut again, or alone
-    // inside one, and the read it ends at at the end of its last pass.
+    // cut (a pass keeps one state inside it); up to the one that crosses a cut where a pass of c.rows could run further
+    // past it than c.snap_lag (the session's rings keep its window no further back), so that the pass cut again over
+    // it ends no later than the caller's.  Each of its cuts then lies at the end of a pass cut again, or alone inside
+    // one no further back from its end than c.snap_lag, and the read it ends at at the end of its last pass.
     size_t j = i;
     int crossed = passes[i].crossed;
     auto ends_run = [&](int at) {
@@ -96,7 +98,7 @@ std::vector<PrefillPass> cut_runs(const std::vector<PrefillPass>& passes, const 
              std::binary_search(c.reads.begin(), c.reads.end(), at);
     };
     while (j + 1 < passes.size() && !ends_run(passes[j].end) && !round_rows(passes[j + 1]) &&
-           !(crossed >= 0 && passes[j + 1].crossed >= 0))
+           !(crossed >= 0 && (passes[j + 1].crossed >= 0 || c.rows > c.snap_lag)))
       if (passes[++j].crossed >= 0) crossed = passes[j].crossed;
     cut_run(passes[i].begin, passes[j].end, crossed, c, &out);
     i = j + 1;

@@ -34,7 +34,8 @@ struct PassCuts {
                               // (Generation; Session's round tails), -1: none
   int snap_lag = INT32_MAX;   // the most rows a pass runs past a cut it crosses (flyx_seq_limits::max_snap_lag: the
                               // session's window rings keep the state there no further back); a pass whose cut lies
-                              // further back ends at it
+                              // further back ends at it, and a run cut again by more rows than this ends with the pass
+                              // that crosses it (cut_runs)
   std::vector<int> reads;     // ascending: where passes run before `from` were told a later step reads (prefill_reads);
                               // a run of longer passes ends at one as at a cut (cut_runs), so the passes a loan's yield
                               // leaves (Generation::prefill) take no checkpoint before the read the last was told of
@@ -56,10 +57,11 @@ int min_prefill_rows(int align);
 // The caller's split (rows unused).
 std::vector<PrefillPass> caller_passes(const PassCuts& c);
 // `passes`, a split of consecutive positions (the caller's, or the passes prefill_passes gives from one of their ends
-// on), each run of its passes of more than FLYX_MAX_ROWS rows cut again by c.rows (c.align, c.cuts, c.reads; the rest
-// unused): its passes of FLYX_MAX_ROWS rows or fewer, its ends at cuts and at reads and its crossed cuts kept.  Every
-// row keeps the bits `passes` give it, so the passes a prefill loan left when it ended between two of them run in the
-// session's own rows (Generation::prefill).
+// on), each run of its passes of more than FLYX_MAX_ROWS rows cut again by c.rows (c.align, c.cuts, c.reads,
+// c.snap_lag; the rest unused): its passes of FLYX_MAX_ROWS rows or fewer, its ends at cuts and at reads and its
+// crossed cuts kept, each no further back from its pass's end than c.snap_lag.  Every row keeps the bits `passes` give
+// it, so the passes a prefill loan left when it ended between two of them run in the session's own rows
+// (Generation::prefill).
 std::vector<PrefillPass> cut_runs(const std::vector<PrefillPass>& passes, const PassCuts& c);
 // The passes the engine runs: caller_passes, cut_runs.
 std::vector<PrefillPass> prefill_passes(const PassCuts& c);

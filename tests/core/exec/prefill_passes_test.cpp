@@ -1,9 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The prefill passes a prompt runs (core/exec/prefill_passes.h): cut by the backend's rows a pass within the caller's
 // --prefill-chunk, every row gets the bits the caller's split gives it (numerics.md: K, modelled below) and every cut
-// its checkpoint; on prompts of 1..16 rows past a multiple of the backend's rows and of the caller's (3968 and 4096),
-// from the start, from checkpoints and from a decoded position, past long_from (warm passes longer than a round's
-// rows), and in passes the load widened (base's joined).  Then the engine's passes through a stub backend (the
+// its checkpoint, a crossed one no further back from its pass's end than the session's rings keep (snap_lag, below
+// the backend's rows too); on prompts of 1..16 rows past a multiple of the backend's rows and of the caller's (3968
+// and 4096), from the start, from checkpoints and from a decoded position, past long_from (warm passes longer than a
+// round's rows), and in passes the load widened (base's joined).  Then the engine's passes through a stub backend (the
 // reference backend with an alignment of 32 and rows of its own): the passes the planner gives and the reads they are
 // told of (prefill_reads), the tokens of passes of --prefill-chunk.  With the CUDA backend and an EAGLE-4 drafter of a
 // sliding window: its drafts those of every position's context where it leaves out what no draft reads.  And on the
@@ -76,7 +77,8 @@ std::string describe(const std::vector<PrefillPass>& passes) {
 // The passes of one prompt: they cover it in order, none longer than the caller's rows, each after the first at a
 // multiple of the alignment; the caller's passes of a round's rows exactly, no others of so few rows, the rest at most
 // the backend's rows; every row the caller's split's bits; every cut a pass's end or a cut a pass crosses as the
-// engine lets it (prefill_snapshot's, alone in the pass, or the last multiple of the alignment it crosses).
+// engine lets it (prefill_snapshot's, alone in the pass, or the last multiple of the alignment it crosses), no further
+// back from the pass's end than snap_lag.
 int g_cases = 0, g_bad = 0;
 void check_case(const PassCuts& c) {
   ++g_cases;
@@ -113,6 +115,7 @@ void check_case(const PassCuts& c) {
     if (!(c.align > 1 && p.crossed > p.begin && p.crossed < p.end &&
           (p.crossed == p.end / c.align * c.align || (c.snapshot && alone))))
       return fail("a cut crossed where the backend keeps no state");
+    if (p.end - p.crossed > c.snap_lag) return fail("a cut crossed further back from its pass's end than snap_lag");
   }
 }
 
@@ -185,6 +188,12 @@ void test_planner() {
                 pc.snapshot = snapshot;
                 pc.cuts = cuts;
                 check_case(pc);
+                if (snapshot)  // rings that keep a crossed cut's window fewer rows back than the backend's rows
+                  for (int lag : {1408, 512}) {
+                    PassCuts near = pc;
+                    near.snap_lag = lag;
+                    check_case(near);
+                  }
                 if (k == 1 && snapshot && cuts.empty()) {  // rows at their least, and none of the backend's own
                   pc.rows = min_prefill_rows(align);
                   check_case(pc);
@@ -195,7 +204,7 @@ void test_planner() {
           }
         }
   check(g_bad == 0, std::to_string(g_cases) + " prompts' passes: every row the caller's split's bits, every cut " +
-                       "kept (" + std::to_string(g_bad) + " not)");
+                       "kept, none further back than snap_lag (" + std::to_string(g_bad) + " not)");
 
   // From a state past the fresh prefill's last cut, where its last pass has more than a round's rows (long_from, at
   // alignment 1: Session's round tails), the caller's passes are of more than FLYX_MAX_ROWS rows, the first as long as
@@ -296,7 +305,8 @@ std::vector<int> mark_reads(const std::vector<PrefillPass>& passes, const std::v
 // passes give it from the start, every cut kept, none of the passes after the yield longer than the session's rows,
 // and, with cache breakpoints a third of the way in and 7 rows past twice the loan's width, no checkpoint after the
 // yield before the read its last pass was told of; and a crossed cut further back from its pass's end than the
-// session's rings keep (snap_lag) ends the pass there.
+// session's rings keep (snap_lag) ends the pass there, and no pass, the loan's or one after a yield, runs further past
+// a cut it crosses than that (a loan's 3968 rows a pass where the rings keep 1024).
 void test_loans() {
   PassCuts lag;
   lag.n = 4096;
@@ -311,7 +321,7 @@ void test_loans() {
   check(far.size() == 1 && far[0].crossed == 64 && near.size() == 2 && near[0].end == 64 && near[1].crossed < 0,
         "a cut 4032 rows before its pass's end crossed, and with snap_lag 512 the pass ends at it:" + describe(far) +
             " and" + describe(near));
-  int cases = 0, bad = 0, yields = 0;
+  int cases = 0, bad = 0, yields = 0, lag_bad = 0;
   for (int align : {32, 1})
     for (const int own : {1024, 4096})  // the session's passes: the load's own, or the load's widened from 1024
       for (const int wide : {8192, 16384})
@@ -338,6 +348,14 @@ void test_loans() {
                   if (recut && own_rows < min_prefill_rows(align)) continue;  // no such loan (begin_prefill_loan)
                   ++cases;
                   const std::vector<PrefillPass> want = caller_passes(mine), loaned = prefill_passes(loan);
+                  auto lag_kept = [&](const std::vector<PrefillPass>& ps) {
+                    for (const PrefillPass& p : ps)
+                      if (p.crossed >= 0 && p.end - p.crossed > mine.snap_lag) return false;
+                    return true;
+                  };
+                  if (!lag_kept(loaned) && lag_bad++ < 5)
+                    check(false, "a loan's pass runs further past the cut it crosses than snap_lag: " + describe(loan) +
+                                     "; loaned" + describe(loaned));
                   const std::vector<uint64_t> want_bits = row_bits(want, mine);
                   const std::vector<int> marks = {from + (n - from) / 3 + 5, from / align * align + 2 * wide + 7};
                   const std::vector<int> told = mark_reads(loaned, marks, from, n);
@@ -357,6 +375,9 @@ void test_loans() {
                     std::vector<PrefillPass> ran(loaned.begin(), loaned.begin() + std::ptrdiff_t(y));
                     const std::vector<PrefillPass> left(loaned.begin() + std::ptrdiff_t(y), loaned.end());
                     const std::vector<PrefillPass> rest = recut ? cut_runs(left, after) : prefill_passes(after);
+                    if (!lag_kept(rest) && lag_bad++ < 5)
+                      check(false, "a pass after a yield runs further past the cut it crosses than snap_lag: " +
+                                       describe(after) + "; rest" + describe(rest));
                     const std::vector<int> now = mark_reads(rest, marks, from, n);
                     const bool early = *std::lower_bound(now.begin(), now.end(), after.from) < read;
                     bool fits = !rest.empty() && rest.front().begin == after.from && rest.back().end == n;
@@ -381,6 +402,8 @@ void test_loans() {
                                        describe(loaned) + "; ran" + describe(ran));
                   }
                 }
+  check(lag_bad == 0, std::to_string(cases) + " loans: no pass, theirs or one after a yield, further past a cut it " +
+                          "crosses than snap_lag (" + std::to_string(lag_bad) + " not)");
   check(bad == 0, std::to_string(cases) + " loans, " + std::to_string(yields) + " yields between their passes: every " +
                       "row the session's own passes' bits, every cut kept, the passes left within its rows, no " +
                       "checkpoint before the read the loan's last pass was told of");
