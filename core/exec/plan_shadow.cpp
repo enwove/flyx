@@ -90,6 +90,7 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   j["layout"]["qsa_round_bytes"] = f.layout.qsa_round_bytes;
   j["layout"]["qsa_prompt_bytes"] = f.layout.qsa_prompt_bytes;
   j["layout"]["qsa_sink"] = f.layout.qsa_sink;
+  j["layout"]["qsa_fetch_from"] = f.layout.qsa_fetch_from;
   if (f.layout.exact_host_row_bytes) j["layout"]["exact_host_row_bytes"] = *f.layout.exact_host_row_bytes;
   if (f.layout.hosted_copy_row_bytes) j["layout"]["hosted_copy_row_bytes"] = *f.layout.hosted_copy_row_bytes;
   if (c.lent_scratch) j["hypothetical"] = true;
@@ -118,18 +119,32 @@ const char* access_path(int path) {
 }
 }  // namespace
 
-plan::Layout PlanShadow::priced_layout(const flyx_seq_layout& l, const flyx_seq_size& size, int64_t room_delta) const {
+plan::Layout PlanShadow::priced_layout(const flyx_backend_api* api, flyx_bmodel* bm, const plan::SessionPlan& session,
+                                      int64_t room_delta) const {
+  const auto& [l, size] = session;
   plan::Layout out;
   out.fits = true;
   out.ctx = l.max_ctx;
   out.device_positions = std::min(size.device_positions, l.max_ctx);
   out.copies = size.copies;
   out.hosted = l.method == FLYX_KV_READ_ALL || l.device_positions == INT32_MAX ? 0 : std::min(l.copy_host, size.copies);
+  // A finite cap can cover the entire physical allocation, including the backend's draft and rollback rows.
+  // seq_size clamps the reported device part to max_ctx, so test whether hosting copies changes the allocation.
+  if (cuda_storage_ && out.hosted > 0 && out.device_positions >= out.ctx) {
+    flyx_seq_layout resident = l;
+    resident.copy_host = 0;
+    flyx_seq_size without_hosted{};
+    if (size.host == 0 || (api->seq_size(bm, &resident, &without_hosted) == 0 &&
+                           size.device == without_hosted.device && size.host == without_hosted.host &&
+                           size.host_mapped == without_hosted.host_mapped))
+      out.hosted = 0;
+  }
   out.strata_from = size.strata_from;
   out.room_delta = room_delta;
   out.qsa_round_bytes = size.qsa_round_bytes;
   out.qsa_prompt_bytes = size.qsa_prompt_bytes;
   out.qsa_sink = out.qsa_round_bytes || out.qsa_prompt_bytes ? qsa_sink_ : 0;
+  out.qsa_fetch_from = out.qsa_round_bytes || out.qsa_prompt_bytes ? qsa_fetch_from_ : 0;
   out.exact_host_row_bytes = exact_host_row_bytes_;
   const int copies = int(tiered_caches_.size());
   if (out.hosted > 0 && copies == size.copies) {
@@ -163,17 +178,32 @@ bool PlanShadow::init(const LoadState& s) {
   in_.shape = shape_of_model(*s.model, resident, loaded, s.budget->layout, s.kv_fp8);
   const auto& desc = s.model->desc();
   std::vector<bool> indexed(size_t(desc.n_states), false);
-  int sink = INT32_MAX;
+  int sink = INT32_MAX, fetch_from = INT32_MAX;
   for (int i = 0; i < desc.n_blocks; ++i) {
     const flyx_block& block = desc.blocks[i];
     if (block.kind != FLYX_BLOCK_ATTN) continue;
     const flyx_attn_block& a = block.attn;
     if (!a.has_indexer || a.kv < 0 || a.kv >= desc.n_states) continue;
+    if (indexed[size_t(a.kv)]) continue;
     indexed[size_t(a.kv)] = true;
-    if (a.group_size > 0 && a.token_budget >= a.group_size)
-      sink = std::min(sink, kv_storage::qsa_sink(a.group_size, a.token_budget / a.group_size));
+    if (a.group_size <= 0 || a.token_budget < a.group_size) continue;
+    const int keep = a.token_budget / a.group_size;
+    const int prefix = kv_storage::qsa_sink(a.group_size, keep);
+    sink = std::min(sink, prefix);
+    if (!s.cuda_storage) continue;
+    const bool auto_store = s.qsa_host_store.empty() || s.qsa_host_store == "auto";
+    const flyx_state& st = desc.states[a.kv];
+    const bool rounded = auto_store ? kv_storage::qsa_auto_rounds(st.head_dim, s.kv_fp8 && st.layers == 1)
+                                    : s.qsa_host_store != "exact" && s.qsa_host_store != "0";
+    // The first host group's start must be strictly below CUDA's cutoff. For the exact store the ring holds
+    // at least one group before a pass, unless qsa_window caps it lower; the actual ring may hold more.
+    const int window = rounded ? kv_storage::qsa_exact_window(a.group_size, keep, true)
+                               : s.qsa_window > 0 ? std::min(a.group_size, s.qsa_window) : a.group_size;
+    fetch_from = std::min(fetch_from, prefix + window + 1);
   }
   qsa_sink_ = sink < INT32_MAX ? sink : 0;
+  qsa_fetch_from_ = fetch_from < INT32_MAX ? fetch_from : qsa_sink_;
+  cuda_storage_ = s.cuda_storage;
   compact_hosted_copies_ = s.compact_hosted_copies;
   tiered_caches_.clear();
   exact_host_row_bytes_.reset();
@@ -312,12 +342,12 @@ bool PlanShadow::init(const LoadState& s) {
         reload_switches[size_t(path)] = plan::auto_kv_switch(target, *s.auto_switch_room);
     }
   }
-  using Placement = std::pair<flyx_seq_layout, plan::Layout>;
+  using Placement = std::pair<plan::SessionPlan, plan::Layout>;
   std::vector<std::pair<Key, Placement>> cache;
   auto layout_of = [&](const Key& k) -> Placement {
     for (const auto& [key, l] : cache)
       if (key == k) return l;
-    auto [sl, l] = Placement{};
+    auto [session, l] = Placement{};
     flyx_load_estimate e{};
     const std::string opt = std::string("expert_path=") + plan::cold_path_name(k.path);
     if (s.estimate(opt, k.freed, &e)) {
@@ -330,37 +360,67 @@ bool PlanShadow::init(const LoadState& s) {
         ws = -int64_t(double(workspace) * (1.0 - double(k.rows) / s.prefill_chunk));
       l.room_delta = held_loaded - held - ws;
       const int64_t room = std::max<int64_t>(0, int64_t(b.sessions_room) + l.room_delta);
-      flyx_seq_size sz{};
       const int reload = reload_switches[size_t(k.path)];
-      const int from = reload == FLYX_STRATA_ADVISE ? b.layout.strata_from : reload == 0 ? FLYX_STRATA_AT_ZERO
-                                                                                      : reload;
       plan::Budget probe;
       probe.layout = b.layout;
       probe.host_pageable_budget = b.host_pageable_budget;
       const bool override_pin = s.loaded_switch_pinned && reload >= 0;
-      if (override_pin) probe.layout.method = reload >= b.layout.max_ctx ? FLYX_KV_READ_ALL : FLYX_KV_STRATA;
-      if (plan::place_in_room(s.api, s.bm, s.tiers, probe, uint64_t(room), b.host_budget, &sl, &sz,
-                              b.layout.max_ctx, from, b.host_pageable_budget)) {
-        // A fitted switch pinned at open outranks AUTO layouts on this model. Size the reload with the requested
-        // copy presence and keep its estimated switch in the forecast.
-        if (override_pin) sz.strata_from = std::min(reload, sl.max_ctx);
-        l = priced_layout(sl, sz, l.room_delta);
+      const int ctx = b.layout.max_ctx;
+      auto place = [&](int from, plan::SessionPlan* p) {
+        if (override_pin) probe.layout.method = from >= ctx ? FLYX_KV_READ_ALL : FLYX_KV_STRATA;
+        return plan::place_in_room(s.api, s.bm, s.tiers, probe, uint64_t(room), b.host_budget, &p->layout, &p->size,
+                                   ctx, from == 0 && reload >= 0 ? FLYX_STRATA_AT_ZERO : from, b.host_pageable_budget);
+      };
+      if (place(reload >= 0 ? reload : b.layout.strata_from, &session)) {
+        int frozen = reload;
+        const bool resident_exact = session.size.device_positions >= ctx &&
+                                    (override_pin ? reload : session.size.strata_from) >= ctx;
+        if (reload >= 0 && s.tiers.gpu < 0 && s.tiers.ram != 0 && b.host_budget > 0 && !resident_exact) {
+          // As at load, first place the copy, then freeze the switch only if it still holds in its own placement.
+          // CUDA's measured advice belongs to the loaded path. Use its shared default bounds for a dry reload.
+          auto advice = [&](const plan::SessionPlan& p) {
+            if (s.cuda_storage)
+              return std::min(reload, kv_storage::strata_host_switch(ctx, p.layout.device_positions));
+            flyx_seq_layout ask = p.layout;
+            ask.strata_from = FLYX_STRATA_ADVISE;
+            flyx_seq_size sz{};
+            return s.api->seq_size(s.bm, &ask, &sz) == 0 ? std::min({reload, ctx, sz.strata_from}) : -1;
+          };
+          plan::SessionPlan copy{};
+          if (place(0, &copy) && copy.size.copies > 0) {
+            for (int tries = 0; tries < 2; ++tries) {
+              const int at = advice(copy);
+              plan::SessionPlan placed{};
+              if (at < 0 || !place(at, &placed)) break;
+              if (advice(placed) == at) {
+                session = placed;
+                frozen = at;
+                break;
+              }
+              copy = placed;
+            }
+          }
+        }
+        l = priced_layout(s.api, s.bm, session, l.room_delta);
+        // A fitted backend pin outranks AUTO queries on the loaded model. Fixed-method probes still account for
+        // copy presence; the alternate's logical switch comes from the placement above.
+        if (override_pin) l.strata_from = std::min(frozen, ctx);
       }
     }
-    cache.push_back({k, {sl, l}});
-    return {sl, l};
+    cache.push_back({k, {session, l}});
+    return {session, l};
   };
   layouts_.clear();
   placements_.clear();
   flyx_seq_size loaded_size{};
   if (s.api->seq_size(s.bm, &b.layout, &loaded_size) != 0) return false;
-  layouts_.push_back(priced_layout(b.layout, loaded_size));
-  placements_.push_back(b.layout);
+  placements_.push_back({b.layout, loaded_size});
+  layouts_.push_back(priced_layout(s.api, s.bm, placements_.front()));
   for (size_t i = 1; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
-    const auto [sl, l] = layout_of({placement_path(c.prefill_path), c.drafter_freed,
-                                   c.lent_scratch ? s.prefill_chunk : c.pass_rows});
-    placements_.push_back(sl);
+    const auto [session, l] = layout_of({placement_path(c.prefill_path), c.drafter_freed,
+                                        c.lent_scratch ? s.prefill_chunk : c.pass_rows});
+    placements_.push_back(session);
     layouts_.push_back(l);
     layouts_.back().refused =
         s.cpu_split_refused && c.drafter && (c.decode_path == plan::kCpuPath || c.prefill_path == plan::kCpuPath);
@@ -417,9 +477,9 @@ std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* ap
                                                       const plan::SessionPlan* session) const {
   std::vector<plan::Layout> ls = layouts_;
   if (!session) return ls;
-  const plan::Layout actual = priced_layout(session->layout, session->size);
+  const plan::Layout actual = priced_layout(api, bm, *session);
   const int loaded = in_.loaded_path == plan::kHybrid ? plan::kMapped : in_.loaded_path;
-  std::map<std::array<int, 6>, flyx_seq_size> sizes;
+  std::map<std::array<int, 6>, plan::Layout> projections;
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
     if (int(i) == incumbent_ || (c.prefill_path == loaded && !c.drafter_freed &&
@@ -428,24 +488,24 @@ std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* ap
       ls[i] = actual;
       ls[i].refused = refused;
     } else if (ls[i].fits && actual.ctx < ls[i].ctx) {
-      flyx_seq_layout short_layout = placements_[i];
-      short_layout.max_ctx = actual.ctx;
+      plan::SessionPlan full = placements_[i];
+      auto& l = full.layout;
       // An alternate reload sized as STRATA to bypass the incumbent's pinned AUTO switch can end below its switch.
-      if (short_layout.method == FLYX_KV_STRATA && ls[i].strata_from >= actual.ctx)
-        short_layout.method = FLYX_KV_READ_ALL;
-      const std::array<int, 6> key{short_layout.max_ctx, short_layout.device_positions, short_layout.method,
-                                   short_layout.method_arg, short_layout.copy_host, short_layout.strata_from};
-      auto [pos, fresh] = sizes.try_emplace(key);
-      if (fresh && api->seq_size(bm, &short_layout, &pos->second) != 0) pos->second.device_positions = -1;
-      if (pos->second.device_positions < 0) {
-        ls[i].fits = false;
-      } else {
-        const bool refused = ls[i].refused;
-        const int sw = ls[i].strata_from;
-        ls[i] = priced_layout(short_layout, pos->second, ls[i].room_delta);
-        ls[i].refused = refused;
+      if (l.method == FLYX_KV_STRATA && ls[i].strata_from >= actual.ctx) l.method = FLYX_KV_READ_ALL;
+      const std::array<int, 6> key{l.max_ctx, l.device_positions, l.method, l.method_arg, l.copy_host, l.strata_from};
+      auto [pos, fresh] = projections.try_emplace(key);
+      if (fresh) {
+        // The full alternative already fits its budgets. Its complete allocation caps a compatible projection.
+        const auto short_plan = plan::plan_for_capacity(api, bm, full, actual.ctx, full.size.device, full.size.host);
+        if (short_plan.layout.max_ctx == actual.ctx) pos->second = priced_layout(api, bm, short_plan);
+      }
+      if (pos->second.fits) {
+        auto short_layout = pos->second;
+        short_layout.refused = ls[i].refused;
+        short_layout.room_delta = ls[i].room_delta;
         // Keep the simulated reload's switch when seq_size was asked for a fixed method.
-        if (short_layout.method != FLYX_KV_AUTO) ls[i].strata_from = std::min(actual.ctx, sw);
+        if (l.method != FLYX_KV_AUTO) short_layout.strata_from = std::min(actual.ctx, ls[i].strata_from);
+        ls[i] = short_layout;
       }
     }
   }

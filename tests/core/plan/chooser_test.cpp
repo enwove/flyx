@@ -114,6 +114,7 @@ void shadow_kv_pricing() {
   }
   budget.layout = {ctx, ctx, FLYX_KV_READ_ALL};
   load.tiers.gpu = ctx;
+  load.cuda_storage = true;
   model.attention.attn.has_indexer = 1;
   model.desc_.n_blocks = 1;
   load.estimate = [](const std::string&, bool, flyx_load_estimate* e) {
@@ -131,6 +132,22 @@ void shadow_kv_pricing() {
   };
   check(near(measure(6144).exact_ms, 40), "forced hosted QSA charges the reported selected groups");
   check(near(measure(128).exact_ms, 0), "a decode round within the QSA sink reads no selected groups from host");
+  check(near(measure(1089).exact_ms, 0) && near(measure(1090).exact_ms, 40),
+        "QSA decode charges no selected-group read through query 1088 and can charge query 1089");
+  {
+    PlanShadow shadow;
+    check(shadow.init(load), "the QSA exact-window prompt forecast mock fits");
+    const auto b = shadow.begin(&api, load.bm, 1087, 3, 1);
+    shadow.end(&api, load.bm, b, 1087, 3, 1, 100, 1, 1, 1, 200);
+    const auto next = shadow.begin(&api, load.bm, 1086, 3, 1);
+    check(!next.at_start.empty() && near(next.at_start.front().prefill_ms, 94),
+          "a prompt ending at query 1088 omits the one rounded-host read in the observed prompt");
+  }
+  load.qsa_host_store = "exact";
+  load.qsa_window = 20;
+  check(near(measure(597).exact_ms, 0) && near(measure(598).exact_ms, 40),
+        "the exact-store ring cap governs its first eligible one-row host fetch");
+  load.qsa_host_store.clear();
   plan::SessionPlan short_session{{2048, 2048, FLYX_KV_READ_ALL}, {}};
   short_session.size.device_positions = short_session.size.strata_from = 2048;
   const auto short_round = measure(1536, &short_session);
@@ -229,6 +246,102 @@ void shadow_storage_and_reload() {
       cpu_decode |= f.layout.strata_from == 4096 && near(f.scan_ms, 0) && f.exact_ms > 0;
   }
   check(cpu_reload && cpu_decode, "a CPU reload prices its own AUTO switch, while the phase-only switch keeps the layout");
+}
+
+void shadow_alternative_placement() {
+  constexpr int ctx = 16384, short_ctx = 3072, physical_tail = 128;
+  constexpr uint64_t row = 4096;
+  enum class ShortCase { Resident, DeviceOver, HostOver, PageableOver, Incompatible };
+  struct Mock : ShadowModel {
+    ShortCase short_case = ShortCase::Resident;
+    bool switch_pinned = false;
+  } model;
+  flyx_backend_api api{};
+  api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* f) {
+    f->choice = 1;
+    f->path = plan::kMapped;
+    f->link = f->cpu_dot[0] = 1e6;
+    return 0;
+  };
+  api.seq_size = [](flyx_bmodel* bm, const flyx_seq_layout* l, flyx_seq_size* size) {
+    const auto& mock = *reinterpret_cast<Mock*>(bm);
+    const int cap = l->max_ctx + physical_tail;
+    const int device = std::min(l->device_positions, cap);
+    size->device_positions = std::min(device, l->max_ctx);
+    size->strata_from = l->method == FLYX_KV_STRATA ? 0
+                        : l->strata_from == FLYX_STRATA_AT_ZERO ? 0
+                        : l->strata_from == FLYX_STRATA_ADVISE ? 4096
+                        : std::max(0, l->strata_from);
+    if (l->method == FLYX_KV_READ_ALL) size->strata_from = l->max_ctx;
+    if (l->method == FLYX_KV_AUTO && mock.switch_pinned) size->strata_from = std::min(l->max_ctx, 8192);
+    size->copies = size->strata_from < l->max_ctx ? 2 : 0;
+    size->device = device * row;
+    size->host_mapped = (cap - device) * row;
+    size->host = 4096 + size->host_mapped + (device < cap && l->copy_host > 0 && size->copies ? cap * row : 0);
+    if (l->max_ctx == short_ctx) {
+      if (mock.short_case == ShortCase::DeviceOver) size->device += 1ull << 30;
+      if (mock.short_case == ShortCase::HostOver) size->host += 1ull << 30;
+      if (mock.short_case == ShortCase::PageableOver) size->host = 1ull << 28;
+      if (mock.short_case == ShortCase::Incompatible) size->copies = 1;
+    }
+    return 0;
+  };
+  plan::Budget budget;
+  budget.layout = {ctx, 8192, FLYX_KV_STRATA, 3, 1, FLYX_STRATA_AT_ZERO};
+  budget.sessions_room = 8192 * row;
+  budget.host_budget = 1ull << 28;
+  budget.host_pageable_budget = 1ull << 27;
+  PlanShadow::LoadState load;
+  load.api = &api;
+  load.bm = reinterpret_cast<flyx_bmodel*>(&model);
+  load.budget = &budget;
+  load.model = &model;
+  load.max_ctx = ctx;
+  load.cuda_storage = true;
+  load.tiers.gpu = 8192;
+  load.tiers.copy_gpu = 1;
+  load.estimate = [](const std::string&, bool, flyx_load_estimate* e) {
+    e->target_kv_bytes_per_position = row;
+    return true;
+  };
+  const plan::SessionPlan short_session{{short_ctx, INT32_MAX, FLYX_KV_STRATA, 3}, {}};
+  auto alternative = [&](const plan::SessionPlan* session) {
+    PlanShadow shadow;
+    if (!shadow.init(load)) return plan::Layout{};
+    const auto b = shadow.begin(&api, load.bm, 3000, 50, 2, session);
+    for (size_t i = 0; i < b.layouts.size(); ++i) {
+      const auto& c = shadow.candidates()[i];
+      if (c.prefill_path == plan::kCpuPath && c.decode_path == plan::kCpuPath && c.pass_rows == load.prefill_chunk)
+        return b.layouts[i];
+    }
+    return plan::Layout{};
+  };
+  auto projected = alternative(&short_session);
+  check(projected.fits && projected.ctx == short_ctx && projected.copies == 2 && projected.hosted == 0,
+        "a finite device cap covering the short session's physical capacity leaves no hosted copy");
+  for (const auto problem : {ShortCase::DeviceOver, ShortCase::HostOver, ShortCase::PageableOver,
+                             ShortCase::Incompatible}) {
+    model.short_case = problem;
+    projected = alternative(&short_session);
+    check(projected.fits && projected.ctx == ctx && projected.hosted == 1,
+          "an oversized or incompatible short alternative falls back to its verified full layout");
+  }
+  model.short_case = ShortCase::Resident;
+  budget.layout = {ctx, 2048, FLYX_KV_AUTO, 3, 1, 8192};
+  budget.sessions_room = 2048 * row;
+  load.tiers.gpu = -1;
+  load.auto_switch_room = 8192 * row;
+  const auto reload = alternative(nullptr);
+  check(reload.fits && reload.strata_from == 4096 && reload.device_positions == 2048 && reload.hosted == 1,
+        "a reload freezes the allocator's 4096 placement switch below its target-only bound of 8192");
+  load.loaded_switch_pinned = model.switch_pinned = true;
+  const auto from_pinned = alternative(nullptr);
+  check(from_pinned.fits && from_pinned.strata_from == 4096,
+        "dry reload advice bypasses the incumbent's fitted backend pin");
+  const auto before_switch = alternative(&short_session);
+  check(before_switch.fits && before_switch.ctx == short_ctx && before_switch.strata_from == short_ctx &&
+            before_switch.copies == 0,
+        "a compatible short reload below the frozen switch allocates no low-bit copies");
 }
 
 void hypothetical_lending() {
@@ -591,6 +704,7 @@ void calibration_text() {
 int main() {
   shadow_kv_pricing();
   shadow_storage_and_reload();
+  shadow_alternative_placement();
   hypothetical_lending();
   self_prediction();
   qsa_layout_delta();

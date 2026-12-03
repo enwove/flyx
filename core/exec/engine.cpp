@@ -5185,6 +5185,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.cuda_storage = backend_name_ == "cuda";
     ps.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
                                interfaces::backend_opt_get(clean_backend_opts, "strata_scan") != "cores";
+    ps.qsa_host_store = interfaces::backend_opt_get(clean_backend_opts, "qsa_host_store");
+    const auto qsa_window = interfaces::backend_opt_get(clean_backend_opts, "qsa_window");
+    ps.qsa_window = int(std::strtol(qsa_window.c_str(), nullptr, 10));  // validated by the backend
     const std::string user_switch = interfaces::backend_opt_get(initial_backend_opts, "strata_from");
     if (budget_.layout.method == FLYX_KV_AUTO && opt_.kv_gpu < 0 && opt_.kv_ram != 0 && device_.mem_total &&
         (user_switch.empty() || user_switch == "-1")) {

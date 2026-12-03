@@ -78,6 +78,8 @@ class PlanShadow {
     bool has_drafter = false, prefill_pinned = false;
     bool kv_fp8 = false;
     bool cuda_storage = false, compact_hosted_copies = false;
+    std::string qsa_host_store;   // empty: the backend's default
+    int qsa_window = 0;           // explicit cap on the exact-store ring window
     std::optional<uint64_t> auto_switch_room;  // device bytes after reserve, before the target's weights and runtime
     bool loaded_switch_pinned = false;  // a switch pinned by this load's fit, not by the caller
     bool live = false;  // FLYX_PLAN=live: apply what the loaded representation takes between requests
@@ -113,7 +115,8 @@ class PlanShadow {
 
  private:
   plan::RequestShape shape_of(int prompt_start, int prompt_rows, int outputs) const;
-  plan::Layout priced_layout(const flyx_seq_layout& layout, const flyx_seq_size& size, int64_t room_delta = 0) const;
+  plan::Layout priced_layout(const flyx_backend_api* api, flyx_bmodel* bm, const plan::SessionPlan& session,
+                            int64_t room_delta = 0) const;
   std::vector<plan::Layout> session_layouts(const flyx_backend_api* api, flyx_bmodel* bm,
                                             const plan::SessionPlan* session) const;
   // The layouts for one request: a lent wider pass fits only where its request leaves the scratch unwritten.
@@ -127,14 +130,14 @@ class PlanShadow {
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;
   std::vector<plan::Layout> layouts_;
-  std::vector<flyx_seq_layout> placements_;
+  std::vector<plan::SessionPlan> placements_;
   struct KvCache {
     int heads, head_dim;
   };
   std::vector<KvCache> tiered_caches_;
   std::optional<uint64_t> exact_host_row_bytes_;
-  int qsa_sink_ = 0;
-  bool compact_hosted_copies_ = false;
+  int qsa_sink_ = 0, qsa_fetch_from_ = 0;
+  bool cuda_storage_ = false, compact_hosted_copies_ = false;
   int incumbent_ = -1;
   bool live_ = false;
   int applied_ = -1;      // the candidate running: the load's until a plan is applied live
