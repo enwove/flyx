@@ -3966,8 +3966,8 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
     }
   }
   {
-    // The initial split streams five layers and maps one expert. The pre-open fit reserves space for all K/V in
-    // host memory, but most K/V lands on the GPU. Moving one more expert to mapped pages to fit it all costs 256 MiB.
+    // The initial split streams five layers and maps one expert. The K/V estimate rules out a smaller split before
+    // open, but seq_size finds room for most K/V on the GPU. Moving another expert to mapped pages costs 256 MiB.
     constexpr uint64_t GiB = 1ull << 30;
     const uint64_t reserve = plan::device_reserve(16 * GiB, os::gpu_memory_paged());
     const int other_models = g_open_now;
@@ -3988,7 +3988,8 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
     g_target_bytes = GiB;
     g_expert_bytes = 256ull << 20;
     g_layer_bytes = 768ull << 20;
-    g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+    g_kv_row_bytes = 320ull << 10;
+    g_seq_per_ctx_bytes = 256ull << 10;
     g_ws_per_row = 4096;
     g_total_vram = 16 * GiB;
     g_free_vram = g_target_bytes + 3 * g_expert_bytes + 3 * g_layer_bytes + (880ull << 20) + reserve;
