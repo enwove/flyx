@@ -247,7 +247,7 @@ int OffloadRuntime::expert_cold_routes(int rows, double* out, int n_out) {
   return n;
 }
 
-int OffloadRuntime::expert_cold_bytes(int cur_cap, bool target_only, double* out, int n_out) const {
+int OffloadRuntime::expert_cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const {
   return mapped_ ? mapped_->cold_bytes(cur_cap, target_only, out, n_out) : 0;
 }
 

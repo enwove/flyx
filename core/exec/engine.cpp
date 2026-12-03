@@ -5249,22 +5249,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // (mode 1: mandatory mapped down + overlapped gate|up; mode 2: overlapped whole pairs), withholding when
             // required inputs are missing; mapped (path <= 1) uses measured mapped reads with PCIe DMA fallback.
             double exp_rate = 0.0;
+            const double hybrid_dot_rate =
+                (have_pf && pf.rounds >= 0 && pf.rounds < 3 && pf.hybrid_dot[pf.rounds] > 0.0)
+                    ? pf.hybrid_dot[pf.rounds] / 1e3
+                    : 0.0;
             if (cold_path == 3) {
               exp_rate = cpu_dot_rate;
             } else if (cold_path == 2) {
               const int hmode = have_pf ? pf.hybrid_mode : 0;
-              const double hybrid_dot_rate =
-                  (have_pf && pf.rounds >= 0 && pf.rounds < 3 && pf.hybrid_dot[pf.rounds] > 0.0)
-                      ? pf.hybrid_dot[pf.rounds] / 1e3
-                      : 0.0;
               if ((hmode == 1 || hmode == 2) && mapped_rate > 0.0 && hybrid_dot_rate > 0.0) {
                 const double gu_frac =
                     routed_total_bytes > 0.0 ? std::clamp(routed_gu_bytes / routed_total_bytes, 0.0, 1.0) : (2.0 / 3.0);
-                const double g = hmode == 2 ? 1.0 : gu_frac;
                 const double a = 1.0 / mapped_rate;
                 const double b = 1.0 / hybrid_dot_rate;
-                const double s = g > 0.0 ? std::min(1.0, a / (g * (a + b))) : 0.0;
-                const double t = std::max(a * (1.0 - g * s), b * g * s);
+                const double par = (a * b) / (a + b);
+                // Mode 1 runs gate|up in parallel on GPU+CPU then down on GPU after hybrid_wait(); mode 2 overlaps
+                // whole pairs.
+                const double t = hmode == 2 ? par : (a * (1.0 - gu_frac) + par * gu_frac);
                 if (t > 0.0) exp_rate = 1.0 / t;
               }
             } else {
@@ -5308,37 +5309,66 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   }
                 } else if (cold_path != 3 && api_->expert_cold_bytes) {
                   if (cand_exp <= shape.experts && resident_experts >= 0) {
-                    std::vector<double> cur_curve(size_t(shape.experts) + 1, 0.0);
+                    std::vector<flyx_cold_bytes_point> cur_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
                     const int nb_cur = api_->expert_cold_bytes(bm_, /*target_only=*/0, cur_curve.data(),
                                                                int(cur_curve.size()));
                     bool have_both = false;
-                    double cur_b = 0.0, cand_b = 0.0;
+                    flyx_cold_bytes_point cur_pt{}, cand_pt{};
                     if (cand_plain_reopen) {
-                      std::vector<double> cand_curve(size_t(shape.experts) + 1, 0.0);
+                      std::vector<flyx_cold_bytes_point> cand_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
                       const int nb_cand = api_->expert_cold_bytes(bm_, /*target_only=*/1, cand_curve.data(),
                                                                   int(cand_curve.size()));
                       if (nb_cur > resident_experts && nb_cand > cand_exp && cand_exp >= 0) {
-                        cur_b = std::max(0.0, cur_curve[size_t(resident_experts)]);
-                        cand_b = std::max(0.0, cand_curve[size_t(cand_exp)]);
+                        cur_pt = cur_curve[size_t(resident_experts)];
+                        cand_pt = cand_curve[size_t(cand_exp)];
                         have_both = true;
                       }
                     } else if (nb_cur > cand_exp && resident_experts < nb_cur) {
-                      cur_b = std::max(0.0, cur_curve[size_t(resident_experts)]);
-                      cand_b = std::max(0.0, cur_curve[size_t(cand_exp)]);
+                      cur_pt = cur_curve[size_t(resident_experts)];
+                      cand_pt = cur_curve[size_t(cand_exp)];
                       have_both = true;
                     }
                     if (have_both) {
-                      const double saved_b = std::max(0.0, cur_b - cand_b);
-                      exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
-                      const double effective_cur_b =
-                          cold_bytes_per_token >= 0.0 ? std::max(cur_b, cold_bytes_per_token) : cur_b;
-                      exp_saved_ms = (exp_cold_frac * effective_cur_b) / exp_rate;
-                      used_cold_curve = true;
+                      const double cur_b = std::max(0.0, cur_pt.total);
+                      if (cold_path == 2) {
+                        const auto bucket_sum = [](const flyx_cold_bytes_point& p) {
+                          return std::max(0.0, p.mapped_only) + std::max(0.0, p.hybrid_gu) +
+                                 std::max(0.0, p.hybrid_gu_down) + std::max(0.0, p.hybrid_whole);
+                        };
+                        const bool buckets_ok = (cur_pt.total <= 0.0 || bucket_sum(cur_pt) > 0.0) &&
+                                                (cand_pt.total <= 0.0 || bucket_sum(cand_pt) > 0.0);
+                        if (buckets_ok && mapped_rate > 0.0 && hybrid_dot_rate > 0.0) {
+                          const double a = 1.0 / mapped_rate;
+                          const double b = 1.0 / hybrid_dot_rate;
+                          const double par = (a * b) / (a + b);
+                          auto hybrid_point_ms = [&](const flyx_cold_bytes_point& p) {
+                            return a * (std::max(0.0, p.mapped_only) + std::max(0.0, p.hybrid_gu_down)) +
+                                   par * (std::max(0.0, p.hybrid_gu) + std::max(0.0, p.hybrid_whole));
+                          };
+                          const double cur_ms = hybrid_point_ms(cur_pt);
+                          const double cand_ms = hybrid_point_ms(cand_pt);
+                          const double raw_saved_ms = std::max(0.0, cur_ms - cand_ms);
+                          const double scale =
+                              (cur_b > 0.0 && cold_bytes_per_token > cur_b) ? (cold_bytes_per_token / cur_b) : 1.0;
+                          exp_saved_ms = raw_saved_ms * scale;
+                          exp_cold_frac = cur_ms > 0.0 ? std::clamp(raw_saved_ms / cur_ms, 0.0, 1.0) : 0.0;
+                          used_cold_curve = true;
+                        }
+                      } else {
+                        const double cand_b = std::max(0.0, cand_pt.total);
+                        const double saved_b = std::max(0.0, cur_b - cand_b);
+                        exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
+                        const double effective_cur_b =
+                            cold_bytes_per_token >= 0.0 ? std::max(cur_b, cold_bytes_per_token) : cur_b;
+                        exp_saved_ms = (exp_cold_frac * effective_cur_b) / exp_rate;
+                        used_cold_curve = true;
+                      }
                     }
                   }
                   if (!used_cold_curve) {
-                    // Placement owner exposes a mapped cold-byte curve but could not price both endpoints: withhold
-                    // mapped credit instead of falling back to ideal per-expert stepping across page plateaus.
+                    // Placement owner exposes a mapped cold-byte curve but could not price both endpoints (or lacked
+                    // per-bucket hybrid breakdown): withhold mapped/hybrid credit instead of falling back to ideal
+                    // per-expert stepping across page plateaus.
                     exp_cold_frac = 0.0;
                     exp_saved_ms = 0.0;
                     withheld_mapped = true;

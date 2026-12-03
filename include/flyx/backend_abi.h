@@ -1533,6 +1533,16 @@ typedef struct {
   int32_t snap_rope_delta;     /* model-provided decode rope_delta at the intra-pass checkpoint position */
 } flyx_prefill_input;
 
+/* Per-cap expected target cold host bytes per decoded token, split by cold execution class (ABI 76).
+ * total == mapped_only + hybrid_gu + hybrid_gu_down + hybrid_whole. */
+typedef struct {
+  double total;          /* total expected target cold host bytes/token across all mapped planes */
+  double mapped_only;    /* cold bytes on planes that cannot use CPU hybrid (pure GPU mapped) */
+  double hybrid_gu;      /* cold bytes on CPU-readable gate/up planes of gate|up-only hybrid layers */
+  double hybrid_gu_down; /* cold bytes on mapped down planes of gate|up-only hybrid layers */
+  double hybrid_whole;   /* cold bytes on CPU-readable gate/up/down planes of whole-pair hybrid layers */
+} flyx_cold_bytes_point;
+
 /* All functions return 0 on success unless stated otherwise; on failure
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
  * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size).
@@ -1803,12 +1813,14 @@ typedef struct flyx_backend_api {
   /* ABI 76: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
    * n = 0 .. n_out - 1 under the placement owner's actual page layout (mapped split_at, page quantization via
    * mapped_layer_resident_slots / mapped_plane_device_pages, per-plane host-page overlap, target-only visits weighted
-   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks).  When target_only != 0, any
-   * draft-only MoE banks (e.g. HC/MTP) are removed from mapped split groups before running mapped_cold_split so the
-   * curve prices a fresh plain-target reopen rather than the drafted model's concentrated split.  Caps on a page
-   * plateau that move no host pages onto the device report identical values (zero byte delta).  Returns entries
-   * written (at most n_out; 0 when no mapped expert space is active).  Reads only: no page moves. */
-  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t target_only, double* out, int32_t n_out);
+   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks), split into mapped_only,
+   * hybrid_gu, hybrid_gu_down, and hybrid_whole buckets so hybrid pricing separates gate|up from down and whole-pair
+   * from pure-mapped layers.  When target_only != 0, any draft-only MoE banks (e.g. HC/MTP) are removed from mapped
+   * split groups before running mapped_cold_split so the curve prices a fresh plain-target reopen rather than the
+   * drafted model's concentrated split.  Caps on a page plateau that move no host pages onto the device report
+   * identical values (zero byte delta).  Returns entries written (at most n_out; 0 when no mapped expert space is
+   * active).  Reads only: no page moves. */
+  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t target_only, flyx_cold_bytes_point* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

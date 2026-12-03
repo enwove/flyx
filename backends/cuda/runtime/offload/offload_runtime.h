@@ -44,7 +44,7 @@ class OffloadRuntime {
   // expert_cold_routes (ABI 66): entries written, 0 without mapped experts or the CPU path's placement.
   int expert_cold_routes(int rows, double* out, int n_out);
   // expert_cold_bytes (ABI 76): entries written, 0 without mapped experts.
-  int expert_cold_bytes(int cur_cap, bool target_only, double* out, int n_out) const;
+  int expert_cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const;
   // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;

@@ -3880,16 +3880,16 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   //     resident cap 2 and reclaimed cap 4 -> zero latency credit -> keeps winning 15 ms drafter.
   static bool s_plateau = false;
   auto* orig_bytes = delegated->expert_cold_bytes;
-  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, double* out, int n) -> int {
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
     if (!out || n < 5) return 0;
     if (s_plateau) {
-      for (int i = 0; i < 5; ++i) out[i] = 40000.0;
+      for (int i = 0; i < 5; ++i) out[i] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
     } else {
-      out[0] = 40000.0;
-      out[1] = 40000.0;
-      out[2] = 40000.0;
-      out[3] = 20000.0;
-      out[4] = 0.0;
+      out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+      out[3] = {20000.0, 20000.0, 0.0, 0.0, 0.0};
+      out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
     }
     return 5;
   };
@@ -3905,13 +3905,13 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
          "mapped page boundary credits cold-byte drop and drops drafter");
   // (l) H1 unpriced mapped curve: empty (0) or short (< cand_exp + 1) expert_cold_bytes must withhold mapped credit
   //     instead of falling back to ideal per-expert linear stepping across page plateaus.
-  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, double*, int) -> int { return 0; };
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, flyx_cold_bytes_point*, int) -> int { return 0; };
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
          "empty mapped cold curve withholds credit instead of linear fallback");
-  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, double* out, int n) -> int {
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, flyx_cold_bytes_point* out, int n) -> int {
     if (!out || n < 3) return 0;
-    out[0] = out[1] = out[2] = 40000.0;
+    out[0] = out[1] = out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
     return 3;  // covers resident cap 2 but stops short of cand cap 4
   };
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
@@ -3924,14 +3924,14 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   static int s_seen_target_only_1 = 0;
   s_seen_target_only_0 = 0;
   s_seen_target_only_1 = 0;
-  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, double* out, int n) -> int {
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
     if (!out || n < 5) return 0;
     if (target_only != 0) {
       ++s_seen_target_only_1;
-      for (int i = 0; i < 5; ++i) out[i] = 0.0;
+      for (int i = 0; i < 5; ++i) out[i] = {0.0, 0.0, 0.0, 0.0, 0.0};
     } else {
       ++s_seen_target_only_0;
-      for (int i = 0; i < 5; ++i) out[i] = 40000.0;
+      for (int i = 0; i < 5; ++i) out[i] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
     }
     return 5;
   };
@@ -3940,6 +3940,44 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
          "M2 plain-reopen candidate queries target_only=1 curve and credits de-concentration");
   check(s_seen_target_only_0 > 0 && s_seen_target_only_1 > 0,
         "M2 core queried both target_only=0 (current) and target_only=1 (plain reopen)");
+
+  // (n) M5 down-only promotion in gate|up-only hybrid: fast CPU hides gate|up (par ~ 0), so promoting 12000 B of
+  //     mapped down alone saves the full 12000 / 1e3 = 12 ms (> 5 ms drafter gain), NOT 12000 / (3e3) = 4 ms -> drops.
+  static flyx_cold_bytes_point s_m5_cur{}, s_m5_cand{};
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    out[0] = out[1] = out[2] = s_m5_cur;
+    out[3] = out[4] = s_m5_cand;
+    return 5;
+  };
+  s_m5_cur = {52000.0, 0.0, 40000.0, 12000.0, 0.0};
+  s_m5_cand = {40000.0, 0.0, 40000.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M5 hybrid down-only promotion gets full mapped_rate credit and drops drafter");
+  // (o) M5 gate|up-only promotion under fast CPU: promoting 40000 B of CPU-hidden gate|up saves ~0 ms -> keeps drafter.
+  s_m5_cur = {52000.0, 0.0, 40000.0, 12000.0, 0.0};
+  s_m5_cand = {12000.0, 0.0, 0.0, 12000.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 hybrid gate|up-only promotion under fast CPU saves ~0 ms and keeps drafter");
+  // (p) M5 mixed model (mapped_only + hybrid_whole) in mode 2: promoting 12000 B of mapped_only saves 12 ms -> drops,
+  //     while promoting 40000 B of fast-CPU hybrid_whole saves ~0 ms -> keeps drafter.
+  s_m5_cur = {52000.0, 12000.0, 0.0, 0.0, 40000.0};
+  s_m5_cand = {40000.0, 0.0, 0.0, 0.0, 40000.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M5 mixed mapped_only promotion under mode 2 gets full mapped_rate credit and drops drafter");
+  s_m5_cand = {12000.0, 12000.0, 0.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 mixed hybrid_whole promotion under fast CPU saves ~0 ms and keeps drafter");
+  // (q) M5 unpopulated hybrid buckets (total > 0 with all 4 buckets 0) must withhold hybrid credit -> keeps drafter.
+  s_m5_cur = {40000.0, 0.0, 0.0, 0.0, 0.0};
+  s_m5_cand = {0.0, 0.0, 0.0, 0.0, 0.0};
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "M5 unpopulated hybrid breakdown withholds credit and keeps drafter");
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;

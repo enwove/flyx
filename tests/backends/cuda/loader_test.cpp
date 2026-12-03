@@ -5062,7 +5062,7 @@ void mapped_offload_abi_metrics() {
       flyx_memory_info mi{};
       require(api->memory(mm, &mi) == 0,
               (std::string("mapped_offload_abi_metrics: memory() (") + tag + ")").c_str());
-      std::vector<double> mtp_curve(size_t(E) + 1, -1.0);
+      std::vector<flyx_cold_bytes_point> mtp_curve(size_t(E) + 1);
       require(api->expert_cold_bytes(mm, 0, mtp_curve.data(), E + 1) == E + 1,
               (std::string("mapped_offload_abi_metrics: expert_cold_bytes returns E+1 (") + tag + ")").c_str());
       api->close(mm);
@@ -5070,7 +5070,7 @@ void mapped_offload_abi_metrics() {
       require(mi.mapped_cold_host_share >= 0.0 && mi.mapped_cold_bytes_per_token >= 0.0,
               (std::string("mapped_offload_abi_metrics: draft-only HC/MTP MoE does not poison metrics (") + tag + ")")
                   .c_str());
-      require(std::abs(mtp_curve[size_t(E / 2)] - mi.mapped_cold_bytes_per_token) <=
+      require(std::abs(mtp_curve[size_t(E / 2)].total - mi.mapped_cold_bytes_per_token) <=
                   1e-2 * std::max(1.0, mi.mapped_cold_bytes_per_token),
               (std::string("mapped_offload_abi_metrics: expert_cold_bytes[E/2] matches mapped_cold_bytes_per_token (") +
                tag + ")")
@@ -5081,7 +5081,7 @@ void mapped_offload_abi_metrics() {
         require(std::abs(mi.mapped_cold_bytes_per_token - base_mi.mapped_cold_bytes_per_token) <=
                     1e-2 * base_mi.mapped_cold_bytes_per_token,
                 "mapped_offload_abi_metrics: matched-prior HC/MTP draft MoE does not alter mapped_cold_bytes_per_token");
-        require(std::abs(mtp_curve[size_t(E / 2)] - base_mi.mapped_cold_bytes_per_token) <=
+        require(std::abs(mtp_curve[size_t(E / 2)].total - base_mi.mapped_cold_bytes_per_token) <=
                     1e-2 * base_mi.mapped_cold_bytes_per_token,
                 "mapped_offload_abi_metrics: expert_cold_bytes excludes matched-prior HC/MTP draft MoE bank");
       } else {
@@ -5365,7 +5365,7 @@ void mapped_cold_bytes_curve() {
     opts.gpu_experts_plus_one = flyx_encode_cap(1);
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open plateau model");
-    std::vector<double> curve(size_t(E) + 1, -1.0);
+    std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
     require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
             "mapped_cold_bytes_curve: expert_cold_bytes returns E+1 entries");
     api->close(m);
@@ -5373,13 +5373,16 @@ void mapped_cold_bytes_curve() {
 
     // Plateau: caps 0..step-1 all map 0 device pages -> exact full bank cold bytes (0.0 delta across plateau).
     const double full_b = double(2 + 6) * double(gu_stride + dn_stride);
-    require(std::abs(curve[0] - full_b) < 1.0 && curve[1] == curve[0] && curve[step - 1] == curve[1],
+    require(std::abs(curve[0].total - full_b) < 1.0 && curve[0].mapped_only == curve[0].total &&
+                curve[0].hybrid_gu == 0.0 && curve[0].hybrid_gu_down == 0.0 && curve[0].hybrid_whole == 0.0 &&
+                curve[1].total == curve[0].total && curve[step - 1].total == curve[1].total,
             "mapped_cold_bytes_curve: page plateau caps 0..step-1 report identical cold bytes (zero delta)");
     // Page boundary at cap == step: 1 page of gate_up (gran bytes) and 1 page of down (gran bytes) move to device.
     const double drop_at_step = double(2 + 6) * (double(2 * gran) / double(E));
-    require(curve[step] < curve[step - 1] && std::abs((curve[step - 1] - curve[step]) - drop_at_step) < 1.0,
+    require(curve[step].total < curve[step - 1].total &&
+                std::abs((curve[step - 1].total - curve[step].total) - drop_at_step) < 1.0,
             "mapped_cold_bytes_curve: page boundary at cap==step drops by exact 1 gate_up + 1 down page bytes");
-    require(curve[E] == 0.0, "mapped_cold_bytes_curve: cap==E reports exact 0.0 cold bytes");
+    require(curve[E].total == 0.0, "mapped_cold_bytes_curve: cap==E reports exact 0.0 cold bytes");
   }
 
   // 2) Concentrated split: 4 identical mapped layers (E=32, top_k=2 -> rows_per_expert_route=16).
@@ -5455,7 +5458,7 @@ void mapped_cold_bytes_curve() {
     opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);  // open at 16/32 so all 4 layers are paged
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open concentrated-split model");
-    std::vector<double> curve(size_t(E) + 1, -1.0);
+    std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
     require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
             "mapped_cold_bytes_curve: concentrated split returns E+1 entries");
     api->close(m);
@@ -5464,7 +5467,7 @@ void mapped_cold_bytes_curve() {
     // At cap=16 (open split), layers 1..3 each have 50% cold traffic -> curve[16] > 0.
     // At cap=28, concentrated split {16, 0, 0, 0} puts all cold experts on layer 0 (whose cold half has score 0)
     // and keeps layers 1..3 100% resident -> curve[28] == 0.0!
-    require(curve[16] > 0.0 && curve[28] == 0.0,
+    require(curve[16].total > 0.0 && curve[28].total == 0.0,
             "mapped_cold_bytes_curve: concentrated split at cap=28 yields 0.0 cold bytes while cap=16 is positive");
   }
 
@@ -5542,20 +5545,20 @@ void mapped_cold_bytes_curve() {
       flyx_bmodel* m = nullptr;
       require(api->open(&d, &opts, &m) == 0 && m != nullptr,
               "mapped_cold_bytes_curve: open shared-gate_up / distinct-down model");
-      std::vector<double> curve(size_t(E) + 1, -1.0);
+      std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
       const int nb = api->expert_cold_bytes(m, 0, curve.data(), E + 1);
       api->close(m);
       std::filesystem::remove_all(tmp_dir, ec);
 
       require(nb == E + 1, "mapped_cold_bytes_curve: shared gate|up with empty split returns E+1 entries");
-      require(curve[0] > 0.0, "mapped_cold_bytes_curve: shared gate|up curve[0] > 0");
+      require(curve[0].total > 0.0, "mapped_cold_bytes_curve: shared gate|up curve[0] > 0");
       for (size_t c = 1; c < step; ++c) {
-        require(std::abs(curve[c] - curve[0]) <= 1e-6,
+        require(std::abs(curve[c].total - curve[0].total) <= 1e-6,
                 "mapped_cold_bytes_curve: shared gate|up zero-page plateau has zero byte delta");
       }
-      require(curve[step] < curve[step - 1] * 0.99,
+      require(curve[step].total < curve[step - 1].total * 0.99,
               "mapped_cold_bytes_curve: shared gate|up drops cleanly across first page boundary");
-      require(curve[E] == 0.0, "mapped_cold_bytes_curve: shared gate|up reaches 0.0 cold bytes at full residency");
+      require(curve[E].total == 0.0, "mapped_cold_bytes_curve: shared gate|up reaches 0.0 cold bytes at full residency");
     }
   }
 
@@ -5665,18 +5668,18 @@ void mapped_cold_bytes_curve() {
       m->offload->mapped_experts().switch_counts(&sw_sec, &sw_pages);
       require(sw_pages == 0, "M1 lent_pages LIFO: short burst does not redistribute pages");
 
-      std::vector<double> pred(size_t(E) + 1, -1.0);
+      std::vector<flyx_cold_bytes_point> pred(size_t(E) + 1);
       require(api->expert_cold_bytes(m, 0, pred.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes before grow");
       require(api->set_expert_residency(m, 16, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: grow 12 -> 16");
-      std::vector<double> after(size_t(E) + 1, -1.0);
+      std::vector<flyx_cold_bytes_point> after(size_t(E) + 1);
       require(api->expert_cold_bytes(m, 0, after.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes after grow");
       const auto res_after = read_resident(m, nullptr);
       // LIFO return must have restored page 3 (experts 12..15), leaving hotter page 4 (experts 16..19) on host.
       require(res_after[12] != 0 && res_after[15] != 0 && res_after[16] == 0 && res_after[19] == 0,
               "M1 lent_pages LIFO: set_expert_residency restores lent page 3 rather than hotter page 4");
-      require(std::abs(pred[16] - after[16]) <= 1.0,
+      require(std::abs(pred[16].total - after[16].total) <= 1.0,
               "M1 lent_pages LIFO: predicted cold_bytes[16] matches actual cold_bytes[16] after LIFO restore");
       // Sanity: pred[12] - pred[16] must reflect page 3's weight (~200/slot), NOT page 4's (~398/slot, ~2x larger).
       const double gu_stride = double(2 * I) * H * sizeof(uint16_t);
@@ -5684,7 +5687,7 @@ void mapped_cold_bytes_curve() {
       const double total_heat = 12.0 * 100000.0 + 4.0 * 200.0 + 4.0 * 398.0 + 12.0 * 2.0;
       const double expect_drop =
           double(top_k) * ((4.0 * 200.0 * gu_stride + (4.0 * 100000.0 + 4.0 * 200.0) * dn_stride) / total_heat);
-      const double got_drop = pred[12] - pred[16];
+      const double got_drop = pred[12].total - pred[16].total;
       require(std::abs(got_drop - expect_drop) <= 0.05 * expect_drop,
               "M1 lent_pages LIFO: predicted grow saving matches exact lent page 3 + dn page 1 byte weight");
 
@@ -5854,7 +5857,7 @@ void mapped_cold_bytes_curve() {
       opts.gpu_experts_plus_one = flyx_encode_cap(16);
       flyx_bmodel* mm = nullptr;
       require(api->open(&md, &opts, &mm) == 0 && mm != nullptr, "M2 MTP split: open drafted model at cap=16");
-      std::vector<double> c_draft(size_t(E) + 1, -1.0), c_target(size_t(E) + 1, -1.0);
+      std::vector<flyx_cold_bytes_point> c_draft(size_t(E) + 1), c_target(size_t(E) + 1);
       require(api->expert_cold_bytes(mm, 0, c_draft.data(), E + 1) == E + 1 &&
                   api->expert_cold_bytes(mm, 1, c_target.data(), E + 1) == E + 1,
               "M2 MTP split: expert_cold_bytes returns E+1 for target_only=0 and target_only=1");
@@ -5870,10 +5873,95 @@ void mapped_cold_bytes_curve() {
       std::filesystem::remove_all(tmp_dir, ec);
 
       // Drafted split at cap=28 concentrates 8 cold experts on target ({8,0}); target-only split gives 4 ({4}).
-      require(c_draft[28] > c_target[28] * 1.5,
+      require(c_draft[28].total > c_target[28].total * 1.5,
               "M2 MTP split: target_only=0 concentrates 8 cold slots on target while target_only=1 de-concentrates to 4");
-      require(std::abs(c_target[28] - pmi.mapped_cold_bytes_per_token) <= 1.0,
+      require(std::abs(c_target[28].total - pmi.mapped_cold_bytes_per_token) <= 1.0,
               "M2 MTP split: target_only=1 curve[28] matches fresh plain-target reopen at cap=28");
+    }
+  }
+
+  // 6) M5: expert_cold_bytes splits cold bytes across mapped_only, hybrid_gu, hybrid_gu_down, and hybrid_whole
+  //    according to the live hybrid execution mode on Q8_0 packed experts.
+  {
+    constexpr int H = 256, I = 512, E = 32, V = 64, top_k = 2;
+    const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+    const std::vector<float> norm_w(H, 1.f);
+    const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+    const std::vector<uint8_t> gu_q8(size_t(E) * 2 * I * (H / 32) * 34, 0);
+    const std::vector<uint8_t> dn_q8(size_t(E) * H * (I / 32) * 34, 0);
+    const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+    flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+    flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+    flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+    flyx_tensor_view tv_gu{"gu_q8", FLYX_DT_GGML_Q8_0, 3, {E, 2 * I, H}, gu_q8.data(), gu_q8.size()};
+    flyx_tensor_view tv_dn{"dn_q8", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, dn_q8.data(), dn_q8.size()};
+    flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+    flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_dn}, {&tv_head}};
+    weights[3].activations = FLYX_ACT_Q8;
+    weights[4].activations = FLYX_ACT_Q8;
+    flyx_block blocks[3]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_MOE;
+    blocks[1].moe.hidden = H;
+    blocks[1].moe.inter = I;
+    blocks[1].moe.n_experts = E;
+    blocks[1].moe.top_k = top_k;
+    blocks[1].moe.gating = 1;
+    blocks[1].moe.norm_weights = 1;
+    blocks[1].moe.route_scale = 1.f;
+    blocks[1].moe.norm_eps = 1e-20f;
+    blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+    blocks[1].moe.router = 2;
+    blocks[1].moe.router_bias = -1;
+    blocks[1].moe.gate_up = 3;
+    blocks[1].moe.down = 4;
+    blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+    blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+    blocks[2].kind = FLYX_BLOCK_HEAD;
+    blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights;
+    d.n_weights = 6;
+    d.blocks = blocks;
+    d.n_blocks = 3;
+
+    auto query_buckets = [&](const char* opt_str, bool* has_hybrid) -> flyx_cold_bytes_point {
+      flyx_open_options opts{};
+      opts.options = opt_str;
+      opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, opt_str);
+      if (has_hybrid)
+        *has_hybrid = m->offload && m->offload->maps_experts() && m->offload->mapped_experts().hybrid() != nullptr;
+      std::vector<flyx_cold_bytes_point> c(size_t(E) + 1);
+      require(api->expert_cold_bytes(m, 0, c.data(), E + 1) == E + 1, "M5 hybrid buckets: expert_cold_bytes");
+      api->close(m);
+      return c[0];
+    };
+    const auto p_map = query_buckets("head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=0", nullptr);
+    require(p_map.total > 0.0 && std::abs(p_map.mapped_only - p_map.total) <= 1e-6 && p_map.hybrid_gu == 0.0 &&
+                p_map.hybrid_gu_down == 0.0 && p_map.hybrid_whole == 0.0,
+            "M5 hybrid buckets: expert_hybrid=0 places all cold bytes in mapped_only");
+    bool has_hybrid = false;
+    const auto p_gu = query_buckets(
+        "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
+        "expert_hybrid_mode=fixed",
+        &has_hybrid);
+    if (has_hybrid) {
+      require(p_gu.hybrid_gu > 0.0 && p_gu.hybrid_gu_down > 0.0 && p_gu.mapped_only == 0.0 &&
+                  p_gu.hybrid_whole == 0.0 &&
+                  std::abs((p_gu.hybrid_gu + p_gu.hybrid_gu_down) - p_gu.total) <= 1e-6,
+              "M5 hybrid buckets: gate|up-only mode separates hybrid_gu and hybrid_gu_down");
+      const auto p_whole = query_buckets(
+          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,"
+          "expert_hybrid_mode=fixed,moe_situ=exact",
+          nullptr);
+      require(p_whole.total > 0.0 && std::abs(p_whole.hybrid_whole - p_whole.total) <= 1e-6 &&
+                  p_whole.mapped_only == 0.0 && p_whole.hybrid_gu == 0.0 && p_whole.hybrid_gu_down == 0.0,
+              "M5 hybrid buckets: whole-pair mode places all cold bytes in hybrid_whole");
     }
   }
 }

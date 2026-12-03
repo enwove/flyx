@@ -124,7 +124,7 @@ public:
   // under set_resident(n)'s actual page placement (split_at, page quantization, per-plane host-page overlap, target
   // visits weighted by sum(top_k), excluding permanently resident planes and draft-only banks).  When target_only is
   // true, draft-only MoE banks are removed from split_ groups so the curve prices a fresh plain-target reopen.
-  int cold_bytes(int cur_cap, bool target_only, double* out, int n_out) const;
+  int cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const;
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows, bool drafted = true);
