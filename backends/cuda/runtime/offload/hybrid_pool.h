@@ -223,7 +223,9 @@ class HybridPool {
   void set_mode(int rows, bool whole_pair);
   bool down_mode(int rows) const { return down_arm(revision(rows)); }
   // The modes this load can hand visits in: bit 1 gate|up, bit 2 whole pairs (0: no online take).
-  int modes() const { return !share_ ? 0 : both_modes_ ? (1 << 1) | (1 << 2) : 1 << (down_mode_[0] ? 2 : 1); }
+  // Reads the fixed mode through the published atomic revision (down_mode(1)) so concurrent readers never race with
+  // set_mode()/restart() and restart() can still call modes() while holding lead_mu_.
+  int modes() const { return !share_ ? 0 : both_modes_ ? (1 << 1) | (1 << 2) : 1 << (down_mode(1) ? 2 : 1); }
   // The per-token controller (expert_hybrid_share=-3): rounds of each row class timed, and plain rounds at zero.
   bool timed() const { return wide_ != nullptr; }
   // The GPU completion thread's: a timed round ended.  It never waits for the lead; where no worker holds the lead's

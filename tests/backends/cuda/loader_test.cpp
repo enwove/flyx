@@ -573,6 +573,38 @@ void hybrid_arm_snapshot_consistency() {
   writer.join();
   require(reads >= 64 && (saw_mode1 || saw_mode2),
           "hybrid_arm_snapshot_consistency: observed synchronized snapshots under concurrent updates");
+
+  // Fixed-mode HybridPool::modes() reads the published atomic revision (down_mode(1)) safely alongside concurrent
+  // set_mode() / restart() calls without racing on down_mode_[0] or deadlocking restart()'s own modes() check.
+  HybridPool fixed_pool(1, CpuIsa::scalar);
+  std::array<uint8_t, kHybridSlots> fixed_shares{};
+  fixed_pool.tune(fixed_shares.data(), /*start=*/0, /*ceiling=*/255, /*per_token=*/false, /*spin_first=*/false,
+                  /*whole_pair=*/false, /*both_modes=*/false);
+  require(fixed_pool.modes() == (1 << 1), "hybrid_modes_concurrency: fixed gate|up pool starts in mode 1");
+  require(!fixed_pool.restart(0, 255, 2), "hybrid_modes_concurrency: restart rejects unsupported mode 2 in mode 1");
+  std::atomic<bool> fixed_done{false};
+  std::atomic<bool> fixed_writer_ok{true};
+  std::thread fixed_writer([&] {
+    for (int i = 0; i < 2000; ++i) {
+      const bool whole = (i & 1) != 0;
+      fixed_pool.set_mode(1, whole);
+      if (!fixed_pool.restart(whole ? 255 : 0, 255, whole ? 2 : 1)) {
+        fixed_writer_ok.store(false, std::memory_order_release);
+        break;
+      }
+    }
+    fixed_done.store(true, std::memory_order_release);
+  });
+  int fixed_reads = 0;
+  bool fixed_mask_ok = true;
+  while (!fixed_done.load(std::memory_order_acquire) || fixed_reads < 64) {
+    const int m = fixed_pool.modes();
+    if (m != (1 << 1) && m != (1 << 2)) fixed_mask_ok = false;
+    ++fixed_reads;
+  }
+  fixed_writer.join();
+  require(fixed_writer_ok.load(std::memory_order_acquire) && fixed_mask_ok && fixed_reads >= 64,
+          "hybrid_modes_concurrency: fixed-mode modes() stays valid across concurrent set_mode()/restart()");
 }
 
 // flyx_moe_block::expert_prior (ABI 66): the backend reads a model-supplied per-expert routing count prior generically
