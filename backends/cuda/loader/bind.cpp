@@ -2488,11 +2488,12 @@ namespace {
 struct HybridLayerAnalysis {
   bool any_cpu = false;
   bool any_down = false;
+  bool any_unverified = false;
 };
 
 // Match ExpertAddressSpace::start_hybrid()'s executable cold-layer eligibility predicate from pre-open descriptor,
-// options, and proposed cold placement so both graph-room multiplicity and estimate_load().cold_path match live
-// plan_facts().
+// options, proposed cold placement, and the shared per-device host-read (grant_host_reads) capability so both
+// graph-room multiplicity and estimate_load().cold_path match live plan_facts().
 HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
                                           const OffloadPlan* offload) {
   if (!mapped_experts || !bo.expert_direct || bo.expert_hybrid <= 0 || !desc.blocks || !desc.weights) return {};
@@ -2501,14 +2502,41 @@ HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const Bac
   const bool nvfp4_q8 = rounds == kNvfp4RoundsQ8;
   const bool situ_exact = bo.kernels.moe_situ == kSituExact;
   const size_t gran = offload ? vmm_granularity() : 0;
-  auto payload_readable = [&](int w) -> bool {
-    if (!offload) return true;
-    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t || size_t(w) >= offload->hot.size()) return false;
-    const size_t hot = size_t(std::max(0, offload->hot[size_t(w)]));
-    const size_t payload_bytes = expert_layout(desc.weights[w], bo.packed_blocks).payload_bytes();
-    if (!payload_bytes) return false;
-    if (gran > 0 && payload_bytes < gran && hot > 0) return false;
-    return true;
+  const bool warm_promote = bo.expert_adapt && bo.expert_profile != "0";
+  std::optional<HostReadsCap> host_reads_cap;
+  auto get_host_reads_cap = [&]() -> HostReadsCap {
+    if (!host_reads_cap) host_reads_cap = expert_host_reads_capability();
+    return *host_reads_cap;
+  };
+  struct MatGrantInfo {
+    bool readable = false;
+    bool needs_grant = true;
+  };
+  auto mat_grant_info = [&](int w, int n_experts) -> MatGrantInfo {
+    if (!offload) return {true, true};
+    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t || size_t(w) >= offload->hot.size() || n_experts <= 0)
+      return {false, false};
+    const size_t experts = size_t(n_experts);
+    const size_t hot = std::min(experts, size_t(std::max(0, offload->hot[size_t(w)])));
+    const ExpertLayout layout = expert_layout(desc.weights[w], bo.packed_blocks);
+    const size_t payload_bytes = layout.payload_bytes();
+    const size_t scale_bytes = layout.scale_bytes();
+    if (!payload_bytes || !scale_bytes) return {false, false};
+    if (gran > 0 && payload_bytes < gran && hot > 0) return {false, false};
+    if (gran == 0) return {true, true};
+    const size_t max_stride =
+        (size_t(w) < offload->layer_max_stride.size() && offload->layer_max_stride[size_t(w)] > 0)
+            ? offload->layer_max_stride[size_t(w)]
+            : (payload_bytes / experts);
+    const size_t slots = mapped_layer_resident_slots(max_stride, experts, hot, gran);
+    auto plane_has_host_pages = [&](size_t bytes, bool is_scales) -> bool {
+      if (is_scales && bytes < gran && hot > 0) return false;  // copied from device memory; no VMM grant needed
+      const size_t total_pages = size_add(bytes, gran - 1) / gran;
+      const size_t dev_pages = mapped_plane_device_pages(total_pages, bytes / experts, experts, slots, gran);
+      return dev_pages < total_pages;
+    };
+    const bool needs_grant = plane_has_host_pages(payload_bytes, false) || plane_has_host_pages(scale_bytes, true);
+    return {true, needs_grant};
   };
   auto mat_desc = [&](int w) -> HybridMatDesc {
     if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
@@ -2532,15 +2560,40 @@ HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const Bac
     const int first_w = sep ? f.gate : f.gate_up;
     if (offload && (first_w < 0 || size_t(first_w) >= offload->hot.size() || offload->hot[size_t(first_w)] >= f.n_experts))
       continue;
-    if (!payload_readable(first_w) || (sep && !payload_readable(f.up))) continue;
+    const MatGrantInfo g_info = mat_grant_info(first_w, f.n_experts);
+    const MatGrantInfo u_info = sep ? mat_grant_info(f.up, f.n_experts) : MatGrantInfo{true, false};
+    if (!g_info.readable || (sep && !u_info.readable)) continue;
     const HybridMatDesc g = mat_desc(first_w);
     const HybridMatDesc u = sep ? mat_desc(f.up) : g;
     const HybridMatDesc d = mat_desc(f.down);
     const HybridLayerEligibility elig =
         hybrid_layer_eligibility(sep, f.hidden, g, u, d, nvfp4_vec, nvfp4_q8, bo.expert_hybrid, situ_exact);
-    if (elig.gate_up) {
+    if (!elig.gate_up) continue;
+    const bool gu_needs_grant = g_info.needs_grant || (sep && u_info.needs_grant);
+    bool gu_confirmed = false;
+    bool gu_unverified = false;
+    if (!gu_needs_grant) {
+      if (!warm_promote || get_host_reads_cap() == HostReadsCap::supported)
+        gu_confirmed = true;
+      else
+        gu_unverified = true;  // load-time promotion could demote a gate/up page to host before start_hybrid()
+    } else {
+      const HostReadsCap cap = get_host_reads_cap();
+      if (cap == HostReadsCap::supported)
+        gu_confirmed = true;
+      else if (cap == HostReadsCap::unknown)
+        gu_unverified = true;
+    }
+    if (gu_confirmed) {
       out.any_cpu = true;
-      if (elig.down && payload_readable(f.down)) out.any_down = true;
+      if (elig.down) {
+        const MatGrantInfo d_info = mat_grant_info(f.down, f.n_experts);
+        if (d_info.readable && (!d_info.needs_grant || get_host_reads_cap() != HostReadsCap::refused))
+          out.any_down = true;
+      }
+    } else if (gu_unverified) {
+      out.any_unverified = true;
+      if (elig.down && mat_grant_info(f.down, f.n_experts).readable) out.any_down = true;
     }
   }
   return out;
@@ -3011,13 +3064,19 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
   // ABI 72: the executable path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu
   // including any mapped -> CPU fallback in plan_offload and hybrid -> mapped fallback when no cold layer is eligible
-  // for CPU gate|up) and, where auto chose from the machine's rates (kept: no probe here), them.
-  const bool hybrid_live =
-      offload.direct && bo.expert_hybrid > 0 && analyze_hybrid_layers(*desc, bo, offload.direct, &offload).any_cpu;
-  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
-  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
-                   : offload.direct   ? int32_t(hybrid_live ? ExpertPath::hybrid : ExpertPath::mapped)
-                                      : 0;
+  // for CPU gate|up or grant_host_reads is refused on this device; unresolved when an eligible layer needs a host-read
+  // grant whose device capability could not be verified) and, where auto chose from the machine's rates, them.
+  const HybridLayerAnalysis hybrid_analysis =
+      (offload.direct && bo.expert_hybrid > 0) ? analyze_hybrid_layers(*desc, bo, offload.direct, &offload)
+                                               : HybridLayerAnalysis{};
+  const bool cold_path_unresolved = !offload.cold.pairs && offload.direct && bo.expert_hybrid > 0 &&
+                                    !hybrid_analysis.any_cpu && hybrid_analysis.any_unverified;
+  out->cold_pad = cold_path_unresolved ? 0 : FLYX_ESTIMATE_COLD_PATH_RESOLVED;
+  out->cold_path = offload.cold.pairs        ? int32_t(ExpertPath::cpu)
+                   : !offload.direct         ? 0
+                   : cold_path_unresolved    ? 0
+                   : hybrid_analysis.any_cpu ? int32_t(ExpertPath::hybrid)
+                                             : int32_t(ExpertPath::mapped);
   if (bo.expert_path_chosen) {
     const bool drafter_free = cpu_path_bit_identical(*desc, bo);
     const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
@@ -3043,7 +3102,7 @@ namespace {
 size_t estimate_hybrid_graph_mult(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
                                   int ddr_available, const OffloadPlan* offload) {
   const HybridLayerAnalysis a = analyze_hybrid_layers(desc, bo, mapped_experts, offload);
-  if (!a.any_cpu) return 1;
+  if (!a.any_cpu && !a.any_unverified) return 1;
   const bool hybrid_timed =
       bo.expert_hybrid_share == -3 &&
       (ddr_available >= 0 ? (ddr_available != 0) : (cached_ddr_envelope_available(bo) != 0));

@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/prefill_slab.h"
@@ -572,14 +573,40 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
   owned.h = 0;
 }
 
-bool grant_host_reads(const DevicePieces& pieces, size_t page) {
-  const Vmm& v = vmm();
+namespace {
+std::mutex g_probe_mu;
+int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
+int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
+std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
+std::unordered_map<int, HostReadsCap> g_host_reads_cap;  // under g_probe_mu: per-device grant_host_reads capability
+std::atomic<bool> g_host_reads_refuse_for_test{false};
+
+CUresult grant_host_reads_raw(const Vmm& v, const DevicePieces& pieces, size_t page) {
+  if (g_host_reads_refuse_for_test.load(std::memory_order_relaxed)) return CUDA_ERROR_NOT_SUPPORTED;
   CUmemAccessDesc access[2]{};
   access[0].location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
   access[1].location = {CU_MEM_LOCATION_TYPE_HOST, 0};
   access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;  // read-only lets the driver fault copying into the page
-  return v.set_access(CUdeviceptr(pieces.va + page * v.gran), v.gran, access, 2) == CUDA_SUCCESS;
+  return v.set_access(CUdeviceptr(pieces.va + page * v.gran), v.gran, access, 2);
+}
+
+void record_host_reads_cap_locked(int device, CUresult r) {
+  if (r == CUDA_SUCCESS)
+    g_host_reads_cap[device] = HostReadsCap::supported;
+  else if (r != CUDA_ERROR_OUT_OF_MEMORY)
+    g_host_reads_cap[device] = HostReadsCap::refused;
+}
+}  // namespace
+
+bool grant_host_reads(const DevicePieces& pieces, size_t page) {
+  const Vmm& v = vmm();
+  const CUresult r = grant_host_reads_raw(v, pieces, page);
+  if (r != CUDA_ERROR_OUT_OF_MEMORY) {
+    std::lock_guard<std::mutex> lock(g_probe_mu);
+    record_host_reads_cap_locked(v.device, r);
+  }
+  return r == CUDA_SUCCESS;
 }
 
 void expert_page_check(int result, bool host, size_t bytes, const char* what) {
@@ -613,13 +640,6 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out) {
   }, /*device_only=*/false);
 }
 
-namespace {
-std::mutex g_probe_mu;
-int g_probe = -1;                    // under g_probe_mu: 1 the driver maps expert pages, 0 it does not, -1 not known yet
-int g_probe_short = 0;               // under g_probe_mu: probes refused for want of host memory so far
-std::string g_expert_pages_refusal;  // under g_probe_mu: why the probe refused
-}  // namespace
-
 // The driver's answer is probed once it is wanted and kept once it is definite; a later refusal of device pieces turns
 // VMM off for the process (map_range sets g_vmm_fallback), and then expert_pages maps nothing either, so the plan takes
 // the CPU path rather than fail to load.  A probe the driver refuses is the same, no mapped experts and its reason kept
@@ -633,7 +653,11 @@ bool expert_pages_supported() {
     try {
       DevicePieces probe;
       g_probe = expert_pages(vmm_granularity(), 0, &probe) != nullptr ? 1 : 0;
-      if (g_probe) g_expert_pages_refusal.clear();
+      if (g_probe) {
+        g_expert_pages_refusal.clear();
+        const Vmm& v = vmm();
+        record_host_reads_cap_locked(v.device, grant_host_reads_raw(v, probe, 0));
+      }
     } catch (const OutOfHostMemory& e) {
       g_expert_pages_refusal = std::string("the driver refused a host-backed page of experts: ") + e.what();
       if (++g_probe_short >= kProbeShortTries) g_probe = 0;
@@ -644,6 +668,36 @@ bool expert_pages_supported() {
     }
   }
   return g_probe == 1 && vmm_supported();
+}
+
+HostReadsCap expert_host_reads_capability() {
+  if (!vmm_supported()) return HostReadsCap::refused;
+  const Vmm& v = vmm();
+  std::lock_guard<std::mutex> lock(g_probe_mu);
+  if (const auto it = g_host_reads_cap.find(v.device); it != g_host_reads_cap.end() && it->second != HostReadsCap::unknown)
+    return it->second;
+  try {
+    DevicePieces probe;
+    if (expert_pages(vmm_granularity(), 0, &probe) != nullptr) {
+      const CUresult r = grant_host_reads_raw(v, probe, 0);
+      record_host_reads_cap_locked(v.device, r);
+      if (const auto it = g_host_reads_cap.find(v.device); it != g_host_reads_cap.end()) return it->second;
+    }
+  } catch (const std::exception&) {
+    // Transient allocation/mapping failure: leave uncached so callers treat host-read support as unverified.
+  }
+  return HostReadsCap::unknown;
+}
+
+void host_reads_refuse_for_test(bool on) {
+  std::lock_guard<std::mutex> lock(g_probe_mu);
+  g_host_reads_refuse_for_test.store(on, std::memory_order_relaxed);
+  g_host_reads_cap.clear();
+}
+
+void host_reads_reset_probe_for_test() {
+  std::lock_guard<std::mutex> lock(g_probe_mu);
+  g_host_reads_cap.clear();
 }
 
 void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }

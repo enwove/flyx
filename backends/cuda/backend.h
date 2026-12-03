@@ -807,6 +807,16 @@ void expert_page_check(int result, bool host, size_t bytes, const char* what);
 // The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
 // remap drops them.  False where the driver refuses.
 bool grant_host_reads(const DevicePieces& pieces, size_t page);
+// Per-device capability for granting CPU reads on host-backed VMM expert pages (grant_host_reads): cached per device
+// ordinal once verified (supported or refused); unknown when the probe could not run (e.g., transient host-memory
+// shortage) rather than guessing.
+enum class HostReadsCap { unknown, supported, refused };
+HostReadsCap expert_host_reads_capability();
+// Tests: force grant_host_reads() to refuse (as a driver denying CPU access to a VMM VA) and clear the cached
+// per-device capability so both estimate_load() and MappedExperts::start_hybrid() observe the refusal.
+void host_reads_refuse_for_test(bool on);
+// Tests: clear the cached per-device host-read capability so the next estimate/probe re-verifies it.
+void host_reads_reset_probe_for_test();
 // Whether the device maps memory in pieces (VMM: its capability and the driver's functions), and the floor
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).

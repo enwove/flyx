@@ -7049,13 +7049,117 @@ void mapped_cold_bytes_curve() {
                 c_map[0].hybrid_gu == 0.0 && c_map[0].hybrid_gu_down == 0.0 && c_map[0].hybrid_whole == 0.0,
             "M5 hybrid buckets: expert_hybrid=0 places all cold bytes in mapped_only");
 
-    // Hybrid CPU workers require host-readable mapped expert pages (grant_host_reads); probe explicitly rather than
-    // assuming expert_pages_supported() guarantees it on every driver.
-    bool host_reads_ok = false;
+    // 6a) Round-10 M1: shared per-device host-read (grant_host_reads) capability probe in estimate_load().cold_path.
+    //     (i) Persistent driver refusal of grant_host_reads on an eligible paged Q8_0 gate|up with a successful GPU
+    //         mapping must resolve estimate_load().cold_path to 1 (mapped), matching live plan_facts().path == 1.
+    //     (ii) Transient host-read probe failure (unverified capability) must leave cold_pad/cold_path unresolved (0/0).
+    //     (iii) Separate Q8_0 gate/up whose payload pages are all device-resident (scales in device memory) with a
+    //           larger BF16 down plane on host needs no VMM host-read grant, so both estimate_load().cold_path and
+    //           live plan_facts().path resolve to 2 (hybrid) even while grant_host_reads is refused.
     {
-      DevicePieces probe;
-      if (expert_pages(gran, 0, &probe) != nullptr) host_reads_ok = grant_host_reads(probe, 0);
+      struct HostReadsTestGuard {
+        ~HostReadsTestGuard() {
+          vmm_fault_for_test(0, 0, 0);
+          host_reads_refuse_for_test(false);
+        }
+      } guard;
+
+      flyx_open_options hyb_opts{};
+      hyb_opts.options = "head_cert=0,blocks=packed,expert_profile=0,expert_path=hybrid";
+      hyb_opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+
+      // (i) Known refusal -> resolved mapped (1), matching live open with GPU mapping.
+      host_reads_refuse_for_test(true);
+      flyx_load_estimate est_ref{};
+      require(api->estimate_load(&d, &hyb_opts, 8ull << 30, 8ull << 30, &est_ref) == 0,
+              "R10 M1 host-read refusal: estimate_load succeeds");
+      flyx_bmodel* m_ref = nullptr;
+      require(api->open(&d, &hyb_opts, &m_ref) == 0 && m_ref != nullptr,
+              "R10 M1 host-read refusal: open succeeds with GPU mapping");
+      const bool ref_mapped = m_ref->offload && m_ref->offload->maps_experts();
+      const bool ref_no_hybrid = ref_mapped && m_ref->offload->mapped_experts().hybrid() == nullptr;
+      flyx_plan_facts pf_ref{};
+      require(api->plan_facts(m_ref, &pf_ref) == 0, "R10 M1 host-read refusal: plan_facts()");
+      api->close(m_ref);
+      require(ref_mapped && ref_no_hybrid && pf_ref.path == 1 &&
+                  est_ref.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED && est_ref.cold_path == pf_ref.path,
+              "R10 M1 host-read refusal: estimate_load().cold_path (1=mapped) matches live plan_facts().path");
+
+      // (iii) Eligible separate gate/up with zero host pages (grant not needed) stays hybrid (2) under refusal.
+      {
+        const int H_ng = 256;
+        const int I_ng = std::max<int>(64, int(((size_t(9) * gran) / (size_t(5) * 40 * size_t(H_ng)) / 32) * 32));
+        const size_t gate_stride = size_t(I_ng) * size_t(H_ng);
+        const size_t down_stride = size_t(2) * gate_stride;
+        const int E_ng = int((size_t(18) * gran) / (size_t(10) * gate_stride));
+        const int hot_ng = int((size_t(3) * gran + down_stride - 1) / down_stride);
+        const int top_k_ng = std::min(4, E_ng - 1);
+        require(E_ng >= 6 && hot_ng > 0 && hot_ng < E_ng, "R10 M1 grant-not-needed: valid geometry");
+        const std::vector<uint16_t> ng_router(size_t(E_ng) * H_ng, 0);
+        const std::vector<uint8_t> ng_gate(size_t(E_ng) * size_t(I_ng) * (H_ng / 32) * 34, 0);
+        const std::vector<uint8_t> ng_up(ng_gate.size(), 0);
+        const std::vector<uint16_t> ng_down(size_t(E_ng) * size_t(H_ng) * size_t(I_ng), 0);
+        flyx_tensor_view tv_ng_router{"ng_router", FLYX_DT_BF16, 2, {E_ng, H_ng}, ng_router.data(), ng_router.size() * 2};
+        flyx_tensor_view tv_ng_gate{"ng_gate", FLYX_DT_GGML_Q8_0, 3, {E_ng, I_ng, H_ng}, ng_gate.data(), ng_gate.size()};
+        flyx_tensor_view tv_ng_up{"ng_up", FLYX_DT_GGML_Q8_0, 3, {E_ng, I_ng, H_ng}, ng_up.data(), ng_up.size()};
+        flyx_tensor_view tv_ng_down{"ng_down", FLYX_DT_BF16, 3, {E_ng, H_ng, I_ng}, ng_down.data(), ng_down.size() * 2};
+        flyx_weight ng_weights[] = {{&tv_embed}, {&tv_norm}, {&tv_ng_router}, {&tv_ng_gate},
+                                    {&tv_ng_up}, {&tv_ng_down}, {&tv_head}};
+        ng_weights[3].activations = FLYX_ACT_Q8;
+        ng_weights[4].activations = FLYX_ACT_Q8;
+        flyx_block ng_blocks[3]{};
+        ng_blocks[0] = blocks[0];
+        ng_blocks[1] = blocks[1];
+        ng_blocks[1].moe.hidden = H_ng;
+        ng_blocks[1].moe.inter = I_ng;
+        ng_blocks[1].moe.n_experts = E_ng;
+        ng_blocks[1].moe.top_k = top_k_ng;
+        ng_blocks[1].moe.separate_gate_up = 1;
+        ng_blocks[1].moe.gate_up = -1;
+        ng_blocks[1].moe.gate = 3;
+        ng_blocks[1].moe.up = 4;
+        ng_blocks[1].moe.down = 5;
+        ng_blocks[2] = blocks[2];
+        ng_blocks[2].head.w = 6;
+        flyx_model_desc d_ng{};
+        d_ng.hidden = H_ng;
+        d_ng.vocab = V;
+        d_ng.weights = ng_weights;
+        d_ng.n_weights = 7;
+        d_ng.blocks = ng_blocks;
+        d_ng.n_blocks = 3;
+        flyx_open_options ng_opts{};
+        ng_opts.options = "head_cert=0,blocks=packed,expert_profile=0,expert_path=hybrid";
+        ng_opts.gpu_experts_plus_one = flyx_encode_cap(hot_ng);
+        flyx_load_estimate est_ng{};
+        require(api->estimate_load(&d_ng, &ng_opts, 8ull << 30, 8ull << 30, &est_ng) == 0,
+                "R10 M1 grant-not-needed: estimate_load succeeds");
+        flyx_bmodel* m_ng = nullptr;
+        require(api->open(&d_ng, &ng_opts, &m_ng) == 0 && m_ng != nullptr,
+                "R10 M1 grant-not-needed: open succeeds");
+        flyx_plan_facts pf_ng{};
+        require(api->plan_facts(m_ng, &pf_ng) == 0, "R10 M1 grant-not-needed: plan_facts()");
+        api->close(m_ng);
+        require(pf_ng.path == 2 && est_ng.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
+                    est_ng.cold_path == pf_ng.path,
+                "R10 M1 grant-not-needed: estimate_load().cold_path (2=hybrid) matches live plan_facts().path");
+      }
+
+      // (ii) Unverified host-read probe (transient OOM faulting the probe page) -> unresolved (0/0).
+      host_reads_refuse_for_test(false);
+      host_reads_reset_probe_for_test();
+      vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);
+      flyx_load_estimate est_unv{};
+      require(api->estimate_load(&d, &hyb_opts, 8ull << 30, 8ull << 30, &est_unv) == 0,
+              "R10 M1 unverified probe: estimate_load succeeds");
+      vmm_fault_for_test(0, 0, 0);
+      require(est_unv.cold_pad == 0 && est_unv.cold_path == 0,
+              "R10 M1 unverified probe: estimate_load leaves cold_path unresolved (0/0)");
     }
+
+    // Hybrid CPU workers require host-readable mapped expert pages (grant_host_reads); probe via the shared capability
+    // check rather than assuming expert_pages_supported() guarantees it on every driver.
+    const bool host_reads_ok = expert_host_reads_capability() == HostReadsCap::supported;
     if (!host_reads_ok) {
       std::printf("  skip M5/M6 hybrid buckets: grant_host_reads unavailable on this driver\n");
     } else {
