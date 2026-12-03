@@ -68,9 +68,10 @@ bool expert_choice_placement_invariant(const ExpertChoice& c);
 // What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under the tensor-core rounds; the GPU
 // order is the CPU path's; the exact SiTU acts only on 8-bit rounds (GGML blocks, NVFP4 under q8).
 std::string expert_choice_caveat(const ExpertChoice& c);
-// The predicted seconds per byte of a round's cold experts under c, from the rates (expert_path_times with c's own
+// The predicted seconds per GB of a round's cold experts under c, from the rates (expert_path_times with c's own
 // CPU-side rates); infinity where a rate it needs is not measured.
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows = 1);
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows = 1,
+                                      double gu_share = 2.0 / 3.0);
 
 // The CPU path where its effective visit-level rate at the load's round row count clears its threshold against the
 // fastest non-CPU path (mapped or hybrid).  Against mapped it needs kCpuPathRatio of the mapped read rate: its cold
@@ -84,7 +85,7 @@ constexpr double kCpuPathRatio = 0.7, kCpuVsHybridRatio = 0.85, kHybridPathMargi
 // visit rates are not populated).
 double cpu_rate_at(const PathRates& r, int round_rows = 1);
 // The choice from the rates at round_rows.  cpu false: the faster of mapped and hybrid (CPU path refused).
-ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu = true);
+ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu = true, double gu_share = 2.0 / 3.0);
 ExpertPath choose_expert_path(const PathRates& r, bool cpu = true);
 // Whether the CPU path's host bytes (its pinned bank planes, and the CPU kernels' own copy of the cold experts in the
 // file's blocks, pageable: twice the mapped path's pages) fit in kCpuPathHostShare of the host room the core gives
@@ -101,13 +102,17 @@ bool cpu_path_fits_host(uint64_t cpu_host_bytes, uint64_t host_room);
 // take must fit in kCpuPathHostShare of the commit headroom (the commit limit less the commit charge; 0: not
 // measured, no limit).
 bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64_t commit_headroom);
-// The predicted seconds per byte of each path at round_rows, for the report.
-void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu);
+// The predicted seconds per GB of each path at round_rows, for the report.
+void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu,
+                       double gu_share = 2.0 / 3.0);
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
 // and down, and some experts are left past the residency cap.
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
+// Fraction of cold expert bytes held by gate|up (or gate + up) vs total cold expert bytes (gate|up + down) across MoE
+// blocks with cold experts past gpu_experts; defaults to 2/3 when no cold bytes are present.
+double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts);
 
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of

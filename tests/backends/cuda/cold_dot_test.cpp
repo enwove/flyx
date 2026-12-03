@@ -175,6 +175,70 @@ int main() {
       test::check(cuda::choose_expert_path(mapped_only, 1) == ExpertPath::cpu &&
                       cuda::choose_expert_path(mapped_only, 1, false) == ExpertPath::hybrid,
                   "expert path: choose_expert_path honors link_mapped even when r.link is 0");
+      // M6: byte-weighted gate|up share across homogeneous, mixed-precision, and separate gate/up MoE layers.
+      {
+        flyx_tensor_view t_gu{}, t_gate{}, t_up{}, t_down_nvfp4{}, t_down_q8{};
+        t_gu.dtype = FLYX_DT_GGML_NVFP4;
+        t_gu.nbytes = 7200;
+        t_gate.dtype = FLYX_DT_GGML_NVFP4;
+        t_gate.nbytes = 3600;
+        t_up.dtype = FLYX_DT_GGML_NVFP4;
+        t_up.nbytes = 3600;
+        t_down_nvfp4.dtype = FLYX_DT_GGML_NVFP4;
+        t_down_nvfp4.nbytes = 3600;
+        t_down_q8.dtype = FLYX_DT_GGML_Q8_0;
+        t_down_q8.nbytes = 6800;
+        flyx_weight ws[5]{};
+        ws[0].t = &t_gu;
+        ws[1].t = &t_down_nvfp4;
+        ws[2].t = &t_down_q8;
+        ws[3].t = &t_gate;
+        ws[4].t = &t_up;
+        flyx_block b_hom{};
+        b_hom.kind = FLYX_BLOCK_MOE;
+        b_hom.moe.n_experts = 8;
+        b_hom.moe.gate_up = 0;
+        b_hom.moe.down = 1;
+        flyx_model_desc d_hom{};
+        d_hom.n_blocks = 1;
+        d_hom.blocks = &b_hom;
+        d_hom.n_weights = 5;
+        d_hom.weights = ws;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_hom, 4) - (2.0 / 3.0)) < 1e-12 &&
+                        std::abs(cuda::nvfp4_expert_gu_share(d_hom, 8) - (2.0 / 3.0)) < 1e-12,
+                    "M6: homogeneous NVFP4 gu_share == 2/3 (and falls back to 2/3 when all resident)");
+        flyx_block b_mix = b_hom;
+        b_mix.moe.down = 2;  // Q8_0 down: 7200 / (7200 + 6800) = 18 / 35
+        flyx_model_desc d_mix = d_hom;
+        d_mix.blocks = &b_mix;
+        const double want_mix = 7200.0 / (7200.0 + 6800.0);
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_mix, 4) - want_mix) < 1e-12,
+                    "M6: mixed NVFP4 gate|up + Q8_0 down uses byte-weighted gu_share");
+        flyx_block b_sep{};
+        b_sep.kind = FLYX_BLOCK_MOE;
+        b_sep.moe.n_experts = 8;
+        b_sep.moe.separate_gate_up = 1;
+        b_sep.moe.gate = 3;
+        b_sep.moe.up = 4;
+        b_sep.moe.down = 2;
+        flyx_model_desc d_sep = d_hom;
+        d_sep.blocks = &b_sep;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_sep, 4) - want_mix) < 1e-12,
+                    "M6: separate gate + up sums both tensors against down");
+        // Verify smaller gu_share increases hybrid time (less of the expert benefits from CPU overlap) and can flip
+        // hybrid -> mapped when down dominates bytes.
+        PathRates hy;
+        hy.link = hy.link_mapped = 40.0;
+        hy.cpu = hy.cpu_r1 = hy.cpu_r4 = 10.0;  // keep CPU out of contention
+        hy.hybrid_link = 40.0;
+        hy.hybrid_exact = 40.0;  // 2x aggregate on gate|up => at gu=2/3 speedup is 1 / (1/3 + 1/3) = 1.5x > 1.25x
+        double m1, h1, c1, m2, h2, c2;
+        cuda::expert_path_times(hy, 1, &m1, &h1, &c1, 2.0 / 3.0);
+        cuda::expert_path_times(hy, 1, &m2, &h2, &c2, 0.30);  // at gu=0.30 speedup is 1 / (0.15 + 0.70) = 1.176x < 1.25x
+        test::check(h2 > h1 && cuda::choose_expert_path(hy, 1, true, 2.0 / 3.0) == ExpertPath::hybrid &&
+                        cuda::choose_expert_path(hy, 1, true, 0.30) == ExpertPath::mapped,
+                    "M6: lower byte-weighted gu_share increases hybrid time and flips borderline hybrid to mapped");
+      }
     }
 
     // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same

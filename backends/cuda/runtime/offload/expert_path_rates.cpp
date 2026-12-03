@@ -999,10 +999,11 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     // arithmetic contracts on the same split.
     const bool drafter_free = cpu_path_bit_identical(d, *o);
     const int round_rows = drafter_free ? std::max(1, o->round_rows) : 1;
-    path = choose_expert_path(r, round_rows);
+    const double gu_share = nvfp4_expert_gu_share(d, o->gpu_experts);
+    path = choose_expert_path(r, round_rows, true, gu_share);
     o->expert_path_chosen = true;
     double mapped, hybrid, cpu;
-    expert_path_times(r, round_rows, &mapped, &hybrid, &cpu);
+    expert_path_times(r, round_rows, &mapped, &hybrid, &cpu, gu_share);
     int n = std::snprintf(
         reason, sizeof(reason),
         "auto (%d-row rounds%s, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
@@ -1037,7 +1038,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       if (!guard_why.empty()) {
         o->expert_cpu_refused = true;
         o->expert_cpu_refusal = guard_why;
-        path = choose_expert_path(r, round_rows, false);
+        path = choose_expert_path(r, round_rows, false, gu_share);
         if (n > 0 && size_t(n) < sizeof(reason))
           std::snprintf(reason + n, sizeof(reason) - size_t(n), "; not the CPU path: %s", guard_why.c_str());
       }

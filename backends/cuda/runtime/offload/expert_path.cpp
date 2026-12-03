@@ -49,20 +49,23 @@ double cpu_rate_at(const PathRates& r, int round_rows) {
   return r.cpu;
 }
 
-void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu) {
+void expert_path_times(const PathRates& r, int round_rows, double* mapped, double* hybrid, double* cpu,
+                       double gu_share) {
   const double mapped_link = r.link_mapped > 0 ? r.link_mapped : r.link;
   *mapped = mapped_link > 0 ? 1 / mapped_link : INFINITY;
   const double cpu_rate = cpu_rate_at(r, round_rows);
   *cpu = cpu_rate > 0 ? 1 / cpu_rate : INFINITY;
   *hybrid = *mapped;
-  // SwiGLU cold bytes are 2/3 gate|up and 1/3 down.  The hybrid splits gate|up between GPU and CPU workers running
-  // concurrently over host DDR (balanced at aggregate rate hybrid_link + hybrid_exact), then runs down serially on the
-  // GPU over mapped pages after SiTU.
+  const double gu = std::clamp(std::isfinite(gu_share) ? gu_share : (2.0 / 3.0), 0.0, 1.0);
+  const double down = 1.0 - gu;
+  // The hybrid splits gate|up (byte fraction `gu`) between GPU and CPU workers running concurrently over host DDR
+  // (aggregate rate hybrid_link + hybrid_exact), then runs down (fraction `1 - gu`) serially on the GPU over mapped
+  // pages after SiTU.
   if (mapped_link > 0 && r.hybrid_link > 0 && r.hybrid_exact > 0) {
-    const double t = (2.0 / 3.0) / (r.hybrid_link + r.hybrid_exact) + (1.0 / 3.0) / mapped_link;
+    const double t = gu / (r.hybrid_link + r.hybrid_exact) + down / mapped_link;
     *hybrid = std::min(*mapped, t);
   } else if (mapped_link > 0 && r.exact > 0) {
-    double t = (2.0 / 3.0) / (mapped_link + r.exact) + (1.0 / 3.0) / mapped_link;
+    double t = gu / (mapped_link + r.exact) + down / mapped_link;
     if (r.cpu > 0) t = std::max(t, 1 / r.cpu);  // fallback when concurrent DDR was not measured
     *hybrid = std::min(*mapped, t);
   }
@@ -97,7 +100,7 @@ std::string expert_choice_caveat(const ExpertChoice& c) {
   return s;
 }
 
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows) {
+double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows, double gu_share) {
   PathRates v = r;
   v.cpu = c.cpu_gpu_order ? r.cpu_gpu : r.cpu_ggml;
   v.cpu_r1 = c.cpu_gpu_order ? r.cpu_gpu_r1 : r.cpu_ggml_r1;
@@ -106,15 +109,15 @@ double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c,
   v.hybrid_link = c.rounds == 2 ? r.hybrid_link_q8 : c.rounds == 1 ? r.hybrid_link_vec : 0;
   v.hybrid_exact = c.rounds == 2 ? r.hybrid_exact_q8 : c.rounds == 1 ? r.hybrid_exact_vec : 0;
   double mapped, hybrid, cpu;
-  expert_path_times(v, round_rows, &mapped, &hybrid, &cpu);
+  expert_path_times(v, round_rows, &mapped, &hybrid, &cpu, gu_share);
   return c.path == ExpertPath::cpu ? cpu : c.path == ExpertPath::hybrid ? hybrid : mapped;
 }
 
-ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu_allowed) {
+ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu_allowed, double gu_share) {
   const double mapped_rate = r.link_mapped > 0 ? r.link_mapped : r.link;
   if (!(mapped_rate > 0)) return ExpertPath::mapped;
   double mapped, hybrid, cpu;
-  expert_path_times(r, round_rows, &mapped, &hybrid, &cpu);
+  expert_path_times(r, round_rows, &mapped, &hybrid, &cpu, gu_share);
   const bool use_hybrid = hybrid * kHybridPathMargin < mapped;
   const double gpu_rate = use_hybrid ? 1.0 / hybrid : mapped_rate;
   const double cpu_rate = cpu_rate_at(r, round_rows);
@@ -152,6 +155,23 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
     }
   }
   return cold && all && 2 * nvfp4 >= all;
+}
+
+double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts) {
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return 2.0 / 3.0;
+  double gu = 0, down = 0;
+  auto wbytes = [&](int w) -> double {
+    return (w >= 0 && w < d.n_weights && d.weights[w].t) ? double(d.weights[w].t->nbytes) : 0.0;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    if (f.n_experts <= 0 || gpu_experts >= f.n_experts) continue;
+    const double cold_frac = double(f.n_experts - std::max(0, gpu_experts)) / double(f.n_experts);
+    gu += cold_frac * (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up));
+    down += cold_frac * wbytes(f.down);
+  }
+  return (gu + down) > 0 ? gu / (gu + down) : (2.0 / 3.0);
 }
 
 bool nvfp4_expert_file(const flyx_model_desc& d) {
