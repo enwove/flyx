@@ -6232,6 +6232,44 @@ void mapped_cold_bytes_curve() {
                       std::abs(bc_target[size_t(cap)].mapped_only - p_curve[size_t(cap)].mapped_only) <= 1.0,
                   "M2(b) resident target bank: target_only=1 curve matches fresh plain target across all caps 0..E");
         }
+
+        // Single-bank nonuniform prior counterexample: logical IDs 1..28 weight 1 and 0, 29..31 weight 0.
+        // Sorting the prior predicts 0 host bytes at cap=28, whereas a fresh plain open leaves ID 28 on host under
+        // ExpertOrder::update + thresholded promote(Load). target_only=1 must return unavailable (0), not false zero.
+        std::array<uint16_t, E> shifted_prior{};
+        for (int e = 1; e <= 28; ++e) shifted_prior[size_t(e)] = 1;
+        flyx_block sh_big_blocks[9];
+        std::copy(std::begin(big_blocks), std::end(big_blocks), sh_big_blocks);
+        sh_big_blocks[1].moe.expert_prior = shifted_prior.data();
+        flyx_model_desc sh_bmd = bmd;
+        sh_bmd.blocks = sh_big_blocks;
+        flyx_block sh_plain_blocks[3];
+        std::copy(blocks, blocks + 3, sh_plain_blocks);
+        sh_plain_blocks[1].moe.expert_prior = shifted_prior.data();
+        flyx_model_desc sh_pd = pd;
+        sh_pd.blocks = sh_plain_blocks;
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        opts.gpu_experts_plus_one = flyx_encode_cap(28);
+        flyx_bmodel* bmm_sh = nullptr;
+        require(api->open(&sh_bmd, &opts, &bmm_sh) == 0 && bmm_sh != nullptr,
+                "M2(b) nonuniform 1..28 prior: open drafted model at cap=28");
+        require(std::get<MoeBlock>(bmm_sh->blocks[1]).mapped == nullptr &&
+                    std::get<MoeBlock>(bmm_sh->blocks[4]).mapped != nullptr,
+                "M2(b) nonuniform 1..28 prior: target bank stays resident while larger draft bank takes cold slots");
+        std::vector<flyx_cold_bytes_point> bc_sh(size_t(E) + 1);
+        require(api->expert_cold_bytes(bmm_sh, 1, bc_sh.data(), E + 1) == 0,
+                "M2(b) nonuniform 1..28 prior: target_only=1 returns unavailable (0) instead of false-zero sorted prior");
+        api->close(bmm_sh);
+
+        flyx_bmodel* pm_sh = nullptr;
+        require(api->open(&sh_pd, &opts, &pm_sh) == 0 && pm_sh != nullptr,
+                "M2(b) nonuniform 1..28 prior: open fresh plain target model at cap=28");
+        flyx_memory_info pmi_sh{};
+        require(api->memory(pm_sh, &pmi_sh) == 0 && pmi_sh.mapped_cold_bytes_per_token > 0.0,
+                "M2(b) nonuniform 1..28 prior: fresh plain open leaves logical ID 28 on host (>0 bytes/tok)");
+        api->close(pm_sh);
+        std::filesystem::remove_all(tmp_dir, ec);
       }
 
       // M2(c): Plain-open demand rules for newly cold target banks:
@@ -6364,6 +6402,47 @@ void mapped_cold_bytes_curve() {
         require(api->expert_cold_bytes(mmm2, 1, mc_both.data(), E + 1) == 0,
                 "M2(c) two-prior banks: target_only=1 returns unavailable (0) when 2+ cold target banks share priors");
         api->close(mmm2);
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        // (3b) Reversed mixed-prior: newly cold target bank A has NO prior while already-attached target bank B has a
+        //      concentrated prior on 0..3. Drafted open admits B's prior (has_prior_==true), whereas a fresh plain open
+        //      disables file priors for both A and B (plain_has_prior==false), so target_only=1 must return 0.
+        mb[1].moe.expert_prior = nullptr;
+        mb[2].moe.expert_prior = conc_prior.data();
+        opts.gpu_experts_plus_one = flyx_encode_cap(26);
+        flyx_bmodel* mmm_rev = nullptr;
+        require(api->open(&mmd, &opts, &mmm_rev) == 0 && mmm_rev != nullptr,
+                "M2(c) reversed mixed-prior: open drafted model at cap=26");
+        require(std::get<MoeBlock>(mmm_rev->blocks[1]).mapped == nullptr &&
+                    std::get<MoeBlock>(mmm_rev->blocks[2]).mapped != nullptr &&
+                    std::get<MoeBlock>(mmm_rev->blocks[5]).mapped != nullptr,
+                "M2(c) reversed mixed-prior: bank A stays resident while prior-bearing bank B and draft are mapped");
+        std::vector<flyx_cold_bytes_point> mc_rev(size_t(E) + 1);
+        require(api->expert_cold_bytes(mmm_rev, 1, mc_rev.data(), E + 1) == 0,
+                "M2(c) reversed mixed-prior: target_only=1 returns unavailable (0) when plain open drops B's prior");
+        api->close(mmm_rev);
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        // (3c) Unreadable profile directory fails closed when the OS enforces directory read permissions.
+        mb[1].moe.expert_prior = conc_prior.data();
+        mb[2].moe.expert_prior = nullptr;
+        opts.gpu_experts_plus_one = flyx_encode_cap(26);
+        flyx_bmodel* mmm_perm = nullptr;
+        require(api->open(&mmd, &opts, &mmm_perm) == 0 && mmm_perm != nullptr,
+                "M2(c) unreadable profile dir: open drafted model at cap=26");
+        std::filesystem::create_directories(tmp_dir, ec);
+        std::filesystem::permissions(tmp_dir, std::filesystem::perms::none, std::filesystem::perm_options::replace, ec);
+        std::error_code probe_ec;
+        std::filesystem::directory_iterator probe_it(tmp_dir, probe_ec);
+        (void)probe_it;
+        if (probe_ec) {
+          std::vector<flyx_cold_bytes_point> mc_perm(size_t(E) + 1);
+          require(api->expert_cold_bytes(mmm_perm, 1, mc_perm.data(), E + 1) == 0,
+                  "M2(c) unreadable profile dir: directory_iterator error fails closed (returns 0)");
+        }
+        std::filesystem::permissions(tmp_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace,
+                                     ec);
+        api->close(mmm_perm);
         std::filesystem::remove_all(tmp_dir, ec);
 
         // (4) L9: retained resident-bank prior storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or

@@ -1264,8 +1264,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   // (target_only=true) once a larger draft MoE bank is removed from split_.
   struct SyntheticBank {
     const ResidentBank* rb = nullptr;
-    std::vector<double> uniform_share;
-    std::vector<double> prior_share;
+    bool has_prior = false;
+    bool has_nonuniform_prior = false;
   };
   std::vector<SyntheticBank> synthetic_banks;
   bool has_other_profile = false;
@@ -1275,33 +1275,52 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       if (histograms_.count(pair) != 0 || rb.experts == 0 || rb.target_top_k_sum == 0) continue;
       SyntheticBank sb;
       sb.rb = &rb;
-      sb.uniform_share.assign(rb.experts, 1.0 / double(rb.experts));
-      if (profiles_enabled_ && !rb.prior.empty()) {
-        std::vector<uint64_t> sc(rb.prior.begin(), rb.prior.end());
-        std::sort(sc.begin(), sc.end(), std::greater<>());
-        double total = 0.0;
-        for (uint64_t v : sc) total += double(v);
-        if (total > 0.0) {
-          sb.prior_share.resize(rb.experts, 0.0);
-          for (size_t s = 0; s < rb.experts; ++s) sb.prior_share[s] = double(sc[s]) / total;
+      if (profiles_enabled_ && rb.prior.size() == rb.experts) {
+        const uint16_t first = rb.prior[0];
+        bool any_nonzero = false;
+        bool nonuniform = false;
+        for (uint16_t v : rb.prior) {
+          if (v != 0) any_nonzero = true;
+          if (v != first) nonuniform = true;
         }
+        sb.has_prior = any_nonzero;
+        sb.has_nonuniform_prior = any_nonzero && nonuniform;
       }
-      synthetic_banks.push_back(std::move(sb));
+      synthetic_banks.push_back(sb);
     }
     if (!synthetic_banks.empty() && profiles_enabled_ && !profile_.empty()) {
       std::error_code ec;
-      if (std::filesystem::is_directory(profile_, ec)) {
-        const auto own = expert_profile_file(profile_, fingerprint_);
-        for (const auto& entry : std::filesystem::directory_iterator(profile_, ec)) {
+      const bool exists = std::filesystem::exists(profile_, ec);
+      if (ec) {
+        has_other_profile = true;
+      } else if (exists) {
+        const bool is_dir = std::filesystem::is_directory(profile_, ec);
+        if (ec) {
+          has_other_profile = true;
+        } else if (is_dir) {
+          const auto own = expert_profile_file(profile_, fingerprint_);
+          std::filesystem::directory_iterator it(profile_, ec);
           if (ec) {
             has_other_profile = true;
-            break;
-          }
-          if (!entry.is_regular_file(ec)) continue;
-          const std::string name = entry.path().filename().string();
-          if (name.size() > 5 && name[0] == 'v' && name.ends_with(".bin") && entry.path() != own) {
-            has_other_profile = true;
-            break;
+          } else {
+            for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+              if (ec) {
+                has_other_profile = true;
+                break;
+              }
+              const bool reg = it->is_regular_file(ec);
+              if (ec) {
+                has_other_profile = true;
+                break;
+              }
+              if (!reg) continue;
+              const std::string name = it->path().filename().string();
+              if (name.size() > 5 && name[0] == 'v' && name.ends_with(".bin") && it->path() != own) {
+                has_other_profile = true;
+                break;
+              }
+            }
+            if (ec) has_other_profile = true;
           }
         }
       }
@@ -1648,17 +1667,24 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     }
     if (any_synthetic_cold) {
       // Under hybrid execution a newly cold formerly-resident bank has no calibrated hybrid metadata/eligibility;
-      // under a readable external plain profile, local profile heat and placement cannot be reconstructed.
+      // under a readable external plain profile (or unreadable profile directory), local heat cannot be reconstructed.
       if (hybrid_ != nullptr || has_other_profile) return 0;
       // Match load_profile()'s plain-open rule: file priors are admitted only when every cold target bank at this cap
-      // has a nonzero prior. When 2+ cold target banks all have priors, load_profile()/rank_experts() redistributes
-      // device pages globally across banks by score/bytes density, which per-bank static formulas cannot reconstruct.
+      // has a nonzero prior. Report unavailable (0) whenever exact fresh-open placement cannot be guaranteed:
+      //  - an attached cold target bank changes prior-admission state (has_prior_ != plain_has_prior, e.g. newly cold
+      //    bank lacks a prior while an attached target bank had one admitted on the drafted open);
+      //  - plain_has_prior with 2+ cold target banks (rank_experts() redistributes device pages globally across banks);
+      //  - plain_has_prior with a nonuniform newly cold prior (ExpertOrder::update + thresholded promote(Load) depends
+      //    on logical ID layout and page-gain thresholds rather than sorted slot order).
+      size_t cold_attached_target_banks = 0;
       size_t cold_target_banks = 0;
       bool all_cold_have_prior = profiles_enabled_;
+      bool any_cold_synthetic_nonuniform_prior = false;
       for (const auto& [pair, h] : histograms_) {
         if (h.target_top_ks.empty()) continue;
         const auto git = split.find(pair.first);
         if (git != split.end() && git->second.first < git->second.second) {
+          ++cold_attached_target_banks;
           ++cold_target_banks;
           if (h.prior.empty()) all_cold_have_prior = false;
         }
@@ -1667,17 +1693,20 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
         const auto git = split.find(sb.rb->gate);
         if (git != split.end() && git->second.first < git->second.second) {
           ++cold_target_banks;
-          if (sb.prior_share.empty()) all_cold_have_prior = false;
+          if (!sb.has_prior) all_cold_have_prior = false;
+          if (sb.has_nonuniform_prior) any_cold_synthetic_nonuniform_prior = true;
         }
       }
-      if (all_cold_have_prior && cold_target_banks > 1) return 0;
+      const bool plain_has_prior = profiles_enabled_ && cold_target_banks > 0 && all_cold_have_prior;
+      if (cold_attached_target_banks > 0 && has_prior_ != plain_has_prior) return 0;
+      if (plain_has_prior && (cold_target_banks > 1 || any_cold_synthetic_nonuniform_prior)) return 0;
       for (const auto& sb : synthetic_banks) {
         const ResidentBank& rb = *sb.rb;
         const auto git = split.find(rb.gate);
         if (git == split.end()) continue;
         const auto [gate_hot, gate_all] = git->second;
         if (gate_hot >= gate_all) continue;
-        const auto& slot_share = all_cold_have_prior ? sb.prior_share : sb.uniform_share;
+        const double slot_share = 1.0 / double(rb.experts);
         const double top_k = double(rb.target_top_k_sum);
         for (const auto& [w, bytes] : rb.planes) {
           if (bytes == 0) continue;
@@ -1697,7 +1726,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
             for (size_t off = p_start; off < p_end;) {
               const size_t s = off / stride;
               const size_t next = std::min(p_end, (s + 1) * stride);
-              sums[0] += top_k * slot_share[s] * double(next - off);
+              sums[0] += top_k * slot_share * double(next - off);
               off = next;
             }
           }
