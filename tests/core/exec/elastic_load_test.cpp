@@ -7922,7 +7922,7 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
 }
 
 int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
-                           flyx_backend_api& delegated);
+                           flyx_backend_api& delegated, bool* run_trailing_cpu_tests);
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
@@ -8050,7 +8050,20 @@ int main(int argc, char** argv) {
     pass_widths(model, &delegated);
     return flyx::test::finish("elastic_load_test --widths");
   }
-  return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
+  bool run_trailing_cpu_tests = false;
+  const int rc = run_main_elastic_tests(argv[0], model, probe_eo, delegated, &run_trailing_cpu_tests);
+  if (!run_trailing_cpu_tests) return rc;
+  test_qsa_fit(model, delegated);
+  test_reclaim_invariants(model, delegated);
+  test_host_keep_engine_path(model);
+  test_graph_room_and_open_options(model);
+  test_offload_drafter_policy(model, &delegated);
+  test_offload_policy_reopen_invariants(model, &delegated);
+  test_offload_policy_reclaim_h2(model);
+  test_offload_policy_m1(model);
+  test_offload_policy_m4(model);
+  test_pr129_review_fixes(model, delegated);
+  return flyx::test::finish("elastic_load_test");
 }
 
 #if defined(_MSC_VER)
@@ -8059,7 +8072,7 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
-                           flyx_backend_api& delegated) {
+                           flyx_backend_api& delegated, bool* run_trailing_cpu_tests) {
   std::string err;
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
   std::vector<int32_t> ref_tokens;
@@ -11039,17 +11052,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
                   " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
     }
-    test_qsa_fit(model, delegated);
-    test_reclaim_invariants(model, delegated);
-    test_host_keep_engine_path(model);
-    test_graph_room_and_open_options(model);
-    test_offload_drafter_policy(model, &delegated);
-    test_offload_policy_reopen_invariants(model, &delegated);
-    test_offload_policy_reclaim_h2(model);
-    test_offload_policy_m1(model);
-    test_offload_policy_m4(model);
-    test_pr129_review_fixes(model, delegated);
   }
 
-  return flyx::test::finish("elastic_load_test");
+  if (run_trailing_cpu_tests) *run_trailing_cpu_tests = true;
+  return 0;
 }
