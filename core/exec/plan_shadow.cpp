@@ -13,6 +13,27 @@
 namespace flyx {
 namespace {
 
+// The exact target bytes per position include indexed attention. Only ordinary global K/V scans that whole suffix.
+uint64_t indexed_kv_position_bytes(const flyx_model_desc& model, bool kv_fp8) {
+  std::vector<bool> seen(size_t(model.n_states), false);
+  uint64_t bytes = 0;
+  for (int i = 0; i < model.n_blocks; ++i) {
+    const flyx_block& block = model.blocks[i];
+    if (block.kind != FLYX_BLOCK_ATTN) continue;
+    const flyx_attn_block& a = block.attn;
+    if (!a.has_indexer || a.group_size <= 0 || a.token_budget <= 0 || a.kv < 0 || a.kv >= model.n_states ||
+        seen[size_t(a.kv)])
+      continue;
+    seen[size_t(a.kv)] = true;
+    const flyx_state& st = model.states[a.kv];
+    if (st.kind != FLYX_STATE_KV || st.draft || st.window > 0) continue;
+    const uint64_t head = uint64_t(st.head_dim);
+    const uint64_t head_bytes = kv_fp8 && st.layers == 1 ? head + sizeof(float) : head * sizeof(uint16_t);
+    bytes += 2 * uint64_t(st.layers) * uint64_t(st.n_kv) * head_bytes;
+  }
+  return bytes;
+}
+
 // The model's MoE visits a token (its plain round's MoE nodes: looped layers count each visit), the mean bytes of an
 // expert over them, the cold experts' bytes at `resident` experts a layer, and the full-attention states.
 plan::Shape shape_of_model(const interfaces::Model& model, double resident, const flyx_load_estimate& estimate,
@@ -44,7 +65,7 @@ plan::Shape shape_of_model(const interfaces::Model& model, double resident, cons
     s.copy_bytes = double(plan::copy_position_bytes(d, layout.method_arg ? layout.method_arg : 2));
   if (s.states > 0) {
     const uint64_t global = estimate.target_kv_bytes_per_position;
-    const uint64_t indexed = plan::indexed_kv_position_bytes(d, kv_fp8) + estimate.qsa_index_bytes_per_position;
+    const uint64_t indexed = indexed_kv_position_bytes(d, kv_fp8) + estimate.qsa_index_bytes_per_position;
     s.kv_bytes = double(global - std::min(global, indexed)) / s.states;
   }
   return s;

@@ -434,11 +434,15 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   }
   s.copy_bytes = method == FLYX_KV_READ_ALL ? 0 : plan::copy_position_bytes(d, bits ? bits : 2);
   s.kv_bytes = est.target_kv_bytes_per_position;
-  s.qsa_bytes = plan::indexed_kv_position_bytes(d, kv_fp8);
   uint64_t qsa_index_fallback = 0;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
     const flyx_attn_block& a = d.blocks[i].attn;
+    if (a.kv >= 0 && a.kv < d.n_states) {
+      const flyx_state& st = d.states[a.kv];
+      const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
+      s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
+    }
     if (a.index_state >= 0 && a.index_state < d.n_states)
       qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
     if (a.kv >= 0 && a.kv < d.n_states && a.group_size > 0) {  // the prior (joint_fit.h)
