@@ -161,6 +161,7 @@ def main(root: str) -> int:
         ("decision 00xx", re.compile(r"\bdecisions?\s+0\d{3}\b", re.I)),
         ("personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+/|[A-Za-z]:\\Users\\)")),
         ("CJK text", re.compile(r"[\u4e00-\u9fff]")),
+        ("ASCII control character", re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")),
     ]
 
     for rel in public_files:
