@@ -20,6 +20,26 @@ inherit = "rtx5090"
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
 
+# Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
+# a block.  `cuda_bench tune rel_flash`, 2026-12-03, driver 620.70.06, a sliding-window pass of 4096 rows, the median
+# of six samples of 20 launches: binary16 caches 0.592 to 0.624 ms a launch against 1.084 to 1.131 with a KV head's
+# three query heads a block, FP8 caches 0.588 to 0.624 against 1.042 to 1.086 (two runs).  That kernel holds a
+# group's queries in registers, 238 a thread, so one block of 6 warps fits an SM where the per-head kernel fits two
+# of 4.
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+
+[[rel_flash]]
+fp8 = true
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+
 [[gemm]]  # qwen3-8b attention q|k|v
 format = "bf16"
 n = 6144
