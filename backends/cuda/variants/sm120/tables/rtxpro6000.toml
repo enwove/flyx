@@ -34,6 +34,10 @@ prefetch_experts = 8
 # 2026-12-03, driver 620.70.06, a sliding-window pass of 4096 rows, the median of six samples of 20 launches:
 # binary16 caches 0.427 ms a launch, against 0.622 to 0.623 with a head a block and 1.124 with 32 rows of the three
 # heads; FP8 caches 0.475 to 0.485, against 0.638 to 0.639 and 1.090 to 1.091 (two runs).
+# Verified end to end on Inkling-2-Mini-NVFP4 against a head a block, the next best (`flyx bench --no-spec --ctx max
+# -n 16` with and without `--backend-opt attn_gqa_block=0`, three pairs of runs in turns, the same answers): the
+# prefill of prompts of 4.9K, 37K and 149K tokens 297.9 to 288.1, 2,279.0 to 2,166.8 and 11,488.7 to 11,024.6 ms over
+# binary16 caches, 298.3 to 293.1, 2,299.6 to 2,219.2 and 11,774.0 to 11,429.6 ms over FP8 caches (`--kv fp8`).
 [[rel_flash]]
 fp8 = false
 nh = 24
