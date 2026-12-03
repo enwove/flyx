@@ -37,6 +37,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
                             microbench/relflash.cu
                             microbench/relround.cu
+                            microbench/sublayer.cu
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(NOT MSVC)
