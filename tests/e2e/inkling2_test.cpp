@@ -4457,22 +4457,26 @@ long shared_rounds_by_sequence(const std::string& log) {
 // or a drafter's width, FLYX_MAX_ROWS rows in all at most), and of the others the ones that run a round alone
 // meanwhile.  Every sequence gets, round after round, the ring entry the same rounds give its twin, whose rounds all
 // run alone, and ends in its twin's state (a checkpoint's bytes).  widths: the plans to choose among, by their
-// drafts (Engine::widths), plain decoding (0) among them.  Returns the rounds launched together.
+// drafts (Engine::widths), plain decoding (0) among them.  fixed: instead, every round's sequences run these widths
+// (as many sequences as widths, so the rows are the same round after round), the sequence at the lowest address
+// always among them (the backend's lead: its buffers hold the rows), the others and the order still by the seed.
+// Returns the rounds launched together.
 int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& widths,
-                 const std::string& what, int rounds, uint32_t seed) {
+                 const std::string& what, int rounds, uint32_t seed, const std::vector<int>& fixed = {}) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   auto must = [&](bool ok, const char* at) {
     if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
   };
-  std::vector<flyx_plan*> plan_of;
-  for (const int w : widths) {
+  auto plan_for = [&](int w) {
     flyx_plan* p = nullptr;
     for (size_t i = 0; i < e->widths().size(); ++i)
       if (e->widths()[i] == w) p = e->round_plan(i);
     if (!p) throw std::runtime_error(what + ": no round of " + std::to_string(w) + " drafts");
-    plan_of.push_back(p);
-  }
+    return p;
+  };
+  std::vector<flyx_plan*> plan_of;
+  for (const int w : widths) plan_of.push_back(plan_for(w));
   flyx_gen_params seeded = greedy_params();
   seeded.temperature = 1.f;
   seeded.seed = 11;
@@ -4502,6 +4506,9 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
       q->position = r.position;
       q->next = r.tokens[0];
     }
+  size_t lead = 0;  // the sequence at the lowest address
+  for (size_t i = 1; i < n; ++i)
+    if (std::less<const flyx_seq*>()(together[i].s->seq(), together[lead].s->seq())) lead = i;
   std::mt19937 rng(seed);
   auto pick = [&](uint32_t below) { return uint32_t(rng() % below); };
   int launched = 0, same = 0, total = 0;
@@ -4511,12 +4518,19 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
     std::vector<size_t> order(n);
     for (size_t i = 0; i < n; ++i) order[i] = i;
     for (size_t i = n; i > 1; --i) std::swap(order[i - 1], order[pick(uint32_t(i))]);
-    const size_t shared = 2 + pick(uint32_t(n - 1));
+    const size_t shared = fixed.empty() ? 2 + pick(uint32_t(n - 1)) : fixed.size();
+    if (!fixed.empty())  // the lead among the round's sequences, at a place of the seed's
+      std::swap(*std::find(order.begin(), order.end(), lead), order[pick(uint32_t(shared))]);
     std::vector<size_t> who;       // the sequences that run this round
     std::vector<flyx_plan*> plan;  // each one's plan
     int rows = 0;
     for (size_t k = 0; k < n; ++k) {
       if (k >= shared && pick(2) == 0) continue;  // (idle this round)
+      if (k < shared && !fixed.empty()) {
+        who.push_back(order[k]);
+        plan.push_back(plan_for(fixed[k]));
+        continue;
+      }
       size_t w = pick(uint32_t(widths.size()));
       // Together: FLYX_MAX_ROWS rows at most, a row for each of the sequences still to come.
       while (k < shared && rows + widths[w] + 1 + int(shared - k - 1) > FLYX_MAX_ROWS)
@@ -4828,6 +4842,51 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
     check(by_seq == (opts == "fusion=0" ? together : 0),
           what + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a launch a " +
               "sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
+  }
+}
+
+// The rounds of several sequences a model launched from a graph, and the graphs it captured for them, by the
+// backend's report as its model closes (verbose): -1 where it says neither.
+std::pair<long, long> shared_rounds_graphs(const std::string& log) {
+  const std::string key = " of them from the ";
+  const size_t at = log.find(key);
+  if (at == std::string::npos) return {-1, -1};
+  size_t b = at;
+  while (b > 0 && log[b - 1] >= '0' && log[b - 1] <= '9') --b;
+  if (b == at) return {-1, -1};
+  return {std::stol(log.substr(b, at - b)), std::strtol(log.c_str() + at + key.size(), nullptr, 10)};
+}
+
+// A shared round's rows are a graph of their own, kept by the lead sequence, the rows and the target, for whichever
+// sequences the rows are: five sequences, three of them a round (the lead and two others, in an order of the
+// seed's), the rounds' rows the same round after round.  One graph, launched for every round once it is made, for
+// plain decoding and for DSpark sequences whose widths change places; each sequence what it gets alone.
+void test_shared_rows_graph(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  for (const bool drafted : {false, true}) {
+    const std::string what = drafted ? "DSpark 1, 2 and 2 by turns, the rows one graph"
+                                     : "plain sequences that come and go, the rows one graph";
+    StderrCapture log(dir / "shared_rows_graph.log");
+    int together = 0;
+    {
+      LoadOpts o{.prefill_chunk = 32, .verbose = 1};
+      if (drafted) {
+        o.speculative = o.lookup = true;
+        o.width = kChosen;
+        o.drafter = "dspark";
+        o.drafter_files = {dspark};
+      }
+      auto e = load_engine(model, "cuda", o);
+      together = mixed_rounds(e.get(),
+                              {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                               seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19)},
+                              {0}, what, 40, 20261206u,
+                              drafted ? std::vector<int>{1, 2, 2} : std::vector<int>{0, 0, 0});
+    }
+    const std::string report = log.finish();
+    const auto [graphed, captured] = shared_rounds_graphs(report);
+    check(shared_rounds_reported(report) == together && captured == 1 && graphed >= together - 8,
+          what + ": captured once, then launched for every round's sequences (" + std::to_string(graphed) + " of " +
+              std::to_string(together) + " rounds from " + std::to_string(captured) + " graph)");
   }
 }
 
@@ -6078,6 +6137,7 @@ int main(int argc, char** argv) {
       }
       test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
       test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
+      test_shared_rows_graph(dir, bf16_gguf.string(), dspark_bf16.string());
       test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());
 
       // ---- 4. Mixed quantization GGUF with BF16 and F32 sinks/taps, plus Q8 DSpark ----
