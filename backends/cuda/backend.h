@@ -40,6 +40,7 @@
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
+#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -300,6 +301,8 @@ struct BackendOptions {
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
+  bool strata_copy_timing = false;
+  bool wddm_budget = false;    // fit within the live Windows local video-memory budget
   // copy_calendar (default on; 0: the fixed buffers): the copy ring as one ring of positions, the stage lane in read
   // order (runtime/tiers.cpp); copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions);
   // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
@@ -382,6 +385,8 @@ struct NvmlFigures {
   uint64_t total = 0, reserved = 0, free = 0;
 };
 void memory_of(const NvmlFigures& n, size_t* free, size_t* total);
+uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor);
+uint64_t wddm_budget_reserve(uint64_t free, uint64_t allocator_floor);
 // What this process holds of that device as the system counts it (flyx_memory_info.process): the models, their
 // sequences, and the CUDA context with its kernels' modules.  0 where the system does not tell a process's share.
 size_t gpu_process_memory();
@@ -829,7 +834,8 @@ size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_
 // what whole copies' buffers take past the ring's (`whole_more`): with those positions given back whole copies fit.
 // Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
 // between them rather than only the ring's buffers' worth.
-bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
+bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted = 0,
+                   int copies = 0, int chunks = 1, bool stage_ahead = false, CopyRingTiming timing = {});
 
 // A layer-major prompt pass (option prefill_layer_major; docs/design/numerics.md, class K): a pass of more rows than
 // sub_rows runs every node of its plan over sub-passes of at most sub_rows rows in turn, each one a pass of its own

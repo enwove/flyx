@@ -1792,6 +1792,18 @@ void copy_ring_auto() {
   require(copy_ring_buys(207 * mb, 1050 * mb, 604 * mb) && !copy_ring_buys(604 * mb, 1050 * mb, 604 * mb) &&
               !copy_ring_buys(500 * mb, 400 * mb, 604 * mb) && !copy_ring_buys(0, 0, 604 * mb),
           "the ring where the GPU's positions take less than a copy and than whole copies' buffers past its own");
+  const CopyRingTiming timing{57e6, 0.006, 0.85};
+  require(!copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, true, timing) &&
+              copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing),
+          "on the same layout, whole copies win when stage-ahead overlaps their DMA");
+  require(copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing) &&
+              !copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, {57e6, 0.030, 0}),
+          "copy-node overhead can outweigh the saved DMA even without stage-ahead");
+  require(wddm_budget_reserve(1200 * mb, 1800 * mb, 900 * mb, 256 * mb) == 556 * mb &&
+              wddm_budget_reserve(1200 * mb, 2400 * mb, 900 * mb, 256 * mb) == 256 * mb &&
+              wddm_budget_reserve(1200 * mb, 0, 900 * mb, 256 * mb) == 256 * mb &&
+              wddm_budget_reserve(1200 * mb, 900 * mb, 1000 * mb, 256 * mb) == 1200 * mb,
+          "WDDM's local budget holds back unbudgeted free memory, with no change where the budget is unavailable");
   require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
               pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
               pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,

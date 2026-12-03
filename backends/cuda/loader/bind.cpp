@@ -2902,7 +2902,8 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   if (!desc || !out || n_out <= 0 || rows <= 0) return 0;
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned) != 0 || bo.expert_direct) return 0;  // the CPU path only
+  if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
+  if (bo.expert_direct) return mapped_profile_routes(*desc, bo, rows, out, n_out);
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
   if (plan.direct || plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after

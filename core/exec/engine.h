@@ -496,6 +496,7 @@ class Engine {
     enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
     bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
     int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)
+    int loan_base_rows = 0, loan_max_rows = 0;  // the session's pass width and backend limit, when a loan can run
   };
   struct PlanEstimate {
     bool ok = false;           // false: why
@@ -515,6 +516,7 @@ class Engine {
     // passes move alone, its state not copied (plan_move).
     bool in_place = false;
     double request_ms = 0;     // the request's predicted link time on it
+    int loan_rows = 0, loan_experts = 0;  // a temporary loan beat the permanent plans
     double switch_ms = 0;      // the switch's predicted time (a width change's with it)
     // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a
     // continued state cannot come back from wider passes: plan_estimate).
@@ -584,6 +586,7 @@ class Engine {
     // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
     // place does not run the device short part way.
     uint64_t overshoot = 0;
+    std::map<int, uint64_t> measured_weights;  // live device weight bytes at splits the backend reached
     bool widths = false;
     flyx_open_options open{};  // the load's open options, for estimates at other splits
     std::string open_text;     // their backend options
@@ -660,6 +663,10 @@ class Engine {
   // False where the lent pages did not come back to the load's split.
   bool time_loan_passes(const flyx_open_options& opened);
   bool begin_prefill_loan_locked(Session& s, int from, int to, std::string* note);
+  plan::LoanRequest prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
+                                        int max_rows, plan::PassTimes* pass_times) const;
+  void note_weight_bytes(int experts, const flyx_memory_info& memory);
+  uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;

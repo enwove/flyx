@@ -14,9 +14,10 @@
 // session never takes a long conversation's copies (a short device is a keep).  Every plan gives the same tokens:
 // expert pages and K/V positions read the same bits wherever they are on the mapped path.
 #include <algorithm>
-#include <limits>
 #include <cmath>
 #include <cstdio>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -220,6 +221,31 @@ std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts
   return w;
 }
 
+void Engine::note_weight_bytes(int experts, const flyx_memory_info& memory) {
+  if (!memory.weights || !plan_weights_at(experts)) return;
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  dyn_.measured_weights[experts] = memory.weights;
+}
+
+uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  const auto& measured = dyn_.measured_weights;
+  const auto high = measured.find(from), low = measured.find(to);
+  if (high != measured.end() && low != measured.end())
+    return high->second - std::min(high->second, low->second);
+  // Use the largest observed shortfall per expert across measured steps for an unmeasured split.
+  double shortfall = 0;
+  if (measured.size() < 2) return estimate;
+  for (auto hi = std::next(measured.begin()); hi != measured.end(); ++hi) {
+    const auto lo = std::prev(hi);
+    const auto estimated_lo = plan_weights_.at(lo->first).first, estimated_hi = plan_weights_.at(hi->first).first;
+    const uint64_t expected = estimated_hi - std::min(estimated_hi, estimated_lo);
+    const uint64_t actual = hi->second - std::min(hi->second, lo->second);
+    shortfall = std::max(shortfall, double(expected - std::min(expected, actual)) / (hi->first - lo->first));
+  }
+  return estimate - uint64_t(std::min(double(estimate), std::ceil(shortfall * (from - to))));
+}
+
 plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts) const {
   const flyx_seq_layout& l = session.layout;
   return {experts, std::min(l.device_positions, l.max_ctx), std::min(l.copy_host, session.size.copies),
@@ -363,8 +389,11 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   // Narrower passes give back the workspace past what they take and what a session's own use keeps (ws_kept_).
   const uint64_t ws_now = budget_.workspace.bytes(),
                  ws = rows == prefill_chunk_ ? ws_now : std::max(workspace_at(rows), std::min(ws_now, ws_kept_));
-  const int64_t grows = int64_t(w->first) - int64_t(now->first) + (int64_t(ws) - int64_t(ws_now)) +
-                        (w->first > now->first ? int64_t(dyn_.overshoot) : 0);
+  const int64_t weights_delta =
+      experts < dyn_.experts && w->first <= now->first
+          ? -int64_t(shrink_bytes(dyn_.experts, experts, now->first - w->first))
+          : int64_t(w->first) - int64_t(now->first) + (w->first > now->first ? int64_t(dyn_.overshoot) : 0);
+  const int64_t grows = weights_delta + int64_t(ws) - int64_t(ws_now);
   if (grows > 0) {
     if (uint64_t(grows) >= room) return false;
     room -= uint64_t(grows);
@@ -496,6 +525,17 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   plan::PlanPoint best_point = now;
   plan::SessionPlan best_session = session;
   uint64_t best_room = 0;
+  plan::PassTimes pass_times;
+  plan::LoanRequest loan_request;
+  plan::LoanChoice loan;
+  if (q.loan_max_rows > q.loan_base_rows && q.loan_base_rows > FLYX_MAX_ROWS) {
+    loan_request = prefill_loan_request(session, span.reused, span.begin, q.loan_base_rows, q.loan_max_rows,
+                                       &pass_times);
+    loan = plan::plan_prefill_loan(loan_request);
+  }
+  double best_score = loan.go ? plan::loan_request_ms(loan_request, loan, span) : best_ms;
+  bool keep_loan = loan.go;
+  const auto from = plan_weights_at(experts);
   const std::vector<int> widths = plan_widths();
   std::vector<char> priced(size_t(std::max(0, dyn_.high)) + 1, 0);
   // The session's sequence: the rows its passes hold, and whether this request continues its state.  A sequence made
@@ -533,14 +573,27 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           continue;
         }
         const double ms = plan::request_cost(shape, p, span, link).total();
+        double score = ms;
+        if (loan.go) {
+          const auto to = plan_weights_at(n);
+          const uint64_t pages = from && to ? std::max(from->first, to->first) - std::min(from->first, to->first) : 0;
+          const bool in_place = p.device_positions == now.device_positions && p.hosted == now.hosted &&
+                                rows <= seq_rows;
+          const uint64_t state = in_place ? 0 : uint64_t(span.reused) * shape.kv_bytes;
+          const auto move_link = priced_move(link, rows != prefill_chunk_, in_place);
+          const double move = moves ? plan::switch_ms(pages, move_link, plan::page_way(experts, n), state) : 0;
+          score = plan::permanent_request_ms(loan_request, p, span, move);
+        }
         if (opt_.verbose)
           log::info("flyx: request plan candidate %s%s: %.1f ms (best %.1f ms)", plan_text(p).c_str(),
-                    keep ? ", in place" : "", ms, best_ms);
+                    keep ? ", in place" : "", score, best_score);
         if (n == experts && rows == prefill_chunk_) best_room = room_left;
-        const bool tie = ms <= best_ms * (1.0 + plan::kJointTie);
-        if (ms < best_ms * (1.0 - plan::kJointTie) ||
-            (tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
-          best_ms = std::min(best_ms, ms);
+        const bool tie = score <= best_score * (1.0 + plan::kJointTie);
+        if (score < best_score * (1.0 - plan::kJointTie) ||
+            (!keep_loan && tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
+          best_score = std::min(best_score, score);
+          best_ms = loan.go ? ms : std::min(best_ms, ms);
+          keep_loan = false;
           best = n;
           best_rows = rows;
           best_point = p;
@@ -573,7 +626,13 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   e.session = best_session;
   e.span = span;
   e.request_ms = best_ms;
-  const auto from = plan_weights_at(experts), to = plan_weights_at(best);
+  if (keep_loan) {
+    e.loan_rows = loan.rows;
+    e.loan_experts = loan.experts;
+    e.request_ms = best_score;
+    return e;
+  }
+  const auto to = plan_weights_at(best);
   const uint64_t pages = from && to ? (from->first > to->first ? from->first - to->first : to->first - from->first) : 0;
   const bool moves = best != experts || best_rows != prefill_chunk_ ||
                      best_point.device_positions != now.device_positions || best_point.hosted != now.hosted;
@@ -722,6 +781,8 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
       }
       if (rd == 0 && e > other) {
         api_->memory(bm_, &at_up);
+        note_weight_bytes(other, at_down);
+        note_weight_bytes(e, at_up);
         const auto lo = plan_weights_at(other), hi = plan_weights_at(e);
         if (lo && hi && at_up.weights > at_down.weights && hi->first > lo->first)
           dyn_.overshoot = std::max<uint64_t>(dyn_.overshoot, (at_up.weights - at_down.weights) -
@@ -783,6 +844,14 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   q.prompt = static_cast<int>(req.prompt.size());
   q.reused = reused;
   q.session_rows = s.seq_rows();
+  if (opt_.prefill_chunk <= 0 && dyn_.widths && prefill_base() > FLYX_MAX_ROWS) {
+    std::lock_guard<std::mutex> lock(loan_mu_);
+    if (!loan_.return_due && !loan_.active.load(std::memory_order_acquire) &&
+        !loan_.owner.load(std::memory_order_acquire)) {
+      q.loan_base_rows = s.pass_rows();
+      q.loan_max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
+    }
+  }
   if (req.max_new_tokens > 0) q.expected_length = q.prompt + req.max_new_tokens;
   const double decided = os::now_ms();
   const PlanEstimate est = plan_estimate(q, current);
@@ -790,6 +859,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   const double estimate_ms = os::now_ms() - decided;
   if (opt_.verbose) log::info("flyx: request plan estimated in %.1f ms", estimate_ms);
   if (!est.ok) return *note = "kept: " + est.why, false;
+  if (est.loan_rows > 0)
+    return *note = "kept: temporary " + std::to_string(est.loan_rows) + "-row prefill at " +
+                   std::to_string(est.loan_experts) + " experts has the lowest request cost", false;
   if (est.experts == dyn_.experts && est.rows == prefill_chunk_ && est.device_positions == now.device_positions &&
       est.copies_host == now.hosted)
     return *note = "kept: " + plan_text(now) + " is the fastest", false;
@@ -957,6 +1029,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     if (rc == 0) {
       flyx_memory_info m{};
       api_->memory(bm_, &m);
+      note_weight_bytes(target.experts, m);
       const auto from = plan_weights_at(before_experts), to = plan_weights_at(target.experts);
       if (from && to && m.weights > weights_before && to->first > from->first) {
         const uint64_t took = m.weights - weights_before, est = to->first - from->first;
@@ -1290,6 +1363,39 @@ uint64_t Engine::prefill_loan_host_room() const {
   return std::min(host_ledger_.available(), os_room);
 }
 
+plan::LoanRequest Engine::prefill_loan_request(const plan::SessionPlan& session, int from, int to, int base_rows,
+                                               int max_rows, plan::PassTimes* pass_times) const {
+  plan::LoanRequest req;
+  int base_experts;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    base_experts = dyn_.experts;
+    req.shape = dyn_.shape;
+    req.link = dyn_.link;
+    req.workspace = dyn_.workspace;
+    *pass_times = dyn_.pass_times;
+    req.streamed_bytes = dyn_.streamed_bytes;
+  }
+  req.base_point = plan_point(session, base_experts);
+  req.from = from;
+  req.to = to;
+  req.base_chunk = base_rows;
+  req.align = prefill_align_;
+  req.max_rows = max_rows;
+  req.free_vram = ledger_.available();
+  req.host_free = prefill_loan_host_room();
+  const auto base = plan_weights_at(base_experts);
+  req.weights_at = [this, base, base_experts](int e) {
+    auto w = plan_weights_at(e);
+    if (w && base && e < base_experts && w->first <= base->first)
+      w->first = base->first - std::min(base->first, shrink_bytes(base_experts, e, base->first - w->first));
+    return w;
+  };
+  req.workspace_at = [this](int r) { return loan_workspace_at(r); };
+  req.pass_times = pass_times;
+  return req;
+}
+
 bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string* note) {
   if (!dyn_.on || !api_ || !api_->set_expert_residency || !s.seq()) return false;
   if (loan_.return_due) {  // a return the backend refused before: it comes first (no request is open here)
@@ -1319,31 +1425,10 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
     return false;
   }
 
-  plan::LoanRequest req;
   plan::PassTimes pass_times;
-  int base_experts = -1;
-  {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    base_experts = dyn_.experts;
-    req.shape = dyn_.shape;
-    req.link = dyn_.link;
-    req.workspace = dyn_.workspace;
-    pass_times = dyn_.pass_times;
-    req.streamed_bytes = dyn_.streamed_bytes;
-  }
+  const auto req = prefill_loan_request(s.plan(), from, to, base_rows, max_rows, &pass_times);
+  const int base_experts = req.base_point.experts;
   if (base_experts < 0) return false;
-
-  req.base_point = plan_point(s.plan(), base_experts);
-  req.from = from;
-  req.to = to;
-  req.base_chunk = base_rows;
-  req.align = prefill_align_;
-  req.max_rows = max_rows;
-  req.free_vram = ledger_.available();
-  req.host_free = prefill_loan_host_room();
-  req.weights_at = [this](int e) { return plan_weights_at(e); };
-  req.workspace_at = [this](int r) { return loan_workspace_at(r); };
-  req.pass_times = &pass_times;
 
   const plan::LoanChoice choice = plan::plan_prefill_loan(req);
   if (!choice.go || choice.candidates.empty()) {
@@ -1369,6 +1454,8 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
       if (cost.pages) any_pages_moved = true;
       if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
       if (rc == 0) {
+        note_weight_bytes(cur_experts, before);
+        note_weight_bytes(cand.experts, after);
         note_page_price(cur_experts, cand.experts, cost.ms);  // the lend against its price, as a move's
         cur_experts = cand.experts;
       } else {
@@ -1794,6 +1881,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         }
       }
       if (want != experts) {
+        const int previous = experts;
         flyx_memory_info before{}, after{};
         api_->memory(bm_, &before);
         flyx_residency_cost cost{};
@@ -1802,6 +1890,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         if (cost.pages) moved = true;
         api_->memory(bm_, &after);
         if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
+        if (rc == 0) {
+          note_weight_bytes(want, after);
+          note_weight_bytes(previous, before);
+        }
         if (rc != 0) {
           stopped = std::to_string(rows) + " rows: " + why("the lend was refused");
           break;

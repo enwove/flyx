@@ -492,6 +492,23 @@ void test_max_rows_cap() {
   CHECK(c.go && c.rows <= 4096, "chosen rows must never exceed backend max_rows");
 }
 
+void test_request_cost_after_return() {
+  LoanRequest req = flash_next_request(131072);
+  const LoanChoice loan = plan_prefill_loan(req);
+  CHECK(loan.go, "the measured wide passes fund a round-trip loan");
+  if (!loan.go) return;
+  const PlanPoint permanent{loan.experts, req.base_point.device_positions, 0, req.base_point.strata_from, loan.rows};
+  RequestSpan span{req.from, req.to, req.to + 128, req.base_chunk, 1, 1.0};
+  const double move = loan_lend_ms(loan.lend_bytes, req.link) + loan.candidates.front().alloc_free_ms;
+  CHECK(loan_request_ms(req, loan, span) == loan.loan_ms +
+            request_cost(req.shape, req.base_point, span, req.link).decode_ms,
+        "the restored split prices decode and both residency legs remain in the loan bill");
+  const double short_gap = loan_request_ms(req, loan, span) - permanent_request_ms(req, permanent, span, move);
+  span.end += 32768;
+  const double long_gap = loan_request_ms(req, loan, span) - permanent_request_ms(req, permanent, span, move);
+  CHECK(short_gap > 0 && long_gap < 0, "a long reply can repay restoring residency where a short reply cannot");
+}
+
 }  // namespace
 
 int main() {
@@ -508,6 +525,7 @@ int main() {
   test_link_bound_base();
   test_streamed_layers();
   test_max_rows_cap();
+  test_request_cost_after_return();
   if (fails) {
     std::fprintf(stderr, "prefill_loan_test: %d failures\n", fails);
     return 1;

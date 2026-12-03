@@ -12,4 +12,13 @@ namespace flyx::cuda {
 // for 64, the best of three after an untimed one); 0 where it could not be measured (no room, an error).
 double host_copy_bytes_per_ms();
 
+struct CopyRingTiming {
+  double bytes_per_ms = 0;
+  double extra_node_ms = 0;
+  double overlap = 0;
+};
+// Graph DMA throughput, the time added by splitting into copy nodes, and the fraction of device work that the
+// copy engine can overlap while a different buffer is in use. Zero throughput means the probe could not run.
+CopyRingTiming copy_ring_timing(int chunks);
+
 }  // namespace flyx::cuda

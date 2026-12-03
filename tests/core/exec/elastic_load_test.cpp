@@ -175,6 +175,7 @@ bool g_scratch_refuse = false;
 // leaves on the device besides (a backend whose way back is not exact; a change down takes them off).
 int g_fail_seqs_on_move = 0, g_seq_failures = 0;
 uint64_t g_sticky_bytes = 0, g_weights_extra = 0;
+uint64_t g_shrink_shortfall_per_expert = 0;
 // Residency changes up that move half the way, then find the device short (FLYX_ERR_OOM, the pages moved standing),
 // the next this many.
 int g_partial_grows = 0;
@@ -721,7 +722,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     *out = {};
     out->total = g_total_vram;
     out->free = g_free_vram;
-    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra;
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra +
+                   uint64_t(std::max(0, g_allocator_experts - kept)) * g_shrink_shortfall_per_expert;
     out->workspace = g_split_ws_per_row ? uint64_t(g_ws_rows) * g_split_ws_per_row : 512ull << 20;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
@@ -1093,6 +1095,7 @@ void reset_hooks() {
   g_prefill_rc = 0;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
+  g_shrink_shortfall_per_expert = 0;
   g_partial_grows = 0;
   g_remap_refusals = 0;
   g_query_errors = 0;
@@ -2333,6 +2336,23 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
           "--ctx N: the elastic fit's 3 experts and 1,024 positions by default; --joint-fit on: " +
               std::to_string(joint.plan_facts(joint.full_session()).experts) + " experts, " +
               std::to_string(joint.kv_layout().device_positions) + " positions");
+    setup();
+    static int profile_queries = 0;
+    profile_queries = 0;
+    const auto old_routes = delegated->estimate_cold_routes;
+    delegated->estimate_cold_routes = [](const flyx_model_desc*, const flyx_open_options*, int32_t rows,
+                                          double* out, int32_t n) -> int32_t {
+      if (rows != 1 || n != 5) return 0;
+      ++profile_queries;
+      // All decode routes go to one expert a layer, so keeping it has no cold-read bill.
+      std::fill_n(out, n, 0.0);
+      out[0] = 1.0;
+      return n;
+    };
+    Engine profiled;
+    const bool opened = profiled.load(model, eo, &err);
+    delegated->estimate_cold_routes = old_routes;
+    check(opened && profile_queries > 0, "joint fit asks for the decode routing curve before opening");
     // Deprecated --backend-opt joint_fit=on still works; explicit --joint-fit off takes precedence.
     setup();
     EngineOptions legacy_eo = options("joint_fit=on");
@@ -3440,12 +3460,13 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
 // on the GPU), so the full-context sessions a wider pass leaves room for are the load's, at the load's placement.
 // Measured by the candidate's own placement, no pass wider than the load's ever fit (NVFP4 at --ctx 1048576 prefilled
 // a 512K-token document in 256-row passes, every wider width refused down to 8 experts a layer).
-void request_widths_long(const std::string& model) {
+void request_widths_long(const std::string& model, bool short_shrink = false) {
   reset_hooks();
   g_expert_caps = g_mapped_experts = g_split_memory = true;
   g_strata = true;  // seq_size reports the device's part of a layout (exact attention: no copy)
   g_model_experts = 5;
   g_allocator_experts = 4;
+  if (short_shrink) g_shrink_shortfall_per_expert = 240ull << 20;
   g_target_bytes = 1ull << 30;
   g_expert_bytes = 256ull << 20;
   g_split_ws_per_row = 1ull << 20;
@@ -3472,6 +3493,10 @@ void request_widths_long(const std::string& model) {
   const int rows = e.prefill_chunk(), wider = 2 * rows;
   // No expert on the GPU gives back the room twice the passes take; every expert leaves none for them.
   const bool fits = e.plan_fits(s.plan(), 0, wider), refused = !e.plan_fits(s.plan(), 4, wider);
+  if (short_shrink) {
+    check(!fits, "the measured shrink frees too little memory for the wider passes");
+    return;
+  }
   check(l.device_positions < l.max_ctx && fits && refused,
         std::to_string(l.device_positions) + " positions of 4,096 on the GPU at load, " + std::to_string(rows) +
             "-row passes: " + std::to_string(wider) + "-row passes fit beside the load's full-context session at no " +
@@ -6060,6 +6085,7 @@ int main(int argc, char** argv) {
     request_plans(model, &delegated);
     request_widths(model, &delegated);
     request_widths_long(model);
+    request_widths_long(model, true);
     request_admission(model, &delegated);
     return flyx::test::finish("elastic_load_test --plans");
   }

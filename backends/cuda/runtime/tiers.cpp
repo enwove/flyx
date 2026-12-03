@@ -1698,15 +1698,28 @@ size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_
   return std::max(staging_bytes, need);
 }
 
-bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes) {
-  return positions_bytes < std::min(whole_more, copy_bytes);
+bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted, int copies,
+                                int chunks, bool stage_ahead, CopyRingTiming timing) {
+  if (positions_bytes >= std::min(whole_more, copy_bytes)) return false;
+  if (timing.bytes_per_ms <= 0 || hosted >= copies) return true;  // no timing, or no more copies can move to the host
+  const size_t short_bytes = whole_more - positions_bytes;
+  const int additional = int(std::min<size_t>(copies - hosted, 1 + (short_bytes - 1) / copy_bytes));
+  const int whole_copies = hosted + additional;
+  const double dma_ms = double(copy_bytes) / timing.bytes_per_ms;
+  const double overlap = stage_ahead ? timing.overlap : 0;
+  const double whole_ms = (whole_copies - (whole_copies - 1) * overlap) * dma_ms;
+  // K/V codes and their two grids each add one copy node per chunk. Only whole copies can start on the stage
+  // lane between layers; the chunked path must hand back space as chunks are consumed.
+  const double ring_ms = hosted * (dma_ms + 4 * (chunks - 1) * timing.extra_node_ms);
+  return ring_ms < whole_ms;
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
-  int hosted = 0;
+  int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
+    copies += b.q_bytes > 0;
     if (b.copy_hosted) {
       ++hosted;
       copy_bytes = std::max(copy_bytes, 2 * b.q_span() + 2 * b.grid_span());
@@ -1751,7 +1764,14 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
-  if (!copy_ring_buys(positions_bytes, all > ring ? all - ring : 0, copy_bytes)) whole();
+  const size_t whole_more = all > ring ? all - ring : 0;
+  if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes)) return whole();
+  if (m->opt.strata_copy_timing && hosted < copies) {
+    const auto timing = copy_ring_timing(kCopyChunksAuto);
+    if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes, hosted, copies, chunks,
+                       m->opt.kernels.stage_ahead, timing))
+      whole();
+  }
 }
 
 void flyx_seq::plan_copies(int anchor) {

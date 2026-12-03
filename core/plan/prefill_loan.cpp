@@ -154,6 +154,21 @@ double loan_return_ms(uint64_t bytes, const LinkModel& link) {
   return bytes ? pages_ms(bytes, link, PageWay::grow) * std::max(1.0, link.switch_scale) : 0.0;
 }
 
+double loan_request_ms(const LoanRequest& req, const LoanChoice& choice, const RequestSpan& span) {
+  return choice.loan_ms + request_cost(req.shape, req.base_point, span, req.link).decode_ms;
+}
+
+double permanent_request_ms(const LoanRequest& req, const PlanPoint& point, const RequestSpan& span, double move_ms) {
+  const double rate = link_rate_of(req.link);
+  const PassPrice price(*req.pass_times, [&](int rows, int experts) {
+    return (round_cold_bytes(req.shape, rows, experts) + std::max(0.0, req.streamed_bytes)) / rate;
+  });
+  const double prompt = *prefill_time_ms(req, point.rows, point, rate, [&](int rows, double extra) {
+    return std::optional<double>(price.lower(rows, point.experts, extra));
+  });
+  return prompt + request_cost(req.shape, point, span, req.link).decode_ms + move_ms;
+}
+
 std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows) {
   std::vector<int> widths;
   if (rem <= 0 || base_chunk <= 0 || max_rows <= base_chunk) return widths;

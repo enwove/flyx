@@ -189,4 +189,9 @@ std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows);
 // residency.
 LoanChoice plan_prefill_loan(const LoanRequest& req);
 
+// Compare a loan's upper-bound prompt time and round trip with a permanent plan's lower-bound prompt time.
+// The loan decodes at base_point, after its pages and temporary workspace have been returned.
+double loan_request_ms(const LoanRequest& req, const LoanChoice& choice, const RequestSpan& span);
+double permanent_request_ms(const LoanRequest& req, const PlanPoint& point, const RequestSpan& span, double move_ms);
+
 }  // namespace flyx::plan

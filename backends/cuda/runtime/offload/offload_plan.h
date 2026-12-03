@@ -72,5 +72,6 @@ struct OffloadPlan {
 // close (estimate_load's: an engine estimates its next split with its model open, then closes it, then opens), added
 // back to the pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0);
+int mapped_profile_routes(const flyx_model_desc& desc, const BackendOptions& options, int rows, double* out, int n_out);
 uint64_t query_pinned_budget(const BackendOptions& options);
 }  // namespace flyx::cuda

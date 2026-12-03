@@ -1751,8 +1751,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
       return std::nullopt;
-    const plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
+    plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
+    if (api_->estimate_cold_routes) {
+      std::vector<double> touched(size_t(shape.experts) + 1);
+      const int n = api_->estimate_cold_routes(&model.desc(), &oo, rows, touched.data(), int(touched.size()));
+      if (n == int(touched.size()) &&
+          std::all_of(touched.begin(), touched.end(), [](double v) { return std::isfinite(v) && v >= 0; })) {
+        shape.cold_rows.push_back(rows);
+        shape.cold_touched.push_back(std::move(touched));
+        if (opt_.verbose) log::info("flyx: joint fit: pricing %d-row decode from the persisted expert routes", rows);
+      }
+    }
     const auto host = joint_host_rooms();
     using FitEstimate = std::pair<flyx_load_estimate, plan::ResidencyFitter::HostRoom>;
     auto estimate_at = [&](int experts) -> std::optional<FitEstimate> {
@@ -5310,6 +5320,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   flyx_memory_info held{};
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
+  note_weight_bytes(dyn_.experts, held);
   dyn_.lease_at_load = budget_.weights.bytes();
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
