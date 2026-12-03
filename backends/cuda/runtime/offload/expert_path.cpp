@@ -43,7 +43,9 @@ double cpu_rate_at(const PathRates& r, int round_rows) {
     inv = std::max(inv, floor_inv);
     return inv > 0 ? 1.0 / inv : 0.0;
   }
+  if (rows >= kPathProbeWideRows && r.cpu_r4 > 0) return r.cpu_r4;
   if (r.cpu_r1 > 0) return r.cpu_r1;
+  if (r.cpu_r4 > 0) return r.cpu_r4;
   return r.cpu;
 }
 
@@ -109,11 +111,11 @@ double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c,
 }
 
 ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu_allowed) {
-  if (!(r.link > 0)) return ExpertPath::mapped;
+  const double mapped_rate = r.link_mapped > 0 ? r.link_mapped : r.link;
+  if (!(mapped_rate > 0)) return ExpertPath::mapped;
   double mapped, hybrid, cpu;
   expert_path_times(r, round_rows, &mapped, &hybrid, &cpu);
   const bool use_hybrid = hybrid * kHybridPathMargin < mapped;
-  const double mapped_rate = r.link_mapped > 0 ? r.link_mapped : r.link;
   const double gpu_rate = use_hybrid ? 1.0 / hybrid : mapped_rate;
   const double cpu_rate = cpu_rate_at(r, round_rows);
   const double ratio = use_hybrid ? kCpuVsHybridRatio : kCpuPathRatio;

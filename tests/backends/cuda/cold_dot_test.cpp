@@ -157,6 +157,24 @@ int main() {
                       cuda::choose_expert_path(lin_x8, 4) == ExpertPath::cpu &&
                       cuda::choose_expert_path(lin_x8, 1, false) == ExpertPath::hybrid,
                   "expert path: CPU wins at both R=1 and R=4 on x8 link, guard falls back to hybrid");
+      // M5: partial visit rates (only cpu_r4 populated, or only cpu_r1, or link_mapped without link) degrade cleanly.
+      PathRates only_r4;
+      only_r4.cpu = 80.0;
+      only_r4.cpu_r4 = 64.0;
+      test::check(std::abs(cuda::cpu_rate_at(only_r4, 1) - 64.0) < 1e-12 &&
+                      std::abs(cuda::cpu_rate_at(only_r4, 4) - 64.0) < 1e-12,
+                  "expert path: cpu_rate_at uses cpu_r4 when cpu_r1 is missing");
+      PathRates only_r1;
+      only_r1.cpu = 80.0;
+      only_r1.cpu_r1 = 35.0;
+      test::check(std::abs(cuda::cpu_rate_at(only_r1, 1) - 35.0) < 1e-12 &&
+                      std::abs(cuda::cpu_rate_at(only_r1, 4) - 35.0) < 1e-12,
+                  "expert path: cpu_rate_at uses cpu_r1 when cpu_r4 is missing");
+      PathRates mapped_only = lin_x8;
+      mapped_only.link = 0;
+      test::check(cuda::choose_expert_path(mapped_only, 1) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(mapped_only, 1, false) == ExpertPath::hybrid,
+                  "expert path: choose_expert_path honors link_mapped even when r.link is 0");
     }
 
     // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
