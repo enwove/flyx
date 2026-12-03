@@ -1017,7 +1017,7 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
 // else: a QSA layer's device cells are as many at any split (KvBuf::qsa).
 bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
   if (q.group <= 0 || q.keep <= 0 || m->opt.qsa_host == 0) return false;
-  if (s->cap <= (q.keep + 1) * q.group) return false;
+  if (s->max_ctx <= (q.keep + 1) * q.group) return false;  // speculative padding cannot extend the session's context
   return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
 }
 

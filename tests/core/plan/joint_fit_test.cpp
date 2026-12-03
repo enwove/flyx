@@ -67,8 +67,8 @@ int main() {
     qsa.qsa_group = 128;
     qsa.qsa_group_bytes = 32768;
     qsa.qsa_host = plan::JointShape::QsaHost::on;
-    check(plan::qsa_prior_row_bytes(qsa, 8192, 8192) > 0,
-          "forced QSA hosting still fetches selected groups with full device positions");
+    check(plan::qsa_prior_row_bytes(qsa, 2048, 2048) == 4 * qsa.qsa_group_bytes,
+          "forced QSA hosting with full device positions retains eight of sixteen groups");
     qsa.qsa_host = plan::JointShape::QsaHost::off;
     check(plan::qsa_prior_row_bytes(qsa, 1024, 8192) == 0,
           "disabled QSA hosting fetches no groups at a partial ordinary K/V split");

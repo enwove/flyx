@@ -1805,6 +1805,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     req.room = room;
     if (opt_.kv_ram == 0) req.min_positions = joint_ctx;
     else req.max_positions = opt_.kv_gpu;
+    req.max_device_copies = opt_.kv_copy_gpu;
     const auto best = plan::joint_fit(
         0, whole.experts_per_layer,
         [&](int n) -> std::optional<plan::JointCandidate> {

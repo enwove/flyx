@@ -74,6 +74,7 @@ struct JointRequest {
   int min_positions = 0;  // the least device positions a session keeps
   int exact_floor = 0;    // positions AUTO reads exactly however few the device holds (kExactFloor)
   int max_positions = -1; // an explicit cap on device positions
+  int max_device_copies = -1;  // an explicit cap on device copies
 };
 
 // One split: its weights and the minimum runtime beside them (the backend's estimate at that split).

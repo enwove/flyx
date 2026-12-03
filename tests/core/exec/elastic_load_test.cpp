@@ -1954,11 +1954,13 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
     }
   }
 
-  for (const auto mode : {std::string_view("forced"), std::string_view("pool only"), std::string_view("auto")}) {
+  for (const auto mode : {std::string_view("forced"), std::string_view("pool only"), std::string_view("auto"),
+                          std::string_view("forced copy")}) {
     const os::ScopedHostMemoryForTest warm_host([mode] {
       os::HostMemory m;
       m.total = m.host_total = m.cgroup_limit = 32ull << 30;
       m.available = m.cgroup_available = m.cgroup_non_file_available = (mode == "forced" ? 3ull : 1ull) << 30;
+      if (mode == "forced copy") m.available = m.cgroup_available = m.cgroup_non_file_available = 1ull << 20;
       m.host_available = m.cgroup_pinnable_available = 12ull << 30;
       m.cgroup_current = 29ull << 30;
       m.cgroup_kernel = m.cgroup_kernel_reclaimable = 9ull << 30;
@@ -1968,13 +1970,24 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
     request_plans_setup();
     g_allocator_experts = -1;
     g_expert_bytes = 2ull << 30;
-    g_pinned_only_offload = mode == "pool only";
+    g_pinned_only_offload = mode == "pool only" || mode == "forced copy";
     g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
     g_qsa_host_row = 128ull << 10;
     g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
                   (mode == "auto" ? 10240 : 1024) * g_seq_per_ctx_bytes + (16ull << 20) +
                   plan::device_reserve(g_total_vram, os::gpu_memory_paged());
     opt = request_plans_options(mode == "auto" ? "qsa_host=auto" : "qsa_host=1");
+    static bool found_split;
+    found_split = false;
+    if (mode == "forced copy") {
+      opt.backend_options = "qsa_host=0";
+      opt.kv_method = "strata:2";
+      opt.kv_copy_gpu = 0;
+      opt.verbose = true;
+      log::set_sink([](log::Level, std::string_view msg) {
+        found_split |= msg.starts_with("flyx: joint fit for the target:");
+      });
+    }
     opt.drafter = "none";
     opt.max_ctx = 16384;
     opt.ctx_given = true;
@@ -1997,12 +2010,14 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       };
     Engine e;
     const bool loaded = e.load(model, opt, &err);
+    if (mode == "forced copy") log::set_sink(nullptr);
     delegated.open = hook_open;
     delegated.estimate_load = hook_estimate_load;
     const bool lowered = first_open > 0 && first_open < 5;
-    check(loaded && (mode == "auto" ? lowered : !lowered),
+    check(loaded && (mode == "auto" ? lowered : !lowered) && !found_split,
           "warm driver pool: " + std::string(mode == "auto" ? "a fully resident candidate needs no auto QSA arena"
-                                                             : "the QSA arena must fit ordinary RAM beside the offload") +
+                                            : mode == "forced copy" ? "forced copies must fit ordinary RAM"
+                                            : "the QSA arena must fit ordinary RAM beside the offload") +
               " (" + std::string(mode) + ", first cap " + std::to_string(first_open) + "): " + err);
   }
 }

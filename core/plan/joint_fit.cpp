@@ -30,8 +30,9 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
   const uint64_t least = uint64_t(floor) * kv;
   // account(): every copy on the GPU and the most exact positions beside them; where not even the least positions fit
   // beside every copy, the fewest copies in host memory that leave them room.
-  int hosted = 0;
-  while (hosted < states && uint64_t(states - hosted) * copy_state + least > c.room_left) ++hosted;
+  int hosted = req.max_device_copies < 0 ? 0 : std::max(0, states - req.max_device_copies);
+  if (req.max_device_copies < 0)
+    while (hosted < states && uint64_t(states - hosted) * copy_state + least > c.room_left) ++hosted;
   if (uint64_t(states - hosted) * copy_state + least > c.room_left) return c;
   const uint64_t beside = c.room_left - uint64_t(states - hosted) * copy_state;
   const uint64_t positions = beside / kv;
@@ -47,11 +48,11 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
 
 double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx) {
   if (shape.qsa_layers <= 0 || !shape.hosts_qsa(device_positions, ctx)) return 0;
-  const double groups = std::max(1.0, double(ctx) / shape.qsa_group);
-  // Forced hosting with full ordinary K/V uses the minimum cache.
-  const double cached = device_positions >= ctx ? 0.0 :
-      std::max(0.0, double(device_positions) / shape.qsa_group - (shape.qsa_keep + 1));
-  return shape.qsa_layers * shape.qsa_keep * std::max(0.0, 1.0 - cached / groups) * shape.qsa_group_bytes;
+  const int groups = std::max(1, ctx / shape.qsa_group);
+  // Even the minimum cache, including forced hosting with full ordinary K/V, keeps one row's selection.
+  const int budgeted = device_positions >= ctx ? 0 : device_positions / shape.qsa_group - (shape.qsa_keep + 1);
+  const int cached = std::max(shape.qsa_keep, budgeted);
+  return shape.qsa_layers * shape.qsa_keep * std::max(0.0, 1.0 - double(cached) / groups) * shape.qsa_group_bytes;
 }
 
 double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
