@@ -2978,10 +2978,6 @@ void graph_room_live_plan_parity() {
       oo.lookup_plans = -1;
       oo.round_fixed_width = -1;
       oo.gpu_experts_plus_one = 5;  // 4 hot / 12 cold mapped experts
-      flyx_load_estimate est{};
-      require(api->estimate_load(&s_desc, &oo, 8ull << 30, 8ull << 30, &est) == 0,
-              "M5 live separate_gate_up: estimate_load");
-      *est_out = est.graph_room_bytes;
 
       flyx_bmodel* bm = nullptr;
       require(api->open(&s_desc, &oo, &bm) == 0 && bm != nullptr, "M5 live separate_gate_up: open");
@@ -3002,6 +2998,13 @@ void graph_room_live_plan_parity() {
       api->seq_free(seq);
       api->plan_free(rd);
       api->close(bm);
+
+      // Estimate after open() populates the DDR cache (if cold) so both paths see the same cached DDR availability;
+      // M6 tests the uncached read-only estimate_load() path separately in an isolated temp cache directory.
+      flyx_load_estimate est{};
+      require(api->estimate_load(&s_desc, &oo, 8ull << 30, 8ull << 30, &est) == 0,
+              "M5 live separate_gate_up: estimate_load");
+      *est_out = est.graph_room_bytes;
     };
 
     uint64_t est_map = 0, est_fast = 0, est_exact = 0;
@@ -3111,7 +3114,7 @@ void graph_room_live_plan_parity() {
     auto run_split_case = [&](int32_t lk_narrow, uint8_t lk_wide, uint64_t* est_out, size_t* live_out) {
       flyx_open_options oo{};
       oo.max_ctx = 128;
-      oo.options = "graphs=1,head_cert=0";
+      oo.options = "graphs=1,head_cert=0,wide=1";
       oo.gpu_layers_plus_one = 2;  // 1 resident dense layer + 1 streamed dense layer -> split rounds
       oo.lookup_plans = lk_narrow;
       oo.lookup_wide_plans = lk_wide;
@@ -3139,7 +3142,8 @@ void graph_room_live_plan_parity() {
         nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
         const flyx_program prog{FLYX_PHASE_ROUND, width, width + 1, int32_t(nodes.size()), nodes.data(), 0, nullptr, 0};
         flyx_plan* p = nullptr;
-        if (api->lower(bm, &prog, &p) == 0 && p != nullptr) plans.push_back(p);
+        require(api->lower(bm, &prog, &p) == 0 && p != nullptr, "H2 live split: lower");
+        plans.push_back(p);
       };
       lower_rd(0, false);
       if (lk_narrow > 0) {
