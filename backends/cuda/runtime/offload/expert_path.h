@@ -164,8 +164,9 @@ void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
 // Whether cold experts on the CPU produce the exact bits of the mapped/hybrid GPU path for this model and options:
-// all-NVFP4/Q8_0 expert file under q8x (q8 rounds, exact SiTU, GPU-order CPU kernels enabled) with the prompt archive
-// retained so prompt passes > FLYX_MAX_ROWS stage to the GPU's prompt kernels.
+// every MoE projection loads into a GPU-order q8 layout (GGUF NVFP4, or packed GGUF Q8_0 with FLYX_ACT_Q8 inputs —
+// not blocks=bf16 or --activations exact) under q8x (q8 rounds, exact SiTU, GPU-order CPU kernels enabled) with the
+// prompt archive retained so prompt passes > FLYX_MAX_ROWS stage to the GPU's prompt kernels.
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
 
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without

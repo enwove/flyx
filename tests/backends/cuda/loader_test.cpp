@@ -3859,6 +3859,68 @@ void resolve_expert_path_guards() {
       const auto m4 = pick(mdesc, "gpu_experts=0", 4);
       require(m1.expert_direct == m4.expert_direct && m1.expert_hybrid == m4.expert_hybrid,
               "mixed NVFP4+BF16 file pins auto to plain 1r path (Gate 4)");
+      // 6) R2-B1: NVFP4 gate_up (2*inter*hidden, ~51% bytes) + Q8_0 down (hidden*inter, ~49% bytes) passes both
+      //    nvfp4_expert_offload and nvfp4_expert_file.  Equivalence holds ONLY when Q8_0 loads packed with Q8
+      //    activations; blocks=bf16 or --activations exact (FLYX_ACT_FORMAT) must pin auto to 1r and report
+      //    cpu_experts != 0 on CPU placement.
+      {
+        const size_t q8_blocks = size_t(e) * size_t(hidden) * size_t(inter / 32);
+        std::vector<uint8_t> q8_dn(q8_blocks * 34, 0);
+        flyx_tensor_view tv_q8_dn{};
+        tv_q8_dn.name = "dn_q8";
+        tv_q8_dn.dtype = FLYX_DT_GGML_Q8_0;
+        tv_q8_dn.ndim = 3;
+        tv_q8_dn.shape[0] = e;
+        tv_q8_dn.shape[1] = hidden;
+        tv_q8_dn.shape[2] = inter;
+        tv_q8_dn.data = q8_dn.data();
+        tv_q8_dn.nbytes = q8_dn.size();
+        flyx_weight qweights[3] = {weights[0], {&tv_q8_dn, nullptr, nullptr, FLYX_ACT_Q8, 0}, weights[2]};
+        flyx_model_desc qdesc = desc;
+        qdesc.n_weights = 3;
+        qdesc.weights = qweights;
+        require(nvfp4_expert_offload(qdesc, 0) && nvfp4_expert_file(qdesc),
+                "R2-B1: NVFP4 gate_up + Q8_0 down fixture passes nvfp4_expert_offload and nvfp4_expert_file");
+        // Packed + Q8 activations: bit-identical, crosses 1r (hybrid) -> 4r (cpu), cpu_experts == 0.
+        const auto p1 = pick(qdesc, "gpu_experts=0", 1);
+        const auto p4 = pick(qdesc, "gpu_experts=0", 4);
+        require(cpu_path_bit_identical(qdesc, p1) && p1.expert_direct && p1.expert_hybrid > 0 && !p4.expert_direct,
+                "R2-B1: packed Q8_0 with Q8 activations is bit-identical and crosses hybrid (1r) -> cpu (4r)");
+        {
+          flyx_open_options oo_p{};
+          oo_p.options = "gpu_experts=0,expert_path=cpu";
+          flyx_load_estimate est_p{};
+          require(estimate_load(&qdesc, &oo_p, 0, 0, &est_p) == 0 && est_p.cpu_experts == 0,
+                  "R2-B1: packed Q8_0 + Q8 activations CPU path reports cpu_experts == 0");
+        }
+        // blocks=bf16: Q8_0 converts to BF16 rows -> not bit-identical, pins 4r to 1r, cpu_experts != 0.
+        const auto b1 = pick(qdesc, "gpu_experts=0,blocks=bf16", 1);
+        const auto b4 = pick(qdesc, "gpu_experts=0,blocks=bf16", 4);
+        require(!cpu_path_bit_identical(qdesc, b1) && b1.expert_direct && b4.expert_direct &&
+                    b1.expert_hybrid == b4.expert_hybrid,
+                "R2-B1: blocks=bf16 pins auto to plain 1r path on NVFP4+Q8_0 (Gate 4)");
+        {
+          flyx_open_options oo_b{};
+          oo_b.options = "gpu_experts=0,expert_path=cpu,blocks=bf16";
+          flyx_load_estimate est_b{};
+          require(estimate_load(&qdesc, &oo_b, 0, 0, &est_b) == 0 && est_b.cpu_experts != 0,
+                  "R2-B1: blocks=bf16 CPU path reports cpu_experts != 0");
+        }
+        // --activations exact (FLYX_ACT_FORMAT): Q8_0 takes a16h float dot -> not bit-identical, pins 4r to 1r.
+        qweights[1].activations = FLYX_ACT_FORMAT;
+        const auto x1 = pick(qdesc, "gpu_experts=0", 1);
+        const auto x4 = pick(qdesc, "gpu_experts=0", 4);
+        require(!cpu_path_bit_identical(qdesc, x1) && x1.expert_direct && x4.expert_direct &&
+                    x1.expert_hybrid == x4.expert_hybrid,
+                "R2-B1: exact activations (non-Q8) pins auto to plain 1r path on NVFP4+Q8_0 (Gate 4)");
+        {
+          flyx_open_options oo_x{};
+          oo_x.options = "gpu_experts=0,expert_path=cpu";
+          flyx_load_estimate est_x{};
+          require(estimate_load(&qdesc, &oo_x, 0, 0, &est_x) == 0 && est_x.cpu_experts != 0,
+                  "R2-B1: exact activations CPU path reports cpu_experts != 0");
+        }
+      }
     }
     // B3: expert_threads must be bounded to the execution pool's cap (64 for ColdPool, hardware_concurrency for
     // RowPool) so absurd thread requests never try to spawn thousands of probe workers.

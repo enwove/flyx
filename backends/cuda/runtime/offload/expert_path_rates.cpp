@@ -850,9 +850,49 @@ void expert_path_rates_override_for_test(const PathRates* rates) {
 }
 
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {
-  return nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
-         bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order && bo.expert_cpu_kernels &&
-         bo.keep_expert_archive;
+  if (nvfp4_rounds_of(bo.kernels) != kNvfp4RoundsQ8 || bo.kernels.moe_situ != kSituExact ||
+      !bo.expert_cpu_gpu_order || !bo.expert_cpu_kernels || !bo.keep_expert_archive)
+    return false;
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  const CpuIsa isa = cpu_isa_limit(bo.expert_simd);
+  bool any_nvfp4 = false;
+  auto projection_ok = [&](int w) -> bool {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
+    const flyx_weight& wt = d.weights[w];
+    const flyx_tensor_view& t = *wt.t;
+    if (t.ndim != 3 || t.shape[0] <= 0 || t.shape[1] <= 0 || t.shape[2] <= 0 || t.shape[2] > INT_MAX ||
+        t.shape[0] > INT_MAX / t.shape[1] || wt.scale)
+      return false;
+    const int cols = int(t.shape[2]);
+    // Mirror expert_layout() + ColdMatrix + ColdMatrix::resolve() + WeightLoader::expert_mat():
+    // 1) GGUF NVFP4 always loads as ExpertLayout::nvfp4 (even under blocks=bf16) and runs GPU-order q8 on both paths.
+    if (t.dtype == FLYX_DT_GGML_NVFP4) {
+      if (cols % 64 != 0 || size_t(cols) / 64 * 36 > kLoadSlotBytes - 16) return false;
+      any_nvfp4 = true;
+      return cold_gpu_q8_kernel(t.dtype, cols, isa) != nullptr;
+    }
+    // 2) GGUF Q8_0 loads as ExpertLayout::ggml_blocks only with packed_blocks (not blocks=bf16) and enters GPU-order
+    //    q8 only when activations are FLYX_ACT_Q8 (not --activations exact); otherwise CPU falls back to float/bf16
+    //    dots whose reduction order differs from the GPU kernels.
+    if (t.dtype == FLYX_DT_GGML_Q8_0) {
+      if (!bo.packed_blocks || wt.activations != FLYX_ACT_Q8) return false;
+      const BlockLayout lo = blocks_layout(t.dtype);
+      if (!lo.values || cols % lo.values != 0) return false;
+      const size_t blocks = size_t(cols) / size_t(lo.values);
+      if (size_mul(blocks, lo.stride + lo.scales * sizeof(uint16_t)) > kLoadSlotBytes - 16) return false;
+      return cold_gpu_q8_kernel(t.dtype, cols, isa) != nullptr;
+    }
+    return false;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    for (int w : {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down}) {
+      if (w < 0) continue;
+      if (!projection_ok(w)) return false;
+    }
+  }
+  return any_nvfp4;
 }
 
 PathRates expert_path_rates(const BackendOptions& o, const char** source) {
@@ -1041,7 +1081,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
         reason, sizeof(reason),
         "auto (%d-row rounds%s, %s rates): link %.1f GB/s (mapped %.1f), CPU %.1f GB/s (visit %.1f at 1r / %.1f at "
         "%dr) on %d threads, hybrid %.1f + %.1f GB/s on %d; predicted cold reads mapped %.1f, hybrid %.1f, cpu %.1f GB/s",
-        round_rows, (!drafter_free && o->round_rows > 1) ? " [pinned to plain: non-q8x CPU]" : "", source, r.link,
+        round_rows, (!drafter_free && o->round_rows > 1) ? " [pinned to plain: CPU path not bit-identical]" : "", source,
+        r.link,
         r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4, kPathProbeWideRows, r.cpu_threads,
         r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
     const bool check_guard = path == ExpertPath::cpu && (o->host_room || commit_headroom().has_value());
