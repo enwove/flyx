@@ -6057,8 +6057,11 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
 // whether some do and others are rings (`mixed`).
 struct RelSeqsRound {
   bool steps = true, slot_a_position = true, mixed = false;
+  static constexpr int kBits = 3;  // number()'s
   int number() const { return int(steps) | int(slot_a_position) << 1 | int(mixed) << 2; }
 };
+// rel_seqs_kernels' value: a caller keeps it in a signed char, -1 beside it.
+static_assert(RelSeqsKind::kBits + RelSeqsRound::kBits <= 7);
 RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
   RelSeqsRound k;
   bool any_slot_a_position = false;

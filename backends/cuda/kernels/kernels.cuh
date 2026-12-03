@@ -2515,9 +2515,10 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 // and of rel_attention_seqs with `splits` splits: its sequences' caches' kind (FP8 or binary16, with a low-bit copy
 // or without, the copy's layout, a slot a position, a ring or both kinds, the lean key loop's or not).  Tables of
 // equal values launch the same kernels, to read their own entries: a caller that keeps a launch for other tables (a
-// graph of a round's rows) keeps it for those.  -1: sequences neither takes together (they return false).  A
-// launcher of several sequences' rows that comes to pick a kernel or a launch parameter by something else of its
-// table gives that a part of this value in the same change.
+// graph of a round's rows) keeps it for those.  -1: sequences neither takes together (they return false); rings
+// beside caches of a slot a position, which rel_attention_seqs alone refuses where a sequence's own launch would
+// take far key tiles, have a value of their own.  A launcher of several sequences' rows that comes to pick a kernel
+// or a launch parameter by something else of its table gives that a part of this value in the same change.
 int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits);
 
 // shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as
