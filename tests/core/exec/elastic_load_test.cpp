@@ -181,8 +181,7 @@ int g_remap_refusals = 0;
 int g_query_errors = 0;
 // Residency changes down whose first host page finds no room (FLYX_ERR_OOM, nothing moved): the next this many.
 int g_shrink_refusals = 0;
-// Deterministic virtual clock for request_plans timing tests: hooks advance g_fake_clock_ms instead of sleeping or
-// measuring wall-clock time, so OS scheduling jitter under parallel CI load cannot perturb rolling-window checks.
+// The timing hooks can advance a virtual clock instead of measuring through wall-clock delays.
 std::atomic<bool> g_fake_clock{false};
 std::atomic<double> g_fake_clock_ms{1000.0};
 double g_residency_ms = 0.0, g_seq_ms = 0.0, g_snapshot_ms = 0.0;
@@ -1342,6 +1341,8 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
   // timing passes).  A different backend option (moe_nvfp4=1) with a linear compute curve must use a distinct cache
   // entry and keep 19 experts @ 512 rows on both loads, with byte-identical tokens.
   {
+    // Measure the mock's supplied timings without scheduler delays changing the curve or suppressing the cache.
+    const ScopedFakeClock clock;
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     const std::string dir = (std::filesystem::temp_directory_path() / "flyx-pass-compute-test").string();
     std::error_code ec;
@@ -1393,8 +1394,8 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               " rows, opens " + std::to_string(std::get<3>(m2_warm)) + ", timed passes " +
               std::to_string(std::get<4>(m2_warm)) + "): " + std::get<6>(m2_warm));
 
-    // Mode 1 (W4A16-like compute where 512 rows stays well cheaper than both 256 and 1,024 even under busy-host
-    // sleep_for oversleep jitter): distinct cache key, leaves 19 experts @ 512 rows on both loads.
+    // Mode 1 (W4A16-like compute where 512 rows is cheaper than both 256 and 1,024): a distinct cache key leaves
+    // 19 experts @ 512 rows on both loads.
     const std::vector<std::pair<int, int>> linear = {{256, 28}, {512, 45}, {1024, 110}};
     const auto m1_cold = run_mode("moe_nvfp4=1", linear);
     check(std::get<0>(m1_cold) && std::get<1>(m1_cold) == 19 && std::get<2>(m1_cold) == 512 &&
@@ -4975,6 +4976,7 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
+  const ScopedFakeClock clock;
   auto list_pc_files = [](const std::string& d) {
     std::vector<std::filesystem::path> out;
     std::error_code lec;
