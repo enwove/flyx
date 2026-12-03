@@ -150,6 +150,34 @@ int state_of(const std::vector<int>& map, int i, const char* kind) {
   return map[size_t(i)];
 }
 
+// The blocks the layer of MTP block i runs: its attention, its MLP or MoE and, with hyper-connections, its three HC
+// blocks.  Every block it names (its embedding and head too) is checked to be one of the description's and of its
+// kind, in the open's words: the open (bind) and the load estimate (estimate_load, before its shape model reads them)
+// refuse a description alike.
+struct MtpLayer {
+  int attn = -1, mlp = -1;
+  int hc[3] = {-1, -1, -1};  // hc_attn, hc_ffn and hc_head, where it has hyper-connections
+};
+MtpLayer mtp_layer(const flyx_model_desc& d, int i) {
+  const flyx_mtp_block& x = d.blocks[i].mtp;
+  auto ref = [&](int j, int kind, int also, const char* what) {
+    expect(j >= 0 && j < d.n_blocks && (d.blocks[j].kind == kind || d.blocks[j].kind == also),
+           "block " + std::to_string(i) + " names no " + what + " block");
+    return j;
+  };
+  ref(x.embed, FLYX_BLOCK_EMBED, FLYX_BLOCK_EMBED, "embedding");
+  ref(x.head, FLYX_BLOCK_HEAD, FLYX_BLOCK_HEAD, "head");
+  MtpLayer l;
+  l.attn = ref(x.attn, FLYX_BLOCK_ATTN, FLYX_BLOCK_ATTN, "attention");
+  l.mlp = ref(x.mlp, FLYX_BLOCK_MLP, FLYX_BLOCK_MOE, "MLP or MoE");
+  if (x.has_hc) {
+    l.hc[0] = ref(x.hc_attn, FLYX_BLOCK_HC, FLYX_BLOCK_HC, "HC attn");
+    l.hc[1] = ref(x.hc_ffn, FLYX_BLOCK_HC, FLYX_BLOCK_HC, "HC ffn");
+    l.hc[2] = ref(x.hc_head, FLYX_BLOCK_HC, FLYX_BLOCK_HC, "HC head");
+  }
+  return l;
+}
+
 // One part of an adapter piece: weight w uploaded as bf16, or (w < 0) n zeros, for a linear of an adapted block that
 // has no adapter of its own: the block's stacked GEMMs then run it as an adapter whose products are 0.  rows: the
 // stored row each uploaded row is (an adapter whose rows are in another layout than its linear's weight); cols: the
@@ -1665,7 +1693,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(p));
         break;
       }
-      case FLYX_BLOCK_MTP: {
+      case FLYX_BLOCK_MTP: {  // the blocks it names checked by estimate_load (mtp_layer)
         const flyx_mtp_block& x = b.mtp;
         MtpBlock t;
         t.embed = x.embed;
@@ -2028,17 +2056,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_MTP) {
-      is_mtp[size_t(i)] = 1;
-      is_mtp[size_t(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"))] = 1;
-      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-             "block " + std::to_string(i) + " names no MLP or MoE block");
-      is_mtp[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        is_mtp[size_t(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"))] = 1;
-        is_mtp[size_t(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"))] = 1;
-      }
+      const MtpLayer l = mtp_layer(d, i);
+      for (const int j : {i, l.attn, l.mlp, l.hc[0], l.hc[1], l.hc[2]})
+        if (j >= 0) is_mtp[size_t(j)] = 1;
     } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPINE ||
                b.kind == FLYX_BLOCK_DSPINE_LAYER) {
       is_dflash[size_t(i)] = 1;
@@ -2670,15 +2690,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (b.kind == FLYX_BLOCK_MTP) {
-      is_draft_blk[size_t(i)] = is_mtp_blk[size_t(i)] = 1;
-      if (b.mtp.attn >= 0 && b.mtp.attn < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.attn)] = is_mtp_blk[size_t(b.mtp.attn)] = 1;
-      if (b.mtp.mlp >= 0 && b.mtp.mlp < desc->n_blocks)
-        is_draft_blk[size_t(b.mtp.mlp)] = is_mtp_blk[size_t(b.mtp.mlp)] = 1;
-      if (b.mtp.has_hc) {
-        for (int hb : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
-          if (hb >= 0 && hb < desc->n_blocks) is_draft_blk[size_t(hb)] = is_mtp_blk[size_t(hb)] = 1;
-      }
+      const MtpLayer l = mtp_layer(*desc, i);  // the open's check: a description it refuses is refused here alike
+      for (const int j : {i, l.attn, l.mlp, l.hc[0], l.hc[1], l.hc[2]})
+        if (j >= 0) is_draft_blk[size_t(j)] = is_mtp_blk[size_t(j)] = 1;
     } else if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER || b.kind == FLYX_BLOCK_DSPARK ||
                b.kind == FLYX_BLOCK_DSPARK_LAYER || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPINE_LAYER ||
                b.kind == FLYX_BLOCK_EAGLE4) {

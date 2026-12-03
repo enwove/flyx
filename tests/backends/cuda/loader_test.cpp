@@ -3350,6 +3350,63 @@ void rows_room_with_head_copy() {
   }
 }
 
+// An MTP block naming no block of its kind (one just past the description's, one of another kind, a negative one, its
+// hyper-connections' past the description, one far past it): the load estimate refuses it in the open's words, with
+// options and a context and without, before its shape model reads a block it names; the open refuses it alike.  The
+// description whose blocks are of their kinds it estimates.
+void mtp_reference_estimates() {
+  const TinyMtp t;
+  constexpr uint64_t kRoomy = uint64_t(80) * 1000000000;
+  flyx_open_options sized{};
+  sized.max_ctx = 256;
+  const flyx_open_options* const options[] = {nullptr, &sized};
+  for (const flyx_open_options* opts : options) {
+    flyx_load_estimate e{};
+    require(estimate_load(&t.d, opts, kRoomy, kRoomy, &e) == 0, "estimate the MTP model");
+  }
+  flyx_block blocks[7];
+  flyx_model_desc d = t.d;
+  d.blocks = blocks;
+  struct Case {
+    const char* what;  // the kind of block it names
+    void (*edit)(flyx_mtp_block*);
+  };
+  const Case cases[] = {
+      {"attention", [](flyx_mtp_block* x) { x->attn = 7; }},
+      {"attention", [](flyx_mtp_block* x) { x->attn = 5; }},
+      {"MLP or MoE", [](flyx_mtp_block* x) { x->mlp = -2; }},
+      {"MLP or MoE", [](flyx_mtp_block* x) { x->mlp = 3; }},
+      {"embedding", [](flyx_mtp_block* x) { x->embed = 2; }},
+      {"head", [](flyx_mtp_block* x) { x->head = 0; }},
+      {"HC attn",
+       [](flyx_mtp_block* x) {
+         x->has_hc = 1;
+         x->hc_attn = x->hc_ffn = x->hc_head = 99;
+       }},
+      {"attention", [](flyx_mtp_block* x) { x->attn = INT32_MAX; }},
+  };
+  for (const Case& c : cases) {
+    const bool first = &c == cases;
+    std::copy(t.blocks, t.blocks + 7, blocks);
+    c.edit(&blocks[6].mtp);
+    const std::string why = std::string("block 6 names no ") + c.what + " block";
+    for (const flyx_open_options* opts : options) {
+      flyx_load_estimate e{};
+      const int rc = estimate_load(&d, opts, kRoomy, kRoomy, &e);
+      require(rc != 0 && g_error.find(why) != std::string::npos,
+              ("the estimate refuses an MTP block that names no " + std::string(c.what) + " block " +
+               (opts ? "(a context)" : "(no options)"))
+                  .c_str());
+    }
+    if (first) {  // attn one past the description's blocks
+      const flyx_backend_api* api = flyx_backend_get_api();
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &sized, &m) != 0 && !m && std::strstr(api->last_error(), why.c_str()) != nullptr,
+              "the open refuses an MTP block that names no attention block, in the same words");
+    }
+  }
+}
+
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
 // page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
 void graph_host_copies() {
@@ -5084,11 +5141,13 @@ void env_aliases() {
 // draft-only experts that description (and the blocks' kinds the advice looks at) belongs to the model
 // (draft_experts.h), so reading it after m.reset() is a use after free.  AddressSanitizer reports the read and
 // the debug heap's 0xDD freed fill turns it into a wrong advice; a plain build passes either way.  A mode of
-// its own (main's "drafter-oom") so a sanitizer run sees it without the rest of the fault tests' findings.
+// its own (main's "drafter-oom") so a sanitizer run sees it without the rest of the fault tests' findings.  Its
+// MTP block names the target's embedding and head (a table its head shares), as an open checks before it binds
+// anything (bind.cpp: mtp_layer): what refuses the load is the device's memory, not the description.
 void drafter_oom_names_drafter() {
   const flyx_backend_api* api = flyx_backend_get_api();
   {
-    constexpr int E = 4, MH = 256, MI = 256;
+    constexpr int E = 4, MH = 256, MI = 256, V = 64;
     auto q5k = [](size_t count, uint32_t seed) {
       std::mt19937 rng(seed);
       std::vector<uint8_t> b(count * 176);
@@ -5101,8 +5160,9 @@ void drafter_oom_names_drafter() {
       return b;
     };
     std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // q, k, v and o, all the one projection
+    std::vector<uint16_t> table(size_t(V) * MH, 0x3C00u);    // the embedding, the head tied to it
     std::vector<std::vector<uint8_t>> mtp_data(3);
-    std::vector<flyx_tensor_view> mtp_views(5);
+    std::vector<flyx_tensor_view> mtp_views(6);
     mtp_views[0].name = "square", mtp_views[0].dtype = FLYX_DT_BF16, mtp_views[0].ndim = 2;
     mtp_views[0].shape[0] = MH, mtp_views[0].shape[1] = MH;
     mtp_views[0].data = square.data(), mtp_views[0].nbytes = square.size() * 2;
@@ -5122,12 +5182,15 @@ void drafter_oom_names_drafter() {
     mtp_views[4].name = "router", mtp_views[4].dtype = FLYX_DT_F32, mtp_views[4].ndim = 2;
     mtp_views[4].shape[0] = E, mtp_views[4].shape[1] = MH;
     mtp_views[4].data = router.data(), mtp_views[4].nbytes = router.size();
-    flyx_weight mtp_weights[5];
-    for (int w = 0; w < 5; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
+    mtp_views[5].name = "table", mtp_views[5].dtype = FLYX_DT_BF16, mtp_views[5].ndim = 2;
+    mtp_views[5].shape[0] = V, mtp_views[5].shape[1] = MH;
+    mtp_views[5].data = table.data(), mtp_views[5].nbytes = table.size() * 2;
+    flyx_weight mtp_weights[6];
+    for (int w = 0; w < 6; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
     flyx_state mtp_state{};
     mtp_state.kind = FLYX_STATE_KV;
     mtp_state.layers = 1, mtp_state.n_kv = 1, mtp_state.head_dim = MH;
-    flyx_block mtp_blocks[3]{};
+    flyx_block mtp_blocks[5]{};
     mtp_blocks[0].kind = FLYX_BLOCK_ATTN;
     mtp_blocks[0].attn.q = mtp_blocks[0].attn.k = mtp_blocks[0].attn.v = mtp_blocks[0].attn.o = 0;
     mtp_blocks[0].attn.hidden = MH;
@@ -5149,17 +5212,21 @@ void drafter_oom_names_drafter() {
     mtp_blocks[1].moe.post_conv = mtp_blocks[1].moe.res_query = mtp_blocks[1].moe.sconv = -1;
     mtp_blocks[1].moe.shared_router = -1;
     mtp_blocks[2].kind = FLYX_BLOCK_MTP;
-    mtp_blocks[2].mtp.embed = -1, mtp_blocks[2].mtp.head = -1, mtp_blocks[2].mtp.attn = 0;
+    mtp_blocks[2].mtp.embed = 3, mtp_blocks[2].mtp.head = 4, mtp_blocks[2].mtp.attn = 0;
     mtp_blocks[2].mtp.mlp = 1;
     mtp_blocks[2].mtp.norm_emb.w = mtp_blocks[2].mtp.norm_hidden.w = mtp_blocks[2].mtp.norm.w = -1;
     mtp_blocks[2].mtp.fc = -1;
+    mtp_blocks[3].kind = FLYX_BLOCK_EMBED;
+    mtp_blocks[3].embed = {MH, V, 5, 0, {-1, 0, 0.0, 1e-6}};
+    mtp_blocks[4].kind = FLYX_BLOCK_HEAD;
+    mtp_blocks[4].head = {MH, V, {-1, 0, 0.0, 1e-6}, 5, 0, 0.f, 0};
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;
-    mtp_desc.vocab = 64;
+    mtp_desc.vocab = V;
     mtp_desc.weights = mtp_weights;
-    mtp_desc.n_weights = 5;
+    mtp_desc.n_weights = 6;
     mtp_desc.blocks = mtp_blocks;
-    mtp_desc.n_blocks = 3;
+    mtp_desc.n_blocks = 5;
     mtp_desc.states = &mtp_state;
     mtp_desc.n_states = 1;
     flyx_open_options mtp_opts{};
@@ -8213,6 +8280,7 @@ int main(int argc, char** argv) {
     estimate_load_wide_rows();
     batch_head_estimates();
     rows_room_with_head_copy();
+    mtp_reference_estimates();
     graph_host_copies();
     mapped_plane_alignment();
     single_row_bank_and_gather();
