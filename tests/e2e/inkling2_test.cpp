@@ -4874,10 +4874,18 @@ void test_shared_copy(const std::filesystem::path& dir, const std::string& model
 }
 
 // Requests through the scheduler, whose sessions share rounds: four at once, one of them sampling with a seed, each
-// give the reply they give alone, plain decoding and with DSpark.
+// give the reply they give alone, plain decoding and with DSpark.  With DSpark the scheduler weighs each session's
+// adaptive round, which runs alone, against rounds of fixed widths together, by the round costs it timed at load:
+// the replies are checked under whichever it takes, the rounds together counted where every round has a fixed width.
 void test_scheduler_shared(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
-  for (const bool drafted : {false, true}) {
-    const std::string tag = drafted ? "DSpark" : "plain decoding";
+  struct Case {
+    const char* tag;
+    bool drafted, adaptive;
+  };
+  for (const Case& c : {Case{"plain decoding", false, true}, Case{"DSpark", true, true},
+                        Case{"DSpark, rounds of fixed widths", true, false}}) {
+    const std::string tag = c.tag;
+    const bool drafted = c.drafted;
     constexpr int kRequests = 4, kNew = 320;
     std::vector<std::string> alone(kRequests), at_once(kRequests);
     bool done = true;
@@ -4893,6 +4901,7 @@ void test_scheduler_shared(const std::filesystem::path& dir, const std::string& 
       eo.drafter = drafted ? "dspark" : "none";
       if (drafted) eo.drafter_files = {dspark};
       eo.width = drafted ? -1 : 0;
+      if (!c.adaptive) eo.adaptive = false, eo.adaptive_given = true;
       eo.kv = FLYX_KV_16;
       eo.kv_method = "exact";
       eo.verbose = 1;
@@ -4931,8 +4940,10 @@ void test_scheduler_shared(const std::filesystem::path& dir, const std::string& 
     }
     const long ran = shared_rounds_reported(log.finish());
     check(done && at_once == alone,
-          "the scheduler, " + tag + ": four requests at once, each the reply it gives alone");
-    check(ran >= 32, "the scheduler, " + tag + ": their sessions shared rounds (" + std::to_string(ran) + ")");
+          "the scheduler, " + tag + ": four requests at once, each the reply it gives alone (" + std::to_string(ran) +
+              " rounds of several sessions)");
+    if (!drafted || !c.adaptive)
+      check(ran >= 32, "the scheduler, " + tag + ": their sessions shared rounds (" + std::to_string(ran) + ")");
   }
 }
 
