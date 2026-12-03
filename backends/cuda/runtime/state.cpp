@@ -1048,7 +1048,7 @@ int resident_switch(const flyx_bmodel* m, const flyx_seq_layout*) {
 
 // The host: a row before the switch reads every position, those past the device's part over the bus every round
 // (Qwen3.8-27B: 33 MB for every 1,000 positions, ~1.3 ms on PCIe 5.0 x8), so no later than the device's part.  A
-// device part shorter than kAutoExactFloor still keeps the first kAutoExactFloor positions exact (the context, if
+// device part shorter than kStrataExactFloor still keeps the first kStrataExactFloor positions exact (the context, if
 // shorter): a short conversation reads them over the bus for as long as it is short (136 MB a round at 4,096 on the
 // 27B, ~5 ms) and keeps exact attention's output.  The device holding every position: no bound.
 int host_switch(const flyx_seq_layout* l) {
@@ -1363,8 +1363,8 @@ int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const f
     for (const auto& w : widths) rows = std::max(rows, w.rows);
     const std::vector<int> depths = strata_profile::schedule(at, fallback, rows, req->round_at);
     if (depths.size() < 2) {
-      const char* why = fallback <= kAutoExactFloor ? "the switch at its floor: nothing to measure"
-                                                    : "no depth worth measuring before the switch";
+      const char* why = fallback <= kv_storage::kStrataExactFloor ? "the switch at its floor: nothing to measure"
+                                                                  : "no depth worth measuring before the switch";
       // Option strata_warm: the rounds past the switch read the copy all the same, so the probe's kernels load here
       // (load_copy_kernels) and not in a request's first round past it (DSpark at the server's defaults, Inkling-2-Mini
       // NVFP4 on an RTX 5070 Ti: 129 ms of the first round after a fresh 2.9K-token prompt, 1.4 s on a cold file cache).
