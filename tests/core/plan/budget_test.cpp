@@ -1801,6 +1801,26 @@ int main() {
       {
         using Fitter = plan::ResidencyFitter;
         const Fitter::HostRoom hr{24 * kGiB, 6 * kGiB};
+        const auto after_reopen = Fitter::host_after_reopen({4 * kGiB, kGiB}, {0, 3 * kGiB}, {7 * kGiB, 0});
+        check(after_reopen && after_reopen->pinned == 0 && after_reopen->pageable == 0,
+              "reopen: releasing 3 GiB of CPU archives leaves room for 7 GiB of mapped pages");
+        check(!Fitter::host_after_reopen({7 * kGiB, kGiB}, {7 * kGiB, 0}, {0, 3 * kGiB}),
+              "reopen: releasing mapped pages cannot fund ordinary host allocations");
+        const auto capped = Fitter::host_after_reopen({0, 0}, {0, 3 * kGiB}, {}, /*kv_ram=*/0);
+        check(capped && capped->pinned == 0 && capped->pageable == 0,
+              "reopen: released archives do not increase a fixed K/V host budget");
+        const Fitter::HostRoom before{4 * kGiB, kGiB / 2};
+        const auto released = Fitter::host_after_reopen(before, {0, 3 * kGiB}, {2 * kGiB, 0});
+        const auto api = fake();
+        plan::Budget b;
+        b.layout = {32768, 0, FLYX_KV_READ_ALL};
+        b.host_budget = before.pinned;
+        b.host_pageable_budget = before.pageable;
+        flyx_seq_layout layout{};
+        flyx_seq_size size{};
+        check(released && plan::place_in_room(&api, nullptr, {}, b, kGiB, released->pinned, &layout, &size, 0,
+                                               FLYX_STRATA_ADVISE, released->pageable) && size.host == 2 * kGiB,
+              "reopen: the session can use the ordinary room released by closing the old archive");
         flyx_load_estimate e_stream{};
         e_stream.experts_per_layer = 8;
         e_stream.dense_layers = 8;
@@ -1818,18 +1838,46 @@ int main() {
         check(cc.pool_pinned == 0 && cc.non_pool == 9 * kGiB && !hr.fits(cc.pool_pinned, cc.non_pool),
               "classify_offload: CPU cold experts' pinned bytes are non_pool and rejected past 6 GiB pageable");
 
+        // q8x CPU experts use the GPU's arithmetic, but their pinned archive still needs ordinary host room.
+        flyx_load_estimate e_q8x = e_cpu;
+        e_q8x.cpu_experts = 0;
+        e_q8x.cold_path = plan::kCpuPath;
+        e_q8x.offload_pinned_bytes = 4 * kGiB;
+        Fitter f_q8x;
+        const auto res_q8x = f_q8x.fit_weights(
+            {8, 8}, {8, 8}, false,
+            [&](Fitter::Caps c) -> std::optional<flyx_load_estimate> {
+              if (c == Fitter::Caps{2, 8}) return e_q8x;
+              return std::nullopt;
+            },
+            [] { return Fitter::HostRoom{8 * kGiB, 2 * kGiB}; }, [] {});
+        check(!res_q8x && f_q8x.host_limited() && f_q8x.last_host_room() == 2 * kGiB,
+              "fit_weights: q8x CPU archives cannot reuse warm driver pool pages");
+
         flyx_load_estimate e_map{};
         e_map.experts_per_layer = 8;
         e_map.dense_layers = 8;
+        e_map.cold_path = plan::kMapped;
+        e_map.cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
         e_map.offload_pinned_bytes = 9 * kGiB;  // mapped experts via cuMemCreate(HOST)
         const auto cm = Fitter::classify_offload(e_map, {2, 8}, {8, 8});
         check(cm.pool_pinned == 9 * kGiB && cm.non_pool == 0 && hr.fits(cm.pool_pinned, cm.non_pool),
               "classify_offload: mapped experts (cuMemCreate(HOST)) are pool_pinned and fit in 24 GiB warm pool");
 
+        auto legacy = e_map;
+        legacy.cold_pad = 0;  // ABI 75 CUDA reported its configured path even after a CPU fallback.
+        const auto legacy_bytes = Fitter::classify_offload(legacy, {2, 8}, {8, 8});
+        check(legacy_bytes.pool_pinned == 0 && legacy_bytes.non_pool == 9 * kGiB &&
+                  !hr.fits(legacy_bytes.pool_pinned, legacy_bytes.non_pool) &&
+                  !Fitter::host_after_reopen({8 * kGiB, kGiB}, legacy_bytes, {0, 2 * kGiB}),
+              "classify_offload: legacy CUDA estimates cannot claim reusable pages with an unresolved allocator");
+
         // Dual-axis (mapped experts + streamed dense layers): split via mapped_only_pinned.
         flyx_load_estimate e_both{};
         e_both.experts_per_layer = 8;
         e_both.dense_layers = 8;
+        e_both.cold_path = plan::kHybrid;
+        e_both.cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
         e_both.offload_pinned_bytes = 12 * kGiB;
         const auto cb_bad = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 5 * kGiB);   // 7 GiB streamed > 6 GiB
         const auto cb_ok = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 8 * kGiB);    // 4 GiB streamed <= 6 GiB

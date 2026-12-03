@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -186,11 +187,13 @@ int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room);
 // split with fewer resident experts; the plan chooser's candidates), with the same method and tiers, AUTO's switch
 // the backend's advice for that placement; false where it does not fit there or in the host budget.
 // `host_budget`: the host memory the session may take there (the load's, less what the split's offloaded weights take
-// more).  max_ctx: the session's context (0: the budget's); strata_from (not FLYX_STRATA_ADVISE): this switch instead
+// more). An explicit pageable budget is the room at the trial split, which may exceed the incumbent's. max_ctx: the
+// session's context (0: the budget's); strata_from (not FLYX_STRATA_ADVISE): this switch instead
 // of the advice, as a session moved between placements keeps the one its snapshot was taken under.
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx = 0,
-                   int32_t strata_from = FLYX_STRATA_ADVISE, uint64_t host_pageable_budget = UINT64_MAX);
+                   int32_t strata_from = FLYX_STRATA_ADVISE,
+                   std::optional<uint64_t> host_pageable_budget = std::nullopt);
 
 // A low-bit copy in host memory crosses the bus whole every round past the switch; a copy the backend keeps only for
 // speed (flyx_memory_info::speed: the head's) saves a part of a round.  Whether `speed` bytes more room would keep

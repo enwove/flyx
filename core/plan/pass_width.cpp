@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+#include "flyx/backend_abi.h"
+
 namespace flyx::plan {
 
 void reference_spans(int ctx, int chunk, RequestSpan out[3]) {
@@ -83,7 +85,8 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
 double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link,
                        const PassCompute* compute) {
   const int all = std::max(2, ctx);
-  double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link, compute);
+  const double qsa_round = w.qsa_hosted ? qsa_prior_row_bytes(shape, w.qsa_device_positions, all) : 0.0;
+  double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all, 0, qsa_round}, ctx, w.rows, 0, link, compute);
   if (w.qsa_hosted && shape.qsa_states > 0 && shape.qsa_keep > 0 && shape.qsa_group > 0 && shape.qsa_kv_bytes > 0) {
     // Unstaged, a wide pass fetches each scoring tile's selected groups from host memory (the backend's tile:
     // shape.qsa_tile_rows rows) at the rate the backend measured for that fetch (link.qsa_fetch_bytes_per_ms: its
@@ -92,7 +95,7 @@ double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, con
     const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
     const double fetch_rate = link.qsa_fetch_bytes_per_ms > 0 ? link.qsa_fetch_bytes_per_ms : rate;
     const int tile_rows = std::max(1, shape.qsa_tile_rows);
-    const int sink = (shape.qsa_keep + 1) * shape.qsa_group;
+    const int sink = shape.qsa_sink();
     RequestSpan spans[3];
     reference_spans(ctx, w.rows, spans);
     double qsa_ms = 0;
@@ -101,7 +104,7 @@ double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, con
         if (at <= sink) continue;
         const int r = std::min(s.chunk, s.begin - at);
         const int host_pos = at - sink;
-        if (w.qsa_stage) {
+        if (w.qsa_stage && r > FLYX_MAX_ROWS) {
           qsa_ms += double(shape.qsa_states) * double(host_pos) * double(shape.qsa_kv_bytes) / rate;
         } else {
           const int tiles = (r + tile_rows - 1) / tile_rows;

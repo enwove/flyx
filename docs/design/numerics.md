@@ -195,7 +195,11 @@ one, keeps binary16 by default). Where the two stand, from llama.cpp's sources
 | QSA group keys (the selection's materialized keys) | FP8 by default (`index_prec=fp8`: e4m3 with a float32 scale a group), at every context, resident or not: on Flash-Next (the method of the row above, binary16 K/V, nothing hosted) KL against `index_prec=fp32` 0.00575 / 0.00821 / 0.00980 at 32K / 128K / 256K, p99 0.03867 / 0.04896 / 0.06742, top-1 96.68 / 95.51 / 94.14%; `index_prec=fp16` or `fp32` on request | binary16 or finer (no 8-bit keys by default) | coarser (measured); equal or finer with `index_prec=fp16` or `fp32` |
 | Hyper-Connection projections (`hc_quant`, Qwen4Exp `down`, `inject`, `up`) | opt-in (`hc_quant=0` by default; `hc_quant=1` quantizes floating-point HC projections with `K % 32 == 0` to `Q8_0` + 8-bit inputs at load unless `blocks=bf16`, leaving `K % 32 != 0` tensors floating-point); `hc_up_mix_q8` quantizes `act` in shared memory with the exact `blocks_stage` rule and evaluates `dp4a` dots before sigmoid stream mixing | BF16/F16 as stored | equal by default (`hc_quant=0`); coarser when opted in (`hc_quant=1`) |
 
+The [Flash-Next QSA capacity example](../models.md#measured-flash-next-qsa-capacity) reports execution with binary16 K/V and packed Q4_0 at a configured context of 352,256 tokens. The KL and top-1 comparison above covers up to 256K.
+
 ## Launchers
+
+QSA’s score scratch targets 32 MiB. Its sizing loop stops at a 16-row floor even if the score matrix then exceeds the target. Packed staging decodes up to 8,192 positions per chunk and encodes up to 2,048 at once. Narrow selection uses the two-stage selector above 16,384 groups when its scratch is available, with 32 selection chunks. The hosted cache uses eight-row tiles. Split attention targets one partition per 64 selected positions (up to 32), with the count determined by the shape so other rows cannot change a row’s reduction. These scratch and dispatch sizes describe the current CUDA implementation. Packed block sizes follow the [host store formats](../server.md#qsa-storage-sizes).
 
 GGML block weights (GGUF files) are what
 `ops/dtype/ggml.h` says they are, in float64; `ggml_blocks` checks every

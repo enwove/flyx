@@ -143,6 +143,19 @@ int main() {
               plan::pass_width_cost(qsa, at128k[1], 131072, unmeasured),
           "staged passes copy at the link's rate, whatever the fetch measured");
   }
+  {
+    plan::JointShape qsa;
+    qsa.qsa_layers = qsa.qsa_states = 1;
+    qsa.qsa_keep = 62;
+    qsa.qsa_group = 128;  // sink at 8064, reached only during the longest reference reply
+    qsa.qsa_kv_bytes = 256;
+    qsa.qsa_group_bytes = double(qsa.qsa_group) * qsa.qsa_kv_bytes;
+    const double resident = plan::pass_width_cost(qsa, {0, 256, false, false}, 8192);
+    const double hosted = plan::pass_width_cost(qsa, {0, 256, false, true}, 8192);
+    const double staged = plan::pass_width_cost(qsa, {0, 256, true, true}, 8192);
+    check(resident == 0 && hosted > 0 && staged == hosted,
+          "width pricing charges hosted QSA for reply fetches even when the prompt ends before the sink");
+  }
   // Compute curve: a per-row cost higher at narrow widths (like W4A4 prefill on sm_120) moves NVFP4 wider, from 512
   // to 1,024 rows; a zero-fixed linear curve adds the same time to every width (including partial last passes: 3,584 =
   // 3 x 1,024 + 512) and leaves the link-only pick alone.
