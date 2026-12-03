@@ -2230,7 +2230,13 @@ struct BatchPass {
   // launch does not take together) where the round's tables give one launch for every sequence's rows.
   mutable bool by_sequence = false;
 };
-void run_batch(const BatchPass& bp);
+// run_batch's parts: the whole round, or its three parts apart, for a round whose rows' pass launches nothing of a
+// sequence's own (a stack of relative-position attention with its tables: launch_batch keeps that pass as a graph
+// of the rows alone): what each sequence launches ahead of the rows (its drafting, its rows' tokens), the rows' pass
+// up to the head's logits, and what each sequence launches after it (its choice, accept and commit; a drafter's
+// context).
+enum BatchPart { kBatchRound, kBatchBefore, kBatchRows, kBatchAfter };
+void run_batch(const BatchPass& bp, BatchPart part = kBatchRound);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
 // sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
 // anything of the batch is queued.
