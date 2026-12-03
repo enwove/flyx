@@ -2322,6 +2322,24 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
   return true;
 }
 
+// Whether these sequences' round on a stack of relative-position attention runs as one (regions/batch_rel.cpp):
+// FLYX_MAX_ROWS rows at most, each sequence's a chain of a fixed width under the plain acceptance rule, whose
+// attention reads its K/V on the device and exactly this round (no cache in tiers or in pageable memory, no row past
+// the switch to a low-bit copy).
+bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_plan* p = plans[i];
+    const flyx_seq* s = seqs[i];
+    if (p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty()) return false;
+    for (const KvBuf& kb : s->kv)
+      if (kb.vk) return false;
+    rows += p->width + 1;
+  }
+  return rows <= FLYX_MAX_ROWS;
+}
+
 // A sequence's slice of the batch's rows, from row `first`; the scratch buffers (attention partials, the GEMM
 // staging) are shared, as one sequence's kernels at a time use them.
 RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
@@ -2376,6 +2394,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // the rounds of a plan with a block they do not take run one after the other too, batch_takes.)
   if (!m->batch || serial_batch_model(m) ||
       (m->need.max_bank == 0 && m->need.hc_streams == 0 && !batch_takes(plans[0])))
+    return launch_serial_batch(
+        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
+        [&](int i) { seqs[i]->failed_launch = g_error; });
+  // A stack of relative-position attention: the rounds that do not share one (shares_rel_round) one after the other.
+  if (m->need.max_bank > 0 && !shares_rel_round(plans, seqs, gens, n))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
