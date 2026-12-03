@@ -2058,6 +2058,9 @@ void test_cpu_experts_calibration_placement(const std::filesystem::path& path) {
         "experts on the CPU: raw prompt passes before any request leave the loaded placement");
 }
 
+// --device-memory: this run has the device to itself (RUN_SERIAL), so the device's free memory is its own to compare.
+bool g_device_alone = false;
+
 // set_expert_residency (ABI 62): the mapped path's resident experts change at quiescence, pages moving between the
 // device and pinned host memory with their addresses kept (no graph recaptured), and every count gives the fully
 // resident tokens.  test_mapped_experts' wide model loaded at 4 of 8 experts resident, then 2, 8 and 4 again: the
@@ -2160,12 +2163,16 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->memory(e->bmodel(), &back);
     if (n) api->plan_free(n);
     const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
-    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
-              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0,
           "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
               " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
-              " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
-              " -> " + std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
+              " -> " + std::to_string(back.workspace >> 20) + " MiB");
+    // The device's free memory is every program's: a GPU test running beside this one moves it by more than these
+    // buffers do, so it is compared in the run that has the device to itself.
+    if (g_device_alone)
+      check(back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+            "prefill buffers widened and narrowed: the device's free " + std::to_string(at.free >> 20) + " -> " +
+                std::to_string(wide.free >> 20) + " -> " + std::to_string(back.free >> 20) + " MiB");
     check(fresh_gen(*e, prompt, 12) == want, "after the buffers widened and narrowed again: full residency's tokens");
   }
   // Each plane moves by the load formula's change between the counts: every expert takes every page, four gives them
@@ -5406,7 +5413,7 @@ void test_heads_hosted_copy(const std::string& model, const std::string& what) {
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda\n");
+    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--layer-major-limit|--device-memory]\n");
     return 2;
   }
   const std::filesystem::path dir(argv[1]);
@@ -5415,6 +5422,14 @@ int main(int argc, char** argv) {
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
       test_unresolved_layer_major_limit(dir);
       return flyx::test::finish("inkling2_layer_major_limit");
+    }
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--device-memory") {
+      g_device_alone = true;
+      std::vector<int32_t> prompt;
+      for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
+      test_mapped_experts(dir, TinySpec{}, prompt);  // writes the file test_mapped_residency loads
+      test_mapped_residency(dir, prompt);
+      return flyx::test::finish("inkling2_device_memory");
     }
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";

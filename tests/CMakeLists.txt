@@ -945,6 +945,12 @@ if(TARGET flyx-cuda)
   flyx_register_test(inkling2_cuda_no_pdl inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_no_pdl cuda)
   set_tests_properties(inkling2_cuda_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=1)
   set_tests_properties(inkling2_cuda_no_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=0)
+  # The device's free memory across a resize of the shared prefill buffers (test_mapped_residency): that is the
+  # whole GPU's, so the comparison has a run of its own, alone (RUN_SERIAL); the runs above hold the backend's account.
+  flyx_register_test(inkling2_cuda_device_memory inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_device_memory
+                     cuda --device-memory)
+  set_tests_properties(inkling2_cuda_device_memory PROPERTIES RUN_SERIAL TRUE)
+  set_property(TEST inkling2_cuda_device_memory APPEND PROPERTY LABELS gpu_serial)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
