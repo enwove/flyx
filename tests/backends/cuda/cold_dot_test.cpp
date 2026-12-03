@@ -311,6 +311,63 @@ int main() {
                         cuda::choose_expert_path(hy, 1, true, 0.30) == ExpertPath::mapped,
                     "M6: lower byte-weighted gu_share increases hybrid time and flips borderline hybrid to mapped");
       }
+      // L3/N1: edge hints (0, negative, INT_MAX), uncapped R=8 ceiling, slow-wide noise guard, strict 1.25x hybrid
+      // threshold, and inclusive 0.70/0.85 CPU thresholds.
+      {
+        PathRates climb;
+        climb.cpu = 80.0;
+        climb.cpu_r1 = 10.0;
+        climb.cpu_r4 = 60.0;
+        // Exact analytical reciprocal-rate values: R=1 -> 10, R=2 -> 22.5, R=4 -> 60, R=8 -> capped at 80, INT_MAX -> 80.
+        test::check(std::abs(cuda::cpu_rate_at(climb, 0) - 10.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, -5) - 10.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 2) - 22.5) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 4) - 60.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 8) - 80.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, INT_MAX) - 80.0) < 1e-12,
+                    "L3: cpu_rate_at normalizes R<=0 to R=1, matches analytical 1/R curve, and caps R>=8/INT_MAX");
+        PathRates slow_wide;
+        slow_wide.cpu = 80.0;
+        slow_wide.cpu_r1 = 50.0;
+        slow_wide.cpu_r4 = 40.0;
+        test::check(std::abs(cuda::cpu_rate_at(slow_wide, 4) - 40.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(slow_wide, 8) - 40.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(slow_wide, INT_MAX) - 40.0) < 1e-12,
+                    "L3: slow-wide (r4 < r1) noise guard never extrapolates slower past R=4");
+        // Strict 1.25x hybrid threshold: at gu=2/3, mapped=1/40, hybrid=1/50 gives mapped/hybrid = 1.25 exactly.
+        // Solve (2/3)/agg + (1/3)/40 = 1/50 => (2/3)/agg = 1/50 - 1/120 = 7/600 => agg = 400/7.
+        PathRates hy_eq;
+        hy_eq.link = hy_eq.link_mapped = 40.0;
+        hy_eq.cpu = hy_eq.cpu_r1 = hy_eq.cpu_r4 = 1.0;
+        hy_eq.hybrid_link = 200.0 / 7.0;
+        hy_eq.hybrid_exact = 200.0 / 7.0;
+        PathRates hy_over = hy_eq;
+        hy_over.hybrid_exact += 0.01;
+        test::check(cuda::choose_expert_path(hy_eq, 1) == ExpertPath::mapped &&
+                        cuda::choose_expert_path(hy_over, 1) == ExpertPath::hybrid,
+                    "L3: hybrid requires strict >1.25x gain over mapped (exact 1.25x stays mapped)");
+        // Inclusive 0.70 CPU vs mapped boundary.
+        PathRates cm_eq;
+        cm_eq.link = cm_eq.link_mapped = 50.0;
+        cm_eq.cpu = cm_eq.cpu_r1 = cm_eq.cpu_r4 = 35.0;  // 0.70 * 50.0
+        PathRates cm_below = cm_eq;
+        cm_below.cpu = cm_below.cpu_r1 = cm_below.cpu_r4 = 34.999;
+        test::check(cuda::choose_expert_path(cm_eq, 1) == ExpertPath::cpu &&
+                        cuda::choose_expert_path(cm_below, 1) == ExpertPath::mapped,
+                    "L3: CPU vs mapped boundary is inclusive at 0.70x");
+        // Inclusive 0.85 CPU vs qualifying hybrid boundary: mapped=40, agg=80 => hybrid time = (2/3)/80 + (1/3)/40 = 1/60,
+        // hybrid rate = 60 (> 1.25*40 = 50), so 0.85 * 60 = 51.0 exactly.
+        PathRates ch_eq;
+        ch_eq.link = ch_eq.link_mapped = 40.0;
+        ch_eq.hybrid_link = 40.0;
+        ch_eq.hybrid_exact = 40.0;
+        ch_eq.cpu = ch_eq.cpu_r1 = ch_eq.cpu_r4 = 51.0;
+        PathRates ch_below = ch_eq;
+        ch_below.cpu = ch_below.cpu_r1 = ch_below.cpu_r4 = 50.999;
+        test::check(cuda::choose_expert_path(ch_eq, 1) == ExpertPath::cpu &&
+                        cuda::choose_expert_path(ch_below, 1) == ExpertPath::hybrid,
+                    "L3: CPU vs qualifying hybrid boundary is inclusive at 0.85x");
+      }
     }
 
     // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
@@ -333,18 +390,15 @@ int main() {
     test::check(cuda::expert_choice_caveat(mapped).empty() && cuda::expert_choice_caveat(cpu_gpu).empty() &&
                     !cuda::expert_choice_caveat(hyb_mma).empty() && !cuda::expert_choice_caveat(cpu_half).empty(),
                 "expert choice: what a choice leaves out");
-    double m, h, c;
-    PathRates own = r;
-    own.cpu = r.cpu_ggml, own.cpu_r1 = r.cpu_ggml_r1, own.cpu_r4 = r.cpu_ggml_r4;
-    own.exact = r.exact_q8, own.hybrid_link = r.hybrid_link_q8, own.hybrid_exact = r.hybrid_exact_q8;
-    cuda::expert_path_times(own, 1, &m, &h, &c);
+    // Independent analytical hybrid formula: (2/3)/(hybrid_link_q8 + hybrid_exact_q8) + (1/3)/link_mapped.
+    const double want_hyb_q8 = (2.0 / 3.0) / (r.hybrid_link_q8 + r.hybrid_exact_q8) + (1.0 / 3.0) / r.link_mapped;
     test::check(std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_q8, 1) - h) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_byte(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
                     std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
-                "expert choice: predicted cold time from the choice's own per-row-count rates (hybrid pairs nothing with mma)");
+                "expert choice: predicted cold time matches independent analytical formulas per choice and row count");
 
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
     // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the

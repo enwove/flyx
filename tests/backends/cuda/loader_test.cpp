@@ -3526,20 +3526,123 @@ void resolve_expert_path_guards() {
     const uint64_t mid_room = uint64_t(double(no_arch_bytes) / kCpuPathHostShare) + 1024;
     require(cpu_path_fits_host(no_arch_bytes, mid_room) && !cpu_path_fits_host(with_arch_bytes, mid_room),
             "mid_room separates no-archive and with-archive CPU path host footprints");
-    BackendOptions o5 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-    o5.keep_expert_archive = o5.expert_prefill_min != 0;
-    o5.host_room = mid_room;
-    resolve_nvfp4_decode(desc, &o5);
-    resolve_expert_path(desc, &o5, nullptr, /*held_pinned=*/0, /*device_vram=*/0);
-    flyx_open_options oo{};
-    oo.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
-    oo.ple_host_room = mid_room;
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &oo, 0, 0, &est) == 0, "estimate_load succeeds for expert_prefill_min=0");
-    if (!o5.expert_direct) {
-      require(est.offload_pinned_bytes == no_arch_plan.pinned_bytes &&
+    struct RatesGuard {
+      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
+      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
+    };
+    // Deterministic CPU-winning rates at 1r so the mid_room archive-threshold check never skips on fast-link hosts.
+    PathRates cpu_win{};
+    cpu_win.link = 25.0;
+    cpu_win.link_mapped = 24.0;
+    cpu_win.cpu_gpu = cpu_win.cpu_ggml = 75.0;
+    cpu_win.cpu_gpu_r1 = cpu_win.cpu_ggml_r1 = 65.0;
+    cpu_win.cpu_gpu_r4 = cpu_win.cpu_ggml_r4 = 72.0;
+    cpu_win.exact_q8 = cpu_win.exact_vec = 45.0;
+    cpu_win.hybrid_link_q8 = cpu_win.hybrid_link_vec = 24.0;
+    cpu_win.hybrid_exact_q8 = cpu_win.hybrid_exact_vec = 45.0;
+    cpu_win.cpu_threads = 8;
+    cpu_win.hybrid_threads = 7;
+    if (expert_pages_supported()) {
+      RatesGuard rg_mid(cpu_win);
+      // 1) expert_prefill_min=0 under mid_room: no archive -> fits -> BOTH resolve_expert_path and estimate_load pick
+      //    CPU (cold_path == 3) with exact no_arch_plan pinned/pageable byte totals.
+      BackendOptions o5 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
+      o5.keep_expert_archive = o5.expert_prefill_min != 0;
+      o5.host_room = mid_room;
+      resolve_nvfp4_decode(desc, &o5);
+      resolve_expert_path(desc, &o5, nullptr, /*held_pinned=*/0, /*device_vram=*/0);
+      flyx_open_options oo{};
+      oo.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
+      oo.ple_host_room = mid_room;
+      flyx_load_estimate est{};
+      require(estimate_load(&desc, &oo, 0, 0, &est) == 0 && !o5.expert_direct && est.cold_path == 3 &&
+                  est.offload_pinned_bytes == no_arch_plan.pinned_bytes &&
                   est.offload_pageable_bytes == no_arch_plan.pageable_bytes,
-              "estimate_load and open agree on CPU path without archive under mid_room");
+              "L3: expert_prefill_min=0 under mid_room picks CPU in both open and estimate with exact byte totals");
+      // 2) expert_prefill_min=1 under the SAME mid_room: archive exceeds 75% host room -> BOTH refuse CPU and pick
+      //    hybrid (cold_path == 2).
+      BackendOptions o5_arch = resolved("gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0", {});
+      o5_arch.keep_expert_archive = o5_arch.expert_prefill_min != 0;
+      o5_arch.host_room = mid_room;
+      resolve_nvfp4_decode(desc, &o5_arch);
+      resolve_expert_path(desc, &o5_arch, nullptr, /*held_pinned=*/0, /*device_vram=*/0);
+      flyx_open_options oo_arch{};
+      oo_arch.options = "gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0";
+      oo_arch.ple_host_room = mid_room;
+      flyx_load_estimate est_arch{};
+      require(estimate_load(&desc, &oo_arch, 0, 0, &est_arch) == 0 && o5_arch.expert_direct &&
+                  o5_arch.expert_hybrid > 0 && est_arch.cold_path == 2,
+              "L3: expert_prefill_min=1 under mid_room refuses CPU and picks hybrid in both open and estimate");
+      // 3) Separate gate/up auto-eligible all-NVFP4 model (Qwen4Exp layout with >=50% NVFP4): crosses both the
+      //    archive host-room threshold (min=0 -> CPU, min=1 -> hybrid) and the 1r/4r round-shape threshold.
+      flyx_tensor_view s_gate = views[0], s_up = views[0], s_down = views[1], s_router = views[2];
+      s_gate.name = "gate";
+      s_gate.shape[1] = inter;
+      s_gate.nbytes = gu_bytes / 2;
+      s_up.name = "up";
+      s_up.shape[1] = inter;
+      s_up.nbytes = gu_bytes / 2;
+      s_up.data = gu_buf.data() + gu_bytes / 2;
+      flyx_weight s_weights[4]{};
+      s_weights[0].t = &s_gate;
+      s_weights[1].t = &s_up;
+      s_weights[2].t = &s_down;
+      s_weights[3].t = &s_router;
+      flyx_block s_blk = blk;
+      s_blk.moe.separate_gate_up = 1;
+      s_blk.moe.gate_up = -1;
+      s_blk.moe.gate = 0;
+      s_blk.moe.up = 1;
+      s_blk.moe.down = 2;
+      s_blk.moe.router = 3;
+      flyx_model_desc s_desc = desc;
+      s_desc.n_blocks = 1;
+      s_desc.blocks = &s_blk;
+      s_desc.n_weights = 4;
+      s_desc.weights = s_weights;
+      BackendOptions s_no = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
+      s_no.keep_expert_archive = false;
+      s_no.expert_direct = false;
+      BackendOptions s_yes = s_no;
+      s_yes.keep_expert_archive = true;
+      const OffloadPlan sp_no = plan_offload(s_desc, s_no);
+      const OffloadPlan sp_yes = plan_offload(s_desc, s_yes);
+      const uint64_t s_mid = uint64_t(double(sp_no.pinned_bytes + sp_no.pageable_bytes) / kCpuPathHostShare) + 1024;
+      require(nvfp4_expert_offload(s_desc, 0) &&
+                  cpu_path_fits_host(sp_no.pinned_bytes + sp_no.pageable_bytes, s_mid) &&
+                  !cpu_path_fits_host(sp_yes.pinned_bytes + sp_yes.pageable_bytes, s_mid),
+              "L3: separate gate/up NVFP4 model is auto-eligible and s_mid separates archive thresholds");
+      flyx_open_options soo0{}, soo1{};
+      soo0.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
+      soo0.ple_host_room = s_mid;
+      soo1.options = "gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0";
+      soo1.ple_host_room = s_mid;
+      flyx_load_estimate sest0{}, sest1{};
+      require(estimate_load(&s_desc, &soo0, 0, 0, &sest0) == 0 && sest0.cold_path == 3 &&
+                  sest0.offload_pinned_bytes == sp_no.pinned_bytes &&
+                  sest0.offload_pageable_bytes == sp_no.pageable_bytes &&
+                  estimate_load(&s_desc, &soo1, 0, 0, &sest1) == 0 && sest1.cold_path == 2,
+              "L3: separate gate/up NVFP4 crosses CPU->hybrid across expert_prefill_min=0 vs 1 under s_mid");
+      PathRates s_cross{};
+      s_cross.link = 57.0;
+      s_cross.link_mapped = 47.0;
+      s_cross.cpu_gpu = s_cross.cpu_ggml = 55.0;
+      s_cross.cpu_gpu_r1 = s_cross.cpu_ggml_r1 = 32.0;
+      s_cross.cpu_gpu_r4 = s_cross.cpu_ggml_r4 = 52.0;
+      s_cross.exact_q8 = s_cross.exact_vec = 42.0;
+      s_cross.hybrid_link_q8 = s_cross.hybrid_link_vec = 26.0;
+      s_cross.hybrid_exact_q8 = s_cross.hybrid_exact_vec = 42.0;
+      s_cross.cpu_threads = 8;
+      s_cross.hybrid_threads = 7;
+      RatesGuard rg_sc(s_cross);
+      flyx_open_options s_oo1{}, s_oo4{};
+      s_oo1.options = s_oo4.options = "gpu_experts=0";
+      s_oo1.round_rows = 1;
+      s_oo4.round_rows = 4;
+      flyx_load_estimate se1{}, se4{};
+      require(estimate_load(&s_desc, &s_oo1, 0, 0, &se1) == 0 && se1.cold_path == 2 &&
+                  estimate_load(&s_desc, &s_oo4, 0, 0, &se4) == 0 && se4.cold_path == 3,
+              "L3: separate gate/up auto-eligible NVFP4 crosses hybrid (1r) -> cpu (4r) in estimate_load");
     }
     // Verify round_rows propagates into resolve_expert_path and estimate_load.
     BackendOptions o6 = resolved("gpu_experts=0", {});
@@ -3558,10 +3661,6 @@ void resolve_expert_path_guards() {
     // CPU is proven bit-identical to mapped/hybrid (all-NVFP4/Q8_0 file, q8x, GPU-order CPU kernels enabled, archive
     // kept).  Under ggml order, expert_cpu_kernels=0, expert_prefill_min=0, or a mixed NVFP4+BF16 file (>=50% NVFP4),
     // 1r and 4r must resolve to the identical plain-target path.
-    struct RatesGuard {
-      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
-      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
-    };
     PathRates cross{};
     cross.link = 57.0;
     cross.link_mapped = 47.0;
