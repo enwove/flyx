@@ -201,6 +201,7 @@ private:
   struct Plane {
     DevicePieces memory;
     int weight = 0;
+    size_t experts = 0;
     size_t stride = 0;
     size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
     size_t payload_stride = 0;    // paired payload plane stride for scale planes (priced residency protection)

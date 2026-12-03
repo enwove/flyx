@@ -211,6 +211,7 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
   // A small gain plane takes its exact number of bytes using the model allocator.
   auto& plane = planes_.emplace_back();
   plane.weight = weight;
+  plane.experts = experts;
   plane.stride = bytes / experts;
   plane.layer_max_stride = layer_max_stride ? layer_max_stride : plane.stride;
   if (bytes < granule_ && hot) {
@@ -1159,9 +1160,12 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
 int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
-  if (histograms_.empty() || split_.empty() || n_out <= 0 || granule_ == 0) return 0;
+  if (histograms_.empty() || n_out <= 0 || granule_ == 0) return 0;
   int most = 0;
   for (const auto& g : split_) most = std::max(most, g.experts);
+  for (const auto& [pair, h] : histograms_) most = std::max(most, int(h.order.id.size()));
+  for (const auto& plane : planes_) most = std::max(most, int(plane.experts));
+  if (most <= 0) return 0;
   const int n = std::min(n_out, most + 1);
   if (n <= 0) return 0;
 
@@ -1191,7 +1195,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
   const auto was = split_at(cur);
   auto formula = [&](const std::map<int, std::pair<int, int>>& split, int cap, const Plane& plane) -> size_t {
     const auto it = split.find(plane.weight);
-    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{cap, INT_MAX};
+    const int fallback_all = plane.experts > 0 ? int(plane.experts) : INT_MAX;
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{cap, fallback_all};
     if (hot >= all) return plane.hot.size();
     const size_t slots =
         mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
@@ -1342,7 +1347,8 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   // keeps every expert (the load's model memory), the last expert's tail among them.
   auto formula = [&](const std::map<int, std::pair<int, int>>& split, int n, const Plane& plane) {
     const auto it = split.find(plane.weight);
-    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, INT_MAX};
+    const int fallback_all = plane.experts > 0 ? int(plane.experts) : INT_MAX;
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, fallback_all};
     if (hot >= all) return plane.hot.size();
     const size_t slots =
         mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);

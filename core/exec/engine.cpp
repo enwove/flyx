@@ -5271,6 +5271,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 if (shape.experts > resident_experts)
                   exp_cold_frac = double(cand_exp - resident_experts) / double(shape.experts - resident_experts);
                 bool used_cold_curve = false;
+                bool withheld_mapped = false;
                 if (cold_path == 3 && api_->expert_cold_routes && cand_exp <= shape.experts) {
                   std::vector<double> routes(size_t(shape.experts) + 1, 0.0);
                   const int nr = api_->expert_cold_routes(bm_, 1, routes.data(), int(routes.size()));
@@ -5282,22 +5283,31 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     exp_saved_ms = (saved_r * double(shape.expert_bytes)) / exp_rate;
                     used_cold_curve = true;
                   }
-                } else if (cold_path != 3 && api_->expert_cold_bytes && cand_exp <= shape.experts) {
-                  std::vector<double> bytes(size_t(shape.experts) + 1, 0.0);
-                  const int nb = api_->expert_cold_bytes(bm_, bytes.data(), int(bytes.size()));
-                  if (nb > cand_exp && resident_experts >= 0 && resident_experts < nb) {
-                    const double cur_b = std::max(0.0, bytes[size_t(resident_experts)]);
-                    const double cand_b = std::max(0.0, bytes[size_t(cand_exp)]);
-                    const double saved_b = std::max(0.0, cur_b - cand_b);
-                    exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
-                    const double effective_cur_b =
-                        cold_bytes_per_token >= 0.0 ? std::max(cur_b, cold_bytes_per_token) : cur_b;
-                    exp_saved_ms = (exp_cold_frac * effective_cur_b) / exp_rate;
-                    used_cold_curve = true;
+                } else if (cold_path != 3 && api_->expert_cold_bytes) {
+                  if (cand_exp <= shape.experts) {
+                    std::vector<double> bytes(size_t(shape.experts) + 1, 0.0);
+                    const int nb = api_->expert_cold_bytes(bm_, bytes.data(), int(bytes.size()));
+                    if (nb > cand_exp && resident_experts >= 0 && resident_experts < nb) {
+                      const double cur_b = std::max(0.0, bytes[size_t(resident_experts)]);
+                      const double cand_b = std::max(0.0, bytes[size_t(cand_exp)]);
+                      const double saved_b = std::max(0.0, cur_b - cand_b);
+                      exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
+                      const double effective_cur_b =
+                          cold_bytes_per_token >= 0.0 ? std::max(cur_b, cold_bytes_per_token) : cur_b;
+                      exp_saved_ms = (exp_cold_frac * effective_cur_b) / exp_rate;
+                      used_cold_curve = true;
+                    }
+                  }
+                  if (!used_cold_curve) {
+                    // Placement owner exposes a mapped cold-byte curve but could not price both endpoints: withhold
+                    // mapped credit instead of falling back to ideal per-expert stepping across page plateaus.
+                    exp_cold_frac = 0.0;
+                    exp_saved_ms = 0.0;
+                    withheld_mapped = true;
                   }
                 }
                 const bool have_measured_cold =
-                    !used_cold_curve &&
+                    !used_cold_curve && !withheld_mapped &&
                     (cold_bytes_per_token >= 0.0 || (cold_host_share >= 0.0 && cold_host_share <= 1.0));
                 if (have_measured_cold) {
                   // Price actual warm-placed cold traffic from placement histograms / observed decode hits instead
@@ -5316,7 +5326,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     cold_total_bytes = cold_host_share * base_routed;
                   }
                   exp_saved_ms = std::clamp(exp_cold_frac, 0.0, 1.0) * (cold_total_bytes / exp_rate);
-                } else if (!used_cold_curve) {
+                } else if (!used_cold_curve && !withheld_mapped) {
                   const double routed_bytes = moe_routed_bytes_per_token();
                   const double base_routed =
                       routed_bytes > 0.0 ? routed_bytes

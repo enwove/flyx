@@ -3880,6 +3880,20 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
          "mapped page boundary credits cold-byte drop and drops drafter");
+  // (l) H1 unpriced mapped curve: empty (0) or short (< cand_exp + 1) expert_cold_bytes must withhold mapped credit
+  //     instead of falling back to ideal per-expert linear stepping across page plateaus.
+  delegated->expert_cold_bytes = [](flyx_bmodel*, double*, int) -> int { return 0; };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "empty mapped cold curve withholds credit instead of linear fallback");
+  delegated->expert_cold_bytes = [](flyx_bmodel*, double* out, int n) -> int {
+    if (!out || n < 3) return 0;
+    out[0] = out[1] = out[2] = 40000.0;
+    return 3;  // covers resident cap 2 but stops short of cand cap 4
+  };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "short mapped cold curve missing cand endpoint withholds credit");
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;

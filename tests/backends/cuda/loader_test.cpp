@@ -5001,6 +5001,92 @@ void mapped_cold_bytes_curve() {
     require(curve[16] > 0.0 && curve[28] == 0.0,
             "mapped_cold_bytes_curve: concentrated split at cap=28 yields 0.0 cold bytes while cap=16 is positive");
   }
+
+  // 3) H1: Two MoE blocks sharing gate|up with distinct down projections produce an empty split group
+  //    (partner[gate_up] == -1), yet expert_cold_bytes() must still return a real E+1 curve using the per-plane
+  //    fallback formula, preserving the zero-page plateau and dropping cleanly across the first page boundary.
+  {
+    constexpr int H = 256, E = 32, V = 64, top_k = 4;
+    constexpr size_t step = 4;
+    if (gran >= step * size_t(H) * 2 * sizeof(uint16_t) && gran % (step * size_t(H) * 2 * sizeof(uint16_t)) == 0) {
+      const int I = int(gran / (step * size_t(H) * 2 * sizeof(uint16_t)));  // gu_stride == gran/4, dn_stride == gran/8
+      const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+      const std::vector<float> norm_w(H, 1.f);
+      const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+      const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+      const std::vector<uint16_t> dn0_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> dn1_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+      std::array<uint16_t, E> flat_prior{};
+      flat_prior.fill(100);
+
+      flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+      flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+      flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+      flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+      flyx_tensor_view tv_dn0{"dn0", FLYX_DT_BF16, 3, {E, H, I}, dn0_w.data(), dn0_w.size() * 2};
+      flyx_tensor_view tv_dn1{"dn1", FLYX_DT_BF16, 3, {E, H, I}, dn1_w.data(), dn1_w.size() * 2};
+      flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+      flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_dn0}, {&tv_dn1}, {&tv_head}};
+
+      flyx_block blocks[4]{};
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      auto make_shared_m = [&](int down_w) {
+        flyx_block b{};
+        b.kind = FLYX_BLOCK_MOE;
+        b.moe.hidden = H;
+        b.moe.inter = I;
+        b.moe.n_experts = E;
+        b.moe.top_k = top_k;
+        b.moe.gating = 1;
+        b.moe.router = 2;
+        b.moe.router_bias = -1;
+        b.moe.gate_up = 3;
+        b.moe.down = down_w;
+        b.moe.expert_prior = flat_prior.data();
+        return b;
+      };
+      blocks[1] = make_shared_m(4);
+      blocks[2] = make_shared_m(5);
+      blocks[3].kind = FLYX_BLOCK_HEAD;
+      blocks[3].head = {H, V, 1, 6, 1e-6f, 0, 0.f, 0.f};
+
+      flyx_model_desc d{};
+      d.abi_version = FLYX_BACKEND_ABI_VERSION;
+      d.hidden = H;
+      d.vocab = V;
+      d.weights = weights;
+      d.n_weights = 7;
+      d.blocks = blocks;
+      d.n_blocks = 4;
+
+      const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-shared-gu";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(1);  // inside 0-page plateau (1 < step=4)
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr,
+              "mapped_cold_bytes_curve: open shared-gate_up / distinct-down model");
+      std::vector<double> curve(size_t(E) + 1, -1.0);
+      const int nb = api->expert_cold_bytes(m, curve.data(), E + 1);
+      api->close(m);
+      std::filesystem::remove_all(tmp_dir, ec);
+
+      require(nb == E + 1, "mapped_cold_bytes_curve: shared gate|up with empty split returns E+1 entries");
+      require(curve[0] > 0.0, "mapped_cold_bytes_curve: shared gate|up curve[0] > 0");
+      for (size_t c = 1; c < step; ++c) {
+        require(std::abs(curve[c] - curve[0]) <= 1e-6,
+                "mapped_cold_bytes_curve: shared gate|up zero-page plateau has zero byte delta");
+      }
+      require(curve[step] < curve[step - 1] * 0.99,
+              "mapped_cold_bytes_curve: shared gate|up drops cleanly across first page boundary");
+      require(curve[E] == 0.0, "mapped_cold_bytes_curve: shared gate|up reaches 0.0 cold bytes at full residency");
+    }
+  }
 }
 
 void plan_facts_static_key_and_cache() {
