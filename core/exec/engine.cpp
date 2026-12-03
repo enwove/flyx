@@ -5347,8 +5347,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     exp_saved_ms = (saved_r * double(shape.expert_bytes)) / exp_rate;
                     used_cold_curve = true;
                   }
-                } else if (cold_path != 3 && api_->expert_cold_bytes) {
-                  if (cand_exp <= shape.experts && resident_experts >= 0) {
+                } else if (cold_path != 3) {
+                  if (api_->expert_cold_bytes && cand_exp <= shape.experts && resident_experts >= 0) {
                     std::vector<flyx_cold_bytes_point> cur_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
                     const int nb_cur = api_->expert_cold_bytes(bm_, /*target_only=*/0, cur_curve.data(),
                                                                int(cur_curve.size()));
@@ -5406,9 +5406,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     }
                   }
                   if (!used_cold_curve) {
-                    // Placement owner exposes a mapped cold-byte curve but could not price both endpoints (or lacked
-                    // per-bucket hybrid breakdown): withhold mapped/hybrid credit instead of falling back to ideal
-                    // per-expert stepping across page plateaus.
+                    // Mapped/hybrid path without a usable cold-byte curve (null optional expert_cold_bytes callback,
+                    // missing endpoint, or missing per-bucket hybrid breakdown): withhold mapped/hybrid credit instead
+                    // of falling back to ideal per-expert stepping across page plateaus.
                     exp_cold_frac = 0.0;
                     exp_saved_ms = 0.0;
                     withheld_mapped = true;

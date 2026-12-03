@@ -4744,7 +4744,10 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
           std::string("m3 ") + label + " (drafter=" + std::string(e.drafter()) + ", kept=" + std::to_string(kept) +
               "): " + err);
   };
+  auto* orig_bytes = delegated->expert_cold_bytes;
   // (a) Fast PCIe DMA (20 GB/s) + slow CPU cold dots (1e6 B/s = 1e3 B/ms): prices CPU dots, drops 15 ms drafter.
+  //     Uses expert_cold_routes with expert_cold_bytes == nullptr (CPU archive path).
+  delegated->expert_cold_bytes = nullptr;
   run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/0.0, /*dma_bpms=*/20e6, /*use_routes=*/true, /*want_drop=*/true,
          "cpu cold path slow cpu_dot vs fast dma");
@@ -4756,6 +4759,23 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
          "cpu cold path unmeasured cpu_dot abstains");
+  // Provide a real per-bucket cold-bytes curve for hybrid rate checks (d)-(i) so they test rate math, not null-callback
+  // withholding (tested explicitly in (l) below).
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    for (int i = 0; i < 5; ++i) {
+      const double rem = double(4 - i) / 4.0;
+      const double tot = 60000.0 * rem;
+      if (s_path == 2 && s_hybrid_mode == 2) {
+        out[i] = {tot, 0.0, 0.0, 0.0, tot};
+      } else if (s_path == 2 && s_hybrid_mode == 1) {
+        out[i] = {tot, 0.0, 40000.0 * rem, 20000.0 * rem, 0.0};
+      } else {
+        out[i] = {tot, tot, 0.0, 0.0, 0.0};
+      }
+    }
+    return 5;
+  };
   // (d) Hybrid path with unmeasured mapped_rate and hybrid_dot + slow DMA: abstains, keeps drafter.
   run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
@@ -4784,7 +4804,6 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   // (j) H3 page plateau: mapped path with slow reads, but expert_cold_bytes shows zero byte delta between
   //     resident cap 2 and reclaimed cap 4 -> zero latency credit -> keeps winning 15 ms drafter.
   static bool s_plateau = false;
-  auto* orig_bytes = delegated->expert_cold_bytes;
   delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
     if (!out || n < 5) return 0;
     if (s_plateau) {
@@ -4808,8 +4827,15 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
          "mapped page boundary credits cold-byte drop and drops drafter");
-  // (l) H1 unpriced mapped curve: empty (0) or short (< cand_exp + 1) expert_cold_bytes must withhold mapped credit
-  //     instead of falling back to ideal per-expert linear stepping across page plateaus.
+  // (l) Unpriced mapped/hybrid curve: null callback, empty (0), or short (< cand_exp + 1) expert_cold_bytes must
+  //     withhold mapped/hybrid credit instead of falling back to ideal per-expert linear stepping across page plateaus.
+  delegated->expert_cold_bytes = nullptr;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "null expert_cold_bytes callback on mapped path withholds credit instead of linear fallback");
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "null expert_cold_bytes callback on hybrid path withholds credit instead of linear fallback");
   delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, flyx_cold_bytes_point*, int) -> int { return 0; };
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
@@ -4963,6 +4989,18 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
       return;
     }
   }
+  auto* orig_moe_cold_bytes = delegated->expert_cold_bytes;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    const double base_cur = g_mapped_cold_bytes_per_token >= 0.0
+                                ? g_mapped_cold_bytes_per_token
+                                : (g_mapped_cold_host_share >= 0.0 ? g_mapped_cold_host_share * 40000.0 : 40000.0);
+    for (int i = 0; i < 5; ++i) {
+      const double b = i >= 4 ? 0.0 : (i <= 2 ? base_cur : base_cur * 0.5);
+      out[i] = {b, b, 0.0, 0.0, 0.0};
+    }
+    return 5;
+  };
   std::string err;
   {  // Finite mapped_rate on real MoE -> saved_ms lowers plain_ms_est below 15 ms drafter -> disables & reclaims 4 exp.
     setup_moe(1e3, 20000, 15000);
@@ -5086,6 +5124,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "m3 mapped_resident_ms_valid=1 with 0 per-token floor suppresses resident_visit_ms extrapolation (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
+  delegated->expert_cold_bytes = orig_moe_cold_bytes;
   test_moe_offload_reclaim_m3(packed_moe_df, plain_ref, delegated);
   const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";
   if (std::filesystem::exists(dspark_path)) {
