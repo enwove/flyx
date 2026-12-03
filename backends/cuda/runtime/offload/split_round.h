@@ -25,6 +25,7 @@ class SplitRound {
     cudaGraphExec_t exec = nullptr;
     int layer = -1;
     const MoeBlock* experts = nullptr;
+    int expert_rows = 0;
     float* output = nullptr;
     bool accumulate = false, fused = false;
     Step() = default;

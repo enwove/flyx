@@ -19,13 +19,16 @@ from make_gguf import F8_E4M3, _retype, e4m3_codes, nvfp4_blocks
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,
-                   experts=4, index_heads=2):
+                   experts=4, index_heads=2, nvfp4=False):
     p = f"blk.{block_idx}."
     W = C * H
 
     def add_mat(name, shape, scale=0.08):
         arr = (rng.standard_normal(shape) * scale).astype(np.float32)
-        w.add_tensor(name, arr)
+        if nvfp4 and len(shape) == 3:
+            _write_nvfp4(w, name, arr)
+        else:
+            w.add_tensor(name, arr)
 
     def add_norm(name, n, mean=1.0, sd=0.1):
         arr = (mean + rng.standard_normal((n,)) * sd).astype(np.float32)
@@ -69,11 +72,18 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
     add_norm(p + "ffn_gate_inp_shexp.weight", H, mean=0.0, sd=0.1)
 
 
-def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False):
+def _write_nvfp4(w, name, arr):
+    raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(*arr.shape[:-1], -1)
+    w.add_tensor(name, raw, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+
+
+def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False, official_moe=False):
     torch.manual_seed(31415)
     H, C, D, I, R = 64, 4, 32, 64, 16
     E, K = 4, 2
-    if wide:
+    if official_moe:
+        H, I, E, K = 256, 64, 512, 10
+    elif wide:
         # Mapped expert pages: every expert plane past the driver's 2 MiB mapping granularity (32 experts of 256 x 512,
         # Q8_0 gate and down 4.5 MB, Q4_0 up 2.4 MB; NVFP4 uses 64 experts so its 4 MiB payload spans 2 granules).
         # No logits oracle: the test compares placements of one engine.
@@ -143,7 +153,9 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         # The dedicated selection test exercises the engine's chronological tie policy.
         index_qk = model.model.layers[1].self_attn.indexer.index_qk_proj.weight
         index_qk[D : 2 * D].copy_(-index_qk[:D])
-    if embedded_mtp:
+    if official_moe:
+        stem = "qwen4exp_official_moe"
+    elif embedded_mtp:
         stem = "qwen4exp_embedded_mtp"
     elif wide:
         stem = "qwen4exp_nvfp4" if nvfp4 else "qwen4exp_wide"
@@ -194,9 +206,9 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
     if embedded_mtp:
         integer("nextn_predict_layers", 1)
     w.add_float32("qwen4exp.rope.freq_base", 10000.0)
-    ratios = [0, 4 if ple else 0]
+    ratios = [0, 4 if ple or official_moe else 0]
     if embedded_mtp:
-        ratios.append(0)
+        ratios.append(4 if official_moe else 0)
     array("attention.compress_ratios", ratios)
     array("rope.dimension_sections", [3, 3, 2, 0])
 
@@ -241,7 +253,10 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         f = layer.mlp
         tensor(p + "ffn_gate_inp.weight", f.gate.weight)
         gate, up = f.experts.gate_up_proj.chunk(2, dim=1)
-        if wide and nvfp4:
+        if official_moe:
+            for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
+                _write_nvfp4(w, p + name, val.detach().contiguous().numpy())
+        elif wide and nvfp4:
             if i == 0:
                 nv4 = gguf.GGMLQuantizationType.NVFP4
                 for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
@@ -272,6 +287,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
             # a scale applied before the bf16 rounding of the values or after it then gives other products.
             E = f.experts.down_proj.shape[0]
             fp8(p + "ffn_down_exps", f.experts.down_proj, [0.0137 * (1 + 0.11 * e) for e in range(E)])
+        elif official_moe:
+            _write_nvfp4(w, p + "ffn_down_exps.weight", f.experts.down_proj.detach().contiguous().numpy())
         elif wide and nvfp4 and i == 0:
             arr = f.experts.down_proj.detach().float().contiguous().numpy()
             raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(arr.shape[0], arr.shape[1], -1)
@@ -354,7 +371,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
                 tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
             tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
     if embedded_mtp:
-        _add_mtp_block(w, 2, H, C, R, D, I, len(tokens), np.random.default_rng(7001))
+        _add_mtp_block(w, 2, H, C, R, D, I, len(tokens), np.random.default_rng(7001), experts=E, nvfp4=official_moe)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -1609,6 +1626,7 @@ if __name__ == "__main__":
     write_fixture(target, True, embedded_mtp=True)
     write_fixture(target, False, wide=True)
     write_fixture(target, False, wide=True, nvfp4=True)
+    write_fixture(target, False, embedded_mtp=True, official_moe=True)
     write_qwen4(target)
     write_qwen4(target, gate="silu", stem="qwen4_silu")
     write_qwen4(target, stem="qwen4_wide", budget=64, interval=2)

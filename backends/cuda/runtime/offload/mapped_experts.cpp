@@ -92,8 +92,8 @@ void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
   }
 }
 
-void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots) {
-  std::array<uint8_t*, 2> backing{};
+void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots) {
+  std::array<uint8_t*, 3> backing{};
   for (size_t i = 0; i < slots.size(); ++i) {
     backing[i] = static_cast<uint8_t*>(expert_pages(slots[i], slots[i], &prefill_backing_[i]));
     if (backing[i]) model->bytes = size_add(model->bytes, slots[i]);
@@ -104,7 +104,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
     for (int k = 0; k < 3; ++k) {
       if (k == 1 && !pair.separate) continue;
       auto& projection = k == 0 ? pair.gate : k == 1 ? pair.up : pair.down;
-      const size_t i = size_t(prompt_slot(pair.separate, k));
+      const size_t i = size_t(prompt_slot(pair.separate, k, slots[2] != 0));
       auto& mat = projection.prompt = projection.mat;
       size_t first = 0;
       auto bind = [&](auto& ptr, size_t bytes, size_t index) {
@@ -143,20 +143,24 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
 
 void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
   release_prefill();
-  if (f.mapped->separate) return;
-  hold_.pipe = std::make_unique<StagingRing<2>::Pipeline>(prefill_ring_, stream);
-  hold_.pair = f.mapped;
-  for (int i = 0; i < 2; ++i) {
-    const auto& projection = i ? f.mapped->down : f.mapped->gate;
-    hold_.pipe->enqueue_with(size_t(i), [&](uint8_t*, size_t, cudaStream_t copy) {
+  const bool separate = f.mapped->separate;
+  if (separate && !prefill_ring_.capacity(2)) return;
+  PrefillHold hold;
+  hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(prefill_ring_, stream);
+  hold.pair = f.mapped;
+  for (int k = 0; k < 3; ++k) {
+    if (k == 1 && !separate) continue;
+    const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
+    hold.pipe->enqueue_with(size_t(prompt_slot(separate, k, true)), [&](uint8_t*, size_t, cudaStream_t copy) {
       for (const auto& plane : projection.planes) plane.upload(copy);
     });
   }
+  hold_ = std::move(hold);
 }
 
 void ExpertAddressSpace::release_prefill() {
   if (hold_.pipe)
-    for (size_t i = 0; i < 2; ++i)
+    for (size_t i = 0; i < 3; ++i)
       if (hold_.pipe->pending(i)) hold_.pipe->release(i);
   hold_ = {};
 }
@@ -170,13 +174,13 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   int grouped = 0;
   // A layer-major pass's sub-pass (hold_prefill): the projections already staged for the node, the slots released
   // after the last sub-pass's use.
-  const bool held = !separate && hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
+  const bool held = hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
   for (int k = 0; k < 3; ++k) {
     if (k == 1 && !separate) continue;
     const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
-    const size_t slot = size_t(prompt_slot(separate, k));
+    const size_t slot = size_t(prompt_slot(separate, k, prefill_ring_.capacity(2) != 0));
     const auto& mat = projection.prompt;
-    std::optional<StagingRing<2>::Lease> lease;
+    std::optional<StagingRing<3>::Lease> lease;
     if (held) {
       if (!hold_.waited[slot]) hold_.pipe->wait(slot);
       hold_.waited[slot] = true;

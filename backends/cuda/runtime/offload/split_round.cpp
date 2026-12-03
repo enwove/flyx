@@ -57,6 +57,7 @@ void SplitRound::defer_experts(const Pass& ps, const MoeBlock& block, float* out
   end(ps);
   auto& step = steps_.emplace_back();
   step.experts = &block;
+  step.expert_rows = ps.rows;
   step.output = output;
   step.accumulate = accumulate;
   step.fused = fused;
@@ -112,8 +113,11 @@ void SplitRound::launch(const Pass& ps) const {
   for (size_t i = 0; i < steps_.size(); ++i) {
     const auto& step = steps_[i];
     if (step.experts) {
+      // The draft takes one row of the same sequence buffers even when the target verifies several rows.
+      Pass visit = ps;
+      visit.rows = step.expert_rows;
       const auto& sc = ps.v.b.moe_sc;
-      hybrid_experts(ps, *step.experts, sc.pairs ? &sc : nullptr, step.output, step.accumulate, step.fused);
+      hybrid_experts(visit, *step.experts, sc.pairs ? &sc : nullptr, step.output, step.accumulate, step.fused);
       continue;
     }
     const bool ahead = step.layer < 0 && i + 1 < steps_.size() && steps_[i + 1].layer >= 0;

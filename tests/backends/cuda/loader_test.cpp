@@ -26,8 +26,10 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "core/modelfile/readers.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
+#include "models/qwen4exp/qwen4exp.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -2743,7 +2745,7 @@ void cold_archive_bounce() {
                 m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
             "cold archive pinned and bounce allocation parity");
   }
-  // When layer_bytes[i] > bank_bytes (wide layer slots), fit_pinned must account for slot_bytes(0) + slot_bytes(1).
+  // A pageable archive uses two bounce banks. Release the device space for held projections from both estimates.
   {
     OffloadPlan wide;
     wide.cold.bank_bytes = 4u << 20;
@@ -2751,9 +2753,11 @@ void cold_archive_bounce() {
     wide.cold.layer_bytes[1] = 8u << 20;
     wide.cold.archive_bytes = 64u << 20;
     wide.pinned_bytes = wide.cold.archive_bytes;
-    wide.fit_pinned(20u << 20);
-    require(wide.cold.bounce && wide.pinned_bytes == (20u << 20) && wide.pageable_bytes == (64u << 20),
-            "fit_pinned accounts for slot_bytes(0) + slot_bytes(1) when layer_bytes exceeds bank_bytes");
+    wide.workspace_bytes = wide.post_bind_workspace_bytes = wide.cold.device_bytes();
+    wide.fit_pinned(8u << 20);
+    require(wide.cold.bounce && wide.pinned_bytes == (8u << 20) && wide.pageable_bytes == (64u << 20) &&
+                wide.workspace_bytes == (8u << 20) && wide.post_bind_workspace_bytes == wide.workspace_bytes,
+            "fit_pinned accounts for the two bounce banks");
   }
 }
 
@@ -4633,6 +4637,127 @@ void cold_planes_drop_copy() {
   }
 }
 
+void official_moe_plan(const char* path, const std::string& check_name) {
+  ModelFile file;
+  std::string error;
+  if (!file.open(path, &error)) throw std::runtime_error(error);
+  interfaces::ModelOptions model_options;
+  model_options.drafter = "mtp";
+  auto model = models::qwen4exp::open(file, model_options, &error);
+  if (!model) throw std::runtime_error(error);
+  auto program = model->desc();
+  std::vector<flyx_block> blocks(program.blocks, program.blocks + program.n_blocks);
+  program.blocks = blocks.data();
+  std::vector<flyx_moe_block*> experts;
+  for (auto& block : blocks) {
+    require(block.kind != FLYX_BLOCK_REL_ATTN && block.kind != FLYX_BLOCK_PLE,
+            "official layout has no relative-attention prefetch or PLE nodes");
+    if (block.kind == FLYX_BLOCK_MOE) {
+      auto& moe = block.moe;
+      require(moe.separate_gate_up && moe.n_experts == 512 && moe.top_k == 10, "official MoE shape");
+      experts.push_back(&moe);
+    }
+  }
+  const auto mtp = std::find_if(blocks.begin(), blocks.end(), [](const auto& b) { return b.kind == FLYX_BLOCK_MTP; });
+  require(experts.size() == 3 && mtp != blocks.end() && &blocks.at(mtp->mtp.mlp).moe == experts.back(),
+          "the embedded MTP contributes its own MoE weights");
+
+  BackendOptions options{};
+  options.gpu_experts = 128;
+  options.expert_direct = false;
+  options.pinned_host_mb = 128;
+  options.expert_bank_experts = 64;
+  options.expert_profile = (std::filesystem::path(path).parent_path() / "untrained").generic_string();
+  options.expert_cpu_profile = 3;
+  const auto uniform = plan_offload(program, options);
+  require(uniform.cold.pairs && uniform.cpu_profile.empty(), "untrained official layout takes CPU cold experts");
+  if (check_name == "prior") {
+    std::vector<uint16_t> prior(512, 1);
+    prior.back() = 100;
+    experts.front()->expert_prior = prior.data();
+    const auto partial = plan_offload(program, options);
+    const auto& first = *experts.front();
+    auto found = partial.cpu_profile.find({first.gate, first.down});
+    require(found != partial.cpu_profile.end() && found->second.back() > found->second.front(),
+            "one trained trunk prior survives a missing MTP prior");
+    require(partial.hot == uniform.hot, "untrained layers keep their share of the resident budget");
+  } else if (check_name == "hold") {
+    options.prefill_layer_major = 64;
+    auto layered = plan_offload(program, options);
+    const auto& first = *experts.front();
+    const size_t cold = size_t(first.n_experts - uniform.hot[first.gate]);
+    auto bytes = [&](int projection) {
+      const auto layout = expert_layout(program.weights[projection], options.packed_blocks);
+      return ExpertBankLayout::from(layout, first.n_experts, cold, options.expert_bank_experts).bytes(cold);
+    };
+    require(layered.cold.device_bytes() - uniform.cold.device_bytes() ==
+                bytes(first.gate) + bytes(first.up) + bytes(first.down) - 2 * uniform.cold.bank_bytes,
+            "layer-major CPU staging budgets the separate gate, up and down images");
+    layered.fit_pinned(layered.pinned_bytes - 1);
+    require(layered.cold.bounce && layered.cold.device_bytes() == uniform.cold.device_bytes() &&
+                layered.workspace_bytes == uniform.workspace_bytes,
+            "a pageable archive needs just the bank workspace even with layer-major prefill enabled");
+  } else {
+    options.prefill_layer_major = 64;
+    resolve_nvfp4_decode(program, &options);
+    flyx_bmodel backend(options);
+    bind(&backend, program);
+    const size_t index = size_t(mtp->mtp.mlp);
+    const auto& moe = std::get<MoeBlock>(backend.blocks.at(index));
+    CudaStream stream;
+    stream.create();
+    flyx_seq sequence;
+    sequence.m = &backend;
+    Pass pass{};
+    pass.s = &sequence;
+    pass.v.L.st = stream;
+    require(hybrid_hold_prefill(pass, moe), "the separate expert projections enter a layer-major hold");
+    auto& hold = backend.offload->experts()->layer_hold;
+    const ColdMatrix* matrices[] = {moe.cold_gu.get(), moe.cold_down.get(), moe.cold_up.get()};
+    for (size_t i = 0; i < std::size(matrices); ++i) {
+      hold.pipe->wait(i);
+      CK(cudaStreamSynchronize(stream));
+      const auto& bank = matrices[i]->bank;
+      const size_t cold = size_t(moe.n_experts - matrices[i]->first);
+      for (const auto [dev, host] : {std::pair<size_t, size_t>{0, 0},
+                                    {bank.scale_offset(cold), bank.scale_offset(bank.count)}}) {
+        std::array<uint8_t, 16> bytes{};
+        CK(cudaMemcpy(bytes.data(), hold.dev[i] + dev, bytes.size(), cudaMemcpyDeviceToHost));
+        require(std::equal(bytes.begin(), bytes.end(), matrices[i]->archive_data() + host),
+                "held staging contains the projection's packed codes and scales");
+      }
+    }
+    hybrid_release_prefill(pass, moe);
+
+    options.expert_direct = true;
+    options.expert_gather = false;
+    const auto mapped_plan = plan_offload(program, options);
+    if (!mapped_plan.direct) return;  // this driver's page granularity or pinning does not fit the fixture
+    flyx_bmodel mapped(options);
+    bind(&mapped, program);
+    const auto& mapped_moe = std::get<MoeBlock>(mapped.blocks.at(index));
+    require(mapped_moe.mapped != nullptr, "plan and binding both map the MTP experts");
+    const auto& pair = *mapped_moe.mapped;
+    const auto& gate = pair.gate.planes[0];
+    const auto& up = pair.up.planes[0];
+    const auto& down = pair.down.planes[0];
+    require(gate.slot && up.slot && down.slot && gate.slot != up.slot && gate.slot != down.slot && up.slot != down.slot,
+            "the mapped hold gives each expert projection its own backing");
+    pair.owner->hold_prefill(mapped_moe, stream);
+    CK(cudaDeviceSynchronize());
+    for (const auto* plane : {&gate, &up, &down}) {
+      const auto page = std::find(plane->hot->begin(), plane->hot->end(), 0);
+      require(page != plane->hot->end(), "the projection has a host page to stage");
+      const size_t offset = size_t(page - plane->hot->begin()) * vmm_granularity();
+      std::array<uint8_t, 16> from{}, to{};
+      CK(cudaMemcpy(from.data(), plane->source + offset, from.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(to.data(), plane->dest + offset, to.size(), cudaMemcpyDeviceToHost));
+      require(from == to, "the mapped hold staged the cold expert page");
+    }
+    pair.owner->release_prefill();
+  }
+}
+
 void cpu_profile_estimate_parity(bool plans_only = false) {
   // Under a non-uniform per-layer decode profile, expert_cpu_profile >= 2 redistributes hot experts across layers so
   // cold layers hold more cold experts than the uniform split.  estimate_load() must keep expert_cpu_profile active so
@@ -5665,6 +5790,14 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
     if (argc > 1 && std::string(argv[1]) == "cpu-profile-plans") {
       cpu_profile_estimate_parity(true);
+      return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "official-moe-plan" && std::string(argv[3]) != "gpu-hold") {
+      official_moe_plan(argv[2], argv[3]);
+      return 0;
+    }
+    if (argc == 4 && std::string(argv[1]) == "official-moe-plan") {
+      official_moe_plan(argv[2], argv[3]);
       return 0;
     }
     {

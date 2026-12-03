@@ -24,11 +24,14 @@ struct ColdQ8 {
 struct ColdShape {
   static constexpr int chunk = FLYX_MAX_ROWS;
   size_t bank_bytes = 0, archive_bytes = 0;
-  // Option prefill_layer_major: the largest layer's cold gate|up experts (0) and down experts (1) as one bank (its
-  // payloads, then scales, then gains), staged whole for all of a layer-major pass's sub-passes (hybrid_hold_prefill)
-  // in the staging ring's slot of that index.
-  size_t layer_bytes[2] = {0, 0};
-  size_t slot_bytes(int i) const { return bank_bytes ? std::max(bank_bytes, layer_bytes[i]) : 0; }
+  // Option prefill_layer_major: the largest cold bank for gate or stacked gate|up (0), down (1), and separate up
+  // (2), each staged whole for all of the pass's sub-passes (hybrid_hold_prefill).
+  size_t layer_bytes[3] = {};
+  size_t slot_bytes(int i) const {
+    if (i == 2) return bounce ? 0 : layer_bytes[i];
+    return bounce ? bank_bytes : std::max(bank_bytes, layer_bytes[i]);
+  }
+  size_t staging_bytes() const { return size_add(size_add(slot_bytes(0), slot_bytes(1)), slot_bytes(2)); }
   bool bounce = false;
   size_t inputs = 0, pairs = 0, outputs = 0, activations = 0;
   void include(int hidden, int inter, int top_k) {
@@ -39,11 +42,11 @@ struct ColdShape {
     activations = std::max(activations, size_mul(count, size_t(inter)));
   }
   size_t device_bytes() const {
-    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), size_add(slot_bytes(0), slot_bytes(1)));
+    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), staging_bytes());
   }
   size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
   size_t pinned_bytes() const {
-    const size_t staging_host = bounce ? size_add(slot_bytes(0), slot_bytes(1)) : archive_bytes;
+    const size_t staging_host = bounce ? staging_bytes() : archive_bytes;
     return size_add(pairs ? sizeof(uint32_t) : 0,
                     size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
                              size_add(size_mul(pairs, sizeof(int)), staging_host)));

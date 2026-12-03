@@ -769,6 +769,9 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
+  flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
+                     ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
+  set_tests_properties(cuda_official_moe_hold PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
   # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
@@ -944,6 +947,11 @@ if(TARGET flyx-cuda)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
   flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
+  foreach(check IN ITEMS hold prior)
+    flyx_register_test(cuda_official_moe_${check}_plan cuda_loader_test official-moe-plan
+                       ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
+    set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  endforeach()
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in
