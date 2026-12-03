@@ -617,7 +617,8 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     if (options.expert_cpu_refused) {
       guard_why = options.expert_cpu_refusal.empty() ? "the host/commit guard refused the CPU path"
                                                      : options.expert_cpu_refusal;
-    } else if (!check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
+    } else if (nvfp4_expert_offload(desc, options.gpu_experts) &&
+               !check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
       if (guard_why.empty()) guard_why = "the host/commit guard refused the CPU path";
     }
     if (!guard_why.empty()) {
