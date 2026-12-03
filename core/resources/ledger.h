@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace flyx {
@@ -41,9 +42,18 @@ class Lease {
 class ResourceLedger {
  public:
   // budget 0: unknown (a CPU backend); every lease is granted.
-  void set_budget(uint64_t bytes) { budget_ = bytes; }
-  uint64_t budget() const { return budget_; }
+  void set_budget(uint64_t bytes) {
+    std::lock_guard lock(mu_);
+    budget_ = bytes;
+  }
+  uint64_t budget() const {
+    std::lock_guard lock(mu_);
+    return budget_;
+  }
   uint64_t used() const;
+  int reservations(const std::string& category) const;
+  // Sum the largest `slots` deficits below `bytes`, skipping one account of size `own` if given.
+  uint64_t shortfall(const std::string& category, uint64_t bytes, int slots, std::optional<uint64_t> own) const;
   uint64_t available() const;
   // A lease for `bytes` in `category` held by `owner`; on failure *why says
   // what is in use and what is missing.
