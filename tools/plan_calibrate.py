@@ -170,11 +170,6 @@ def modelled_prompt_ms(c, path, pass_rows, start, rows):
     return ms
 
 
-def qsa_rows(layout, start, rows):
-    first = max(layout.get("qsa_sink", 0), layout.get("qsa_fetch_from", 0))
-    return min(rows, max(0, start + rows - first))
-
-
 def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_ms):
     sh, rt = inp["shape"], inp["rates"]
     mapped_rate = (rt["mapped"] if rt["mapped"] > 0 else rt["link"]) * c["mapped_eff"]
@@ -188,8 +183,9 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
     p = {"gpu": gpu_ms, "cold": 0.0, "scan": 0.0, "exact": 0.0, "fixed": 0.0}
     p["exact"] = exact_bytes / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
     if rt["link"] > 0:
-        eligible = R if "qsa_sink" not in l and "qsa_fetch_from" not in l else qsa_rows(l, length - R, R)
-        p["exact"] += l.get("qsa_round_bytes", 0) * eligible / rt["link"] * 1e3
+        sink = l.get("qsa_sink")
+        qsa_rows = R if sink is None else min(R, max(0, length - sink))
+        p["exact"] += l.get("qsa_round_bytes", 0) * qsa_rows / rt["link"] * 1e3
     scan_ms = scan_bytes / scan_rate * 1e3 if scan_rate > 0 else 0.0
     pair_bytes = cold_pairs * sh["expert_bytes"]
     if path == CPU:
@@ -229,27 +225,20 @@ def path_ms(inp, c, o, l):
     return cold + p["scan"] + p["exact"] + p["fixed"]
 
 
-def prompt_ms(c, o, path, pass_rows, start, rows, observed_qsa=0, predicted_qsa=0, loaded_pass_rows=None):
+def prompt_ms(c, o, path, pass_rows, start, rows, observed_qsa=0):
     if rows <= 0:
         return 0.0
     model = c["pass_fixed_ms"] > 0 or c["pass_row_ms"] > 0 or c["pass_attn_ms"] > 0
-    if loaded_pass_rows is not None and path == HYBRID:
-        path = MAPPED
     if o["prompt_ms"] > 0 and o["prompt_rows"] > 0:
-        observed_path = MAPPED if loaded_pass_rows is not None and o["path"] == HYBRID else o["path"]
-        if (path == observed_path and pass_rows == loaded_pass_rows and
-                start == o["prompt_start"] and rows == o["prompt_rows"]):
-            return max(0.0, o["prompt_ms"] + (predicted_qsa - observed_qsa))
         o_pass = (o["prompt_rows"] + o["passes"] - 1) // o["passes"] if o["passes"] > 0 else pass_rows
         o_base = modelled_prompt_ms(c, 0, o_pass, o["prompt_start"], o["prompt_rows"]) if model else 0
         base = modelled_prompt_ms(c, 0, pass_rows, start, rows) if model else 0
         rx = c.get("pass_row_extra_ms", [0.0] * 4)
-        oq, q = min(max(observed_path, 0), 3), min(max(path, 0), 3)
+        oq, q = min(max(o["path"], 0), 3), min(max(path, 0), 3)
         own = o["prompt_ms"] - observed_qsa - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][oq] - o["prompt_rows"] * rx[oq]
         scaled = own * base / o_base if model and o_base > 0 else own * rows / o["prompt_rows"]
-        extra = passes_of(rows, pass_rows) * c["pass_ms"][q] + rows * rx[q] + predicted_qsa
-        return max(0.0, scaled + extra) if loaded_pass_rows is not None else max(0.0, scaled) + extra
-    return (modelled_prompt_ms(c, path, pass_rows, start, rows) if model else 0.0) + predicted_qsa
+        return max(0.0, scaled) + passes_of(rows, pass_rows) * c["pass_ms"][q] + rows * rx[q]
+    return modelled_prompt_ms(c, path, pass_rows, start, rows) if model else 0.0
 
 
 def loaded_candidate(inp):
@@ -282,14 +271,11 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     out["decode_ms"] = out["ms_per_token"] * max(0, req["outputs"])
     rate = inp["rates"]["link"]
     def qsa_prompt(l, start, rows):
-        return l.get("qsa_prompt_bytes", 0) * qsa_rows(l, start, rows) / rate * 1e3 if rows > 0 and rate > 0 else 0.0
+        after_sink = max(0, rows - max(0, (l.get("qsa_sink") or 0) - start))
+        return l.get("qsa_prompt_bytes", 0) * after_sink / rate * 1e3 if rate > 0 else 0.0
 
     start, rows = req["prompt_start"], req["prompt_rows"]
-    if "qsa_fetch_from" in layout or "qsa_fetch_from" in ran_layout:
-        observed_qsa = qsa_prompt(ran_layout, o["prompt_start"], o["prompt_rows"])
-        out["prefill_ms"] = prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows, observed_qsa,
-                                      qsa_prompt(layout, start, rows), inp["loaded"]["pass_rows"])
-    elif "qsa_sink" not in layout and "qsa_sink" not in ran_layout and rate > 0:
+    if layout.get("qsa_sink") is None and ran_layout.get("qsa_sink") is None and rate > 0:
         delta = layout.get("qsa_prompt_bytes", 0) - ran_layout.get("qsa_prompt_bytes", 0)
         out["prefill_ms"] = max(0, prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows)
                                 + delta * max(0, rows) / rate * 1e3)
@@ -393,7 +379,7 @@ def layout_of(fc):
     return {"fits": l["fits"], "device_positions": l["device_positions"], "strata_from": l["strata_from"],
             "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False),
             "qsa_round_bytes": l.get("qsa_round_bytes", 0), "qsa_prompt_bytes": l.get("qsa_prompt_bytes", 0),
-            **{k: l[k] for k in ("qsa_sink", "qsa_fetch_from", "hosted_copy_row_bytes", "exact_host_row_bytes") if k in l}}
+            **{k: l[k] for k in ("qsa_sink", "hosted_copy_row_bytes", "exact_host_row_bytes") if k in l}}
 
 
 def ran_layout(run):

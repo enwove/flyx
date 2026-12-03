@@ -16,14 +16,12 @@
 #include <utility>
 #include <vector>
 
-#include "flyx/kv_storage.h"
-
 namespace flyx::cuda::strata_profile {
 
 // The probe's, the record's and the rule's version: a record of another version is a miss.
 constexpr int kVersion = 3;
 // The positions read exactly from 0 at least (advise_switch's floor), a measured switch's too.
-constexpr int kExactFloor = kv_storage::kStrataExactFloor;
+constexpr int kExactFloor = 4096;
 // The rule prefers exact attention by 10%: the switch moves earlier, to a depth where every primary round is this
 // much faster through the copy at its worst, only where no round of any width is more than this much slower through
 // it there or at any depth measured up to the switch it replaces.

@@ -21,7 +21,6 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/hybrid_mailbox.h"
 #include "flyx/backend_abi.h"
-#include "flyx/kv_storage.h"
 
 namespace flyx::cuda {
 
@@ -1193,7 +1192,8 @@ __host__ __device__ inline bool qsa_store_packed(int mode) {
 // own rounding the 4-bit store would add to (docs/design/numerics.md: Flash-Next's KL with FP8 K/V and q4_0 or k8v4
 // past the owner's bar at 256K, with exact under it).
 inline int qsa_store_resolve(int opt_mode, int hd, bool fp8) {
-  if (opt_mode == kQsaStoreAuto) return kv_storage::qsa_auto_rounds(hd, fp8) ? kQsaStoreQ4_0 : kQsaStoreExact;
+  const bool valid_hd = hd >= 32 && hd <= 256 && (hd & (hd - 1)) == 0;
+  if (opt_mode == kQsaStoreAuto) return valid_hd && !fp8 ? kQsaStoreQ4_0 : kQsaStoreExact;
   return opt_mode;
 }
 __host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, bool fp8) {
