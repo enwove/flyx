@@ -422,22 +422,29 @@ pack() {
     grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
     mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
   fi
-  local packed=$dir/$(basename "${file%.gguf}").flyx rec=()
-  # $tier.json is the packed file's: written once flyx pack has packed it, and gone with a file recording none
+  # The file is packed into unverified/ and moved into pack/ (what manifest and verify read, its drafters from its
+  # own header) once its texts matched: a pack that fails leaves no file of the tier there.
+  local flyx_name rec=()
+  flyx_name=$(basename "${file%.gguf}").flyx
+  local packed=$dir/unverified/$flyx_name
+  rm -f "$dir/$flyx_name" "$packed"
+  mkdir -p "$dir/unverified"
   if [ ${#named[@]} -gt 0 ]; then
     python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
-      > "$dir/$tier.json.tmp" || { rm -f "$dir/$tier.json.tmp"; return 1; }
-    rec=(--recommended "$dir/$tier.json.tmp")
+      > "$dir/unverified/$tier.json" || return 1
+    rec=(--recommended "$dir/unverified/$tier.json")
   fi
   if ! "$BIN/flyx" pack "$path" "${files[@]}" "${rec[@]}" -o "$packed" \
        > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
     echo "pack: $tier failed (see $dir/$tier.pack.err)" >&2
-    rm -f "$dir/$tier.json.tmp"
     return 1
   fi
-  if [ ${#named[@]} -gt 0 ]; then mv "$dir/$tier.json.tmp" "$dir/$tier.json"; else rm -f "$dir/$tier.json"; fi
   echo "$tier: $packed (${words[*]}), $(wc -c < "$packed" | tr -d ' ') bytes"
-  [ ${#named[@]} -gt 0 ] || { echo "$tier: packed with no drafter, nothing to compare it with"; return 0; }
+  if [ ${#named[@]} -eq 0 ]; then
+    echo "$tier: packed with no drafter, nothing to compare it with"
+    mv "$packed" "$dir/$flyx_name"
+    return 0
+  fi
   word=${words[0]} flags=$first_flags drafter=${named[0]%%=*}
   source "$FLYX_SRC/bench/drafters_27b_common.sh"
   for wl in code cache list reason; do
@@ -466,7 +473,9 @@ pack() {
     echo "$tier $wl: packed $(tok_s "$dir/$tier.packed.$wl.err") tok/s," \
       "GGUF with $drafter $(tok_s "$dir/$tier.gguf.$wl.err") tok/s"
   done
-  [ -n "$ok" ]
+  [ -n "$ok" ] || { echo "pack: $tier: $packed stays unverified, not in $dir" >&2; return 1; }
+  mv "$packed" "$dir/$flyx_name"
+  echo "$tier: $dir/$flyx_name"
 }
 
 # drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
@@ -531,7 +540,7 @@ policy() { echo "min_ctx=$MIN_CTX min_tok_s=${MIN_TOK_S:-} max_kl=${MAX_KL:-}"; 
 # plain decoding as flyx loads a manifest's none, a drafted one with prompt lookup off so that its drafts are the
 # drafter's), against the card table's picks for the card of this size ($OUT/cards.json)
 verify() {
-  local dir=$OUT/verify t total used res card= v best= m ram st tiers=("$@") known flags
+  local dir=$OUT/verify t total used res card= v best= m ram st tiers=("$@") known flags named=()
   total=$(gpu_mib memory.total) || return 1
   for v in "${VRAM_SIZES[@]}"; do  # the card of VRAM_SIZES this one is: the nearest memory.total
     m=$(card_mib "$v")
@@ -556,6 +565,7 @@ verify() {
     rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok"  # an earlier run's load is not this one's
     split_tier "$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')"
     local packed=$OUT/pack/$(basename "${file%.gguf}").flyx
+    named+=("$t=$(basename "$packed")")
     [ -f "$packed" ] || { echo "$t: $packed missing (pack it here, or copy it)" | tee "$dir/$t.err"; continue; }
     flags=$(python3 "$HERE/tiers_table.py" --pick-flags "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" \
       --policy "$(policy)" "$t") || return 1
@@ -573,7 +583,7 @@ verify() {
     fi
   done
   python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" --policy "$(policy)" \
-    "${tiers[@]}" |
+    "${named[@]}" |
     tee "$dir/verify.md"
 }
 

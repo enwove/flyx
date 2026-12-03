@@ -10,7 +10,7 @@
         [--model NAME --json OUT/cards.json [--ppl-basis B]] \
         TIER... -- DRAFTER...                                                                 (table)
     python3 bench/tiers/tiers_table.py --cards OUT/cards.json...                     (several models' card table)
-    python3 bench/tiers/tiers_table.py --verify OUT CARD RAM --words "NAME=WORD ..." TIER...    (run_tiers.sh verify)
+    python3 bench/tiers/tiers_table.py --verify OUT CARD RAM --words "NAME=WORD ..." TIER=FILE...  (run_tiers.sh verify)
     python3 bench/tiers/tiers_table.py --manifest OUT --mib "16=16303 ..." [--others G] [--smaller REPO] \
         --words "NAME=WORD ..." -- TIER=FILE...                                (run_tiers.sh manifest runs it)
 
@@ -209,6 +209,40 @@ def drafted_with(text, word):
 # --drafter words that choose (auto, all) or name none: no drafter a packed file can record (engine.cpp
 # recommended_drafters refuses them)
 NOT_PACKABLE = ("auto", "all", "none")
+FLYX_MAGIC = (b"FLYX\0\0\0\0", b"FASTEST\0")  # a .flyx file's first 8 bytes (fileformat.py's MAGIC, OLD_MAGIC)
+
+
+def packed_drafters(out, file):
+    """A packed file's drafters, from its own header (flyx pack's "recommended": the --drafter words in the order flyx
+    tries them, and measured.configurations, each one's configuration): (words, configurations), ([], []) where it
+    records none, None where OUT/pack/<file> is not there. A header that is not one, or whose lists differ in length,
+    exits."""
+    path = os.path.join(out, "pack", file)
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+            if len(head) < 24 or head[:8] not in FLYX_MAGIC:
+                sys.exit(f"{path}: no .flyx file")
+            size = int.from_bytes(head[16:24], "little")
+            if size > 64 << 20:
+                sys.exit(f"{path}: a header of {size} bytes, past 64 MiB")
+            header = json.loads(f.read(size))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        sys.exit(f"{path}: {e}")
+    rec = header.get("recommended") if isinstance(header, dict) else None
+    if rec is None:
+        return [], []
+    try:
+        words = rec["drafter"] if isinstance(rec["drafter"], list) else [rec["drafter"]]
+        confs = rec["measured"]["configurations"]
+    except (KeyError, TypeError) as e:
+        sys.exit(f"{path}: its recommended settings name no drafters and configurations ({e})")
+    if len(words) != len(confs):
+        sys.exit(f"{path}: {len(words)} drafters recommended ({' '.join(map(str, words))}) and {len(confs)} "
+                 f"configurations ({' '.join(map(str, confs))})")
+    return words, confs
 
 
 def load(path):
@@ -662,11 +696,12 @@ def pick_flags(out, card, ram, policy, tier, words):
     return "--no-spec" if words[pick["drafter"]] == "none" else "--no-lookup"
 
 
-def verify(out, card, ram, policy, tiers, words):
-    """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err, with --pick-flags' flags)
-    against the card table's pick of each on the card of that size (OUT/cards.json, refused as verify_cards says): the
-    configuration it offers the tier with (the drafter the load kept, as the file's pack/<tier>.json records its
-    configuration: two configurations may share a --drafter word; words: each one's word, none for plain decoding) and
+def verify(out, card, ram, policy, files, words):
+    """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err, with --pick-flags' flags;
+    files: TIER -> its packed file in OUT/pack) against the card table's pick of each on the card of that size
+    (OUT/cards.json, refused as verify_cards says): the configuration it offers the tier with (the drafter the load
+    kept, as the file's own header records its configuration: two configurations may share a --drafter word; words:
+    each one's word, none for plain decoding) and
     its context at RAM ram. The load must end with flyx run's decode report; a drafted pick's must say it took the
     file's drafters and drafted (with prompt lookup off, the drafter's drafts), a pick of plain decoding's (none,
     loaded with --no-spec) that it drafted nothing. A tier the table does not offer on this card has nothing to check.
@@ -678,7 +713,7 @@ def verify(out, card, ram, policy, tiers, words):
     print("| tier | file's drafters | table: drafter | table: context | here: drafter | here: context | same |")
     print("|---|---|---|---|---|---|---|")
     differ = 0
-    for t in tiers:
+    for t, file in files.items():
         pick = offered.get(t)
         if pick is None:
             print(f"| {t} | - | - | - | - | - | not offered on this card |")
@@ -687,16 +722,12 @@ def verify(out, card, ram, policy, tiers, words):
             sys.exit(f"{pick['drafter']}: no --drafter word for it (--words NAME=WORD; plain decoding's is none)")
         expect, ctx = words[pick["drafter"]], pick["ctx"].get(str(ram))
         expect_conf = "none" if expect == "none" else pick["drafter"]
-        try:
-            rec = json.load(open(os.path.join(out, "pack", f"{t}.json")))
-            listed = rec["drafter"] if isinstance(rec["drafter"], list) else [rec["drafter"]]
-            confs = rec["measured"]["configurations"]  # in the order of listed
-        except FileNotFoundError:  # pack writes none for a file recording no drafter
-            rec, listed, confs = None, [], []
-        if rec is None and expect != "none":
-            print(f"| {t} | - | {expect_conf} | - | - | - | **not packed** |")
+        packed = packed_drafters(out, file)
+        if packed is None:
+            print(f"| {t} | - | {expect_conf} | - | - | - | **not packed** (pack/{file}) |")
             differ += 1
             continue
+        listed, confs = packed  # in the order flyx tries them
         here = load(os.path.join(out, "verify", f"{t}.err"))
         drafter = "-"
         if here:
@@ -721,7 +752,7 @@ def verify(out, card, ram, policy, tiers, words):
                 if report["drafts"] <= 0 or (report["by"] and report["by"].get(word, 0) <= 0):
                     drafter = "did not draft"  # with word, by the report's rounds of each where it gives them
                 else:
-                    drafter = confs[listed.index(word)] if word in listed and len(confs) == len(listed) else word
+                    drafter = confs[listed.index(word)] if word in listed else word
         same = bool(here) and drafter == expect_conf and ctx is not None and here["ctx"] == ctx
         differ += not same
         print(f"| {t} | {' '.join(confs or listed) or 'none'} | {expect_conf} | "
@@ -735,8 +766,9 @@ def manifest(out, mib, others, smaller, files, words):
     OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them, their
     drafter as its --drafter word (words: every configuration's, none for plain decoding). The no-drafter row is the
     user's choice to make (--no-spec), not flyx's: it is left out. A card cards.json could not rank (incomplete),
-    a pick not measured at a RAM size, one whose configuration has no word, or one drafted with a configuration the
-    tier's packed file does not hold (pack/<tier>.json), is refused."""
+    a pick not measured at a RAM size, one whose configuration has no word, one whose tier's packed file is not in
+    OUT/pack (run_tiers.sh pack moves it there once it matched), or one drafted with a configuration the file does not
+    hold (its header's), is refused."""
     cards = json.load(open(os.path.join(out, "cards.json")))
     if cards["incomplete"]:
         sys.exit("--manifest: fit did not measure every load at the ranking RAM size of card "
@@ -768,16 +800,13 @@ def manifest(out, mib, others, smaller, files, words):
                 sys.exit(f"{p['tier']}: no .flyx file named for it")
             if p["drafter"] not in words:
                 sys.exit(f"{p['drafter']}: no --drafter word for it (--words NAME=WORD; plain decoding's is none)")
-            if words[p["drafter"]] != "none":  # the file packed for the tier holds it (pack/<tier>.json)
-                try:
-                    packed = json.load(open(os.path.join(out, "pack", f"{p['tier']}.json")))["measured"][
-                        "configurations"]
-                except FileNotFoundError:
-                    sys.exit(f"{p['tier']}: not packed (run_tiers.sh pack writes pack/{p['tier']}.json), and "
-                             f"{card_label(c)} GB drafts it with {p['drafter']}")
-                if p["drafter"] not in packed:
-                    sys.exit(f"{card_label(c)} GB, {p['tier']}: drafted with {p['drafter']}, which its packed file "
-                             f"does not hold ({', '.join(packed) or 'none'})")
+            packed = packed_drafters(out, files[p["tier"]])
+            if packed is None:
+                sys.exit(f"{p['tier']}: not packed (no pack/{files[p['tier']]}: run_tiers.sh pack puts it there once "
+                         f"it matched), and {card_label(c)} GB picks it")
+            if words[p["drafter"]] != "none" and p["drafter"] not in packed[1]:
+                sys.exit(f"{card_label(c)} GB, {p['tier']}: drafted with {p['drafter']}, which its packed file "
+                         f"does not hold ({', '.join(packed[1]) or 'none'})")
             unmeasured = [r for r in rams if p["ctx"].get(str(r)) is None]  # skipped, or no record of it
             if unmeasured:  # 0 would say it does not load there
                 sys.exit(f"{card_label(c)} GB, {p['tier']}: not measured at RAM " + ", ".join(map(str, unmeasured))
@@ -843,13 +872,15 @@ def main(argv):
     if argv[0] in ("--verify", "--pick-flags"):
         if argv[4:5] != ["--words"] or argv[6:7] != ["--policy"]:
             sys.exit(f"usage: tiers_table.py {argv[0]} OUT CARD RAM --words \"NAME=WORD ...\" --policy "
-                     "\"min_ctx=N min_tok_s=X max_kl=Y\" TIER...")
+                     "\"min_ctx=N min_tok_s=X max_kl=Y\" " + ("TIER" if argv[0] == "--pick-flags" else "TIER=FILE..."))
         words = dict(x.split("=", 1) for x in argv[5].split())
         policy = dict(x.split("=", 1) for x in argv[7].split())
         if argv[0] == "--pick-flags":
             print(pick_flags(argv[1], argv[2], argv[3], policy, argv[8], words))
             return 0
-        return verify(argv[1], argv[2], argv[3], policy, argv[8:], words)
+        if not all("=" in x for x in argv[8:]):
+            sys.exit("--verify: TIER=FILE, each tier with its packed file's name in OUT/pack")
+        return verify(argv[1], argv[2], argv[3], policy, dict(x.split("=", 1) for x in argv[8:]), words)
     out = argv[0]
     sep = argv.index("--")
     tiers, drafters = argv[1:sep], argv[sep + 1:]

@@ -21,6 +21,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 
@@ -43,6 +44,15 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
+
+
+def packed(out, name, words=None, confs=None):
+    """OUT/pack/<name>: a .flyx file's magic and header alone (flyx pack's "recommended" where words is given)."""
+    header = {} if words is None else {"recommended": {"drafter": words, "measured": {"configurations": confs}}}
+    text = json.dumps(header).encode()
+    os.makedirs(os.path.join(out, "pack"), exist_ok=True)
+    with open(os.path.join(out, "pack", name), "wb") as f:
+        f.write(b"FLYX\0\0\0\0" + struct.pack("<IIQ", 2, 0, len(text)) + text)
 
 
 def made_up(out):
@@ -327,11 +337,10 @@ with tempfile.TemporaryDirectory() as out:
     os.remove(os.path.join(out, "speed.12G", "mismatches.txt"))
 
     # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit; every drafted pick's
-    # configuration in its tier's packed file (pack/<tier>.json)
+    # configuration in its tier's packed file (its own header's)
     picks()
     for t in "AB":
-        write(os.path.join(out, "pack", f"{t}.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
-            "configurations": ["df", "mtp"]}}))
+        packed(out, f"M-{t}.flyx", ["dflash2", "mtp"], ["df", "mtp"])
     write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
     code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--others",
                           "2.5", "--smaller", "S/small", "--words", "df=dflash2 mtp=mtp plain=none auto=auto", "--",
@@ -340,17 +349,18 @@ with tempfile.TemporaryDirectory() as out:
     by = {(c["vram_gb"], c["headless"]): c for c in doc.get("cards", [])}
     manifest_args = ("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--words",
                      "df=dflash2 mtp=mtp plain=none auto=auto", "--", "A=M-A.flyx", "B=M-B.flyx")
-    write(os.path.join(out, "pack", "B.json"), json.dumps({"drafter": ["dflash2"], "measured": {
-        "configurations": ["df"]}}))
+    packed(out, "M-B.flyx", ["dflash2"], ["df"])
     code_held, _, err_held = run(*manifest_args)
-    os.remove(os.path.join(out, "pack", "B.json"))
+    packed(out, "M-B.flyx", ["dflash2", "mtp"], ["df"])
+    code_uneven, _, err_uneven = run(*manifest_args)
+    os.remove(os.path.join(out, "pack", "M-B.flyx"))
     code_unpacked, _, err_unpacked = run(*manifest_args)
-    write(os.path.join(out, "pack", "B.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
-        "configurations": ["df", "mtp"]}}))
+    packed(out, "M-B.flyx", ["dflash2", "mtp"], ["df", "mtp"])
     check(code_held != 0 and "B: drafted with mtp, which its packed file does not hold (df)" in err_held
-          and code_unpacked != 0 and "B: not packed" in err_unpacked,
-          "--manifest: a pick drafted with what its tier's packed file does not hold, or not packed, refused",
-          (err_held, err_unpacked))
+          and code_uneven != 0 and "2 drafters recommended (dflash2 mtp) and 1 configurations (df)" in err_uneven
+          and code_unpacked != 0 and "B: not packed (no pack/M-B.flyx" in err_unpacked,
+          "--manifest: a pick drafted with what its tier's packed file does not hold (its header's), a header whose "
+          "lists differ, or no packed file, refused", (err_held, err_uneven, err_unpacked))
     check(code == 0 and doc["format"] == 1 and doc["smaller"] == "S/small" and doc["rams"] == [16, 32]
           and doc["measured"]["flyx"] == "abc1234, abc" and doc["measured"]["date"] == "2026-11-30"
           and by[(16, False)]["card_mib"] == 16303
@@ -584,8 +594,8 @@ with tempfile.TemporaryDirectory() as out:
         {"pick": "both", "tier": "X", "drafter": "df", "ctx": {"32": 262144}}]})))
     words = "df=dflash2 mtp=mtp plain=none"
     for t in "TU":
-        write(os.path.join(out, "pack", f"{t}.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
-            "configurations": ["df", "mtp"]}}))
+        packed(out, f"{t}.flyx", ["dflash2", "mtp"], ["df", "mtp"])
+    packed(out, "P.flyx")  # a file recording no drafter: plain decoding's pick, packed all the same
     vdir = os.path.join(out, "verify")
     took = "flyx: the model file's recommended settings: drafter dflash2 (then mtp for a longer context)\n"
     drafted = "[prompt 4 (reused 0) | prefill 9.0 ms | 16 tokens in 80.0 ms = 200.0 tok/s | 6 rounds, 2.67 tokens/" \
@@ -602,48 +612,49 @@ with tempfile.TemporaryDirectory() as out:
            "own: 262144)\n" + drafted)
     loaded("P", "flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
            "262144)\n" + plain_run)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T", "U", "V", "P", "Q", "X")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy,
+                        "T=T.flyx", "U=U.flyx", "V=V.flyx", "P=P.flyx", "Q=Q.flyx", "X=X.flyx")
     check(code != 0 and "| T | df mtp | mtp | 256K | mtp | 256K | yes |" in text
           and "| U | df mtp | df | 256K | df | 192K | **no** |" in text
           and "| V | - | - | - | - | - | not offered on this card |" in text
           and "| Q | - | - | - | - | - | not offered on this card |" in text
           and "| P | none | none | 128K | none | 128K | yes |" in text
-          and "| X | - | df | - | - | - | **not packed** |" in text,
+          and "| X | - | df | - | - | - | **not packed** (pack/X.flyx) |" in text,
           "--verify: the table's drafter and context, the same or not; plain decoding's pick (none) loading without "
           "drafting; tiers not offered (a candidate, a no-drafter row) not checked; a pick not packed", text)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T", "P", "V")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy,
+                        "T=T.flyx", "P=P.flyx", "V=V.flyx")
     check(code == 0, "--verify: exits 0 when every pick loads as the table says", text)
     loaded("T", took + own_ctx + drafted)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T=T.flyx")
     check(code != 0 and "| T | df mtp | mtp | 256K | df | 256K | **no** |" in text,
           "--verify: the file kept a drafter other than the table's pick (its own order, not the card's speeds)", text)
     loaded("T", own_ctx + drafted)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T=T.flyx")
     check(code != 0 and "| not the file's drafters | 256K | **no** |" in text,
           "--verify: a load that did not take the file's drafters", text)
     loaded("T", took + own_ctx + switched + plain_run)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T=T.flyx")
     check(code != 0 and "| did not draft | 256K | **no** |" in text, "--verify: a load that did not draft", text)
     loaded("P", "flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
            "262144)\n" + drafted)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "P")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "P=P.flyx")
     check(code != 0 and "| P | none | none | 128K | drafted | 128K | **no** |" in text,
           "--verify: plain decoding's pick that drafted", text)
     # two configurations of one --drafter word (another DFlash2 file): the file's, not the table's
-    write(os.path.join(out, "pack", "T.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
-        "configurations": ["df", "mtp"]}}))
+    packed(out, "T.flyx", ["dflash2", "mtp"], ["df", "mtp"])
     write(os.path.join(out, "cards.json"), json.dumps(dict(head, cards={"16": [
         {"pick": "both", "tier": "T", "drafter": "df2", "ctx": {"32": 262144}}]})))
     loaded("T", took + own_ctx + drafted)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words + " df2=dflash2", "--policy", policy, "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words + " df2=dflash2", "--policy", policy, "T=T.flyx")
     check(code != 0 and "| T | df mtp | df2 | 256K | df | 256K | **no** |" in text,
           "--verify: the configuration compared, not its --drafter word", text)
-    write(os.path.join(out, "pack", "W.json"), json.dumps({"drafter": [], "measured": {"configurations": []}}))
+    packed(out, "W.flyx", [], [])
     write(os.path.join(out, "cards.json"), json.dumps(dict(head, cards={"16": [
         {"pick": "both", "tier": "W", "drafter": "df", "ctx": {"32": 131072}}]})))
     loaded("W", "flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
            "262144)\n" + plain_run)
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx")
     check(code != 0 and "| W | none | df | 128K | none | 128K | **no** |" in text,
           "--verify: a file recording no drafter where the table offers one", text)
     # the decode report: none (a run cut short) is no evidence; drafts that were prompt lookup's are not the drafter's
@@ -653,7 +664,7 @@ with tempfile.TemporaryDirectory() as out:
         {"pick": "both", "tier": "W", "drafter": "plain", "ctx": {"32": 131072}},
         {"pick": "both", "tier": "T", "drafter": "mtp", "ctx": {"32": 262144}}]})))
     loaded("T", took + own_ctx + switched + drafted.replace("drafts/round", "drafts/round | lookup 6"))
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W", "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx", "T=T.flyx")
     check(code != 0 and "| W | none | none | 128K | no decode report | 128K | **no** |" in text
           and "| prompt lookup drafted | 256K | **no** |" in text,
           "--verify: a load with no decode report, and one whose drafts were prompt lookup's, refused", text)
@@ -666,11 +677,11 @@ with tempfile.TemporaryDirectory() as out:
                            "with prompt lookup rounds"),
                           (w_ctx + plain_run + w_ctx, "no decode report", "whose report a later load followed")):
         loaded("W", log)
-        code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W")
+        code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx")
         check(code != 0 and f"| W | none | none | 128K | {got} | 128K | **no** |" in text,
               f"--verify: plain decoding's pick {why} refused", text)
     loaded("T", took + own_ctx + switched + drafted.replace("drafts/round", "drafts/round | dflash2 6, mtp 0"))
-    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T")
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T=T.flyx")
     check(code != 0 and "| T | df mtp | mtp | 256K | did not draft | 256K | **no** |" in text,
           "--verify: the report's rounds by drafter give none of the drafter kept", text)
     # --drafted (run_tiers.sh pack): the packed file's load took its first drafter and drafted with it
@@ -694,19 +705,19 @@ with tempfile.TemporaryDirectory() as out:
           "--pick-flags: plain decoding's pick loaded with --no-spec (as flyx loads none), a drafted one with "
           "--no-lookup, a tier not offered with nothing", flags)
     code, _, err = run("--verify", out, "16", "32", "--words", words, "--policy", "min_ctx=32768 min_tok_s=120 max_kl=",
-                       "T")
+                       "T=T.flyx")
     check(code != 0 and "ranked with min_tok_s 100.0, the config gives 120" in err,
           "--verify: a card table ranked under another policy refused (run table again)", err)
-    code, _, err = run("--verify", out, "24", "32", "--words", words, "--policy", policy, "T")
+    code, _, err = run("--verify", out, "24", "32", "--words", words, "--policy", policy, "T=T.flyx")
     check(code != 0 and "card 24: fit measured no load of it" in err, "--verify: a card fit did not measure refused",
           err)
     write(os.path.join(out, "cards.json"), json.dumps(dict(head, incomplete=["16"], cards={})))
-    code, _, err = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W")
+    code, _, err = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx")
     check(code != 0 and "offers nothing there" in err, "--verify: a card the table could not rank refused", err)
-    code, _, err = run("--verify", out, "16", "32", "W")
+    code, _, err = run("--verify", out, "16", "32", "W=W.flyx")
     check(code != 0 and "usage" in err, "--verify: --words required", err)
     os.remove(os.path.join(out, "cards.json"))
-    code, _, err = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W")
+    code, _, err = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx")
     check(code != 0 and "cards.json: none" in err, "--verify: no card table refused", err)
 
     # --cards: several models' picks in one table, the first model's where it offers one

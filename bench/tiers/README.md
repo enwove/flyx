@@ -218,20 +218,21 @@ file_drafters`, by the `--drafter` word, an MTP GGUF of its own not one; flyx ta
 each tier the one the fastest card that picks it drafts with (where no card picks one, the timing GPU's fastest),
 records it in `cards.json` (`"files"`), and picks every card's drafter among what the tier's file holds; `--order` keeps
 that one, whatever its speed and VRAM on the timing GPU, and refuses where it cannot (a `cards.json` it cannot read, a
-drafter not timed there); `--manifest` refuses a pick its tier's packed file does not hold (`pack/<tier>.json`).
-Qwen3.8-27B UD-IQ4_XS: DSpine, the 32 GB card's, and MTP; the 24 GB card then takes DSpine, 230 tok/s, not DFlash2's
-235.
+drafter not timed there); `--manifest` refuses a pick whose tier has no packed file in `$OUT/pack/`, or one drafted with
+a configuration the file does not hold (its own header's). Qwen3.8-27B UD-IQ4_XS: DSpine, the 32 GB card's, and MTP; the
+24 GB card then takes DSpine, 230 tok/s, not DFlash2's 235.
 
-It writes `$OUT/pack/<tier>.json` (the drafters and the measurements behind them, from `tiers_table.py --recommended`)
-and `$OUT/pack/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, every drafter of the list
-and that JSON). Then it runs the four workloads three ways: the packed file with no flag, the GGUF with the first
-drafter named, and the packed file with `--no-spec`. **All three texts must be equal** (the packed file decodes what
-the GGUF does), and the packed file's run with no flag must log `the model file's recommended settings: drafter
-<first word>`, keep it (the timing GPU gives every drafter the context asked), and draft (drafts/round above 0): equal
-greedy texts alone do not show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose
-the drafter instead. A failure goes to `$OUT/pack/mismatches.txt` and the phase exits non-zero. Its speeds are a check
-that the packed file drafts about as fast as the GGUF with the drafter named, not a measurement: the table's numbers
-are.
+It packs `$OUT/pack/unverified/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, every drafter
+of the list, and in its header the drafters with the measurements behind them, from `tiers_table.py --recommended`, each
+drafter's configuration among them). Then it runs the four workloads three ways: the packed file with no flag, the GGUF
+with the first drafter named, and the packed file with `--no-spec`. **All three texts must be equal** (the packed file
+decodes what the GGUF does), and the packed file's run with no flag must log `the model file's recommended settings:
+drafter <first word>`, keep it (the timing GPU gives every drafter the context asked), and draft (drafts/round above 0):
+equal greedy texts alone do not show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose the
+drafter instead. A failure goes to `$OUT/pack/mismatches.txt`, the phase exits non-zero, and the file stays in
+`unverified/`; once all match it moves to `$OUT/pack/`, where `manifest` and `verify` read it (a file packed with no
+drafter moves there at once), and a pack of the tier starts by removing the one there. Its speeds are a check that the
+packed file drafts about as fast as the GGUF with the drafter named, not a measurement: the table's numbers are.
 
 A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser
 such as `auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine. Uploading the files to the
@@ -275,7 +276,7 @@ It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` 
 `RANK_RAM` for flyx, no drafter named; a pick of plain decoding with `--no-spec`, as flyx loads a manifest's `none`, a
 drafted one with `--no-lookup`, so that its drafts are the drafter's), on the card of `VRAM_SIZES` within 1 GiB of this
 GPU's memory (none: it stops), and prints `$OUT/verify/verify.md`: per tier the card table offers on that card, the
-drafter and context it offers it with (`cards.json`: its configuration, as `pack/<tier>.json` records the file's), and
+drafter and context it offers it with (`cards.json`: its configuration, as the file's header records its own), and
 the ones the file got here, where the load must end with its decode report and also log that it took the file's
 drafters and draft (as `pack` checks), or, for a pick of plain decoding, draft nothing. A `cards.json` ranked under
 another `RANK_RAM`, `MIN_CTX`, `MIN_TOK_S` or `MAX_KL` than the config's, or one in which `fit` measured nothing of
