@@ -3499,7 +3499,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
     char head[512];
     std::snprintf(head, sizeof(head),
-                  "flyx cost fit 1|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|vram %lld ram %lld|"
+                  "flyx cost fit 2|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|vram %lld ram %lld|"
                   "auto_from %d|", path.c_str(), static_cast<unsigned long long>(ec ? 0 : size),
                   static_cast<long long>(time), device_.name, static_cast<unsigned long long>(device_.mem_total),
                   initial_max_ctx, opt_.ctx_max ? " max" : "", tiers.method, tiers.method_arg, opt_.kv_gpu,
@@ -3510,7 +3510,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool plain_only = model_->drafters() == 0 && !(opt_.lookup && opt_.speculative);
   if (!cost_key.empty() && !plain_only)
     cost_key_own = cost_key + "|drafter " + opt_.drafter + " " + std::to_string(model_->drafters()) + "|lookup " +
-                   std::to_string(int(opt_.lookup && opt_.speculative));
+                   std::to_string(int(opt_.lookup && opt_.speculative)) + "|rows " +
+                   std::to_string(plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive)) +
+                   "|width " + std::to_string(opt_.width) + "|adapt " + std::to_string(int(opt_.adaptive));
   if (CostRecord own; !cost_key_own.empty() && load_cost_record(cost_key_own, &own)) {
     // A drafter's or prompt lookup's load as recorded: plain decoding's switch, its own split and passes.
     const auto recorded = std::to_string(own.strata_from);

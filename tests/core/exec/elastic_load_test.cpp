@@ -8692,6 +8692,145 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                     ", capped=" + std::to_string(draft_capped) + ", open=" + std::to_string(g_open_round_rows) + ")");
         }
       }
+      // M8: cost_fit warm-record cache key is versioned (v2) and separates drafter loads by round_rows/width/adaptive
+      // while preserving plain decoding's shared switch key.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-m8-costfit-width-test").string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreM8 {
+          std::string saved;
+          std::string dir;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreM8() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            set_profile_dir(saved);
+          }
+        } restore_m8{saved_dir, dir, &delegated, facts_before};
+        set_profile_dir(dir);
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_costfit = [&](int width, bool adaptive) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 8ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dspark_bytes = 128ull << 20;
+          g_dflash_bytes = 128ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = width;
+          eo.adaptive = adaptive;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(qwen3, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          return std::tuple{ok, g_open_round_rows, exp, pf, rec_own, cerr};
+        };
+        const auto w1_cold = run_costfit(1, false);
+        const auto files_w1 = read_costfit_files();
+        check(std::get<0>(w1_cold) && std::get<1>(w1_cold) == 2 && files_w1.size() == 2,
+              "M8 cold width=1 writes plain + width=1 v2 costfit records (files=" + std::to_string(files_w1.size()) +
+                  ", rows=" + std::to_string(std::get<1>(w1_cold)) + "): " + std::get<5>(w1_cold));
+        std::filesystem::path w1_file;
+        bool saw_plain_v2 = false, saw_w1_key = false;
+        for (const auto& [p, k] : files_w1) {
+          if (k.rfind("flyx cost fit 2|", 0) != 0) continue;
+          if (k.find("|drafter ") == std::string::npos) saw_plain_v2 = true;
+          if (k.find("|rows 2|width 1|adapt 0") != std::string::npos) {
+            saw_w1_key = true;
+            w1_file = p;
+          }
+        }
+        check(saw_plain_v2 && saw_w1_key && !w1_file.empty(),
+              "M8 costfit keys use v2 header and encode rows/width/adapt only on drafter key");
+        // Mutate width=1's own record to a picked split (2 experts, 512 rows) so a cross-width replay is unmistakable.
+        if (!w1_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(w1_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(w1_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto w1_warm = run_costfit(1, false);
+        check(std::get<0>(w1_warm) && std::get<1>(w1_warm) == 2 && std::get<2>(w1_warm) == 2 &&
+                  std::get<3>(w1_warm) == 512 && std::get<4>(w1_warm),
+              "M8 warm width=1 replays its own recorded split (exp=" + std::to_string(std::get<2>(w1_warm)) +
+                  ", pf=" + std::to_string(std::get<3>(w1_warm)) + ", rec=" + std::to_string(std::get<4>(w1_warm)) +
+                  "): " + std::get<5>(w1_warm));
+        const auto w3_load = run_costfit(3, false);
+        const auto files_w3 = read_costfit_files();
+        bool saw_w3_key = false;
+        for (const auto& [p, k] : files_w3) {
+          if (k.find("|rows 4|width 3|adapt 0") != std::string::npos) saw_w3_key = true;
+        }
+        check(std::get<0>(w3_load) && std::get<1>(w3_load) == 4 && !std::get<4>(w3_load) &&
+                  std::get<2>(w3_load) != 2 && std::get<3>(w3_load) != 512 && files_w3.size() == 3 && saw_w3_key,
+              "M8 width=3 ignores width=1's recorded split and stores its own key (exp=" +
+                  std::to_string(std::get<2>(w3_load)) + ", pf=" + std::to_string(std::get<3>(w3_load)) +
+                  ", rec=" + std::to_string(std::get<4>(w3_load)) + ", files=" + std::to_string(files_w3.size()) +
+                  "): " + std::get<5>(w3_load));
+        const auto adapt_load = run_costfit(-1, true);
+        const auto files_ad = read_costfit_files();
+        bool saw_adapt_key = false;
+        for (const auto& [p, k] : files_ad) {
+          if (k.find("|width -1|adapt 1") != std::string::npos) saw_adapt_key = true;
+        }
+        check(std::get<0>(adapt_load) && !std::get<4>(adapt_load) && files_ad.size() == 4 && saw_adapt_key,
+              "M8 adaptive drafter gets its own key while still sharing plain switch record (files=" +
+                  std::to_string(files_ad.size()) + "): " + std::get<5>(adapt_load));
+      }
     }
   }
 
