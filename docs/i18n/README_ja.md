@@ -101,7 +101,7 @@
 
 [GitHub Releases](https://github.com/enwove/flyx/releases) から最新版をダウンロードしてください。必要なのは NVIDIA ドライバ（≥ 580）のみです：
 
-- **Windows：** `flyx-0.2.3-windows-x86_64-cuda13.exe` をダブルクリック（または PowerShell で `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve` を実行）。サーバーが起動し、自動でダッシュボードが開きます（`8080` が使用中の場合は別の空きポートを自動選択）。
+- **Windows：** `flyx-0.3.0-windows-x86_64-cuda13.exe` をダブルクリック（または PowerShell で `.\flyx-0.3.0-windows-x86_64-cuda13.exe serve` を実行）。サーバーが起動し、自動でダッシュボードが開きます（`8080` が使用中の場合は別の空きポートを自動選択）。
 - **Linux / WSL2：** アーカイブを展開して実行：
 
 ```sh

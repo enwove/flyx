@@ -679,7 +679,7 @@ Concurrency & lifecycle:
 
 ### C API (`include/flyx/flyx.h`)
 
-Check `flyx_api_version() == FLYX_API_VERSION` (`3u`) before using struct layouts. Core entrypoints:
+Check `flyx_api_version() == FLYX_API_VERSION` (`4u`) before using struct layouts. Core entrypoints:
 - Engine lifecycle: `flyx_load(path, &opts, &err)`, `flyx_unload(engine)`, `flyx_backend_name(engine)`, `flyx_tokenize(engine, text, out, cap)`.
 - Session lifecycle: `flyx_session_new(engine)`, `flyx_generate(session, &req, on_event, user, &usage, &err)`, `flyx_cancel(session)` (thread-safe), `flyx_session_free(session)`.
 - Events (`flyx_event_kind`): `FLYX_EVENT_TEXT` (1), `FLYX_EVENT_DONE` (2), `FLYX_EVENT_REASONING` (3), `FLYX_EVENT_TOOL_CALL` (4). Return non-zero from `on_event` to cancel.
