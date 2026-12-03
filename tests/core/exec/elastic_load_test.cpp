@@ -6767,7 +6767,7 @@ void test_graph_room_and_open_options(const std::string& model) {
     g_free_vram = (2ull << 30) + 5 * (128ull << 20) + (900ull << 20);
     g_round_delay_us_fn = [](int drafter_kind, int width, bool /*is_adaptive*/) -> int {
       if (drafter_kind == FLYX_BLOCK_MTP) return 100;
-      if (width > 0) return 5000;
+      if (width > 0) return 50000;
       return 300;
     };
     EngineOptions eo_sm = opts();
