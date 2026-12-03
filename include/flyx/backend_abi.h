@@ -1689,9 +1689,10 @@ typedef struct flyx_backend_api {
    * out (refused, or its submission failed before its work was queued) keeps
    * its sequence's state as it was: that sequence's read() reports the
    * failure once, after the rounds it launched before.  A round that went out
-   * and failed leaves the state past its sequence's position unknown: that
-   * sequence's read() and launches report the failure until a rewind, a
-   * restore or a snapshot load recovers it. */
+   * and failed is its sequence's failure (every member's where the backend has
+   * queued the batch's rounds as one), the state past the sequence's position
+   * unknown: that sequence's read() and launches report it until a rewind, or
+   * a restore or snapshot load that succeeds, recovers it. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):

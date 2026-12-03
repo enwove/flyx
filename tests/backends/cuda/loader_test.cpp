@@ -253,10 +253,12 @@ void trimmable_and_granularity() {
           "after full trim, mi.speed == 0, mi.trimmable == 0, and weights return to base");
 }
 
-// A wide batch's head_certify scratch (alloc_batch's, made where the options ask for a certified head, before
-// make_head_fp8 says whether one is): given back where no head is certified, at open (make_head_fp8, a softcapped
-// head) and at trim (the step that gives back the certified head), and counted with the certified head's copies while
-// both are held (head_speed_bytes, flyx_memory_info::speed).
+// A wide batch's head_certify scratch is made with the certified head's copies (make_head_fp8: alloc_batch_cert), none
+// before a head is certified (alloc_batch makes the batch's logits alone) and none for a head that is not (a softcapped
+// one); a refusal of any of their allocations, or of every allocation past the batch's logits, leaves the head
+// uncertified and nothing made for it held, the open going on; trim's step that gives back the certified head gives the
+// scratch back with it, and while both are held they count as copies kept for speed (head_speed_bytes,
+// flyx_memory_info::speed).
 void batch_cert_scratch() {
   auto model = [](flyx_bmodel& m, float softcap) {
     HeadBlock h{};
