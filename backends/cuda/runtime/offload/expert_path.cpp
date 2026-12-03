@@ -176,7 +176,7 @@ std::string expert_choice_caveat(const ExpertChoice& c) {
   return s;
 }
 
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows, double gu_share) {
+double expert_choice_seconds_per_gb(const PathRates& r, const ExpertChoice& c, int round_rows, double gu_share) {
   PathRates v = r;
   v.cpu = c.cpu_gpu_order ? r.cpu_gpu : r.cpu_ggml;
   v.cpu_r1 = c.cpu_gpu_order ? r.cpu_gpu_r1 : r.cpu_ggml_r1;

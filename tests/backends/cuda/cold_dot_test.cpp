@@ -494,13 +494,14 @@ int main() {
                 "expert choice: what a choice leaves out");
     // Independent analytical hybrid formula: (2/3)/(hybrid_link_q8 + hybrid_exact_q8) + (1/3)/link_mapped.
     const double want_hyb_q8 = (2.0 / 3.0) / (r.hybrid_link_q8 + r.hybrid_exact_q8) + (1.0 / 3.0) / r.link_mapped;
-    test::check(std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_byte(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
-                "expert choice: predicted cold time matches independent analytical formulas per choice and row count");
+    test::check(std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
+                "expert choice: predicted cold time (s/GB) matches independent analytical formulas per choice and row "
+                "count");
 
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
     // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the

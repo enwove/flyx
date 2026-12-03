@@ -5,10 +5,10 @@
 // them: its own arithmetic, so the output depends on the placement and on the machine).  auto, the default, chooses
 // for a model whose offloaded experts are mostly NVFP4 from this machine's measured rates: the link's (pinned host
 // to device copies), the CPU path's NVFP4 dots on its threads over host memory, and the hybrid's exact NVFP4 gate|up
-// on its workers.  They are measured once per machine configuration, kept in process memory and persisted in a
-// versioned, checksummed disk file keyed by the GPU, its PCI slot and driver, the CPU, thread counts, and runtime mode
-// flags (option expert_path_cache), so every estimate and load for the same round shape takes the same choice for the
-// model's lifetime.
+// on its workers.  Once a complete probe succeeds for a machine configuration, its rates are kept in process memory
+// and persisted in a versioned, checksummed disk file keyed by the GPU, its PCI slot and driver, the CPU, thread
+// counts, and runtime mode flags (option expert_path_cache); incomplete probes may be retried on a later load, and
+// live host-memory or Windows commit headroom can still steer auto away from the CPU path for the same round shape.
 #pragma once
 
 #include <cstdint>
@@ -71,8 +71,8 @@ bool expert_choice_placement_invariant(const ExpertChoice& c);
 std::string expert_choice_caveat(const ExpertChoice& c);
 // The predicted seconds per GB of a round's cold experts under c, from the rates (expert_path_times with c's own
 // CPU-side rates); infinity where a rate it needs is not measured.
-double expert_choice_seconds_per_byte(const PathRates& r, const ExpertChoice& c, int round_rows = 1,
-                                      double gu_share = 2.0 / 3.0);
+double expert_choice_seconds_per_gb(const PathRates& r, const ExpertChoice& c, int round_rows = 1,
+                                    double gu_share = 2.0 / 3.0);
 
 // The CPU path where its effective visit-level rate at the load's round row count clears its threshold against the
 // fastest non-CPU path (mapped or hybrid).  Against mapped it needs kCpuPathRatio of the mapped read rate: its cold
