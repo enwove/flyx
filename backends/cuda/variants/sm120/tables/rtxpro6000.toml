@@ -20,14 +20,20 @@ inherit = "rtx5090"
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
 # The experts a round asks L2 for ahead of a sparse MoE (regions/layers.cpp: rel_attn_layer), measured on
-# Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter, 2026-12-03, driver 620.70.06: `FLYX_ADAPTIVE=0 flyx
-# bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K` (12 prompts with thinking on), ms a round.
-# One-row rounds, guess_k 4 / 5 / 6 / 8: 5.017 / 4.984 / 5.003 / 5.061 (5.372 with guess=0).
-# Rounds of 2 / 3 / 4 / 8 rows, prefetch_k 4: 6.659 / 7.726 / 8.562 / 11.261; 6: 6.575 / 7.644 / 8.464 / 11.175;
-# 8: 6.565 / 7.630 / 8.455 / 11.167 (6.957 / 8.000 / 8.817 / 11.485 with expert_prefetch=0; with 8, the codes alone
-# 6.598 / 7.661 / 8.491 / 11.187, all four planes 6.638 / 7.708 / 8.556 / 11.318).
+# Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter, 2026-12-04, driver 620.70.06: `FLYX_ADAPTIVE=0 flyx
+# bench MODEL --backend cuda --no-vision --ctx max --prompts bench/prompts/inkling2_think8.jsonl -n 256 --temperature
+# 0 --cycle K --backend-opt OPTION=N`, the settings taking turns in every repetition, in reverse order in every other
+# one; ms a round, the median, and a setting against another run by run; the same answers in every run.
+# One-row rounds (--cycle 0), six repetitions, guess_k 3 / 4 / 5 / 6: 4.739 / 4.689 / 4.664 / 4.693 (5.005 with
+# guess=0): 5 is 0.22 to 0.97% under 4 and 0.23 to 1.16% under 6 in every repetition.  The same requests held until
+# the output projection is done (expert_prefetch=1 with prefetch=5 and prefetch_k=4 or 5): 4.708 with 4 experts (0.06
+# to 0.78% over 4 as the attention ends), 4.675 with 5 (-0.17 to +0.73% of 5).
+# Rounds of 2 / 4 / 8 rows (--cycle 1 / 3 / 5), four repetitions, keep the options' own, every top_k expert's gate|up
+# planes (prefetch_k 8, prefetch=3): 6.084 / 7.734 / 10.202, against 6.065 / 7.750 / 10.197 with 6 experts (0 to 0.41%
+# under at 2 rows, 0 to 0.24% over at 4, within 0.11% at 8: no count for them here), 6.094 / 7.771 / 10.211 with the
+# codes alone (prefetch=1: -0.13 to +0.95%), 6.163 / 7.855 / 10.349 with all four planes (prefetch=15: 1.0 to 1.8%
+# over) and 6.437 / 8.108 / 10.472 with expert_prefetch=0 (2.6 to 6.5% over).
 guess_experts = 5
-prefetch_experts = 8
 # The blocks a launch's weights are asked of L2 from ahead of it (blocks_ahead; regions/layers.cpp: rel_attn_layer asks
 # for a relative attention block's input projections as the block starts, while the sublayer boundary's kernel, the
 # loop controllers and the norms leave the bus idle).  A block's requests reach L2 one after another, about 0.13 TB/s
