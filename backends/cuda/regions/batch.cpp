@@ -12,17 +12,15 @@
 namespace flyx::cuda {
 namespace {
 
-// Each sequence's rows' tokens: its anchor and its drafts.
-void token_rows(const BatchPass& bp) {
+// Each sequence's rows' tokens (its anchor and its drafts: tokens), which each sequence launches itself, and the
+// embedding of every row (embed).
+void embed_rows(const BatchPass& bp, const EmbedBlock& e, bool tokens, bool embed) {
   const RowView& v = bp.v;
-  for (size_t i = 0; i < bp.seq.size(); ++i) {
+  for (size_t i = 0; tokens && i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
   }
-}
-
-void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
-  const RowView& v = bp.v;
+  if (!embed) return;
   if (e.has_norm) {  // the table's rows through the embedding's own norm
     embed_tokens(e, v.b.tokens, v.b.h, bp.rows, v.L.st);
     rmsnorm(v.b.h, e.hidden, e.norm.w, e.norm.offset, e.norm.eps, v.b.x, e.hidden, bp.rows, e.hidden, v.L.st);
@@ -140,23 +138,20 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   if (a.lora) lora_out_end(v, a.lora, FLYX_LIN_O, v.b.act, w, w, H, R, ldu, v.L);
 }
 
-// The head over all the rows (logit_rows), then each sequence's penalties and choice on its rows (choice_rows).  The
-// certified head when every sequence chooses with it (it gives the token the full head gives), else the full head
-// for all.
-void logit_rows(const BatchPass& bp, const HeadBlock& h) {
+// The head over all the rows (logits); each sequence's penalties and choice on its rows (choice), which each
+// sequence launches itself.  The certified head when every sequence chooses with it (it gives the token the full
+// head gives), else the full head for all.
+void head_rows(const BatchPass& bp, const HeadBlock& h, bool logits, bool choice) {
   const RowView& v = bp.v;
   flyx_seq* lead = bp.seq[0].s;
   flyx_bmodel* m = lead->m;
   const int V = h.vocab;
-  head_logits(h, v, 0, bp.rows, bp.cert, lead->cert, m->opt.kernels);
-  if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, v.L.st);
-}
-
-void choice_rows(const BatchPass& bp, const HeadBlock& h) {
-  const RowView& v = bp.v;
-  const int V = h.vocab;
   cudaStream_t st = v.L.st;
-  for (size_t i = 0; i < bp.seq.size(); ++i) {
+  if (logits) {
+    head_logits(h, v, 0, bp.rows, bp.cert, lead->cert, m->opt.kernels);
+    if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st);
+  }
+  for (size_t i = 0; choice && i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     float* lg = v.logits + size_t(bp.first[i]) * V;
@@ -526,8 +521,9 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     // choice after the head's logits, which are each sequence's own launches; the other nodes come after it.
     if (rows_node(n) ? !rows : !after) {
       if (n.kind == FLYX_NODE_RUN && b) {
-        if (before && std::holds_alternative<EmbedBlock>(*b)) token_rows(bp);
-        if (after && !n.arg0 && std::holds_alternative<HeadBlock>(*b)) choice_rows(bp, std::get<HeadBlock>(*b));
+        if (before && std::holds_alternative<EmbedBlock>(*b)) embed_rows(bp, std::get<EmbedBlock>(*b), true, false);
+        if (after && !n.arg0 && std::holds_alternative<HeadBlock>(*b))
+          head_rows(bp, std::get<HeadBlock>(*b), false, true);
       }
       continue;
     }
@@ -535,8 +531,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     if (shared.bank_node(n, b)) continue;
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
-        if (before) token_rows(bp);
-        embed_rows(bp, *e);
+        embed_rows(bp, *e, before, true);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_rows(bp, *g, fused);
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
@@ -551,9 +546,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       } else if (const auto* me = std::get_if<MoeBlock>(b)) {
         moe_layer(shared.all, *me, fused);
       } else if (!n.arg0) {
-        const auto& h = std::get<HeadBlock>(*b);
-        logit_rows(bp, h);
-        if (after) choice_rows(bp, h);
+        head_rows(bp, std::get<HeadBlock>(*b), true, after);
       }
       continue;
     }
