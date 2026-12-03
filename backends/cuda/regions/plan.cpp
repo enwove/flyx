@@ -985,8 +985,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
   // A temporary plan (a prefill loan's) runs its passes as one: its row buffers hold none of the layer-major banks.
-  const bool layered = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && m->opt.prefill_layer_major != 0 &&
-                       layer_major_takes(m, nullptr);
+  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
+  const bool layered = layer_major && layer_major_sub_rows(m) > 0;
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
@@ -1117,7 +1117,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     if (prog->temporary) {
       if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
     } else {
-      if (layered) {
+      if (layer_major) {
         LayerMajor depths = m->layer_major;
         layer_major_depths(*p, &depths);
         if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||

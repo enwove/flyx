@@ -110,7 +110,7 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   return cold && all && 2 * nvfp4 >= all;
 }
 
-bool nvfp4_expert_file(const flyx_model_desc& d) {
+bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
   bool nvfp4 = false;
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -121,6 +121,9 @@ bool nvfp4_expert_file(const flyx_model_desc& d) {
       if (w >= d.n_weights || !d.weights[w].t) return false;
       const auto& t = *d.weights[w].t;
       if (t.dtype != FLYX_DT_GGML_NVFP4 && t.dtype != FLYX_DT_GGML_Q8_0) return false;
+      if (packed_blocks && t.dtype == FLYX_DT_GGML_Q8_0 &&
+          (!*packed_blocks || d.weights[w].activations != FLYX_ACT_Q8))
+        return false;
       nvfp4 |= t.dtype == FLYX_DT_GGML_NVFP4;
     }
   }

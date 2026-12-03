@@ -1705,6 +1705,27 @@ void test_cpu_experts_prompt_split(const std::filesystem::path& path, const std:
         model + ": experts on the CPU, a prompt in passes of 32 and 24 rows == in one pass of 56 (class K)");
 }
 
+void test_unresolved_layer_major_limit(const std::filesystem::path& dir) {
+  TinySpec spec;
+  spec.H = 256;
+  spec.inter = 512;
+  spec.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_layer_major_limit.gguf";
+  write_tiny_inkling2(path, spec, false, 2104);
+  // 32 rows is below the minimum automatic sub-pass. The model can stage experts, but auto has no chosen sub-pass.
+  auto e = load_engine(path.string(), "cuda",
+                       {.prefill_chunk = 32, .backend_opts = "head_cert=0,expert_profile=0,expert_path=mapped,"
+                                                           "gpu_experts=4,prefill_layer_major=auto"});
+  flyx_plan* pass = nullptr;
+  const auto* api = e->api();
+  const int rc = plan::lower_prefill(api, e->bmodel(), e->model(), 65536, &pass);
+  check(rc != 0 && std::string(api->last_error()).find("prefill passes of 65536 rows") != std::string::npos,
+        "unresolved auto layer-major refuses an oversized pass before allocating its buffers");
+  if (pass) api->plan_free(pass);
+  check(api->prefill_rows_like(e->bmodel(), 4096, 1) > 4096,
+        "lowering a legal plain pass still prepares the automatic layer-major width probe");
+}
+
 // Layer-major prompt passes (option prefill_layer_major; numerics class K): a pass of more rows than a sub-pass runs
 // each node of the plan over its sub-passes in turn, an offloaded MoE's cold experts staged once for all of them, the
 // buffers a node leaves to the next in a slot a sub-pass (on the CPU path a projection's cold experts staged as one bank
@@ -3992,6 +4013,10 @@ int main(int argc, char** argv) {
   const std::filesystem::path dir(argv[1]);
   const std::string backend = argv[2];
   try {
+    if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
+      test_unresolved_layer_major_limit(dir);
+      return flyx::test::finish("inkling2_layer_major_limit");
+    }
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
     const auto mixed_gguf = dir / "tiny_inkling2_mixed.gguf";
@@ -4369,6 +4394,7 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, spec, prompt);
       test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
+      test_unresolved_layer_major_limit(dir);
       test_layer_major_prefill(dir, spec);
       test_sole_request_placement(dir, spec, prompt);
       test_prompt_end_swaps(dir, spec, prompt);

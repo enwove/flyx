@@ -30,6 +30,15 @@ int main() {
   const std::string machine = "RTX 5070 Ti|ab12|0000:01:00|13000|AMD Ryzen 9 5950X|15|1|2000";
   const HybridCacheKernel kernel{true, -1, "rtx5070ti"};
   const uint64_t key = hybrid_cache_key(machine, kernel, entries);
+  auto separate = entries;
+  separate[0].separate = true;
+  const uint64_t separate_key = hybrid_cache_key(machine, kernel, separate);
+  std::vector<HybridTakeEntry> separate_back;
+  check(separate_key != key && decode_hybrid_takes(encode_hybrid_takes(separate_key, separate), separate_key,
+                                                &separate_back) && separate_back.size() == entries.size() &&
+            separate_back[0].matches(entries[0].dtype, entries[0].N, entries[0].K, true) &&
+            !separate_back[0].matches(entries[0].dtype, entries[0].N, entries[0].K, false) && !separate_back[1].separate,
+        "hybrid take cache: separate gate/up must have a distinct key and round-trip its layout");
   const std::string text = encode_hybrid_takes(key, entries);
   std::vector<HybridTakeEntry> back;
   const bool round = decode_hybrid_takes(text, key, &back) && back.size() == 2 && back[0].host == 59 &&

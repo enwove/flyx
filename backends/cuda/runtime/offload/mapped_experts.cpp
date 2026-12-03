@@ -1884,7 +1884,7 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     const ExpertMat& g = layer.gate.mat;
     const int N = layer.separate ? 2 * g.N : g.N;
     for (size_t i = 0; i < shapes.size(); ++i)
-      if (shapes[i].dtype == g.blk.dtype && shapes[i].N == N && shapes[i].K == layer.hidden) return int(i);
+      if (shapes[i].matches(g.blk.dtype, N, layer.hidden, layer.separate)) return int(i);
     return -1;
   };
   for (auto& layer : pairs_) {
@@ -1894,6 +1894,7 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
     e.dtype = layer.gate.mat.blk.dtype;
     e.N = layer.separate ? 2 * layer.gate.mat.N : layer.gate.mat.N;
     e.K = layer.hidden;
+    e.separate = layer.separate;
     for (int slot = 0; slot < layer.gate.mat.n_experts; ++slot) e.host += !device_resident(layer, size_t(slot));
     shapes.push_back(e);
     first_layer.push_back(&layer);
@@ -1908,7 +1909,7 @@ void ExpertAddressSpace::measured_takes(flyx_bmodel* model, CpuIsa isa) {
   std::vector<HybridTakeEntry> cached;
   bool hit = !folder.empty() && load_hybrid_takes(file, key, &cached) && cached.size() == shapes.size();
   for (size_t i = 0; hit && i < shapes.size(); ++i)
-    hit = cached[i].dtype == shapes[i].dtype && cached[i].N == shapes[i].N && cached[i].K == shapes[i].K &&
+    hit = cached[i].matches(shapes[i].dtype, shapes[i].N, shapes[i].K, shapes[i].separate) &&
           cached[i].host == shapes[i].host;
   if (hit) {
     shapes = cached;
