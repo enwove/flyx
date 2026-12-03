@@ -856,25 +856,44 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
     f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
     f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && hot < b.n_experts)
+    if (plan.direct && hot < b.n_experts) {
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate), L.t(b.down)},
                                                   b.up, L.t(b.up), b.expert_prior, is_draft);
-    else if (plan.direct && !is_draft)
-      L.model()->offload->mapped_experts().note_resident_layer(f);
+    } else if (plan.direct && !is_draft) {
+      ExpertAddressSpace::ResidentBankSpec spec{};
+      spec.gate = b.gate;
+      spec.up = b.up;
+      spec.down = b.down;
+      spec.experts = size_t(b.n_experts);
+      spec.layer_max_stride = plan.layer_max_stride[size_t(b.gate)];
+      spec.expert_prior = b.expert_prior;
+      for (int w : {b.gate, b.up, b.down})
+        for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
+      L.model()->offload->mapped_experts().note_resident_layer(f, &spec);
+    }
   } else {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
+    if (plan.direct && plan.hot[b.gate_up] < b.n_experts) {
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate_up), L.t(b.down)},
                                                   -1, nullptr, b.expert_prior, is_draft);
-    else if (plan.direct && !is_draft)
-      L.model()->offload->mapped_experts().note_resident_layer(f);
+    } else if (plan.direct && !is_draft) {
+      ExpertAddressSpace::ResidentBankSpec spec{};
+      spec.gate = b.gate_up;
+      spec.down = b.down;
+      spec.experts = size_t(b.n_experts);
+      spec.layer_max_stride = plan.layer_max_stride[size_t(b.gate_up)];
+      spec.expert_prior = b.expert_prior;
+      for (int w : {b.gate_up, b.down})
+        for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
+      L.model()->offload->mapped_experts().note_resident_layer(f, &spec);
+    }
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;

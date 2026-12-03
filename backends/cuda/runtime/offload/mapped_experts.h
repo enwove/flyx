@@ -95,9 +95,19 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr,
               bool is_draft = false);
-  // Record an unattached fully resident MoE layer in a mapped-expert model so cold_host_share() includes its
-  // zero-cold routed slots and resident_ms_per_token() counts matching-shape resident visits.
-  void note_resident_layer(const MoeBlock& block);
+  struct ResidentBankSpec {
+    int gate = -1;
+    int up = -1;
+    int down = -1;
+    size_t experts = 0;
+    size_t layer_max_stride = 0;
+    const uint16_t* expert_prior = nullptr;
+    std::vector<std::pair<int, size_t>> planes;  // {weight, bytes} for every plane a direct open would map
+  };
+  // Record an unattached fully resident target MoE layer in a mapped-expert model so cold_host_share() includes its
+  // zero-cold routed slots, resident_ms_per_token() counts matching-shape resident visits, and target_only=1
+  // cold_bytes() can price it if removing a draft MoE bank makes it cold on a plain reopen.
+  void note_resident_layer(const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
   // where it is not set (another request open, or no residency changes: set_resident refuses either way).
@@ -391,6 +401,17 @@ private:
   };
   static MoeShapeKey shape_of(const MoeBlock& b);
   static MoeShapeKey shape_of(const MappedExpertPair& p);
+  struct ResidentBank {
+    int gate = -1;
+    int up = -1;
+    int down = -1;
+    size_t experts = 0;
+    uint64_t target_top_k_sum = 0;
+    size_t layer_max_stride = 0;
+    std::vector<uint16_t> prior;
+    std::vector<std::pair<int, size_t>> planes;
+  };
+  std::map<std::pair<int, int>, ResidentBank> resident_banks_;
   uint64_t resident_routed_slots_ = 0;
   std::vector<MoeShapeKey> resident_shapes_;
   bool has_measured_shape_ = false;

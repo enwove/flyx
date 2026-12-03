@@ -1230,10 +1230,12 @@ static std::vector<std::pair<size_t, bool>> order_plane_pages(const std::vector<
 int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
-  if (histograms_.empty() || !out || n_out <= 0 || granule_ == 0) return 0;
+  const size_t gran = granule_ ? granule_ : vmm_granularity();
+  if ((histograms_.empty() && resident_banks_.empty()) || !out || n_out <= 0 || gran == 0) return 0;
   int most = 0;
   for (const auto& g : split_) most = std::max(most, g.experts);
   for (const auto& [pair, h] : histograms_) most = std::max(most, int(h.order.id.size()));
+  for (const auto& [pair, rb] : resident_banks_) most = std::max(most, int(rb.experts));
   for (const auto& plane : planes_) most = std::max(most, int(plane.experts));
   if (most <= 0) return 0;
   const int n = std::min(n_out, most + 1);
@@ -1258,6 +1260,33 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   }
   if (!any_target_bank && resident_routed_slots_ == 0) return 0;
 
+  // Formerly resident target banks that have no mapped planes on this open can turn cold on a fresh plain-target reopen
+  // (target_only=true) once a larger draft MoE bank is removed from split_.
+  struct SyntheticBank {
+    const ResidentBank* rb = nullptr;
+    std::vector<double> slot_share;
+  };
+  std::vector<SyntheticBank> synthetic_banks;
+  if (target_only) {
+    synthetic_banks.reserve(resident_banks_.size());
+    for (const auto& [pair, rb] : resident_banks_) {
+      if (histograms_.count(pair) != 0 || rb.experts == 0 || rb.target_top_k_sum == 0) continue;
+      SyntheticBank sb;
+      sb.rb = &rb;
+      sb.slot_share.assign(rb.experts, 1.0 / double(rb.experts));
+      if (profiles_enabled_ && !rb.prior.empty()) {
+        std::vector<uint64_t> sc(rb.prior.begin(), rb.prior.end());
+        std::sort(sc.begin(), sc.end(), std::greater<>());
+        double total = 0.0;
+        for (uint64_t v : sc) total += double(v);
+        if (total > 0.0) {
+          for (size_t s = 0; s < rb.experts; ++s) sb.slot_share[s] = double(sc[s]) / total;
+        }
+      }
+      synthetic_banks.push_back(std::move(sb));
+    }
+  }
+
   const int cur = count_ >= 0 ? count_ : (cur_cap >= 0 ? cur_cap : most);
   std::set<int> changed_weights;
   const auto was = split_at(cur, target_only, target_only ? &changed_weights : nullptr);
@@ -1267,8 +1296,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{cap, fallback_all};
     if (hot >= all) return plane.hot.size();
     const size_t slots =
-        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
-    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
+        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), gran);
+    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, gran);
   };
 
   // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return for in-place
@@ -1336,8 +1365,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
 
     std::vector<Buckets> page_bytes(plane.hot.size(), Buckets{});
     for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-      const size_t p_start = pg * granule_;
-      const size_t p_end_w = std::min(p_start + granule_, slot_w.size() * plane.stride);
+      const size_t p_start = pg * gran;
+      const size_t p_end_w = std::min(p_start + gran, slot_w.size() * plane.stride);
       Buckets b{};
       for (size_t off = p_start; off < p_end_w;) {
         const size_t s = off / plane.stride;
@@ -1355,9 +1384,9 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     }
     const auto& lent = pc.topology_changed ? no_lent : plane.lent_pages;
     const auto grow_order =
-        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/false);
+        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/false);
     const auto shrink_order =
-        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/true);
+        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/true);
     pc.grow_save.assign(grow_order.size() + 1, Buckets{});
     for (size_t k = 0; k < grow_order.size(); ++k)
       for (size_t b = 0; b < 4; ++b) pc.grow_save[k + 1][b] = pc.grow_save[k][b] + page_bytes[grow_order[k].first][b];
@@ -1386,6 +1415,40 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       } else {
         const size_t k = std::min(pc.had - target, pc.shrink_add.size() - 1);
         for (size_t b = 0; b < 4; ++b) sums[b] += pc.base_host[b] + pc.shrink_add[k][b];
+      }
+    }
+    for (const auto& sb : synthetic_banks) {
+      const ResidentBank& rb = *sb.rb;
+      const auto git = split.find(rb.gate);
+      if (git == split.end()) continue;
+      const auto [gate_hot, gate_all] = git->second;
+      if (gate_hot >= gate_all) continue;
+      // Under hybrid execution a newly cold formerly-resident bank has no calibrated hybrid metadata/eligibility;
+      // return 0 so core conservatively withholds hybrid credit rather than mispricing hybrid vs mapped.
+      if (hybrid_ != nullptr) return 0;
+      const double top_k = double(rb.target_top_k_sum);
+      for (const auto& [w, bytes] : rb.planes) {
+        if (bytes == 0) continue;
+        const auto wit = split.find(w);
+        const auto [hot, all] = wit != split.end() ? wit->second : std::pair<int, int>{gate_hot, gate_all};
+        if (hot >= all) continue;
+        if (bytes < gran && hot > 0) continue;  // permanently device-resident small plane (allocate() rule)
+        const size_t stride = bytes / rb.experts;
+        if (stride == 0) continue;
+        const size_t lms = rb.layer_max_stride ? rb.layer_max_stride : stride;
+        const size_t n_pages = (bytes + gran - 1) / gran;
+        const size_t slots = mapped_layer_resident_slots(lms, rb.experts, size_t(std::max(hot, 0)), gran);
+        const size_t dev_pages = (bytes < gran) ? 0 : mapped_plane_device_pages(n_pages, stride, rb.experts, slots, gran);
+        for (size_t pg = dev_pages; pg < n_pages; ++pg) {
+          const size_t p_start = pg * gran;
+          const size_t p_end = std::min(p_start + gran, rb.experts * stride);
+          for (size_t off = p_start; off < p_end;) {
+            const size_t s = off / stride;
+            const size_t next = std::min(p_end, (s + 1) * stride);
+            sums[0] += top_k * sb.slot_share[s] * double(next - off);
+            off = next;
+          }
+        }
       }
     }
     out[cap] = {sums[0] + sums[1] + sums[2] + sums[3], sums[0], sums[1], sums[2], sums[3]};
@@ -2678,10 +2741,28 @@ ExpertAddressSpace::MoeShapeKey ExpertAddressSpace::shape_of(const MappedExpertP
   return {p.hidden, inter, p.top_k, mat_kind(p.gate.mat), mat_kind(p.down.mat), p.separate};
 }
 
-void ExpertAddressSpace::note_resident_layer(const MoeBlock& block) {
+void ExpertAddressSpace::note_resident_layer(const MoeBlock& block, const ResidentBankSpec* spec) {
   std::lock_guard lock(mutex_);
-  resident_routed_slots_ += uint64_t(std::max(1, block.top_k));
+  const uint64_t top_k = uint64_t(std::max(1, block.top_k));
+  resident_routed_slots_ += top_k;
   resident_shapes_.push_back(shape_of(block));
+  if (spec && spec->gate >= 0 && spec->down >= 0 && spec->experts > 0) {
+    if (spec->up >= 0) ups_.emplace(spec->gate, spec->up);
+    auto [it, inserted] = resident_banks_.try_emplace({spec->gate, spec->down});
+    ResidentBank& rb = it->second;
+    if (inserted) {
+      rb.gate = spec->gate;
+      rb.up = spec->up;
+      rb.down = spec->down;
+      rb.experts = spec->experts;
+      rb.layer_max_stride = spec->layer_max_stride;
+      rb.planes = spec->planes;
+      if (spec->expert_prior &&
+          std::any_of(spec->expert_prior, spec->expert_prior + spec->experts, [](uint16_t v) { return v != 0; }))
+        rb.prior.assign(spec->expert_prior, spec->expert_prior + spec->experts);
+    }
+    rb.target_top_k_sum += top_k;
+  }
 }
 
 double ExpertAddressSpace::cold_host_share() const {

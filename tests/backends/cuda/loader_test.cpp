@@ -5973,6 +5973,65 @@ void mapped_cold_bytes_curve() {
               "M2 MTP split: target_only=0 concentrates 8 cold slots on target while target_only=1 de-concentrates to 4");
       require(std::abs(c_target[28].total - pmi.mapped_cold_bytes_per_token) <= 1.0,
               "M2 MTP split: target_only=1 curve[28] matches fresh plain-target reopen at cap=28");
+
+      // M2(b): Larger draft MoE bank (2*I) + same-shape target MoE bank (I) opened at cap=28:
+      // offload_plan sorts the larger draft bank first and puts all 8 cold slots on it, leaving the target bank
+      // 100% resident with no mapped planes. Removing the draft bank makes 4 target slots cold on a plain reopen, so
+      // target_only=1 must price the newly cold target bank across 0..E to match a fresh plain target open.
+      {
+        const int I_draft = 2 * I;
+        const std::vector<uint16_t> big_mgu(size_t(E) * 2 * I_draft * H, 0);
+        const std::vector<uint16_t> big_mdn(size_t(E) * H * I_draft, 0);
+        flyx_tensor_view tv_big_mgu{"big_mgu", FLYX_DT_BF16, 3, {E, 2 * I_draft, H}, big_mgu.data(),
+                                    big_mgu.size() * 2};
+        flyx_tensor_view tv_big_mdn{"big_mdn", FLYX_DT_BF16, 3, {E, H, I_draft}, big_mdn.data(), big_mdn.size() * 2};
+        flyx_weight big_weights[14];
+        std::copy(std::begin(weights), std::end(weights), big_weights);
+        big_weights[6] = {&tv_big_mgu};
+        big_weights[7] = {&tv_big_mdn};
+        flyx_block big_blocks[9];
+        std::copy(std::begin(blocks), std::end(blocks), big_blocks);
+        big_blocks[4].moe.inter = I_draft;
+
+        flyx_model_desc bmd = md;
+        bmd.weights = big_weights;
+        bmd.blocks = big_blocks;
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        opts.gpu_experts_plus_one = flyx_encode_cap(28);
+        flyx_bmodel* bmm = nullptr;
+        require(api->open(&bmd, &opts, &bmm) == 0 && bmm != nullptr,
+                "M2(b) resident target bank: open drafted model with larger draft bank at cap=28");
+        const auto& target_blk = std::get<MoeBlock>(bmm->blocks[1]);
+        const auto& draft_blk = std::get<MoeBlock>(bmm->blocks[4]);
+        require(target_blk.mapped == nullptr && draft_blk.mapped != nullptr,
+                "M2(b) resident target bank: larger draft bank takes all cold slots so target stays fully resident");
+        std::vector<flyx_cold_bytes_point> bc_draft(size_t(E) + 1), bc_target(size_t(E) + 1);
+        require(api->expert_cold_bytes(bmm, 0, bc_draft.data(), E + 1) == E + 1 &&
+                    api->expert_cold_bytes(bmm, 1, bc_target.data(), E + 1) == E + 1,
+                "M2(b) resident target bank: expert_cold_bytes returns E+1 for both endpoints");
+        api->close(bmm);
+
+        flyx_bmodel* pm2 = nullptr;
+        require(api->open(&pd, &opts, &pm2) == 0 && pm2 != nullptr,
+                "M2(b) resident target bank: open fresh plain target model at cap=28");
+        std::vector<flyx_cold_bytes_point> p_curve(size_t(E) + 1);
+        flyx_memory_info pmi2{};
+        require(api->expert_cold_bytes(pm2, 0, p_curve.data(), E + 1) == E + 1 && api->memory(pm2, &pmi2) == 0,
+                "M2(b) resident target bank: plain target curve and memory()");
+        api->close(pm2);
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        require(bc_draft[28].total == 0.0 && bc_target[28].total > 0.0,
+                "M2(b) resident target bank: drafted target_only=0 is 0 while target_only=1 prices newly cold target");
+        require(std::abs(bc_target[28].total - pmi2.mapped_cold_bytes_per_token) <= 1.0,
+                "M2(b) resident target bank: target_only=1[28] matches fresh plain target reopen at cap=28");
+        for (int cap = 0; cap <= E; ++cap) {
+          require(std::abs(bc_target[size_t(cap)].total - p_curve[size_t(cap)].total) <= 1.0 &&
+                      std::abs(bc_target[size_t(cap)].mapped_only - p_curve[size_t(cap)].mapped_only) <= 1.0,
+                  "M2(b) resident target bank: target_only=1 curve matches fresh plain target across all caps 0..E");
+        }
+      }
     }
   }
 
