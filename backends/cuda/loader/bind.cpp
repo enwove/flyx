@@ -2998,7 +2998,7 @@ size_t estimate_hybrid_graph_mult(const flyx_model_desc& desc, const BackendOpti
   if (!any_cpu) return 1;
   const bool hybrid_timed =
       bo.expert_hybrid_share == -3 &&
-      (ddr_available >= 0 ? (ddr_available != 0) : !machine_ddr_envelope(bo, false).points.empty());
+      (ddr_available >= 0 ? (ddr_available != 0) : (cached_ddr_envelope_available(bo) != 0));
   return 1 + size_t(hybrid_timed) + size_t(any_down);
 }
 

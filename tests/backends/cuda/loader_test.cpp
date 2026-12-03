@@ -21,6 +21,7 @@
 
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -2491,6 +2492,37 @@ void graph_room_estimate_and_keep() {
                                                         0, 1, 0, FLYX_MAX_ROWS, false, 0, &mix_plan);
       require(mix_cold_fp4 == 3 * mix_1x,
               "H2: cold hybrid-eligible layer with readable host payload activates 3x hybrid multiplicity");
+
+      // M6: estimate_graph_room() and estimate_load() with expert_hybrid_share=-3 on a fresh empty cache folder
+      // must stay read-only (no live DDR calibration, no disk writes) and conservatively include timed hybrid room.
+      const auto fresh_ddr = std::filesystem::temp_directory_path() / "flyx-loader-test-m6-cold-ddr";
+      std::error_code ddr_ec;
+      std::filesystem::remove_all(fresh_ddr, ddr_ec);
+      std::filesystem::create_directories(fresh_ddr, ddr_ec);
+      const uint64_t meas_before = ddr_envelope_measure_count();
+      BackendOptions bo_cold = bo_mix;
+      bo_cold.expert_path_cache = fresh_ddr.string();
+      const uint64_t cold_room = estimate_graph_room(mix_desc, bo_cold, 120, true, false, -1, -1, false, 0, nullptr, 0,
+                                                     /*ddr_available=*/-1, 0, FLYX_MAX_ROWS, false, 0, &mix_plan);
+      require(cold_room == 3 * mix_1x,
+              "M6: uncached DDR envelope conservatively reserves timed hybrid multiplicity");
+      require(ddr_envelope_measure_count() == meas_before,
+              "M6: estimate_graph_room does not run live DDR calibration on a cold cache");
+      const flyx_backend_api* api = flyx_backend_get_api();
+      const std::string est_opt_str =
+          "head_cert=0,expert_path=hybrid,expert_hybrid=2,expert_hybrid_share=-3,moe_nvfp4_rounds=q8,moe_situ=exact,"
+          "expert_path_cache=" +
+          fresh_ddr.string();
+      flyx_open_options est_opts{};
+      est_opts.options = est_opt_str.c_str();
+      est_opts.gpu_experts_plus_one = flyx_encode_cap(4);
+      flyx_load_estimate est_out{};
+      (void)api->estimate_load(&mix_desc, &est_opts, &est_out);
+      require(ddr_envelope_measure_count() == meas_before,
+              "M6: estimate_load with expert_hybrid_share=-3 does not run live DDR calibration on a cold cache");
+      require(std::filesystem::is_empty(fresh_ddr, ddr_ec),
+              "M6: estimate_load writes no DDR cache files to a cold cache folder");
+      std::filesystem::remove_all(fresh_ddr, ddr_ec);
     }
   }
 

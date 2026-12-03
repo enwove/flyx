@@ -213,51 +213,87 @@ void save(const std::filesystem::path& file, uint64_t key, const DdrEnvelope& en
 
 std::mutex g_ddr_memo_mu;
 std::unordered_map<std::string, DdrEnvelope> g_ddr_memo;
+std::atomic<uint64_t> g_ddr_measure_count{0};
+
+struct DdrLookupKey {
+  int sm_count = 0;
+  std::vector<int> counts;
+  uint64_t key = 0;
+  std::filesystem::path folder;
+  std::string memo_key;
+};
+
+DdrLookupKey ddr_lookup_key(const BackendOptions& o) {
+  int device = 0, driver = 0;
+  cudaDeviceProp p{};
+  CK(cudaGetDevice(&device));
+  CK(cudaGetDeviceProperties(&p, device));
+  CK(cudaDriverGetVersion(&driver));
+  // The CPU as the core's ledger gives it (BackendOptions::cpu_brand, cpu_quota_milli; core/resources): the
+  // physical cores of this process's affinity within its quota, rounded down.
+  const int cores = cpu_pool_threads(nullptr), logical = int(std::max(1u, std::thread::hardware_concurrency()));
+  const double quota = o.cpu_quota_milli > 0 ? o.cpu_quota_milli / 1000.0 : 0.0;
+  const int n = std::max(1, std::min(cores, quota > 0 ? std::max(1, int(quota)) : logical));
+  DdrLookupKey out;
+  out.sm_count = p.multiProcessorCount;
+  out.counts = thread_counts(n);
+  std::ostringstream machine;
+  machine.imbue(std::locale::classic());
+  machine.write(p.uuid.bytes, sizeof(p.uuid.bytes));
+  machine << p.pciDomainID << '/' << p.pciBusID << '/' << p.pciDeviceID << '|' << driver << '|'
+          << profile_link(p) << '|' << o.cpu_brand << '|' << n << '|' << logical << '|' << quota;
+  const auto id = machine.str();
+  out.key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
+  out.folder = expert_path_folder(o.expert_path_cache);
+  out.memo_key = std::to_string(out.key) + "|" + out.folder.string();
+  return out;
+}
 }  // namespace
+
+uint64_t ddr_envelope_measure_count() { return g_ddr_measure_count.load(std::memory_order_relaxed); }
+
+int cached_ddr_envelope_available(const BackendOptions& o) {
+  try {
+    const DdrLookupKey k = ddr_lookup_key(o);
+    {
+      std::lock_guard<std::mutex> lock(g_ddr_memo_mu);
+      if (const auto it = g_ddr_memo.find(k.memo_key); it != g_ddr_memo.end() && !it->second.points.empty()) return 1;
+    }
+    const auto file = k.folder.empty() ? k.folder : k.folder / ("ddr-v2-" + std::to_string(k.key) + ".txt");
+    if (file.empty()) return -1;
+    const DdrEnvelope envelope = cached(file, k.key, k.counts);
+    return !envelope.points.empty() ? 1 : -1;
+  } catch (...) {
+    cudaGetLastError();
+    return -1;
+  }
+}
 
 DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
   try {
     const auto start = Clock::now();
-    int device, driver;
-    cudaDeviceProp p{};
-    CK(cudaGetDevice(&device));
-    CK(cudaGetDeviceProperties(&p, device));
-    CK(cudaDriverGetVersion(&driver));
-    // The CPU as the core's ledger gives it (BackendOptions::cpu_brand, cpu_quota_milli; core/resources): the
-    // physical cores of this process's affinity within its quota, rounded down.
-    const int cores = cpu_pool_threads(nullptr), logical = int(std::max(1u, std::thread::hardware_concurrency()));
-    const double quota = o.cpu_quota_milli > 0 ? o.cpu_quota_milli / 1000.0 : 0.0;
-    const int n = std::max(1, std::min(cores, quota > 0 ? std::max(1, int(quota)) : logical));
-    const auto counts = thread_counts(n);
-    std::ostringstream machine;
-    machine.imbue(std::locale::classic());
-    machine.write(p.uuid.bytes, sizeof(p.uuid.bytes));
-    machine << p.pciDomainID << '/' << p.pciBusID << '/' << p.pciDeviceID << '|' << driver << '|'
-            << profile_link(p) << '|' << o.cpu_brand << '|' << n << '|' << logical << '|' << quota;
-    const auto id = machine.str();
-    const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
-    const auto folder = expert_path_folder(o.expert_path_cache);
-    const std::string memo_key = std::to_string(key) + "|" + folder.string();
+    const DdrLookupKey k = ddr_lookup_key(o);
     DdrEnvelope envelope;
     bool hit = false;
     {
       std::lock_guard<std::mutex> lock(g_ddr_memo_mu);
-      if (const auto it = g_ddr_memo.find(memo_key); it != g_ddr_memo.end()) {
+      if (const auto it = g_ddr_memo.find(k.memo_key); it != g_ddr_memo.end()) {
         envelope = it->second;
         hit = !envelope.points.empty();
       }
     }
     if (!hit) {
-      const auto file = folder.empty() ? folder : folder / ("ddr-v2-" + std::to_string(key) + ".txt");
-      envelope = file.empty() ? DdrEnvelope{} : cached(file, key, counts);
+      const auto file = k.folder.empty() ? k.folder : k.folder / ("ddr-v2-" + std::to_string(k.key) + ".txt");
+      envelope = file.empty() ? DdrEnvelope{} : cached(file, k.key, k.counts);
       hit = !envelope.points.empty();
       if (!hit) {
-        envelope = measure(p.multiProcessorCount, counts);
-        if (!file.empty()) save(file, key, envelope);
+        g_ddr_measure_count.fetch_add(1, std::memory_order_relaxed);
+        envelope = measure(k.sm_count, k.counts);
+        if (!file.empty()) save(file, k.key, envelope);
       }
       if (!envelope.points.empty()) {
         std::lock_guard<std::mutex> lock(g_ddr_memo_mu);
-        g_ddr_memo[memo_key] = envelope;
+        g_ddr_memo[k.memo_key] = envelope;
       }
     }
     if (verbose) {
