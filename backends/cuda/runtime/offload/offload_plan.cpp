@@ -539,6 +539,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, bytes);
     }
     std::set<std::pair<int, int>> pairs;
+    std::set<std::pair<int, int>> resident_priors;
+    const bool keep_priors = o.expert_adapt && o.expert_profile != "0";
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
     for (int i = 0; i < d.n_blocks; ++i) {
       if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
@@ -548,6 +550,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
         plan.pageable_bytes =
             size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
+      } else if (keep_priors && !draft_moe_block[size_t(i)] && plan.hot[first(f)] >= f.n_experts &&
+                 resident_priors.emplace(first(f), f.down).second && f.expert_prior && f.n_experts > 0 &&
+                 std::any_of(f.expert_prior, f.expert_prior + f.n_experts, [](uint16_t v) { return v != 0; })) {
+        plan.pageable_bytes = size_add(plan.pageable_bytes, size_mul(size_t(f.n_experts), sizeof(uint16_t)));
       }
     }
   }

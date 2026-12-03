@@ -2994,7 +2994,7 @@ ExpertAddressSpace::MoeShapeKey ExpertAddressSpace::shape_of(const MappedExpertP
   return {p.hidden, inter, p.top_k, mat_kind(p.gate.mat), mat_kind(p.down.mat), p.separate};
 }
 
-void ExpertAddressSpace::note_resident_layer(const MoeBlock& block, const ResidentBankSpec* spec) {
+void ExpertAddressSpace::note_resident_layer(flyx_bmodel* model, const MoeBlock& block, const ResidentBankSpec* spec) {
   std::lock_guard lock(mutex_);
   const uint64_t top_k = uint64_t(std::max(1, block.top_k));
   resident_routed_slots_ += top_k;
@@ -3010,9 +3010,12 @@ void ExpertAddressSpace::note_resident_layer(const MoeBlock& block, const Reside
       rb.experts = spec->experts;
       rb.layer_max_stride = spec->layer_max_stride;
       rb.planes = spec->planes;
-      if (spec->expert_prior &&
-          std::any_of(spec->expert_prior, spec->expert_prior + spec->experts, [](uint16_t v) { return v != 0; }))
+      const bool keep_prior = model ? (model->opt.expert_adapt && model->opt.expert_profile != "0") : profiles_enabled_;
+      if (keep_prior && spec->expert_prior &&
+          std::any_of(spec->expert_prior, spec->expert_prior + spec->experts, [](uint16_t v) { return v != 0; })) {
         rb.prior.assign(spec->expert_prior, spec->expert_prior + spec->experts);
+        if (model) model->host_bytes = size_add(model->host_bytes, size_mul(rb.prior.size(), sizeof(uint16_t)));
+      }
     }
     rb.target_top_k_sum += top_k;
   }

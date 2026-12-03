@@ -876,7 +876,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
       spec.expert_prior = b.expert_prior;
       for (int w : {b.gate, b.up, b.down})
         for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
-      L.model()->offload->mapped_experts().note_resident_layer(f, &spec);
+      L.model()->offload->mapped_experts().note_resident_layer(L.model(), f, &spec);
     }
   } else {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
@@ -897,7 +897,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
       spec.expert_prior = b.expert_prior;
       for (int w : {b.gate_up, b.down})
         for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
-      L.model()->offload->mapped_experts().note_resident_layer(f, &spec);
+      L.model()->offload->mapped_experts().note_resident_layer(L.model(), f, &spec);
     }
   }
   if (b.has_shared) {

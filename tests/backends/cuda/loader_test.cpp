@@ -6365,6 +6365,68 @@ void mapped_cold_bytes_curve() {
                 "M2(c) two-prior banks: target_only=1 returns unavailable (0) when 2+ cold target banks share priors");
         api->close(mmm2);
         std::filesystem::remove_all(tmp_dir, ec);
+
+        // (4) L9: retained resident-bank prior storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or
+        //     expert_adapt=0, and charged once per distinct resident target bank (not doubled for aliased target
+        //     blocks) in both estimate_load().offload_pageable_bytes and memory().host_bytes when enabled.
+        {
+          flyx_block mb_alias[11]{};
+          for (int i = 0; i < 10; ++i) mb_alias[i] = mb[i];
+          mb_alias[2].moe.expert_prior = nullptr;
+          mb_alias[10] = mb_alias[1];  // aliased second target block sharing resident bank A (weights 3, 4)
+          flyx_model_desc d_alias = mmd;
+          d_alias.blocks = mb_alias;
+          d_alias.n_blocks = 11;
+
+          auto measure_prior_delta = [&](const std::string& opt_s) -> std::pair<uint64_t, uint64_t> {
+            flyx_open_options o{};
+            o.options = opt_s.c_str();
+            o.gpu_experts_plus_one = flyx_encode_cap(26);  // bank A resident, bank B + draft cold
+
+            mb_alias[1].moe.expert_prior = nullptr;
+            mb_alias[10].moe.expert_prior = nullptr;
+            flyx_load_estimate est_no{};
+            require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_no) == 0,
+                    "L9 resident prior: estimate_load without prior");
+            flyx_bmodel* m_no = nullptr;
+            require(api->open(&d_alias, &o, &m_no) == 0 && m_no != nullptr,
+                    "L9 resident prior: open without prior");
+            const uint64_t host_no = m_no->host_bytes;
+            api->close(m_no);
+
+            mb_alias[1].moe.expert_prior = conc_prior.data();
+            mb_alias[10].moe.expert_prior = conc_prior.data();
+            flyx_load_estimate est_with{};
+            require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_with) == 0,
+                    "L9 resident prior: estimate_load with prior");
+            flyx_bmodel* m_with = nullptr;
+            require(api->open(&d_alias, &o, &m_with) == 0 && m_with != nullptr,
+                    "L9 resident prior: open with prior");
+            const uint64_t host_with = m_with->host_bytes;
+            api->close(m_with);
+
+            require(est_with.offload_pageable_bytes >= est_no.offload_pageable_bytes && host_with >= host_no,
+                    "L9 resident prior: prior bytes must not decrease reported host bytes");
+            return {est_with.offload_pageable_bytes - est_no.offload_pageable_bytes, host_with - host_no};
+          };
+
+          const auto [est_p0, mem_p0] = measure_prior_delta("head_cert=0,blocks=bf16,expert_profile=0");
+          require(est_p0 == 0 && mem_p0 == 0,
+                  "L9 resident prior: expert_profile=0 skips retaining and charging resident-bank priors");
+
+          const auto [est_a0, mem_a0] =
+              measure_prior_delta("head_cert=0,blocks=bf16,expert_adapt=0,expert_profile=" + tmp_dir.string());
+          require(est_a0 == 0 && mem_a0 == 0,
+                  "L9 resident prior: expert_adapt=0 skips retaining and charging resident-bank priors");
+
+          const auto [est_on, mem_on] =
+              measure_prior_delta("head_cert=0,blocks=bf16,expert_adapt=1,expert_profile=" + tmp_dir.string());
+          const uint64_t expected_prior_bytes = uint64_t(E) * sizeof(uint16_t);
+          require(est_on == expected_prior_bytes && mem_on == expected_prior_bytes,
+                  "L9 resident prior: enabled profile charges E*2 bytes once per distinct resident bank in both "
+                  "estimate_load and model->host_bytes");
+          std::filesystem::remove_all(tmp_dir, ec);
+        }
       }
     }
   }

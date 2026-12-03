@@ -107,7 +107,7 @@ public:
   // Record an unattached fully resident target MoE layer in a mapped-expert model so cold_host_share() includes its
   // zero-cold routed slots, resident_ms_per_token() counts matching-shape resident visits, and target_only=1
   // cold_bytes() can price it if removing a draft MoE bank makes it cold on a plain reopen.
-  void note_resident_layer(const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
+  void note_resident_layer(flyx_bmodel* model, const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
   // where it is not set (another request open, or no residency changes: set_resident refuses either way).
