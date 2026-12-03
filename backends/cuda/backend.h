@@ -1298,6 +1298,14 @@ struct flyx_plan {
 
 namespace flyx::cuda {
 
+// A model whose rounds of several sessions run one after the other (launch_batch's launch_serial_batch): run_batch's
+// row-by-row blocks have no AttnRes bank, hyper-connections, DSpark drafter, QSA indexer (nor its cache of a K/V in
+// host memory), MoE or PLE.
+inline bool serial_batch_model(const flyx_bmodel* m) {
+  return m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+         m->need.index_group > 0 || m->need.moe_experts > 0 || m->need.ple_embed > 0;
+}
+
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
   size_t i = 0;

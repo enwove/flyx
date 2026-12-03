@@ -2369,11 +2369,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: a sequence whose cold experts failed");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  if (!m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
-      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 || !batch_takes(plans[0]))
+  // Offloaded models without batched rounds (no BatchRounds: streamed layers, cold experts) submit on each sequence's
+  // stream so every round uses its host or copy dependencies, and a serial batch model's rounds (serial_batch_model)
+  // run one after the other too.
+  // (run_batch's own rows, in a model without a stack of relative-position attention or of hyper-connections:
+  // the rounds of a plan with a block they do not take run one after the other too, batch_takes.)
+  if (!m->batch || serial_batch_model(m) ||
+      (m->need.max_bank == 0 && m->need.hc_streams == 0 && !batch_takes(plans[0])))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
