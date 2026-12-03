@@ -1951,7 +1951,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
+  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
+  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2850,6 +2851,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
   // The resolved plan may fall back to CPU archives even when the options requested mapped pages.
+  out->kv_mapping_granularity = uint32_t(vmm_granularity());
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (offload.cold.pairs)
     out->cold_path = int32_t(ExpertPath::cpu);

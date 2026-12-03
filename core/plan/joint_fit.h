@@ -76,7 +76,10 @@ struct JointShape {
   std::vector<int> cold_rows;
   std::vector<std::vector<double>> cold_touched;
   std::vector<uint64_t> tiered_scale_rows;  // FP8 scale bytes per position, per plane of each tierable cache
+  std::vector<size_t> tiered_rows;  // K or V bytes per position in each tierable cache
   bool pageable_kv = false;
+  int pageable_heads = 0, pageable_head_dim = 0, pageable_element_bytes = 0;
+  int strata_denom = 0, strata_least = 0, strata_recent = 0, strata_most = 0;
 };
 
 // That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.

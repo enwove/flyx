@@ -2,6 +2,7 @@
 #include "core/plan/joint_fit.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <map>
 
@@ -83,10 +84,27 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
   }
   s.pageable_kv = interfaces::backend_opt_get(options, "pageable_kv") == "on";
   const int copy_bits = bits ? bits : 2;
+  if (s.pageable_kv) {
+    auto option = [&](const char* key, int fallback) {
+      const auto text = interfaces::backend_opt_get(options, key);
+      if (text.empty()) return fallback;
+      int value = 0;
+      const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+      return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && value >= 0 ? value : fallback;
+    };
+    s.strata_denom = option("strata_denom", kv_storage::strata_default_denom(copy_bits));
+    s.strata_least = option("strata_least", kv_storage::kStrataLeast);
+    s.strata_recent = option("strata_recent", 0);
+    s.strata_most = option("strata_most", kv_storage::kStrataMost);
+    s.pageable_element_bytes = kv_fp8 ? 1 : sizeof(uint16_t);
+  }
   const bool compact = interfaces::backend_opt_get(options, "strata_compact") == "1" &&
                        interfaces::backend_opt_get(options, "strata_scan") != "cores";
   for (const auto* kv : ordinary) {
     if (row_counts[row(*kv)] < 2) continue;
+    s.tiered_rows.push_back(size_t(row(*kv)));
+    s.pageable_heads = std::max(s.pageable_heads, kv->n_kv);
+    s.pageable_head_dim = std::max(s.pageable_head_dim, kv->head_dim);
     if (kv_fp8) s.tiered_scale_rows.push_back(uint64_t(kv->n_kv) * sizeof(float));
     if (method != FLYX_KV_READ_ALL) {
       const uint64_t word = uint64_t(kv->n_kv) * sizeof(uint32_t);
@@ -122,14 +140,31 @@ JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate&
   // The dry layout includes explicitly requested wide rounds. The backend resolves automatic width at open.
   const uint64_t capacity = uint64_t(ctx) + shape.capacity_padding;
   if (host_positions) {
-    const bool pageable = shape.pageable_kv && candidate.copies_gpu + candidate.copies_host > 0;
-    const uint64_t scale_positions = pageable ? capacity - candidate.device_positions : capacity;
-    uint64_t scales = 0;
+    const int recent = std::min(int(capacity), shape.strata_recent);
+    const int groups = std::max(1, kv_storage::strata_groups(int(capacity), shape.strata_denom, shape.strata_least,
+                                                            (recent + 1) / 2, shape.strata_most));
+    const bool pageable = shape.pageable_kv && candidate.copies_gpu + candidate.copies_host > 0 &&
+        kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, shape.pageable_heads, shape.pageable_head_dim,
+                                         shape.pageable_element_bytes, groups) <= kv_storage::kPageableBounceLimit;
+    const size_t gran = est.kv_mapping_granularity;
+    const int device_positions = gran
+        ? kv_storage::tiered_device_positions(candidate.device_positions, shape.tiered_rows.data(),
+                                              shape.tiered_rows.size(), gran, pageable)
+        : candidate.device_positions;
+    const uint64_t host_rows = capacity - device_positions;
+    const uint64_t scale_positions = pageable ? host_rows : capacity;
+    uint64_t nominal = 0, planes = 0, scales = 0;
+    for (const size_t row : shape.tiered_rows) {
+      nominal += 2 * host_positions * row;
+      const uint64_t bytes = host_rows * row;
+      planes += 2 * (!pageable && gran ? (bytes + gran - 1) / gran * gran : bytes);
+    }
     for (const uint64_t row : shape.tiered_scale_rows) {
       // The estimate includes suffix scales. Mapped K/V keeps both full-capacity arrays in the host arena.
-      bill.ordinary -= std::min(bill.ordinary, 2 * host_positions * row);
+      nominal += 2 * host_positions * row;
       scales += 2 * host_aligned(scale_positions * row);
     }
+    bill.ordinary = bill.ordinary - std::min(bill.ordinary, nominal) + planes;
     bill.ordinary_mapped = pageable ? 0 : bill.ordinary;
     bill.ordinary += scales;
   }

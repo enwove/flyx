@@ -720,12 +720,16 @@ class Engine {
       return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
     }
   };
+  struct PlainLoad {
+    bool probed = false, rounded_qsa = false;
+    std::optional<ExpertArithmetic> experts;
+  };
   // The target-only QSA probe also returns the expert arithmetic of the load it kept.
   bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                             std::optional<ExpertArithmetic>* expert_fit);
   // joint_lowered_: the joint fit kept fewer experts than the weights' fit (retry without the joint fit on failure).
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                 bool warn_deprecated, std::optional<ExpertArithmetic>* expert_fit);
+                 bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
