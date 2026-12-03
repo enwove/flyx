@@ -19,8 +19,9 @@ struct Type {
 };
 constexpr Type types[] = {{FLYX_DT_GGML_IQ1_S, "IQ1_S"},     {FLYX_DT_GGML_IQ2_XXS, "IQ2_XXS"},
                           {FLYX_DT_GGML_IQ2_XS, "IQ2_XS"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
-                          {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"}, {FLYX_DT_GGML_Q8_0, "Q8_0"},
-                          {FLYX_DT_NVFP4, "NVFP4"},          {FLYX_DT_GGML_NVFP4, "NVFP4 q8"}};
+                          {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"}, {FLYX_DT_GGML_Q4_K, "Q4_K"},
+                          {FLYX_DT_GGML_Q8_0, "Q8_0"},       {FLYX_DT_NVFP4, "NVFP4"},
+                          {FLYX_DT_GGML_NVFP4, "NVFP4 q8"}};
 bool nvfp4_planes(int dtype) { return dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4; }
 
 size_t row_payload_bytes(int dtype, int k) {
@@ -61,8 +62,8 @@ struct Fixture {
       std::copy_n(payload.data(), bytes, payload.data() + e * bytes);
       std::copy_n(scales.data(), scale_bytes, scales.data() + e * scale_bytes);
     }
-    // moe_stage_q8's range; Q8_0's kernels take any byte, -128 too.
-    const int span = dtype == FLYX_DT_GGML_Q8_0 ? 256 : 255;
+    // moe_stage_q8's range; Q8_0 and Q4_K kernels take any byte, -128 too.
+    const int span = (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K) ? 256 : 255;
     for (auto& v : x) v = int8_t(int(rng() % span) - (span == 256 ? 128 : 127));
     for (auto& d : dx) d = float(rng() % 65536) / 65536.f;
     // NVFP4's float32 inputs: normal values over a wide range, signed zeros and subnormals among them.
@@ -96,8 +97,72 @@ float half_value(uint16_t h) {
   return h & 0x8000 ? -v : v;
 }
 
-// The scalar NVFP4 (on float32 or 8-bit inputs) and Q8_0 sums against float64 of the same values (a decoding check:
-// the bits are the GPU's, which op_test_hybrid compares): within 1e-5 of the sum of the products' magnitudes.
+// Independent CPU emulation of GPU k_moe_stage_q8<true> + FQ4_K + moe_dp4a_tile + warp_tree_sum.
+void gpu_emulate_q4_k(const CpuGateUpJob& job, int c0, int c1, float* out) {
+  const int K = job.K, blocks = K / 256, units = K / 32;
+  const auto* scales = static_cast<const uint16_t*>(job.scales);
+  for (int r = 0; r < job.rows; ++r) {
+    const size_t xr = size_t(job.x_rows ? job.x_rows[r] : r);
+    const size_t dr = size_t(job.out_rows ? job.out_rows[r] : r);
+    const int8_t* x = job.x + xr * K;
+    const float* dx = job.dx + xr * units;
+    // Emulate k_moe_stage_q8<true>: two 16-element sums scaled separately by dg.
+    std::vector<float> q8_s(size_t(units) * 2);
+    for (int u = 0; u < units; ++u) {
+      int s0 = 0, s1 = 0;
+      for (int i = 0; i < 16; ++i) s0 += int(x[32 * u + i]);
+      for (int i = 16; i < 32; ++i) s1 += int(x[32 * u + i]);
+      q8_s[2 * u] = dx[u] * float(s0);
+      q8_s[2 * u + 1] = dx[u] * float(s1);
+    }
+    for (int n = c0; n < c1; ++n) {
+      const uint8_t* row_p = job.payload + size_t(n) * blocks * 144;
+      const uint16_t* row_s = scales + size_t(n) * blocks * 2;
+      float lane[32] = {};
+      for (int l = 0; l < 32; ++l) {
+        float ac = 0.f;
+        const int G = l % 8;
+        for (int u = l; u < units; u += 32) {
+          const int blk = u / 8;
+          const uint8_t* p = row_p + size_t(blk) * 144;
+          const float d0 = half_value(row_s[2 * blk]);
+          const float d1 = half_value(row_s[2 * blk + 1]);
+          uint32_t s_words[3];
+          std::memcpy(s_words, p + 4, 12);
+          const int at = 8 * (G & 3);
+          const uint32_t sx = (s_words[0] >> at) & 0xFFu;
+          const uint32_t sy = (s_words[1] >> at) & 0xFFu;
+          const uint32_t sz = (s_words[2] >> at) & 0xFFu;
+          const uint32_t sc = G < 4 ? (sx & 63u) : ((sz & 15u) | ((sx >> 6) << 4));
+          const uint32_t mn = G < 4 ? (sy & 63u) : ((sz >> 4) | ((sy >> 6) << 4));
+          const float f0 = d0 * float(sc);
+          const float m0 = (-d1) * float(mn);
+          const uint8_t* q = p + 16 + 32 * (G >> 1);
+          const int shift = 4 * (G & 1);
+          int dp = 0;
+          for (int i = 0; i < 32; ++i) {
+            const int w = int((q[i] >> shift) & 0x0Fu);
+            dp += w * int(x[32 * u + i]);
+          }
+          ac = std::fmaf(float(dp), dx[u] * f0, ac);
+          const volatile float dsx = q8_s[2 * u];
+          const volatile float dsy = q8_s[2 * u + 1];
+          ac = std::fmaf(dsx + dsy, m0, ac);
+        }
+        lane[l] = ac;
+      }
+      for (int o = 1; o < 32; o <<= 1) {
+        float tmp[32];
+        for (int l = 0; l < 32; ++l) tmp[l] = lane[l] + lane[l ^ o];
+        std::copy(tmp, tmp + 32, lane);
+      }
+      out[dr * job.ld_out + n] = lane[0] * job.gain;
+    }
+  }
+}
+
+// The scalar NVFP4 (on float32 or 8-bit inputs), Q8_0, and Q4_K sums against float64 of the same values (a decoding
+// check: the bits are the GPU's, which op_test_hybrid compares): within 1e-5 of the sum of the products' magnitudes.
 bool near_float64(const Fixture& f, const std::vector<float>& got, const std::vector<int>& src,
                   const std::vector<int>& dst, int c0, int c1) {
   static constexpr float kFp4[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
@@ -120,6 +185,33 @@ bool near_float64(const Fixture& f, const std::vector<float>& got, const std::ve
           sum += p;
           size += std::fabs(p);
         }
+      } else if (f.job.dtype == FLYX_DT_GGML_Q4_K) {
+        const int blocks = K / 256;
+        const uint8_t* row_p = f.job.payload + size_t(n) * blocks * 144;
+        const auto* row_s = reinterpret_cast<const uint16_t*>(f.job.scales) + size_t(n) * blocks * 2;
+        for (int b = 0; b < blocks; ++b) {
+          const uint8_t* p = row_p + size_t(b) * 144;
+          const double d0 = double(half_value(row_s[2 * b]));
+          const double d1 = double(half_value(row_s[2 * b + 1]));
+          for (int G = 0; G < 8; ++G) {
+            const int g = G & 3;
+            const uint32_t sc = G < 4 ? (p[4 + g] & 63u) : ((p[12 + g] & 15u) | ((p[4 + g] >> 6) << 4));
+            const uint32_t mn = G < 4 ? (p[8 + g] & 63u) : ((p[12 + g] >> 4) | ((p[8 + g] >> 6) << 4));
+            const double w_scale = d0 * double(sc), w_min = d1 * double(mn);
+            const uint8_t* q = p + 16 + 32 * (G >> 1);
+            const int shift = 4 * (G & 1);
+            const int u = 8 * b + G;
+            const double dx = double(f.dx[size_t(src[r]) * (K / 32) + u]);
+            for (int i = 0; i < 32; ++i) {
+              const int code = (q[i] >> shift) & 15;
+              const double xv = double(f.x[size_t(src[r]) * K + 32 * u + i]) * dx;
+              const double term_w = (w_scale * double(code)) * xv;
+              const double term_m = (-w_min) * xv;
+              sum += term_w + term_m;
+              size += std::fabs(term_w) + std::fabs(term_m);
+            }
+          }
+        }
       } else {
         const auto* w = reinterpret_cast<const int8_t*>(f.job.payload) + size_t(n) * K;
         const auto* d = reinterpret_cast<const uint16_t*>(f.job.scales) + size_t(n) * (K / 32);
@@ -136,7 +228,46 @@ bool near_float64(const Fixture& f, const std::vector<float>& got, const std::ve
   return true;
 }
 
+bool check_q4_k_edges() {
+  constexpr int K = 768, N = 11, R = 9;
+  Fixture f(FLYX_DT_GGML_Q4_K, K, N, R, 1, 20260417u);
+  // Inject edge values: -128, 127, 0, alternating -128/+127, zero/negative-zero/subnormal halves, zero dx.
+  for (int r = 0; r < R; ++r) {
+    for (int i = 0; i < K; ++i) {
+      if (r == 0) f.x[size_t(r) * K + i] = int8_t(-128);
+      else if (r == 1) f.x[size_t(r) * K + i] = int8_t(127);
+      else if (r == 2) f.x[size_t(r) * K + i] = int8_t((i & 16) ? -128 : 127);
+      else if (r == 3) f.x[size_t(r) * K + i] = int8_t(0);
+    }
+    if (r == 4) std::fill_n(f.dx.data() + size_t(r) * (K / 32), K / 32, 0.f);
+  }
+  auto* sc = reinterpret_cast<uint16_t*>(f.scales.data());
+  const uint16_t edge_halves[] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x3C00u, 0xBC00u, 0x7BFFu, 0xFBFFu};
+  for (size_t i = 0; i < std::min<size_t>(f.scale_bytes / 2, 16); ++i) sc[i] = edge_halves[i % 8];
+  // Set row 0 payload to all 0xFF (max codes=15, max scales=63, max mins=63) and row 1 to all 0x00.
+  const size_t row_bytes = size_t(K / 256) * 144;
+  std::fill_n(f.payload.data(), row_bytes, uint8_t(0xFF));
+  std::fill_n(f.payload.data() + row_bytes, row_bytes, uint8_t(0x00));
+
+  std::vector<float> emu(size_t(R) * N, -123.f), got(size_t(R) * N, -123.f);
+  f.job.out = emu.data();
+  f.job.ld_out = N;
+  gpu_emulate_q4_k(f.job, 0, N, emu.data());
+  for (auto isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
+    if (isa > cpu_gate_up_isa()) continue;
+    got.assign(size_t(R) * N, -123.f);
+    f.job.out = got.data();
+    cpu_gate_up(f.job, 0, N, isa);
+    if (std::memcmp(emu.data(), got.data(), emu.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "Q4_K edge cases isa=%d differ from GPU emulation\n", int(isa));
+      return false;
+    }
+  }
+  return true;
+}
+
 int check() {
+  if (!check_q4_k_edges()) return 1;
   size_t compared = 0;
   for (Type t : types) {
     const bool sub256 = t.dtype == FLYX_DT_GGML_NVFP4 || t.dtype == FLYX_DT_GGML_Q8_0;
@@ -157,9 +288,18 @@ int check() {
         std::vector<float> ref(size, -4321.5f), actual;
         f.job.out = ref.data();
         cpu_gate_up(f.job, 2, n, CpuIsa::scalar);
-        if ((nvfp4_planes(t.dtype) || t.dtype == FLYX_DT_GGML_Q8_0) && !near_float64(f, ref, src, dst, 2, n)) {
+        if ((nvfp4_planes(t.dtype) || t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_Q4_K) &&
+            !near_float64(f, ref, src, dst, 2, n)) {
           std::fprintf(stderr, "%s K=%d rows=%d: the scalar sums are not the float64 ones\n", t.name, k, rows);
           return 1;
+        }
+        if (t.dtype == FLYX_DT_GGML_Q4_K) {
+          std::vector<float> gpu_emu(size, -4321.5f);
+          gpu_emulate_q4_k(f.job, 2, n, gpu_emu.data());
+          if (std::memcmp(gpu_emu.data(), ref.data(), size * sizeof(float))) {
+            std::fprintf(stderr, "%s K=%d rows=%d scalar differs from GPU emulation\n", t.name, k, rows);
+            return 1;
+          }
         }
         for (auto isa : {CpuIsa::avx2, CpuIsa::avx512}) {
           if (isa > cpu_gate_up_isa()) continue;

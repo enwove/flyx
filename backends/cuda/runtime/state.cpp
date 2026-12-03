@@ -2677,7 +2677,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       void* device = nullptr;
       CK(cudaHostGetDevicePointer(&device, box, 0));
       if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
-      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+      box->ld_out = layout.ld_out;
       box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
       box->doorbell = box->ticket = 0;
       CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));

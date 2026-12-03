@@ -1400,7 +1400,307 @@ void nvfp4_q8_avx512_rows(const CpuGateUpJob& job, int c0, int c1) {
     }
   }
 }
+
+// Q4_K: 256-weight blocks of eight 32-weight groups, 4-bit unsigned codes (0..15), 6-bit scale and minimum per group,
+// and two binary16 super-scales (d0, d1).  GPU k_moe_stage_q8<true> stores ds.x = dx * sum(x[0..15]) and
+// ds.y = dx * sum(x[16..31]) separately, and moe_dp4a_tile adds fmaf(float(dot), dx * f, acc) then
+// fmaf(ds.x + ds.y, m, acc).  Keep the two products uncontracted so CPU reproduces ds.x + ds.y bit-for-bit.
+inline float q4_k_ds(const int8_t* p, float d) {
+  int s0 = 0, s1 = 0;
+  for (int i = 0; i < 16; ++i) s0 += int(p[i]);
+  for (int i = 16; i < 32; ++i) s1 += int(p[i]);
+  const volatile float d0 = d * float(s0);
+  const volatile float d1 = d * float(s1);
+  return d0 + d1;
+}
+
+// Q4_K on AVX2: 4-unit spans (two per 256-weight block).  Unsigned 4-bit codes (0..15) multiply signed int8 inputs
+// (-128..127) via maddubs without bias or int16 saturation (max pair sum magnitude 2 * 15 * 128 = 3840).
+FLYX_GU_AVX2 void q4_k_avx2_rows(const CpuGateUpJob& job, int c0, int c1) {
+  const int K = job.K, blocks = K / kBlock, units = K / 32;
+  const auto& halves = half_floats();
+  const auto* D = static_cast<const uint16_t*>(job.scales);
+  const __m256i nibble = _mm256_set1_epi8(0x0F);
+  const __m256i ones = _mm256_set1_epi16(1);
+  constexpr int RT = 4;
+  float* ds_buf = scratch_floats(size_t(RT) * units);
+  for (int start = 0; start < job.rows; start += RT) {
+    const int rows = std::min(RT, job.rows - start);
+    const int8_t* x[RT] = {};
+    const float* dx[RT] = {};
+    float* out[RT] = {};
+    for (int r = 0; r < rows; ++r) {
+      const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+      const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+      x[r] = job.x + size_t(src) * K;
+      dx[r] = job.dx + size_t(src) * units;
+      out[r] = job.out + size_t(dst) * job.ld_out;
+      float* ds_dst = ds_buf + size_t(r) * units;
+      for (int u = 0; u < units; ++u) ds_dst[u] = q4_k_ds(x[r] + 32 * size_t(u), dx[r][u]);
+    }
+    for (int n = c0; n < c1; ++n) {
+      const uint8_t* row_p = job.payload + size_t(n) * blocks * 144;
+      const uint16_t* row_s = D + size_t(n) * blocks * 2;
+      __m128 acc[RT][8];
+      for (int r = 0; r < RT; ++r)
+        for (auto& a : acc[r]) a = _mm_setzero_ps();
+      for (int b = 0; b < blocks; ++b) {
+        const uint8_t* p = row_p + size_t(b) * 144;
+        const float d0 = halves[row_s[2 * b]], nd1 = -halves[row_s[2 * b + 1]];
+        alignas(16) float f[8], m[8];
+        for (int g = 0; g < 4; ++g) {
+          f[g] = d0 * float(p[4 + g] & 63u);
+          m[g] = nd1 * float(p[8 + g] & 63u);
+          f[4 + g] = d0 * float((p[12 + g] & 15u) | ((p[4 + g] >> 6) << 4));
+          m[4 + g] = nd1 * float((p[12 + g] >> 4) | ((p[8 + g] >> 6) << 4));
+        }
+        for (int h = 0; h < 2; ++h) {
+          const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 + 64 * h));
+          const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 + 64 * h + 32));
+          const __m256i w[4] = {_mm256_and_si256(q0, nibble), _mm256_and_si256(_mm256_srli_epi16(q0, 4), nibble),
+                                _mm256_and_si256(q1, nibble), _mm256_and_si256(_mm256_srli_epi16(q1, 4), nibble)};
+          const __m128 fv = _mm_load_ps(f + 4 * h);
+          const __m128 mv = _mm_load_ps(m + 4 * h);
+          const int s = 2 * b + h;
+          for (int r = 0; r < rows; ++r) {
+            const int8_t* xr = x[r] + 128 * size_t(s);
+            __m256i dp[4];
+            for (int g = 0; g < 4; ++g) {
+              const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xr + 32 * g));
+              dp[g] = _mm256_madd_epi16(_mm256_maddubs_epi16(w[g], xv), ones);
+            }
+            const __m256i s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(dp[0], dp[1]), _mm256_unpackhi_epi32(dp[0], dp[1]));
+            const __m256i s23 = _mm256_add_epi32(_mm256_unpacklo_epi32(dp[2], dp[3]), _mm256_unpackhi_epi32(dp[2], dp[3]));
+            const __m256i s0123 = _mm256_add_epi32(_mm256_unpacklo_epi64(s01, s23), _mm256_unpackhi_epi64(s01, s23));
+            const __m128i dots = _mm_add_epi32(_mm256_castsi256_si128(s0123), _mm256_extracti128_si256(s0123, 1));
+            const __m128 dv = _mm_loadu_ps(dx[r] + 4 * s);
+            const __m128 dsv = _mm_loadu_ps(ds_buf + size_t(r) * units + 4 * s);
+            __m128& lane = acc[r][s & 7];
+            lane = _mm_fmadd_ps(_mm_cvtepi32_ps(dots), _mm_mul_ps(dv, fv), lane);
+            lane = _mm_fmadd_ps(dsv, mv, lane);
+          }
+        }
+      }
+      for (int r = 0; r < rows; ++r) out[r][n] = warp_sum_sse(acc[r]) * job.gain;
+    }
+  }
+}
+
+// Q4_K on AVX-512 VNNI: 16-unit spans (two 256-weight blocks), each 32-byte nibble chunk unpacked directly into one
+// 512-bit register (even group low 256 bits, odd group high 256 bits) for vpdpbusd; up to eight input rows share one
+// weight decode.
+template <int RT>
+FLYX_GU_VNNI void q4_k_avx512_tile(const CpuGateUpJob& job, int c0, int c1, int start) {
+  const int K = job.K, blocks = K / kBlock, units = K / 32;
+  const int spans16 = blocks / 2;
+  const bool has_tail8 = (blocks & 1) != 0;
+  const size_t stride_u = size_t(spans16 + (has_tail8 ? 1 : 0)) * 16;
+  const auto& halves = half_floats();
+  const auto* D = static_cast<const uint16_t*>(job.scales);
+  const __m512i zero = _mm512_setzero_si512();
+  const __m256i nibble = _mm256_set1_epi8(0x0F);
+  float* sc_buf = scratch_floats(2 * size_t(RT) * stride_u);
+  float* dx_ord = sc_buf;
+  float* ds_ord = sc_buf + size_t(RT) * stride_u;
+  const int8_t* x[RT];
+  float* out[RT];
+  for (int r = 0; r < RT; ++r) {
+    const int src = job.x_rows ? job.x_rows[start + r] : start + r;
+    const int dst = job.out_rows ? job.out_rows[start + r] : start + r;
+    x[r] = job.x + size_t(src) * K;
+    const float* dx = job.dx + size_t(src) * units;
+    out[r] = job.out + size_t(dst) * job.ld_out;
+    float* d_dst = dx_ord + size_t(r) * stride_u;
+    float* ds_dst = ds_ord + size_t(r) * stride_u;
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      for (int k = 0; k < 8; ++k) {
+        const int slot = ((k & 4) << 1) + (k & 3);
+        const int ue = u0 + 2 * k, uo = ue + 1;
+        d_dst[u0 + slot] = dx[ue];
+        d_dst[u0 + slot + 4] = dx[uo];
+        ds_dst[u0 + slot] = q4_k_ds(x[r] + 32 * size_t(ue), dx[ue]);
+        ds_dst[u0 + slot + 4] = q4_k_ds(x[r] + 32 * size_t(uo), dx[uo]);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16;
+      std::fill_n(d_dst + u0, 16, 0.f);
+      std::fill_n(ds_dst + u0, 16, 0.f);
+      for (int k = 0; k < 4; ++k) {
+        const int ue = u0 + 2 * k, uo = ue + 1;
+        d_dst[u0 + k] = dx[ue];
+        d_dst[u0 + k + 4] = dx[uo];
+        ds_dst[u0 + k] = q4_k_ds(x[r] + 32 * size_t(ue), dx[ue]);
+        ds_dst[u0 + k + 4] = q4_k_ds(x[r] + 32 * size_t(uo), dx[uo]);
+      }
+    }
+  }
+  for (int n = c0; n < c1; ++n) {
+    const uint8_t* row_p = job.payload + size_t(n) * blocks * 144;
+    const uint16_t* row_s = D + size_t(n) * blocks * 2;
+    __m512 acc[RT][2];
+    for (int r = 0; r < RT; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();
+    for (int s = 0; s < spans16; ++s) {
+      const int u0 = 16 * s;
+      __m512i u[8];
+      alignas(64) float f0[16], m0[16];
+      for (int blk = 0; blk < 2; ++blk) {
+        const int b = 2 * s + blk;
+        const uint8_t* p = row_p + size_t(b) * 144;
+        const float d0 = halves[row_s[2 * b]], nd1 = -halves[row_s[2 * b + 1]];
+        float bf[8], bm[8];
+        for (int g = 0; g < 4; ++g) {
+          bf[g] = d0 * float(p[4 + g] & 63u);
+          bm[g] = nd1 * float(p[8 + g] & 63u);
+          bf[4 + g] = d0 * float((p[12 + g] & 15u) | ((p[4 + g] >> 6) << 4));
+          bm[4 + g] = nd1 * float((p[12 + g] >> 4) | ((p[8 + g] >> 6) << 4));
+        }
+        const int base = 8 * blk;
+        for (int c = 0; c < 4; ++c) {
+          const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 + 32 * c));
+          const __m256i lo = _mm256_and_si256(q, nibble);
+          const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+          u[4 * blk + c] = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+          f0[base + c] = bf[2 * c];
+          f0[base + c + 4] = bf[2 * c + 1];
+          m0[base + c] = bm[2 * c];
+          m0[base + c + 4] = bm[2 * c + 1];
+        }
+      }
+      const __m512 vf = _mm512_load_ps(f0), vm = _mm512_load_ps(m0);
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i p[8];
+        for (int k = 0; k < 8; ++k) p[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[0], p[1]), _mm512_unpackhi_epi32(p[0], p[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[2], p[3]), _mm512_unpackhi_epi32(p[2], p[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i s45 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[4], p[5]), _mm512_unpackhi_epi32(p[4], p[5]));
+        const __m512i s67 = _mm512_add_epi32(_mm512_unpacklo_epi32(p[6], p[7]), _mm512_unpackhi_epi32(p[6], p[7]));
+        const __m512i sB = _mm512_add_epi32(_mm512_unpacklo_epi64(s45, s67), _mm512_unpackhi_epi64(s45, s67));
+        const __m512i dots =
+            _mm512_add_epi32(_mm512_shuffle_i32x4(sA, sB, 0x88), _mm512_shuffle_i32x4(sA, sB, 0xDD));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        const __m512 dsv = _mm512_loadu_ps(ds_ord + size_t(r) * stride_u + u0);
+        __m512& lane = acc[r][s & 1];
+        lane = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dots), _mm512_mul_ps(dv, vf), lane);
+        lane = _mm512_fmadd_ps(dsv, vm, lane);
+      }
+    }
+    if (has_tail8) {
+      const int u0 = 16 * spans16, b = 2 * spans16;
+      const uint8_t* p = row_p + size_t(b) * 144;
+      const float d0 = halves[row_s[2 * b]], nd1 = -halves[row_s[2 * b + 1]];
+      float bf[8], bm[8];
+      for (int g = 0; g < 4; ++g) {
+        bf[g] = d0 * float(p[4 + g] & 63u);
+        bm[g] = nd1 * float(p[8 + g] & 63u);
+        bf[4 + g] = d0 * float((p[12 + g] & 15u) | ((p[4 + g] >> 6) << 4));
+        bm[4 + g] = nd1 * float((p[12 + g] >> 4) | ((p[8 + g] >> 6) << 4));
+      }
+      __m512i u[4];
+      alignas(64) float f0[16] = {}, m0[16] = {};
+      for (int c = 0; c < 4; ++c) {
+        const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 + 32 * c));
+        const __m256i lo = _mm256_and_si256(q, nibble);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
+        u[c] = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+        f0[c] = bf[2 * c];
+        f0[c + 4] = bf[2 * c + 1];
+        m0[c] = bm[2 * c];
+        m0[c + 4] = bm[2 * c + 1];
+      }
+      const __m512 vf = _mm512_load_ps(f0), vm = _mm512_load_ps(m0);
+      constexpr __mmask16 kLow8 = 0x00FF;
+      for (int r = 0; r < RT; ++r) {
+        const int8_t* xr = x[r] + 32 * size_t(u0);
+        __m512i dp[4];
+        for (int k = 0; k < 4; ++k) dp[k] = _mm512_dpbusd_epi32(zero, u[k], _mm512_loadu_si512(xr + 64 * k));
+        const __m512i s01 = _mm512_add_epi32(_mm512_unpacklo_epi32(dp[0], dp[1]), _mm512_unpackhi_epi32(dp[0], dp[1]));
+        const __m512i s23 = _mm512_add_epi32(_mm512_unpacklo_epi32(dp[2], dp[3]), _mm512_unpackhi_epi32(dp[2], dp[3]));
+        const __m512i sA = _mm512_add_epi32(_mm512_unpacklo_epi64(s01, s23), _mm512_unpackhi_epi64(s01, s23));
+        const __m512i dots =
+            _mm512_add_epi32(_mm512_shuffle_i32x4(sA, sA, 0x88), _mm512_shuffle_i32x4(sA, sA, 0xDD));
+        const __m512 dv = _mm512_loadu_ps(dx_ord + size_t(r) * stride_u + u0);
+        const __m512 dsv = _mm512_loadu_ps(ds_ord + size_t(r) * stride_u + u0);
+        __m512& lane = acc[r][spans16 & 1];
+        lane = _mm512_mask3_fmadd_ps(_mm512_cvtepi32_ps(dots), _mm512_mul_ps(dv, vf), lane, kLow8);
+        lane = _mm512_mask3_fmadd_ps(dsv, vm, lane, kLow8);
+      }
+    }
+    for (int r = 0; r < RT; ++r) out[r][n] = tree32_512_evodd(acc[r][0], acc[r][1]) * job.gain;
+  }
+}
+
+void q4_k_avx512_rows(const CpuGateUpJob& job, int c0, int c1) {
+  for (int start = 0; start < job.rows; start += 8) {
+    switch (std::min(8, job.rows - start)) {
+      case 1: q4_k_avx512_tile<1>(job, c0, c1, start); break;
+      case 2: q4_k_avx512_tile<2>(job, c0, c1, start); break;
+      case 3: q4_k_avx512_tile<3>(job, c0, c1, start); break;
+      case 4: q4_k_avx512_tile<4>(job, c0, c1, start); break;
+      case 5: q4_k_avx512_tile<5>(job, c0, c1, start); break;
+      case 6: q4_k_avx512_tile<6>(job, c0, c1, start); break;
+      case 7: q4_k_avx512_tile<7>(job, c0, c1, start); break;
+      default: q4_k_avx512_tile<8>(job, c0, c1, start); break;
+    }
+  }
+}
+#else
+inline float q4_k_ds(const int8_t* p, float d) {
+  int s0 = 0, s1 = 0;
+  for (int i = 0; i < 16; ++i) s0 += int(p[i]);
+  for (int i = 16; i < 32; ++i) s1 += int(p[i]);
+  const volatile float d0 = d * float(s0);
+  const volatile float d1 = d * float(s1);
+  return d0 + d1;
+}
 #endif
+
+void q4_k_scalar(const CpuGateUpJob& job, int c0, int c1) {
+  const int K = job.K, blocks = K / kBlock, units = K / 32;
+  const auto& halves = half_floats();
+  const auto* D = static_cast<const uint16_t*>(job.scales);
+  for (int n = c0; n < c1; ++n) {
+    const uint8_t* row_p = job.payload + size_t(n) * blocks * 144;
+    const uint16_t* row_s = D + size_t(n) * blocks * 2;
+    for (int r = 0; r < job.rows; ++r) {
+      const size_t xr = size_t(job.x_rows ? job.x_rows[r] : r);
+      const int8_t* x = job.x + xr * K;
+      const float* dx = job.dx + xr * units;
+      float acc[kLanes] = {};
+      for (int b = 0; b < blocks; ++b) {
+        const uint8_t* p = row_p + size_t(b) * 144;
+        const float d0 = halves[row_s[2 * b]], nd1 = -halves[row_s[2 * b + 1]];
+        for (int G = 0; G < kGroups; ++G) {
+          const int g = G & 3;
+          const uint32_t sc = G < 4 ? (p[4 + g] & 63u) : ((p[12 + g] & 15u) | ((p[4 + g] >> 6) << 4));
+          const uint32_t mn = G < 4 ? (p[8 + g] & 63u) : ((p[12 + g] >> 4) | ((p[8 + g] >> 6) << 4));
+          const float f0 = d0 * float(sc), m0 = nd1 * float(mn);
+          const uint8_t* q = p + 16 + 32 * (G >> 1);
+          const int shift = 4 * (G & 1);
+          const int u = b * kGroups + G;
+          const int8_t* xu = x + 32 * size_t(u);
+          int dot = 0;
+          for (int i = 0; i < 32; ++i) dot += int((q[i] >> shift) & 0x0Fu) * int(xu[i]);
+          float& a = acc[u % kLanes];
+          a = std::fmaf(float(dot), dx[u] * f0, a);
+          a = std::fmaf(q4_k_ds(xu, dx[u]), m0, a);
+        }
+      }
+      job.out[size_t(job.out_rows ? job.out_rows[r] : r) * job.ld_out + n] = tree(acc) * job.gain;
+    }
+  }
+}
+
+void q4_k_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
+#ifdef FLYX_GU_X86
+  if (isa >= CpuIsa::avx512) return q4_k_avx512_rows(job, c0, c1);
+  if (isa >= CpuIsa::avx2) return q4_k_avx2_rows(job, c0, c1);
+#endif
+  q4_k_scalar(job, c0, c1);
+}
 
 void nvfp4_q8_rows(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
 #ifdef FLYX_GU_X86
@@ -1440,6 +1740,7 @@ int cpu_gate_up_stride(int dtype) {
     case FLYX_DT_GGML_IQ2_XS: return 72;
     case FLYX_DT_GGML_IQ2_S: return 80;
     case FLYX_DT_GGML_IQ3_XXS: return 96;
+    case FLYX_DT_GGML_Q4_K: return 144;
     case FLYX_DT_GGML_Q8_0: return 256;
     case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4: return 128;
@@ -1449,6 +1750,7 @@ int cpu_gate_up_stride(int dtype) {
 
 int cpu_gate_up_scale_bytes(int dtype) {
   if (!cpu_gate_up_type(dtype)) return 0;
+  if (dtype == FLYX_DT_GGML_Q4_K) return 4;
   return dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4 ? 16 : 2;
 }
 
@@ -1494,6 +1796,7 @@ void cpu_gate_up(const CpuGateUpJob& job, int c0, int c1, CpuIsa isa) {
   if (job.dtype == FLYX_DT_NVFP4) return nvfp4_rows(job, c0, c1, isa);
   if (job.dtype == FLYX_DT_GGML_NVFP4) return nvfp4_q8_rows(job, c0, c1, isa);
   if (job.dtype == FLYX_DT_GGML_Q8_0) return q8_0_rows(job, c0, c1, isa);
+  if (job.dtype == FLYX_DT_GGML_Q4_K) return q4_k_rows(job, c0, c1, isa);
 #ifdef FLYX_GU_X86
   if (isa >= CpuIsa::avx2) return rows_simd(job, c0, c1, stride, isa);
 #endif

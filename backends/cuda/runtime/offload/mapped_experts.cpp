@@ -1757,10 +1757,12 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         const ExpertMat& d = layer.down.mat;
         const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
         const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
+        const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                             down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+        const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
         const int I = layer.separate ? g.N : g.N / 2;
-        if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
-            (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 && I % 32 == 0 &&
-            I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
+        if (down_ok && (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 &&
+            I % down_align == 0 && I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
           hybrid_down_ = true;
           hybrid_N_ = std::max(hybrid_N_, d.N);
@@ -2480,13 +2482,14 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     void* mapped = nullptr;
     CK(cudaHostGetDevicePointer(&mapped, box, 0));
     if (mapped != box) throw std::runtime_error("hybrid calibration: mapped host memory at another device address");
-    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+    box->ld_out = layout.ld_out;
     box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
     box->doorbell = box->ticket = 0;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
     L.round_rows = true;
-    moe_stage_q8(x, K, K, rows, sc, false, st);
+    moe_stage_q8(x, K, K, rows, sc, moe_q8_mins(g) || (up && moe_q8_mins(*up)), st);
     CK(cudaStreamSynchronize(st));
     hybrid_->add(box);
     registered = true;

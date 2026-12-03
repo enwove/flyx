@@ -882,8 +882,10 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
-    if ((down_dtype != FLYX_DT_GGML_NVFP4 && down_dtype != FLYX_DT_GGML_Q8_0) || cpu_gate_up_f32(dtype) || I <= 0 ||
-        2 * I != N || I % 32 != 0 || down_N <= 0 || uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
+    const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                         down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+    if (!down_ok || cpu_gate_up_f32(dtype) || I <= 0 || 2 * I != N || I % align_of(down_dtype) != 0 ||
+        I > kCpuGateUpMaxK || down_N <= 0 || uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
       return false;
   }
   Visit& v = visits_[(visit_id_ + 1) & 1];
