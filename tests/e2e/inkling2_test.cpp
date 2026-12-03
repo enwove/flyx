@@ -5841,6 +5841,45 @@ int main(int argc, char** argv) {
           test_wide_round_rows(heads_gguf, what + ", far tiles", past, far);
           test_wide_round_rows(heads_gguf, what + ", no far tiles", past, "attn_round_far=0");
         }
+        // The same head shape on the layout of ggml-org's Inkling-2-Mini NVFP4 file (every dense projection, sink and
+        // tap Q8_0 beside NVFP4 and Q8_0 experts: section 4b's), where the attention's last kernel writes the output
+        // projection's 8-bit rows.  Fused against generic logits at every expert placement, bit for bit (the CPU
+        // path in the GPU's order), without far tiles and with them from the first after a prompt past position 47;
+        // DSpark's rounds against plain decoding, greedy and sampled; a wide round's rows.
+        {
+          TinySpec packed = heads;
+          packed.gguf_experts = true;
+          packed.q8_attn = true;
+          const auto q8_gguf = dir / "tiny_inkling2_mini_heads_q8_proj.gguf";
+          const auto q8_dspark = dir / "dspark-tiny-mini-heads-q8.gguf";
+          write_tiny_inkling2(q8_gguf, packed, true, 2008);
+          write_tiny_dspark(q8_dspark, heads, true, 4005);
+          const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
+          const std::string far = "attn_round_far=1";
+          const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
+          const std::string q8_what = what + ", Q8_0 projections";
+          test_fused_rounds(q8_gguf, q8_what, prompt, 0, 0, q8x, true);
+          test_fused_rounds(q8_gguf, q8_what + ", far tiles", past, 0, 0, q8x + far + ",", true, true, 64);
+          for (const std::string opts : {std::string(), far}) {
+            const std::string how = opts.empty() ? "" : ", far tiles";
+            auto generic = load_engine(q8_gguf.string(), "cuda",
+                                       {.backend_opts = opts.empty() ? "fusion=0" : opts + ",fusion=0"});
+            auto fused = load_engine(q8_gguf.string(), "cuda", {.backend_opts = opts});
+            auto drafted = load_engine(q8_gguf.string(), "cuda",
+                                       {.speculative = true,
+                                        .drafter = "dspark",
+                                        .drafter_files = {q8_dspark.string()},
+                                        .backend_opts = opts});
+            for (bool sampled : {false, true}) {
+              const auto want = fresh_gen(*generic, prompt, 150, sampled);
+              check(want.size() == 150 && same_tokens(fresh_gen(*fused, prompt, 150, sampled), want) &&
+                        same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want),
+                    q8_what + how + ": 150 tokens, the fused layers == the generic layers == DSpark's rounds" +
+                        (sampled ? " (sampled)" : " (greedy)"));
+            }
+          }
+          test_wide_round_rows(q8_gguf, q8_what + ", far tiles", past, far);
+        }
         // Its prompt passes (the kernels of this head shape through the layers), on this file and on one with its
         // heads whose every dense projection is Q8_0 beside NVFP4 and Q8_0 experts: over FP8 caches that file's
         // prompt passes take the output projection's 8-bit rows from the attention kernel (option attn_out_q8).
