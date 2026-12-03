@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -49,52 +48,6 @@ namespace {
 
 constexpr size_t kProfileCacheEntries = 8;
 
-struct TensorSig {
-  bool present = false;
-  const void* data = nullptr;
-  int dtype = 0;
-  int ndim = 0;
-  std::array<int64_t, 3> shape = {0, 0, 0};
-  size_t nbytes = 0;
-  uint64_t sample = 0;
-  bool operator==(const TensorSig&) const = default;
-};
-
-struct LayerSig {
-  std::array<TensorSig, 5> tensors;
-  bool operator==(const LayerSig&) const = default;
-};
-
-TensorSig make_tensor_sig(const flyx_tensor_view* v, bool whole) {
-  TensorSig s{};
-  if (!v) return s;
-  s.present = true;
-  s.data = v->data;
-  s.dtype = v->dtype;
-  s.ndim = v->ndim;
-  s.shape[0] = v->shape[0];
-  s.shape[1] = v->shape[1];
-  s.shape[2] = v->shape[2];
-  s.nbytes = v->nbytes;
-  if (v->data && v->nbytes) {
-    const auto* bytes = static_cast<const unsigned char*>(v->data);
-    constexpr size_t kSample = 32;
-    if (v->nbytes <= 3 * kSample) {
-      s.sample = fingerprint_bytes(kFingerprintSeed, bytes, v->nbytes);
-    } else {
-      uint64_t h = fingerprint_bytes(kFingerprintSeed, bytes, kSample);
-      if (whole) h = fingerprint_bytes(h, bytes + (v->nbytes - kSample) / 2, kSample);
-      s.sample = fingerprint_bytes(h, bytes + v->nbytes - kSample, kSample);
-    }
-  }
-  return s;
-}
-
-struct FingerprintCacheEntry {
-  std::vector<LayerSig> key;
-  uint64_t print = 0;
-};
-
 struct ProfileCacheKey {
   std::filesystem::path file;
   uint64_t print = 0;
@@ -116,41 +69,15 @@ std::mutex& cpu_profile_cache_mutex() {
   return mu;
 }
 
-std::vector<FingerprintCacheEntry>& fingerprint_cache() {
-  static std::vector<FingerprintCacheEntry> cache;
-  return cache;
-}
-
 std::vector<ProfileCacheEntry>& profile_file_cache() {
   static std::vector<ProfileCacheEntry> cache;
   return cache;
 }
 
-uint64_t cached_offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
+// A tensor view can be reused at the same address by another load. Hash the canonical bytes before consulting the
+// profile-file memo, which is keyed by this fingerprint.
+uint64_t offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
   auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
-  std::vector<LayerSig> sigs;
-  sigs.reserve(ordered.size());
-  for (const flyx_moe_block* f : ordered) {
-    const int g = first(*f);
-    sigs.push_back({{
-        make_tensor_sig(d.weights[f->router].t, true),
-        make_tensor_sig(f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr, true),
-        make_tensor_sig(d.weights[g].t, false),
-        make_tensor_sig(d.weights[f->down].t, false),
-        make_tensor_sig(f->separate_gate_up ? d.weights[f->up].t : nullptr, false),
-    }});
-  }
-  {
-    std::lock_guard lock(cpu_profile_cache_mutex());
-    auto& cache = fingerprint_cache();
-    for (auto it = cache.begin(); it != cache.end(); ++it) {
-      if (it->key == sigs) {
-        const uint64_t hit = it->print;
-        if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
-        return hit;
-      }
-    }
-  }
   uint64_t print = kFingerprintSeed;
   for (const flyx_moe_block* f : ordered) {
     const int g = first(*f);
@@ -159,18 +86,6 @@ uint64_t cached_offload_fingerprint(const flyx_model_desc& d, const std::vector<
                                         d.weights[g].t, d.weights[f->down].t};
     for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
     print = fingerprint_tensor(print, f->separate_gate_up ? d.weights[f->up].t : nullptr, false);
-  }
-  {
-    std::lock_guard lock(cpu_profile_cache_mutex());
-    auto& cache = fingerprint_cache();
-    auto it = std::find_if(cache.begin(), cache.end(), [&](const FingerprintCacheEntry& e) { return e.key == sigs; });
-    if (it != cache.end()) {
-      it->print = print;
-      if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
-    } else {
-      cache.insert(cache.begin(), {std::move(sigs), print});
-      if (cache.size() > kProfileCacheEntries) cache.pop_back();
-    }
   }
   return print;
 }
@@ -261,7 +176,7 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
     ordered.push_back(&f);
   }
   if (layers.empty()) return;
-  const uint64_t print = cached_offload_fingerprint(d, ordered);
+  const uint64_t print = offload_fingerprint(d, ordered);
   std::vector<ProfileLayer> profile;
   bool has_prior = true;
   std::vector<std::span<const uint16_t>> priors;
