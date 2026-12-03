@@ -17,8 +17,9 @@
 #                                 ($OUT/cards.json: tiers_table.py --cards merges several models' into one table)
 #   run_tiers.sh pack   CONFIG TIER [DRAFTER...]   the tier packed with its drafters, in order (default: the
 #                                 measured order, tiers_table.py --order), into $OUT/pack (flyx pack), then run as a
-#                                 user would: the packed file with no flag against the GGUF with the first drafter
-#                                 named, and the packed file plain against plain decoding, text byte for byte
+#                                 user would: the packed file naming no drafter against the GGUF with the first
+#                                 drafter named (both with prompt lookup off: the packed file's drafts its drafter's),
+#                                 and the packed file plain against plain decoding, text byte for byte
 #   run_tiers.sh manifest CONFIG  $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit): per card the
 #                                 tiers to publish it with, for flyx run to pick from (README step 7)
 #   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
@@ -200,17 +201,20 @@ start_sampler() {
   nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$1" &
   sampler=$!
 }
-# stop_sampler [FILE]: the sampler stopped; with FILE, 1 where it had ended by itself with an error (not killed here:
-# 143) or FILE holds no samples or a line that is no MiB ([N/A]): its peak would be no peak
+# stop_sampler [FILE]: the sampler stopped; with FILE, 1 where it had ended by itself (it stopped sampling, whatever
+# its status), or killed here ended with another status than 143 or 0, or FILE holds no sample above 0 MiB or a line
+# that is no MiB ([N/A]): its peak would be no peak
 stop_sampler() {
-  local st=143
+  local st=143 ran=1
   if [ -n "$sampler" ]; then
-    kill "$sampler" 2> /dev/null || true
-    wait "$sampler" 2> /dev/null
-    st=$? sampler=
+    kill "$sampler" 2> /dev/null || ran=
+    st=0
+    wait "$sampler" 2> /dev/null || st=$?
+    sampler=
   fi
   [ $# = 0 ] && return 0
-  { [ "$st" = 143 ] || [ "$st" = 0 ]; } && grep -qE '^[0-9]+$' "$1" && ! grep -qvE '^([0-9]+)?$' "$1"
+  [ -n "$ran" ] && { [ "$st" = 143 ] || [ "$st" = 0 ]; } && grep -qE '^0*[1-9][0-9]*$' "$1" &&
+    ! grep -qvE '^([0-9]+)?$' "$1"
 }
 trap stop_sampler EXIT
 trap 'stop_sampler; exit 130' INT TERM
@@ -341,7 +345,7 @@ flag_words() {
   local flags w i
   kind="" has_file=0 nospec=0 drafter_file=""
   flags=$(drafter_flags "$1") || return 1
-  read -r -a w <<< "$flags"
+  read -r -d '' -a w <<< "$flags" || true  # every line's words, as flyx run gets them (-d '': to the end)
   for ((i = 0; i < ${#w[@]}; i++)); do
     case ${w[i]} in
       --drafter) kind=${w[i + 1]:-} ;;
@@ -430,17 +434,19 @@ pack() {
     grep -v "^  $tier " "$dir/mismatches.txt" > "$dir/mismatches.txt.tmp"
     mv "$dir/mismatches.txt.tmp" "$dir/mismatches.txt"
   fi
-  # The file is packed into unverified/ and moved into pack/ (what manifest and verify read, its drafters from its
-  # own header) once its texts matched: a pack that fails leaves no file of the tier there.
-  local flyx_name rec=()
+  # The file is packed into unverified/<this run's PID>/ (another pack of the tier running beside it has its own) and
+  # moved into pack/ (what manifest and verify read, its drafters from its own header) once its texts matched: a pack
+  # that fails leaves no file of the tier there.
+  local flyx_name rec=() stage=$dir/unverified/$$
   flyx_name=$(basename "${file%.gguf}").flyx
-  local packed=$dir/unverified/$flyx_name
-  rm -f "$dir/$flyx_name" "$packed"
-  mkdir -p "$dir/unverified"
+  local packed=$stage/$flyx_name
+  rm -rf "$stage"
+  rm -f "$dir/$flyx_name"
+  mkdir -p "$stage"
   if [ ${#named[@]} -gt 0 ]; then
     python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
-      > "$dir/unverified/$tier.json" || return 1
-    rec=(--recommended "$dir/unverified/$tier.json")
+      > "$stage/$tier.json" || return 1
+    rec=(--recommended "$stage/$tier.json")
   fi
   if ! "$BIN/flyx" pack "$path" "${files[@]}" "${rec[@]}" -o "$packed" \
        > "$dir/$tier.pack.out" 2> "$dir/$tier.pack.err"; then
@@ -450,17 +456,23 @@ pack() {
   echo "$tier: $packed (${words[*]}), $(wc -c < "$packed" | tr -d ' ') bytes"
   if [ ${#named[@]} -eq 0 ]; then
     echo "$tier: packed with no drafter, nothing to compare it with"
-    mv "$packed" "$dir/$flyx_name"
+    mv "$packed" "$dir/$flyx_name" ||
+      { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
+    rm -rf "$stage"
     return 0
   fi
   word=${words[0]} flags=$first_flags drafter=${named[0]%%=*}
   source "$FLYX_SRC/bench/drafters_27b_common.sh"
   for wl in code cache list reason; do
     set_workload_args "$wl"
-    "$BIN/flyx" run "$packed" "${workload_args[@]}" > "$dir/$tier.packed.$wl.out" 2> "$dir/$tier.packed.$wl.err"
+    # prompt lookup off in both drafted runs: the packed file's drafts are then its drafter's (--drafted), and the two
+    # speeds compare
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup > "$dir/$tier.packed.$wl.out" \
+      2> "$dir/$tier.packed.$wl.err"
     a=$?
     # shellcheck disable=SC2086  # flags are words
-    "$BIN/flyx" run "$path" "${workload_args[@]}" $flags > "$dir/$tier.gguf.$wl.out" 2> "$dir/$tier.gguf.$wl.err"
+    "$BIN/flyx" run "$path" "${workload_args[@]}" $flags --no-lookup > "$dir/$tier.gguf.$wl.out" \
+      2> "$dir/$tier.gguf.$wl.err"
     b=$?
     "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-spec > "$dir/$tier.plain.$wl.out" 2> "$dir/$tier.plain.$wl.err"
     c=$?
@@ -471,8 +483,9 @@ pack() {
       ok=
     fi
     # Equal texts do not show that it drafted (greedy decoding is the same with any drafter or none): the packed file
-    # must say it took its first recommended drafter (this GPU gives every drafter the context asked), and its decode's
-    # report must be complete and give rounds of that drafter's, not prompt lookup's alone (tiers_table.py --drafted).
+    # must say it took its first recommended drafter (this GPU gives every drafter the context asked) and neither
+    # dropped it nor took another, and its decode's report must be complete and give drafts, no round of prompt
+    # lookup's (tiers_table.py --drafted).
     if ! python3 "$HERE/tiers_table.py" --drafted "$dir/$tier.packed.$wl.err" "$word"; then
       echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
         "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
@@ -482,7 +495,9 @@ pack() {
       "GGUF with $drafter $(tok_s "$dir/$tier.gguf.$wl.err") tok/s"
   done
   [ -n "$ok" ] || { echo "pack: $tier: $packed stays unverified, not in $dir" >&2; return 1; }
-  mv "$packed" "$dir/$flyx_name"
+  mv "$packed" "$dir/$flyx_name" ||
+    { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
+  rm -rf "$stage"
   echo "$tier: $dir/$flyx_name"
 }
 
@@ -606,8 +621,8 @@ fit_skipped() {
 }
 
 # fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/: its log
-# (.out, .err) and, once flyx has exited, .ok where it loaded or .fail where it did not (a bare .err: fit stopped while
-# it ran, not measured)
+# (.out, .err) and, once flyx has exited, .ok where it loaded or .fail where it did not (a bare .err, not measured: fit
+# stopped while it ran, or flyx was killed by a signal or failed after it had loaded)
 fit() {
   local dir=$OUT/fit t d v r flags res ram st run_dir total used others
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
@@ -652,11 +667,17 @@ fit() {
             continue
           fi
           [ "$st" = 0 ] || return 1
+          st=0
           # shellcheck disable=SC2086  # flags and ram_flags' are words
-          if "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$res" \
-               $ram > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err"; then
+          "$BIN/flyx" run "$tier_path" -p "Hello." -n 16 --ctx max $flags --vram-reserve "$res" \
+            $ram > "$run_dir/$tier.$d.out" 2> "$run_dir/$tier.$d.err" || st=$?
+          if [ "$st" = 0 ]; then
             : > "$run_dir/$tier.$d.ok"
             echo "$tier $d ${v}G ${r}G: $(grep -o 'context [0-9]* tokens' "$run_dir/$tier.$d.err" | tail -1)"
+          elif [ "$st" -ge 128 ] || grep -q -- '--ctx max: context [0-9]* tokens' "$run_dir/$tier.$d.err"; then
+            # killed by a signal, or failed once it had loaded: whether it loads is not known (a bare .err)
+            echo "$tier $d ${v}G ${r}G: exit $st, not measured (see $run_dir/$tier.$d.err)" |
+              tee -a "$dir/failures.txt" >&2
           else
             : > "$run_dir/$tier.$d.fail"
             echo "$tier $d ${v}G ${r}G: did not load" >&2  # more RAM may: flyx streams layers into it
