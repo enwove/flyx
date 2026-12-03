@@ -213,6 +213,48 @@ int main(int argc, char** argv) {
            think + json_call(R"(say\"hi\\x)", R"({"city": "Paris"})"), true);
   }
 
+  // Compact thinking (Qwen4): 0+ newlines after </think>, adjacent </tool_call><tool_call>, and partial '<' in text.
+  {
+    const TagSyntax kCompactXml{true, read_xml_call, &kXmlCallSyntax, true};
+    const std::string cthink0 = "Let me see.</think>";
+    const std::string cthink1 = "Let me see.</think>\n";
+    const std::string cthink2 = "Let me see.</think>\n\n";
+    const std::string valid_json = R"({"name": "Ada", "age": 36})";
+
+    std::string cjson = reply_grammar(kCompactXml, {}, json, true);
+    expect(g, tok, "compact json: 0 newlines after </think>", cjson, cthink0 + valid_json, true);
+    expect(g, tok, "compact json: 1 newline after </think>", cjson, cthink1 + valid_json, true);
+    expect(g, tok, "compact json: 2 newlines after </think>", cjson, cthink2 + valid_json, true);
+    expect(g, tok, "compact json: non-newline after </think>", cjson, cthink0 + " " + valid_json, false);
+
+    std::string cauto = reply_grammar(kCompactXml, kTools, rules(Rules::kAuto), true);
+    expect(g, tok, "compact auto: text directly after </think>", cauto, cthink0 + "x < y is true", true);
+    expect(g, tok, "compact auto: call directly after </think>", cauto, cthink0 + paris, true);
+    expect(g, tok, "compact auto: adjacent calls", cauto, cthink0 + paris + tokyo, true);
+    expect(g, tok, "compact auto: newline-separated calls", cauto, cthink0 + paris + "\n" + tokyo, true);
+    expect(g, tok, "compact auto: bypass without newline", cauto,
+           cthink0 + "<tool_call><function=get_stock></function></tool_call>", false);
+
+    std::string creq = reply_grammar(kCompactXml, kTools, rules(Rules::kRequired), true);
+    expect(g, tok, "compact required: adjacent calls", creq, cthink0 + paris + tokyo, true);
+    expect(g, tok, "compact required: text only rejected", creq, cthink0 + "hello", false);
+
+    std::string csingle = reply_grammar(kCompactXml, kTools, rules(Rules::kRequired, "", false), true);
+    expect(g, tok, "compact single: one call", csingle, cthink0 + paris, true);
+    expect(g, tok, "compact single: two adjacent calls rejected", csingle, cthink0 + paris + tokyo, false);
+
+    std::string cforced = reply_grammar(kCompactXml, kTools, rules(Rules::kForced, "get_time"), true);
+    expect(g, tok, "compact forced: directly after </think>", cforced, cthink0 + tokyo, true);
+
+    Rules cboth = json;
+    cboth.parallel = true;
+    std::string cboth_tag = reply_grammar(kCompactXml, kTools, cboth, true);
+    expect(g, tok, "compact json+tools: json answer", cboth_tag, cthink0 + valid_json, true);
+    expect(g, tok, "compact json+tools: adjacent calls", cboth_tag, cthink0 + paris + tokyo, true);
+    expect(g, tok, "compact json+tools: newline-separated calls", cboth_tag, cthink0 + paris + "\n" + tokyo, true);
+    expect(g, tok, "compact json+tools: free text rejected", cboth_tag, cthink0 + "hello", false);
+  }
+
   // Nothing to hold the reply to.
   if (!reply_grammar(kXml, {}, rules(Rules::kAuto), true).empty() ||
       !reply_grammar(kXml, kTools, rules(Rules::kNone), true).empty()) {

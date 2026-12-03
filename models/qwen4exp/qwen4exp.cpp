@@ -262,8 +262,13 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
       const double log_mul = v.get<double>();
       if (log_mul != 0.0) mscale = (base_af > 0.0 ? base_af : 1.0) * (1.0 + log_mul * std::log(factor));
     }
+    int truncate = 1;
+    if (m.has("rope.scaling.yarn_truncate")) {
+      require(m.at("rope.scaling.yarn_truncate").is_boolean(), "rope.scaling.yarn_truncate: not a boolean");
+      truncate = m.at("rope.scaling.yarn_truncate").get<bool>() ? 1 : 0;
+    }
     require(std::isfinite(mscale) && mscale > 0.0, "invalid YaRN attention factor");
-    a.yarn = {factor, orig_ctx, 1, beta_fast, beta_slow, mscale, ext_factor};
+    a.yarn = {factor, orig_ctx, truncate, beta_fast, beta_slow, mscale, ext_factor};
   } else {
     require(false, "rotary scaling (rope.scaling.type '" + scale_type + "') is not supported");
   }
@@ -388,7 +393,8 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
     }
   if (f.shared_inter) {
     // The backends weigh the shared expert by sigmoid(ffn_gate_inp_shexp . x): an ungated one is another model.
-    require(tables_.has(p + "ffn_gate_inp_shexp.weight"), p + "ffn_gate_inp_shexp.weight: a shared expert without its gate");
+    const std::string sr_name = p + "ffn_gate_inp_shexp.weight";
+    require(tables_.has(sr_name), sr_name + ": a shared expert without its gate");
     f.has_shared = 1;
     f.shared_gate =
         tables_.weight(p + "ffn_gate_shexp.weight", {f.shared_inter, h_});
@@ -396,7 +402,17 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
         tables_.weight(p + "ffn_up_shexp.weight", {f.shared_inter, h_});
     f.shared_down =
         tables_.weight(p + "ffn_down_shexp.weight", {h_, f.shared_inter});
-    f.shared_router = tables_.weight(p + "ffn_gate_inp_shexp.weight", {h_});
+    // Official Qwen4 MoE GGUFs (llama.cpp#33626) store ffn_gate_inp_shexp.weight as 2D [1, H] (nn.Linear(H, 1));
+    // normalize [1, H] to a zero-copy 1D [H] view so both 1D and 2D files work without backend changes.
+    if (const flyx_tensor_view* t = tables_.tensor(sr_name);
+        t && t->ndim == 2 && t->shape[0] == 1 && t->shape[1] == h_) {
+      flyx_tensor_view v = *t;
+      v.ndim = 1;
+      v.shape[0] = h_;
+      v.shape[1] = 0;
+      tables_.add_view(sr_name, v);
+    }
+    f.shared_router = tables_.weight(sr_name, {h_});
   } else {
     for (const char* name :
          {"ffn_gate_shexp.weight", "ffn_up_shexp.weight",
@@ -488,11 +504,23 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   require(nextn <= 1 && nextn < blocks, "invalid nextn_predict_layers");
   const int n = blocks - nextn;
   require(n <= kMaxLayers, "too many decoder layers");
-  // Every interval-th layer attends, the others are gated delta nets.  A file without the key has attention alone,
-  // and then no gated delta net's keys.
-  require(m.has("full_attention_interval") || !m.has("ssm.state_size"),
-          "ssm.* keys (gated delta nets) without full_attention_interval");
-  const int interval = m.count_or("full_attention_interval", 1);
+  std::vector<bool> is_attn(size_t(n), true);
+  if (m.has("attention.recurrent_layers")) {  // one flag per block, the MTP layer's too
+    const auto& flags = m.at("attention.recurrent_layers");
+    require(flags.is_array() && int(flags.size()) == blocks,
+            "attention.recurrent_layers does not match block_count");
+    for (int i = 0; i < blocks; ++i) {
+      require(flags[size_t(i)].is_boolean(), "attention.recurrent_layers: not a boolean");
+      if (i < n) is_attn[size_t(i)] = !flags[size_t(i)].get<bool>();
+    }
+  } else {
+    // Every interval-th layer attends, the others are gated delta nets.  A file without the key has attention alone,
+    // and then no gated delta net's keys.
+    require(m.has("full_attention_interval") || !m.has("ssm.state_size"),
+            "ssm.* keys (gated delta nets) without full_attention_interval");
+    const int interval = m.count_or("full_attention_interval", 1);
+    for (int i = 0; i < n; ++i) is_attn[size_t(i)] = (i + 1) % interval == 0;
+  }
   // QSA's compression ratio of each block (0: dense attention); a file without the key has none.
   const auto ratios = m.has("attention.compress_ratios") ? integers(m, "attention.compress_ratios", blocks)
                                                          : std::vector<uint64_t>(size_t(blocks), 0);
@@ -502,7 +530,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   int ple_layer = -1;
   if (m.has("ple.layers") && !m.at("ple.layers").empty()) {
     const auto layers = integers(m, "ple.layers", 1);
-    require(layers[0] < uint64_t(n) && (layers[0] + 1) % interval != 0, "invalid PLE layer");
+    require(layers[0] < uint64_t(n) && !is_attn[size_t(layers[0])], "invalid PLE layer");
     ple_layer = int(layers[0]);
   }
   require(ple_layer < 0 || tables_.has(kPleTable),
@@ -628,7 +656,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     LayerBlocks& L = layers[size_t(i)];
     if (i == ple_layer) L.ple = ple_block(p);
     if (hc_) L.hc_attn_mix = hc_block(FLYX_HC_MIX, p + "hc_attn_", rank_, eps_);
-    if ((i + 1) % interval == 0) {
+    if (is_attn[size_t(i)]) {
       require(ratios[size_t(i)] <= INT_MAX, "invalid QSA ratio");
       L.mixer = attn_block(p, int(ratios[size_t(i)]), /*draft=*/false, meta_, eps_);
     } else {
