@@ -5261,11 +5261,16 @@ void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows
 
 namespace {
 
-// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv, no low-bit copy): a warp
-// per (row, head), four heads a block, lane l holding a head's values l, l + 32, l + 64 and l + 96, and no barrier.
-// Its sums are k_rel_attn_prep's block sums over 128 threads to the bit: each 32-value quarter by warp_sum's xor tree
-// (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3) (its other
-// lanes add +0, and every sum here is of squares); maxima are exact in any order.
+// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv; a low-bit copy at head
+// dim 128 on the range grid): a warp per (row, head), four heads a block, lane l holding a head's values l, l + 32,
+// l + 64 and l + 96, and no barrier.  Its sums are k_rel_attn_prep's block sums over 128 threads to the bit: each
+// 32-value quarter by warp_sum's xor tree (as each warp there), then the quarters as block_sum's second level adds
+// them, (s0 + s2) + (s1 + s3) (its other lanes add +0, and every sum here is of squares); maxima are exact in any
+// order.  The low-bit copy is that kernel's operation for operation: the Walsh-Hadamard transform's stages in its
+// order (those within 32 values across the lanes, as its warps', then values 32 and 64 apart, a lane's own four),
+// every sum, difference, product and quotient rounded on its own as there (it fuses none: its products pass a
+// select before the sums that take them), the grid from the head's smallest and largest rotated value, and word w of
+// a position's codes built by lane w from the head's codes in the warp's part of shared memory.
 __device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
   float s[4];
 #pragma unroll
@@ -5279,7 +5284,7 @@ __global__ void __launch_bounds__(128)
                          const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
                          float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
                          int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                         float* __restrict__ r_out, KvRef kv, int pos_add) {
+                         float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base) {
   pdl_trigger();
   const int lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
   if (hidx >= nh + nkv) return;
@@ -5366,6 +5371,117 @@ __global__ void __launch_bounds__(128)
       static_cast<kv16*>(kv.v)[at + 32 * j] = __float2half_rn(vo[j]);
     }
   }
+  if (kv.kq) {  // the low-bit copy (hd 128, the range grid: rel_attn_prep launches this kernel for no other)
+    __shared__ uint8_t s_codes[4][2 * 128];
+    uint8_t* codes_k = s_codes[threadIdx.x >> 5];
+    uint8_t* codes_v = codes_k + 128;
+    float fk[4], fv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) fk[j] = ko[j], fv[j] = vo[j];
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float ok = __shfl_xor_sync(0xffffffffu, fk[j], len), ov = __shfl_xor_sync(0xffffffffu, fv[j], len);
+        fk[j] = (lane & len) ? __fsub_rn(ok, fk[j]) : __fadd_rn(fk[j], ok);
+        fv[j] = (lane & len) ? __fsub_rn(ov, fv[j]) : __fadd_rn(fv[j], ov);
+      }
+    }
+#pragma unroll
+    for (int apart = 1; apart <= 2; ++apart) {  // values 32 apart, then 64 apart
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (j & apart) continue;
+        const float ak = fk[j], bk = fk[j + apart], av = fv[j], bv = fv[j + apart];
+        fk[j] = __fadd_rn(ak, bk), fk[j + apart] = __fsub_rn(ak, bk);
+        fv[j] = __fadd_rn(av, bv), fv[j + apart] = __fsub_rn(av, bv);
+      }
+    }
+    const float inv_s = rsqrtf(float(hd));
+    const int top = (1 << kv.bits) - 1;
+    float mm[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};  // K's largest and its negation's, then V's
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      fk[j] = __fmul_rn(fk[j], inv_s), fv[j] = __fmul_rn(fv[j], inv_s);
+      mm[0] = fmaxf(mm[0], fk[j]), mm[1] = fmaxf(mm[1], -fk[j]);
+      mm[2] = fmaxf(mm[2], fv[j]), mm[3] = fmaxf(mm[3], -fv[j]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) mm[i] = fmaxf(mm[i], __shfl_xor_sync(0xffffffffu, mm[i], o));
+    }
+    float lok = -mm[1], stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
+    float lov = -mm[3], stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
+    const __half2 gridk = __floats2half2_rn(lok, stepk);
+    const __half2 gridv = __floats2half2_rn(lov, stepv);
+    lok = __low2float(gridk), stepk = __high2float(gridk);
+    lov = __low2float(gridv), stepv = __high2float(gridv);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      codes_k[lane + 32 * j] =
+          uint8_t(stepk > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(fk[j], lok), stepk))))) : 0);
+      codes_v[lane + 32 * j] =
+          uint8_t(stepv > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(fv[j], lov), stepv))))) : 0);
+    }
+    __syncwarp();
+    const StrataLayout SL(hd, kv.bits);
+    const int sslot = pos - strata_base;
+    const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
+    const int p16 = sslot & 15;
+    if (lane < SL.kwords()) {
+      uint32_t w = 0;
+      if (lane < 4 * SL.kown) {
+        const int t = lane / SL.kown, j0 = (lane % SL.kown) * SL.cph;
+        for (int c = 0; c < SL.cph; ++c) {
+          const int first = 8 * (j0 + c) + 2 * t;
+          w |= uint32_t(codes_k[first]) << (c * kv.bits);
+          w |= uint32_t(codes_k[first + 1]) << (16 + c * kv.bits);
+        }
+      } else {
+        const int t0 = (lane - 4 * SL.kown) * SL.kgpw, t_end = min(4, t0 + SL.kgpw);
+        for (int t = t0; t < t_end; ++t) {
+          for (int rr = 0; rr < SL.kleft; ++rr) {
+            const int c = (t - t0) * SL.kleft + rr;
+            const int first = 8 * (SL.kown * SL.cph + rr) + 2 * t;
+            w |= uint32_t(codes_k[first]) << (c * kv.bits);
+            w |= uint32_t(codes_k[first + 1]) << (16 + c * kv.bits);
+          }
+        }
+      }
+      kv.kq[woff + SL.k_index(p16, lane)] = w;
+    } else if (lane < kv.words) {
+      kv.kq[woff + lane * 16 + p16] = 0u;
+    }
+    if (lane < SL.vwords()) {
+      uint32_t w = 0;
+      if (lane < 8 * SL.vown) {
+        const int g = lane / SL.vown, m0 = (lane % SL.vown) * SL.cph;
+        for (int c = 0; c < SL.cph; ++c) {
+          const int first = 16 * (m0 + c) + g;
+          w |= uint32_t(codes_v[first]) << (c * kv.bits);
+          w |= uint32_t(codes_v[first + 8]) << (16 + c * kv.bits);
+        }
+      } else {
+        const int g0 = (lane - 8 * SL.vown) * SL.vgpw, g_end = min(8, g0 + SL.vgpw);
+        for (int g = g0; g < g_end; ++g) {
+          for (int rr = 0; rr < SL.vleft; ++rr) {
+            const int c = (g - g0) * SL.vleft + rr;
+            const int first = 16 * (SL.vown * SL.cph + rr) + g;
+            w |= uint32_t(codes_v[first]) << (c * kv.bits);
+            w |= uint32_t(codes_v[first + 8]) << (16 + c * kv.bits);
+          }
+        }
+      }
+      kv.vq[woff + SL.v_index(p16, lane)] = w;
+    } else if (lane < kv.words) {
+      kv.vq[woff + lane * 16 + p16] = 0u;
+    }
+    if (lane == 0) {
+      kv.kqs[size_t(sslot) * nkv + kh] = gridk;
+      kv.vqs[size_t(sslot) * nkv + kh] = gridv;
+    }
+  }
   if (kv.host_writes) host_writes_done();
 }
 
@@ -5387,10 +5503,13 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
                    cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
-  if (warp_heads && threads == 128 && !kv.kq && !(kv_sc && kv_sc->k_w && kv_sc->v_w)) {  // option attn_prep_warp
+  // Option attn_prep_warp; a low-bit copy too where that kernel writes one: head dim 128 (a lane a word of a
+  // position's codes) and the range grid.
+  const bool warp_copy = !kv.kq || (hd == 128 && kv.grid == 0 && kv.words <= 32);
+  if (warp_heads && threads == 128 && warp_copy && !(kv_sc && kv_sc->k_w && kv_sc->v_w)) {
     k_rel_attn_prep_warp<<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
         q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor, log_alpha,
-        nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add);
+        nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
     return;
   }
   const size_t smem = kv.kq ? size_t(2) * size_t(hd) * sizeof(float) : 0;

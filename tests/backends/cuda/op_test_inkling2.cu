@@ -1908,18 +1908,43 @@ void test_inkling2_rel_attn() {
   }
 }
 
+namespace {
+
+// fmaxf of z[0] and z[1] taken both ways, as the device computes them.
+__global__ void k_fmax_both_ways(const float* z, float* out) {
+  out[0] = fmaxf(z[0], z[1]);
+  out[1] = fmaxf(z[1], z[0]);
+}
+
+}  // namespace
+
 void test_inkling2_rel_strata() {
   std::printf("inkling2 rel_bias_table + attention_strata (RelStrata)\n");
   struct Case {
     int hd, nh, nkv, d_rel, rel_extent, ctx, rows, bits;
     bool fp8;
   };
+  {  // The warp prep takes a head's largest and smallest rotated value in another order than the block prep: the
+     // same value in any order where fmaxf picks the same one of +0 and -0 whichever comes first.
+    float* dz = up(Vec{0.0, -0.0});
+    float* dm = dev<float>(2);
+    k_fmax_both_ways<<<1, 1>>>(dz, dm);
+    CK(cudaDeviceSynchronize());
+    uint32_t bits[2];
+    CK(cudaMemcpy(bits, dm, sizeof bits, cudaMemcpyDeviceToHost));
+    std::printf("  %-4s fmaxf(+0, -0) == fmaxf(-0, +0) on this device (0x%08x, 0x%08x)\n",
+                bits[0] == bits[1] ? "ok" : "FAIL", bits[0], bits[1]);
+    g_fail += bits[0] != bits[1];
+    cudaFree(dz);
+    cudaFree(dm);
+  }
   const Case cases[] = {
       {128, 12, 4, 16, 64, 260, 8, 2, true},   // Inkling-2 shape (hd=128, G=3), 2-bit FP8 + hot cache
       {128, 12, 4, 16, 64, 260, 8, 2, false},  // Inkling-2 shape (hd=128, G=3), 2-bit binary16
       {128, 12, 4, 16, 64, 701, 16, 2, true},  // Inkling-2 shape, 16 rows (prompt lookup's widest round), 2-bit FP8
       {128, 12, 4, 16, 64, 260, 6, 3, true},   // Inkling-2 shape (hd=128, G=3), 3-bit packed CTA FP8
       {128, 12, 4, 16, 64, 190, 5, 4, false},  // Inkling-2 shape (hd=128, G=3), 4-bit binary16
+      {128, 6, 2, 16, 64, 140, 5, 2, false},   // hd=128, G=3, six query heads: a warp-prep block of query and KV heads
       {64, 6, 2, 8, 32, 140, 5, 2, true},      // hd=64, G=3, 2-bit FP8
   };
   for (const Case& c : cases) {
@@ -1999,11 +2024,94 @@ void test_inkling2_rel_strata() {
                       std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
       std::printf("  %-4s rel_attn_prep strata_base=16 staged==direct (%s)\n", eq ? "ok" : "FAIL", tag.c_str());
       if (!eq) ++g_fail;
+      if (c.hd == 128) {  // option attn_prep_warp, staged: the words and grids written direct
+        CK(cudaMemset(staged.kq, 0xcd, sw * sizeof(uint32_t)));
+        CK(cudaMemset(staged.vq, 0xcd, sw * sizeof(uint32_t)));
+        CK(cudaMemset(staged.kqs, 0xcd, sg * sizeof(__half2)));
+        CK(cudaMemset(staged.vqs, 0xcd, sg * sizeof(__half2)));
+        rel_attn_prep(dq_in + size_t(base) * q_dim, q_dim, dk_in + size_t(base) * kv_dim, kv_dim,
+                      dv_in + size_t(base) * kv_dim, kv_dim, dr_in + size_t(base) * c.nh * c.d_rel, c.nh * c.d_rel,
+                      d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, nr, Pb,
+                      kPosPosition, false, dq_out + size_t(base) * q_dim, dr_out + size_t(base) * c.nh * c.d_rel,
+                      staged, 0, 0, base, nullptr, true);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
+        const bool weq = std::equal(skq.begin(), skq.end(), kq_all.begin() + ptrdiff_t(woff)) &&
+                         std::equal(svq.begin(), svq.end(), vq_all.begin() + ptrdiff_t(woff)) &&
+                         std::memcmp(skqs.data(), kqs_all.data() + goff, sg * sizeof(__half2)) == 0 &&
+                         std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
+        std::printf("  %-4s rel_attn_prep attn_prep_warp strata_base=16 staged==direct (%s)\n", weq ? "ok" : "FAIL",
+                    tag.c_str());
+        if (!weq) ++g_fail;
+      }
       cudaFree(Pb);
       cudaFree(staged.kq);
       cudaFree(staged.vq);
       cudaFree(staged.kqs);
       cudaFree(staged.vqs);
+    }
+    // 1b. Option attn_prep_warp (head dim 128) writes the block prep's low-bit copy: every word of codes and every
+    //     grid, with the K/V cache, its scales, q and r, each from buffers filled alike first so that a value either
+    //     failed to write shows.  The buffers end as they were.
+    if (c.hd == 128) {
+      const size_t kv_bytes = nv * (c.fp8 ? 1 : 2), ngrid = size_t(cap) * c.nkv;
+      const size_t q_bytes = size_t(total) * q_dim * 4, r_bytes = size_t(total) * c.nh * c.d_rel * 4;
+      struct Buf {
+        void* p;
+        size_t bytes;
+        int fill;
+      };
+      std::vector<Buf> bufs = {{dkq, ncode * 4, 0xcd},
+                               {dvq, ncode * 4, 0xcd},
+                               {dkqs, ngrid * sizeof(__half2), 0xcd},
+                               {dvqs, ngrid * sizeof(__half2), 0xcd},
+                               {dK, kv_bytes, 0x7b},
+                               {dV, kv_bytes, 0x7b},
+                               {dq_out, q_bytes, 0xff},
+                               {dr_out, r_bytes, 0xff}};
+      if (c.fp8) {
+        bufs.push_back({dKs, ngrid * 4, 0xff});
+        bufs.push_back({dVs, ngrid * 4, 0xff});
+      }
+      auto take = [&] {
+        std::vector<uint8_t> all;
+        for (const Buf& b : bufs) {
+          const size_t at = all.size();
+          all.resize(at + b.bytes);
+          CK(cudaMemcpy(all.data() + at, b.p, b.bytes, cudaMemcpyDeviceToHost));
+        }
+        return all;
+      };
+      auto shot = [&](bool warp) {
+        for (const Buf& b : bufs) CK(cudaMemset(b.p, b.fill, b.bytes));
+        rel_attn_prep(dq_in, q_dim, dk_in, kv_dim, dv_in, kv_dim, dr_in, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip,
+                      rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, total, P0, kPosPosition, false,
+                      dq_out, dr_out, kv, 0, 0, 0, nullptr, warp);
+        CK(cudaDeviceSynchronize());
+        return take();
+      };
+      CK(cudaDeviceSynchronize());
+      const std::vector<uint8_t> before = take(), block = shot(false), warp = shot(true);
+      size_t at = 0, first_diff = 0, diffs = 0;
+      for (const Buf& b : bufs) {
+        for (size_t i = 0; i < b.bytes; ++i)
+          if (block[at + i] != warp[at + i] && !diffs++) first_diff = at + i;
+        at += b.bytes;
+      }
+      std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s): %d positions' low-bit copy (words, grids), "
+                  "K/V cache%s, q, r",
+                  diffs ? "FAIL" : "ok", tag.c_str(), total, c.fp8 ? " and scales" : "");
+      if (diffs) std::printf(": %zu bytes differ, the first at %zu of %zu", diffs, first_diff, block.size());
+      std::printf("\n");
+      g_fail += diffs != 0;
+      at = 0;
+      for (const Buf& b : bufs) {
+        CK(cudaMemcpy(b.p, before.data() + at, b.bytes, cudaMemcpyHostToDevice));
+        at += b.bytes;
+      }
     }
 
     // 2. rel_bias_table vs float64 dot product.

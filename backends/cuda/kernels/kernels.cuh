@@ -261,7 +261,8 @@ struct KernelOptions {
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
                                    // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
-  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
+                                   // a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
