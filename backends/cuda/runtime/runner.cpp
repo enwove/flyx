@@ -750,6 +750,16 @@ int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_
   return n;
 }
 
+int32_t expert_cold_bytes(flyx_bmodel* m, double* out, int32_t n_out) {
+  if (!m || !out || n_out <= 0 || !m->offload) return 0;
+  int32_t n = 0;
+  guarded([&] {
+    n = m->offload->expert_cold_bytes(m->opt.gpu_experts, out, n_out);
+    return 0;
+  });
+  return n;
+}
+
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample) {
   flyx_prefill_input in{};
   in.tokens = tokens;

@@ -1154,6 +1154,161 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
   return n;
 }
 
+int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
+  std::shared_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  if (histograms_.empty() || split_.empty() || n_out <= 0 || granule_ == 0) return 0;
+  int most = 0;
+  for (const auto& g : split_) most = std::max(most, g.experts);
+  const int n = std::min(n_out, most + 1);
+  if (n <= 0) return 0;
+
+  // Target-only per-slot routing weight (sum(target_top_ks) * share) for each bank; draft-only banks are excluded.
+  std::map<std::pair<int, int>, std::vector<double>> bank_slot_weights;
+  bool any_target_bank = false;
+  for (const auto& [pair, h] : histograms_) {
+    uint64_t target_slots = 0;
+    for (int k : h.target_top_ks) target_slots += uint64_t(std::max(1, k));
+    if (target_slots == 0) continue;
+    any_target_bank = true;
+    const size_t e = h.order.id.size();
+    if (e == 0) continue;
+    double total = 0.0;
+    for (uint64_t v : h.order.scores) total += double(v);
+    std::vector<double> w(e, 0.0);
+    for (size_t slot = 0; slot < e; ++slot) {
+      const size_t id = size_t(h.order.id[slot]);
+      const double share = total > 0.0 ? double(h.order.scores[id]) / total : 1.0 / double(e);
+      w[slot] = double(target_slots) * share;
+    }
+    bank_slot_weights.emplace(pair, std::move(w));
+  }
+  if (!any_target_bank && resident_routed_slots_ == 0) return 0;
+
+  const int cur = count_ >= 0 ? count_ : (cur_cap >= 0 ? cur_cap : most);
+  const auto was = split_at(cur);
+  auto formula = [&](const std::map<int, std::pair<int, int>>& split, int cap, const Plane& plane) -> size_t {
+    const auto it = split.find(plane.weight);
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{cap, INT_MAX};
+    if (hot >= all) return plane.hot.size();
+    const size_t slots =
+        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
+    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
+  };
+
+  // Precompute per-plane page-move order (identical to set_resident()) and prefix cold-byte deltas so evaluating
+  // every candidate cap n = 0 .. n - 1 is O(1) per plane.
+  struct PlaneCurve {
+    size_t idx = 0;
+    size_t had = 0;
+    size_t base_formula = 0;
+    int64_t clamped = 0;
+    int64_t stopped = 0;
+    double base_host_bytes = 0.0;
+    std::vector<double> grow_save;   // grow_save[k]: host bytes saved by promoting k hottest host pages
+    std::vector<double> shrink_add;  // shrink_add[k]: host bytes added by evicting k coldest device pages
+  };
+  std::vector<PlaneCurve> curves;
+  curves.reserve(planes_.size());
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    const Plane& plane = planes_[i];
+    if (plane.hot.empty() || plane.stride == 0) continue;  // permanently device-resident plane: 0 host bytes
+    // Aggregate target slot weights and set_resident() demand scores for banks holding this plane.
+    std::vector<double> slot_w;
+    std::vector<uint64_t> scores;
+    for (const auto& [pair, h] : histograms_) {
+      if (!holds(pair, plane.weight)) continue;
+      scores.resize(std::max(scores.size(), h.order.id.size()), 0);
+      for (size_t slot = 0; slot < h.order.id.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+      if (const auto wit = bank_slot_weights.find(pair); wit != bank_slot_weights.end()) {
+        slot_w.resize(std::max(slot_w.size(), wit->second.size()), 0.0);
+        for (size_t slot = 0; slot < wit->second.size(); ++slot) slot_w[slot] += wit->second[slot];
+      }
+    }
+    if (slot_w.empty()) continue;  // draft-only plane: excluded from target cold bytes
+
+    PlaneCurve pc;
+    pc.idx = i;
+    pc.base_formula = formula(was, cur, plane);
+    pc.clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
+    pc.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
+
+    std::vector<double> page_bytes(plane.hot.size(), 0.0);
+    std::vector<std::pair<double, size_t>> dev_by, host_by;
+    for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+      const size_t p_start = pg * granule_;
+      const size_t p_end_w = std::min(p_start + granule_, slot_w.size() * plane.stride);
+      double b = 0.0;
+      for (size_t off = p_start; off < p_end_w;) {
+        const size_t s = off / plane.stride;
+        const size_t next = std::min(p_end_w, (s + 1) * plane.stride);
+        b += slot_w[s] * double(next - off);
+        off = next;
+      }
+      page_bytes[pg] = b;
+
+      const size_t p_end_s = std::min(p_start + granule_, scores.size() * plane.stride);
+      double demand = 0.0;
+      if (plane.is_scale) {
+        double peak = 0.0;
+        for (size_t off = p_start; off < p_end_s;) {
+          const size_t s = off / plane.stride;
+          peak = std::max(peak, double(scores[s]));
+          off = std::min(p_end_s, (s + 1) * plane.stride);
+        }
+        demand = peak * double(granule_);
+      } else {
+        for (size_t off = p_start; off < p_end_s;) {
+          const size_t s = off / plane.stride;
+          const size_t next = std::min(p_end_s, (s + 1) * plane.stride);
+          demand += double(scores[s]) * double(next - off);
+          off = next;
+        }
+      }
+      if (plane.hot[pg]) {
+        dev_by.emplace_back(demand, pg);
+      } else {
+        pc.base_host_bytes += b;
+        host_by.emplace_back(demand, pg);
+      }
+    }
+    pc.had = dev_by.size();
+    std::sort(dev_by.begin(), dev_by.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first < b.first : a.second > b.second;
+    });
+    std::sort(host_by.begin(), host_by.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    pc.grow_save.assign(host_by.size() + 1, 0.0);
+    for (size_t k = 0; k < host_by.size(); ++k) pc.grow_save[k + 1] = pc.grow_save[k] + page_bytes[host_by[k].second];
+    pc.shrink_add.assign(dev_by.size() + 1, 0.0);
+    for (size_t k = 0; k < dev_by.size(); ++k) pc.shrink_add[k + 1] = pc.shrink_add[k] + page_bytes[dev_by[k].second];
+    curves.push_back(std::move(pc));
+  }
+
+  for (int cap = 0; cap < n; ++cap) {
+    const auto split = split_at(cap);
+    double total_b = 0.0;
+    for (const auto& pc : curves) {
+      const Plane& plane = planes_[pc.idx];
+      const int64_t wanted = int64_t(formula(split, cap, plane)) - int64_t(pc.base_formula) + int64_t(pc.had) +
+                             pc.clamped - pc.stopped;
+      const size_t target = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
+      if (target == pc.had) {
+        total_b += pc.base_host_bytes;
+      } else if (target > pc.had) {
+        const size_t k = std::min(target - pc.had, pc.grow_save.size() - 1);
+        total_b += std::max(0.0, pc.base_host_bytes - pc.grow_save[k]);
+      } else {
+        const size_t k = std::min(pc.had - target, pc.shrink_add.size() - 1);
+        total_b += pc.base_host_bytes + pc.shrink_add[k];
+      }
+    }
+    out[cap] = total_b;
+  }
+  return n;
+}
+
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);

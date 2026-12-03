@@ -1738,6 +1738,13 @@ typedef struct flyx_backend_api {
    * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
    * (the planner then prices the fetch at the link's rate). */
   int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
+  /* ABI 75: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
+   * n = 0 .. n_out - 1 under the placement owner's actual page layout (mapped split_at, page quantization via
+   * mapped_layer_resident_slots / mapped_plane_device_pages, per-plane host-page overlap, target-only visits weighted
+   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks).  Caps on a page plateau that move
+   * no host pages onto the device report identical values (zero byte delta).  Returns entries written (at most n_out;
+   * 0 when no mapped expert space is active).  Reads only: no page moves. */
+  int32_t (*expert_cold_bytes)(flyx_bmodel* m, double* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

@@ -3812,6 +3812,35 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/1e15,
          /*mapped_bpms=*/1e9, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
          "hybrid mode 1 fast mapped and fast hybrid_dot keeps drafter");
+
+  // (j) H3 page plateau: mapped path with slow reads, but expert_cold_bytes shows zero byte delta between
+  //     resident cap 2 and reclaimed cap 4 -> zero latency credit -> keeps winning 15 ms drafter.
+  static bool s_plateau = false;
+  auto* orig_bytes = delegated->expert_cold_bytes;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, double* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (s_plateau) {
+      for (int i = 0; i < 5; ++i) out[i] = 40000.0;
+    } else {
+      out[0] = 40000.0;
+      out[1] = 40000.0;
+      out[2] = 40000.0;
+      out[3] = 20000.0;
+      out[4] = 0.0;
+    }
+    return 5;
+  };
+  s_plateau = true;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "mapped page plateau gives zero credit and keeps drafter");
+  // (k) H3 page boundary: same slow mapped reads, expert_cold_bytes drops from 40000 B at cap 2 to 0 B at cap 4 ->
+  //     reclaim saves 40 ms (> 5 ms drafter gain) -> drops drafter.
+  s_plateau = false;
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "mapped page boundary credits cold-byte drop and drops drafter");
+  delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;
   delegated->link_rate = orig_link;

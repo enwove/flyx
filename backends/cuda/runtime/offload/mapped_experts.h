@@ -118,6 +118,10 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
+  // Reads only (ABI 75, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token
+  // under set_resident(n)'s actual page placement (split_at, page quantization, per-plane host-page overlap, target
+  // visits weighted by sum(top_k), excluding permanently resident planes and draft-only banks).
+  int cold_bytes(int cur_cap, double* out, int n_out) const;
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows, bool drafted = true);
