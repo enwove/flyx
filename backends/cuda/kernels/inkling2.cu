@@ -5057,6 +5057,11 @@ constexpr int kAttnRelMaxSplits = 48;
 static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
               "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
 
+// Whether a launch at this head shape is the grouped round kernel's (k_rel_round_gqa: both dispatchers' branch).
+bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {
+  return hd == 128 && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead;
+}
+
 // Option attn_round_far: the far rule's `least` for a round's launch over cache `kv` (0: the launch has no far
 // kernel): a layer without a sliding window over a cache of a slot a position, in a launch whose partial buffer
 // holds the far partials after `slots` near splits (a round's: kRoundSplits; a prompt pass's last rows have none).
@@ -5154,7 +5159,7 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    if (!win.state && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
+    if (!win.state && rel_round_shape(L, HD, nh, nkv, d_rel)) {
       const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
       const bool on_side = L.side && L.st == L.side->st;
       // Split GEMMs and attention use these zero-between-launch counters on the same stream. Some scratch
@@ -5262,7 +5267,7 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
   if (out) dst.y = out;
   else dst = split_out(L, rows, nh * HD, q8);
   if constexpr (HD == 128) {
-    if (nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
+    if (rel_round_shape(L, HD, nh, nkv, d_rel)) {
       const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
       const bool on_side = L.side && L.st == L.side->st;
       int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
@@ -6040,18 +6045,22 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
   return k;
 }
 // What of a table's caches picks rel_attention_seqs' round kernels for `slots` splits a row: whether the lean key
-// loop takes every one (rel_round_steps), and whether every one holds a slot a position (rel_round_far_least).
+// loop takes every one (rel_round_steps), whether every one holds a slot a position (rel_round_far_least), and
+// whether some do and others are rings (`mixed`).
 struct RelSeqsRound {
-  bool steps = true, slot_a_position = true;
-  int number() const { return int(steps) | int(slot_a_position) << 1; }
+  bool steps = true, slot_a_position = true, mixed = false;
+  int number() const { return int(steps) | int(slot_a_position) << 1 | int(mixed) << 2; }
 };
 RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
   RelSeqsRound k;
+  bool any_slot_a_position = false;
   for (int r = 0; r < rows; ++r) {
     if (seqs[r].rows <= 0) continue;
     k.steps = k.steps && rel_round_steps(seqs[r].kv, slots);
     k.slot_a_position = k.slot_a_position && seqs[r].kv.ring <= 0;
+    any_slot_a_position = any_slot_a_position || seqs[r].kv.ring <= 0;
   }
+  k.mixed = any_slot_a_position && !k.slot_a_position;
   return k;
 }
 }  // namespace
@@ -6119,7 +6128,14 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
-  const RelSeqsRound round = rel_seqs_round(seqs, rows, std::min(std::max(1, splits), kAttnRelMaxSplits));
+  const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, slots);
+  // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
+  // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
+  // (each row keeps its own launch's bits).
+  if (round.mixed && rel_round_shape(L, hd, nh, nkv, d_rel) &&
+      rel_round_far_least(L, true, rel_extent, window, splits, slots) > 0)
+    return false;
   const bool steps = round.steps, slot_a_position = round.slot_a_position;
   switch (hd) {
     case 32:

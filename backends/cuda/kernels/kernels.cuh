@@ -2487,9 +2487,10 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 // the partials and the output (out, or with out == nullptr the fused split_out of the launch's rows: q8 as
 // rel_attention's), at position P->position + r over its sequence's keys.  Each row the bits rel_attention gives it
 // in a launch of its sequence's own (the same kernels and splits; the per-head kernel with one row a block, which
-// gives a row the same bits as four).  false (nothing ran): FP8 and binary16 caches together, or a head dim
-// rel_attention does not take.  What of the table picks its kernels or a launch parameter is part of
-// rel_seqs_kernels.
+// gives a row the same bits as four).  false (nothing ran): FP8 and binary16 caches together; a head dim
+// rel_attention does not take; or, where a sequence's own launch would take far key tiles on tensor cores (option
+// attn_round_far: rel_attention's condition), caches of a slot a position together with ring caches, whose launch
+// has no far kernel.  What of the table picks its kernels or a launch parameter is part of rel_seqs_kernels.
 bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
                         const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
                         int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
@@ -2497,11 +2498,11 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 
 // What of a table (the host's copy, `rows` entries) picks the kernels and launch parameters of rel_attn_prep_seqs
 // and of rel_attention_seqs with `splits` splits: its sequences' caches' kind (FP8 or binary16, with a low-bit copy
-// or without, the copy's layout, a slot a position or a ring, the lean key loop's or not).  Tables of equal values
-// launch the same kernels, to read their own entries: a caller that keeps a launch for other tables (a graph of a
-// round's rows) keeps it for those.  -1: sequences the two do not take together (they return false).  A launcher of
-// several sequences' rows that comes to pick a kernel or a launch parameter by something else of its table gives
-// that a part of this value in the same change.
+// or without, the copy's layout, a slot a position, a ring or both kinds, the lean key loop's or not).  Tables of
+// equal values launch the same kernels, to read their own entries: a caller that keeps a launch for other tables (a
+// graph of a round's rows) keeps it for those.  -1: sequences neither takes together (they return false).  A
+// launcher of several sequences' rows that comes to pick a kernel or a launch parameter by something else of its
+// table gives that a part of this value in the same change.
 int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits);
 
 // shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as

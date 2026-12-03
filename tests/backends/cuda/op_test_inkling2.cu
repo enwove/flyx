@@ -6409,11 +6409,13 @@ struct RelSeqsShape {
 };
 // A sequence of a launch: its rows, its position before them, the rows of no sequence before it in the launch,
 // whether it is a round that writes its next window itself (a plain round's: next_sel kSlotNext, skip kSkipIfStopped),
-// and the bits of the low-bit copy its cache has beside the exact K/V (0: none).
+// the bits of the low-bit copy its cache has beside the exact K/V (0: none), and the slots of its cache where they
+// are not the shape's (0: a slot a position; -1: the shape's).
 struct RelSeqSpec {
   int rows, position, gap = 0;
   bool direct = false, stopped = false;
   int copy = 0;
+  int ring = -1;
 };
 
 std::vector<uint8_t> device_bytes(const void* p, size_t n) {
@@ -6461,6 +6463,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     first[size_t(i)] = R;
     R += specs[size_t(i)].rows;
   }
+  auto ring_of = [&](int i) { return specs[size_t(i)].ring >= 0 ? specs[size_t(i)].ring : c.ring; };
   float* d_qin = up(randv(size_t(R) * q_dim, 1.0));
   float* d_kin = up(randv(size_t(R) * kv_dim, 1.0));
   float* d_vin = up(randv(size_t(R) * kv_dim, 1.0));
@@ -6488,7 +6491,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   std::vector<size_t> slots(specs.size());
   for (int i = 0; i < n; ++i) {
     const RelSeqSpec& q = specs[size_t(i)];
-    const size_t cap = c.ring > 0 ? size_t(c.ring) : size_t(q.position + q.rows + 16), e = cap * kv_dim;
+    const size_t cap = ring_of(i) > 0 ? size_t(ring_of(i)) : size_t(q.position + q.rows + 16), e = cap * kv_dim;
     slots[size_t(i)] = cap;
     std::vector<uint8_t> k8(e), v8(e);
     std::vector<float> ks(cap * nkv), vs(cap * nkv);
@@ -6538,7 +6541,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   }
   auto kv_of = [&](int i, const State& s) {
     KvRef kv = s.kv();
-    kv.ring = c.ring;
+    kv.ring = ring_of(i);
     if (const int bits = specs[size_t(i)].copy) {
       kv.kq = s.kq, kv.vq = s.vq, kv.kqs = s.kqs, kv.vqs = s.vqs;
       kv.bits = bits, kv.words = strata_words(hd, bits);
@@ -6698,7 +6701,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
       Vec K(total * kv_dim, 0.0), V(total * kv_dim, 0.0);
       const size_t lo = c.window > 0 ? size_t(std::max(0, q.position - c.window + 1)) : 0;
       for (size_t j = lo; j < total; ++j) {
-        const size_t slot = c.ring > 0 ? j % size_t(c.ring) : j;
+        const size_t slot = ring_of(i) > 0 ? j % size_t(ring_of(i)) : j;
         for (int x = 0; x < kv_dim; ++x) {
           const size_t src = slot * kv_dim + x, dst = j * kv_dim + x;
           if (fp8) {
@@ -6726,8 +6729,8 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
         worst = std::max(worst, relative_error(have, want));
         // A row whose far key tiles the far kernel took (k_rel_round_far's rule): binary16 queries and weights.
         const int tiles = (q.position + r - c.rel_extent + 1) / 32;
-        far_rows = far_rows || (c.hd == 128 && nh == 3 * nkv && dr == 16 && !c.per_head && c.window <= 0 && c.ring <= 0 &&
-                                o.attn_round_far > 0 && tiles >= o.attn_round_far);
+        far_rows = far_rows || (c.hd == 128 && nh == 3 * nkv && dr == 16 && !c.per_head && c.window <= 0 &&
+                                ring_of(i) <= 0 && o.attn_round_far > 0 && tiles >= o.attn_round_far);
       }
     }
     const double tol = far_rows ? (fp8 ? 3e-3 : 2e-3) : fp8 ? 5e-4 : 3e-5;
@@ -6796,6 +6799,9 @@ void test_inkling2_rel_seqs() {
         rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys", 30);
         // without dependent launches: the float32 kernel after the far kernel
         rel_seqs_case(c, fp8, true, true, sets[1].second, sets[1].first, 1, false);
+        // a ring cache beside caches of a slot a position, without far tiles: one launch (with them: refused, below)
+        rel_seqs_case(c, fp8, true, true, {{3, 5000}, {2, 300, 0, false, false, 0, 8192}, {4, 5200}},
+                      "3 + 2 + 4 rows, the second sequence's cache a ring", 0);
       }
       // caches with a low-bit copy (2 bits: Inkling-2-Mini's; 3 bits) among caches without
       if (!c.ring && c.hd >= 64) {
@@ -6825,6 +6831,23 @@ void test_inkling2_rel_seqs() {
     const bool attn = rel_attention_seqs(mixed, d_mixed, 2, buf, buf, buf, buf, 4, buf, 128, 4, 1, 32, 8, 16, 0, buf,
                                          128, buf, 64, TL);
     seqs_expect("rel_attn_prep_seqs and rel_attention_seqs refuse FP8 and binary16 caches together", !prep && !attn);
+    // ... and rel_attention_seqs a ring cache beside a cache of a slot a position where a launch of the latter's
+    // own takes far key tiles on tensor cores (the round kernel's shape, no sliding window, option attn_round_far):
+    // the far kernel is a launch's for every sequence or for none.
+    RelSeq lin = a, rng = a;
+    rng.first = 1;
+    rng.kv.ring = 4096;
+    const RelSeq both[2] = {lin, rng};
+    KernelOptions far_on = opts(TL);
+    far_on.attn_round_far = 128;
+    Launch LF = TL;
+    LF.opt = &far_on;
+    LF.round_rows = true;
+    const bool both_taken = rel_attention_seqs(both, d_mixed, 2, buf, buf, buf, buf, 3, buf, 384, 3, 1, 128, 16, 16, 0,
+                                               buf, 384, buf, 64, LF);
+    seqs_expect("rel_attention_seqs refuses a ring cache beside a cache of a slot a position where the latter's own "
+                "launch has the far kernel",
+                !both_taken);
     // What picks the kernels: the caches' kind, whichever sequences and rows hold it.
     RelSeq a2 = a, b0 = b, c = a;
     a2.first = 1, b0.first = 0;
@@ -6841,13 +6864,16 @@ void test_inkling2_rel_seqs() {
     const RelSeq compact[2] = {c3, RelSeq{}}, layouts[2] = {c, c3_after};
     const int k16 = rel_seqs_kernels(two16, 2, 32, 64), k8 = rel_seqs_kernels(two8, 2, 32, 64);
     const int kring = rel_seqs_kernels(ringed, 2, 32, 64), ksunk = rel_seqs_kernels(sinked, 2, 32, 64);
+    const int kboth = rel_seqs_kernels(both, 2, 32, 64);
     seqs_expect("rel_seqs_kernels: a kind for binary16 caches, another for FP8 ones, another with a low-bit copy, "
-                "another for a ring, another for a ring the lean key loop does not take, none for FP8 and binary16 "
-                "together; the same whichever rows are a sequence's",
+                "another for a ring, another for a ring the lean key loop does not take, another for a ring beside a "
+                "cache of a slot a position, none for FP8 and binary16 together; the same whichever rows are a "
+                "sequence's",
                 k16 >= 0 && k8 >= 0 && k16 != k8 && rel_seqs_kernels(mixed, 2, 32, 64) == -1 &&
                     rel_seqs_kernels(one16, 2, 32, 64) == k16 && rel_seqs_kernels(copied, 2, 32, 64) >= 0 &&
                     rel_seqs_kernels(copied, 2, 32, 64) != k16 && kring >= 0 && ksunk >= 0 && kring != k16 &&
-                    ksunk != k16 && ksunk != kring);
+                    ksunk != k16 && ksunk != kring && kboth >= 0 && kboth != k16 && kboth != kring &&
+                    kboth != ksunk && kboth <= 127);
     const int k2 = rel_seqs_kernels(copied, 2, 256, 64), k3 = rel_seqs_kernels(compact, 2, 256, 64);
     seqs_expect("rel_seqs_kernels: a kind for each layout of the low-bit copies, none for the two together",
                 k2 >= 0 && k3 >= 0 && k2 != k3 && rel_seqs_kernels(layouts, 2, 256, 64) == -1);
