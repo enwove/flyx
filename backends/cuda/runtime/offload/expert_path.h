@@ -111,9 +111,10 @@ void expert_path_times(const PathRates& r, double* mapped, double* hybrid, doubl
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
 // and down, and some experts are left past the residency cap.
 bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
-// Fraction of cold expert bytes held by gate|up (or gate + up) vs total cold expert bytes (gate|up + down) across MoE
-// blocks with cold experts past gpu_experts; defaults to 2/3 when no cold bytes are present.
-double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts);
+// Fraction of cold expert bytes held by hybrid-eligible gate|up (or gate + up) projections vs total cold expert bytes
+// across MoE blocks under mapped_cold_split placement; ineligible gate|up bytes are charged to the serial bucket so
+// unsupported shapes/layouts cannot inflate hybrid speedup.  Defaults to 2/3 only when no cold bytes exist.
+double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool packed_blocks = true, int rounds = 2);
 
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of

@@ -8,9 +8,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string_view>
+#include <vector>
 
+#include "backends/cuda/runtime/offload/cpu_gate_up.h"
+#include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
@@ -228,21 +233,92 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts) {
   return cold && all && 2 * nvfp4 >= all;
 }
 
-double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts) {
+double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool packed_blocks, int rounds) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return 2.0 / 3.0;
-  double gu = 0, down = 0;
-  auto wbytes = [&](int w) -> double {
-    return (w >= 0 && w < d.n_weights && d.weights[w].t) ? double(d.weights[w].t->nbytes) : 0.0;
+  auto wbytes = [&](int w) -> size_t {
+    return (w >= 0 && w < d.n_weights && d.weights[w].t) ? d.weights[w].t->nbytes : 0u;
   };
+  auto first_weight = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
+  auto layer_bytes = [&](const flyx_moe_block& f) -> size_t {
+    return (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up)) + wbytes(f.down);
+  };
+  // Mirror offload_plan.cpp:408-438: group distinct MoE layers by (n_experts, top_k), sort descending by total
+  // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.
+  std::set<int> seen;
+  std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
     const auto& f = d.blocks[i].moe;
-    if (f.n_experts <= 0 || gpu_experts >= f.n_experts) continue;
-    const double cold_frac = double(f.n_experts - std::max(0, gpu_experts)) / double(f.n_experts);
-    gu += cold_frac * (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up));
-    down += cold_frac * wbytes(f.down);
+    const int g = first_weight(f);
+    if (f.n_experts <= 0 || gpu_experts >= f.n_experts || g < 0 || !seen.insert(g).second) continue;
+    groups[{f.n_experts, std::max(1, f.top_k)}].push_back(&f);
   }
-  return (gu + down) > 0 ? gu / (gu + down) : (2.0 / 3.0);
+  std::map<int, int> cold_by_layer;
+  for (auto& [shape, group] : groups) {
+    const auto [experts, routed] = shape;
+    std::stable_sort(group.begin(), group.end(),
+                     [&](const flyx_moe_block* a, const flyx_moe_block* b) { return layer_bytes(*a) > layer_bytes(*b); });
+    const int cold = std::clamp(experts - gpu_experts, 0, experts);
+    std::vector<int> split(group.size(), cold);
+    if (cold > 0 && !group.empty() && !expects_cold_route(experts, cold, routed)) {
+      const size_t total = group.size() * size_t(cold);
+      const size_t spread = std::clamp(total / size_t(rows_per_expert_route(experts, routed)),
+                                       (total + size_t(experts) - 1) / size_t(experts), group.size());
+      for (size_t i = 0; i < group.size(); ++i)
+        split[i] = i < spread ? int(total / spread + (i < total % spread ? 1 : 0)) : 0;
+    }
+    for (size_t i = 0; i < group.size(); ++i) cold_by_layer[first_weight(*group[i])] = split[i];
+  }
+
+  // Mirror mapped_experts.cpp:1697-1710 hybrid gate|up eligibility predicates.
+  auto mat_dtype = [&](int w) -> int {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
+    const flyx_weight& wt = d.weights[w];
+    const flyx_tensor_view& t = *wt.t;
+    if (t.dtype == FLYX_DT_GGML_NVFP4 || (t.dtype == FLYX_DT_NVFP4 && wt.scale)) {
+      if (rounds == 0) return 0;
+      return rounds == 2 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+    }
+    if (packed_blocks && wt.activations == FLYX_ACT_Q8 && cpu_gate_up_type(t.dtype)) return t.dtype;
+    return 0;
+  };
+  auto hybrid_gu_eligible = [&](const flyx_moe_block& f) -> bool {
+    const int gw = first_weight(f);
+    if (gw < 0 || gw >= d.n_weights || !d.weights[gw].t) return false;
+    const flyx_tensor_view& gt = *d.weights[gw].t;
+    const int hidden = f.hidden > 0 ? f.hidden : (gt.ndim == 3 ? int(gt.shape[2]) : 0);
+    if (hidden <= 0 || (hidden % 256) != 0 || hidden > kCpuGateUpMaxK) return false;
+    const int g_dt = mat_dtype(gw);
+    if (!cpu_gate_up_type(g_dt)) return false;
+    if (f.separate_gate_up) {
+      if (f.up < 0 || f.up >= d.n_weights || !d.weights[f.up].t) return false;
+      const flyx_tensor_view& ut = *d.weights[f.up].t;
+      const int u_dt = mat_dtype(f.up);
+      if (!cpu_gate_up_type(u_dt) || cpu_gate_up_f32(u_dt) != cpu_gate_up_f32(g_dt)) return false;
+      if (gt.ndim == 3 && ut.ndim == 3 && (ut.shape[1] != gt.shape[1] || ut.shape[2] != gt.shape[2])) return false;
+    }
+    return true;
+  };
+
+  double eligible_gu = 0.0, serial = 0.0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    if (f.n_experts <= 0) continue;
+    const auto it = cold_by_layer.find(first_weight(f));
+    const int cold_experts = it != cold_by_layer.end() ? it->second : 0;
+    if (cold_experts <= 0) continue;
+    const double cold_frac = double(cold_experts) / double(f.n_experts);
+    const double gu_b = cold_frac * double(f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up));
+    const double dn_b = cold_frac * double(wbytes(f.down));
+    if (hybrid_gu_eligible(f)) {
+      eligible_gu += gu_b;
+      serial += dn_b;
+    } else {
+      serial += gu_b + dn_b;
+    }
+  }
+  return (eligible_gu + serial) > 0.0 ? eligible_gu / (eligible_gu + serial) : (2.0 / 3.0);
 }
 
 bool nvfp4_expert_file(const flyx_model_desc& d) {

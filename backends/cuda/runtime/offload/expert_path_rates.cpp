@@ -1236,7 +1236,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     const char* source = "";
     PathRates r = expert_path_rates(probe_o, &source);
     select_active_rates(*o, &r);
-    const double gu_share = nvfp4_expert_gu_share(d, o->gpu_experts);
+    const double gu_share = nvfp4_expert_gu_share(d, o->gpu_experts, o->packed_blocks, nvfp4_rounds_of(o->kernels));
     path = choose_expert_path(r, round_rows, true, gu_share);
     o->expert_path_chosen = true;
     double mapped, hybrid, cpu;

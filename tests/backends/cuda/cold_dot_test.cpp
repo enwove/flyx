@@ -247,34 +247,74 @@ int main() {
       test::check(cuda::choose_expert_path(mapped_only, 1) == ExpertPath::cpu &&
                       cuda::choose_expert_path(mapped_only, 1, false) == ExpertPath::hybrid,
                   "expert path: choose_expert_path honors link_mapped even when r.link is 0");
-      // M6: byte-weighted gate|up share across homogeneous, mixed-precision, and separate gate/up MoE layers.
+      // M6 + R2-M5: byte-weighted gate|up share across homogeneous, mixed-precision, separate gate/up,
+      // hybrid-ineligible, mixed-eligibility, and mapped_cold_split-redistributed MoE layers.
       {
         flyx_tensor_view t_gu{}, t_gate{}, t_up{}, t_down_nvfp4{}, t_down_q8{};
         t_gu.dtype = FLYX_DT_GGML_NVFP4;
+        t_gu.ndim = 3;
+        t_gu.shape[0] = 8;
+        t_gu.shape[1] = 512;
+        t_gu.shape[2] = 256;
         t_gu.nbytes = 7200;
         t_gate.dtype = FLYX_DT_GGML_NVFP4;
+        t_gate.ndim = 3;
+        t_gate.shape[0] = 8;
+        t_gate.shape[1] = 256;
+        t_gate.shape[2] = 256;
         t_gate.nbytes = 3600;
-        t_up.dtype = FLYX_DT_GGML_NVFP4;
-        t_up.nbytes = 3600;
+        t_up = t_gate;
         t_down_nvfp4.dtype = FLYX_DT_GGML_NVFP4;
+        t_down_nvfp4.ndim = 3;
+        t_down_nvfp4.shape[0] = 8;
+        t_down_nvfp4.shape[1] = 256;
+        t_down_nvfp4.shape[2] = 256;
         t_down_nvfp4.nbytes = 3600;
         t_down_q8.dtype = FLYX_DT_GGML_Q8_0;
+        t_down_q8.ndim = 3;
+        t_down_q8.shape[0] = 8;
+        t_down_q8.shape[1] = 256;
+        t_down_q8.shape[2] = 256;
         t_down_q8.nbytes = 6800;
-        flyx_weight ws[5]{};
+
+        flyx_tensor_view t_gu_128 = t_gu;  // hidden=128 fails hidden % 256 == 0 hybrid check
+        t_gu_128.shape[2] = 128;
+        t_gu_128.nbytes = 7200;
+        flyx_tensor_view t_gu_128_big = t_gu_128;  // larger layer evicted first by mapped_cold_split
+        t_gu_128_big.shape[0] = 16;
+        t_gu_128_big.nbytes = 14400;
+        flyx_tensor_view t_gu_256_small = t_gu;
+        t_gu_256_small.shape[0] = 16;
+        t_gu_256_small.nbytes = 7200;
+        flyx_tensor_view t_up_q8 = t_up;
+        t_up_q8.dtype = FLYX_DT_GGML_Q8_0;
+        flyx_tensor_view t_up_bad_n = t_up;
+        t_up_bad_n.shape[1] = 128;
+
+        flyx_weight ws[10]{};
         ws[0].t = &t_gu;
         ws[1].t = &t_down_nvfp4;
         ws[2].t = &t_down_q8;
         ws[3].t = &t_gate;
         ws[4].t = &t_up;
+        ws[5].t = &t_gu_128;
+        ws[6].t = &t_gu_128_big;
+        ws[7].t = &t_gu_256_small;
+        ws[8].t = &t_up_q8;
+        ws[8].activations = FLYX_ACT_Q8;
+        ws[9].t = &t_up_bad_n;
+
         flyx_block b_hom{};
         b_hom.kind = FLYX_BLOCK_MOE;
+        b_hom.moe.hidden = 256;
         b_hom.moe.n_experts = 8;
+        b_hom.moe.top_k = 2;
         b_hom.moe.gate_up = 0;
         b_hom.moe.down = 1;
         flyx_model_desc d_hom{};
         d_hom.n_blocks = 1;
         d_hom.blocks = &b_hom;
-        d_hom.n_weights = 5;
+        d_hom.n_weights = 10;
         d_hom.weights = ws;
         test::check(std::abs(cuda::nvfp4_expert_gu_share(d_hom, 4) - (2.0 / 3.0)) < 1e-12 &&
                         std::abs(cuda::nvfp4_expert_gu_share(d_hom, 8) - (2.0 / 3.0)) < 1e-12,
@@ -288,7 +328,9 @@ int main() {
                     "M6: mixed NVFP4 gate|up + Q8_0 down uses byte-weighted gu_share");
         flyx_block b_sep{};
         b_sep.kind = FLYX_BLOCK_MOE;
+        b_sep.moe.hidden = 256;
         b_sep.moe.n_experts = 8;
+        b_sep.moe.top_k = 2;
         b_sep.moe.separate_gate_up = 1;
         b_sep.moe.gate = 3;
         b_sep.moe.up = 4;
@@ -297,8 +339,66 @@ int main() {
         d_sep.blocks = &b_sep;
         test::check(std::abs(cuda::nvfp4_expert_gu_share(d_sep, 4) - want_mix) < 1e-12,
                     "M6: separate gate + up sums both tensors against down");
+
+        // R2-M5 (1): hidden=128 fails hybrid's hidden%256==0 predicate -> gu_share == 0 and stays mapped even when
+        // concurrent hybrid rate is 2x link.
+        flyx_block b_inelig = b_hom;
+        b_inelig.moe.hidden = 128;
+        b_inelig.moe.gate_up = 5;
+        flyx_model_desc d_inelig = d_hom;
+        d_inelig.blocks = &b_inelig;
+        test::check(cuda::nvfp4_expert_gu_share(d_inelig, 4) == 0.0,
+                    "R2-M5: hidden=128 NVFP4 layer is hybrid-ineligible (gu_share == 0)");
+        test::check(cuda::nvfp4_expert_gu_share(d_hom, 4, true, 0) == 0.0,
+                    "R2-M5: NVFP4 under MMA rounds (rounds=0) is hybrid-ineligible (gu_share == 0)");
+
+        // R2-M5 (2): separate gate/up with mismatched input precision (vec f32 NVFP4 + q8 Q8_0) or mismatched N.
+        flyx_block b_sep_f32_mismatch = b_sep;
+        b_sep_f32_mismatch.moe.up = 8;
+        flyx_model_desc d_sep_mis = d_hom;
+        d_sep_mis.blocks = &b_sep_f32_mismatch;
+        test::check(cuda::nvfp4_expert_gu_share(d_sep_mis, 4, true, 1) == 0.0 &&
+                        cuda::nvfp4_expert_gu_share(d_sep_mis, 4, true, 2) > 0.0,
+                    "R2-M5: separate NVFP4+Q8_0 rejects mismatched f32/q8 inputs under vec (rounds=1) and accepts q8");
+        flyx_block b_sep_n_mismatch = b_sep;
+        b_sep_n_mismatch.moe.up = 9;
+        flyx_model_desc d_sep_nmis = d_hom;
+        d_sep_nmis.blocks = &b_sep_n_mismatch;
+        test::check(cuda::nvfp4_expert_gu_share(d_sep_nmis, 4) == 0.0,
+                    "R2-M5: separate gate/up with mismatched output width N is hybrid-ineligible");
+
+        // R2-M5 (3): mixed-eligibility model charges ineligible layer's gate|up to serial bucket (7200 / 21600 = 1/3).
+        flyx_block bs_mixed[2] = {b_hom, b_inelig};
+        flyx_model_desc d_mixed_elig = d_hom;
+        d_mixed_elig.n_blocks = 2;
+        d_mixed_elig.blocks = bs_mixed;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_mixed_elig, 4) - (1.0 / 3.0)) < 1e-12,
+                    "R2-M5: mixed eligible + ineligible layers weight only eligible gate|up bytes");
+
+        // R2-M5 (4): mapped_cold_split consolidation (16 experts, top_k=2, gpu_experts=15 => total cold=2,
+        // rows_per_expert_route=8 => spread=1 => larger ineligible layer takes all 2 cold experts, smaller eligible
+        // layer stays all-hot => effective gu_share == 0.0).
+        flyx_block bs_redist[2]{};
+        bs_redist[0].kind = FLYX_BLOCK_MOE;
+        bs_redist[0].moe.hidden = 128;
+        bs_redist[0].moe.n_experts = 16;
+        bs_redist[0].moe.top_k = 2;
+        bs_redist[0].moe.gate_up = 6;  // 14400 bytes -> larger -> evicted first
+        bs_redist[0].moe.down = 1;
+        bs_redist[1].kind = FLYX_BLOCK_MOE;
+        bs_redist[1].moe.hidden = 256;
+        bs_redist[1].moe.n_experts = 16;
+        bs_redist[1].moe.top_k = 2;
+        bs_redist[1].moe.gate_up = 7;  // 7200 bytes -> smaller -> stays all-hot under mapped_cold_split
+        bs_redist[1].moe.down = 1;
+        flyx_model_desc d_redist = d_hom;
+        d_redist.n_blocks = 2;
+        d_redist.blocks = bs_redist;
+        test::check(cuda::nvfp4_expert_gu_share(d_redist, 15) == 0.0,
+                    "R2-M5: mapped_cold_split evicting only the larger ineligible layer yields gu_share == 0");
+
         // Verify smaller gu_share increases hybrid time (less of the expert benefits from CPU overlap) and can flip
-        // hybrid -> mapped when down dominates bytes.
+        // hybrid -> mapped when down dominates or no gate|up is hybrid-eligible.
         PathRates hy;
         hy.link = hy.link_mapped = 40.0;
         hy.cpu = hy.cpu_r1 = hy.cpu_r4 = 10.0;  // keep CPU out of contention
@@ -308,8 +408,10 @@ int main() {
         cuda::expert_path_times(hy, 1, &m1, &h1, &c1, 2.0 / 3.0);
         cuda::expert_path_times(hy, 1, &m2, &h2, &c2, 0.30);  // at gu=0.30 speedup is 1 / (0.15 + 0.70) = 1.176x < 1.25x
         test::check(h2 > h1 && cuda::choose_expert_path(hy, 1, true, 2.0 / 3.0) == ExpertPath::hybrid &&
-                        cuda::choose_expert_path(hy, 1, true, 0.30) == ExpertPath::mapped,
-                    "M6: lower byte-weighted gu_share increases hybrid time and flips borderline hybrid to mapped");
+                        cuda::choose_expert_path(hy, 1, true, 0.30) == ExpertPath::mapped &&
+                        cuda::choose_expert_path(hy, 1, true, cuda::nvfp4_expert_gu_share(d_inelig, 4)) ==
+                            ExpertPath::mapped,
+                    "M6+R2-M5: ineligible or low gu_share keeps mapped over hybrid");
       }
       // L3/N1: edge hints (0, negative, INT_MAX), uncapped R=8 ceiling, slow-wide noise guard, strict 1.25x hybrid
       // threshold, and inclusive 0.70/0.85 CPU thresholds.
