@@ -5202,6 +5202,123 @@ void test_scheduler_shared(const std::filesystem::path& dir, const std::string& 
   }
 }
 
+// ---- prompt passes at Inkling-2-Mini's head shape ----------------------------------------------------------------
+
+// Gates 2 and 3 on the prompt passes of a file with Inkling-2-Mini's heads (head dim 128, three query heads a KV head,
+// relative dim 16), whose layers take kernels no other tiny file reaches.  A 2,100-token prompt in passes of 1,024
+// rows: the second pass is far enough into a layer without a sliding window for the layer to lend its rows' softmax
+// state to the far kernel (rows x keys beyond the bias extent >= 2^20: rel_far_pass), the first pass and the last
+// (52 rows) run on one kernel.  And in passes of 1,000 rows, where a row's group of 16 rows, and so the key tiles the
+// far kernel takes of it, are others.  In each size, against the default options (the KV head's group a block of 32
+// rows, the far kernel, the warp prep): the far kernel off (attn_far_tiles=0), a head a block (attn_gqa_block=0), the
+// wide kernel's blocks of 12 warps (attn_gqa_block=2) and the block prep (attn_prep_warp=0) give the logits after 16
+// greedy tokens bit for bit, those tokens, and the bytes of the checkpoint at the prompt's end (every position's K
+// and V of every visit, which a row's attention in the visits before it decides); the generic layers (fusion=0) the
+// tokens; and the two pass sizes each other's logits and tokens (contract K).  Over binary16 and FP8 caches.
+void test_heads_prompt_passes(const std::string& model, const std::string& what) {
+  std::vector<int32_t> prompt(2100);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
+  struct Passes {
+    std::vector<int32_t> tokens;
+    std::vector<float> logits;
+    std::vector<uint8_t> state;
+  };
+  auto run = [&](int kv, int chunk, const std::string& opts) {
+    const LoadOpts o{.max_ctx = 2304, .prefill_chunk = chunk, .kv = kv, .kv_method = "exact", .backend_opts = opts};
+    auto e = load_engine(model, "cuda", o);
+    if (e->prefill_chunk() != chunk) throw std::runtime_error("prefill_chunk " + std::to_string(chunk) + " not taken");
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    Passes p;
+    p.tokens = run_gen(s, prompt, 16, false);
+    p.logits.resize(size_t(e->model().desc().vocab));
+    if (e->api()->logits(s.seq(), 0, p.logits.data()) != 0) throw std::runtime_error("logits failed");
+    p.state = checkpoint_bytes(s, prompt, int(prompt.size()));
+    return p;
+  };
+  auto same_logits = [](const Passes& a, const Passes& b) {
+    return a.logits.size() == b.logits.size() &&
+           std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)) == 0;
+  };
+  for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
+    const std::string tag = what + (kv == FLYX_KV_FP8 ? ", FP8 K/V" : ", binary16 K/V");
+    Passes first;
+    for (const int chunk : {1024, 1000}) {
+      const std::string rows = std::to_string(chunk) + "-row passes";
+      const Passes want = run(kv, chunk, "");
+      check(want.tokens.size() == 16 && !want.state.empty(), tag + ": a 2,100-token prompt in " + rows);
+      for (const char* opt : {"attn_far_tiles=0", "attn_gqa_block=0", "attn_gqa_block=2", "attn_prep_warp=0"}) {
+        const Passes got = run(kv, chunk, opt);
+        check(same_logits(got, want) && same_tokens(got.tokens, want.tokens) && got.state == want.state,
+              tag + ", " + rows + ": " + opt + " == the default options, logits, tokens and the checkpoint's bytes");
+      }
+      check(same_tokens(run(kv, chunk, "fusion=0").tokens, want.tokens),
+            tag + ", " + rows + " Gate 2: fusion=0 == fusion=1");
+      if (chunk == 1024) first = want;
+      else
+        check(same_logits(want, first) && same_tokens(want.tokens, first.tokens),
+              tag + " Class K: passes of 1,000 rows == passes of 1,024 rows, logits and tokens");
+    }
+  }
+}
+
+// A low-bit copy in host memory (kv_gpu = 0, kv_copy_gpu = 0): a prompt pass stages its writes of the copy, whole
+// groups of 16 positions from its first, and takes a group it starts or ends inside from the host first.  A
+// 320-token prompt in passes of 20 rows, which start 4, 8 and 12 positions into a group and end inside one; a reply
+// of 9 tokens, whose rounds write the copy direct; then the conversation continued to 368 tokens, whose passes start
+// inside the group the reply's rounds wrote into.  The rounds read the copy alone (strata_denom=0), so a position's
+// wrong code shows in the tokens.  Against the same requests with the copy on the device, which every kernel writes
+// direct: both replies, where the second request resumed, and the bytes of the checkpoints at the two prompts' ends
+// (16 divides both: the copy's words and grids of whole groups are among them); the same with the block prep
+// (attn_prep_warp=0) for head dim 128's warp prep.
+void test_heads_hosted_copy(const std::string& model, const std::string& what) {
+  const std::vector<int32_t> asked = seeded_prompt(320, 10, 7);
+  struct Turns {
+    std::vector<int32_t> said, then;
+    std::vector<uint8_t> state, state_then;
+    int resumed = 0;
+    std::string reuse;
+  };
+  auto turns = [&](Engine& e) {
+    Session s(&e);
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    Turns t;
+    t.said = run_gen(s, asked, 9, false);
+    t.state = checkpoint_bytes(s, asked, int(asked.size()));
+    std::vector<int32_t> more = asked;
+    more.insert(more.end(), t.said.begin(), t.said.end());
+    while (more.size() < 368) more.push_back(int32_t(12 + (more.size() * 17) % 230));
+    GenerateResult res;
+    t.then = run_gen(s, more, 9, false, {}, -1, &res);
+    t.resumed = res.usage.reused_tokens;
+    t.reuse = res.reuse;
+    t.state_then = checkpoint_bytes(s, more, int(more.size()));
+    return t;
+  };
+  for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
+    const std::string tag = what + (kv == FLYX_KV_FP8 ? ", FP8 K/V" : ", binary16 K/V");
+    const std::string copy_only = "strata_denom=0";
+    auto engine = [&](bool hosted, const std::string& opts) {
+      LoadOpts o{.prefill_chunk = 20, .kv = kv, .kv_method = "strata", .backend_opts = opts};
+      if (hosted) o.kv_gpu = 0, o.kv_copy_gpu = 0, o.kv_ram = 256ll << 20;
+      return load_engine(model, "cuda", o);
+    };
+    const Turns direct = turns(*engine(false, copy_only));
+    const Turns staged = turns(*engine(true, copy_only));
+    const Turns staged_block = turns(*engine(true, copy_only + ",attn_prep_warp=0"));
+    check(direct.said.size() == 9 && direct.then.size() == 9 && direct.resumed > 320 && direct.resumed % 16 != 0,
+          tag + ": the continued conversation's passes start inside a group of 16 positions, after the reply's "
+                "rounds (" + direct.reuse + ", " + std::to_string(direct.resumed) + " reused)");
+    for (const auto& [got, how] : {std::pair{&staged, "the warp prep"}, std::pair{&staged_block, "the block prep"}})
+      check(same_tokens(got->said, direct.said) && same_tokens(got->then, direct.then) &&
+                got->resumed == direct.resumed && got->state == direct.state && got->state_then == direct.state_then,
+            tag + ": a copy in host memory, passes off the groups of 16 positions, " + how +
+                " == the copy on the device, both replies and checkpoints' bytes");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -5623,6 +5740,17 @@ int main(int argc, char** argv) {
                 what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
           test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far);
         }
+        // Its prompt passes (the kernels of this head shape through the layers), on this file and on one with its
+        // heads whose every dense projection is Q8_0 beside NVFP4 and Q8_0 experts: over FP8 caches that file's
+        // prompt passes take the output projection's 8-bit rows from the attention kernel (option attn_out_q8).
+        std::printf("Inkling-2 Mini's heads: prompt passes\n");
+        TinySpec heads_q8 = heads;
+        heads_q8.gguf_experts = true, heads_q8.q8_attn = true;
+        const auto heads_q8_gguf = dir / "tiny_inkling2_mini_heads_q8_proj.gguf";
+        write_tiny_inkling2(heads_q8_gguf, heads_q8, true, 2006);
+        test_heads_prompt_passes(heads_gguf.string(), what);
+        test_heads_prompt_passes(heads_q8_gguf.string(), what + ", Q8_0 projections");
+        test_heads_hosted_copy(heads_gguf.string(), what);
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4
       // and Q8_0 layer, a placement's tokens and logits are the resident ones bit for bit, fused or not, the CPU's
