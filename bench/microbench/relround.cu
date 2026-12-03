@@ -10,10 +10,13 @@
 // the GB/s of one row's K/V over the attention's time.
 // FLUSH_MB (0): megabytes a kernel reads between two visits, as a round's GEMMs between two attention blocks read
 // their weights and push the caches out of L2; its own time, measured apart, is taken off.
-// FORMS: other forms of the attention's kernel, a column each, as L<lean>C<blocks> separated by commas: option
-// attn_round_lean (0, 1) and option attn_round_ctas (the blocks a row's splits of a KV head are dealt over; 0: the
-// GPU's), e.g. L0C48,L0C0,L1C48,L1C24.  A form's float32 outputs are held to those of the options as they are ('='
-// after its time: the same bytes; '!': not).  KIND: swa, global or all (the default); KV: f16, fp8 or all.
+// FORMS: other forms of the attention's kernels, a column each, as L<lean>C<blocks>, or L<lean>C<blocks>F<tiles>,
+// separated by commas: option attn_round_lean (0, 1), option attn_round_ctas (the blocks a row's splits of a KV head
+// are dealt over; 0: the GPU's) and option attn_round_far (the far key tiles from which a row takes them on tensor
+// cores; 0: never; without F: as the option is), e.g. L0C48F0,L1C0F0,L1C0F128.  A form's float32 outputs are held to
+// those of the options as they are ('=' after its time: the same bytes; '!': not; a form with other far tiles than
+// the options' is other bits where rows have far tiles).  KIND: swa, global or all (the default); KV: f16, fp8 or
+// all.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -204,7 +207,7 @@ void bench_relround(int argc, char** argv) {
   const int reps = argc > 4 ? std::atoi(argv[4]) : 200;
   struct Form {
     std::string name;
-    int lean, ctas;
+    int lean, ctas, far;
   };
   std::vector<Form> forms;
   for (const char* c = argc > 5 ? argv[5] : ""; *c;) {
@@ -212,8 +215,10 @@ void bench_relround(int argc, char** argv) {
     const char* end = c;
     while (*end && *end != ',') ++end;
     f.name.assign(c, end);
-    if (std::sscanf(f.name.c_str(), "L%dC%d", &f.lean, &f.ctas) != 2 || f.lean < 0 || f.lean > 1 || f.ctas < 0) {
-      std::printf("relround: a form is L<0|1>C<blocks>, not %s\n", f.name.c_str());
+    f.far = -1;
+    if (std::sscanf(f.name.c_str(), "L%dC%dF%d", &f.lean, &f.ctas, &f.far) < 2 || f.lean < 0 || f.lean > 1 ||
+        f.ctas < 0) {
+      std::printf("relround: a form is L<0|1>C<blocks> or L<0|1>C<blocks>F<tiles>, not %s\n", f.name.c_str());
       return;
     }
     forms.push_back(f);
@@ -268,6 +273,7 @@ void bench_relround(int argc, char** argv) {
           for (const Form& f : forms) {
             g_bench_opts.attn_round_lean = f.lean != 0;
             g_bench_opts.attn_round_ctas = f.ctas;
+            if (f.far >= 0) g_bench_opts.attn_round_far = f.far;
             const double us = per_visit(b.graph_us([&] {
               for (const Visit& v : visits) b.flush_bytes(), b.attend(v, kind.window, rows);
             }, n));
