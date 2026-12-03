@@ -1362,7 +1362,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     const std::vector<double>* share = nullptr;
     double top_k = 1.0;
     int pairs_1 = 1;
-    bool takes_any_1 = false;
+    int share_1 = 255;
+    bool base_eligible_1 = false;
     ProjCheck gate_chk, up_chk, down_chk;
     std::vector<size_t> gu_planes, dn_planes;
   };
@@ -1496,10 +1497,9 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       hp.share = &sit->second;
       hp.top_k = double(std::max(1, p.top_k));
       hp.pairs_1 = std::min(std::max(1, p.top_k), p.gate.mat.n_experts);
-      const int share_1 = p.hybrid_share ? arm_1.share(p.hybrid_slot(1)) : 255;
-      hp.takes_any_1 = p.cpu_ok != nullptr && p.top_k <= kHybridPublishPairs &&
-                       hybrid_takes_any(p.hybrid_take_for(1), hp.pairs_1) && ((hp.pairs_1 * share_1 + 128) >> 8) > 0;
-      if (hp.takes_any_1) {
+      hp.share_1 = p.hybrid_share ? arm_1.share(p.hybrid_slot(1)) : 255;
+      hp.base_eligible_1 = p.cpu_ok != nullptr && p.top_k <= kHybridPublishPairs && p.hybrid_pays_for(1);
+      if (hp.base_eligible_1) {
         hp.gate_chk = build_proj(p.gate.mat, p.cpu_scales);
         hp.up_chk = p.separate ? build_proj(p.up.mat, p.up_cpu_scales) : ProjCheck{true, {}};
         if (p.hybrid_down && p.cpu_ok_down && hybrid_down_1)
@@ -1518,7 +1518,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   }
 
   std::vector<std::vector<uint8_t>> hot_at_cap;
-  std::vector<uint8_t> gu_ok;
+  std::vector<uint8_t> gu_ok, dn_ok;
   if (hybrid_active_1) hot_at_cap.resize(planes_.size());
 
   for (int cap = 0; cap < n; ++cap) {
@@ -1585,23 +1585,40 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       for (const auto& hp : hybrid_pairs) {
         const MappedExpertPair& p = *hp.pair;
         const size_t e = hp.share->size();
+        const bool whole_mode = hp.base_eligible_1 && hp.down_chk.eligible;
         gu_ok.assign(e, 0);
-        double cpu_host_share = 0.0;
-        if (hp.takes_any_1) {
+        if (whole_mode) dn_ok.assign(e, 0);
+        int eligible_slots = 0;
+        if (hp.base_eligible_1) {
           for (size_t s = 0; s < e; ++s) {
             if (proj_readable(hp.gate_chk, s) && (!p.separate || proj_readable(hp.up_chk, s))) {
               gu_ok[s] = 1;
-              cpu_host_share += (*hp.share)[s];
+              if (whole_mode) {
+                if (proj_readable(hp.down_chk, s)) {
+                  dn_ok[s] = 1;
+                  ++eligible_slots;
+                }
+              } else {
+                ++eligible_slots;
+              }
             }
           }
         }
-        const bool layer_pays =
-            !hp.takes_any_1
-                ? false
-                : ((p.hybrid_pays && p.hybrid_value[0].measured)
-                       ? (hybrid_visit_gain(p.hybrid_take[0], p.hybrid_value[0], hp.pairs_1, cpu_host_share) > 0.0)
-                       : p.hybrid_pays_for(1));
-        const bool layer_whole = layer_pays && hp.down_chk.eligible;
+        // Bound the one-row candidate count by the distinct executable slots at this cap and require a feasible
+        // positive table take and snapped online share (matching hybrid.cu:47-63 and layers.cpp:2425).
+        const int max_n = std::min(hp.pairs_1, eligible_slots);
+        bool cap_takes_any = false;
+        if (hp.base_eligible_1 && max_n > 0) {
+          const HybridTake table = p.hybrid_take_for(1);
+          for (int c = 1; c <= max_n; ++c) {
+            if (hybrid_take(c, table) > 0 && ((c * hp.share_1 + 128) >> 8) > 0) {
+              cap_takes_any = true;
+              break;
+            }
+          }
+        }
+        const bool layer_pays = cap_takes_any;
+        const bool layer_whole = layer_pays && whole_mode;
         for (size_t s = 0; s < e; ++s) {
           const double gu_b = slot_planes_host_bytes(hp.gu_planes, s);
           const double dn_b = slot_planes_host_bytes(hp.dn_planes, s);
@@ -1610,7 +1627,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
           if (!layer_pays || !gu_ok[s]) {
             sums[0] += w * (gu_b + dn_b);
           } else if (layer_whole) {
-            if (proj_readable(hp.down_chk, s))
+            if (dn_ok[s])
               sums[3] += w * (gu_b + dn_b);
             else
               sums[0] += w * (gu_b + dn_b);
