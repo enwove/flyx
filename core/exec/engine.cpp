@@ -639,7 +639,7 @@ bool Engine::round_refused(int rc, std::string* err) {
 // after the elastic fit, whose retries and widening reason in plain passes; the buffers take no more memory than the
 // fit verified.  The same bits (numerics.md: K).
 bool Engine::layer_major_passes(std::string* err) {
-  if (!api_->prefill_rows_like) return true;
+  if (!api_->prefill_rows_like || prefill_base() <= FLYX_MAX_ROWS) return true;
   int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
   rows = rows / prefill_align_ * prefill_align_;
   if (rows <= prefill_chunk_) return true;
@@ -657,12 +657,17 @@ bool Engine::layer_major_passes(std::string* err) {
   if (opt_.verbose && widened)
     log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
   if (widened) {
+    // Keep the pre-widening round-tail grid (prefill_base): prefill_rows_like() sizes layer-major passes against
+    // workspace that includes drafter tap buffers, so clearing unmerged_chunk_ shifts <= FLYX_MAX_ROWS tails
+    // between plain and drafted loads (Gate 4 / Class K).
     unmerged_chunk_ = prefill_base();
     prefill_chunk_ = rows;
     layer_major_widened_ = true;
     workspace_at_.clear();
     if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
       workspace_at_[prefill_chunk_] = mi.workspace;
+  } else {
+    prefill_chunk_ = rows;
   }
   return true;
 }
