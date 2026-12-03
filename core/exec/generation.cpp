@@ -340,6 +340,9 @@ bool Generation::prefill(bool wait) {
   const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
+  // A reused prefix shifts the pass start off the base grid. Keep the fresh prompt's final round tail.
+  if (fresh_.last > pos_ && pos_ >= fresh_.cut && n_ - fresh_.last <= FLYX_MAX_ROWS)
+    if (const int rows = Session::first_long_pass(fresh_.last - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
   // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
   // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
   // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two

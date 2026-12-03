@@ -246,6 +246,12 @@ void shadow_storage_and_reload() {
       cpu_decode |= f.layout.strata_from == 4096 && near(f.scan_ms, 0) && f.exact_ms > 0;
   }
   check(cpu_reload && cpu_decode, "a CPU reload prices its own AUTO switch, while the phase-only switch keeps the layout");
+  const auto long_reply = shadow.begin(&api, load.bm, 99, 1, 12);
+  shadow.end(&api, load.bm, long_reply, 99, 1, 1, 200, 11, 12, 11, 110);
+  const auto next = shadow.begin(&api, load.bm, 99, 1, 0);
+  check(!next.at_start.empty() && next.at_start.front().round_ms > 0 &&
+            near(next.at_start.front().decode_ms, 5 * next.at_start.front().ms_per_token),
+        "the next reply estimate gives the latest observation weight 0.3 (2 tokens -> 12 tokens -> 5 tokens)");
 }
 
 void shadow_alternative_placement() {
@@ -352,6 +358,104 @@ void hypothetical_lending() {
   forecasts[1].plan.lent_scratch = true;
   check(plan::choose(&forecasts, 0) == 0 && forecasts[1].feasible,
         "unwritten KV capacity still has a forecast, but cannot win the recommendation as a prefill loan");
+}
+
+void shadow_reload_host_budget_and_rounding() {
+  constexpr int ctx = 65536, shorter = 8192, cpu_device = 16384;
+  constexpr uint64_t gib = 1ull << 30;
+  struct Mock : ShadowModel {
+    int path = plan::kMapped;
+    bool mapped_refused = false, cpu_archive = false;
+  } model;
+  flyx_backend_api api{};
+  api.plan_facts = [](flyx_bmodel* bm, flyx_plan_facts* f) {
+    f->choice = 1;
+    f->path = reinterpret_cast<Mock*>(bm)->path;
+    f->link = f->cpu_dot[0] = 1e6;
+    return 0;
+  };
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* size) {
+    size->device_positions = std::min(layout->max_ctx, layout->device_positions);
+    size->device = uint64_t(size->device_positions) * (1 << 16);
+    size->strata_from = layout->max_ctx;
+    if (size->device_positions < layout->max_ctx) {
+      size->host = 2 * gib;
+      size->qsa_prompt_bytes = 512;
+      size->qsa_round_bytes = 1024;
+    }
+    return 0;
+  };
+  plan::Budget budget;
+  budget.layout = {ctx, INT32_MAX, FLYX_KV_READ_ALL};
+  budget.sessions_room = 4 * gib;
+  budget.host_budget = 8 * gib;
+  budget.host_pageable_budget = 3 * gib;
+  PlanShadow::LoadState load;
+  load.api = &api;
+  load.bm = reinterpret_cast<flyx_bmodel*>(&model);
+  load.model = &model;
+  load.budget = &budget;
+  load.max_ctx = ctx;
+  load.qsa_auto_rounded_sink = 2052;
+  load.estimate = [&](const std::string& opts, bool, flyx_load_estimate* e,
+                      plan::ResidencyFitter::OffloadHostBytes* host) {
+    const bool cpu = opts == "expert_path=cpu" || model.mapped_refused;
+    e->cold_path = cpu ? plan::kCpuPath : plan::kMapped;
+    e->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
+    e->weights_bytes = cpu ? 3 * gib : 0;
+    if (host && cpu && model.cpu_archive) host->non_pool = 2 * gib;
+    return true;
+  };
+  const plan::SessionPlan short_session{{shorter, INT32_MAX, FLYX_KV_READ_ALL}, {}};
+  auto alternate = [&](int path, const plan::SessionPlan* session) {
+    PlanShadow shadow;
+    if (!shadow.init(load)) return plan::Layout{};
+    const auto b = shadow.begin(&api, load.bm, 7000, 1, 1, session);
+    const auto r = shadow.end(&api, load.bm, b, 7000, 1, 1, 100, 1, 2, 1, 10);
+    for (const auto& f : r.matched)
+      if (f.plan.prefill_path == path && f.plan.decode_path == path && f.plan.pass_rows == load.prefill_chunk)
+        return f.layout;
+    return plan::Layout{};
+  };
+  model.cpu_archive = true;
+  check(!alternate(plan::kCpuPath, nullptr).fits,
+        "a CPU archive leaves only 1 GiB of the 3 GiB pageable budget for a 2 GiB QSA arena");
+  model.cpu_archive = false;
+  const auto keep = alternate(plan::kCpuPath, &short_session);
+  check(keep.fits && keep.ctx == ctx && keep.device_positions == cpu_device && keep.qsa_round_bytes != 0,
+        "an 8K request keeps the reload's 64K session when shortening its 16K device part would remove QSA rounding");
+  model.path = plan::kCpuPath;
+  model.mapped_refused = true;
+  check(!alternate(plan::kMapped, nullptr).fits, "an estimate falling back to CPU dots rejects the mapped reload");
+}
+
+void staged_qsa_prompt() {
+  plan::ChooserInputs in;
+  in.loaded_pass_rows = 2048;
+  in.loaded_drafter = false;
+  in.rates.link = 1e6;
+  plan::Layout layout;
+  layout.fits = true;
+  layout.ctx = layout.device_positions = layout.strata_from = 65536;
+  layout.qsa_sink = 2052;
+  layout.qsa_round_bytes = 1024;
+  layout.qsa_prompt_bytes = 1024;
+  layout.qsa_stage_row_bytes = 576;
+  auto wide = plan::loaded_candidate(in);
+  auto narrow = wide;
+  narrow.pass_rows = 1024;
+  plan::Observed o;
+  o.path = plan::kMapped;
+  o.round_ms = 10;
+  o.length = 34816;
+  o.prompt_start = 32768;
+  o.prompt_rows = 2048;
+  o.passes = 1;
+  o.prompt_ms = 100;
+  const plan::RequestShape req{32768, 2048, 2};
+  const auto fs = plan::forecast(in, o, req, {wide, narrow}, {layout, layout}, &layout);
+  check(near(fs[0].prefill_ms, 100) && near(fs[1].prefill_ms, 100 + 31740 * 576 / 1000.0),
+        "two 1024-row staged passes copy the 30716- and 31740-position prefixes, vs one 30716-position copy");
 }
 
 plan::ChooserInputs inkling_like() {
@@ -706,6 +810,8 @@ int main() {
   shadow_storage_and_reload();
   shadow_alternative_placement();
   hypothetical_lending();
+  shadow_reload_host_budget_and_rounding();
+  staged_qsa_prompt();
   self_prediction();
   qsa_layout_delta();
   layout_decides();

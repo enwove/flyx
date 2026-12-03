@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <string>
 
+#include "core/plan/chooser_policy.h"
 #include "core/plan/joint_fit.h"
 
 namespace flyx::plan {
@@ -127,8 +128,8 @@ RoundFit fit_rounds(const RoundSample* samples, int n);
 constexpr double kDefaultLinkBytesPerMs = 16e6;
 
 struct SwitchPolicy {
-  double min_gain = 0.02;   // of the request's predicted time
-  double cost_factor = 3;   // the gain over the horizon at least this many times the switch's time
+  double min_gain = kPlanMinimumGain;    // of the request's predicted time
+  double cost_factor = kSwitchRepayment; // the gain over the horizon at least this many times the switch's time
   int horizon = 4;          // requests the gain counts over: this one and the next horizon - 1 (expected_gain's)
   double ewma = 0.5;        // a past request's weight is (1 - ewma)^age, the newest's 1
   double ttft_guard = 0;    // > 0: no switch longer than this share of the request's predicted prefill

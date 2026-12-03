@@ -3821,6 +3821,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   int asked_ctx = 0;
   flyx_open_options opened_options{};
   std::string opened_backend_opts;
+  // Repricing can reopen the model. Keep a raw base measurement only for the same open and lowered width.
+  auto scratch_key = [&](const flyx_open_options& o) {
+    return std::tuple{pass_compute_key, std::string(o.options ? o.options : ""), o.max_ctx, o.kv_fp8, o.draft_weights,
+                      o.lock_auto_from, o.auto_from, o.ple_placement, o.ple_hot_bytes, o.ple_host_room,
+                      o.gpu_experts_plus_one, o.gpu_layers_plus_one};
+  };
+  std::optional<decltype(scratch_key(opened_options))> base_probe_key;
+  plan::ScratchPassSample base_probe;
   for (;;) {
     if (!fast_fail_err.empty()) {
       if (!settled && advance()) {
@@ -3974,6 +3982,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         bool grew_workspace = false;
         bool probe_failed = false;
         bool probe_noisy = false;
+        plan::ScratchPassSample raw_base;
         const double t_comp = os::now_ms();
         for (int r = compute_least; r <= compute_wide; r *= 2) {
           if (r > compute_least && (os::now_ms() - t_comp) >= kPassComputeBudgetMs) {
@@ -4031,8 +4040,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           }
           flyx_gen_params g{};
           flyx_round_result rr{};
-          bool pass_ok = (api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
-                          api_->read(seq, &rr) == 0);
+          bool pass_ok;
+          if (plan_switch && fit_experts && r == prefill_chunk_ && temp_experts == active_experts && api_->ready &&
+              Fitter::maps_experts(now)) {
+            // Use the compute warm-up to sample the same unsampled pass the loan probe would time.
+            const double ms = time_scratch_pass(use_plan, seq, tok_buf.data(), r);
+            pass_ok = ms > 0;
+            if (pass_ok) raw_base = {{r, active_experts, ms}, r + FLYX_MAX_ROWS};
+          } else {
+            pass_ok = api_->rewind(seq, 0, 0) >= 0 && api_->prefill(use_plan, seq, tok_buf.data(), r, &g) == 0 &&
+                      api_->read(seq, &rr) == 0;
+          }
           double samples[kPassComputeSamples + 1];
           int n_samples = 0;
           auto time_one = [&](double* out_ms) -> bool {
@@ -4098,6 +4116,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
         const bool complete = !probe_failed && has_all_widths(probed, compute_least, compute_wide);
         if (complete) {
+          if (!probe_noisy && raw_base.pass.ms > 0) {
+            base_probe = raw_base;
+            base_probe_key = scratch_key(oo);
+          }
           pass_compute = std::move(probed);
           pass_compute_loaded_from_disk = false;
           if (!probe_noisy) write_pass_compute(room_dir, pass_compute_key, pass_compute);
@@ -5108,8 +5130,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     measure_link_rate();
   }
   if (!layer_major_passes(err)) return false;
+  if (!base_probe_key || *base_probe_key != scratch_key(opened_options)) base_probe = {};
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), opened_options,
-                      session_limit);
+                      session_limit, base_probe);
   {
     double load_streamed_bytes = 0;
     flyx_load_estimate now{};
@@ -5250,7 +5273,8 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit) {
+                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit,
+                                 const plan::ScratchPassSample& base_probe) {
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     dyn_ = DynamicPlans{};
@@ -5329,7 +5353,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (const uint64_t stride = expert_plane_stride(*model_); held.granularity > 0 && stride > 0)
     seed_step = int(std::min<uint64_t>(uint64_t(std::max(1, dyn_.shape.experts)), (held.granularity + stride - 1) / stride));
   std::string seed_err;
-  if (!plan_seed_link(seed_step, opened, &seed_err)) return off(seed_err.c_str());
+  if (!plan_seed_link(seed_step, opened, base_probe, &seed_err)) return off(seed_err.c_str());
   dyn_.on = true;
   if (opt_.verbose) {
     const double rate_gb_s =

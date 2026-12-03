@@ -5221,6 +5221,22 @@ void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated
   if (loaded) tokens(e, 257);
   check(g_pass_rows == std::vector<int>({256, 1}),
         "a 257-token layer-major prompt keeps the one-row tail on the rounds' arithmetic");
+  if (!loaded) return;
+  for (int prefix : {100, 250}) {
+    Session s(&e);
+    check(s.init(&err), "a layer-major session initializes");
+    GenerateRequest req;
+    req.prompt.assign(prefix, e.tokenizer().encode("The").front());
+    req.prefill_only = true;
+    GenerateResult res;
+    check(generate(s, req, {}, &res, &err) == 0, "the layer-major prefix is cached");
+    req.prompt.resize(257, req.prompt.back());
+    g_pass_rows.clear();
+    check(generate(s, req, {}, &res, &err) == 0, "the cached layer-major prefix extends to 257");
+    check(!g_pass_rows.empty() && g_pass_rows.front() > FLYX_MAX_ROWS && g_pass_rows.back() == 1 &&
+              (prefix != 100 || (res.usage.reused_tokens == 100 && g_pass_rows.front() == 156)),
+          "an extended layer-major prompt retains the fresh prompt's long pass and one-row tail");
+  }
 }
 
 #if defined(_MSC_VER)

@@ -74,6 +74,15 @@ struct PassSample {
   double ms = 0;
 };
 
+// Raw, unsampled timing of a base plan on the load's scratch sequence.
+struct ScratchPassSample {
+  PassSample pass;
+  int capacity = 0;
+  double at(int rows, int experts, int ctx, bool same_exact_prefix) const {
+    return pass.rows == rows && pass.experts == experts && (capacity == ctx || same_exact_prefix) ? pass.ms : 0;
+  }
+};
+
 // The recent requests' passes a width keeps beside the load's (their lower median prices it, as switch_scale's).
 constexpr size_t kRecentPasses = 8;
 

@@ -658,11 +658,12 @@ class Engine {
   // as wide on temporary plans, lending what each needs, through the widths request plans take and on while a row
   // gets cheaper; their lowerings and frees are the workspace's first cost points.  Without them no loan is priced.
   // False where the lent pages did not come back to the load's split.
-  bool time_loan_passes(const flyx_open_options& opened);
+  bool time_loan_passes(const flyx_open_options& opened, const plan::ScratchPassSample& base_probe);
   bool begin_prefill_loan_locked(Session& s, int from, int to, std::string* note);
   uint64_t prefill_loan_host_room() const;
   // The text timed prompt passes read (the pass compute probe's and time_loan_passes'), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;
+  double time_scratch_pass(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int rows);
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
@@ -677,7 +678,8 @@ class Engine {
   void plan_remember_refused(const PlanEstimate& target, int from_experts, int from_rows,
                              const plan::SessionPlan& session, bool short_of_room = false);
   void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit);
+                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit,
+                           const plan::ScratchPassSample& base_probe);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
   // own_held: the session's leases are still held (its own room counts as free for it).  keep: the session stays
@@ -705,7 +707,8 @@ class Engine {
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
   // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
   // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err);
+  bool plan_seed_link(int seed_step, const flyx_open_options& opened, const plan::ScratchPassSample& base_probe,
+                      std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;

@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include "core/plan/chooser_policy.h"
+
 namespace flyx::plan {
 
 // The cold-expert paths, numbered as the backends' expert_path option.
@@ -191,7 +193,8 @@ std::vector<Forecast> forecast(const ChooserInputs& in, const Observed& o, const
 // The guardrail (RFC 3.6: TTFT and inter-token time at most `slack` worse than the incumbent's) and the choice: the
 // fastest feasible whole request; the incumbent unless another saves at least `min_gain` of it and three times its
 // switch.  -1: none feasible.
-int choose(std::vector<Forecast>* forecasts, int incumbent, double slack = 0.05, double min_gain = 0.02);
+int choose(std::vector<Forecast>* forecasts, int incumbent, double slack = kChooserLatencySlack,
+           double min_gain = kPlanMinimumGain);
 
 // The CPU's share of a visit's gate and up under the hybrid's split (expert_path's s, 0..1; 0: no hybrid kernel).
 double hybrid_share(const Rates& r, int rounds);

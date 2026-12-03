@@ -701,7 +701,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
     const int pc = plan::choose(&plain, plain_incumbent);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
   }
-  outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
+  const double weight = plan::kRequestObservationWeight;
+  outputs_ewma_ = outputs_ewma_ > 0 ? (1 - weight) * outputs_ewma_ + weight * new_tokens : new_tokens;
   last_ = r;
   if (verbose_) log::info("flyx: %s", plan_record_text(r).c_str());
   return r;

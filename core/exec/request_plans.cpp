@@ -41,7 +41,6 @@ namespace {
 // Hand-picked (docs/design/weight-offload.md, "Per-request plans"): no measurement gives them.
 constexpr size_t kRecentRequests = 8;   // the requests a boundary expects the next ones from
 constexpr size_t kPlanChanges = 32;     // the changes kept for the telemetry
-constexpr double kObserved = 0.3;       // a request's weight in the EWMAs of its figures
 constexpr size_t kRefusedMoves = 8;     // the undone or refused moves remembered (plan_refused)
 constexpr size_t kRecentMoves = 8;      // the moves' measurements a move's price follows (their lower median)
 
@@ -661,7 +660,8 @@ void Engine::plan_refresh_routes() {
   dyn_.shape.cold_touched = std::move(touched);
 }
 
-bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err) {
+bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, const plan::ScratchPassSample& base_probe,
+                            std::string* err) {
   const double t0 = os::now_ms();
   double rate = 0;
   if (api_->host_copy_rate && api_->host_copy_rate(bm_, &rate) == 0 && rate > 0) {
@@ -753,7 +753,7 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
   }
   // A prefill loan's passes and temporary plans, timed as a loan runs them (PassTimes, WorkspaceCost); none where no
   // loan widens the passes (dyn_.widths: begin_prefill_loan).
-  if (dyn_.widths && !time_loan_passes(opened)) {
+  if (dyn_.widths && !time_loan_passes(opened, base_probe)) {
     if (err) *err = "the prefill loans' pass probe did not come back to the load's split";
     return false;
   }
@@ -1199,13 +1199,14 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   span.tokens_per_round = dyn_.tokens_per_round;
   dyn_.recent.push_front(span);
   while (dyn_.recent.size() > kRecentRequests) dyn_.recent.pop_back();
-  dyn_.output_ewma = dyn_.output_ewma > 0 ? (1 - kObserved) * dyn_.output_ewma + kObserved * output : output;
+  const double weight = plan::kRequestObservationWeight;
+  dyn_.output_ewma = dyn_.output_ewma > 0 ? (1 - weight) * dyn_.output_ewma + weight * output : output;
   ++dyn_.since_switch;
   if (usage.rounds <= 0) return;
   const double per_round = double(std::max(1, usage.new_tokens)) / usage.rounds;
   const double rows = 1.0 + double(usage.drafted) / usage.rounds;
-  dyn_.tokens_per_round = (1 - kObserved) * dyn_.tokens_per_round + kObserved * per_round;
-  dyn_.rows = (1 - kObserved) * dyn_.rows + kObserved * rows;
+  dyn_.tokens_per_round = (1 - weight) * dyn_.tokens_per_round + weight * per_round;
+  dyn_.rows = (1 - weight) * dyn_.rows + weight * rows;
   // The rounds' costs (plan::fit_rounds): the request's mean round against its uniform cold reads and its other reads at
   // the link's rate, fitted over the recent requests' rounds.
   if (usage.rounds < kLeastLearnRounds || usage.decode_ms <= 0 || ran.experts < 0) return;
@@ -1648,7 +1649,16 @@ void Engine::note_workspace(double bytes, double alloc_ms, double free_ms) {
   dyn_.workspace.measured = !dyn_.ws_alloc_load.empty() || !dyn_.ws_alloc_recent.empty();
 }
 
-bool Engine::time_loan_passes(const flyx_open_options& opened) {
+double Engine::time_scratch_pass(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int rows) {
+  if (api_->rewind(seq, 0, 0) < 0) return -1;
+  const double t0 = os::now_ms();
+  if (api_->prefill(plan, seq, tokens, rows, nullptr) != 0) return -1;
+  int ready = 0;
+  while ((ready = api_->ready(seq)) == 0) os::sleep_us(50);
+  return ready > 0 ? os::now_ms() - t0 : -1;
+}
+
+bool Engine::time_loan_passes(const flyx_open_options& opened, const plan::ScratchPassSample& base_probe) {
   // Prompt passes timed from position 0 as a loan runs them, now, before any session.  One sequence first, as a
   // request's session is there before its loan: for the widest pass the probe may take (the backend's cap and the
   // context), else half as many rows while that stays above the load's pass.  Then the load's pass on its own plan, and
@@ -1759,6 +1769,15 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       seq = nullptr;
     }
     if (!seq) stopped = why("no sequence for the load's pass");
+    const int scratch_capacity = widest + FLYX_MAX_ROWS;
+    // CUDA's default scratch sequence is exact with K/V on the device. With flat caches, its capacity
+    // beyond the prompt is immaterial to a pass from zero. Indexed or windowed caches may depend on it.
+    const auto& desc = model_->desc();
+    const bool same_exact_prefix =
+        backend_name_ == "cuda" && model_->drafters() == 0 &&
+        (desc.n_states == 0 ||
+         std::none_of(desc.states, desc.states + desc.n_states,
+                      [](const flyx_state& s) { return s.window > 0 || s.kind == FLYX_STATE_INDEXER; }));
     // The sequence's own pass cap (seq_limits: a pageable or host-stored K/V layer's ring), as a loan's width is.
     if (flyx_seq_limits lim{INT32_MAX, INT32_MAX}; seq && api_->seq_limits) {
       if (api_->seq_limits(seq, &lim) != 0) {
@@ -1828,15 +1847,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         ws_bytes = after.workspace > before.workspace ? after.workspace - before.workspace : 0;
         plan = temporary;
       }
-      if (int(tokens.size()) < rows) tokens = probe_pass_tokens(rows);
-      double ms = -1;
-      if (api_->rewind(seq, 0, 0) >= 0) {
-        const double t0 = os::now_ms();
-        if (api_->prefill(plan, seq, tokens.data(), rows, nullptr) == 0) {
-          int ready = 0;
-          while ((ready = api_->ready(seq)) == 0) os::sleep_us(50);
-          if (ready > 0) ms = os::now_ms() - t0;
-        }
+      double ms = rows == base ? base_probe.at(rows, experts, scratch_capacity, same_exact_prefix) : 0;
+      if (!(ms > 0)) {
+        if (int(tokens.size()) < rows) tokens = probe_pass_tokens(rows);
+        ms = time_scratch_pass(plan, seq, tokens.data(), rows);
       }
       if (!(ms > 0)) stopped = std::to_string(rows) + " rows: " + why("the pass failed");
       if (temporary) {

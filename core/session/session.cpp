@@ -337,9 +337,9 @@ int Session::first_long_pass(int64_t rows, int chunk) {
 }
 
 bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const {
-  // From before the fresh prefill's last boundary, the passes past it are its own.
-  if (fresh.last < 0 || int64_t(n) - fresh.last <= FLYX_MAX_ROWS || pos < fresh.cut || int64_t(pos) >= int64_t(n))
-    return true;
+  if (fresh.last < 0 || pos < fresh.cut || size_t(pos) >= n) return true;
+  if (int64_t(n) - fresh.last <= FLYX_MAX_ROWS)
+    return pos == fresh.last || first_long_pass(int64_t(fresh.last) - pos, pass_rows()) > 0;
   return first_long_pass(int64_t(n) - pos, pass_rows()) > 0;
 }
 
@@ -677,9 +677,12 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       (shared == tail_to_ && n == tail_to_) || (fresh.last == tail_from_ && n - tail_from_ <= FLYX_MAX_ROWS);
   const bool tail_again = tail_to_ > 0 && shared > tail_from_ && shared <= tail_to_ && !tail_kept;
   int common = shared;
-  if (tail_again)
-    for (common = tail_from_; common > 0 && !restart_serves(common, prompt.size(), fresh);) --common;
-  const FreshPasses* restart = tail_again ? &fresh : nullptr;
+  const bool short_tail = fresh.last >= 0 && n - fresh.last <= FLYX_MAX_ROWS;
+  if (tail_again) common = tail_from_;
+  if (short_tail && !tail_kept && common >= fresh.last) common = fresh.last;
+  if (tail_again || short_tail)
+    while (common > 0 && !restart_serves(common, prompt.size(), fresh)) --common;
+  const FreshPasses* restart = tail_again || short_tail ? &fresh : nullptr;
   const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
   auto rewind_failed = [&]() {
@@ -783,7 +786,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     }
   }
   // Outside the rollback window: newest usable checkpoint, else from scratch.
-  const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, tail_again);
+  const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, restart != nullptr);
   state_pos_ = 0;
   // A stored snapshot may hold more of the prompt than any checkpoint here.
   if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, restart)) {

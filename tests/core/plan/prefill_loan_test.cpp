@@ -311,6 +311,12 @@ void test_k_joint_tie_boundary() {
 }
 
 void test_pass_times_and_bounds() {
+  const ScratchPassSample probe{{1024, 48, 27}, 1040};
+  check(probe.at(1024, 48, 1040, false) == 27 && probe.at(1024, 48, 4112, true) == 27,
+        "a matching scratch pass shares its raw time at the same capacity or on the same exact prefix");
+  check(probe.at(1024, 47, 1040, false) == 0 && probe.at(2048, 48, 4112, true) == 0 &&
+            probe.at(1024, 48, 4112, false) == 0,
+        "a changed split, width or relevant scratch capacity requires a new pass");
   // PassTimes: the load's samples stay, a width's recent ones are its last kRecentPasses; widths ascending.
   PassTimes t;
   t.add({1024, 10, 100.0}, true);

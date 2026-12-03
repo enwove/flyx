@@ -453,7 +453,7 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double
   const Forecast& inc = fs[size_t(incumbent)];
   const Forecast& b = fs[size_t(best)];
   const double saved = inc.whole_ms - b.whole_ms;
-  return saved >= min_gain * inc.whole_ms && saved >= 3 * b.switch_ms ? best : incumbent;
+  return saved >= min_gain * inc.whole_ms && saved >= kSwitchRepayment * b.switch_ms ? best : incumbent;
 }
 
 double hybrid_share(const Rates& r, int rounds) {

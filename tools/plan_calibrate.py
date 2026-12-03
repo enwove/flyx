@@ -19,6 +19,8 @@ import argparse
 import itertools
 import json
 import math
+from pathlib import Path
+import re
 import statistics
 import sys
 
@@ -37,6 +39,10 @@ DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 
 POSITIVE = {"mapped_eff", "scan_eff", "cpu_eff", "cpu_miss", "hybrid_eff"}
 ANY_SIGN = {"hybrid_rows", "gpu_rows_mpos"}
 HEX = set("0123456789abcdefABCDEF")
+POLICY = {name: float(value) for name, value in re.findall(
+    r"^inline constexpr double (\w+) = (\d+(?:\.\d+)?);$",
+    (Path(__file__).resolve().parents[1] / "core/plan/chooser_policy.h").read_text(encoding="utf-8"),
+    re.MULTILINE)}
 
 
 def new_calibration():
@@ -308,7 +314,7 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     return out
 
 
-def choose(fs, incumbent, slack=0.05, min_gain=0.02):
+def choose(fs, incumbent, slack=POLICY["kChooserLatencySlack"], min_gain=POLICY["kPlanMinimumGain"]):
     """chooser.cpp's choose(): fs a list of forecasts (None: infeasible); the index chosen."""
     inc = fs[incumbent] if 0 <= incumbent < len(fs) else None
     best = -1
@@ -316,14 +322,16 @@ def choose(fs, incumbent, slack=0.05, min_gain=0.02):
         if f is None or f.get("hypothetical"):
             continue
         if inc is not None and i != incumbent:
-            if f["prefill_ms"] + f["switch_ms"] > (1 + slack) * inc["prefill_ms"] + 1e-9 or                     f["round_ms"] > (1 + slack) * inc["round_ms"] + 1e-9:
+            if (f["prefill_ms"] + f["switch_ms"] > (1 + slack) * inc["prefill_ms"] + 1e-9 or
+                    f["round_ms"] > (1 + slack) * inc["round_ms"] + 1e-9):
                 continue
         if best < 0 or f["whole_ms"] < fs[best]["whole_ms"]:
             best = i
     if inc is None or best < 0 or best == incumbent:
         return best
     saved = inc["whole_ms"] - fs[best]["whole_ms"]
-    return best if saved >= min_gain * inc["whole_ms"] and saved >= 3 * fs[best]["switch_ms"] else incumbent
+    hurdle = POLICY["kSwitchRepayment"] * fs[best]["switch_ms"]
+    return best if saved >= min_gain * inc["whole_ms"] and saved >= hurdle else incumbent
 
 
 def replay(run, calib):
@@ -525,27 +533,56 @@ FIT_KEYS = [("mapped_eff", 0.2, 3), ("mapped_exposed", 0, 1.5), ("cpu_exposed", 
             ("cpu_miss", 0.2, 2), ("hybrid_eff", 0.3, 3), ("hybrid_rows", -0.5, 1), ("gpu_rows", 0, 1.2)]
 
 
-def fit(runs, start=None, rounds=6):
-    c = start or new_calibration()
-    best = loss(runs, c)
+def search_fit(c, objective, intervals, rounds, resolution, on_bound):
+    bounds = {key: (min(lo, c[key]), max(hi, c[key])) for key, lo, hi in intervals}
+    best = objective(c)
     for _ in range(rounds):
         improved = False
-        for key, lo, hi in FIT_KEYS:
-            step = (hi - lo) / 8
-            while step > (hi - lo) / 512:
+        for key, initial_lo, initial_hi in intervals:
+            lo, hi = bounds[key]
+            span = hi - lo
+            step = span / 8
+            tolerance = (initial_hi - initial_lo) / resolution
+            # Expand a search edge only if the fit reaches it. The dedup fraction and nonnegative
+            # parameters retain their physical lower bounds, and the sweep count bounds growth.
+            expanded = False
+            while step > tolerance:
                 moved = False
                 for d in (step, -step):
+                    if c[key] + d > hi and c[key] == hi and key != "dedup" and not expanded:
+                        hi += span
+                        expanded = True
+                    if c[key] + d < lo and c[key] == lo and not expanded:
+                        if key in POSITIVE:
+                            lo /= 2
+                            expanded = True
+                        elif key in ANY_SIGN:
+                            lo -= span
+                            expanded = True
                     trial = dict(c)
                     trial[key] = min(hi, max(lo, c[key] + d))
-                    v = loss(runs, trial)
+                    if trial[key] == c[key]:
+                        continue
+                    v = objective(trial)
                     if v < best - 1e-12:
                         c, best, moved, improved = trial, v, True, True
                         break
                 if not moved:
                     step /= 2
+            bounds[key] = lo, hi
         if not improved:
             break
+    if on_bound:
+        for key, (lo, hi) in bounds.items():
+            if c[key] == lo:
+                on_bound(key, lo, "lower")
+            elif c[key] == hi:
+                on_bound(key, hi, "upper")
     return c, best
+
+
+def fit(runs, start=None, rounds=6, on_bound=None):
+    return search_fit(start or new_calibration(), lambda c: loss(runs, c), FIT_KEYS, rounds, 512, on_bound)
 
 
 def per_pass(runs):
@@ -682,27 +719,13 @@ def context_loss(runs, c):
     return sum(e) / len(e) if e else 0.0
 
 
-def fit_slopes(runs, c):
+def fit_slopes(runs, c, on_bound=None):
     """G's growth with context (milliseconds per million positions read before the switch and through the copy past
     it) from the same plans at different contexts."""
     if not context_pairs(runs):
         return c
-    best = context_loss(runs, c)
-    for _ in range(4):
-        for key, lo, hi in (("gpu_exact_ms", 0, 2000), ("gpu_strata_ms", 0, 400)):
-            step = (hi - lo) / 8
-            while step > (hi - lo) / 1024:
-                moved = False
-                for d in (step, -step):
-                    trial = dict(c)
-                    trial[key] = min(hi, max(lo, c[key] + d))
-                    v = context_loss(runs, trial)
-                    if v < best - 1e-12:
-                        c, best, moved = trial, v, True
-                        break
-                if not moved:
-                    step /= 2
-    return c
+    intervals = [("gpu_exact_ms", 0, 2000), ("gpu_strata_ms", 0, 400)]
+    return search_fit(c, lambda trial: context_loss(runs, trial), intervals, 4, 1024, on_bound)[0]
 
 
 def measured_rounds(runs):
@@ -712,11 +735,11 @@ def measured_rounds(runs):
     return m
 
 
-def fit_all(runs, start=None):
-    c, v = fit(runs, start)
+def fit_all(runs, start=None, on_bound=None):
+    c, v = fit(runs, start, on_bound=on_bound)
     c["measured_rounds"] = measured_rounds(runs)
     c = fit_prompt(runs, fit_pass(runs, c))
-    c = fit_slopes(runs, c)
+    c = fit_slopes(runs, c, on_bound)
     return c, v
 
 
@@ -726,7 +749,10 @@ def cmd_fit(args):
     if len(machines) != 1:
         print("fit: the records come from %d machines; fit one at a time" % len(machines))
         return 1
-    c, v = fit_all(runs)
+    def report_bound(key, value, edge):
+        print(f"fit: {key} = {value:g} is on the {edge} search bound", file=sys.stderr)
+
+    c, v = fit_all(runs, on_bound=report_bound)
     pp = per_pass(runs)
     for path, rows in sorted(pp.items()):
         for ctx, cost, base in rows:
