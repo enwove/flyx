@@ -1312,8 +1312,10 @@ void test_inkling2_rel_attn() {
     rel_attn_prep(d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip,
                   v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, c.rows, P, kPosPosition, is_swa, d_qout,
                   d_rout, kv, 0);
-    {  // option attn_prep_warp (head dim 128): q, r, every cache byte and scale the bits of the block prep's, with the
-       // new rows' cells poisoned first so that a value it failed to write shows
+    {  // option attn_prep_warp (head dim 128: rel_attn_prep gives every other head dim the block prep, which here
+       // runs once more): q, r, every cache byte and scale the bits of the block prep's, with the new rows' cells
+       // poisoned first so that a value it failed to write shows
+      const bool warp = c.hd == 128;
       const size_t elem = c.fp8 ? 1 : 2, kv_bytes = size_t(kv_slots) * kv_dim * elem, cells = size_t(kv_slots) * c.nkv;
       std::vector<uint8_t> k0(kv_bytes), v0(kv_bytes);
       std::vector<float> ks0(c.fp8 ? cells : 0), vs0(ks0.size());
@@ -1358,10 +1360,11 @@ void test_inkling2_rel_attn() {
       const bool same = k1 == k0 && v1 == v0 && ks1 == ks0 && vs1 == vs0 &&
                         down(d_qout, size_t(c.rows) * q_dim) == q0 &&
                         down(d_rout, size_t(c.rows) * c.nh * c.d_rel) == r0;
-      std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s): q, r, K/V cache%s\n", same ? "ok" : "FAIL",
-                  c.name, c.fp8 ? " and scales" : "");
+      std::printf("  %-4s rel_attn_prep %s (%s): q, r, K/V cache%s\n", same ? "ok" : "FAIL",
+                  warp ? "attn_prep_warp == block prep" : "block prep over poisoned cells == its first run", c.name,
+                  c.fp8 ? " and scales" : "");
       g_fail += !same;
-      // Host-tiered KV cache (kv.host_writes = true): verify warp prep writes and fences to host-pinned memory.
+      // Host-tiered KV cache (kv.host_writes = true): verify the prep writes and fences to host-pinned memory.
       void *hk_p = nullptr, *hv_p = nullptr;
       float *hks_p = nullptr, *hvs_p = nullptr;
       CK(cudaHostAlloc(&hk_p, kv_bytes, cudaHostAllocMapped));
@@ -1389,7 +1392,8 @@ void test_inkling2_rel_attn() {
       cudaFreeHost(hv_p);
       if (hks_p) cudaFreeHost(hks_p);
       if (hvs_p) cudaFreeHost(hvs_p);
-      std::printf("  %-4s rel_attn_prep attn_prep_warp host-tiered KV (%s)\n", host_same ? "ok" : "FAIL", c.name);
+      std::printf("  %-4s rel_attn_prep %s host-tiered KV (%s)\n", host_same ? "ok" : "FAIL",
+                  warp ? "attn_prep_warp" : "block prep", c.name);
       g_fail += !host_same;
     }
     // The attention's reference reads what the kernels read (gate 1: the same rounding first): with a binary16 cache,
@@ -1466,7 +1470,7 @@ void test_inkling2_rel_attn() {
       // attn_gqa_block (a key/value head's query group in one block; cases with three query heads a group), alone and
       // with the other two
       staged.attn_kv_prefetch = false;
-      staged.attn_gqa_block = true;
+      staged.attn_gqa_block = 1;
       rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_gqa_block == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
@@ -1483,7 +1487,7 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles + gqa_block + rb_stage + kv_prefetch == generic ") + c.name,
                   down(d_os, size_t(c.rows) * q_dim), got_o);
-      staged.attn_gqa_block = false;
+      staged.attn_gqa_block = 0;
       rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles + rb_stage + kv_prefetch == generic ") + c.name,
@@ -1495,7 +1499,8 @@ void test_inkling2_rel_attn() {
                   got_o);
       // The query heads a block takes are a tuning table's to choose for a head shape ([[rel_flash]]: a head, or the
       // KV head's group): under every table that names this shape, with every option on, the same bits.
-      staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
+      staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = true;
+      staged.attn_gqa_block = 1;
       for (int tuning = 0; tuning < tables::kSkuCount; ++tuning) {
         const int heads = rel_flash_heads(tuning, c.fp8, c.nh, c.nkv, c.hd);
         if (heads == 0) continue;
@@ -1561,11 +1566,11 @@ void test_inkling2_rel_attn() {
         g_fail += !untouched;
         staged.attn_far_tiles = true;
         with_far("attn_far_tiles");
-        staged.attn_gqa_block = true;
+        staged.attn_gqa_block = 1;
         with_far("attn_far_tiles + gqa_block");
         staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = true;
         with_far("attn_far_tiles + gqa_block + rb_stage + kv_prefetch + full_tiles");
-        staged.attn_gqa_block = false;
+        staged.attn_gqa_block = 0;
         with_far("attn_far_tiles + rb_stage + kv_prefetch + full_tiles");
         staged.attn_gqa_block = 2;
         with_far("attn_far_tiles + attn_gqa_block=2 (wide)");
@@ -1605,8 +1610,8 @@ void test_inkling2_rel_attn() {
         blocks_stage(d_out, q_dim, q_dim, c.rows, TL, true);
         CK(cudaMemcpy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
-        staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
-        staged.attn_far_tiles = true;
+        staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = staged.attn_far_tiles = true;
+        staged.attn_gqa_block = 1;
         float* d_fs = dev<float>(size_t(c.rows) * c.nh * kFlashStateFloats(c.hd));
         RelWindow far;  // the far kernel too, where the case has its tiles
         far.far_state = d_fs;
@@ -2035,70 +2040,92 @@ void test_inkling2_rel_strata() {
                   dr_out, kv, 0);
     CK(cudaDeviceSynchronize());
 
-    // 1. Staged prefill Strata write (strata_base = 16) must match direct writes byte-for-byte.
+    // 1. A prompt pass's Strata writes through a staging whose first word is position 16's group's (strata_base =
+    //    16): the words and grids of the pass's positions are the direct writes', and the staging's other words stay
+    //    as they were (a layer flushes whole groups of 16 positions: what the staging holds for the positions a pass
+    //    does not write goes home with them).  A pass of a whole group, and one that starts and ends inside groups;
+    //    the block prep and, at head dim 128, the warp prep (option attn_prep_warp).
     {
-      const int base = 16, nr = 16;
-      const size_t sw = size_t(nr) * c.nkv * words, sg = size_t(nr) * c.nkv;
-      KvRef staged = kv;
-      staged.kq = dev<uint32_t>(sw);
-      staged.vq = dev<uint32_t>(sw);
-      staged.kqs = dev<__half2>(sg);
-      staged.vqs = dev<__half2>(sg);
-      CK(cudaMemset(staged.kq, 0xcd, sw * sizeof(uint32_t)));
-      CK(cudaMemset(staged.vq, 0xcd, sw * sizeof(uint32_t)));
-      CK(cudaMemset(staged.kqs, 0xcd, sg * sizeof(__half2)));
-      CK(cudaMemset(staged.vqs, 0xcd, sg * sizeof(__half2)));
-      DevParams* Pb = params(base, 0);
-      rel_attn_prep(dq_in + size_t(base) * q_dim, q_dim, dk_in + size_t(base) * kv_dim, kv_dim,
-                    dv_in + size_t(base) * kv_dim, kv_dim, dr_in + size_t(base) * c.nh * c.d_rel, c.nh * c.d_rel,
-                    d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, nr, Pb,
-                    kPosPosition, false, dq_out + size_t(base) * q_dim, dr_out + size_t(base) * c.nh * c.d_rel,
-                    staged, 0, 0, base);
-      std::vector<uint32_t> kq_all(ncode), vq_all(ncode), skq(sw), svq(sw);
-      std::vector<__half2> kqs_all(size_t(cap) * c.nkv), vqs_all(size_t(cap) * c.nkv), skqs(sg), svqs(sg);
+      std::vector<uint32_t> kq_all(ncode), vq_all(ncode);
+      std::vector<__half2> kqs_all(size_t(cap) * c.nkv), vqs_all(size_t(cap) * c.nkv);
       CK(cudaMemcpy(kq_all.data(), dkq, ncode * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(vq_all.data(), dvq, ncode * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(kqs_all.data(), dkqs, kqs_all.size() * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(vqs_all.data(), dvqs, vqs_all.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
+      const StrataLayout SL(c.hd, c.bits);
+      const int base = 16;
       const size_t woff = strata_words_at(base, 0, c.nkv, words), goff = size_t(base) * c.nkv;
-      const bool eq = std::equal(skq.begin(), skq.end(), kq_all.begin() + ptrdiff_t(woff)) &&
-                      std::equal(svq.begin(), svq.end(), vq_all.begin() + ptrdiff_t(woff)) &&
-                      std::memcmp(skqs.data(), kqs_all.data() + goff, sg * sizeof(__half2)) == 0 &&
-                      std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
-      std::printf("  %-4s rel_attn_prep strata_base=16 staged==direct (%s)\n", eq ? "ok" : "FAIL", tag.c_str());
-      if (!eq) ++g_fail;
-      if (c.hd == 128) {  // option attn_prep_warp, staged: the words and grids written direct
-        CK(cudaMemset(staged.kq, 0xcd, sw * sizeof(uint32_t)));
-        CK(cudaMemset(staged.vq, 0xcd, sw * sizeof(uint32_t)));
-        CK(cudaMemset(staged.kqs, 0xcd, sg * sizeof(__half2)));
-        CK(cudaMemset(staged.vqs, 0xcd, sg * sizeof(__half2)));
-        rel_attn_prep(dq_in + size_t(base) * q_dim, q_dim, dk_in + size_t(base) * kv_dim, kv_dim,
-                      dv_in + size_t(base) * kv_dim, kv_dim, dr_in + size_t(base) * c.nh * c.d_rel, c.nh * c.d_rel,
-                      d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, nr, Pb,
-                      kPosPosition, false, dq_out + size_t(base) * q_dim, dr_out + size_t(base) * c.nh * c.d_rel,
-                      staged, 0, 0, base, nullptr, true);
-        CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
-        const bool weq = std::equal(skq.begin(), skq.end(), kq_all.begin() + ptrdiff_t(woff)) &&
-                         std::equal(svq.begin(), svq.end(), vq_all.begin() + ptrdiff_t(woff)) &&
-                         std::memcmp(skqs.data(), kqs_all.data() + goff, sg * sizeof(__half2)) == 0 &&
-                         std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
-        std::printf("  %-4s rel_attn_prep attn_prep_warp strata_base=16 staged==direct (%s)\n", weq ? "ok" : "FAIL",
-                    tag.c_str());
-        if (!weq) ++g_fail;
+      struct StagedPass {
+        int first, rows;
+      };
+      for (const StagedPass sp : {StagedPass{16, 16}, StagedPass{21, 20}}) {
+        const int lead = sp.first - base, groups = (lead + sp.rows + 15) / 16;
+        const size_t sw = size_t(groups) * 16 * c.nkv * words, sg = size_t(lead + sp.rows) * c.nkv;
+        KvRef staged = kv;
+        staged.kq = dev<uint32_t>(sw);
+        staged.vq = dev<uint32_t>(sw);
+        staged.kqs = dev<__half2>(sg);
+        staged.vqs = dev<__half2>(sg);
+        // The staging's words and grids that belong to the pass's positions.
+        std::vector<char> own_k(sw, 0), own_v(sw, 0), own_g(sg, 0);
+        for (int at = lead; at < lead + sp.rows; ++at)
+          for (int kh = 0; kh < c.nkv; ++kh) {
+            const size_t first_word = strata_words_at(at, kh, c.nkv, words);
+            const int p16 = at & 15;
+            own_g[size_t(at) * c.nkv + kh] = 1;
+            for (int w = 0; w < words; ++w) {
+              own_k[first_word + (w < SL.kwords() ? SL.k_index(p16, w) : w * 16 + p16)] = 1;
+              own_v[first_word + (w < SL.vwords() ? SL.v_index(p16, w) : w * 16 + p16)] = 1;
+            }
+          }
+        DevParams* Pb = params(sp.first, 0);
+        auto pass = [&](bool warp) {
+          CK(cudaMemset(staged.kq, 0xcd, sw * sizeof(uint32_t)));
+          CK(cudaMemset(staged.vq, 0xcd, sw * sizeof(uint32_t)));
+          CK(cudaMemset(staged.kqs, 0xcd, sg * sizeof(__half2)));
+          CK(cudaMemset(staged.vqs, 0xcd, sg * sizeof(__half2)));
+          rel_attn_prep(dq_in + size_t(sp.first) * q_dim, q_dim, dk_in + size_t(sp.first) * kv_dim, kv_dim,
+                        dv_in + size_t(sp.first) * kv_dim, kv_dim, dr_in + size_t(sp.first) * c.nh * c.d_rel,
+                        c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd,
+                        c.d_rel, sp.rows, Pb, kPosPosition, false, dq_out + size_t(sp.first) * q_dim,
+                        dr_out + size_t(sp.first) * c.nh * c.d_rel, staged, 0, 0, base, nullptr, warp);
+          CK(cudaDeviceSynchronize());
+          std::vector<uint32_t> skq(sw), svq(sw), skqs(sg), svqs(sg);  // a grid's two binary16 values as one word
+          CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
+          size_t differ = 0, touched = 0;
+          auto hold = [&](bool own, uint32_t got, uint32_t direct) {
+            if (own) differ += got != direct;
+            else touched += got != 0xcdcdcdcdu;
+          };
+          for (size_t i = 0; i < sw; ++i) {
+            hold(own_k[i], skq[i], kq_all[woff + i]);
+            hold(own_v[i], svq[i], vq_all[woff + i]);
+          }
+          for (size_t i = 0; i < sg; ++i) {
+            uint32_t gk, gv;
+            std::memcpy(&gk, &kqs_all[goff + i], 4);
+            std::memcpy(&gv, &vqs_all[goff + i], 4);
+            hold(own_g[i], skqs[i], gk);
+            hold(own_g[i], svqs[i], gv);
+          }
+          const bool eq = differ == 0 && touched == 0;
+          std::printf("  %-4s rel_attn_prep %sstrata_base=16 staged==direct, positions [%d, %d) (%s)",
+                      eq ? "ok" : "FAIL", warp ? "attn_prep_warp " : "", sp.first, sp.first + sp.rows, tag.c_str());
+          if (!eq) std::printf(": %zu of the pass's words and grids differ, %zu others touched", differ, touched);
+          std::printf("\n");
+          if (!eq) ++g_fail;
+        };
+        pass(false);
+        if (c.hd == 128) pass(true);
+        cudaFree(Pb);
+        cudaFree(staged.kq);
+        cudaFree(staged.vq);
+        cudaFree(staged.kqs);
+        cudaFree(staged.vqs);
       }
-      cudaFree(Pb);
-      cudaFree(staged.kq);
-      cudaFree(staged.vq);
-      cudaFree(staged.kqs);
-      cudaFree(staged.vqs);
     }
     // 1b. Option attn_prep_warp (head dim 128) writes the block prep's low-bit copy: every word of codes and every
     //     grid, with the K/V cache, its scales, q and r, each from buffers filled alike first so that a value either
