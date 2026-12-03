@@ -2634,10 +2634,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::vector<plan::PassWidth> widths;
     const ExpertArithmetic before_widths{resident_experts < 0 ? est.experts_per_layer : resident_experts,
                                           est.cpu_experts != 0};
+    const auto guarded = model_->drafters() > 0 ? plain_experts.value_or(before_widths) : before_widths;
     auto add_width = [&](int n, int rows, bool staged, const flyx_load_estimate& e) {
       // The staging workspace can move experts past the pin budget and onto a different dot product.
-      if (model_->drafters() > 0 && !plain_experts.value_or(before_widths).matches({n, e.cpu_experts != 0}))
-        return false;
+      if (!guarded.matches({n, e.cpu_experts != 0})) return false;
       const int positions = device_positions(e, rows);
       const bool hosted = e.qsa_host_bytes_per_position && shape.hosts_qsa(positions, fit_ctx);
       widths.push_back({n, rows, staged, hosted, positions});

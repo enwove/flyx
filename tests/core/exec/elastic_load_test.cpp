@@ -2130,6 +2130,14 @@ void qsa_drafter_arithmetic(const std::string& model, flyx_backend_api& delegate
       if (plain.load(model, eo, &err)) want = greedy(plain);
       check(want.size() == 12 && g_used_experts == 7, "plain QSA decoding fits six experts and emits tokens: " + err);
     }
+    if (staging) {
+      g_free_vram -= g_mtp_bytes;  // plain now has the same staging headroom the drafted load will have
+      Engine tight;
+      const bool loaded = tight.load(model, eo, &err);
+      check(loaded && g_used_experts == 7 && greedy(tight) == want,
+            "plain QSA staging preserves mapped expert dots when staging would lower residency: " + err);
+      g_free_vram += g_mtp_bytes;
+    }
     eo.drafter = "mtp";
     eo.speculative = true;
     Engine drafted;
