@@ -281,8 +281,12 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
                                 + delta * max(0, rows) / rate * 1e3)
     else:
         observed_qsa = qsa_prompt(ran_layout, o["prompt_start"], o["prompt_rows"])
-        out["prefill_ms"] = (prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows, observed_qsa)
-                             + qsa_prompt(layout, start, rows))
+        qsa_ms = qsa_prompt(layout, start, rows)
+        matched_prompt = (rows > 0 and o["prompt_ms"] > 0 and start == o["prompt_start"] and
+                          rows == o["prompt_rows"] and cand["prefill"] == o["path"] and
+                          cand["pass_rows"] == inp["loaded"]["pass_rows"] and qsa_ms == observed_qsa)
+        out["prefill_ms"] = (o["prompt_ms"] if matched_prompt else
+                             prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows, observed_qsa) + qsa_ms)
     out["hypothetical"] = cand.get("lent_scratch", False)
     sw = c["switch_ms"]
     lp = inp["loaded"]["path"]

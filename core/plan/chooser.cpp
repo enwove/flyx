@@ -390,8 +390,14 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     f.round_ms = round_ms(in, c.decode_path, c.rounds, c.gpu_order, l, length, R, pairs, g, &f);
     f.ms_per_token = f.round_ms / tpr;
     f.decode_ms = f.ms_per_token * std::max(0, req.outputs);
-    f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows, observed_qsa) +
-                   qsa_prompt(l, req.prompt_start, req.prompt_rows);
+    const double qsa_ms = qsa_prompt(l, req.prompt_start, req.prompt_rows);
+    const bool matched_prompt = req.prompt_rows > 0 && o.prompt_ms > 0 && req.prompt_start == o.prompt_start &&
+                                req.prompt_rows == o.prompt_rows && c.prefill_path == o.path &&
+                                c.pass_rows == in.loaded_pass_rows && qsa_ms == observed_qsa;
+    // An estimated QSA bill can exceed the whole observation. A matched prompt already measured that traffic.
+    f.prefill_ms = matched_prompt ? o.prompt_ms
+                                  : prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows,
+                                              observed_qsa) + qsa_ms;
     const auto& sw = in.calib.switch_ms;
     f.switch_ms = (c.prefill_path != in.loaded_path ? sw[std::clamp(in.loaded_path, 0, 3)][c.prefill_path] : 0) +
                   (c.decode_path != c.prefill_path ? sw[c.prefill_path][c.decode_path] : 0);

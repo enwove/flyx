@@ -349,6 +349,13 @@ void qsa_layout_delta() {
   const auto crossing_costs = plan::forecast(in, o, crosses_sink, {plan::loaded_candidate(in), alternative},
                                             {hosted, resident});
   check(near(crossing_costs[1].prefill_ms, 100 - 16 * 0.01), "only prompt rows past the device sink have a fetch bill");
+  o.prompt_start = 8191;
+  o.prompt_rows = o.passes = 1;
+  o.prompt_ms = 10;
+  o.length = 8192;
+  hosted.qsa_prompt_bytes = 914000000;
+  const auto matched = plan::forecast(in, o, {8191, 1, 0, 4, 1}, {plan::loaded_candidate(in)}, {hosted});
+  check(near(matched.front().prefill_ms, 10), "the matched prompt keeps its observed 10 ms with a 20 ms QSA estimate");
 }
 
 // x16 at 1M: the mapped load hosts 3 copies, the CPU path's 1; with every scan exposed the CPU path decodes faster
