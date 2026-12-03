@@ -483,8 +483,8 @@ void cert_scratch_pieces(const flyx_bmodel* m, CertScratch* c, int rows, Fn&& fn
   fn(c->full, sizeof(int));
 }
 
-// The scratch for `rows` rows: a sequence's where a head is certified (has_certified_head), a wide batch's where the
-// options ask for one (alloc_batch, before the open makes the head's copies).
+// The scratch for `rows` rows: a sequence's where a head is certified (has_certified_head), a wide batch's with the
+// certified head's copies (alloc_batch_cert, make_head_fp8).
 template <class Alloc>
 void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc, int rows = FLYX_MAX_ROWS) {
   cert_scratch_pieces(m, c, rows, [&](auto*& field, size_t bytes) {
@@ -3063,7 +3063,21 @@ uint64_t batch_logits_bytes(const flyx_bmodel* m) {
   return uint64_t(m->wide_rows) * uint64_t(m->vocab) * sizeof(float);
 }
 
-// The batch rounds' head_certify scratch (alloc_batch's, of m->wide_rows rows; none where it made none).
+// The batch rounds' head_certify scratch for m->wide_rows rows, zeroed as a session's is (backend.h).
+void alloc_batch_cert(flyx_bmodel* m) {
+  if (!m->batch || !m->batch->logits || m->batch->cert.cols) return;
+  try {
+    auto alloc = [&](size_t bytes) { return static_cast<void*>(m->alloc<unsigned char>(bytes)); };
+    alloc_cert_scratch(m, &m->batch->cert, alloc, m->wide_rows);
+    cert_scratch_pieces(m, &m->batch->cert, m->wide_rows,
+                        [](auto*& field, size_t bytes) { CK(cudaMemset(field, 0, bytes)); });
+  } catch (...) {
+    release_batch_cert(m);
+    throw;
+  }
+}
+
+// alloc_batch_cert's pieces given back (none where it made none).
 void release_batch_cert(flyx_bmodel* m) {
   if (!m->batch) return;
   cert_scratch_pieces(m, &m->batch->cert, m->wide_rows, [&](auto*& field, size_t bytes) {
@@ -3090,11 +3104,9 @@ void alloc_batch(flyx_bmodel* m) {
     return static_cast<void*>(p);
   };
   if (const DFlashBlock* d = batch_dflash_block(m)) alloc_batch_dflash(*d, &B->dflash, alloc);
-  if (const uint64_t logits = batch_logits_bytes(m)) {  // a wide batch's head, all its rows at once (head_rows)
-    B->logits = static_cast<float*>(alloc(size_t(logits)));
-    // Before make_head_fp8 (open): has_certified_head is not known yet, so where the options ask for a certified head.
-    if (m->opt.kernels.head_cert && !m->opt.kernels.head_fp8) alloc_cert_scratch(m, &B->cert, alloc, m->wide_rows);
-  }
+  // A wide batch's head, all its rows at once (head_rows); its certified head's scratch comes with the certified head's
+  // copies (alloc_batch_cert), where one is certified.
+  if (const uint64_t logits = batch_logits_bytes(m)) B->logits = static_cast<float*>(alloc(size_t(logits)));
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));

@@ -729,7 +729,7 @@ struct BatchRounds {
   // rows: where the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS.
   BatchDFlash dflash{};
   // Where rounds are wide (wide_rows > FLYX_MAX_ROWS): the head's logits of a batch's rows (wide_rows x vocab), all
-  // of them at once, and its certified head's scratch for as many rows (option head_cert).
+  // of them at once, and, where a head is certified, its scratch for as many rows (alloc_batch_cert).
   float* logits = nullptr;
   CertScratch cert{};
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
@@ -2337,7 +2337,10 @@ uint64_t batch_dflash_bytes(const flyx_bmodel* m);
 // model).  The certified head's scratch beside them is the certified head's, a copy kept for speed (head_speed_bytes)
 // that the estimate leaves out.
 uint64_t batch_logits_bytes(const flyx_bmodel* m);
-// The batch rounds' head_certify scratch given back (where no head is certified: make_head_fp8, trim), and its bytes.
+// The batch rounds' head_certify scratch for a wide batch's rows: made with the certified head's copies (make_head_fp8)
+// where the batch holds a wide head, none where it holds none or has it already; throws OutOfDeviceMemory where a piece
+// finds no room, the pieces made given back.  Given back with the certified head (trim); and its bytes.
+void alloc_batch_cert(flyx_bmodel* m);
 void release_batch_cert(flyx_bmodel* m);
 uint64_t batch_cert_bytes(const flyx_bmodel* m);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times

@@ -89,8 +89,8 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
 // for it (device_malloc) the whole head chooses, the same tokens.
 // A softcapped head (softcap > 0) chooses from cap * tanh(z / cap), and the certificate bounds z: two scores it
 // bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
-// may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
-// head_certify's scratch.
+// may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, neither a session
+// nor a wide batch takes head_certify's scratch.
 namespace {
 // A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
 // (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
@@ -118,7 +118,10 @@ void make_head_fp8(flyx_bmodel* m) {
       try {
         h->w8 = m->alloc<uint8_t>(size_t(h->vocab) * h->hidden);
         h->rs8 = m->alloc<float>(h->vocab);
-        if (ko.head_cert && !ko.head_fp8) h->cert = m->alloc<float>(size_t(h->vocab) * 2);
+        if (ko.head_cert && !ko.head_fp8) {
+          h->cert = m->alloc<float>(size_t(h->vocab) * 2);
+          alloc_batch_cert(m);  // a wide batch's scratch for the head it certifies
+        }
       } catch (const OutOfDeviceMemory& e) {
         if (ko.head_fp8) throw;
         release_cert(m, h);
@@ -136,9 +139,6 @@ void make_head_fp8(flyx_bmodel* m) {
       }
     }
   }
-  // No head certified (softcapped, no room for its copy, or none it takes): neither a session nor a wide batch takes
-  // head_certify's scratch, and the batch's (alloc_batch, before this) goes.
-  if (!m->has_certified_head) release_batch_cert(m);
   CK(cudaDeviceSynchronize());
 }
 

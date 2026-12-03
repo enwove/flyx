@@ -48,6 +48,7 @@ namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 size_t room_calls = 0;    // device_room's checks: device memory asked of the driver
+size_t room_refused_from = 0;  // the room checks refused from this one on (room_calls' count; 0: none)
 cudaError_t allocation_error = cudaSuccess;
 int stream_calls = 0;
 int stream_fail_at = 0;  // 1-indexed call to fail (0 = none)
@@ -265,34 +266,83 @@ void batch_cert_scratch() {
     m.vocab = h.vocab;
     m.wide_rows = FLYX_MAX_WIDE_ROWS;
   };
+  // No room past the batch's head (the logits): the open's order goes on, no head certified and nothing of a
+  // certificate held, whether the head could be certified or not.
+  for (const float softcap : {1.f, 0.f}) {
+    flyx_bmodel m;
+    model(m, softcap);
+    const size_t before = m.bytes;
+    room_refused_from = room_calls + 2;  // alloc_batch's first allocation, the logits, goes
+    bool unwound = false;
+    try {
+      alloc_batch(&m);
+      make_head_fp8(&m);
+    } catch (const OutOfDeviceMemory&) {
+      unwound = true;
+    }
+    room_refused_from = 0;
+    require(!unwound && m.batch && m.batch->logits && !m.has_certified_head && batch_cert_bytes(&m) == 0 &&
+                m.bytes == before + batch_logits_bytes(&m),
+            "a refusal past the batch's head: the open goes on, no certified head and no scratch for one");
+  }
   {
     flyx_bmodel m;
     model(m, 1.f);
     const size_t before = m.bytes;
     alloc_batch(&m);
-    const uint64_t scratch = batch_cert_bytes(&m);
-    require(m.batch && m.batch->logits && scratch > 0, "a wide batch's head_certify scratch made at open");
+    require(m.batch && m.batch->logits && batch_cert_bytes(&m) == 0,
+            "a wide batch's head at open, and no head_certify scratch before a head is certified");
     make_head_fp8(&m);
     require(!m.has_certified_head && batch_cert_bytes(&m) == 0 && m.bytes == before + batch_logits_bytes(&m) &&
                 head_speed_bytes(&m) == 0,
-            "a softcapped head: no certified head, and the batch's scratch given back at open");
+            "a softcapped head: no certified head, nor the batch's scratch for one");
   }
   {
     flyx_bmodel m;
     model(m, 0.f);
     alloc_batch(&m);
     const size_t batched = m.bytes;
-    const uint64_t scratch = batch_cert_bytes(&m);
     make_head_fp8(&m);
     const size_t certified = m.bytes;
+    const uint64_t scratch = batch_cert_bytes(&m);
     flyx_memory_info mi{};
-    require(m.has_certified_head && scratch > 0 && batch_cert_bytes(&m) == scratch &&
-                head_speed_bytes(&m) == certified - batched + scratch && memory(&m, &mi) == 0 &&
-                mi.speed == head_speed_bytes(&m),
-            "a certified head: its copies and the batch's scratch counted for speed");
-    require(trim(&m, UINT64_MAX) == certified - batched + scratch && !m.has_certified_head &&
-                batch_cert_bytes(&m) == 0 && head_speed_bytes(&m) == 0 && m.bytes == batched - scratch,
+    require(m.has_certified_head && scratch > 0 && head_speed_bytes(&m) == certified - batched &&
+                memory(&m, &mi) == 0 && mi.speed == head_speed_bytes(&m),
+            "a certified head: its copies and the batch's scratch made with them, counted for speed");
+    require(trim(&m, UINT64_MAX) == certified - batched && !m.has_certified_head && batch_cert_bytes(&m) == 0 &&
+                head_speed_bytes(&m) == 0 && m.bytes == batched,
             "trim gives back the certified head and the batch's scratch with it");
+  }
+  // A refusal at each of the certified head's allocations (its copies, the batch's scratch): the head goes without,
+  // and everything made for it is given back.
+  size_t made = 0;
+  {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t asked = room_calls;
+    make_head_fp8(&m);
+    made = room_calls - asked;
+    require(m.has_certified_head && made > 3, "the certified head's copies and the batch's scratch, one by one");
+  }
+  for (size_t j = 1; j <= made; ++j) {
+    flyx_bmodel m;
+    model(m, 0.f);
+    alloc_batch(&m);
+    const size_t batched = m.bytes;
+    room_refused_from = room_calls + j;
+    bool unwound = false;
+    try {
+      make_head_fp8(&m);
+    } catch (const OutOfDeviceMemory&) {
+      unwound = true;
+    }
+    room_refused_from = 0;
+    require(!unwound && !m.has_certified_head && batch_cert_bytes(&m) == 0 && head_speed_bytes(&m) == 0 &&
+                m.bytes == batched,
+            ("a refusal at the certified head's allocation " + std::to_string(j) + " of " + std::to_string(made) +
+             ": no certified head, everything made for it given back")
+                .c_str());
   }
 }
 
@@ -8106,7 +8156,8 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
 void test_device_room(size_t) {
   ++room_calls;
-  if (refuse_room) throw OutOfDeviceMemory("injected device reservation refusal");
+  if (refuse_room || (room_refused_from && room_calls >= room_refused_from))
+    throw OutOfDeviceMemory("injected device reservation refusal");
   if (room_error) throw std::runtime_error("injected device reservation error");
 }
 
