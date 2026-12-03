@@ -34,6 +34,14 @@ class PlanCalibrateDecodeTest(unittest.TestCase):
                 d = pc.decode_calibration(f"flyx plan calibration 1\nmachine {token}\n")
                 self.assertEqual(d["machine"], want)
 
+    def test_header_crlf_comments_and_long_zero_padded_numbers_accepted(self):
+        d = pc.decode_calibration("flyx plan calibration 1 \t\r\n# comment\r\n  \t \r\nmachine 0x1f\r\n")
+        self.assertEqual(d["machine"], 0x1F)
+        zeros = "0" * 5000
+        d = pc.decode_calibration(f"flyx plan calibration 1\nmachine 0x{zeros}1f\nmeasured_rounds 1 {zeros}7\n")
+        self.assertEqual(d["machine"], 0x1F)
+        self.assertEqual(d["measured_rounds"][1], 7)
+
     def test_signed_finite_fields_accepted(self):
         text = (
             "flyx plan calibration 1\n"
@@ -54,7 +62,20 @@ class PlanCalibrateDecodeTest(unittest.TestCase):
 
     def test_rejects_underscore_digits_and_malformed_inputs(self):
         bad_cases = [
+            "",
             "not a calibration\n",
+            "flyx plan calibration 10\n",
+            "flyx plan calibration 1garbage\n",
+            "flyx plan calibration 1 extra\n",
+            "flyx plan calibration 1\v\n",
+            "flyx plan calibration 1\n # indented comment\n",
+            "flyx plan calibration 1\nmapped_eff 0.5\vmapped_eff 0.6\n",
+            "flyx plan calibration 1\nmapped_eff 0.5\fmapped_eff 0.6\n",
+            "flyx plan calibration 1\nmapped_eff\u00a00.5\n",
+            "flyx plan calibration 1\nmapped_eff 0.5\u0085mapped_eff 0.6\n",
+            "flyx plan calibration 1\nmapped_eff 0.5\u2028mapped_eff 0.6\n",
+            "flyx plan calibration 1\nmapped_eff 0.5\u2029mapped_eff 0.6\n",
+            "flyx plan calibration 1\nmapped_eff 0x1p0\n",
             "flyx plan calibration 1\nunknown_key 3\n",
             "flyx plan calibration 1\nmapped_eff nan\n",
             "flyx plan calibration 1\nmapped_eff inf\n",
@@ -72,10 +93,12 @@ class PlanCalibrateDecodeTest(unittest.TestCase):
             "flyx plan calibration 1\nswitch_ms 1 3 nan\n",
             "flyx plan calibration 1\nswitch_ms 0_1 3 1.0\n",
             "flyx plan calibration 1\nswitch_ms 1 3 1_0.5\n",
+            "flyx plan calibration 1\nswitch_ms 1+2 3.0\n",
             "flyx plan calibration 1\nmeasured_rounds 1 1_0\n",
             "flyx plan calibration 1\nmeasured_rounds 0_1 1\n",
             "flyx plan calibration 1\nmeasured_rounds 1 -1\n",
             "flyx plan calibration 1\nmeasured_rounds 1 2147483648\n",
+            "flyx plan calibration 1\nmeasured_rounds 1+2\n",
             "flyx plan calibration 1\nmachine\n",
             "flyx plan calibration 1\nmachine xyz\n",
             "flyx plan calibration 1\nmachine 0\n",

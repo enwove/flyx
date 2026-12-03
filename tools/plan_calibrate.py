@@ -37,17 +37,33 @@ DEFAULTS = {"mapped_eff": 1, "scan_eff": 1, "mapped_exposed": 1, "cpu_exposed": 
 # any finite value, else at least 0.  A calibration this tool writes or checks must also load there.
 POSITIVE = {"mapped_eff", "scan_eff", "cpu_eff", "cpu_miss", "hybrid_eff"}
 ANY_SIGN = {"hybrid_rows", "gpu_rows_mpos"}
-# Strict ASCII token grammars matching core/plan/chooser.cpp's strtoull(..., 16) and istringstream >> int/double
-# (unlike Python's int()/float(), which accept underscore digit separators and non-ASCII digits).
-_HEX_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+$")
-_INT_RE = re.compile(r"^[+-]?[0-9]+$")
-_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+# Strict ASCII grammars matching core/plan/chooser.cpp's decode_calibration (line breaks on '\n' with optional
+# trailing '\r', field breaks on ASCII ' '/'\t' only, comments at column 0, full-token decimal/hex numbers).
+_CALIB_MAGIC = "flyx plan calibration 1"
+_SPACE_RE = re.compile(r"[ \t]+")
+_HEX_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]+\Z")
+_INT_RE = re.compile(r"^[+-]?[0-9]+\Z")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
+
+
+def _parse_hex64_nonzero(tok):
+    if not _HEX_RE.match(tok):
+        raise ValueError("bad machine line")
+    digits = tok[2:] if tok[:2] in ("0x", "0X") else tok
+    digits = digits.lstrip("0")
+    if not digits or len(digits) > 16:
+        raise ValueError("bad machine line")
+    return int(digits, 16)
 
 
 def _parse_int(tok, label):
     if not _INT_RE.match(tok):
         raise ValueError("bad " + label)
-    v = int(tok, 10)
+    neg = tok[0] == "-"
+    digits = (tok[1:] if tok[0] in "+-" else tok).lstrip("0")
+    if len(digits) > 10:
+        raise ValueError("bad " + label)
+    v = -int(digits, 10) if (neg and digits) else (int(digits, 10) if digits else 0)
     if not -(1 << 31) <= v < (1 << 31):
         raise ValueError("bad " + label)
     return v
@@ -73,21 +89,24 @@ def new_calibration():
 
 
 def decode_calibration(text):
-    lines = text.splitlines()
-    if not lines or not lines[0].startswith("flyx plan calibration 1"):
+    if not text:
+        raise ValueError("not a plan calibration")
+    lines = text.split("\n")
+    first = lines[0][:-1] if lines[0].endswith("\r") else lines[0]
+    if not first.startswith(_CALIB_MAGIC) or any(ch not in (" ", "\t") for ch in first[len(_CALIB_MAGIC):]):
         raise ValueError("not a plan calibration")
     c = new_calibration()
-    for line in lines[1:]:
-        f = line.split()
-        if not f or f[0].startswith("#"):
+    for raw in lines[1:]:
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if not line or line[0] == "#":
+            continue
+        f = [tok for tok in _SPACE_RE.split(line) if tok]
+        if not f:
             continue
         if f[0] == "machine":
-            # As the engine reads it (strtoull base 16): unsigned hex (optional 0x), not 0, within 64 bits.
-            if len(f) != 2 or not _HEX_RE.match(f[1]):
+            if len(f) != 2:
                 raise ValueError("bad machine line")
-            c["machine"] = int(f[1], 16)
-            if not 0 < c["machine"] < 1 << 64:
-                raise ValueError("bad machine line")
+            c["machine"] = _parse_hex64_nonzero(f[1])
         elif f[0] in ("pass_ms", "pass_row_extra_ms"):
             if len(f) != 5:
                 raise ValueError("bad " + f[0] + " line")

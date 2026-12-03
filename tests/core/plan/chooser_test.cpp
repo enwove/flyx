@@ -279,31 +279,68 @@ void calibration_text() {
                cpu = plan::prompt_ms(in, none, plan::kCpuPath, 1024, 0, 4096);
   check(near(mapped, 4 * 90 + 0.2 * 4096) && near(cpu, mapped + 4 * -40 + 0.1 * 4096),
         "the prompt model adds a path's per-row extra beside its per-pass one");
+  check(!plan::decode_calibration("", &d), "empty calibration is refused");
   check(!plan::decode_calibration("not a calibration\n", &d), "another file is refused");
   check(!plan::decode_calibration("flyx plan calibration 1\nunknown_key 3\n", &d), "an unknown key is refused");
-  for (const char* bad : {"flyx plan calibration 1\nmapped_eff nan\n",
+  for (const char* bad : {"flyx plan calibration 10\n",
+                          "flyx plan calibration 1garbage\n",
+                          "flyx plan calibration 1 extra\n",
+                          "flyx plan calibration 1\v\n",
+                          "flyx plan calibration 1\n # indented comment\n",
+                          "flyx plan calibration 1\nmapped_eff 0.5\vmapped_eff 0.6\n",
+                          "flyx plan calibration 1\nmapped_eff 0.5\fmapped_eff 0.6\n",
+                          "flyx plan calibration 1\nmapped_eff\xc2\xa0""0.5\n",
+                          "flyx plan calibration 1\nmapped_eff 0.5\xc2\x85mapped_eff 0.6\n",
+                          "flyx plan calibration 1\nmapped_eff 0.5\xe2\x80\xa8mapped_eff 0.6\n",
+                          "flyx plan calibration 1\nmapped_eff 0.5\xe2\x80\xa9mapped_eff 0.6\n",
+                          "flyx plan calibration 1\nmapped_eff 0x1p0\n",
+                          "flyx plan calibration 1\nmapped_eff nan\n",
                           "flyx plan calibration 1\nmapped_eff inf\n",
+                          "flyx plan calibration 1\nmapped_eff 1e500\n",
                           "flyx plan calibration 1\nmapped_eff -0.5\n",
+                          "flyx plan calibration 1\nmapped_eff 1_0\n",
+                          "flyx plan calibration 1\nmapped_eff 1.5_0\n",
+                          "flyx plan calibration 1\nmapped_eff 1e1_0\n",
                           "flyx plan calibration 1\ncpu_miss 0\n",
-                          "flyx plan calibration 1\nswitch_ms 1 3 -1\n",
-                          "flyx plan calibration 1\nswitch_ms 1 3 nan\n",
                           "flyx plan calibration 1\npass_fixed_ms -2\n",
                           "flyx plan calibration 1\npass_ms 0 nan 0 0\n",
-                          "flyx plan calibration 1\nmapped_eff 0.8 trailing\n",
-                          "flyx plan calibration 1\nmapped_eff 1_0\n",
+                          "flyx plan calibration 1\npass_ms 0 1_0 0 0\n",
+                          "flyx plan calibration 1\npass_row_extra_ms 0 0 0 0.1_0\n",
+                          "flyx plan calibration 1\nswitch_ms 1 3 -1\n",
+                          "flyx plan calibration 1\nswitch_ms 1 3 nan\n",
                           "flyx plan calibration 1\nswitch_ms 1 3 1_0\n",
+                          "flyx plan calibration 1\nswitch_ms 0_1 3 1.0\n",
+                          "flyx plan calibration 1\nswitch_ms 1+2 3.0\n",
                           "flyx plan calibration 1\nmeasured_rounds 1 1_0\n",
+                          "flyx plan calibration 1\nmeasured_rounds 0_1 1\n",
+                          "flyx plan calibration 1\nmeasured_rounds 1 -1\n",
+                          "flyx plan calibration 1\nmeasured_rounds 1 2147483648\n",
+                          "flyx plan calibration 1\nmeasured_rounds 1+2\n",
                           "flyx plan calibration 1\nmachine\n",
                           "flyx plan calibration 1\nmachine xyz\n",
                           "flyx plan calibration 1\nmachine 0\n",
                           "flyx plan calibration 1\nmachine 0x0\n",
                           "flyx plan calibration 1\nmachine 0x\n",
                           "flyx plan calibration 1\nmachine -1\n",
+                          "flyx plan calibration 1\nmachine -0x1f\n",
+                          "flyx plan calibration 1\nmachine +0x1f\n",
                           "flyx plan calibration 1\nmachine 1_f\n",
-                          "flyx plan calibration 1\nmachine 1234 extra\n"})
+                          "flyx plan calibration 1\nmachine 0x1_f\n",
+                          "flyx plan calibration 1\nmachine 10000000000000000\n",
+                          "flyx plan calibration 1\nmachine 1234 extra\n",
+                          "flyx plan calibration 1\nmapped_eff 0.8 trailing\n"})
     check(!plan::decode_calibration(bad, &d), std::string("malformed calibration rejected: ") + bad);
-  check(plan::decode_calibration("flyx plan calibration 1\nmachine 0x1f\n", &d) && d.machine == 0x1full,
-        "0x-prefixed hex machine id accepted");
+  check(plan::decode_calibration("flyx plan calibration 1 \t\r\n# comment\r\n  \t \r\nmachine 0x1f\r\n", &d) &&
+            d.machine == 0x1full,
+        "header trailing ASCII space, CRLF, column-0 comment, and 0x-prefixed hex machine id accepted");
+  {
+    const std::string zeros(5000, '0');
+    check(plan::decode_calibration("flyx plan calibration 1\nmachine 0x" + zeros + "1f\nmeasured_rounds 1 " + zeros +
+                                       "7\n",
+                                   &d) &&
+              d.machine == 0x1full && d.measured_rounds[1] == 7,
+          "long zero-padded hex and int32 values accepted");
+  }
   check(plan::decode_calibration("flyx plan calibration 1\nhybrid_rows -0.2\ngpu_rows_mpos -0.1\n"
                                  "pass_ms 0 0 0 -40\npass_row_extra_ms 0 0 0 -0.05\n",
                                  &d) &&
