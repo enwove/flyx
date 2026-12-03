@@ -41,10 +41,8 @@ bool takes_pending(const flyx_node& n, const Block* b) {
          (std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
 }
 
-// A round's table for ShortConv state `sconv` (a block's visit), an entry a row: null without the tables.
-const RelSeq* table_of(const RelSeq* tables, int sconv) {
-  return tables ? tables + size_t(sconv) * FLYX_MAX_ROWS : nullptr;
-}
+// A round's table for ShortConv state `sconv` (a block's visit), an entry a row.
+const RelSeq* table_of(const RelSeq* tables, int sconv) { return tables + size_t(sconv) * FLYX_MAX_ROWS; }
 
 }  // namespace
 
@@ -58,12 +56,16 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   RelSeq* host = B.seq_host + size_t(slot) * B.seq_entries;
   std::fill(host, host + B.seq_entries, RelSeq{});
   // Every ShortConv state's table: each sequence's window and replay there, for whichever block's convolution runs
-  // through it; the state of a relative attention block also the cache that block's rows go to.
+  // through it; the state of a relative attention block also the cache that block's rows go to.  A launch takes the
+  // state's strides and channels from the first sequence for all of them (shortconv_seqs, rel_attn_seqs).
   for (size_t state = 0; state < m->states.sconv.size(); ++state) {
     RelSeq* t = host + state * FLYX_MAX_ROWS;
+    const RoundConv c0 = round_conv(bp->seq[0], int(state));
     for (size_t i = 0; i < bp->seq.size(); ++i) {
       const Pass& q = bp->seq[i];
       const RoundConv c = round_conv(q, int(state));
+      if (c.w_stride != c0.w_stride || c.r_stride != c0.r_stride || c.channels != c0.channels)
+        throw std::logic_error("seq_tables: sequences whose ShortConv state is laid out differently");
       const RelSeq e{KvRef{}, q.s->P, c.win, c.replay, bp->first[i], q.rows, c.next_sel, c.skip};
       for (int r = 0; r < q.rows; ++r) t[bp->first[i] + r] = e;
     }
@@ -95,8 +97,8 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
                     int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src,
                     bool one_launch) {
   const BatchPass& bp = *ps.batch;
-  if (one_launch && bp.seqs) {
-    const RoundConv c = round_conv(bp.seq[0], sconv);  // every sequence's strides and channels
+  if (one_launch) {
+    const RoundConv c = round_conv(bp.seq[0], sconv);  // every sequence's strides and channels (seq_tables)
     shortconv_pass_seqs(table_of(bp.seqs, sconv), table_of(bp.seqs_dev, sconv), ps.rows, x, ldx, w, dyn,
                         c.w_stride, kSlotCur, c.r_stride, kSlotCur, ch_off, c.channels, C, conv, n_heads, out, ldo,
                         ps.v.L.st, accumulate, res_src);
@@ -137,7 +139,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
   const RelSeq* dev = table_of(bp.seqs_dev, a.sconv);
   bool prepped = false, attended = false;
   if (seqs) {  // one launch for every sequence's rows, where one launch takes their caches together
-    const RoundConv c = round_conv(bp.seq[0], a.sconv);  // every sequence's strides and channels
+    const RoundConv c = round_conv(bp.seq[0], a.sconv);  // every sequence's strides and channels (seq_tables)
     const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, nullptr, c.w_stride, kSlotCur, -1, kSkipNever, nullptr,
                             c.r_stride, kSlotCur, c.channels, a.conv};
     prepped = rel_attn_prep_seqs(seqs, dev, ps.rows, rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, v_rows, kv_dim,

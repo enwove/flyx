@@ -2355,12 +2355,14 @@ bool rel_round_target(const flyx_plan* p) {
 }
 
 // Whether these sequences' round on a stack of relative-position attention runs as one (regions/batch_rel.cpp):
+// the model has the round's tables (alloc_batch: each attention block's visit a ShortConv state of its own),
 // FLYX_MAX_ROWS rows at most, the plans' targets the same nodes and those a shared round runs (rel_round_target),
 // each sequence's a chain of a fixed width under the plain acceptance rule, whose attention reads its K/V on the
 // device and exactly this round (no cache in tiers, in pageable memory or behind a QSA cache, no pool shared with
 // the prefill buffers, no row past the switch to a low-bit copy).  It runs before the sequences are validated: a
 // round without its request shares none, and is refused where the rounds are then validated.
 bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  if (!seqs[0]->m->batch->seq_dev) return false;
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];

@@ -3089,7 +3089,8 @@ void alloc_batch(flyx_bmodel* m) {
   }
   // A stack of relative-position attention whose sequences share rounds: the tables its sequences' kernels find
   // their rows' sequence in (regions/batch_rel.cpp seq_tables), a table a ShortConv state.  A state's table holds the
-  // K/V cache of the one attention block whose visit the state is: none where two blocks share a state.
+  // K/V cache of the one attention block whose visit the state is: none where two blocks share a state, and such a
+  // model's sequences share no round (shares_rel_round).
   bool own_states = true;
   std::vector<bool> named(m->states.sconv.size(), false);
   for (const Block& blk : m->blocks)

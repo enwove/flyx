@@ -1766,10 +1766,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   bool group_staged = false;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs; without them the
-  // boundary's parts, each sequence's convolution, then one mix and norm.)
+  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs.)
   const bool can_fuse_sub = has_pending && round_q8 && a.res_query && rv.b.post_out && H <= 5120 &&
-                            (!ps.batch || ps.batch->seqs) &&
                             (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
@@ -2911,11 +2909,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const float* cur = rv.b.x;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs; without them the
-  // boundary's parts, each sequence's convolution, then one mix and norm.)
+  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs.)
   const bool can_fuse_sub = has_pending && fused && ps.round && R <= FLYX_MAX_ROWS && f.res_query && rv.b.post_out &&
-                            H <= 5120 && (!ps.batch || ps.batch->seqs) &&
-                            (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
+                            H <= 5120 && (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
