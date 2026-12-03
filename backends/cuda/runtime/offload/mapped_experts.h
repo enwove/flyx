@@ -330,9 +330,6 @@ private:
   uint8_t* scratch_ = nullptr;
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
-  // Decode routed hits/slots observed under the current placement (reset on placement moves), so cold_host_share()
-  // does not under-price real decode misses when a warm profile is optimistic in-sample.
-  uint64_t observed_hits_ = 0, observed_slots_ = 0;
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;

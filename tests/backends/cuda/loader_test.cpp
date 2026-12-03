@@ -5143,6 +5143,138 @@ void mapped_offload_abi_metrics() {
               "visits");
     }
   }
+
+  // 9) M4: cold_host_share() computes observed cold share per-bank requiring complete coverage of every active target
+  //    host bank, and never double-dilutes fully resident layers when verbose=1 increments full_routes_.
+  {
+    // (a) Partial observation: 2 target host banks without priors, run decode through only bank 0 -> bank 1 stays
+    //     unobserved, so cold_host_share() must still report -1.0 (unmeasured).
+    flyx_block partial_blocks[5]{};
+    for (int i = 0; i < 5; ++i) partial_blocks[i] = blocks[i];
+    partial_blocks[1].moe.expert_prior = nullptr;
+    partial_blocks[2].moe.expert_prior = nullptr;
+    partial_blocks[3].moe.expert_prior = nullptr;
+    flyx_model_desc pd{};
+    pd.hidden = H;
+    pd.vocab = V;
+    pd.weights = weights;
+    pd.n_weights = 8;
+    pd.blocks = partial_blocks;
+    pd.n_blocks = 5;
+
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=bf16,expert_profile=0";
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* pm = nullptr;
+    require(api->open(&pd, &opts, &pm) == 0 && pm != nullptr, "mapped_offload_abi_metrics: M4(a) open");
+    const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 4, 0, 0}};
+    const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 4, 3, pf_nodes, 0, nullptr, 0};
+    const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 4, 0, 0},
+                                  {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+    const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+    flyx_plan *pf = nullptr, *rd = nullptr;
+    flyx_seq* seq = nullptr;
+    require(api->lower(pm, &pf_prog, &pf) == 0 && api->lower(pm, &rd_prog, &rd) == 0 &&
+                api->seq_new(pm, 64, &seq) == 0,
+            "mapped_offload_abi_metrics: M4(a) lower + seq_new");
+    const int32_t prompt[] = {1, 2};
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 8;
+    flyx_round_result rr{};
+    require(api->request_boundary(seq, 1) == 0 && api->prefill(pf, seq, prompt, 2, &gen) == 0 &&
+                api->read(seq, &rr) == 0 && api->launch(rd, seq, &gen) == 0 && api->read(seq, &rr) == 0 &&
+                api->request_boundary(seq, 0) == 0,
+            "mapped_offload_abi_metrics: M4(a) run bank-0-only decode");
+    flyx_memory_info mi{};
+    require(api->memory(pm, &mi) == 0, "mapped_offload_abi_metrics: M4(a) memory()");
+    api->seq_free(seq);
+    api->plan_free(rd);
+    api->plan_free(pf);
+    api->close(pm);
+    require(mi.mapped_cold_host_share < 0.0,
+            "mapped_offload_abi_metrics: M4(a) partial observed host-bank coverage stays unmeasured (-1)");
+  }
+  {
+    // (b) Mixed split host bank (E=32, top_k=4, 100% cold routes) + fully resident layer (E_res=16, top_k=4)
+    //     opened at cap=16: verbose=1 (which increments full_routes_) and verbose=0 must report identical
+    //     mapped_cold_host_share == 0.5 (single dilution by resident_routed_slots_).
+    constexpr int E_res = E / 2;
+    const std::vector<uint16_t> embed1(size_t(V) * H, 0x3f80u);  // bf16 1.0
+    std::vector<uint16_t> router_cold(size_t(E) * H, 0);
+    for (int e = E_res; e < E_res + 4; ++e)
+      std::fill(router_cold.begin() + size_t(e) * H, router_cold.begin() + size_t(e + 1) * H, 0x3f80u);
+    const std::vector<uint16_t> router_res(size_t(E_res) * H, 0);
+    const std::vector<uint16_t> gu_res(size_t(E_res) * 2 * I * H, 0);
+    const std::vector<uint16_t> dn_res(size_t(E_res) * H * I, 0);
+    flyx_tensor_view tv_e1{"embed1", FLYX_DT_BF16, 2, {V, H}, embed1.data(), embed1.size() * 2};
+    flyx_tensor_view tv_rc{"rcold", FLYX_DT_BF16, 2, {E, H}, router_cold.data(), router_cold.size() * 2};
+    flyx_tensor_view tv_rr{"rres", FLYX_DT_BF16, 2, {E_res, H}, router_res.data(), router_res.size() * 2};
+    flyx_tensor_view tv_gur{"gures", FLYX_DT_BF16, 3, {E_res, 2 * I, H}, gu_res.data(), gu_res.size() * 2};
+    flyx_tensor_view tv_dnr{"dnres", FLYX_DT_BF16, 3, {E_res, H, I}, dn_res.data(), dn_res.size() * 2};
+    flyx_weight rweights[] = {{&tv_e1},   {&tv_norm}, {&tv_rc},  {&tv_gu0}, {&tv_down0},
+                              {&tv_rr},   {&tv_gur},  {&tv_dnr}, {&tv_head}};
+    flyx_block rblocks[4]{};
+    rblocks[0] = blocks[0];
+    rblocks[1] = make_moe(3, 4, nullptr);
+    rblocks[1].moe.router = 2;
+    rblocks[2] = make_moe(6, 7, nullptr);
+    rblocks[2].moe.n_experts = E_res;
+    rblocks[2].moe.router = 5;
+    rblocks[3] = blocks[4];
+    rblocks[3].head.head = 8;
+
+    flyx_model_desc rd{};
+    rd.hidden = H;
+    rd.vocab = V;
+    rd.weights = rweights;
+    rd.n_weights = 9;
+    rd.blocks = rblocks;
+    rd.n_blocks = 4;
+
+    auto run_verbose_case = [&](int verbose) -> double {
+      const std::string opt_str =
+          std::string("head_cert=0,blocks=bf16,expert_profile=0,verbose=") + std::to_string(verbose);
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(E_res);
+      flyx_bmodel* rm = nullptr;
+      require(api->open(&rd, &opts, &rm) == 0 && rm != nullptr, "mapped_offload_abi_metrics: M4(b) open");
+      const flyx_node pf_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                    {FLYX_NODE_RUN, 3, 0, 0}};
+      const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 4, 4, pf_nodes, 0, nullptr, 0};
+      const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                    {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0},
+                                    {FLYX_NODE_COMMIT, -1, 0, 0}};
+      const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 6, rd_nodes, 0, nullptr, 0};
+      flyx_plan *pf = nullptr, *rp = nullptr;
+      flyx_seq *seq0 = nullptr, *seq1 = nullptr;
+      require(api->lower(rm, &pf_prog, &pf) == 0 && api->lower(rm, &rd_prog, &rp) == 0 &&
+                  api->seq_new(rm, 64, &seq0) == 0 && api->seq_new(rm, 64, &seq1) == 0,
+              "mapped_offload_abi_metrics: M4(b) lower + seq_new");
+      const int32_t prompt[] = {1, 2};
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 8;
+      flyx_round_result rr{};
+      require(api->request_boundary(seq0, 1) == 0 && api->prefill(pf, seq0, prompt, 2, &gen) == 0 &&
+                  api->read(seq0, &rr) == 0 && api->launch(rp, seq0, &gen) == 0 && api->read(seq0, &rr) == 0 &&
+                  api->request_boundary(seq0, 0) == 0,
+              "mapped_offload_abi_metrics: M4(b) run decode");
+      flyx_memory_info mi{};
+      require(api->memory(rm, &mi) == 0, "mapped_offload_abi_metrics: M4(b) memory()");
+      api->seq_free(seq1);
+      api->seq_free(seq0);
+      api->plan_free(rp);
+      api->plan_free(pf);
+      api->close(rm);
+      return mi.mapped_cold_host_share;
+    };
+    const double quiet_share = run_verbose_case(0);
+    const double verbose_share = run_verbose_case(1);
+    require(std::abs(quiet_share - 0.5) < 1e-4 && std::abs(verbose_share - quiet_share) < 1e-6,
+            "mapped_offload_abi_metrics: M4(b) verbose=1 matches verbose=0 without double-diluting resident layers");
+  }
   std::filesystem::remove_all(tmp_dir, ec);
 }
 

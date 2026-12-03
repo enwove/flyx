@@ -543,7 +543,6 @@ bool ExpertAddressSpace::record_decode(std::pair<int, int> pair, Histogram& h) {
 
 void ExpertAddressSpace::observe(bool between_requests) {
   uint64_t visited = full_routes_, resident = full_routes_;
-  uint64_t target_visited = full_routes_, target_resident = full_routes_;
   full_routes_ = 0;
   double sampled_rows = 0;
   for (auto& [pair, h] : histograms_) {
@@ -575,10 +574,6 @@ void ExpertAddressSpace::observe(bool between_requests) {
     if (count) {
       visited += count;
       resident += count - cold;
-      if (!h.target_top_ks.empty()) {
-        target_visited += count;
-        target_resident += count - cold;
-      }
       h.observed_slots += count;
       h.observed_hits += count - cold;
       h.observed_host_bytes += obs_host_bytes;
@@ -598,8 +593,6 @@ void ExpertAddressSpace::observe(bool between_requests) {
   if (sampled_rows && (user_started_ || !warm_start_)) observed_rows_ = 0.5 * observed_rows_ + sampled_rows;
   hits_ += resident;
   slots_ += visited;
-  observed_hits_ += target_resident;
-  observed_slots_ += target_visited;
   if (verbose_ && visited)
     std::fprintf(stderr, "flyx-cuda: session decode expert cache hit rate %.2f%% (%llu/%llu routed slots)\n",
                  100. * resident / visited, static_cast<unsigned long long>(resident),
@@ -876,8 +869,6 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     CK(cudaStreamSynchronize(nullptr));
   }
   if (exchanged || swapped || mode == Placement::Load) {
-    observed_hits_ = 0;
-    observed_slots_ = 0;
     for (auto& [pair, h] : histograms_) {
       h.observed_hits = 0;
       h.observed_slots = 0;
@@ -1522,8 +1513,6 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             int64_t(std::count(planes_[i].hot.begin(), planes_[i].hot.end(), uint8_t(1))) - int64_t(had[i]);
   }
   if (moved) {
-    observed_hits_ = 0;
-    observed_slots_ = 0;
     for (auto& [pair, h] : histograms_) {
       h.observed_hits = 0;
       h.observed_slots = 0;
@@ -2676,16 +2665,17 @@ double ExpertAddressSpace::cold_host_share() const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   double weighted_cold = 0.0, weight_sum = 0.0;
-  double attached_slots = 0.0;
+  double obs_weighted_cold = 0.0, obs_weight_sum = 0.0;
   bool any_unobserved_host_bank = false;
+  bool any_unobserved_obs_bank = false;
   for (const auto& [pair, h] : histograms_) {
     uint64_t target_slots = 0;
     for (int k : h.target_top_ks) target_slots += uint64_t(std::max(1, k));
     if (target_slots == 0) continue;  // draft-only (e.g. HC/MTP) MoE bank
     const double w = double(target_slots);
-    attached_slots += w;
     if (!has_host_pages(pair)) {
       weight_sum += w;
+      obs_weight_sum += w;
       continue;
     }
     const auto& order = h.order;
@@ -2701,18 +2691,22 @@ double ExpertAddressSpace::cold_host_share() const {
     } else {
       any_unobserved_host_bank = true;
     }
+    if (h.observed_slots > 0) {
+      const double bank_cold =
+          double(h.observed_slots - std::min(h.observed_hits, h.observed_slots)) / double(h.observed_slots);
+      obs_weighted_cold += w * bank_cold;
+      obs_weight_sum += w;
+    } else {
+      any_unobserved_obs_bank = true;
+    }
   }
   const double res_slots = double(resident_routed_slots_);
   const double hist_cold = (!any_unobserved_host_bank && (weight_sum > 0.0 || res_slots > 0.0))
                                ? std::clamp(weighted_cold / (weight_sum + res_slots), 0.0, 1.0)
                                : -1.0;
-  double obs_cold = -1.0;
-  if (observed_slots_ > 0) {
-    const double raw = double(observed_slots_ - std::min(observed_hits_, observed_slots_)) / double(observed_slots_);
-    const double scale =
-        (attached_slots + res_slots) > 0.0 ? attached_slots / (attached_slots + res_slots) : 1.0;
-    obs_cold = std::clamp(raw * scale, 0.0, 1.0);
-  }
+  const double obs_cold = (!any_unobserved_obs_bank && (obs_weight_sum > 0.0 || res_slots > 0.0))
+                              ? std::clamp(obs_weighted_cold / (obs_weight_sum + res_slots), 0.0, 1.0)
+                              : -1.0;
   if (hist_cold >= 0.0 && obs_cold >= 0.0) return std::max(hist_cold, obs_cold);
   return hist_cold >= 0.0 ? hist_cold : obs_cold;
 }
