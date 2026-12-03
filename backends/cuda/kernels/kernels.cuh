@@ -2373,9 +2373,9 @@ struct KvShortConv {
 
 // Fused Inkling-2 sublayer boundary for rounds (1..16 rows, H <= 5120):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
-// Runs 1 block (512 threads) per row (zero redundant ShortConv/bank reads), bit-identical to
-// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8; AttnQ8: rmsnorm_split's rows in
-// 8 bits alone, for projections that all read them so).
+// A row runs on 512 threads: one block, or on sm_90 and later a float4 row over a cluster of blocks
+// (KernelOptions::sc_cluster of them).  Bit-identical to separate shortconv_pass + res_push + attn_res_mix +
+// rmsnorm(_q8_split / _moe_q8; AttnQ8: rmsnorm_split's rows in 8 bits alone, for projections that all read them so).
 struct SublayerPostConv {
   const float* post_raw = nullptr;
   const float* conv_w = nullptr;

@@ -245,8 +245,9 @@ __device__ __forceinline__ void attn_res_add(float a, float4 v, float4& sum) {
   sum.w = __fmaf_rn(a, v.w, sum.w);
 }
 
-// The dot phase has finished reading cur. Each mixing thread owns its channels for the
-// whole state sweep, so it can replace them in-place with query zero in the fused kernel.
+// Every query's mix of the row's values tid + 512 k (T float4: four channels a value): a thread sums its values
+// over the M states in order, the first query's to out0, the others' to out (a query's rows query_stride values
+// apart; null: nowhere).
 // batch: the states whose loads a thread has in flight at once (the same sums in the same order).
 template <int CL, int batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int M, int count,
@@ -291,7 +292,7 @@ template <int NQ, int U, int CL>
 __device__ __forceinline__ void attn_res_mix_own(const AttnResRow& row, int M, int H,
                                                  const float (&alpha)[NQ][kMaxResStates], float (&mix0)[U],
                                                  float* out) {
-  constexpr int batch = U > 5 ? 4 : 8;
+  constexpr int batch = U > 5 ? 4 : 8;  // the states in flight at once: 40 values a thread at either unroll
   const int tid = RowSpan<CL>::tid();
   float mix[NQ][U];
 #pragma unroll
@@ -1325,7 +1326,7 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
 
 // put_q8 for a warp's groups grp0 + 16 u (u < U; in[u]: the row holds the group, v[u] its lane's value): each
 // group's steps as put_q8 takes them, the groups side by side, so that one group's shuffles do not wait for the
-// one before it.
+// one before it.  The rounding and the stores are put_q8's (device.cuh) step for step: the two change together.
 template <bool CONTIGUOUS, int U>
 __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, const float (&v)[U],
                                               const bool (&in)[U]) {
@@ -5591,7 +5592,8 @@ static void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, cons
     o = split_out(L, rows, H, true);
   }
   // A row over a cluster of 8 SMs (float4 rows only: the one-block row's sums); option sc_cluster=1 keeps the
-  // one-block row (4: 4 blocks).  RTX 5090, Inkling-2-Mini UD-IQ4_XS plain decoding 219.1 -> 222.2 tok/s.
+  // one-block row (4: 4 blocks).  RTX PRO 6000 Blackwell Server Edition, cuda_bench sublayer 1 with
+  // FLYX_BENCH_SC_CLUSTER 8 / 4 / 1, a row without a norm: 5.6 / 5.8 / 8.0 us a visit.
   const bool vec4 = (H & 3) == 0 && ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(x_src) |
                                       reinterpret_cast<uintptr_t>(x_dst) | reinterpret_cast<uintptr_t>(queries) |
                                       reinterpret_cast<uintptr_t>(mix_out)) & 15u) == 0;
