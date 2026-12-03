@@ -52,7 +52,7 @@ class ShadowModel : public interfaces::Model {
   std::vector<flyx_node> prefill_program() const override { return {}; }
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
 
-  flyx_state states[2]{};
+  flyx_state states[4]{};
   flyx_block attention{};
   flyx_model_desc desc_{};
 };
@@ -91,13 +91,13 @@ void shadow_kv_pricing() {
     e->window_kv_bytes_per_position = 5 * exact;
     return true;
   };
-  auto measure = [&](int depth) {
+  auto measure = [&](int depth, const plan::SessionPlan* session = nullptr) {
     PlanShadow shadow;
     if (!shadow.init(load)) {
       check(false, "shadow pricing mock fits");
       return plan::Forecast{};
     }
-    const auto begin = shadow.begin(&api, load.bm, depth - 2, 1, 2);
+    const auto begin = shadow.begin(&api, load.bm, depth - 2, 1, 2, session);
     const auto r = shadow.end(&api, load.bm, begin, depth - 2, 1, 1, 200, 1, 2, 1, 10000);
     return r.matched.empty() ? plan::Forecast{} : r.matched.front();
   };
@@ -130,6 +130,24 @@ void shadow_kv_pricing() {
     return 0;
   };
   check(near(measure(6144).exact_ms, 40), "forced hosted QSA charges the reported selected groups");
+  check(near(measure(128).exact_ms, 0), "a decode round within the QSA sink reads no selected groups from host");
+  plan::SessionPlan short_session{{2048, 2048, FLYX_KV_READ_ALL}, {}};
+  short_session.size.device_positions = short_session.size.strata_from = 2048;
+  const auto short_round = measure(1536, &short_session);
+  check(short_round.layout.ctx == 2048 && near(short_round.exact_ms, 0),
+        "matched telemetry prices the short session's resident QSA instead of the full load's hosted cache");
+  {
+    PlanShadow shadow;
+    const bool initialized = shadow.init(load);
+    check(initialized, "the cross-session QSA forecast mock fits");
+    if (initialized) {
+      const auto small = shadow.begin(&api, load.bm, 1534, 1, 2, &short_session);
+      shadow.end(&api, load.bm, small, 1534, 1, 1, 200, 1, 2, 1, 10000);
+      const auto next = shadow.begin(&api, load.bm, 6142, 1, 2);
+      check(!next.at_start.empty() && near(next.at_start.front().round_ms, 10040),
+            "a large session's start forecast anchors GPU time to the previous resident session's observation");
+    }
+  }
   budget.layout.device_positions = 2048;
   load.tiers.gpu = 2048;
   check(near(measure(6144).exact_ms, 40), "hosted QSA does not also pay a linear scan of older positions");
@@ -141,6 +159,76 @@ void shadow_kv_pricing() {
   load.tiers.gpu = ctx;
   budget.layout.device_positions = ctx;
   check(near(measure(6144).exact_ms, 0), "resident QSA has no host-fetch bill");
+}
+
+void shadow_storage_and_reload() {
+  ShadowModel model;
+  model.states[2] = model.states[0];
+  model.states[3] = model.states[0];
+  model.states[3].head_dim = 128;
+  model.desc_.n_states = 4;
+  constexpr int ctx = 8192;
+  constexpr uint64_t cpu_weights = 1u << 20;
+  constexpr uint64_t target_row = 2 * 4096 + 2048;
+  constexpr uint64_t window_row = 5 * 4096;
+  flyx_backend_api api{};
+  api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* f) {
+    f->choice = 1;
+    f->path = plan::kMapped;
+    f->link = 1e6;
+    f->cpu_dot[0] = 1e6;
+    return 0;
+  };
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* size) {
+    size->device_positions = std::min(l->max_ctx, l->device_positions);
+    size->strata_from = l->method == FLYX_KV_AUTO ? std::max(0, l->strata_from) : l->max_ctx;
+    size->copies = size->strata_from < l->max_ctx ? 2 : 0;
+    return 0;
+  };
+  plan::Budget budget;
+  budget.layout = {ctx, 2048, FLYX_KV_AUTO, 3, 1, 4096};
+  budget.sessions_room = 1ull << 30;
+  PlanShadow::LoadState load;
+  load.api = &api;
+  load.bm = reinterpret_cast<flyx_bmodel*>(&model);
+  load.budget = &budget;
+  load.model = &model;
+  load.max_ctx = ctx;
+  load.tiers.gpu = 2048;
+  load.tiers.copy_gpu = 1;
+  load.estimate = [](const std::string& opts, bool, flyx_load_estimate* e) {
+    e->weights_bytes = opts == "expert_path=cpu" ? cpu_weights : 0;
+    e->target_kv_bytes_per_position = target_row;
+    e->window_kv_bytes_per_position = window_row;
+    return true;
+  };
+  load.cuda_storage = true;
+  load.compact_hosted_copies = true;
+  load.auto_switch_room = cpu_weights + 3072 * (target_row + window_row);
+  PlanShadow shadow;
+  if (!shadow.init(load)) {
+    check(false, "the CUDA storage and reload mock fits");
+    return;
+  }
+  auto measure = [&](int depth) {
+    const auto b = shadow.begin(&api, load.bm, depth - 2, 1, 2);
+    return shadow.end(&api, load.bm, b, depth - 2, 1, 1, 200, 1, 2, 1, 50000);
+  };
+  const auto exact = measure(3584);
+  const auto scan = measure(6144);
+  check(near(exact.matched.front().exact_ms, (3584 - 2048) * 8192 / 1000.0),
+        "the exact host scan leaves out the unique-width global cache that stays resident");
+  check(near(scan.matched.front().scan_ms, 6144 * 800 / 1000.0),
+        "the compact hosted HD256 3-bit copy prices 800 bytes per position");
+  bool cpu_reload = false, cpu_decode = false;
+  for (const auto& f : exact.matched) {
+    if (!f.feasible || f.plan.decode_path != plan::kCpuPath || f.plan.lent_scratch) continue;
+    if (f.plan.prefill_path == plan::kCpuPath)
+      cpu_reload |= f.layout.strata_from == 3072 && f.scan_ms > 0 && near(f.exact_ms, 0);
+    if (f.plan.prefill_path == plan::kMapped)
+      cpu_decode |= f.layout.strata_from == 4096 && near(f.scan_ms, 0) && f.exact_ms > 0;
+  }
+  check(cpu_reload && cpu_decode, "a CPU reload prices its own AUTO switch, while the phase-only switch keeps the layout");
 }
 
 void hypothetical_lending() {
@@ -228,12 +316,14 @@ void qsa_layout_delta() {
   o.rows = 4;
   o.round_ms = 10;
   o.prompt_ms = 100;
+  o.prompt_start = 7936;
   o.prompt_rows = 256;
   o.length = 8192;
   const plan::RequestShape request{7936, 256, 0, 4, 1};
   auto hosted = layout(0, 8192, 8192, 8192);
   hosted.qsa_round_bytes = 45700000;
   hosted.qsa_prompt_bytes = 457000;
+  hosted.qsa_sink = 576;
   const auto resident = layout(0, 8192, 8192, 8192);
   auto alternative = plan::loaded_candidate(in);
   alternative.rounds = 1;
@@ -242,6 +332,23 @@ void qsa_layout_delta() {
         "the hosted layout charges QSA reads for each decode row, while the resident layout removes them");
   check(near(costs[0].prefill_ms, 100) && near(costs[1].prefill_ms, 100 - 256 * 0.01),
         "a move to resident QSA removes only the selected-group prefill traffic from the observed cost");
+  o.prompt_start = 0;
+  o.prompt_rows = o.length = 128;
+  const plan::RequestShape short_request{0, 128, 0, 4, 1};
+  const auto short_costs = plan::forecast(in, o, short_request, {plan::loaded_candidate(in), alternative},
+                                         {hosted, resident});
+  check(near(short_costs[0].exact_ms, 0) && near(short_costs[1].prefill_ms, 100),
+        "the device QSA sink makes the short prompt and decode independent of the hosted fetch bill");
+  plan::Forecast crossing;
+  plan::round_ms(in, plan::kMapped, 0, false, hosted, 577, 4, 0, 0, &crossing);
+  check(near(crossing.exact_ms, 1), "only one of four priced decode rows falls past the device sink");
+  o.prompt_start = 560;
+  o.prompt_rows = 32;
+  o.length = 592;
+  const plan::RequestShape crosses_sink{560, 32, 0, 4, 1};
+  const auto crossing_costs = plan::forecast(in, o, crosses_sink, {plan::loaded_candidate(in), alternative},
+                                            {hosted, resident});
+  check(near(crossing_costs[1].prefill_ms, 100 - 16 * 0.01), "only prompt rows past the device sink have a fetch bill");
 }
 
 // x16 at 1M: the mapped load hosts 3 copies, the CPU path's 1; with every scan exposed the CPU path decodes faster
@@ -476,6 +583,7 @@ void calibration_text() {
 
 int main() {
   shadow_kv_pricing();
+  shadow_storage_and_reload();
   hypothetical_lending();
   self_prediction();
   qsa_layout_delta();

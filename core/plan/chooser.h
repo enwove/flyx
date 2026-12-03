@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,8 @@ struct Layout {
   // The load's own rule refuses it: beside a drafter the CPU path keeps plain decoding's split, which did not fit here.
   bool refused = false;
   uint64_t qsa_round_bytes = 0, qsa_prompt_bytes = 0;  // ABI 74's selected-group traffic per row
+  int qsa_sink = 0;  // the device prefix before the first hosted QSA layer can fetch a group
+  std::optional<uint64_t> exact_host_row_bytes, hosted_copy_row_bytes;  // aggregate across caches, per position
 };
 
 // The model and its offload: MoE layer visits a token, experts a visit routes, the mean bytes of one expert (gate, up
@@ -176,11 +179,13 @@ double gpu_ms_of(const ChooserInputs& in, const Observed& o, const Layout& layou
 double cold_pairs_on(const ChooserInputs& in, const Observed& o, int path, int rows);
 // A prompt's milliseconds on `path` in passes of `pass_rows`: the observed prompt's where it ran on that path with
 // those rows, else the observed one with each pass's path extra and the calibration's pass model; 0 when nothing says.
-double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows);
+double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows,
+                 double observed_qsa_ms = 0);
 
 // Every candidate's forecast for `req`: layouts[i] is candidates[i]'s layout; `o` the plan that ran (or the last one).
 std::vector<Forecast> forecast(const ChooserInputs& in, const Observed& o, const RequestShape& req,
-                               const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts);
+                               const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts,
+                               const Layout* observed_layout = nullptr);
 
 // The guardrail (RFC 3.6: TTFT and inter-token time at most `slack` worse than the incumbent's) and the choice: the
 // fastest feasible whole request; the incumbent unless another saves at least `min_gain` of it and three times its

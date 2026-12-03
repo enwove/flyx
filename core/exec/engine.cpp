@@ -1917,11 +1917,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             if (const auto cap = target_fit.fit_weights(before, limits, false, at, host_room, [] {}, mapped_pinned))
               if (const auto fitted = at(*cap)) base = *fitted;
           }
-          uint64_t room = device_.mem_free;
-          for (uint64_t held : {base.weights_bytes, base.min_runtime_bytes, base_device_reserve(device_.mem_total)})
-            room -= std::min(room, held);
-          const uint64_t position = base.target_kv_bytes_per_position + base.window_kv_bytes_per_position;
-          auto_from = int(std::min<uint64_t>(INT32_MAX, room / position));
+          auto_from = plan::auto_kv_switch(base, device_room);
         }
       }
     }
@@ -5040,6 +5036,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.resident_experts = resident_experts;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
     ps.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+    ps.cuda_storage = backend_name_ == "cuda";
+    ps.compact_hosted_copies = interfaces::backend_opt_get(clean_backend_opts, "strata_compact") == "1" &&
+                               interfaces::backend_opt_get(clean_backend_opts, "strata_scan") != "cores";
+    const std::string user_switch = interfaces::backend_opt_get(initial_backend_opts, "strata_from");
+    if (budget_.layout.method == FLYX_KV_AUTO && opt_.kv_gpu < 0 && opt_.kv_ram != 0 && device_.mem_total &&
+        (user_switch.empty() || user_switch == "-1")) {
+      ps.auto_switch_room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
+      const auto pinned = interfaces::backend_opt_get(clean_backend_opts, "strata_from");
+      ps.loaded_switch_pinned = !pinned.empty() && pinned != "-1";
+    }
     ps.cpu_split_refused = cold_path_mapped;
     ps.live = opt_.plan_live;
     ps.calibration_file = opt_.plan_calibration;
