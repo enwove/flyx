@@ -1526,8 +1526,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
-    // pdl=0 given: no launch a programmatic dependent, the pair of a round's relative attention included.
-    resolved.kernels.attn_round_far_abreast = !resolved.pdl_given || resolved.kernels.pdl;
     if (const int n = gemm_tuning_guess_experts(resolved.kernels.tuning); n > 0 && !resolved.guess_k_given)
       resolved.kernels.guess_k = n;
     if (const int n = gemm_tuning_prefetch_experts(resolved.kernels.tuning); n > 0 && !resolved.prefetch_k_given)

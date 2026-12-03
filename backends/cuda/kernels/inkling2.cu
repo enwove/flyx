@@ -4374,6 +4374,8 @@ __device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const fl
 // far: in a launch with the far kernel (option attn_round_far) a row whose far tiles that kernel took starts at the
 // key after them (rel_round_span), and the warps that finish it merge its far partials after these (rel_round_output);
 // where the launch is a programmatic dependent of the far kernel's, they wait for that kernel first (pdl_wait).
+// Everything a block reads before that wait is written before the far kernel starts (dispatch_rel_attention: the
+// far kernel is an ordinary launch after the prep), and the far partials are read after it alone.
 template <bool FP8, bool Lean>
 __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
                                                     const float* rel_bias, const float* sink, int ld_sink,
@@ -5168,10 +5170,12 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
                                                                     scale, P, pos_add, partial, slots, least, L)
                                        : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows,
                                                                      scale, P, pos_add, partial, slots, least, L);
-      // Abreast of the far kernel (a programmatic dependent of it, sm_90 and later; not with option pdl=0): the
-      // blocks that merge a row wait for that kernel (rel_round_gqa_block).  With the reducer kernel the launches
-      // go one after the other.
-      const bool abreast = far.least > 0 && counts && opts(L).attn_round_far_abreast;
+      // Abreast of the far kernel where programmatic dependent launches are on (KernelOptions::pdl: the GPU's
+      // table, or the option), a dependent of it: the blocks that merge a row wait for that kernel
+      // (rel_round_gqa_block).  The far kernel itself is an ordinary launch, so the rows the prep wrote (q, r, the
+      // sink, this round's K/V) are complete before either kernel starts: k_rel_round_gqa reads them before its
+      // wait.  With the reducer kernel, and without dependent launches, the launches go one after the other.
+      const bool abreast = far.least > 0 && counts && opts(L).pdl;
 #define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
   launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, q, r, kv,       \
                       rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial, \
@@ -5272,7 +5276,7 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
                                                                     scale, partial, slots, least, L)
                                   : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows,
                                                                      scale, partial, slots, least, L);
-      const bool abreast = far.least > 0 && counts && opts(L).attn_round_far_abreast;  // as dispatch_rel_attention
+      const bool abreast = far.least > 0 && counts && opts(L).pdl;  // as dispatch_rel_attention
 #define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
   launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs, q,  \
                       r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, slots,   \

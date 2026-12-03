@@ -110,8 +110,8 @@ struct ResidentCache {
 };
 
 // A launch as a programmatic dependent of the kernel before it on the stream where `dependent` (and sm_90+), an
-// ordinary one otherwise: for a pair of kernels that run abreast by their own design, whatever KernelOptions::pdl
-// says of the other launches (the far kernel of a round's relative attention and the float32 kernel after it).
+// ordinary one otherwise: for a kernel that is a dependent in some of its launches only (a round's relative
+// attention after its far kernel: where KernelOptions::pdl is on and the launch has that kernel and the counters).
 template <class... KArgs, class... Args>
 void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
                          Args... args) {

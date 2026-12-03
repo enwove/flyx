@@ -5739,6 +5739,21 @@ int main(int argc, char** argv) {
                     same_tokens(fresh_gen(*far_fp8_drafted, prompt, 150, false), want_fp8),
                 what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
           test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far);
+          // Without the GPU's tuning table (tuning=defaults: programmatic dependent launches off, as on a GPU whose
+          // table does not turn them on): the float32 kernel after the far kernel.
+          const std::string plain_table = far + ",tuning=defaults";
+          test_fused_rounds(heads_gguf, what + ", far tiles, no GPU table", past, 1e-6, kCpuKlBf16Trunk,
+                            plain_table + ",", false, false, 64);
+          auto untabled = load_engine(heads_gguf.string(), "cuda", {.backend_opts = plain_table + ",fusion=0"});
+          auto untabled_drafted = load_engine(heads_gguf.string(), "cuda",
+                                              {.speculative = true,
+                                               .drafter = "dspark",
+                                               .drafter_files = {heads_dspark.string()},
+                                               .backend_opts = plain_table});
+          const auto want_untabled = fresh_gen(*untabled, prompt, 150, false);
+          check(want_untabled.size() == 150 &&
+                    same_tokens(fresh_gen(*untabled_drafted, prompt, 150, false), want_untabled),
+                what + ", far tiles, no GPU table: DSpark's rounds == the generic layers' plain decoding");
         }
         // Its prompt passes (the kernels of this head shape through the layers), on this file and on one with its
         // heads whose every dense projection is Q8_0 beside NVFP4 and Q8_0 experts: over FP8 caches that file's

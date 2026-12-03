@@ -6430,8 +6430,10 @@ void seqs_expect(const std::string& what, bool same) {
 
 // One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
 // counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
+// far: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32 round
+// kernel starts abreast of the far kernel.
 void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters, const std::vector<RelSeqSpec>& specs,
-                   const std::string& sets, int far = -1) {
+                   const std::string& sets, int far = -1, bool pdl = true) {
   const int nh = c.nh, nkv = c.nkv, hd = c.hd, dr = c.d_rel, q_dim = nh * hd, kv_dim = nkv * hd;
   const int conv = 4, hist = conv - 1, ch_total = 2 * kv_dim + 64, splits = 64;
   const bool is_swa = c.window > 0;
@@ -6439,11 +6441,13 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   const int log_floor = 32;
   const std::string what = std::string(c.name) + (fp8 ? " fp8" : " f16") + (fused_sc ? "" : ", no fused ShortConv") +
                            (counters ? "" : ", reducer kernel") + ", " + sets +
-                           (far >= 0 ? ", far tiles from " + std::to_string(far) + " on" : "");
+                           (far >= 0 ? ", far tiles from " + std::to_string(far) + " on" : "") +
+                           (pdl ? "" : ", no dependent launch");
   seed("inkling2_rel_seqs", hd, c.window, int(fp8), int(fused_sc), int(specs.size()), specs[0].rows);
   KernelOptions o = opts(TL);
   if (c.per_head) o.attention = kAttnPerHead;
   if (far >= 0) o.attn_round_far = far;  // -1: the option's default
+  o.pdl = pdl;
   Launch LC = TL;
   LC.opt = &o;
   LC.round_rows = true;
@@ -6790,6 +6794,8 @@ void test_inkling2_rel_seqs() {
         rel_seqs_case(c, fp8, true, true, sets[3].second, sets[3].first, 1);
         rel_seqs_case(c, fp8, true, true, sets[4].second, sets[4].first, 2);
         rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys", 30);
+        // without dependent launches: the float32 kernel after the far kernel
+        rel_seqs_case(c, fp8, true, true, sets[1].second, sets[1].first, 1, false);
       }
       // caches with a low-bit copy (2 bits: Inkling-2-Mini's; 3 bits) among caches without
       if (!c.ring && c.hd >= 64) {
@@ -6925,13 +6931,13 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     Q8Rows q8;
   };
   int least = 0;  // option attn_round_far of the runs
-  bool abreast = true;  // the float32 kernel a programmatic dependent of the far kernel (not with option pdl=0)
+  bool abreast = true;  // option pdl: the float32 kernel a programmatic dependent of the far kernel
   auto run = [&](bool lean, int ctas, bool counters, int at, int n, const DevParams* Pn) {
     KernelOptions o = opts(TL);
     o.attn_round_lean = lean;
     o.attn_round_ctas = ctas;
     o.attn_round_far = least;
-    o.attn_round_far_abreast = abreast;
+    o.pdl = abreast;
     Launch L = TL;
     L.opt = &o;
     L.round_rows = true;
@@ -6996,7 +7002,8 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     abreast = false;
     const bool in_turn = same(run(true, 0, true, 0, rows, P), got_far) && same(run(false, 48, true, 0, rows, P), got_far);
     abreast = true;
-    seqs_expect(what + ": the float32 kernel after the far kernel == abreast of it (float32 and 8-bit rows)", in_turn);
+    seqs_expect(what + ": the float32 kernel after the far kernel (pdl off) == abreast of it (float32 and 8-bit rows)",
+                in_turn);
     seqs_expect(what + ": with the reducer kernel, both loops",
                 run(true, 0, false, 0, rows, P).f32 == got_far.f32 && run(false, 48, false, 0, rows, P).f32 == got_far.f32);
     bool row_alone = true, near = true;
