@@ -683,9 +683,9 @@ bool Engine::layer_major_passes(std::string* err) {
   const bool widened = rows > prefill_chunk_;
   if (opt_.verbose && widened)
     log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
-  prefill_chunk_ = rows;
   if (widened) {
-    unmerged_chunk_ = 0;
+    unmerged_chunk_ = prefill_base();
+    prefill_chunk_ = rows;
     layer_major_widened_ = true;
     workspace_at_.clear();
     if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
