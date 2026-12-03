@@ -5140,6 +5140,108 @@ void host_commit_guard_all_formats_and_profiled_auto() {
             "R2-H2: explicit CPU placement remains allowed under tight mid_room");
   }
 }
+
+// R2-M1:
+// (1) All-hot models report cold_path == 0 in estimate_load, matching plan_facts.path == 0 after open.
+// (2) When a mapped plan falls back to CPU (e.g. planes smaller than VMM granularity) with a routing profile,
+//     estimate_cold_routes returns the same nonzero cold routes as expert_cold_routes on the opened model.
+void estimate_cold_path_and_fallback_routes() {
+  constexpr int H = 256, I = 128, E = 4, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
+  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  const uint16_t prior[E] = {1000, 500, 100, 10};
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 2;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[1].moe.expert_prior = prior;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  // (1) All-hot model (gpu_experts = E): cold_path == 0 and plan_facts.path == 0.
+  for (const char* opt : {"head_cert=0,expert_path=auto,expert_profile_dir=none",
+                          "head_cert=0,expert_path=cpu,expert_profile_dir=none",
+                          "head_cert=0,expert_path=mapped,expert_profile_dir=none"}) {
+    flyx_open_options oo{};
+    oo.options = opt;
+    oo.gpu_experts_plus_one = flyx_encode_cap(E);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &oo, 0, 0, &est) == 0 && est.cold_path == 0,
+            "R2-M1: all-hot model reports est.cold_path == 0");
+    double routes[E + 1]{};
+    require(api->estimate_cold_routes(&d, &oo, 1, routes, E + 1) == 0,
+            "R2-M1: all-hot model reports 0 estimated cold routes");
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &oo, &m) == 0 && m != nullptr, "R2-M1: open all-hot model");
+    flyx_plan_facts facts{};
+    require(api->plan_facts(m, &facts) == 0 && facts.path == 0,
+            "R2-M1: all-hot opened model reports plan_facts.path == 0");
+    api->close(m);
+  }
+
+  // (2) Small planes (< vmm_granularity()) with expert_path=mapped force mapped -> CPU fallback:
+  //     estimate_load reports cold_path == cpu, and estimate_cold_routes matches open's expert_cold_routes.
+  {
+    flyx_open_options oo{};
+    oo.options = "head_cert=0,expert_path=mapped,expert_cpu_profile=3,expert_profile_dir=none";
+    oo.gpu_experts_plus_one = flyx_encode_cap(2);
+    oo.ple_host_room = 1ull << 30;
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
+            "R2-M1: forced mapped->CPU fallback reports est.cold_path == cpu");
+    double est_routes[E + 1]{};
+    const int32_t n_est = api->estimate_cold_routes(&d, &oo, 1, est_routes, E + 1);
+    require(n_est == E + 1 && est_routes[0] > 0.0 && est_routes[2] > 0.0 && est_routes[E] == 0.0,
+            "R2-M1: estimate_cold_routes returns nonzero routes on forced mapped->CPU fallback");
+
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &oo, &m) == 0 && m != nullptr, "R2-M1: open forced mapped->CPU fallback model");
+    flyx_plan_facts facts{};
+    require(api->plan_facts(m, &facts) == 0 && facts.path == int32_t(ExpertPath::cpu),
+            "R2-M1: opened fallback model reports plan_facts.path == cpu");
+    double open_routes[E + 1]{};
+    const int32_t n_open = api->expert_cold_routes(m, 1, open_routes, E + 1);
+    require(n_open == n_est, "R2-M1: estimate_cold_routes count matches opened expert_cold_routes");
+    for (int i = 0; i < n_open; ++i)
+      require(std::abs(est_routes[i] - open_routes[i]) < 1e-9,
+              "R2-M1: estimate_cold_routes values match opened expert_cold_routes");
+    api->close(m);
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -5231,6 +5333,7 @@ int main(int argc, char** argv) {
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     host_commit_guard_all_formats_and_profiled_auto();
+    estimate_cold_path_and_fallback_routes();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
