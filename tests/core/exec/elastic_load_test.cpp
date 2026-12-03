@@ -380,7 +380,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
     }
-    out->cpu_experts = g_cpu_experts && g_expert_caps && kept < 8;
+    out->cpu_experts = g_cpu_experts && g_expert_caps && kept < g_model_experts;
     if (g_auto_cpu_path) {
       const std::string_view o = opts->options ? opts->options : "";
       out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
@@ -1847,9 +1847,10 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     return 0;
   };
   std::string err;
-  auto load = [&](const std::string& options) {
+  auto load = [&](const std::string& options, bool placement_sensitive = false) {
     request_plans_setup();
     g_mapped_experts = false;
+    g_cpu_experts = placement_sensitive;
     g_model_experts = 512;
     g_allocator_experts = 300;
     g_expert_bytes = 1ull << 20;
@@ -1875,6 +1876,10 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
             std::find(splits.begin(), splits.end(), 0) != splits.end(),
         "cost fit visits splits 65 experts below the load and down to zero while K/V remains on the host (" +
             tested + "): " + err);
+  const bool sensitive_loaded = load("cost_switch=off", true);
+  check(sensitive_loaded && !splits.empty() &&
+            std::all_of(splits.begin(), splits.end(), [&](int n) { return n == splits.front(); }),
+        "cost fit keeps the weight fit's split when CPU arithmetic depends on placement: " + err);
 
   const auto dir = std::filesystem::temp_directory_path() / ("flyx-cost-fit-cache-" + std::to_string(os::process_id()));
   const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
@@ -1889,9 +1894,14 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   };
   check(load("cost_switch=on") && records() == 1 && load("cost_switch=on") && splits.empty(),
         "cost fit persists and reuses a decision with the Strata cache on: " + err);
+  const std::string long_prior = "cost_switch=on,cost_fit_long=0.75";
+  const bool separate_prior = load(long_prior) && !splits.empty() && records() == 2;
+  check(separate_prior && load(long_prior) && splits.empty(),
+        "a different long-request weight gets its own reusable cost-fit record: " + err);
   for (const std::string opt : {"off", "nocache"}) {
     const std::string opts = "cost_switch=on,strata_profile=" + opt;
-    check(load(opts) && !splits.empty() && load(opts) && !splits.empty() && records() == 1,
+    const int before = records();
+    check(load(opts) && !splits.empty() && load(opts) && !splits.empty() && records() == before,
           "cost fit measures on each load without writing a record with strata_profile=" + opt + ": " + err);
   }
   set_profile_dir(saved_dir);

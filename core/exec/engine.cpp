@@ -2919,7 +2919,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(n);
       flyx_load_estimate e{};
-      if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0) return nullptr;
+      if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0 || e.cpu_experts) return nullptr;
       return &(held[n] = {e.weights_bytes, offload_host(*model_, e, opts, free, total, host.pinned > host.pageable)});
     };
     const auto* now_w = weights_at(have);
@@ -3514,8 +3514,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // for plain decoding, prompt lookup and a drafter, so the same tokens (AGENTS.md rule 4).  The load's own split and
   // passes are its own fit's, at that switch.
   bool cost_lookup = false;  // the caller's prompt lookup, off while the target fits alone
-  // The record's key: the target's file, the device, the context asked, the K/V's options, the backend's options and
-  // the target's own estimate's switch (the free memory the load starts from, as the estimate reads it).
+  // The record's key: the request prior, target file, device, context asked, K/V and backend options, and the
+  // target's own estimate's switch (the free memory the load starts from, as the estimate reads it).
   const bool cost_switch_eligible = cost_fit_on && cost_switch_on && opt_.elastic_load && fit_experts &&
                                     opt_.prefill_chunk <= 0 &&
                                     interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty();
@@ -3525,8 +3525,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
     char head[512];
     std::snprintf(head, sizeof(head),
-                  "flyx cost fit 2|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|vram %lld ram %lld|"
-                  "auto_from %d|", path.c_str(), static_cast<unsigned long long>(ec ? 0 : size),
+                  "flyx cost fit 3|cost_fit_long=%a|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|"
+                  "vram %lld ram %lld|auto_from %d|", cost_long, path.c_str(), static_cast<unsigned long long>(ec ? 0 : size),
                   static_cast<long long>(time), device_.name, static_cast<unsigned long long>(device_.mem_total),
                   initial_max_ctx, opt_.ctx_max ? " max" : "", tiers.method, tiers.method_arg, opt_.kv_gpu,
                   static_cast<long long>(opt_.kv_ram), opt_.kv_copy_gpu, static_cast<long long>(opt_.vram_reserve),
@@ -4407,7 +4407,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       }
     }
     // The cost fit (cost_fit=on, core/plan/load_fit.h), once a load, on the session it placed: where the cold experts
-    // run on the CPU path (the backend's facts; under q8x the estimate does not say), whose resident count no request
+    // run on the placement-invariant CPU path (q8x), whose resident count no request
     // boundary moves, the split and pass rows a fresh request of the context runs fastest on, a short request's speed
     // kept, priced as the per-request plans price a request: cold experts by the placement's routing profile
     // (expert_cold_routes), the prompt's cold banks and exact host K/V at the measured copy rate, decode's cold experts
@@ -4422,8 +4422,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       flyx_load_estimate now{};
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
-      if (api_->plan_facts(bm_, &facts) == 0 && facts.path == 3 && query_estimate(free, total, &now) &&
-          now.experts_per_layer > 0) {
+      if (api_->plan_facts(bm_, &facts) == 0 && facts.path == plan::kCpuPath && query_estimate(free, total, &now) &&
+          now.experts_per_layer > 0 && !now.cpu_experts) {
         // The switch follows the split where the session keeps a copy at all (its switch before the context).
         flyx_seq_size held{};
         const bool switch_follows = cost_switch_on &&
