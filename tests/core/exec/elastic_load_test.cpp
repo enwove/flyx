@@ -242,6 +242,7 @@ bool g_pinned_only_offload = false;
 // them (offload_plan.cpp), and its estimate is the one with every expert resident.
 uint64_t g_expert_pin_budget = 0;
 bool g_pin_fallback_cpu = false;
+int g_model_dense_layers = 8;
 
 int desc_max_swa_window(const flyx_model_desc* desc) {
   int w = 0;
@@ -351,24 +352,27 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
     int kept_e =
         opts->gpu_experts_plus_one ? std::min(int(opts->gpu_experts_plus_one - 1), g_model_experts) : g_model_experts;
-    const int kept_l = opts->gpu_layers_plus_one ? std::min(int(opts->gpu_layers_plus_one - 1), 8) : 8;
+    const int kept_l = opts->gpu_layers_plus_one ? std::min(int(opts->gpu_layers_plus_one - 1), g_model_dense_layers)
+                                                : g_model_dense_layers;
     // The pinned budget holds the cold experts and the offloaded dense layers together (CUDA's offload plan).
-    if (g_expert_pin_budget && uint64_t(g_model_experts - kept_e) * g_expert_bytes +
-                                       uint64_t(8 - kept_l) * g_layer_bytes >
-                                   g_expert_pin_budget)
+    const bool pin_exceeded = kept_e < g_model_experts && g_expert_pin_budget &&
+                              (uint64_t(g_model_experts - kept_e) * g_expert_bytes +
+                               uint64_t(g_model_dense_layers - kept_l) * g_layer_bytes > g_expert_pin_budget);
+    if (pin_exceeded && !g_pin_fallback_cpu)
       kept_e = g_model_experts;
     out->experts_per_layer = g_model_experts;
-    out->dense_layers = 8;
+    out->dense_layers = g_model_dense_layers;
     const uint64_t total_exp = uint64_t(g_model_experts) * g_expert_bytes;
     const uint64_t kept_exp = uint64_t(kept_e) * g_expert_bytes;
-    const uint64_t total_lay = 8ull * g_layer_bytes;
+    const uint64_t total_lay = uint64_t(g_model_dense_layers) * g_layer_bytes;
     const uint64_t kept_lay = uint64_t(kept_l) * g_layer_bytes;
     out->weights_bytes = g_target_bytes + draft_b + kept_exp + kept_lay;
     const uint64_t cold_exp = total_exp - kept_exp, cold_lay = total_lay - kept_lay;
     out->offload_pageable_bytes = g_pinned_only_offload ? 0 : cold_exp + cold_lay;
     out->offload_pinned_bytes = (g_mapped_experts ? cold_exp : 0) + (g_pinned_only_offload ? cold_lay : 0);
-    out->cpu_experts = g_cpu_experts && kept_e < g_model_experts;
-    if (kept_e < g_model_experts) out->cold_path = g_mapped_experts ? plan::kMapped : plan::kCpuPath;
+    out->cpu_experts = (g_cpu_experts && kept_e < g_model_experts) || (pin_exceeded && g_pin_fallback_cpu);
+    if (kept_e < g_model_experts)
+      out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
   } else if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
     int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
@@ -458,6 +462,11 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
                       g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
                       g_opaque_options.find("expert_path=exact") == std::string::npos;
+  if (g_pin_fallback_cpu) {
+    flyx_load_estimate est{};
+    hook_estimate_load(desc, opts, g_free_vram, g_total_vram, &est);
+    g_cpu_path_opens += est.cpu_experts != 0;
+  }
   g_exact_path_opens += g_opaque_options.find("expert_path=exact") != std::string::npos;
   g_vision_device = opts->vision_device;
   g_vision_quant = opts->vision_quant;
@@ -1019,6 +1028,7 @@ void reset_hooks() {
   g_gpu_only_kv = false;
   g_expert_pin_budget = 0;
   g_pin_fallback_cpu = false;
+  g_model_dense_layers = 8;
   g_window_kv_row_bytes = 0;
   g_swa_window = 0;
   g_open_desc_swa_window = 0;
@@ -3677,6 +3687,50 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
       check(ok && std::string(drafted.drafter()) == "dspark" && kept == 3 && g_open_calls == 1,
             "pre-open joint fit rejects splits that exceed the mapped pin budget beside DSpark (kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    for (const char* joint : {"off", "on"}) {
+      auto setup = [&] {
+        reset_hooks();
+        g_expert_caps = g_layer_caps = g_mapped_experts = g_strata = g_pinned_only_offload = true;
+        g_model_experts = 4;
+        g_model_dense_layers = 1;
+        g_target_bytes = 1ull << 30;
+        g_expert_bytes = 256ull << 20;
+        g_layer_bytes = 128ull << 20;
+        g_expert_pin_budget = 320ull << 20;
+        g_pin_fallback_cpu = true;
+        g_dspark_bytes = g_layer_bytes;
+        g_seq_per_ctx_bytes = g_kv_row_bytes = 16ull << 10;
+        g_ws_per_row = 4096;
+        g_total_vram = 16ull << 30;
+        g_allocator_experts = 3;
+        g_free_vram = g_target_bytes + 3 * g_expert_bytes + g_layer_bytes + (608ull << 20) + reserve;
+      };
+      setup();
+      auto eo = request_plans_options("expert_path=mapped");
+      eo.joint_fit = joint;
+      eo.ctx_given = true;
+      eo.drafter = "none";
+      eo.plan_switch = "off";
+      std::string err;
+      {
+        Engine plain;
+        const bool ok = plain.load(model, eo, &err);
+        check(ok && g_used_experts == flyx_encode_cap(3) && g_used_layers == 0 && g_cpu_path_opens == 0,
+              std::string("plain decoding maps 256 MiB of experts without streaming a dense layer (joint=") + joint +
+                  "): " + err);
+      }
+      setup();
+      eo.drafter = "dspark";
+      eo.speculative = true;
+      eo.drafter_files = {(std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf").string()};
+      Engine drafted;
+      err.clear();
+      const bool ok = drafted.load(model, eo, &err);
+      check(!ok && err.find("CPU") != std::string::npos && err.find("fits both") == std::string::npos,
+            std::string("streaming 128 MiB beside DSpark cannot replace mapped experts with CPU dots (joint=") + joint +
+                ", expert cap=" + std::to_string(g_used_experts) + ", layer cap=" + std::to_string(g_used_layers) +
+                ", CPU-path attempts=" + std::to_string(g_cpu_path_opens) + "): " + err);
     }
     {
       reset_hooks();
