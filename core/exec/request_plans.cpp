@@ -227,13 +227,18 @@ plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts
           double(session.size.qsa_prompt_bytes), l.max_ctx};
 }
 
-std::vector<int> Engine::plan_widths() const {
-  std::vector<int> w;
+std::vector<int> Engine::prefill_width_candidates(int base, int limit, std::vector<int> measured) const {
+  for (const auto& [rows, bytes] : workspace_at_) measured.push_back(rows);
+  return plan::pass_width_candidates(base, prefill_align_, std::min(limit, backend_max_prefill_rows()), measured);
+}
+
+std::vector<int> Engine::plan_widths(int context, int session_cap) const {
+  std::vector<int> widths;
   if (dyn_.widths && dyn_.base_rows > FLYX_MAX_ROWS)
-    for (int r = dyn_.base_rows; r <= std::min(opt_.max_ctx, 4096); r *= 2) w.push_back(r);
-  if (std::find(w.begin(), w.end(), prefill_chunk_) == w.end()) w.push_back(prefill_chunk_);
-  std::sort(w.begin(), w.end());
-  return w;
+    widths = prefill_width_candidates(dyn_.base_rows, std::min(context, session_cap), {prefill_chunk_});
+  const auto incumbent = std::lower_bound(widths.begin(), widths.end(), prefill_chunk_);
+  if (incumbent == widths.end() || *incumbent != prefill_chunk_) widths.insert(incumbent, prefill_chunk_);
+  return widths;
 }
 
 uint64_t Engine::workspace_at(int rows) const {
@@ -496,7 +501,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   plan::PlanPoint best_point = now;
   plan::SessionPlan best_session = session;
   uint64_t best_room = 0;
-  const std::vector<int> widths = plan_widths();
+  const std::vector<int> widths = plan_widths(session.layout.max_ctx, q.session_pass_cap);
   std::vector<char> priced(size_t(std::max(0, dyn_.high)) + 1, 0);
   // The session's sequence: the rows its passes hold, and whether this request continues its state.  A sequence made
   // for other rows takes no snapshot of that state (the backend sizes a sliding window's ring by them), so a continued
@@ -632,33 +637,53 @@ uint64_t Engine::plan_record(PlanChange change) {
   return dyn_.epoch;
 }
 
-void Engine::plan_refresh_routes() {
-  if (!api_->expert_cold_routes || dyn_.shape.experts <= 0) return;
-  // A decode round's rows (1, a drafter's few) to a prompt pass's (the widest a plan takes).
-  std::vector<int> rows;
+void Engine::profile_cold_routes(plan::JointShape& shape, int base, int context, std::vector<int> measured) const {
+  if (!api_->expert_cold_routes || shape.experts <= 0) return;
+  const int limit = std::min(context, backend_max_prefill_rows());
+  auto rows = prefill_width_candidates(base, limit, measured);
+  // Verification rounds and partial passes below the base also need interpolation points.
+  const auto shorter = plan::pass_width_candidates(1, 1, std::min(limit, base));
+  rows.insert(rows.end(), shorter.begin(), shorter.end());
+  for (int r : {prefill_chunk_, calib_pass_rows_})
+    if (r > 0 && r <= limit) rows.push_back(r);
+  std::sort(rows.begin(), rows.end());
+  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
   std::vector<std::vector<double>> touched;
-  for (int r = 1; r <= 4096; r *= 2) {
-    std::vector<double> t(size_t(dyn_.shape.experts) + 1);
+  for (int r : rows) {
+    std::vector<double> t(size_t(shape.experts) + 1);
     const int n = api_->expert_cold_routes(bm_, r, t.data(), int(t.size()));
-    if (n <= 0) return;  // no mapped experts: uniform routing's
+    if (n <= 0 || size_t(n) > t.size()) return;  // use uniform routing when the profile is unavailable
     t.resize(size_t(n));
-    rows.push_back(r);
     touched.push_back(std::move(t));
   }
-  if (opt_.verbose) {
-    for (const size_t i : {size_t(0), size_t(8)}) {  // a decoded token's, and a 256-row pass's
+  shape.cold_rows = std::move(rows);
+  shape.cold_touched = std::move(touched);
+}
+
+void Engine::plan_refresh_routes() {
+  if (!api_->expert_cold_routes || dyn_.shape.experts <= 0) return;
+  std::vector<int> measured;
+  {
+    std::lock_guard<std::mutex> lock(plan_mu_);
+    measured = dyn_.pass_times.widths();
+  }
+  plan::JointShape profile;
+  profile.experts = dyn_.shape.experts;
+  profile_cold_routes(profile, dyn_.base_rows, budget_.layout.max_ctx, std::move(measured));
+  if (opt_.verbose && !profile.cold_rows.empty()) {
+    for (size_t i = 0; i < profile.cold_rows.size(); i += std::max(size_t(1), profile.cold_rows.size() - 1)) {
       std::string text;
-      const auto& t = touched[i];
+      const auto& t = profile.cold_touched[i];
       for (size_t k = 0; k < t.size(); ++k)
         if (k % 8 == 0 || int(k) == dyn_.experts || k + 1 == t.size())
           text += " " + std::to_string(k) + ":" + std::to_string(t[k]).substr(0, 7);
       log::info("flyx: request plan: cold experts %d rows route to at n experts a layer (the placement's profile):%s",
-                rows[i], text.c_str());
+                profile.cold_rows[i], text.c_str());
     }
   }
   std::lock_guard<std::mutex> lock(plan_mu_);
-  dyn_.shape.cold_rows = std::move(rows);
-  dyn_.shape.cold_touched = std::move(touched);
+  dyn_.shape.cold_rows = std::move(profile.cold_rows);
+  dyn_.shape.cold_touched = std::move(profile.cold_touched);
 }
 
 bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err) {
@@ -783,6 +808,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
   q.prompt = static_cast<int>(req.prompt.size());
   q.reused = reused;
   q.session_rows = s.seq_rows();
+  q.session_pass_cap = pass_limits(s).max_rows;
   if (req.max_new_tokens > 0) q.expected_length = q.prompt + req.max_new_tokens;
   const double decided = os::now_ms();
   const PlanEstimate est = plan_estimate(q, current);
@@ -1656,8 +1682,8 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   // workspace needs beside the room the sequence leaves (plan::lend_to_fit, a loan's own rule), the lent pages kept for
   // it (KeepLentPages), and freed after; one pass each, timed from its submission until the device finished it (a
   // loan's first pass runs on a plan as freshly lowered).  Their times price a loan's passes and its base's
-  // (plan::PassTimes); their lowerings and frees are the workspace's first cost points (WorkspaceCost).  Every width a
-  // request plan takes (plan_widths: a request's base passes) is timed, then wider ones while a row costs less than at
+  // (plan::PassTimes); their lowerings and frees are the workspace's first cost points (WorkspaceCost).  The probe
+  // measures through the automatic load range, then wider passes while a row costs less than at
   // the width before: a loan gains only where its rows cost less than the base's, and past the width where a row
   // stopped getting cheaper its fixed work's share shrinks no more than its own attention grows (a wider pass also
   // needs more lent, so more cold experts copied); plan_prefill_loan prices no width past the widest timed.  The
@@ -1667,7 +1693,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   if (!api_->ready || !api_->seq_new || !api_->rewind || !api_->set_expert_residency) return true;
   const int base = prefill_chunk_;
   if (base <= FLYX_MAX_ROWS) return true;  // loans take passes past a round's rows only (begin_prefill_loan)
-  const int widest_base = plan_widths().back();
+  const int widest_base = plan_widths(opt_.max_ctx, max_auto_prefill_rows()).back();
   const int load_experts = dyn_.experts;
   auto describe_workspace = [this](const char* what) {
     std::lock_guard<std::mutex> lock(plan_mu_);

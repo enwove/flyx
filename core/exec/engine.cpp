@@ -2809,21 +2809,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
                     clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0 || !ws_now || prefill_chunk_ <= 0 || ctx <= 0) return keep;
-    // The placement's routing profile at a decoded token's rows to a wide pass's (uniform routing where none).
-    if (api_->expert_cold_routes) {
-      for (int r = 1; r <= 4096; r *= 2) {
-        std::vector<double> t(size_t(shape.experts) + 1);
-        const int n = api_->expert_cold_routes(bm_, r, t.data(), int(t.size()));
-        if (n <= 0) {
-          shape.cold_rows.clear();
-          shape.cold_touched.clear();
-          break;
-        }
-        t.resize(size_t(n));
-        shape.cold_rows.push_back(r);
-        shape.cold_touched.push_back(std::move(t));
-      }
-    }
+    std::vector<int> measured_widths{cut_from};
+    for (const auto& point : pass_compute.points) measured_widths.push_back(point.rows);
+    const auto widths = prefill_width_candidates(prefill_chunk_, std::min(ctx, max_auto_prefill_rows()), measured_widths);
+    profile_cold_routes(shape, prefill_chunk_, ctx, std::move(measured_widths));
     // The profile's routes against this load's own calibration rounds, logged: the decode profile the placement ranks
     // by can come from other text than a user's (Inkling-2-Mini NVFP4 at 262,144 on an RTX 5070 Ti: 10 cold pairs a
     // round measured at 110 experts against 6.8 the profile gave, 21.8 at 91 against 14.7; a wikitext chat three times
@@ -2831,7 +2820,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // their own), and the choice must be plain decoding's whatever else the load runs; the guard prices the routes at
     // uniform routing's too, the more of the two (load_fit.h).
     double route_scale = 1;
-    if (facts.decode_pairs >= 1024 && !shape.cold_touched.empty() && shape.moe_visits > 0 && shape.topk > 0) {
+    constexpr int kMinRouteDiagnosticPairs = 1024;
+    if (facts.decode_pairs >= kMinRouteDiagnosticPairs && !shape.cold_touched.empty() && shape.topk > 0) {
       const auto& one = shape.cold_touched.front();  // a decoded token's (one row)
       const double predicted = one[size_t(std::clamp(have, 0, int(one.size()) - 1))] / (double(shape.moe_visits) * shape.topk);
       const double measured = double(facts.decode_cold) / double(facts.decode_pairs);
@@ -2869,12 +2859,23 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         }
       }
     }
-    // A round's attention by depth, exact and through the copy (the switch's price): from the timed round's depth, a
-    // depth four times the last's, to the context's.
+    // Sample attention from the calibration prompt to the deepest position with room for a round.
+    // Also sample the whole-round comparison depth so its correction compares both paths at the same depth.
     if (switch_follows && !cost_attention_tried && api_->measure_attention) {
       cost_attention_tried = true;
+      const auto base = calibration_prompt();
+      const int first_depth = cost_round_at > 0 ? cost_round_at : int(base.size());
+      const int last_depth = ctx - FLYX_MAX_ROWS;
+      const int comparison_depth = std::min(plan::LoadFitGuard{}.chat_prompt, ctx - spec::kRoundCalibrationRoom);
       std::vector<int32_t> depths;
-      for (int d = std::max(64, cost_round_at); d + FLYX_MAX_ROWS < ctx; d = d < 1024 ? 1024 : d * 4) depths.push_back(d);
+      if (first_depth > 0 && first_depth <= last_depth) {
+        constexpr int kAttentionProbeDepthFactor = 4;
+        for (int64_t d = first_depth; d < last_depth; d *= kAttentionProbeDepthFactor) depths.push_back(int(d));
+        depths.push_back(last_depth);
+        if (comparison_depth >= first_depth) depths.push_back(comparison_depth);
+        std::sort(depths.begin(), depths.end());
+        depths.erase(std::unique(depths.begin(), depths.end()), depths.end());
+      }
       std::vector<flyx_attention_point> points(depths.size());
       const int got =
           depths.empty() ? 0 : api_->measure_attention(bm_, depths.data(), int(depths.size()), 0, points.data());
@@ -2886,16 +2887,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // The probe times one layer of each attention shape eagerly; a whole round through the copy takes more beside
       // it, as much as the host makes it (an RTX 5070 Ti's 4K request read exactly ran 1.9 ms a round faster on a
       // Ryzen 9 5900XT, 0.7 on a 9800X3D, 0.3 on a Ryzen 9 7900X, where the probe gives 0.1).  So plain decoding's
-      // whole round is timed at a chat's depth (4,096 positions, the calibration prompt repeated; its own 41 where
-      // that does not run) both ways, every key on the device, and the copy's prices move by the difference the probe
-      // does not see there.
+      // whole round is timed at the chat prior's initial prompt depth both ways, every key on the device. If the
+      // deeper prompt fails, use the calibration prompt itself.
       const size_t i = plain_round();
-      if (got >= 2 && cost_round_at > 0 && i < plans_.rounds.size() && api_->seq_new_in) {
+      const int deep = got >= 2 ? std::min(comparison_depth, cost_attention.depths.back()) : 0;
+      if (got >= 2 && cost_round_at > 0 && !base.empty() && deep >= int(base.size()) &&
+          i < plans_.rounds.size() && api_->seq_new_in) {
         const std::vector<flyx_plan*> one{plans_.rounds[i]};
-        const std::vector<int32_t> base = calibration_prompt();
         std::vector<int32_t> prompt;
-        const int deep = std::min(4096, ctx / 2);
-        while (!base.empty() && int(prompt.size()) < deep) prompt.insert(prompt.end(), base.begin(), base.end());
+        while (int(prompt.size()) < deep) prompt.insert(prompt.end(), base.begin(), base.end());
         if (int(prompt.size()) > deep) prompt.erase(prompt.begin(), prompt.end() - deep);
         double both[2] = {0, 0};
         for (int copy = 0; copy < 2; ++copy) {
@@ -3004,13 +3004,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Where the switch follows the split, fewer experts move it on (rows below it read exactly) until the device's part
     // holds the chat the prior prices: past that, they too only add cold reads.
     const int chat_held = switch_follows ? std::min(ctx, plan::LoadFitGuard{}.chat_end) : 0;
-    std::vector<int> widths;
-    for (int r : {std::max(cut_from, prefill_chunk_), 1024, 2048, 4096}) {
-      const int align = std::max(1, prefill_align_);
-      const int a = std::max(align, r / align * align);
-      if (a >= prefill_chunk_ && a <= ctx && std::find(widths.begin(), widths.end(), a) == widths.end())
-        widths.push_back(a);
-    }
     for (int rows : widths)
       for (int n = have; n >= 0; --n) {
         if (n == have && rows == prefill_chunk_ && !switch_follows) continue;
@@ -3559,7 +3552,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto size = std::filesystem::file_size(os::to_path(path), ec);
     const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
     std::ostringstream key;
-    key << "flyx cost fit 4|cost_fit_long=" << std::hexfloat << cost_long << std::defaultfloat << '|' << path << '|'
+    key << "flyx cost fit 5|cost_fit_long=" << std::hexfloat << cost_long << std::defaultfloat << '|' << path << '|'
         << (ec ? 0 : size) << '|' << time << '|' << device_.name << '|' << device_.mem_total << "|ctx "
         << initial_max_ctx << (opt_.ctx_max ? " max" : "") << "|kv " << tiers.method << '/' << tiers.method_arg
         << " gpu " << opt_.kv_gpu << " ram " << opt_.kv_ram << " copy " << opt_.kv_copy_gpu << "|vram "
@@ -5178,6 +5171,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.budget = &budget_;
     ps.prefill_chunk = prefill_chunk_;
     ps.prefill_align = prefill_align_;
+    ps.pass_widths = prefill_width_candidates(prefill_chunk_, budget_.layout.max_ctx);
     ps.max_ctx = opt_.max_ctx;
     ps.resident_experts = resident_experts;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;

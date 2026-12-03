@@ -2,10 +2,25 @@
 #include "core/plan/pass_width.h"
 
 #include <algorithm>
+#include <numeric>
 
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
+
+std::vector<int> pass_width_candidates(int base, int align, int limit, std::span<const int> measured) {
+  if (base <= 0 || limit < base) return {};
+  const int64_t step = std::lcm<int64_t>(base, std::max(1, align));
+  const int64_t widest = limit / step * step;
+  if (widest < step) return {};
+  std::vector<int> widths{int(widest)};
+  for (int64_t rows = step; rows < widest; rows *= 2) widths.push_back(int(rows));
+  for (int rows : measured)
+    if (rows >= step && rows <= widest && rows % step == 0) widths.push_back(rows);
+  std::sort(widths.begin(), widths.end());
+  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+  return widths;
+}
 
 void reference_spans(int ctx, int chunk, RequestSpan out[3]) {
   int lengths[3];

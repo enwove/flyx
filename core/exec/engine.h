@@ -57,7 +57,7 @@ inline constexpr int kDefaultSessions = 8;
 // Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic and widened prefill passes (same ceiling as auto_prefill_rows).
+// Owner policy for automatic pass widths picked at load. Estimators can price up to the backend and session caps.
 inline constexpr int kAutoMaxPrefillRows = 4096;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
 // (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
@@ -496,6 +496,7 @@ class Engine {
     enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
     bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
     int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)
+    int session_pass_cap = INT32_MAX;  // the backend's limit for this sequence layout
   };
   struct PlanEstimate {
     bool ok = false;           // false: why
@@ -686,7 +687,9 @@ class Engine {
                       plan::SessionPlan* placed, uint64_t* room_left, bool keep = false) const;
   // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
   // context, and the current (just the current where they are given).
-  std::vector<int> plan_widths() const;
+  std::vector<int> prefill_width_candidates(int base, int limit, std::vector<int> measured = {}) const;
+  std::vector<int> plan_widths(int context, int session_cap) const;
+  void profile_cold_routes(plan::JointShape& shape, int base, int context, std::vector<int> measured = {}) const;
   // The shared workspace with prefill passes of `rows` rows: as measured at that width (workspace_at_), else on the
   // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
   // rows).

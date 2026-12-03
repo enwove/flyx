@@ -17,15 +17,13 @@ namespace {
 // prefilled again where the backend's checkpoint lies before the prompt's end or it keeps none.
 class Scratch {
  public:
-  // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
-  static constexpr int kRoom = 512;
   // layout (where given): the sequence's placement and read method (its max_ctx the prompt's and the room's), as
   // seq_new_in makes it; else seq_new's.
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
           const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by,
           const flyx_seq_layout* layout = nullptr)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
-    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
+    const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoundCalibrationRoom;
     flyx_seq_layout l{};
     if (layout) {
       l = *layout;

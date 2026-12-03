@@ -12,6 +12,9 @@
 
 namespace flyx::spec {
 
+// Positions reserved beyond the prompt for the warm-up and timed decode rounds.
+inline constexpr int kRoundCalibrationRoom = 512;
+
 struct TimedGroup {
   const std::vector<flyx_plan*>* rounds;
   const std::vector<std::string>* labels;

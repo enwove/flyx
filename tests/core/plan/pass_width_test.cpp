@@ -49,6 +49,14 @@ std::string costs_text(const std::vector<double>& c) {
 }  // namespace
 
 int main() {
+  {
+    const std::vector<int> measured{256, 2304, 3072, 4096, 16896};
+    check(plan::pass_width_candidates(768, 256, 16384, measured) ==
+              std::vector<int>({768, 1536, 2304, 3072, 6144, 12288, 16128}),
+          "pass candidates include measured widths and the ceiling on the base grid");
+    check(plan::pass_width_candidates(768, 256, 700, measured).empty(),
+          "pass candidates respect a session cap below the base width");
+  }
   // The Flash-Next model at 4,096 tokens: a 3,584-token prompt in 14, 7 or 4 passes, each reading nearly all of its
   // ~345 cold experts (about 25 GB: 1.5 s at 16 GB/s), against a few experts fewer in each of 512 rounds (each expert
   // about 1.4 MB a round): the widest passes.  (Measured on an RTX 5070 Ti, PCIe 4.0 x8: 17.9 s at 168 experts and

@@ -9,12 +9,17 @@
 // change no token on the mapped path (numerics.md: K for the passes).
 #pragma once
 
+#include <span>
 #include <vector>
 
 #include "core/plan/joint_fit.h"
 #include "core/plan/request_plan.h"
 
 namespace flyx::plan {
+
+// Whole base passes at the backend's alignment, doubling to the largest aligned multiple the caller can use.
+// Include measured widths that can run on the same grid. The caller supplies its actual context, backend and policy caps.
+std::vector<int> pass_width_candidates(int base, int align, int limit, std::span<const int> measured = {});
 
 // The requests a load prices its prefill passes on: a turn as the request plans expect one before any was seen, a
 // reply of kReplyGuess tokens (request_plan.h) after a prompt computed fresh, ending at each of the joint fit's three lengths

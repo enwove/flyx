@@ -229,12 +229,8 @@ bool PlanShadow::init(const LoadState& s) {
   // The candidates: the three paths (the CPU path in either order where its rates say it runs), the rounds the
   // hybrid pairs with, the drafter drafting or not (and plain decoding on the drafter-free layout), passes of the
   // load's rows or wider, and the prompt on one path with decode on the other.
-  std::vector<int> pass_rows{s.prefill_chunk};
-  for (int r : {1024, 2048, 4096}) {
-    const int aligned = std::max(s.prefill_align, r / std::max(1, s.prefill_align) * std::max(1, s.prefill_align));
-    if (aligned <= s.max_ctx && std::find(pass_rows.begin(), pass_rows.end(), aligned) == pass_rows.end())
-      pass_rows.push_back(aligned);
-  }
+  const std::vector<int> own_pass{s.prefill_chunk};
+  const auto& pass_rows = s.pass_widths.empty() ? own_pass : s.pass_widths;
   struct Decode {
     int path;
     bool gpu_order;

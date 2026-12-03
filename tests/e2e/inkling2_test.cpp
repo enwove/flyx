@@ -2931,6 +2931,8 @@ struct LoanMockState {
   std::vector<PrefillCall> prefill_calls;
   std::vector<int> decode_experts;
   std::atomic<int> route_queries{0};
+  bool profile_routes = false;
+  int widest_route_query = 0;
   std::function<void(int rows, bool is_loan, int call_idx)> on_prefill;
   std::function<int()> on_ready;
   std::function<void()> before_loan_shrink;
@@ -2980,6 +2982,8 @@ struct LoanMockState {
     prefill_calls.clear();
     decode_experts.clear();
     route_queries = 0;
+    profile_routes = false;
+    widest_route_query = 0;
     on_prefill = nullptr;
     on_ready = nullptr;
     before_loan_shrink = nullptr;
@@ -3245,9 +3249,12 @@ int loan_mock_ready(flyx_seq* seq) {
   return g_loan_mock.on_ready ? g_loan_mock.on_ready() : g_loan_mock.cpu->ready(seq);
 }
 
-int32_t loan_mock_expert_cold_routes(flyx_bmodel*, int32_t, double*, int32_t) {
+int32_t loan_mock_expert_cold_routes(flyx_bmodel*, int32_t rows, double* out, int32_t n) {
   ++g_loan_mock.route_queries;
-  return 0;  // keep the uniform route estimate
+  if (!g_loan_mock.profile_routes) return 0;
+  g_loan_mock.widest_route_query = std::max(g_loan_mock.widest_route_query, int(rows));
+  std::fill_n(out, n, 0.0);
+  return n;
 }
 
 int loan_mock_replay_head(flyx_plan* plan, flyx_seq* seq, const flyx_gen_params* gen) {
@@ -3891,6 +3898,18 @@ void test_prefill_loans_exec(const std::string& model_path) {
               std::find(g_loan_mock.residency_history.begin(), g_loan_mock.residency_history.end(), 0) ==
                   g_loan_mock.residency_history.end() && g_loan_mock.current_experts == 2,
           "loan probe tests cumulative host room before shrinking: 512 rows fit, 1024 would lend two experts");
+  }
+
+  {
+    g_loan_mock.reset(16384);
+    g_loan_mock.profile_routes = true;
+    auto opts = make_opts("auto");
+    opts.max_ctx = 16384;
+    g_loan_mock.free_vram += 2 * (g_loan_mock.seq_bytes_for(opts.max_ctx) - g_loan_mock.session_bytes);
+    Engine e;
+    std::string err;
+    check(e.load(model_path, opts, &err) && e.plan_dynamic() && g_loan_mock.widest_route_query == 16384,
+          "request planner queries a route profile at the full 16,384-row loan width: " + err);
   }
 
   {

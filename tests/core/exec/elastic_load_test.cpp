@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/plan/load_fit.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/readers.h"
@@ -2078,7 +2079,14 @@ void request_plans_link_rate(const std::string& model, flyx_backend_api* delegat
 
 void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   auto* facts_before = delegated->plan_facts;
+  auto* attention_before = delegated->measure_attention;
   static std::vector<int> splits;
+  static std::vector<int> attention_depths;
+  delegated->measure_attention = [](flyx_bmodel*, const int32_t* depths, int32_t count, double,
+                                    flyx_attention_point*) {
+    attention_depths.assign(depths, depths + count);
+    return 0;
+  };
   delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
     *out = {};
     out->path = plan::kCpuPath;
@@ -2145,6 +2153,10 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     check(load(opts) && !splits.empty() && load(opts) && !splits.empty() && records() == before,
           "cost fit measures on each load without writing a record with strata_profile=" + opt + ": " + err);
   }
+  check(!attention_depths.empty() && attention_depths.back() == 4096 - FLYX_MAX_ROWS &&
+            std::find(attention_depths.begin(), attention_depths.end(), plan::LoadFitGuard{}.chat_prompt) !=
+                attention_depths.end(),
+        "cost-fit attention samples the reference chat depth and the deepest position the session can probe");
   auto long_root = dir;
 #if defined(_WIN32)
   long_root = std::filesystem::path(L"\\\\?\\" + long_root.make_preferred().native());
@@ -2163,6 +2175,7 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   set_profile_dir(saved_dir);
   std::filesystem::remove_all(long_root);
   delegated->plan_facts = facts_before;
+  delegated->measure_attention = attention_before;
 }
 
 #if defined(_MSC_VER)

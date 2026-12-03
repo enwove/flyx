@@ -75,6 +75,7 @@ class PlanShadow {
     plan::KvTiers tiers;
     const plan::Budget* budget = nullptr;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
+    std::vector<int> pass_widths;  // supported alternatives at or above prefill_chunk
     bool has_drafter = false, prefill_pinned = false;
     bool kv_fp8 = false;
     bool cuda_storage = false, compact_hosted_copies = false;
