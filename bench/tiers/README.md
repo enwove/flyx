@@ -121,11 +121,12 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   the K/V takes what the streamed layers leave of it. An explicit `--kv-ram` would be granted beside the layers, and
   without `--ram-reserve` a 16 GiB row on a large machine would stream gigabytes of layers a 16 GiB machine has no room
   for. A RAM size of which this machine has not half available is skipped (an error reading its memory stops the
-  phase instead), as is a card larger than the GPU's free memory: the tables say "not measured", not "does not load",
-  as of a load with no record at all or one that loaded with its log cut short (no context in it). A card
-  missing one at `RANK_RAM` that could change its picks (a candidate of a tier whose KL is no higher than the
-  long-context pick's, or any where it has none) offers nothing, and `manifest` refuses it, as it refuses a pick not
-  measured at every RAM size;
+  phase instead), as is a card larger than the GPU's free memory, and every load of a tier whose file is missing: the
+  tables say "not measured", not "does not load", as of a load with no record at all, one fit was stopped during (its
+  log and no `.ok` or `.fail`, which fit writes once flyx has exited) or one that loaded with its log cut short (no
+  context in it). A card missing one at `RANK_RAM` that could change its picks (a candidate of a tier whose KL is no
+  higher than the long-context pick's, or any where it has none) offers nothing, and `manifest` refuses it, as it
+  refuses a pick not measured at every RAM size;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
   the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
@@ -147,10 +148,10 @@ tier costs is context, and which matters is the user's to choose:
   is not offered. It is a floor, not a share of the fastest tier's speed, which would leave out a larger tier for
   being larger (Qwen3.8-27B on a headless 16 GB card, 2026-11-30: UD-IQ4_XS 169 tok/s, UD-IQ3_S 227).
 - **no drafter:** a tier of lower KL than the long-context one that gets the model's own context only decoding plainly
-  (`--drafter none`), where its drafters cost context: the user trades speed (about a third of the drafters' on
-  Qwen3.8-27B) for quality at full context. That trade is the row's point, so `MIN_TOK_S` does not hold it back (its
-  tok/s say what it costs), and it is given where no drafted tier passes `MIN_TOK_S` too; but not for a tier whose
-  drafters get the model's own context, however slowly: drafting did not cost it.
+  (`--no-spec`: no drafter, no prompt lookup), where its drafters cost context: the user trades speed (about a third of
+  the drafters' on Qwen3.8-27B) for quality at full context. That trade is the row's point, so `MIN_TOK_S` does not
+  hold it back (its tok/s say what it costs), and it is given where no drafted tier passes `MIN_TOK_S` too; but not for
+  a tier whose drafters get the model's own context, however slowly: drafting did not cost it.
 
 A tier's drafter is the one with the longest context on that card, then the fastest: the drafters differ by a few
 percent in speed, while one that does not fit costs context. Plain decoding, a chooser (`auto`: a packed file records
@@ -254,9 +255,9 @@ is refused whole). Format 1:
 | `rams` | The RAM sizes (GiB) fit loaded each card in, ascending. |
 | `smaller` | Optional (`SMALLER` in the configuration): a smaller model's repository, for a card no entry suits. |
 | `cards[]` | One entry a card of the table: `vram_gb` (its size as sold), `card_mib` (the smallest card of that size, `nvidia-smi`'s `memory.total`), `headless`, and its picks `quality` and `long_context` (both the same where the table has one row). |
-| pick | `file` (the `.flyx` tier), `drafter` (its `--drafter` word; `none` where the pick is plain decoding, a tier no drafter runs on), `tok_s` with `tok_s_card` (false: the timing GPU's, the card did not time it), and `ctx`: the context it gets at each of `rams` (a string key; `0`: it does not load). |
+| pick | `file` (the `.flyx` tier), `drafter` (its `--drafter` word; `none` where the pick is plain decoding, a tier no drafter runs on: measured with `--no-spec`, and flyx loads it so, no drafter and no prompt lookup), `tok_s` with `tok_s_card` (false: the timing GPU's, the card did not time it), and `ctx`: the context it gets at each of `rams` (a string key; `0`: it does not load). |
 
-The "no drafter" rows are the table's alone: decoding plainly is the user's choice (`--drafter none`), not flyx's.
+The "no drafter" rows are the table's alone: decoding plainly is the user's choice (`--no-spec`), not flyx's.
 
 ## 8. Check on a real card
 

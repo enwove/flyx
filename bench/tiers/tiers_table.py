@@ -144,12 +144,15 @@ def order(out, tier, drafters, choosers=(), files=()):
     if files:
         path = os.path.join(out, "cards.json")
         try:
-            chosen = json.load(open(path))["files"].get(tier)
+            given = json.load(open(path))["files"]
+            chosen = given[tier]  # null: no card picks a block drafter of the tier, and none is packed
         except FileNotFoundError:
             fast = [d for d in files if timed.get(d)]
             chosen = max(fast, key=lambda d: timed[d]["tok_s"]) if fast else None
-        except (OSError, ValueError, KeyError) as e:  # a cards.json there and unread would pack another drafter
-            sys.exit(f"{path}: {e}")
+        except (OSError, ValueError, KeyError, TypeError) as e:  # a cards.json there and unread would pack another
+            sys.exit(f"{path}: no \"files\" entry for {tier} ({type(e).__name__}: {e}): run run_tiers.sh table again")
+        if chosen is not None and chosen not in files:
+            sys.exit(f"{path}: {tier}'s file drafter {chosen} is no block drafter (--files: {' '.join(files)})")
         if chosen is not None and not timed.get(chosen):
             sys.exit(f"{tier}: cards.json gives the file {chosen}, which matched plain decoding and was timed on the "
                      "timing GPU nowhere here (--order lists those alone)")
@@ -174,6 +177,35 @@ SWITCHED = re.compile(r"Drafter (\S+) for the longest context")  # a packed file
 # flyx run's report of a decode that ran to its end: its rounds, drafts a round, and the rounds by drafter and lookup's
 DECODED = re.compile(r"^\[prompt .* \| (\d+) rounds, [\d.]+ tokens/round, ([\d.]+) drafts/round(?: \| ([^|\]]*))? "
                      r"\| finish -?\d+\]$", re.M)
+
+
+def final_report(text):
+    """flyx run's report of the log's decode (DECODED, the last one) as rounds, drafts a round, the rounds by drafter
+    ({name: rounds}, given where the model has several) and prompt lookup's rounds; None where the log has none, or
+    where a load's context line follows it (a later load's log, its decode not reported)."""
+    reports = list(DECODED.finditer(text))
+    if not reports or any(c.start() > reports[-1].end() for c in CTX.finditer(text)):
+        return None
+    m, by = reports[-1], {}
+    for part in (m[3] or "").split(","):
+        name, _, n = part.strip().rpartition(" ")
+        if name and n.isdigit():
+            by[name] = int(n)
+    return {"rounds": int(m[1]), "drafts": float(m[2]), "lookup": by.pop("lookup", 0), "by": by}
+
+
+def drafted_with(text, word):
+    """Whether a log of a packed file's load (run_tiers.sh pack, prompt lookup on) took its first recommended drafter
+    word and drafted with it: its final report complete, rounds of that drafter's (by its count where the report gives
+    one each, else rounds that were not prompt lookup's) and drafts."""
+    rep = final_report(text)
+    took = re.search(rf"^flyx: the model file's recommended settings: drafter {re.escape(word)}( |$)", text, re.M)
+    if rep is None or not took or "for the longest context" in text:  # not another drafter of the file's (#114)
+        return False
+    own = rep["by"].get(word, 0) if rep["by"] else rep["rounds"] - rep["lookup"]
+    return own > 0 and rep["drafts"] > 0
+
+
 # --drafter words that choose (auto, all) or name none: no drafter a packed file can record (engine.cpp
 # recommended_drafters refuses them)
 NOT_PACKABLE = ("auto", "all", "none")
@@ -201,15 +233,16 @@ def load(path):
 
 
 def measured(path):
-    """Whether fit measured a load (path its .err): it ran it, loaded or not. Not where fit skipped it (.skipped: this
-    machine had less than half the RAM size, or the GPU less free memory than the card) or left nothing, nor where it
-    loaded (.ok) and its log gives no context (cut short: what it got is not known); a .skipped beside a load's own
-    files is refused (fit directories of two runs laid over one another)."""
+    """Whether fit measured a load (path its .err): flyx ran it to its exit, loaded (.ok) or not (.fail). Not where fit
+    skipped it (.skipped: this machine had less than half the RAM size, the GPU less free memory than the card, or the
+    tier's file was missing) or left no marker (a bare .err: fit stopped while flyx ran), nor where it loaded and its
+    log gives no context (cut short: what it got is not known); two markers of one load are refused (fit directories
+    of two runs laid over one another)."""
     base = path[:-len(".err")]
-    ran = os.path.exists(path) or os.path.exists(base + ".ok")
-    if ran and os.path.exists(base + ".skipped"):
-        sys.exit(f"{base}: both loaded and skipped (fit directories of two runs in one: copy one run's)")
-    return ran and not (os.path.exists(base + ".ok") and load(path) is None)
+    marks = [m for m in (".ok", ".fail", ".skipped") if os.path.exists(base + m)]
+    if len(marks) > 1:
+        sys.exit(f"{base}: {' and '.join(marks)} both (fit directories of two runs in one: copy one run's)")
+    return marks in ([".ok"], [".fail"]) and not (marks == [".ok"] and load(path) is None)
 
 
 def card_size(c):
@@ -382,8 +415,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
           f"lowest KL of the tiers that get {k(min_ctx)} or more; long context, the lowest KL of those that get the "
           f"model's own ({k(own) if own else '-'}). A tier's drafter: of its drafters, the longest context, then the "
           "fastest. No drafter: a tier of lower KL than the long-context one that gets the model's own context only "
-          "decoding plainly (--drafter none: slower). Headless: a card no desktop holds memory of. tok/s: the card's "
-          "own, or * the timing GPU's"
+          "decoding plainly (--no-spec: no drafter, no prompt lookup; slower). Headless: a card no desktop holds "
+          "memory of. tok/s: the card's own, or * the timing GPU's"
           + (f"; a drafted configuration slower than {min_tok_s:g} tok/s on the card is not offered (no drafter is "
              "the user's trade of speed for quality: not held to it)" if min_tok_s is not None else "")
           + ". Layers: the tier's layers flyx kept on the GPU where it streamed the rest from RAM"
@@ -431,14 +464,15 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         if best and not long_:
             print(f"| {card_label(c)} | long context | - | - | " + " | ".join("-" for _ in rams)
                   + f" | - | none gets {k(own)} | - |")
-    if json_path:
-        with open(json_path, "w") as f:
+    if json_path:  # written whole, then put in place: a table stopped part way leaves no cards.json to trust
+        with open(json_path + ".tmp", "w") as f:
             json.dump({"model": model, "rams": rams, "rank_ram": rank_ram, "own": own, "min_ctx": min_ctx,
                        "min_tok_s": min_tok_s, "max_kl": max_kl,
                        "ppl_basis": ppl_basis, "cards": picked, "incomplete": incomplete, "gpus": gpus,
                        "timing_gpu": timing, "files": block,
                        "measured": [str(c) for c in cards if any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G"))
                                                             for r in rams)]}, f, indent=1)
+        os.replace(json_path + ".tmp", json_path)
     print("\n" + timed_on(gpus, timing))
     print("\nEvery load: context (on the GPU, and the layers kept there where flyx streamed the rest) at each RAM "
           "size; nvfp4: flyx kept the drafter with 4-bit layers; dropped: flyx ran without it (no candidate); slow: "
@@ -667,28 +701,27 @@ def verify(out, card, ram, policy, tiers, words):
         drafter = "-"
         if here:
             text = open(os.path.join(out, "verify", f"{t}.err"), errors="replace").read()
-            report = DECODED.findall(text)
-            drafted = bool(report) and float(report[-1][1]) > 0
-            lookup = re.search(r"(?:^|, )lookup (\d+)", report[-1][2]) if report else None
+            report = final_report(text)
+            took = re.search(r"^flyx: the model file's recommended settings: drafter (\S+)", text, re.M)
+            drafted = bool(report) and (report["drafts"] > 0 or report["lookup"] > 0 or any(report["by"].values()))
             if not report:
                 drafter = "no decode report"
-            elif expect == "none":  # loaded with --no-spec: nothing drafts, whatever the file holds
-                drafter = "drafted" if drafted else "none"
-            elif not listed:
-                drafter = "drafted" if drafted else "none"
+            elif expect == "none" or not listed:  # --no-spec: no drafter taken, no round drafted, lookup's neither
+                drafter = "drafted" if drafted else f"took {took[1]}" if took else "none"
             elif here["dropped"]:
                 drafter = "dropped"
             elif not re.search(rf"^flyx: the model file's recommended settings: drafter {re.escape(listed[0])}( |$)",
                                text, re.M):
                 drafter = "not the file's drafters"
-            elif lookup and int(lookup[1]) > 0:
+            elif report["lookup"] > 0:
                 drafter = "prompt lookup drafted"  # loaded with --no-lookup: its drafts are not the drafter's alone
-            elif not drafted:
-                drafter = "did not draft"
             else:
                 switched = SWITCHED.findall(text)
                 word = switched[-1] if switched else listed[0]
-                drafter = confs[listed.index(word)] if word in listed and len(confs) == len(listed) else word
+                if report["drafts"] <= 0 or (report["by"] and report["by"].get(word, 0) <= 0):
+                    drafter = "did not draft"  # with word, by the report's rounds of each where it gives them
+                else:
+                    drafter = confs[listed.index(word)] if word in listed and len(confs) == len(listed) else word
         same = bool(here) and drafter == expect_conf and ctx is not None and here["ctx"] == ctx
         differ += not same
         print(f"| {t} | {' '.join(confs or listed) or 'none'} | {expect_conf} | "
@@ -701,7 +734,7 @@ def manifest(out, mib, others, smaller, files, words):
     """The repository's flyx-tiers.json (README step 7: what flyx run org/name picks for a card) from --fit's
     OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them, their
     drafter as its --drafter word (words: every configuration's, none for plain decoding). The no-drafter row is the
-    user's choice to make (--drafter none), not flyx's: it is left out. A card cards.json could not rank (incomplete),
+    user's choice to make (--no-spec), not flyx's: it is left out. A card cards.json could not rank (incomplete),
     a pick not measured at a RAM size, one whose configuration has no word, or one drafted with a configuration the
     tier's packed file does not hold (pack/<tier>.json), is refused."""
     cards = json.load(open(os.path.join(out, "cards.json")))
@@ -805,6 +838,8 @@ def main(argv):
         files = dict(x.split("=", 1) for x in rest[rest.index("--") + 1:])
         words = dict(x.split("=", 1) for x in opts.get("--words", "").split())
         return manifest(out, mib, float(opts.get("--others", 0)), opts.get("--smaller"), files, words)
+    if argv[0] == "--drafted":  # run_tiers.sh pack: exit 0 where the log drafted with the word (drafted_with)
+        return 0 if drafted_with(open(argv[1], errors="replace").read(), argv[2]) else 1
     if argv[0] in ("--verify", "--pick-flags"):
         if argv[4:5] != ["--words"] or argv[6:7] != ["--policy"]:
             sys.exit(f"usage: tiers_table.py {argv[0]} OUT CARD RAM --words \"NAME=WORD ...\" --policy "

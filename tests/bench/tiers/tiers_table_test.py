@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory() as out:
 
 
 def fit_failed(out, cards, rams, tiers, drafters):
-    """Every load of these that fit ran and the made-up ones do not name: it did not load (an .err, no .ok)."""
+    """Every load of these that fit ran and the made-up ones do not name: it did not load (an .err and a .fail)."""
     for card in cards:
         for ram in rams:
             for t in tiers:
@@ -133,6 +133,7 @@ def fit_failed(out, cards, rams, tiers, drafters):
                     base = os.path.join(out, "fit", f"{card}G.{ram}G", f"{t}.{d}")
                     if not any(os.path.exists(base + x) for x in (".err", ".ok", ".skipped")):
                         write(base + ".err", "error: the context does not fit\n")
+                        write(base + ".fail", "")
 
 
 def fit_load(out, card, ram, tier, drafter, ctx, gpu=None, nvfp4=False, dropped=False, layers=None):
@@ -373,7 +374,8 @@ with tempfile.TemporaryDirectory() as out:
                        "B=M-B.flyx")
     check(code != 0 and "no card_mib for 20 GB, 24 GB" in err, "--manifest: a card with no card_mib refused", err)
     # fit skipped A's MTP on the 16 GB card at 16 GB of RAM (this machine had less than 8 GiB available)
-    os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp.err"))
+    for x in (".err", ".fail"):
+        os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp" + x))
     write(os.path.join(out, "fit", "16G.16G", "A.mtp.skipped"), "")
     code, rows, text = picks()
     cards = json.load(open(os.path.join(out, "cards.json")))
@@ -385,9 +387,20 @@ with tempfile.TemporaryDirectory() as out:
     check(code != 0 and "16 GB, A: not measured at RAM 16 GB" in err,
           "--manifest: a pick not measured at a RAM size refused (0 would say it does not load)", err)
     write(os.path.join(out, "fit", "16G.16G", "A.mtp.err"), "error\n")
+    write(os.path.join(out, "fit", "16G.16G", "A.mtp.fail"), "")
     code, _, err = run("--fit", out, "--cards", "16", "--ram", "16 32", "--rank-ram", "32", "A", "--", "plain", "mtp")
-    check(code != 0 and "both loaded and skipped" in err, "fit: a load both skipped and run refused", err)
+    check(code != 0 and ".fail and .skipped both" in err, "fit: a load both skipped and run refused", err)
     os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp.skipped"))
+    write(os.path.join(out, "fit", "16G.16G", "A.mtp.ok"), "")
+    code, _, err = run("--fit", out, "--cards", "16", "--ram", "16 32", "--rank-ram", "32", "A", "--", "plain", "mtp")
+    check(code != 0 and ".ok and .fail both" in err, "fit: a load both loaded and failed refused", err)
+    os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp.ok"))
+    # fit stopped while flyx ran A's MTP: its .err and no marker is no load that failed, but one not measured
+    os.remove(os.path.join(out, "fit", "16G.16G", "A.mtp.fail"))
+    code, rows, text = picks()
+    check(code == 0 and "| 16 | A | mtp | not measured |" in text,
+          "fit: a bare .err (fit stopped while flyx ran) not measured, not a load that failed", text)
+    write(os.path.join(out, "fit", "16G.16G", "A.mtp.fail"), "")
     # a load at the ranking RAM size with no record (fit stopped, or skipped it): the card offers nothing, and
     # --manifest refuses rather than publish what is left
     os.rename(os.path.join(out, "fit", "16G.32G", "B.mtp.err"), os.path.join(out, "B.mtp.err"))
@@ -544,6 +557,14 @@ with tempfile.TemporaryDirectory() as out:
     code, _, err = run(*order_args[:6], "df dspine bad", *order_args[7:])
     check(code != 0 and "cards.json gives the file bad" in err,
           "--order --files: a choice not timed here (its text differed) refused, not another packed", err)
+    for files, why in (({}, "no \"files\" entry for T"), ({"T": "mtp"}, "mtp is no block drafter")):
+        write(os.path.join(out, "cards.json"), json.dumps({"files": files}))
+        code, _, err = run(*order_args)
+        check(code != 0 and why in err, f"--order --files: cards.json's files {files} refused, not taken as null", err)
+    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": None}}))
+    code, text, _ = run(*order_args)
+    check(code == 0 and text.split() == ["mtp", "lean"], "--order --files: null in cards.json packs no block drafter",
+          text)
     os.remove(os.path.join(out, "cards.json"))
     os.makedirs(os.path.join(out, "cards.json"))
     code, _, err = run(*order_args)
@@ -636,6 +657,37 @@ with tempfile.TemporaryDirectory() as out:
     check(code != 0 and "| W | none | none | 128K | no decode report | 128K | **no** |" in text
           and "| prompt lookup drafted | 256K | **no** |" in text,
           "--verify: a load with no decode report, and one whose drafts were prompt lookup's, refused", text)
+    # plain decoding's pick: no drafter taken (as --no-spec loads), prompt lookup's rounds none; the report the log's
+    # last decode's, not one a later load followed
+    w_ctx = ("flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
+             "262144)\n")
+    for log, got, why in ((took + w_ctx + plain_run, "took dflash2", "taking a drafter (no --no-spec)"),
+                          (w_ctx + plain_run.replace("drafts/round", "drafts/round | lookup 1"), "drafted",
+                           "with prompt lookup rounds"),
+                          (w_ctx + plain_run + w_ctx, "no decode report", "whose report a later load followed")):
+        loaded("W", log)
+        code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W")
+        check(code != 0 and f"| W | none | none | 128K | {got} | 128K | **no** |" in text,
+              f"--verify: plain decoding's pick {why} refused", text)
+    loaded("T", took + own_ctx + switched + drafted.replace("drafts/round", "drafts/round | dflash2 6, mtp 0"))
+    code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "T")
+    check(code != 0 and "| T | df mtp | mtp | 256K | did not draft | 256K | **no** |" in text,
+          "--verify: the report's rounds by drafter give none of the drafter kept", text)
+    # --drafted (run_tiers.sh pack): the packed file's load took its first drafter and drafted with it
+    log = os.path.join(out, "packed.err")
+    for text, want, why in ((took + own_ctx + drafted, 0, "a complete report of drafted rounds"),
+                            (took + own_ctx + drafted.replace("drafts/round", "drafts/round | dflash2 6, mtp 0"), 0,
+                             "its rounds by drafter the first's"),
+                            (took + own_ctx + drafted.replace("drafts/round", "drafts/round | dflash2 0, mtp 6"), 1,
+                             "the rounds another drafter's"),
+                            (took + own_ctx + drafted.replace("drafts/round", "drafts/round | lookup 6"), 1,
+                             "every round prompt lookup's"),
+                            (took + own_ctx + drafted.replace(" | finish 1]", ""), 1, "a report not complete"),
+                            (took + own_ctx + switched + drafted, 1, "another drafter for the longest context"),
+                            (own_ctx + drafted, 1, "no drafter taken from the file")):
+        write(log, text)
+        code = run("--drafted", log, "dflash2")[0]
+        check(code == want, f"--drafted: {why} {'taken' if want == 0 else 'refused'}", text)
     flags = {t: run("--pick-flags", out, "16", "32", "--words", words, "--policy", policy, t)[1].strip()
              for t in ("W", "T", "V")}
     check(flags == {"W": "--no-spec", "T": "--no-lookup", "V": ""},

@@ -131,8 +131,13 @@ fetch() {
 # CUDA counts GPUs fastest first unless CUDA_DEVICE_ORDER=PCI_BUS_ID, nvidia-smi by bus: an index names the same GPU in
 # both only then (a GPU-<UUID> always).
 gpu_id() {
-  local vis=${CUDA_VISIBLE_DEVICES-} count
-  count=$(nvidia-smi -L | grep -c '^GPU ')
+  local vis=${CUDA_VISIBLE_DEVICES-} count list
+  if [ "${CUDA_VISIBLE_DEVICES+set}" = set ] && [ -z "$vis" ]; then
+    echo "CUDA_VISIBLE_DEVICES is empty: CUDA sees no GPU (unset it, or name the one to measure)" >&2
+    return 1
+  fi
+  list=$(nvidia-smi -L) || { echo "nvidia-smi -L failed: no GPU to measure" >&2; return 1; }
+  count=$(grep -c '^GPU ' <<<"$list")
   if [ -z "$vis" ]; then
     [ "$count" = 1 ] && { echo 0; return; }
     echo "this machine has $count GPUs: name the one to measure in CUDA_VISIBLE_DEVICES" >&2
@@ -156,10 +161,12 @@ gpu_mib() {
   echo "$v"
 }
 
+# header: the run's date, flyx commit and config, and the GPU's state; an error where nvidia-smi cannot read it
 header() {
   echo "# $(date -u +%Y-%m-%dT%H:%MZ), flyx ${FLYX_COMMIT:-unknown}, config $(basename "$CONFIG")"
   nvidia-smi -i "$GPU" --format=csv,noheader \
-    --query-gpu=name,driver_version,clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.used,memory.total
+    --query-gpu=name,driver_version,clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.used,memory.total ||
+    { echo "nvidia-smi could not read GPU $GPU for the header" >&2; return 1; }
 }
 
 # run DIR NAME WORKLOAD REP flags...: one `flyx run`, its stdout (the text) and stderr (the report) kept, and a
@@ -188,9 +195,22 @@ first_ok() {
 
 # The VRAM sampler running, stopped when the script ends or is stopped (a nohup run killed).
 sampler=
-# (wait gives the kill's status: no failure, under bash -e too)
+# start_sampler FILE: the GPU's memory.used every 200 ms into FILE, in the background
+start_sampler() {
+  nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$1" &
+  sampler=$!
+}
+# stop_sampler [FILE]: the sampler stopped; with FILE, 1 where it had ended by itself with an error (not killed here:
+# 143) or FILE holds no samples or a line that is no MiB ([N/A]): its peak would be no peak
 stop_sampler() {
-  if [ -n "$sampler" ]; then kill "$sampler" 2> /dev/null; wait "$sampler" 2> /dev/null || true; sampler=; fi
+  local st=143
+  if [ -n "$sampler" ]; then
+    kill "$sampler" 2> /dev/null || true
+    wait "$sampler" 2> /dev/null
+    st=$? sampler=
+  fi
+  [ $# = 0 ] && return 0
+  { [ "$st" = 143 ] || [ "$st" = 0 ]; } && grep -qE '^[0-9]+$' "$1" && ! grep -qvE '^([0-9]+)?$' "$1"
 }
 trap stop_sampler EXIT
 trap 'stop_sampler; exit 130' INT TERM
@@ -222,7 +242,7 @@ speed() {
   # An earlier run's results would enter this one's medians and exclusions under this run's header.
   rm -rf "$root" "$meta/failures.txt" "$meta/mismatches.txt"
   mkdir -p "$root"
-  header | tee "$meta/speed-header.txt"
+  header | tee "$meta/speed-header.txt" || return 1
   [ -n "${CARD:-}" ] && echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" |
     tee -a "$meta/speed-header.txt"
   : > "$meta/sizes.tsv"
@@ -250,8 +270,7 @@ speed() {
         # shellcheck disable=SC2206  # ram_flags' words
         card_flags=(--ctx max --vram-reserve "$res" $ram)
       fi
-      nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 > "$dir/$d.vram" &
-      sampler=$!
+      start_sampler "$dir/$d.vram"
       for rep in $(seq 1 "$REPS"); do
         for wl in code cache list reason; do
           set_workload_args "$wl"
@@ -260,7 +279,10 @@ speed() {
             echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$meta/failures.txt"
         done
       done
-      stop_sampler
+      if ! stop_sampler "$dir/$d.vram"; then
+        echo "speed: $tier $d: the VRAM sampler (nvidia-smi -lms) failed: no peak VRAM ($dir/$d.vram)" >&2
+        return 1
+      fi
       [ "$d" = plain ] && continue
       for wl in code cache list reason; do
         plain_text=$(first_ok "$dir" plain "$wl") text=$(first_ok "$dir" "$d" "$wl")
@@ -274,7 +296,7 @@ speed() {
       done
     done
   done
-  header | tee -a "$meta/speed-header.txt"
+  header | tee -a "$meta/speed-header.txt" || return 1
 }
 
 oneoff() {
@@ -296,7 +318,7 @@ kl() {
   local dir=$OUT/kl texts=() t
   mkdir -p "$dir"
   for t in "${KL_TEXTS[@]}"; do texts+=(--text "$t"); done
-  header | tee "$dir/header.txt"
+  header | tee "$dir/header.txt" || return 1
   if [ ! -s "$dir/ref.bin" ]; then  # written whole or not at all: a stopped run leaves no part of it to reuse
     "$BIN/kld" "$MODELS/$REF_REPO/${REF_FILES[0]}" "${texts[@]}" --tokens "$KL_TOKENS" --save "$dir/ref.bin.tmp" \
       > "$dir/ref.txt" 2> "$dir/ref.err" && mv "$dir/ref.bin.tmp" "$dir/ref.bin" ||
@@ -311,18 +333,36 @@ kl() {
 
 # tok_s FILE: the decode speed in a `flyx run` report
 tok_s() { grep -o '= [0-9.]* tok/s' "$1" | tail -1 | tr -dc '0-9.'; }
-# drafts FILE: the drafted tokens a round in a `flyx run` report
-drafts() { grep -o '[0-9.]* drafts/round' "$1" | tail -1 | tr -dc '0-9.'; }
+
+# flag_words NAME: configuration NAME's flags (drafter_flags) as flyx run reads them, words parted by any blanks: kind
+# (its --drafter word, "" none), has_file (1 where it names a --drafter-file) and nospec (1 for --no-spec); 1 where
+# drafter_flags gives it none, 2 for a --drafter=WORD or --drafter-file=PATH, which flyx run refuses
+flag_words() {
+  local flags w i
+  kind="" has_file=0 nospec=0
+  flags=$(drafter_flags "$1") || return 1
+  read -r -a w <<< "$flags"
+  for ((i = 0; i < ${#w[@]}; i++)); do
+    case ${w[i]} in
+      --drafter) kind=${w[i + 1]:-} ;;
+      --drafter-file) has_file=1 ;;
+      --no-spec) nospec=1 ;;
+      --drafter=* | --drafter-file=*)
+        echo "$CONFIG: $1: ${w[i]}: flyx run takes ${w[i]%%=*} and its value as two words" >&2
+        return 2 ;;
+    esac
+  done
+}
 
 # choosers: the configurations naming no drafter a packed file can record: one that chooses as it runs (auto, all,
 # --drafter auto|all) or names none (--drafter none); plain decoding (--no-spec) is the reference, not one of them
 choosers() {
-  local d
+  local d kind has_file nospec
   for d in "${DRAFTERS[@]}"; do
-    case $(drafter_flags "$d") in
-      --drafter\ auto* | --drafter\ all* | --drafter\ none*) printf ' %s' "$d" ;;
-      --drafter\ * | --no-spec) ;;
-      *) printf ' %s' "$d" ;;
+    flag_words "$d" || continue
+    case $kind in
+      auto | all | none) printf ' %s' "$d" ;;
+      "") ((nospec)) || printf ' %s' "$d" ;;
     esac
   done
 }
@@ -330,17 +370,9 @@ choosers() {
 # none of mtp, none, auto, all; a --drafter-file with no word is taken as one), of which a packed file holds one, flyx
 # taking one block drafter a model beside its MTP layer (an MTP GGUF of its own included); tiers_table.py --files
 file_drafters() {
-  local d w i kind has_file
+  local d kind has_file nospec
   for d in "${DRAFTERS[@]}"; do
-    read -r -a w <<<"$(drafter_flags "$d")"  # the flags as words, whatever spaces or tabs part them
-    kind="" has_file=0
-    for ((i = 0; i < ${#w[@]}; i++)); do
-      case ${w[i]} in
-        --drafter) kind=${w[i + 1]:-} ;;
-        --drafter=*) kind=${w[i]#--drafter=} ;;
-        --drafter-file | --drafter-file=*) has_file=1 ;;
-      esac
-    done
+    flag_words "$d" || continue
     case $kind in
       mtp | none | auto | all) ;;
       "") if ((has_file)); then printf ' %s' "$d"; fi ;;
@@ -424,11 +456,9 @@ pack() {
       ok=
     fi
     # Equal texts do not show that it drafted (greedy decoding is the same with any drafter or none): the packed file
-    # must say it took its first recommended drafter (this GPU gives every drafter the context asked), and its rounds
-    # must have drafted.
-    if ! grep -qE "^flyx: the model file's recommended settings: drafter $word( |\$)" "$dir/$tier.packed.$wl.err" ||
-       grep -q "for the longest context" "$dir/$tier.packed.$wl.err" ||
-       ! awk -v d="$(drafts "$dir/$tier.packed.$wl.err")" 'BEGIN { exit !(d > 0) }'; then
+    # must say it took its first recommended drafter (this GPU gives every drafter the context asked), and its decode's
+    # report must be complete and give rounds of that drafter's, not prompt lookup's alone (tiers_table.py --drafted).
+    if ! python3 "$HERE/tiers_table.py" --drafted "$dir/$tier.packed.$wl.err" "$word"; then
       echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
         "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
       ok=
@@ -442,15 +472,10 @@ pack() {
 # drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
 # names a pick's drafter and flyx run takes it (a configuration with other flags has none)
 drafter_words() {
-  local d flags
+  local d kind has_file nospec
   for d in "${DRAFTERS[@]}"; do
-    flags=$(drafter_flags "$d") || continue
-    # shellcheck disable=SC2086  # flags are words
-    set -- $flags
-    case ${1:-} in
-      --drafter) printf ' %s=%s' "$d" "$2" ;;
-      --no-spec) printf ' %s=none' "$d" ;;
-    esac
+    flag_words "$d" || continue
+    if [ -n "$kind" ]; then printf ' %s=%s' "$d" "$kind"; elif ((nospec)); then printf ' %s=none' "$d"; fi
   done
 }
 
@@ -524,7 +549,7 @@ verify() {
     [ -n "$known" ] || { echo "verify: no tier $t in $CONFIG" >&2; return 2; }
   done
   mkdir -p "$dir"
-  header | tee "$dir/header.txt"
+  header | tee "$dir/header.txt" || return 1
   echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (half of it for flyx)" |
     tee -a "$dir/header.txt"
   for t in "${tiers[@]}"; do
@@ -552,31 +577,49 @@ verify() {
     tee "$dir/verify.md"
 }
 
-# fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/
+# fit_skipped TIER DRAFTER CARD WHY: the load not measured at any RAM size (TIER.DRAFTER.skipped saying WHY), so that
+# the tables say so and manifest refuses the card rather than ranking it without it
+fit_skipped() {
+  local r
+  for r in "${RAM_SIZES[@]}"; do
+    mkdir -p "$OUT/fit/${3}G.${r}G"
+    echo "$4" > "$OUT/fit/${3}G.${r}G/$1.$2.skipped"
+  done
+}
+
+# fit: every tier x drafter x card x RAM size, one load each (a short prompt, --ctx max), kept in OUT/fit/: its log
+# (.out, .err) and, once flyx has exited, .ok where it loaded or .fail where it did not (a bare .err: fit stopped while
+# it ran, not measured)
 fit() {
   local dir=$OUT/fit t d v r flags res ram st run_dir total used others
   rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
   mkdir -p "$dir"
-  header | tee "$dir/header.txt"
+  header | tee "$dir/header.txt" || return 1
   total=$(gpu_mib memory.total) || return 1
+  local cards=("${VRAM_SIZES[@]}")
+  if [ "$HEADLESS" = 1 ]; then for v in "${VRAM_SIZES[@]}"; do cards+=("${v}h"); done; fi  # each one headless too
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     tier=$name tier_path=$path
-    if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$dir/failures.txt"; continue; fi
+    if [ ! -f "$tier_path" ]; then  # every load of it not measured: the cards are incomplete, not without the tier
+      echo "$tier: $tier_path missing, skipped" | tee -a "$dir/failures.txt"
+      for d in "${DRAFTERS[@]}"; do
+        drafter_flags "$d" > /dev/null || continue
+        for v in "${cards[@]}"; do fit_skipped "$tier" "$d" "$v" "the tier's file $tier_path missing"; done
+      done
+      continue
+    fi
     cat "$tier_path" > /dev/null
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
-      for v in "${VRAM_SIZES[@]}" $( [ "$HEADLESS" = 1 ] && printf '%sh ' "${VRAM_SIZES[@]}"); do
+      for v in "${cards[@]}"; do
         used=$(gpu_mib memory.used) || return 1  # before the load
         others=$VRAM_OTHERS
         case $v in *h) others=0 ;; esac  # a headless card (<V>h) holds back no desktop
         res=$(reserve "$total" "$used" "$(card_mib "${v%h}")" "$others")
         if [ -z "$res" ]; then  # not measured (the tables say so, and manifest refuses the card), not "does not load"
           echo "$tier $d ${v}G: larger than this GPU's free memory, skipped" | tee -a "$dir/failures.txt"
-          for r in "${RAM_SIZES[@]}"; do
-            mkdir -p "$dir/${v}G.${r}G"
-            echo "larger than this GPU's free memory ($used MiB in use)" > "$dir/${v}G.${r}G/$tier.$d.skipped"
-          done
+          fit_skipped "$tier" "$d" "$v" "larger than this GPU's free memory ($used MiB in use)"
           continue
         fi
         for r in "${RAM_SIZES[@]}"; do
@@ -597,6 +640,7 @@ fit() {
             : > "$run_dir/$tier.$d.ok"
             echo "$tier $d ${v}G ${r}G: $(grep -o 'context [0-9]* tokens' "$run_dir/$tier.$d.err" | tail -1)"
           else
+            : > "$run_dir/$tier.$d.fail"
             echo "$tier $d ${v}G ${r}G: did not load" >&2  # more RAM may: flyx streams layers into it
           fi
         done
@@ -605,7 +649,12 @@ fit() {
   done
 }
 
-case $PHASE in speed | oneoff | kl | fit | verify) GPU=$(gpu_id) || exit 1 ;; esac  # the GPU they measure
+for d in "${DRAFTERS[@]}"; do  # flags flyx run would refuse, refused here once (flag_words)
+  st=0
+  flag_words "$d" || st=$?
+  [ "$st" != 2 ] || exit 2
+done
+case $PHASE in speed | oneoff | kl | fit | pack | verify) GPU=$(gpu_id) || exit 1 ;; esac  # the GPU they measure
 
 case $PHASE in
   fetch) fetch "$@" ;;
@@ -613,6 +662,7 @@ case $PHASE in
   oneoff) oneoff ;;
   kl) kl ;;
   table)
+    rm -f "$OUT/cards.json"  # an earlier table's: a table that fails leaves none for pack, manifest or verify to read
     python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" || exit 1
     if [ -d "$OUT/fit" ]; then
       echo

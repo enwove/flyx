@@ -22,6 +22,7 @@ import os
 import sys
 
 GIB = 1 << 30
+MAX_GIB = 1 << 30  # an exbibyte: the largest RAM size taken
 NO_LIMIT = 1 << 62  # cgroup_memory.cpp kNoLimit: v1 reports "no limit" as a page-rounded LONG_MAX
 SHORT = 3  # the exit status of a machine with less than R/2 GiB available
 
@@ -148,8 +149,8 @@ def main(argv):
         r_gib = float(argv[0]) if 1 <= len(argv) <= 3 else math.nan
     except ValueError:
         r_gib = math.nan
-    if not (math.isfinite(r_gib) and r_gib > 0):
-        print("usage: host_ram.py R (a RAM size in GiB, a positive number)", file=sys.stderr)
+    if not (0 < r_gib <= MAX_GIB):  # nan fails too; past MAX_GIB its bytes would be no number a machine has
+        print(f"usage: host_ram.py R (a RAM size in GiB, a positive number up to {MAX_GIB})", file=sys.stderr)
         return 2
     reserve = ram_reserve(r_gib, *argv[1:3])
     if reserve is None:
