@@ -1341,7 +1341,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (busy) label = L.state === "fetching" ? "Fetching…" : "Loading…";
     else if (same) { label = effChanged.length ? "Reload with these settings" : "Loaded"; disabled = disabled || !effChanged.length; }
     else if (loadedWant && name) label = "Switch to this model";
-    const mainOnDisk = !name ? true : (!!m || !isHub(name) || !!(row && row.disk));
+    const mainOnDisk = !name ? true : row.hub ? !!row.disk : (!!m || !isHub(name) || !!row.disk);
     const extraFetch = (overrides && overrides.drafter && !overrides.drafterCached ? overrides.drafterSize : 0) +
                        (overrides && overrides.mmproj && !overrides.mmprojCached ? overrides.mmprojSize : 0);
     const extraTotal = (overrides && overrides.drafter ? overrides.drafterSize : 0) +
@@ -1416,21 +1416,25 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (g.split && g.parts > 1) tags.push([g.parts + " parts"]);
       if (!whole(g)) tags.push(["split, incomplete"]);
       if (g.cached) tags.push(["downloaded", "info"]);
-      // The cached copy: by name, else by its file (the cache names a .flyx tier by its file, the Hub maybe by its quantization).
-      const m = entryOf(g.name) || (g.disk && catalog && catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)));
+      // The cached copy: the catalog's entry of the Hub's file at the revision shown, by its file (one of another
+      // commit is another file); none where the Hub's file is not cached (disk null), whatever copy has its name.
+      const m = g.disk && catalog
+        ? catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)) : null;
       // A .flyx tier's file under its quantization when another carries the same one, or when it has none.
       const twin = g.packed && (!g.quant || (j.flyx || []).filter((f) => f.quant === g.quant).length > 1);
-      // Its file: the Hub's at the revision shown, else the cached copy's (a copy of another commit is another file).
-      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: g.disk || (m && m.path) || null,
-               del: m && m.source === "hub" ? m : null };
+      // Its file: the Hub's at the revision shown, null when that is not cached (hub: the disk says so, not a name).
+      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: g.disk || null,
+               hub: true, del: m || null };
     }) : [];
     const rawComps = j && Array.isArray(j.companions) ? j.companions : [
       ...(j && j.mtp ? [{ name: repoSel + ":" + baseName(j.mtp.path) + revSuffix, path: j.mtp.path, file: baseName(j.mtp.path),
-                          kind: "mtp", size: j.mtp.size, cached: !!j.mtp.cached, disk: null, default: true }] : []),
+                          kind: "mtp", size: j.mtp.size, cached: !!j.mtp.cached, default: true }] : []),
       ...(j && j.mmproj ? [{ name: repoSel + ":" + baseName(j.mmproj.path) + revSuffix, path: j.mmproj.path, file: baseName(j.mmproj.path),
-                             kind: "mmproj", size: j.mmproj.size, cached: !!j.mmproj.cached, disk: null, default: true }] : []),
+                             kind: "mmproj", size: j.mmproj.size, cached: !!j.mmproj.cached, default: true }] : []),
     ];
-    const comps = rawComps.map((c) => ({ ...c, key: c.name, spec: c.disk || c.name,
+    // A companion is loaded by its Hub name (repository, file, revision), never a cached copy's path: the load then
+    // checks the cache's file against the Hub's, which a path loaded as it is would not be.
+    const comps = rawComps.map((c) => ({ ...c, key: c.name, spec: c.name,
       // kind: what the list shows (the server's, from a cached header else the file's name); mode: what a load is
       // told, the cached header's kind alone (drafter_kind), "" leaving it to the loader.
       kind: c.kind === "mmproj" ? c.kind : (c.kind || c.drafter_kind || ""),
@@ -1785,11 +1789,11 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   : pickedModel ? [pickedModel.name]
                   : atCache ? modelsOf(cacheDir).filter(standalone).map((m) => m.name)
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];
-  // The file of a row shown (its disk, as the rows give it): a Hub row's at the revision shown (a cached copy of the
-  // same name may be another commit's), else the catalog's or the folder's entry.
+  // The file of a row shown (its disk, as the rows give it): a Hub row's at the revision shown, none when it is not
+  // cached (a cached copy of the same name may be another commit's), else the catalog's or the folder's entry.
   const diskOf = (name) => {
     const g = hubTab && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
-    if (g && g.disk) return g.disk;
+    if (g) return g.disk || null;
     const m = entryOf(name) || (pickedModel && pickedModel.name === name ? pickedModel : null) ||
       (dir ? dir.models.find((x) => x.name === name) : null);
     return (m && m.path) || null;

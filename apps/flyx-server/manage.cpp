@@ -374,7 +374,21 @@ std::string base_of(const std::string& model, std::string* from, const apps::Pat
 ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}) {
   ojson ggufs = ojson::array();
   ojson companions = ojson::array();
-  const auto choices = apps::hub_ggufs(r, allow);
+  // A file no name loads is not offered: one a case-insensitive file system names as another of its paths (a fetch
+  // serves neither), and a companion its file name (what its name below says after the colon) selects no other.
+  auto choices = apps::hub_ggufs(r, allow);
+  std::erase_if(choices, [&r](const apps::HubGguf& item) {
+    const auto& parts = item.choice.parts;
+    if (std::any_of(parts.begin(), parts.end(), [&r](const hub::RepoFile& p) { return hub::is_aliased(r, p.path); }))
+      return true;
+    if (item.cls.kind.empty() || item.cls.kind == "gguf") return false;
+    const std::string& path = item.choice.file.path;
+    hub::Name name;
+    std::vector<hub::RepoFile> files;
+    std::string err;
+    return !hub::parse_name(r.id + ":" + path.substr(path.rfind('/') + 1), &name) ||
+           !hub::select(r, name, &files, &err) || files.empty() || files.front().path != path;
+  });
   const std::string rev_suffix = (!r.revision.empty() && r.revision != "main") ? "@" + r.revision : "";
   // The GGUFs' architecture: what the Hub says, else the first cached model's header.  No projector is offered for
   // one this build reads none for (Inkling-2).
@@ -409,8 +423,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}) {
                           // The kind a load may be told: as the cached file's header says it, else none (the
                           // loader reads it); "kind" above may come from the file's name, for the list alone.
                           {"drafter_kind", item.header_drafter_kind()},
-                          {"size", c.total_size}, {"cached", item.cached}, {"disk", item.cached ? ojson(item.disk) : ojson(nullptr)},
-                          {"default", is_default}});
+                          {"size", c.total_size}, {"cached", item.cached}, {"default", is_default}});
     if (&item == preferred_mtp || &item == preferred_mm)
       (&item == preferred_mtp ? mtp : mmproj) = {{"path", path}, {"size", c.total_size}, {"cached", item.cached}};
   }

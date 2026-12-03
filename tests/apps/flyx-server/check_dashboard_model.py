@@ -112,8 +112,9 @@ FOUND_PAGE2 = {"query": "", "family": True, "architectures": ["qwen35", "qwen3",
 DRAFTER_KINDS = {"./another.gguf": "mtp", "./new-mtp.gguf": "mtp", "./drafts/Speedy": "dspark"}
 
 
-def repository(repo_spec, helper_cached=False, mtp_read=True):
-    """GET /v1/hub/files: REPO as this build runs it, a dflash GGUF drafter repo, a safetensors drafter repo, or unsupported."""
+def repository(repo_spec, helper_cached=False, mtp_read=True, uncached=()):
+    """GET /v1/hub/files: REPO as this build runs it, a dflash GGUF drafter repo, a safetensors drafter repo, or unsupported.
+    uncached: REPO's quantizations not in the cache at the revision asked for."""
     repo, _, rev = repo_spec.partition("@")
     rev_sfx = f"@{rev}" if rev and rev != "main" else ""
     if repo == "acme/Model-DFlash2-GGUF":
@@ -123,12 +124,12 @@ def repository(repo_spec, helper_cached=False, mtp_read=True):
                 "companions": [{"name": repo + ":helper.gguf" + rev_sfx, "path": "helper.gguf",
                                 "file": "helper.gguf", "kind": "dspark" if helper_cached else "drafter",
                                 "drafter_kind": "dspark" if helper_cached else "",
-                                "size": int(0.5 * GB), "cached": helper_cached, "disk": None, "default": True},
+                                "size": int(0.5 * GB), "cached": helper_cached, "default": True},
                                # Named as DSpark's, its header not read (not in the cache): listed by its name, its
                                # mode left to the loader (drafter_kind empty).
                                {"name": repo + ":dspark-Misnamed-Q8_0.gguf" + rev_sfx, "path": "dspark-Misnamed-Q8_0.gguf",
                                 "file": "dspark-Misnamed-Q8_0.gguf", "kind": "dspark", "drafter_kind": "",
-                                "size": int(0.4 * GB), "cached": False, "disk": None, "default": False}],
+                                "size": int(0.4 * GB), "cached": False, "default": False}],
                 "info": {"downloads": 12, "likes": 1, "updated": "2026-11-24T02:15:52.000Z", "license": "apache-2.0",
                          "pipeline": "text-generation", "gated": False, "architecture": "dflash",
                          "context": 1048576, "parameters": 495000000}}
@@ -171,18 +172,17 @@ def repository(repo_spec, helper_cached=False, mtp_read=True):
             "mmproj": {"path": "mmproj-BF16.gguf", "size": int(0.9 * GB), "cached": True} if runs else None,
             "companions": [
                 {"name": repo + ":mtp.gguf" + rev_sfx, "path": "MTP/mtp.gguf", "file": "mtp.gguf", "kind": "mtp",
-                 "drafter_kind": "mtp" if mtp_read else "", "size": int(0.6 * GB), "cached": True, "disk": None,
-                 "default": True},
+                 "drafter_kind": "mtp" if mtp_read else "", "size": int(0.6 * GB), "cached": True, "default": True},
                 {"name": repo + ":mmproj-BF16.gguf" + rev_sfx, "path": "mmproj-BF16.gguf", "file": "mmproj-BF16.gguf", "kind": "mmproj",
-                 "size": int(0.9 * GB), "cached": True, "disk": None, "default": True},
+                 "size": int(0.9 * GB), "cached": True, "default": True},
                 {"name": repo + ":mmproj-F16.gguf" + rev_sfx, "path": "mmproj-F16.gguf", "file": "mmproj-F16.gguf", "kind": "mmproj",
-                 "size": int(0.9 * GB), "cached": False, "disk": None, "default": False},
+                 "size": int(0.9 * GB), "cached": False, "default": False},
             ] if runs else [],
             "info": {"downloads": 7383193, "likes": 6300, "updated": "2026-11-12T02:15:52.000Z", "license": "apache-2.0", "pipeline": None,
                      "gated": False, "architecture": "qwen35" if runs else "gemma4", "context": 262144, "parameters": 27320697856},
             "ggufs": [{"name": repo + ":" + q + rev_sfx, "quant": q, "size": int(s * GB), "split": False, "parts": 1, "complete": True, "cached": c and runs,
                        "disk": CACHE + "\\" + repo.split("/")[1].replace("-GGUF", "") + "-" + q + ".gguf" if c and runs else None}
-                      for q, s, c in quants]}
+                      for q, s, c in ((q, s, c and q not in uncached) for q, s, c in quants)]}
 
 
 LISTING = {"path": PICKED, "parent": "E:\\", "kind": "dir", "dirs": [],
@@ -332,7 +332,8 @@ class Server:
             if self.files_fail:
                 status, msg = self.files_fail
                 return route.fulfill(status=status, json={"error": {"message": msg}})
-            res = repository(query["repo"][0], getattr(self, "helper_cached", False), getattr(self, "mtp_read", True))
+            res = repository(query["repo"][0], getattr(self, "helper_cached", False), getattr(self, "mtp_read", True),
+                             getattr(self, "uncached", ()))
             res["endpoint"] = self.hub_endpoint
             return route.fulfill(json=res)
         if "/v1/hub/dir" in url:
@@ -1402,6 +1403,25 @@ def check_fit(open_page, remembered):
     view(page, "library")
     confirm(page, "#mf-load", "Switch")
     assert (server.posted[-1]["model"], server.posted[-1]["prefer"]) == (REPO + ":Q4_K_M", None), server.posted[-1]
+    page.close()
+    # The Hub's main moved on and the cache holds no copy of its Q4_K_M (disk null), only the older commit's of the same
+    # name, the one served: the row is not that copy, so not served, nothing of it to delete, its file to download
+    # first; a switch to it, without the server's --prefer.
+    page, server = open_page(tm, catalog=stale)
+    server.uncached = {"Q4_K_M"}
+    view(page, "library")
+    page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+    row = page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]')
+    expect(row.locator(".tag2.info")).to_have_count(0)  # not "downloaded"
+    expect(row.locator(".tag2.live")).to_have_count(0)
+    expect(row.locator("button.del")).to_have_count(0)
+    expect(page.locator('#mf-files .mrow[data-name$=":IQ3_XXS"] button.del')).to_have_count(1)  # its cached file's
+    row.click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    expect(page.locator("#mf-chosen-s")).to_contain_text("17.6 GB to download first")
+    view(page, "current")
+    args = command(page)
+    assert args[2] == REPO + ":Q4_K_M" and "--prefer" not in args, args
     page.close()
 
 
