@@ -1718,6 +1718,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   bool q_staged = false;
   bool q_normed = false;
   const float* in_raw[3] = {rv.b.x, rv.b.x, rv.b.x};
+  // Every input projection packed with 8-bit inputs (RelAttnBlock::in_group; option attn_group): the round stages
+  // each of the block's inputs once (the one row a sliding-window block's q, k and v share where it is not looped;
+  // else q's, k's and v's own) and one launch computes every projection on them (gemm_group).  An input's 8-bit rows
+  // are those each projection's own staging makes of it, a projection's output its own GEMM's: the same bits.
+  const bool same_in_norm = same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in);
+  const bool grouped = round_q8 && ko.attn_group && a.in_group && H % 32 == 0 && a.conv <= 64 && L.scratch &&
+                       size_t(kRoundGroupInputs) * R * H <= L.scratch->q8_round_cap;
+  bool group_staged = false;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
   const bool can_fuse_sub = has_pending && round_q8 && a.res_query && rv.b.post_out && H <= 5120 &&
@@ -1733,10 +1741,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     const bool swa_reuse = is_swa && same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
                            a.w_k.q8_inputs() && a.w_v.q8_inputs();
     const bool fuse_q_norm = q_dual && (!is_swa || swa_reuse);
+    // A group's one input: the mix's norm in 8 bits, for every projection.
+    const bool group_norm = grouped && a.loop_rank == 0 && is_swa && same_in_norm;
+    const bool mix_normed = fuse_q_norm || group_norm;
     shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq,
-                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in,
-                           fuse_q_norm ? SublayerNorm::AttnQ8Split : SublayerNorm::None,
-                           fuse_q_norm ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
+                           (mix_normed && is_swa) ? nullptr : rv.b.attn_in,
+                           fuse_q_norm ? SublayerNorm::AttnQ8Split
+                                       : group_norm ? SublayerNorm::AttnQ8 : SublayerNorm::None,
+                           mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
                            nullptr, false, s->P, R, H, L);
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
@@ -1771,6 +1783,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
     in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
     q_staged = fuse_q_norm;
+    group_staged = group_norm;
   } else {
     if (has_pending) {
       finish_residual_read();
@@ -1864,7 +1877,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
   // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
   const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && a.conv <= 64 &&
-                         a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
+                         a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
   if (kv_beside) {
     // The side's 8-bit rows in the SwiGLU's buffers (Launch::glu), which no attention block uses: the q path's
@@ -1885,7 +1898,33 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaEventRecord(L.side->join, on.st));
   }
 
-  if (q_staged) {
+  if (grouped) {
+    // One input where q, k and v read one row through one norm (the boundary's kernel may have staged it), else q's,
+    // k's and v's rows through their norms in one launch, one input after the other.
+    const int inputs = kv_shares_q ? 1 : kRoundGroupInputs;
+    if (group_staged) {  // (the boundary's kernel wrote the one input's rows)
+    } else if (inputs == 1) {
+      rmsnorm_split(in_raw[0], H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps, R, H, L, true);
+    } else {
+      const NormRows in[kRoundGroupInputs] = {
+          {in_raw[0], H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps},
+          {in_raw[1], H, a.k_norm_in.w, a.k_norm_in.offset, a.k_norm_in.eps},
+          {in_raw[2], H, a.v_norm_in.w, a.v_norm_in.offset, a.v_norm_in.eps}};
+      rmsnorm_q8_inputs(in, kRoundGroupInputs, R, H, L);
+    }
+    // The outputs where the block's kernels read them: q|gate|rel, the sink, K and V before their ShortConv (which
+    // rel_attn_prep runs: a.conv <= 64) and a global block's dynamic taps, K's then V's.
+    const int k_in = inputs == 1 ? 0 : 1, v_in = inputs == 1 ? 0 : 2, taps = nkv * a.conv;
+    RoundGroupRun runs[kRoundGroupRuns];
+    int n = 0;
+    runs[n++] = {a.w_qgr.blk[0], 0, rv.b.proj, rv.ld_proj};
+    runs[n++] = {a.w_sink.blk[0], 0, rv.b.sink, nh};
+    runs[n++] = {a.w_k.blk[0], k_in, rv.b.kv_conv, kv_dim};
+    if (!is_swa) runs[n++] = {a.w_k_conv_proj.blk[0], k_in, rv.b.kv_dyn, taps};
+    runs[n++] = {a.w_v.blk[0], v_in, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim};
+    if (!is_swa) runs[n++] = {a.w_v_conv_proj.blk[0], v_in, rv.b.kv_dyn + size_t(R) * taps, taps};
+    gemm_group(runs, n, inputs, H, R, L);
+  } else if (q_staged) {
     gemm_presplit(a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
     gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
   } else if (q_normed) {
@@ -1940,7 +1979,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   float* v_dyn = is_swa ? nullptr : (fuse_kv_sc ? rv.b.kv_dyn + size_t(R) * nkv * a.conv : rv.b.kv_dyn);
   if (kv_beside) {
     CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-  } else {
+  } else if (!grouped) {
     project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn);
     project_kv(in_raw[2], a.v_norm_in, a.w_v, a.w_v_conv_proj, a.v_conv, kv_dim, v_dyn);
   }

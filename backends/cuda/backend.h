@@ -492,6 +492,9 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
+// one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
+void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -557,6 +560,8 @@ struct RowNeeds {
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
   bool q8 = false;  // weights with inputs in 8 bits: a prefill scratch holds their GEMMs' runs of K side by side
+  size_t round_q8 = 0;  // the 8-bit values a round's group launch stages at most (RelAttnBlock::in_group: its three
+                        // inputs of FLYX_MAX_ROWS rows), which a round set's scratch holds (scratch_bytes)
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0, index_group = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;      // Inkling-2 AttnRes bank depth & loop gate rank

@@ -103,6 +103,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (r->window == 0) n.kv_dyn = std::max(n.kv_dyn, r->nkv * r->conv);
       n.max_loop_rank = std::max(n.max_loop_rank, r->loop_rank);
       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
+      if (r->in_group)
+        n.round_q8 = std::max(n.round_q8, size_t(kRoundGroupInputs) * FLYX_MAX_ROWS * size_t(r->hidden));
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
@@ -281,10 +283,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const bool need_glu = prefill && n.glu;
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = prefill ? kPlanesStaged : n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
+  const size_t round_q8 = prefill ? 0 : n.round_q8;  // a round's group launches (rel_attn_layer)
   auto carve_scratch = [&] {
-    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
-    b->scratch =
-        scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes);
+    const size_t bytes =
+        scratch_bytes(scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes, round_q8);
+    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, f32_rows, need_glu, f32_rows, planes,
+                               round_q8);
   };
   // A round set's scratch first, its GEMMs' planes first in it (lay_out): a session's arena starts with its round set
   // (build_seq), which puts them at the same places in the arena whatever the context and the passes.

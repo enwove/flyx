@@ -220,6 +220,9 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
+                              // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
+                              // once and the projections in one launch (gemm_blocks_round_group).  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and

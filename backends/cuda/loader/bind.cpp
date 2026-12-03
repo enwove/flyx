@@ -862,6 +862,16 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   a.w_sink = L.lin_f32(b.sink_proj);
   if (b.k_conv_proj >= 0) a.w_k_conv_proj = L.lin_f32(b.k_conv_proj);
   if (b.v_conv_proj >= 0) a.w_v_conv_proj = L.lin_f32(b.v_conv_proj);
+  {
+    std::vector<const Lin*> in = {&a.w_qgr, &a.w_sink, &a.w_k, &a.w_v};
+    if (b.k_conv_proj >= 0) in.push_back(&a.w_k_conv_proj);
+    if (b.v_conv_proj >= 0) in.push_back(&a.w_v_conv_proj);
+    a.in_group = a.stacked_qgr && (b.k_conv_proj >= 0) == (b.v_conv_proj >= 0) &&
+                 std::all_of(in.begin(), in.end(), [&](const Lin* w) {
+                   return w->blk.size() == 1 && w->blk[0].q8 && w->blk[0].dtype == a.w_qgr.blk[0].dtype;
+                 }) &&
+                 gemm_blocks_round_group_compiled(a.w_qgr.blk[0].dtype);
+  }
   a.rel_bias = L.vec(b.rel_bias);
   a.q_clip_w = L.vec(b.q_clip_w);
   a.rel_clip_w = L.vec(b.rel_clip_w);

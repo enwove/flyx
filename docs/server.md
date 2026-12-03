@@ -368,7 +368,7 @@ Each packed Q4_0 block stores 32 nibbles (16 bytes) and one binary16 scale (2 by
 
 ### Inkling-2 Rounds
 
-Every option here but `moe_vec`, `moe_nvfp4_rounds` and `moe_situ` changes only where and when kernels run, never a result bit. Each but `moe_nvfp4_rounds` and `moe_situ` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
+Every option here but `moe_vec`, `moe_nvfp4_rounds` and `moe_situ` changes only where and when kernels run, never a result bit. Each but `moe_nvfp4_rounds`, `moe_situ` and `attn_group` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
@@ -383,6 +383,7 @@ Every option here but `moe_vec`, `moe_nvfp4_rounds` and `moe_situ` changes only 
 | `side_loop_msg` | `0` \| `1` | `1` | Loop messages on the side stream beside the sublayer's mix (needs `side_stream=1`). |
 | `side_companion` | `0` \| `1` | `1` | A sink or tap projection on the side stream beside the wide GEMM that shares its input (needs `side_stream=1`). |
 | `side_kv` | `0` \| `1` | `1` | A sliding-window round's K and V projections on the side stream beside the query path (needs `side_stream=1`). |
+| `attn_group` | `0` \| `1` | `1` | A relative-position attention block whose input projections (query, gate and relative, the sink, key, value and a global layer's dynamic taps) are all Q8_0 with 8-bit inputs (ggml-org's Inkling-2-Mini NVFP4): a round norms and stages each of the block's inputs once and computes every projection in one launch, on the main stream (`side_companion` and `side_kv` then have nothing to move). `0`: a staging and a launch for each projection. |
 
 ---
 

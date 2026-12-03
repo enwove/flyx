@@ -5399,8 +5399,8 @@ int main(int argc, char** argv) {
             "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
 
       // ---- 4b. Every dense projection Q8_0, the sinks and the taps too (ggml-org's Inkling-2-Mini NVFP4): a round's
-      // attention inputs where no projection has a floating-point companion ----
-      std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts\n");
+      // attention inputs staged once and its projections in one launch (option attn_group) ----
+      std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts (attn_group)\n");
       {
         TinySpec packed = spec;
         packed.gguf_experts = true;
@@ -5408,12 +5408,13 @@ int main(int argc, char** argv) {
         const auto path = dir / "tiny_inkling2_q8_proj.gguf";
         write_tiny_inkling2(path, packed, true, 2006);
         // Gate 2 on a plain round, a four-row round with a rejected draft and the round after a rewind, at every
-        // expert placement: the fused layers against the generic ones.
+        // expert placement: the group launch (and, without it, a launch a projection) against the generic layers.
         const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
         test_fused_rounds(path, "Q8_0 projections", prompt, 0, 0, q8x, true);
+        test_fused_rounds(path, "Q8_0 projections, a launch each", prompt, 0, 0, q8x + "attn_group=0,", true);
         // Every row of rounds of 1, 4, 8 and 16 rows (their drafts given: the generic layers' greedy tokens, all
-        // accepted): the logits of the generic layers bit for bit, with graphs and without them, with and without
-        // programmatic dependent launch.
+        // accepted): the logits of the generic layers bit for bit, with the group launch, without it and without
+        // graphs.
         std::vector<int32_t> want;
         {
           auto generic = load_engine(path.string(), "cuda", {.backend_opts = "head_cert=0,fusion=0"});
@@ -5462,7 +5463,9 @@ int main(int argc, char** argv) {
         check(cu_tokens.size() == 30, "Q8_0 projections: rounds of 1, 4, 8 and 16 rows ran (" +
                                           std::to_string(cu_tokens.size()) + " tokens)");
         check(!generic.empty() && rounds("fusion=1") == generic,
-              "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows == generic logits");
+              "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, one launch == generic logits");
+        check(rounds("attn_group=0") == generic,
+              "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, a launch each == generic logits");
         check(rounds("graphs=0") == generic, "Q8_0 projections: launched kernel by kernel == generic logits");
         check(rounds("pdl=0") == generic && rounds("pdl=1") == generic,
               "Q8_0 projections: with and without programmatic dependent launch == generic logits");

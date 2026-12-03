@@ -432,6 +432,10 @@ struct RelAttnBlock {
   Lin w_qgr, w_q, w_gate, w_rel;  // stacked {q, gate, rel} when compatible, else separate
   bool stacked_qgr = false;
   Lin w_k, w_v, w_o, w_sink, w_k_conv_proj, w_v_conv_proj;
+  // The input projections (q|gate|rel, sink, k, v and a global block's taps) each one run of packed blocks with 8-bit
+  // inputs, all of one type that one round launch takes together (gemm_blocks_round_group): a round stages each of
+  // the block's inputs once and runs them in that launch.
+  bool in_group = false;
   float *rel_bias = nullptr, *q_clip_w = nullptr, *rel_clip_w = nullptr;
   float *k_conv = nullptr, *v_conv = nullptr, *post_conv = nullptr;
   float *res_query = nullptr, *loop_msg_query = nullptr;
