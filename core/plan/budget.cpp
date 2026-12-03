@@ -24,9 +24,10 @@ uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
   return gpu_paged ? std::max(base, kPagedReserve) : base;
 }
 
-uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor) {
+uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor,
+                                  uint64_t paid) {
   const uint64_t wanted = override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged);
-  return std::max(wanted, min_floor);
+  return std::max(wanted - std::min(wanted, paid), min_floor);
 }
 
 // What holds the GPU besides the model (weights + workspace): where the system reports this process's share
@@ -276,7 +277,7 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   };
   if (reported) {
     const uint64_t floor = std::max(tiers.min_vram_reserve, mi->reserve_floor);
-    reserve = effective_device_reserve(mi->total, tiers.gpu_paged, tiers.vram_reserve, floor);
+    reserve = effective_device_reserve(mi->total, tiers.gpu_paged, tiers.vram_reserve, floor, tiers.vram_reserve_paid);
     *reserve_out = reserve;
     out->device_reserve = reserve;
     if (mi->weights > UINT64_MAX - mi->workspace || mi->free > UINT64_MAX - mi->weights - mi->workspace) {

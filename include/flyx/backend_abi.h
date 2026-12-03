@@ -1024,8 +1024,8 @@ typedef struct {
    * whose file says NVFP4 inputs with bf16 ones where it does not. */
   int32_t fp4_inputs;
   uint64_t mem_total, mem_free;
-  /* Minimum free device bytes the backend's allocator enforces (ABI 53; e.g. Windows WDDM pieces/paged floor, 0 when
-   * unconstrained).  The planner clamps any smaller --vram-reserve to this floor. */
+  /* Minimum free device bytes at discovery (ABI 53; 0 when unconstrained). May include a live system memory budget
+   * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
   /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
    * Core clamps automatic and widened prefill pass widths to min(kAutoMaxPrefillRows, max_prefill_rows) when > 0. */
@@ -1299,7 +1299,8 @@ typedef struct {
   /* What this process holds of the device as the system counts it, all of it: its models, their sequences and the
    * runtime's own (ABI 37).  0 where the system does not tell a process's share. */
   uint64_t process;
-  /* Minimum free device bytes the backend's allocator keeps free (ABI 53; 0 when unconstrained). */
+  /* Minimum free device bytes at the time of this report (ABI 53; 0 when unconstrained). Includes the allocator's
+   * floor and any live system memory budget. Use this reading for placement after discovery. */
   uint64_t reserve_floor;
   /* Of `weights`, what trim() gives back before anything drafts read: copies only the target's own rounds read, to
    * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
@@ -1693,11 +1694,10 @@ typedef struct flyx_backend_api {
    * measured (a load tries once: its later calls give the same answer, a later load tries again).  NULL: not
    * reported. */
   int (*host_copy_rate)(flyx_bmodel* m, double* bytes_per_ms);
-  /* ABI 72: optional.  estimate_load's companion, before any open: where these options leave cold experts to the CPU
-   * path, the experts off the device that `rows` rows route to at each resident count n = 0 .. n_out - 1, as the load's
-   * placement would rank them (the local decode profile the CPU path places by, every visit of a layer counted: what
-   * expert_cold_routes reports once the model is open).  Returns the entries written; 0 where no profile ranks them
-   * (no CPU path, or no trained profile).  Reads only. */
+  /* ABI 72: optional.  estimate_load's companion: the distinct experts off the device that `rows` rows route to
+   * at each resident count n = 0 .. n_out - 1, as the selected CPU or mapped placement would rank them. Counts
+   * every visit of a layer, as expert_cold_routes does on an open model. Returns the entries written, or 0 where
+   * the backend has no applicable routing profile. Reads only and requires no open model. */
   int32_t (*estimate_cold_routes)(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows,
                                   double* out, int32_t n_out);
   /* ABI 73: optional.  What a decode round's attention takes at each of `n` depths on the open model, read exactly

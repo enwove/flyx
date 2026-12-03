@@ -522,9 +522,9 @@ void test_request_cost_after_return() {
   CHECK(loan_request_ms(req, loan, span) == loan.loan_ms +
             request_cost(req.shape, req.base_point, span, req.link).decode_ms,
         "the restored split prices decode and both residency legs remain in the loan bill");
-  const double short_gap = loan_request_ms(req, loan, span) - permanent_request_ms(req, permanent, span, move);
+  const double short_gap = loan_request_ms(req, loan, span) - measured_request_cost(req, permanent, span).total() - move;
   span.end += 32768;
-  const double long_gap = loan_request_ms(req, loan, span) - permanent_request_ms(req, permanent, span, move);
+  const double long_gap = loan_request_ms(req, loan, span) - measured_request_cost(req, permanent, span).total() - move;
   CHECK(short_gap > 0 && long_gap < 0, "a long reply can repay restoring residency where a short reply cannot");
 }
 

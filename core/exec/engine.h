@@ -518,6 +518,7 @@ class Engine {
     // passes move alone, its state not copied (plan_move).
     bool in_place = false;
     double request_ms = 0;     // the request's predicted link time on it
+    plan::RequestCost current_cost, candidate_cost;  // the current request's costs for the switch policy
     int loan_rows = 0, loan_experts = 0;  // a temporary loan beat the permanent plans
     double switch_ms = 0;      // the switch's predicted time (a width change's with it)
     // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a

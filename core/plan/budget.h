@@ -92,6 +92,7 @@ struct KvTiers {
   uint64_t reserved = 0;
   int64_t vram_reserve = -1;
   uint64_t min_vram_reserve = 0;  // floor enforced even when vram_reserve >= 0 (backend reserve_floor)
+  uint64_t vram_reserve_paid = 0;  // already charged to free memory, never subtracted from the backend's live floor
   int64_t ram_reserve = -1;
   int method = FLYX_KV_READ_ALL, method_arg = 0;  // how rounds read the K/V (flyx_seq_layout)
   bool gpu_paged = false;  // Windows pages the GPU's memory unseen (os::gpu_memory_paged, WSL2): reserve 832 MiB
@@ -125,9 +126,9 @@ uint64_t host_pageable_budget(const KvTiers& tiers);
 // 832 MiB where Windows pages the GPU's memory out of the backend's sight (WSL2).
 uint64_t device_reserve(uint64_t total_vram, bool gpu_paged);
 
-// Effective device VRAM reserve after applying an opt-in override (>= 0) and platform floor (min_floor).
+// Apply any user override and subtract the reserve already charged to free memory, then enforce the backend floor.
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
-                                  uint64_t min_floor = 0);
+                                  uint64_t min_floor = 0, uint64_t paid = 0);
 
 // What holds the GPU besides the model (weights + workspace) from a backend memory reading.
 GpuHeld held_of(const flyx_memory_info& mi);

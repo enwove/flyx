@@ -736,10 +736,8 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
   calib_pass_ms_ = 0;
   calib_pass_rows_ = static_cast<int>(prompt.size());
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
-    const uint64_t base =
-        plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
-    const uint64_t adj = base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
-    scratch_keep_ = std::max<uint64_t>(adj, mi.reserve_floor);
+    scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                                    mi.reserve_floor, measure_vram_paid_);
   }
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
@@ -1086,29 +1084,14 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   // The model file's pages the load read are cached, not used: on Windows they count as available only once the
   // process lets go of them, and the host memory K/V may take is measured next.
   os::release_working_set();
-  auto current_floor = [&]() -> uint64_t {
-    uint64_t f = device_.reserve_floor;
-    if (api_ && api_->memory && bm_) {
-      flyx_memory_info mi{};
-      if (api_->memory(bm_, &mi) == 0) f = std::max(f, mi.reserve_floor);
-    }
-    return f;
-  };
-  device_.reserve_floor = current_floor();
   tiers->gpu = opt_.kv_gpu;
   tiers->ram = opt_.kv_ram;
   tiers->copy_gpu = opt_.kv_copy_gpu;
   tiers->reserved = opt_.host_reserved;
-  if (measure_vram_paid_ > 0 && device_.mem_total > 0) {
-    const uint64_t base = plan::effective_device_reserve(device_.mem_total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                         device_.reserve_floor);
-    const uint64_t adj = base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
-    tiers->vram_reserve = int64_t(adj);
-    tiers->min_vram_reserve = device_.reserve_floor;
-  } else {
-    tiers->vram_reserve = opt_.vram_reserve;
-    tiers->min_vram_reserve = device_.reserve_floor;
-  }
+  // Discovery's reserve applies to the weight fit. Session accounting uses the latest backend reserve so a
+  // transient OS budget gap can recede while the allocator's floor continues to apply.
+  tiers->vram_reserve = opt_.vram_reserve;
+  tiers->vram_reserve_paid = measure_vram_paid_;
   tiers->ram_reserve = opt_.ram_reserve;
   tiers->gpu_paged = os::gpu_memory_paged();
   if (const auto ws = workspace_at_.find(prefill_chunk_); ws != workspace_at_.end())
@@ -1145,9 +1128,8 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
       budget_.oom = plans_.oom;
       return false;
     }
-    const uint64_t f = current_floor();
-    if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
   }
+  bool retried_lower_reserve = false;
   for (;;) {
     for (;;) {
       tiers->strata_from = FLYX_STRATA_INHERIT;  // placed with the open's switch; frozen once it is placed
@@ -1166,8 +1148,6 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
         budget_.oom = plans_.oom;
         return false;
       }
-      const uint64_t f = current_floor();
-      if (f > tiers->min_vram_reserve) device_.reserve_floor = tiers->min_vram_reserve = f;
     }
     // One switch for the load before any second session (which places at it), short session or public session.
     std::string strata_dir;
@@ -1180,11 +1160,14 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
     strata_spent_ms_ += std::max(0.0, os::now_ms() - freeze_t0 - warm);
     if (session_limit != 1) plan::fit_second_session(api_, bm_, *tiers, ledger_, &budget_, session_limit == 0);
     tiers->strata_from = budget_.layout.strata_from;  // the pair's, where fit_second_session placed one
-    const uint64_t f = current_floor();
-    if (f <= tiers->min_vram_reserve) break;
-    // Backend's reserve floor grew lazily (e.g., CUDA VMM fell back to paged allocation); replan with the new floor,
-    // for the context asked for.
-    device_.reserve_floor = tiers->min_vram_reserve = f;
+    flyx_memory_info mi{};
+    if (!api_->memory || api_->memory(bm_, &mi) != 0 || !mi.total) break;
+    const uint64_t live = plan::effective_device_reserve(mi.total, tiers->gpu_paged, tiers->vram_reserve,
+                                                         mi.reserve_floor, tiers->vram_reserve_paid);
+    if (live == budget_.device_reserve) break;
+    // Replan for a newly required reserve. Retry a lower reserve once, so a fluctuating OS budget cannot keep
+    // restarting placement just to recover room.
+    if (live < budget_.device_reserve && std::exchange(retried_lower_reserve, true)) break;
     opt_.max_ctx = asked;
   }
   if (given_back_)
@@ -1541,10 +1524,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const uint64_t base = base_device_reserve(total_vram);
     return base > refit_vram_paid_ ? base - refit_vram_paid_ : 0;
   };
-  auto post_open_reserve = [&](uint64_t total_vram) {
-    const uint64_t base = base_device_reserve(total_vram);
-    return base > measure_vram_paid_ ? base - measure_vram_paid_ : 0;
-  };
 
   auto upsert_adj = [&](const std::string& kind, const std::string& from, const std::string& to,
                         const std::string& detail) {
@@ -1739,6 +1718,18 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const auto ram = os::host_memory();
     return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   };
+  auto joint_routes = [&](const interfaces::Model& model, const flyx_open_options& opened, int rows,
+                          plan::JointShape* shape) {
+    if (!api_->estimate_cold_routes || shape->experts <= 0) return;
+    std::vector<double> touched(size_t(shape->experts) + 1);
+    const int n = api_->estimate_cold_routes(&model.desc(), &opened, rows, touched.data(), int(touched.size()));
+    if (n != int(touched.size()) ||
+        !std::all_of(touched.begin(), touched.end(), [](double v) { return std::isfinite(v) && v >= 0; }))
+      return;
+    shape->cold_rows.push_back(rows);
+    shape->cold_touched.push_back(std::move(touched));
+    if (opt_.verbose) log::info("flyx: joint fit: pricing %d-row decode from the persisted expert routes", rows);
+  };
   // Of the splits `model`'s weights fit at (resident experts a layer, the other axis as asked), the one whose rounds of
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
   // it as account() places them; nullopt where the model has no expert axis or no split fits.
@@ -1753,16 +1744,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       return std::nullopt;
     plan::JointShape shape = joint_shape(model, whole, method, bits, opt_.kv == FLYX_KV_FP8, clean_backend_opts);
     if (shape.moe_visits == 0 || shape.experts <= 0) return std::nullopt;  // no routed experts a round reads
-    if (api_->estimate_cold_routes) {
-      std::vector<double> touched(size_t(shape.experts) + 1);
-      const int n = api_->estimate_cold_routes(&model.desc(), &oo, rows, touched.data(), int(touched.size()));
-      if (n == int(touched.size()) &&
-          std::all_of(touched.begin(), touched.end(), [](double v) { return std::isfinite(v) && v >= 0; })) {
-        shape.cold_rows.push_back(rows);
-        shape.cold_touched.push_back(std::move(touched));
-        if (opt_.verbose) log::info("flyx: joint fit: pricing %d-row decode from the persisted expert routes", rows);
-      }
-    }
+    joint_routes(model, oo, rows, &shape);
     const auto host = joint_host_rooms();
     using FitEstimate = std::pair<flyx_load_estimate, plan::ResidencyFitter::HostRoom>;
     auto estimate_at = [&](int experts) -> std::optional<FitEstimate> {
@@ -2546,7 +2528,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         // estimate's 82 experts hold all 1M of it.
         const flyx_seq_layout in_host{initial_max_ctx, 0, at.method, at.method_arg, INT32_MAX, FLYX_STRATA_INHERIT};
         flyx_seq_size s{};
-        const uint64_t keep = std::max<uint64_t>(post_open_reserve(mi.total), mi.reserve_floor);
+        const uint64_t keep = plan::effective_device_reserve(mi.total, gpu_paged, opt_.vram_reserve,
+                                                              mi.reserve_floor, measure_vram_paid_);
         if (api_->seq_size(bm_, &in_host, &s) == 0 && keep + s.device > mi.free) session = keep + s.device - mi.free;
       }
       if (least && (placed || session))
@@ -4450,13 +4433,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (query_estimate(free, total, &now) && now.experts_per_layer > 0 && !now.cpu_experts) {
         flyx_seq_size placed{};
         const int have = resident_experts < 0 ? now.experts_per_layer : resident_experts;
-        const plan::JointShape shape =
+        plan::JointShape shape =
             joint_shape(*model_, now, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
                         clean_backend_opts);
         plan::JointRequest req;
         req.ctx = budget_.layout.max_ctx;
         req.rows = 1;
         if (shape.moe_visits > 0 && api_->seq_size(bm_, &budget_.layout, &placed) == 0) {
+          joint_routes(*model_, oo, req.rows, &shape);
           double bytes[3];
           const double current = plan::joint_bytes(shape, req, have, std::min(budget_.layout.device_positions,
                                                                               budget_.layout.max_ctx),

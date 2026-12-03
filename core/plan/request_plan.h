@@ -166,6 +166,9 @@ struct SwitchVerdict {
   double request_ms = 0;  // this request's predicted link time on the current plan
   std::string why;
 };
+SwitchVerdict judge_switch(RequestCost current, RequestCost candidate, uint64_t switch_bytes, PageWay way,
+                           double later_ms, const LinkModel& link, const SwitchPolicy& policy, bool reverses,
+                           uint64_t state_bytes = 0);
 // Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies (the way from
 // now's experts to next's), `later_ms` what each of the requests after it is expected to gain (expected_gain),
 // `reverses` whether it undoes a switch made within the policy's dwell.

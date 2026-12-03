@@ -217,12 +217,17 @@ double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPo
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
+  return judge_switch(request_cost(shape, now, span, link), request_cost(shape, next, span, link), switch_bytes,
+                      page_way(now.experts, next.experts), later_ms, link, policy, reverses, state_bytes);
+}
+
+SwitchVerdict judge_switch(RequestCost a, RequestCost b, uint64_t switch_bytes, PageWay way, double later_ms,
+                           const LinkModel& link, const SwitchPolicy& policy, bool reverses, uint64_t state_bytes) {
   SwitchVerdict v;
-  const RequestCost a = request_cost(shape, now, span, link), b = request_cost(shape, next, span, link);
   v.request_ms = a.total();
   v.gain_ms = a.total() - b.total();
   v.later_ms = later_ms;
-  v.cost_ms = switch_ms(switch_bytes, link, page_way(now.experts, next.experts), state_bytes);
+  v.cost_ms = switch_ms(switch_bytes, link, way, state_bytes);
   const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
   const int later = std::max(1, policy.horizon) - 1;
   const double over_horizon = v.gain_ms + double(later) * later_ms;

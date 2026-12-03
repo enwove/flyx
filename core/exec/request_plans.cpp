@@ -241,7 +241,7 @@ uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
   const auto high = measured.find(from), low = measured.find(to);
   if (high != measured.end() && low != measured.end())
     return high->second - std::min(high->second, low->second);
-  // Use the largest observed shortfall per expert across measured steps for an unmeasured split.
+  // Use the largest observed shortfall per expert for the unmeasured part of a shrink.
   double shortfall = 0;
   if (measured.size() < 2) return estimate;
   for (auto hi = std::next(measured.begin()); hi != measured.end(); ++hi) {
@@ -250,6 +250,18 @@ uint64_t Engine::shrink_bytes(int from, int to, uint64_t estimate) const {
     const uint64_t expected = estimated_hi - std::min(estimated_hi, estimated_lo);
     const uint64_t actual = hi->second - std::min(hi->second, lo->second);
     shortfall = std::max(shortfall, double(expected - std::min(expected, actual)) / (hi->first - lo->first));
+  }
+  const auto anchor = measured.lower_bound(to);
+  if (high != measured.end() && anchor != measured.end() && anchor->first <= from) {
+    const uint64_t known = high->second - std::min(high->second, anchor->second);
+    const auto modeled = plan_weights_.at(from).first, modeled_anchor = plan_weights_.at(anchor->first).first;
+    estimate -= std::min(estimate, modeled - std::min(modeled, modeled_anchor));
+    const uint64_t extra = estimate - uint64_t(std::min(double(estimate), std::ceil(shortfall * (anchor->first - to))));
+    if (anchor == measured.begin()) return known + extra;
+    // Counts between measured splits must also stay within the deeper shrink's observed savings.
+    const auto deeper = std::prev(anchor);
+    const uint64_t ceiling = high->second - std::min(high->second, deeper->second);
+    return known + std::min(extra, ceiling - std::min(known, ceiling));
   }
   return estimate - uint64_t(std::min(double(estimate), std::ceil(shortfall * (from - to))));
 }
@@ -553,7 +565,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   // passes as they are.  Each is a real placement (seq_size), so the grid keeps a boundary's cost to a few hundred.
   // Fewer experts past one whose session hosts no copy, reads every position below the switch on the GPU and has the
   // widest passes only read more cold experts.
-  double best_ms = plan::request_cost(shape, now, span, link).total();
+  e.current_cost = e.candidate_cost = plan::request_cost(shape, now, span, link);
+  double best_ms = e.current_cost.total();
   int best = experts, best_rows = prefill_chunk_;
   plan::PlanPoint best_point = now;
   plan::SessionPlan best_session = session;
@@ -567,6 +580,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     loan = plan::plan_prefill_loan(loan_request);
   }
   double best_score = loan.go ? plan::loan_request_ms(loan_request, loan, span) : best_ms;
+  if (loan.go) e.current_cost.prefill_ms = loan.loan_ms;
   bool keep_loan = loan.go;
   const auto from = plan_weights_at(experts);
   const std::vector<int> widths = plan_widths();
@@ -605,7 +619,9 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           if (opt_.verbose) log::info("flyx: request plan candidate %s: undone from here before", plan_text(p).c_str());
           continue;
         }
-        const double ms = plan::request_cost(shape, p, span, link).total();
+        const auto modeled = plan::request_cost(shape, p, span, link);
+        const double ms = modeled.total();
+        auto candidate_cost = modeled;
         double score = ms;
         if (loan.go) {
           const auto to = plan_weights_at(n);
@@ -615,7 +631,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           const uint64_t state = in_place ? 0 : uint64_t(span.reused) * shape.kv_bytes;
           const auto move_link = priced_move(link, rows != prefill_chunk_, in_place);
           const double move = moves ? plan::switch_ms(pages, move_link, plan::page_way(experts, n), state) : 0;
-          score = plan::permanent_request_ms(loan_request, p, span, move);
+          candidate_cost = plan::measured_request_cost(loan_request, p, span);
+          score = candidate_cost.total() + move;
         }
         if (opt_.verbose)
           log::info("flyx: request plan candidate %s%s: %.1f ms (best %.1f ms)", plan_text(p).c_str(),
@@ -626,6 +643,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
             (!keep_loan && tie && (n > best || (n == best && rows == prefill_chunk_ && best_rows != prefill_chunk_)))) {
           best_score = std::min(best_score, score);
           best_ms = loan.go ? ms : std::min(best_ms, ms);
+          e.candidate_cost = candidate_cost;
           keep_loan = false;
           best = n;
           best_rows = rows;
@@ -705,8 +723,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     e.back_ms = back_ms;
     const double later = plan::expected_gain(shape, now, best_point, past.data(), int(past.size()), link,
                                              dyn_.policy.ewma, back_ms);
-    e.switch_pays = plan::judge_switch(shape, now, best_point, span, pages, later, move_link, dyn_.policy, false,
-                                       state)
+    e.switch_pays = plan::judge_switch(e.current_cost, e.candidate_cost, pages, plan::page_way(experts, best),
+                                       later, move_link, dyn_.policy, false, state)
                         .go;
   }
   return e;
@@ -912,7 +930,6 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
                    gb(host_room) + ")",
            false;
   // The rule again with this request's own figures (plan_estimate's), the recent requests and the dwell.
-  plan::RequestSpan span;
   plan::LinkModel link;
   std::vector<plan::RequestSpan> past;
   bool reverses = false;
@@ -921,20 +938,13 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
     past.assign(dyn_.recent.begin(), dyn_.recent.end());
-    const double output = dyn_.output_ewma > 0 ? dyn_.output_ewma : double(plan::kReplyGuess);
-    span.reused = reused;
-    span.begin = q.prompt;
-    span.end = std::min(q.expected_length > 0 ? q.expected_length : q.prompt + int(output), current.layout.max_ctx);
-    span.chunk = prefill_chunk_;
-    span.rows = std::max(1, int(std::lround(dyn_.rows)));
-    span.tokens_per_round = dyn_.tokens_per_round;
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
   const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows,
                              est.qsa_round, est.qsa_prompt, current.layout.max_ctx};
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
-  past.insert(past.begin(), span);
+  past.insert(past.begin(), est.span);
   const uint64_t pages = est.link_bytes - std::min(est.link_bytes, 2 * est.state_bytes);
   // ... where it can come back (est.back_ms: none from wider passes a continued state cannot leave).
   const plan::LinkModel priced = priced_move(link, est.rows > 0 && est.rows != prefill_chunk_, est.in_place);
@@ -942,8 +952,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
       dyn_.shape, now, next, past.data(), int(past.size()), link, dyn_.policy.ewma,
       est.back_ms > 0 ? est.back_ms
                       : plan::switch_ms(pages, priced, plan::page_way(next.experts, now.experts), est.state_bytes));
-  const plan::SwitchVerdict v = plan::judge_switch(dyn_.shape, now, next, span, pages, later, priced, dyn_.policy,
-                                                   reverses, est.state_bytes);
+  const plan::SwitchVerdict v = plan::judge_switch(est.current_cost, est.candidate_cost, pages,
+                                                   plan::page_way(now.experts, next.experts), later, priced,
+                                                   dyn_.policy, reverses, est.state_bytes);
   if (!v.go) return *note = "kept " + plan_text(now) + " over " + plan_text(next) + ": " + v.why, false;
   if (opt_.verbose) log::info("flyx: request plan decided in %.1f ms", os::now_ms() - decided);
 
