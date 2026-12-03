@@ -293,7 +293,8 @@ int main(int argc, char** argv) {
     if (top == 2) {
       ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
       check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
-                err.find("which another file's name differs from in case alone: neither is served") !=
+                err.find("which is one name with another of its paths on a case-insensitive file system: neither is "
+                         "served") !=
                     std::string::npos,
             "from the cache, the pick beside a name that differs in case alone: refused, saying so: " + err);
     }

@@ -812,9 +812,10 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
       std::find(r.aliased.begin(), r.aliased.end(), pick.file) != r.aliased.end();
   if (files->empty())
     return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
-                  (held             ? "another of its paths names on a case-insensitive file system: neither is served"
+                  (held ? "is one name with another of its paths on a case-insensitive file system: neither is "
+                          "served"
                    : r.from_cache ? "is not in the cache, and the Hub is not reached"
-                                    : "the repository does not hold at its top"));
+                                  : "the repository does not hold at its top"));
   *note = pick.reason;
   *drafter = pick.drafter;
   return true;
