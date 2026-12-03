@@ -936,6 +936,7 @@ if(TARGET flyx-cuda)
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
+  flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in

@@ -4065,7 +4065,7 @@ void cold_planes_drop_copy() {
   }
 }
 
-void cpu_profile_estimate_parity() {
+void cpu_profile_estimate_parity(bool plans_only = false) {
   // Under a non-uniform per-layer decode profile, expert_cpu_profile >= 2 redistributes hot experts across layers so
   // cold layers hold more cold experts than the uniform split.  estimate_load() must keep expert_cpu_profile active so
   // its cold bank_bytes, layer_bytes, bounce pinned-host bytes, and total weights_bytes match bind(), while repeated
@@ -4090,7 +4090,8 @@ void cpu_profile_estimate_parity() {
       std::error_code ec;
       std::filesystem::remove_all(dir, ec);
     }
-  } guard{std::filesystem::temp_directory_path() / "flyx-loader-test-cpu-profile-parity"};
+  } guard{std::filesystem::temp_directory_path() /
+          (plans_only ? "flyx-loader-test-cpu-profile-plans" : "flyx-loader-test-cpu-profile-parity")};
   {
     std::error_code ec;
     std::filesystem::remove_all(guard.dir, ec);
@@ -4147,6 +4148,7 @@ void cpu_profile_estimate_parity() {
     require(parse_options(opt_uniform_str.c_str(), &bo_uniform, &err), err.c_str());
     require(parse_options(opt_profile_str.c_str(), &bo_profile, &err), err.c_str());
     bo_uniform.gpu_experts = bo_profile.gpu_experts = 4;
+    if (plans_only) bo_uniform.pinned_host_mb = bo_profile.pinned_host_mb = 64;
     bo_uniform.keep_expert_archive = bo_profile.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &bo_uniform);
     resolve_nvfp4_decode(d, &bo_profile);
@@ -4174,17 +4176,17 @@ void cpu_profile_estimate_parity() {
     oo_profile.options = opt_profile_str.c_str();
     oo_uniform.gpu_experts_plus_one = oo_profile.gpu_experts_plus_one = flyx_encode_cap(4);
     flyx_load_estimate est_uniform{}, est_profile{}, est_cached{};
-    require(estimate_load(&d, &oo_uniform, 0, 0, &est_uniform) == 0, "estimate_load uniform");
-    require(estimate_load(&d, &oo_profile, 0, 0, &est_profile) == 0, "estimate_load non-uniform profile");
-    require(estimate_load(&d, &oo_profile, 0, 0, &est_cached) == 0, "estimate_load cached non-uniform profile");
-    require(est_profile.weights_bytes > est_uniform.weights_bytes,
-            (std::string(label) + ": estimate_load reflects larger cold device bytes under non-uniform profile").c_str());
-    require(est_cached.weights_bytes == est_profile.weights_bytes &&
-                est_cached.offload_pinned_bytes == est_profile.offload_pinned_bytes &&
-                est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
-            (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
+    if (!plans_only) {
+      require(estimate_load(&d, &oo_uniform, 0, 0, &est_uniform) == 0, "estimate_load uniform");
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_profile) == 0, "estimate_load non-uniform profile");
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_cached) == 0, "estimate_load cached non-uniform profile");
+      require(est_profile.weights_bytes > est_uniform.weights_bytes,
+              (std::string(label) + ": estimate_load reflects larger cold device bytes under non-uniform profile").c_str());
+      require(est_cached.weights_bytes == est_profile.weights_bytes &&
+                  est_cached.offload_pinned_bytes == est_profile.offload_pinned_bytes &&
+                  est_cached.offload_pageable_bytes == est_profile.offload_pageable_bytes,
+              (std::string(label) + ": repeated estimate_load hits cache with identical bytes").c_str());
 
-    {
       flyx_bmodel m(bo_profile);
       bind(&m, d);
       require(m.bytes == est_profile.weights_bytes && m.pinned_bytes == est_profile.offload_pinned_bytes &&
@@ -4199,16 +4201,20 @@ void cpu_profile_estimate_parity() {
 
     // Simulate a second mapping at the same address. Change one interior byte outside the old memo's samples.
     auto* router = reinterpret_cast<unsigned char*>(router0_w.data());
-    router[d.weights[d.blocks[1].moe.router].t->nbytes / 4] ^= 1;
-    flyx_load_estimate est_replaced{};
-    require(estimate_load(&d, &oo_profile, 0, 0, &est_replaced) == 0, "estimate_load after router replacement");
-    {
+    auto& interior_byte = router[d.weights[d.blocks[1].moe.router].t->nbytes / 4];
+    interior_byte ^= 1;
+    const OffloadPlan plan_replaced = plan_offload(d, bo_profile);
+    require(plan_replaced.hot == plan_uniform.hot && plan_replaced.cpu_profile.empty(),
+            "a second load with an interior router edit must ignore the previous model's profile");
+    if (!plans_only) {
+      flyx_load_estimate est_replaced{};
+      require(estimate_load(&d, &oo_profile, 0, 0, &est_replaced) == 0, "estimate_load after router replacement");
       flyx_bmodel m(bo_profile);
       bind(&m, d);
       require(est_replaced.weights_bytes == est_uniform.weights_bytes && m.bytes == est_uniform.weights_bytes,
-              "a second load with an interior router edit must ignore the previous model's profile");
+              "the second load and its estimate match the uniform split");
     }
-    router[d.weights[d.blocks[1].moe.router].t->nbytes / 4] ^= 1;
+    interior_byte ^= 1;
 
     // Merging higher counts into layer 1 must invalidate the cached profile immediately (even within one mtime tick).
     std::vector<ProfileLayer> flip = {
@@ -4314,6 +4320,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc > 1 && std::string(argv[1]) == "cpu-profile-plans") {
+      cpu_profile_estimate_parity(true);
+      return 0;
+    }
     {
       flyx_device_info dev{};
       require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
