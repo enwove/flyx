@@ -130,7 +130,7 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
-  // Reads only (ABI 76, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token
+  // Reads only (ABI 78, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token
   // under set_resident(n)'s actual page placement (split_at, page quantization, per-plane host-page overlap, target
   // visits weighted by sum(top_k), excluding permanently resident planes and draft-only banks).  When target_only is
   // true, draft-only MoE banks are removed from split_ groups so the curve prices a fresh plain-target reopen.

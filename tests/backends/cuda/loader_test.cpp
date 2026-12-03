@@ -5048,7 +5048,7 @@ void gather_rows_shrink_on_plan_free() {
   }
 }
 
-// ABI 76 real-CUDA mapped-expert offload metrics:
+// ABI 78 real-CUDA mapped-expert offload metrics:
 // 1) estimate_load::graph_room_bytes reflects flyx_open_options::lookup_plans (-1 < 3).
 // 2) memory() on a fresh mapped open without profile reports mapped_read_bytes_per_ms > 0,
 //    mapped_resident_visit_ms > 0, and mapped_cold_host_share == -1.0 (unmeasured sentinel).
