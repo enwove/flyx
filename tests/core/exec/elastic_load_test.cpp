@@ -8842,6 +8842,180 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               "M8 adaptive drafter gets its own key while still sharing plain switch record (files=" +
                   std::to_string(files_ad.size()) + "): " + std::get<5>(adapt_load));
       }
+      // R2-M6: when a first drafter candidate fails and is replaced (via recommended-list advance() or step_down()),
+      // cost_key_own and per-candidate cost-fit state must be refreshed so the replacement candidate's fit is stored
+      // under its own key and cannot pollute a subsequent load where the first candidate is viable.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-r2-m6-costfit-replace-test").string();
+        const std::string packed_r2_m6 =
+            (std::filesystem::temp_directory_path() /
+             ("elastic_load_r2_m6_adv-" + std::to_string(os::process_id()) + ".flyx"))
+                .string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(packed_r2_m6, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreR2M6 {
+          std::string saved, dir, packed;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreR2M6() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            std::filesystem::remove(packed, e);
+            set_profile_dir(saved);
+          }
+        } restore_r2_m6{saved_dir, dir, packed_r2_m6, &delegated, facts_before};
+        set_profile_dir(dir);
+        {
+          const auto assets = std::filesystem::path(model).parent_path();
+          ModelFile two;
+          std::string werr;
+          check(two.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                    two.add((assets / "tiny_draft_q8.gguf").string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                    modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_r2_m6,
+                                            &werr),
+                "R2-M6: write packed model recommending [dflash2, mtp]: " + werr);
+        }
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_replace = [&](const std::string& path_in, const std::string& req_drafter, bool fail_dflash) {
+          reset_hooks();
+          g_total_vram = 12ull << 30;
+          g_free_vram = 10ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dflash_bytes = 128ull << 20;
+          g_dflash_savings = 0;
+          g_mtp_bytes = 64ull << 20;
+          g_oom_any_dflash = fail_dflash;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = req_drafter;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(path_in, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          const std::string active = ok ? std::string(e.drafter()) : std::string();
+          return std::tuple{ok, active, exp, pf, rec_own, cerr};
+        };
+
+        // (1) Recommended-list advance: candidate 1 (dflash2) fails open, advances to candidate 2 (mtp).
+        const auto adv_fail = run_replace(packed_r2_m6, "", true);
+        const auto files_adv1 = read_costfit_files();
+        std::filesystem::path mtp_file;
+        bool saw_dflash_key = false, saw_mtp_key = false;
+        for (const auto& [p, k] : files_adv1) {
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key = true;
+          if (k.find("|drafter mtp ") != std::string::npos) {
+            saw_mtp_key = true;
+            mtp_file = p;
+          }
+        }
+        check(std::get<0>(adv_fail) && std::get<1>(adv_fail) == "mtp" && saw_mtp_key && !saw_dflash_key,
+              "R2-M6 advance: replacement mtp writes under mtp's key, not failed dflash2's (active=" +
+                  std::get<1>(adv_fail) + ", saw_mtp=" + std::to_string(saw_mtp_key) +
+                  ", saw_dflash=" + std::to_string(saw_dflash_key) + "): " + std::get<5>(adv_fail));
+        // Poison the recorded mtp split (2 experts, 512 rows) so any erroneous reuse by dflash2 is caught immediately.
+        if (!mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        // Subsequent load where candidate 1 (dflash2) IS viable must not reuse mtp's record.
+        const auto adv_ok = run_replace(packed_r2_m6, "", false);
+        const auto files_adv2 = read_costfit_files();
+        bool saw_dflash_key_after = false;
+        for (const auto& [p, k] : files_adv2)
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key_after = true;
+        check(std::get<0>(adv_ok) && std::get<1>(adv_ok) == "dflash2" && !std::get<4>(adv_ok) &&
+                  std::get<2>(adv_ok) != 2 && std::get<3>(adv_ok) != 512 && saw_dflash_key_after,
+              "R2-M6 advance: fresh viable dflash2 ignores mtp's record and stores its own key (active=" +
+                  std::get<1>(adv_ok) + ", exp=" + std::to_string(std::get<2>(adv_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(adv_ok)) + ", rec=" + std::to_string(std::get<4>(adv_ok)) +
+                  "): " + std::get<5>(adv_ok));
+
+        // (2) step_down replacement (all mtp+dflash2 -> mtp): replacement writes under mtp's key, not all's.
+        std::filesystem::remove_all(dir, ec);
+        const auto sd_fail = run_replace(model, "all", true);
+        const auto files_sd1 = read_costfit_files();
+        std::filesystem::path sd_mtp_file;
+        bool saw_dual_key = false, saw_sd_mtp_key = false;
+        for (const auto& [p, k] : files_sd1) {
+          if (k.find("|drafter all 2|") != std::string::npos) saw_dual_key = true;
+          if (k.find("|drafter mtp 1|") != std::string::npos) {
+            saw_sd_mtp_key = true;
+            sd_mtp_file = p;
+          }
+        }
+        check(std::get<0>(sd_fail) && std::get<1>(sd_fail) == "mtp" && saw_sd_mtp_key && !saw_dual_key,
+              "R2-M6 step_down: replacement mtp writes under mtp's key, not all dual-drafter's (active=" +
+                  std::get<1>(sd_fail) + ", saw_mtp=" + std::to_string(saw_sd_mtp_key) +
+                  ", saw_all=" + std::to_string(saw_dual_key) + "): " + std::get<5>(sd_fail));
+        if (!sd_mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(sd_mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(sd_mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto sd_ok = run_replace(model, "all", false);
+        check(std::get<0>(sd_ok) && std::get<1>(sd_ok) == "mtp+dflash2" && !std::get<4>(sd_ok) &&
+                  std::get<2>(sd_ok) != 2 && std::get<3>(sd_ok) != 512,
+              "R2-M6 step_down: subsequent viable mtp+dflash2 ignores replacement mtp's record (active=" +
+                  std::get<1>(sd_ok) + ", exp=" + std::to_string(std::get<2>(sd_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(sd_ok)) + ", rec=" + std::to_string(std::get<4>(sd_ok)) +
+                  "): " + std::get<5>(sd_ok));
+      }
     }
   }
 
