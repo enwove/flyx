@@ -350,7 +350,9 @@ bool write_aliased(const Repo& r, const PathAllowFn& allow_path) {
 }
 
 // Places a fetched blob at its snapshot path: a link to it as huggingface_hub makes, else (Windows without the right
-// to make links) a hard link, else a copy.
+// to make links) a hard link, else a copy.  The copy is made beside the blob (blobs/<id>.flyx-copy, a name no listing
+// reads) and renamed into place, so an interrupted copy leaves no short entry; where it cannot be renamed there (the
+// blobs on another volume), copied in place.
 bool place(const fs::path& blob, const fs::path& dst, std::string* err) {
   std::error_code ec;
   fs::create_directories(dst.parent_path(), ec);
@@ -360,6 +362,13 @@ bool place(const fs::path& blob, const fs::path& dst, std::string* err) {
   ec.clear();
   fs::create_hard_link(blob, dst, ec);
   if (!ec) return true;
+  ec.clear();
+  const fs::path staged = fs::path(blob).concat(".flyx-copy");
+  fs::copy_file(blob, staged, fs::copy_options::overwrite_existing, ec);
+  if (!ec) fs::rename(staged, dst, ec);
+  if (!ec) return true;
+  std::error_code rm;
+  fs::remove(staged, rm);
   ec.clear();
   fs::copy_file(blob, dst, fs::copy_options::overwrite_existing, ec);
   if (ec) return *err = from_path(dst) + ": " + ec.message(), false;

@@ -263,8 +263,9 @@ bool adopt(const fs::path& dst, const RepoFile& f, const fs::path& blob, const s
   ec.clear();
   fs::create_hard_link(dst, staged, ec);
   if (ec) ec.clear(), fs::copy_file(dst, staged, ec);
-  const bool ok = !ec && detail::has_size(staged, f.size) && hashes_to(staged, detail::lower(f.sha256), stop) &&
-                  (fs::rename(staged, blob, ec), !ec);
+  // Not a link (where the entry became one before it was linked, POSIX links the link): only a file is the blob.
+  const bool ok = !ec && !fs::is_symlink(staged, ec) && !ec && detail::has_size(staged, f.size) &&
+                  hashes_to(staged, detail::lower(f.sha256), stop) && (fs::rename(staged, blob, ec), !ec);
   if (!ok) fs::remove(staged, ec);
   return ok;
 }
@@ -861,7 +862,7 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
       return paths->clear(), *err = r.id + ": " + f.path + " is not in the cache, and the Hub is not reached", false;
     const PartialBlob partial(blob, f.size);
     if (!check_allow(to_path(from_path(blob) + ".flyx-lock")) || !check_allow(fs::path(blob).concat(".flyx-adopt")) ||
-        !check_allow(partial.data) || !check_allow(partial.map))
+        !check_allow(fs::path(blob).concat(".flyx-copy")) || !check_allow(partial.data) || !check_allow(partial.map))
       return false;
     missing.push_back({&f, blob});
   }
