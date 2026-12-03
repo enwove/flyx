@@ -2407,10 +2407,11 @@ struct RelWindow {
   // (option attn_far_tiles; rel_far_pass says which passes gain).  Null: every tile on one kernel.  The same bits.
   float* far_state = nullptr;
 };
-// Whether a prompt pass of `rows` rows from `position` gains from the far kernel: its last rows have kRelFarKeys
-// keys or more beyond the bias extent.  A group of 16 rows with fewer such keys than a few hundred gains nothing
-// from them (the state it hands between the two kernels costs as much), and one without any takes no part in it.
-constexpr int kRelFarKeys = 512;
+// Whether a prompt pass of `rows` rows from `position` gains from the far kernel: its rows times the keys its last
+// row has beyond the bias extent are kRelFarPairs or more.  The second launch costs what about a third of that many
+// pairs gain (RTX PRO 6000 Blackwell: 12 us; a pass of 64 rows 2048 positions in is 8% slower with it, one of 838
+// rows at 4096 30% faster), and a group of 16 rows without far keys takes no part in it.
+constexpr long long kRelFarPairs = 1ll << 20;
 bool rel_far_pass(int position, int rows, int rel_extent, int window);
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.

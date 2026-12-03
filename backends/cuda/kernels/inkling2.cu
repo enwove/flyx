@@ -29,7 +29,8 @@ int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows) {
 }
 
 bool rel_far_pass(int position, int rows, int rel_extent, int window) {
-  return window <= 0 && rel_extent > 0 && position + rows - rel_extent >= kRelFarKeys;
+  const long long far_keys = (long long)position + rows - rel_extent;
+  return window <= 0 && rel_extent > 0 && far_keys > 0 && rows * far_keys >= kRelFarPairs;
 }
 
 namespace {
