@@ -96,6 +96,16 @@ uint64_t g_dspark_bytes = 300ull << 20;
 uint64_t g_eagle4_bytes = 0;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
+int g_open_round_rows = 0;
+struct EstCall {
+  bool has_df = false;
+  bool has_mtp = false;
+  bool has_dspark = false;
+  uint32_t exp_cap = 0;
+  int round_rows = 0;
+};
+std::vector<EstCall> g_est_calls;
+bool g_round_rows_crossover = false;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
@@ -390,6 +400,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   *out = {};
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  const bool has_ds = has_block(desc, FLYX_BLOCK_DSPARK);
+  g_est_calls.push_back({has_df, has_mtp, has_ds, opts ? opts->gpu_experts_plus_one : 0u, opts ? opts->round_rows : 0});
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (g_cost_fit_splits && opts->gpu_experts_plus_one)
     g_cost_fit_splits->push_back(int(opts->gpu_experts_plus_one - 1));
@@ -405,7 +417,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     }
   }
   if (has_mtp) draft_b += g_mtp_bytes;
-  if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
+  if (has_ds) draft_b += g_dspark_bytes;
   if (has_block(desc, FLYX_BLOCK_EAGLE4)) draft_b += g_eagle4_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
@@ -458,6 +470,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
         out->offload_pinned_bytes = g_layer_bounce_bytes;
     }
     if (g_layer_caps && !g_expert_caps) out->offload_stream_bytes = off_bytes;
+    if (g_round_rows_crossover && opts && opts->round_rows >= 4 && off_bytes > 0) {
+      // Simulate crossover at 4r (CPU path adds extra pageable host footprint vs 1r hybrid).
+      out->offload_pageable_bytes += 64ull << 20;
+    }
     out->cpu_experts = (g_cpu_experts && g_expert_caps && kept < g_model_experts) || (pin_exceeded && g_pin_fallback_cpu);
     if (g_auto_cpu_path) {
       const std::string_view o = opts->options ? opts->options : "";
@@ -547,6 +563,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
       g_seen_round_drafters[i] = opts->round_drafters[i];
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
+  g_open_round_rows = opts->round_rows;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
   g_layer_experts.assign(4, g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts);
   if (g_warm_open && g_open_mapped && g_layer_experts[0] > 0) --g_layer_experts[0], ++g_layer_experts[1];
@@ -1260,6 +1277,9 @@ void reset_hooks() {
   g_non_vram_error = false;
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
+  g_open_round_rows = 0;
+  g_est_calls.clear();
+  g_round_rows_crossover = false;
   g_expert_caps = g_layer_caps = false;
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = false;
   g_cpu_path_opens = 0;
@@ -12671,6 +12691,449 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         check(loaded && e.options().max_ctx < 8192 && g_used_experts == 0,
               "more than every expert holds: the shorter context stays (" + std::to_string(e.options().max_ctx) +
                   " tokens, cap " + std::to_string(g_used_experts) + "): " + err);
+    }
+    // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
+    // drafter, and width+1 for pinned drafter width.
+    {
+      const auto assets = std::filesystem::path(model).parent_path();
+      const std::string qwen3 = (assets / "tiny_qwen3.flyx").string();
+      const std::string dspark = (assets / "tiny_dspark_qwen3.flyx").string();
+      auto run_rows = [&](bool spec, bool lookup, const char* drafter, int width) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_free_vram = 14ull << 30;
+        g_dflash_bytes = 0;
+        g_dflash_savings = 0;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = spec;
+        eo.lookup = lookup;
+        eo.drafter = drafter;
+        eo.width = width;
+        if (std::string_view(drafter) == "dspark") eo.drafter_files = {dspark};
+        Engine e;
+        std::string rerr;
+        const bool ok = e.load(qwen3, eo, &rerr);
+        return std::pair{ok, g_open_round_rows};
+      };
+      const auto r_plain = run_rows(false, false, "none", -1);
+      const auto r_lookup = run_rows(true, true, "none", -1);
+      const auto r_adapt = run_rows(true, false, "dspark", -1);
+      const auto r_w3 = run_rows(true, false, "dspark", 3);
+      check(r_plain.first && r_plain.second == 1,
+            "round_rows plain == 1 (got " + std::to_string(r_plain.second) + ")");
+      check(r_lookup.first && r_lookup.second == 1,
+            "round_rows lookup-only == 1 (got " + std::to_string(r_lookup.second) + ")");
+      check(r_adapt.first && r_adapt.second > 1,
+            "round_rows adaptive dspark > 1 (got " + std::to_string(r_adapt.second) + ")");
+      check(r_w3.first && r_w3.second == 4,
+            "round_rows pinned dspark width=3 == 4 (got " + std::to_string(r_w3.second) + ")");
+      // H1: every estimate_load call must pass the estimated model's own round_rows across:
+      // (1) single-drafter fallback (candidate model vs combined incumbent),
+      // (2) target-only fitting beside an active drafter, and
+      // (3) drafter joint fit (routing rows = 1 vs backend round_rows = drafter width + 1).
+      {
+        // (1) Single-drafter fallback on `model` (dflash2 + mtp): force OOM on dflash2 so fallback prices candidates.
+        reset_hooks();
+        g_total_vram = 12ull << 30;
+        g_free_vram = 10ull << 30;
+        g_target_bytes = 8ull << 30;
+        g_dflash_bytes = 4ull << 30;
+        g_dflash_savings = 0;
+        g_mtp_bytes = 300ull << 20;
+        g_oom_any_dflash = true;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = true;
+        eo.drafter = "all";
+        eo.width = -1;
+        Engine e;
+        std::string ferr;
+        const bool ok = e.load(model, eo, &ferr);
+        check(ok && e.options().drafter == "mtp", "H1 fallback loads mtp: " + ferr);
+        int mtp_only_est = 0, mtp_only_bad = 0, combined_est = 0, combined_rows = 0;
+        for (const auto& c : g_est_calls) {
+          if (c.has_mtp && !c.has_df) {
+            ++mtp_only_est;
+            if (c.round_rows != g_open_round_rows) ++mtp_only_bad;
+          } else if (c.has_mtp && c.has_df) {
+            ++combined_est;
+            combined_rows = c.round_rows;
+          }
+        }
+        check(mtp_only_est > 0 && mtp_only_bad == 0 && combined_est > 0 && g_open_round_rows > 1 &&
+                  combined_rows > g_open_round_rows,
+              "H1 fallback prices mtp-only candidate at mtp's own rows, not combined (seen=" +
+                  std::to_string(mtp_only_est) + ", bad=" + std::to_string(mtp_only_bad) +
+                  ", mtp_open=" + std::to_string(g_open_round_rows) +
+                  ", combined=" + std::to_string(combined_rows) + ")");
+      }
+      {
+        // (2) Target-only fitting inside fit_weights beside an active DSpark (width=3 -> 4r), plus
+        // (3) Drafter joint fit (`joint_fit_of(*model_, 1, ...)`): plain target estimates must pass 1r,
+        // while drafted estimates (including joint_fit_of's cap probes) must pass 4r.
+        for (const bool cpu_flag : {true, false}) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 9ull << 30;
+          g_target_bytes = 8ull << 30;
+          g_dspark_bytes = 256ull << 20;
+          g_dflash_bytes = 256ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_cpu_experts = cpu_flag;
+          g_round_rows_crossover = true;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = 256ull << 10;
+          g_strata = true;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.prefill_chunk = 128;
+          eo.max_ctx = 2048;
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = 3;
+          Engine e;
+          std::string ferr;
+          const bool ok = e.load(qwen3, eo, &ferr);
+          check(ok, std::string("H1 expert fit/joint_fit loads (cpu=") + (cpu_flag ? "1" : "0") + "): " + ferr);
+          int plain_est = 0, plain_bad = 0, draft_est = 0, draft_bad = 0, draft_capped = 0;
+          for (const auto& c : g_est_calls) {
+            if (!c.has_dspark && !c.has_df && !c.has_mtp) {
+              ++plain_est;
+              if (c.round_rows != 1) ++plain_bad;
+            } else if (c.has_dspark || c.has_df) {
+              ++draft_est;
+              if (c.exp_cap != 0) ++draft_capped;
+              if (c.round_rows != 4) ++draft_bad;
+            }
+          }
+          check(plain_est > 0 && plain_bad == 0 && draft_est > 0 && draft_bad == 0 && draft_capped > 0 &&
+                    g_open_round_rows == 4,
+                std::string("H1 plain vs drafted round_rows parity (cpu=") + (cpu_flag ? "1" : "0") +
+                    ", plain=" + std::to_string(plain_est) + "/" + std::to_string(plain_bad) +
+                    ", draft=" + std::to_string(draft_est) + "/" + std::to_string(draft_bad) +
+                    ", capped=" + std::to_string(draft_capped) + ", open=" + std::to_string(g_open_round_rows) + ")");
+        }
+      }
+      // M8: cost_fit warm-record cache key is versioned (v2) and separates drafter loads by round_rows/width/adaptive
+      // while preserving plain decoding's shared switch key.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-m8-costfit-width-test").string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreM8 {
+          std::string saved;
+          std::string dir;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreM8() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            set_profile_dir(saved);
+          }
+        } restore_m8{saved_dir, dir, &delegated, facts_before};
+        set_profile_dir(dir);
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_costfit = [&](int width, bool adaptive) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 8ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dspark_bytes = 128ull << 20;
+          g_dflash_bytes = 128ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = width;
+          eo.adaptive = adaptive;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(qwen3, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          return std::tuple{ok, g_open_round_rows, exp, pf, rec_own, cerr};
+        };
+        const auto w1_cold = run_costfit(1, false);
+        const auto files_w1 = read_costfit_files();
+        check(std::get<0>(w1_cold) && std::get<1>(w1_cold) == 2 && files_w1.size() == 2,
+              "M8 cold width=1 writes plain + width=1 v4 costfit records (files=" + std::to_string(files_w1.size()) +
+                  ", rows=" + std::to_string(std::get<1>(w1_cold)) + "): " + std::get<5>(w1_cold));
+        std::filesystem::path w1_file;
+        bool saw_plain_v4 = false, saw_w1_key = false;
+        for (const auto& [p, k] : files_w1) {
+          if (k.rfind("flyx cost fit 4|", 0) != 0) continue;
+          if (k.find("|drafter ") == std::string::npos) saw_plain_v4 = true;
+          if (k.find("|rows 2|width 1|adapt 0") != std::string::npos) {
+            saw_w1_key = true;
+            w1_file = p;
+          }
+        }
+        check(saw_plain_v4 && saw_w1_key && !w1_file.empty(),
+              "M8 costfit keys use v4 header and encode rows/width/adapt only on drafter key");
+        // Mutate width=1's own record to a picked split (2 experts, 512 rows) so a cross-width replay is unmistakable.
+        if (!w1_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(w1_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(w1_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto w1_warm = run_costfit(1, false);
+        check(std::get<0>(w1_warm) && std::get<1>(w1_warm) == 2 && std::get<2>(w1_warm) == 2 &&
+                  std::get<3>(w1_warm) == 512 && std::get<4>(w1_warm),
+              "M8 warm width=1 replays its own recorded split (exp=" + std::to_string(std::get<2>(w1_warm)) +
+                  ", pf=" + std::to_string(std::get<3>(w1_warm)) + ", rec=" + std::to_string(std::get<4>(w1_warm)) +
+                  "): " + std::get<5>(w1_warm));
+        const auto w3_load = run_costfit(3, false);
+        const auto files_w3 = read_costfit_files();
+        bool saw_w3_key = false;
+        for (const auto& [p, k] : files_w3) {
+          if (k.find("|rows 4|width 3|adapt 0") != std::string::npos) saw_w3_key = true;
+        }
+        check(std::get<0>(w3_load) && std::get<1>(w3_load) == 4 && !std::get<4>(w3_load) &&
+                  std::get<2>(w3_load) != 2 && std::get<3>(w3_load) != 512 && files_w3.size() == 3 && saw_w3_key,
+              "M8 width=3 ignores width=1's recorded split and stores its own key (exp=" +
+                  std::to_string(std::get<2>(w3_load)) + ", pf=" + std::to_string(std::get<3>(w3_load)) +
+                  ", rec=" + std::to_string(std::get<4>(w3_load)) + ", files=" + std::to_string(files_w3.size()) +
+                  "): " + std::get<5>(w3_load));
+        const auto adapt_load = run_costfit(-1, true);
+        const auto files_ad = read_costfit_files();
+        bool saw_adapt_key = false;
+        for (const auto& [p, k] : files_ad) {
+          if (k.find("|width -1|adapt 1") != std::string::npos) saw_adapt_key = true;
+        }
+        check(std::get<0>(adapt_load) && !std::get<4>(adapt_load) && files_ad.size() == 4 && saw_adapt_key,
+              "M8 adaptive drafter gets its own key while still sharing plain switch record (files=" +
+                  std::to_string(files_ad.size()) + "): " + std::get<5>(adapt_load));
+      }
+      // R2-M6: when a first drafter candidate fails and is replaced (via recommended-list advance() or step_down()),
+      // cost_key_own and per-candidate cost-fit state must be refreshed so the replacement candidate's fit is stored
+      // under its own key and cannot pollute a subsequent load where the first candidate is viable.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-r2-m6-costfit-replace-test").string();
+        const std::string packed_r2_m6 =
+            (std::filesystem::temp_directory_path() /
+             ("elastic_load_r2_m6_adv-" + std::to_string(os::process_id()) + ".flyx"))
+                .string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(packed_r2_m6, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreR2M6 {
+          std::string saved, dir, packed;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreR2M6() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            std::filesystem::remove(packed, e);
+            set_profile_dir(saved);
+          }
+        } restore_r2_m6{saved_dir, dir, packed_r2_m6, &delegated, facts_before};
+        set_profile_dir(dir);
+        {
+          const auto assets = std::filesystem::path(model).parent_path();
+          ModelFile two;
+          std::string werr;
+          check(two.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                    two.add((assets / "tiny_draft_q8.gguf").string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                    modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_r2_m6,
+                                            &werr),
+                "R2-M6: write packed model recommending [dflash2, mtp]: " + werr);
+        }
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_replace = [&](const std::string& path_in, const std::string& req_drafter, bool fail_dflash) {
+          reset_hooks();
+          g_total_vram = 12ull << 30;
+          g_free_vram = 10ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dflash_bytes = 128ull << 20;
+          g_dflash_savings = 0;
+          g_mtp_bytes = 64ull << 20;
+          g_oom_any_dflash = fail_dflash;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = req_drafter;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(path_in, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          const std::string active = ok ? std::string(e.drafter()) : std::string();
+          return std::tuple{ok, active, exp, pf, rec_own, cerr};
+        };
+
+        // (1) Recommended-list advance: candidate 1 (dflash2) fails open, advances to candidate 2 (mtp).
+        const auto adv_fail = run_replace(packed_r2_m6, "", true);
+        const auto files_adv1 = read_costfit_files();
+        std::filesystem::path mtp_file;
+        bool saw_dflash_key = false, saw_mtp_key = false;
+        for (const auto& [p, k] : files_adv1) {
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key = true;
+          if (k.find("|drafter mtp ") != std::string::npos) {
+            saw_mtp_key = true;
+            mtp_file = p;
+          }
+        }
+        check(std::get<0>(adv_fail) && std::get<1>(adv_fail) == "mtp" && saw_mtp_key && !saw_dflash_key,
+              "R2-M6 advance: replacement mtp writes under mtp's key, not failed dflash2's (active=" +
+                  std::get<1>(adv_fail) + ", saw_mtp=" + std::to_string(saw_mtp_key) +
+                  ", saw_dflash=" + std::to_string(saw_dflash_key) + "): " + std::get<5>(adv_fail));
+        // Poison the recorded mtp split (2 experts, 512 rows) so any erroneous reuse by dflash2 is caught immediately.
+        if (!mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        // Subsequent load where candidate 1 (dflash2) IS viable must not reuse mtp's record.
+        const auto adv_ok = run_replace(packed_r2_m6, "", false);
+        const auto files_adv2 = read_costfit_files();
+        bool saw_dflash_key_after = false;
+        for (const auto& [p, k] : files_adv2)
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key_after = true;
+        check(std::get<0>(adv_ok) && std::get<1>(adv_ok) == "dflash2" && !std::get<4>(adv_ok) &&
+                  std::get<2>(adv_ok) != 2 && std::get<3>(adv_ok) != 512 && saw_dflash_key_after,
+              "R2-M6 advance: fresh viable dflash2 ignores mtp's record and stores its own key (active=" +
+                  std::get<1>(adv_ok) + ", exp=" + std::to_string(std::get<2>(adv_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(adv_ok)) + ", rec=" + std::to_string(std::get<4>(adv_ok)) +
+                  "): " + std::get<5>(adv_ok));
+
+        // (2) step_down replacement (all mtp+dflash2 -> mtp): replacement writes under mtp's key, not all's.
+        std::filesystem::remove_all(dir, ec);
+        const auto sd_fail = run_replace(model, "all", true);
+        const auto files_sd1 = read_costfit_files();
+        std::filesystem::path sd_mtp_file;
+        bool saw_dual_key = false, saw_sd_mtp_key = false;
+        for (const auto& [p, k] : files_sd1) {
+          if (k.find("|drafter all 2|") != std::string::npos) saw_dual_key = true;
+          if (k.find("|drafter mtp 1|") != std::string::npos) {
+            saw_sd_mtp_key = true;
+            sd_mtp_file = p;
+          }
+        }
+        check(std::get<0>(sd_fail) && std::get<1>(sd_fail) == "mtp" && saw_sd_mtp_key && !saw_dual_key,
+              "R2-M6 step_down: replacement mtp writes under mtp's key, not all dual-drafter's (active=" +
+                  std::get<1>(sd_fail) + ", saw_mtp=" + std::to_string(saw_sd_mtp_key) +
+                  ", saw_all=" + std::to_string(saw_dual_key) + "): " + std::get<5>(sd_fail));
+        if (!sd_mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(sd_mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(sd_mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto sd_ok = run_replace(model, "all", false);
+        check(std::get<0>(sd_ok) && std::get<1>(sd_ok) == "mtp+dflash2" && !std::get<4>(sd_ok) &&
+                  std::get<2>(sd_ok) != 2 && std::get<3>(sd_ok) != 512,
+              "R2-M6 step_down: subsequent viable mtp+dflash2 ignores replacement mtp's record (active=" +
+                  std::get<1>(sd_ok) + ", exp=" + std::to_string(std::get<2>(sd_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(sd_ok)) + ", rec=" + std::to_string(std::get<4>(sd_ok)) +
+                  "): " + std::get<5>(sd_ok));
+      }
     }
   }
 

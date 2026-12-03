@@ -161,6 +161,7 @@ def main(root: str) -> int:
         ("decision 00xx", re.compile(r"\bdecisions?\s+0\d{3}\b", re.I)),
         ("personal path", re.compile(r"(?:/home/[a-zA-Z0-9._-]+/|[A-Za-z]:\\Users\\)")),
         ("CJK text", re.compile(r"[\u4e00-\u9fff]")),
+        ("ASCII control character", re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")),
     ]
 
     for rel in public_files:
@@ -275,6 +276,15 @@ def main(root: str) -> int:
                 bad.append(f"include/flyx/backend_abi.h: {name} ({code}) must document its ABI version as `{name} ({code}, ABI <N>)`")
             elif not (1 <= int(m_tag.group(1)) <= abi_ver):
                 bad.append(f"include/flyx/backend_abi.h: {name} ABI tag {m_tag.group(1)} exceeds FLYX_BACKEND_ABI_VERSION ({abi_ver})")
+        arch_doc = _read(os.path.join(root, "docs/design/architecture.md"))
+        for needle in (
+            f"backend_abi.h, version {abi_ver}",
+            f"backend ABI `{abi_ver}u`",
+            f"rebuild against ABI `{abi_ver}u`",
+            f"ABI {abi_ver} adds",
+        ):
+            if needle not in arch_doc:
+                bad.append(f"docs/design/architecture.md: missing current backend ABI {abi_ver} reference `{needle}`")
         # The version the design docs tell external backends and readers to build against is the header's.
         for doc, pattern in (("docs/design/architecture.md", r"rebuild against ABI `(\d+)u`"),
                              ("docs/design/weight-offload.md", r"The public backend ABI is version (\d+)\b")):

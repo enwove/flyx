@@ -180,6 +180,16 @@ int fail_exception(const std::exception& e, const std::string& what) {
     g_device_lost.store(true, std::memory_order_release);
     return fail_device_lost();
   }
+  if (dynamic_cast<const CudaContextFatal*>(&e)) {
+    {
+      std::lock_guard<std::mutex> lock(g_device_lost_mu);
+      if (g_device_lost_why.empty())
+        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
+                            "); every later call on the GPU fails the same way: restart flyx";
+    }
+    g_device_lost.store(true, std::memory_order_release);
+    return fail_device_lost();
+  }
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());
 }
@@ -1208,10 +1218,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.host_room = opts->ple_host_room;
+      resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
+    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
-    resolve_expert_path(*desc, &resolved, &expert_path);
+    try {
+      resolve_expert_path(*desc, &resolved, &expert_path);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "open_model: ");
+    }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -1238,7 +1254,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             free_b = total_b = 0;
           }
           flyx_load_estimate estimate{};
-          if (estimate_load(desc, opts, free_b, total_b, &estimate)) return -1;
+          if (const int rc = estimate_load(desc, opts, free_b, total_b, &estimate); rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
@@ -1266,7 +1282,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
                   std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
-    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);

@@ -1236,9 +1236,10 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
   // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
   // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
-  // planes this small take no mapped pages, so gate and up stored apart now run on the CPU cold-expert path
-  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; F32 experts
-  // accumulate in host float order, while quantized NVFP4 bit-identity is verified in qwen4exp_nvfp4 below).
+  // when the fixture's small expert planes (<= 64 KiB) are below the driver's VMM mapping granularity they fall back
+  // to the CPU cold-expert path (est.gather_row_bytes == 0, est.cpu_experts != 0, logits match within CPU-order
+  // tolerance), whereas on a driver with granularity <= plane size they map directly (est.gather_row_bytes > 0,
+  // est.cpu_experts == 0, exact bits).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1247,13 +1248,14 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
             file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
                 std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, cpu_offload] : std::vector<std::pair<std::string, bool>>{
+      for (const auto& [place, expert_offload] : std::vector<std::pair<std::string, bool>>{
                {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
         flyx_load_estimate est{};
         const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
-        if (!cpu_offload) {
-          check(same_bits(got, at), file + " with " + place + ": the whole model's bits");
+        const bool mapped_planes = expert_offload && est.gather_row_bytes > 0;
+        if (!expert_offload || mapped_planes) {
+          check(same_bits(got, at) && est.cpu_experts == 0, file + " with " + place + ": the whole model's bits");
         } else {
           double max_diff = 0.0;
           require(got.size() == at.size(), file + " with " + place + ": trace size");
@@ -2124,30 +2126,42 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
   }
   {
-    // qwen4_moe's separate gate/up BF16 expert planes (0.06 MiB) are below the 2 MiB VMM mapping granularity, so
-    // gpu_experts=1 forces the CPU cold-expert path (split-dependent BF16 CPU dots, non-GPU order). Compare
-    // qsa_host=1 + MTP against qsa_host=0 on the same fixed expert split (expert_adapt=0 so check_rounds on aliased
-    // does not promote a different hot expert between sessions) so post-round logits match bit for bit.
-    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0", "mtp");
+    // qwen4_moe's separate gate/up BF16 expert planes are 64 KiB (0.06 MiB): when the driver's VMM mapping granularity
+    // exceeds 64 KiB (e.g. 2 MiB), expert_path=mapped falls back to the CPU cold-expert path (split-dependent BF16 CPU
+    // dots: est.gather_row_bytes == 0, est.cpu_experts != 0); on a driver with granularity <= 64 KiB the planes map
+    // directly (est.gather_row_bytes > 0, est.cpu_experts == 0) and match full residency.  Pin expert_path=mapped on
+    // both aliased (MTP) and ref_logits (plain) so drafter-aware auto cannot split their paths on small-granularity
+    // drivers, and keep expert_adapt=0 so check_rounds does not promote a different hot expert between sessions.
+    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0,expert_path=mapped", "mtp");
     mo.gpu_experts = 1;
     Engine aliased;
-    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + CPU cold experts (<2 MiB fallback) + MTP");
-    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0");
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + cold experts + MTP");
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0,expert_path=mapped");
     fo.gpu_experts = 1;
     Engine ref_logits;
-    load_or_throw(ref_logits, moe, fo, "qwen4_moe, CPU cold experts (<2 MiB fallback) head_cert=0");
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, cold experts head_cert=0");
+    bool mapped_planes = false;
     {
       flyx_open_options oo{};
+      oo.max_ctx = mo.max_ctx;
       oo.gpu_experts_plus_one = 2;
       oo.options = mo.backend_options.c_str();
       flyx_load_estimate est{};
       require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
-      check(est.cpu_experts != 0,
-            "QSA host + CPU cold experts (<2 MiB fallback) + MTP: estimate reports split-dependent CPU path");
+      const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
+      mapped_planes = est.gather_row_bytes > 0;
+      check(offloaded > 0 && (mapped_planes ? est.cpu_experts == 0 : est.cpu_experts != 0),
+            std::string("QSA host + cold experts + MTP: estimate matches driver granularity (") +
+                (mapped_planes ? "mapped" : "CPU fallback") + ")");
     }
-    check(fresh_generate(aliased, greedy) == fresh_generate(ref_logits, greedy) &&
-              fresh_generate(aliased, sampled) == fresh_generate(ref_logits, sampled),
-          "QSA host + CPU cold experts (<2 MiB fallback) + MTP: same-split greedy and sampled tokens");
+    const auto aliased_greedy = fresh_generate(aliased, greedy);
+    const auto aliased_sampled = fresh_generate(aliased, sampled);
+    check(aliased_greedy == fresh_generate(ref_logits, greedy) &&
+              aliased_sampled == fresh_generate(ref_logits, sampled),
+          "QSA host + cold experts + MTP: same-split greedy and sampled tokens");
+    if (mapped_planes)
+      check(aliased_greedy == want && aliased_sampled == want_sampled,
+            "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
     check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
@@ -2160,7 +2174,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     std::vector<float> lr(V), la(V);
     require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
     require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
-    check(lr == la, "QSA host + CPU cold experts (<2 MiB fallback) + MTP: post-round logits intact bit for bit");
+    check(lr == la, "QSA host + cold experts + MTP: post-round logits intact bit for bit");
   }
   // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
   // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),
