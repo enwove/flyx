@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -769,7 +770,8 @@ bool effective_cpu_planes(const BackendOptions& o) {
 }
 
 bool effective_ticket_handoff(const BackendOptions& o) {
-  return o.expert_ticket && o.expert_mapped_output && o.expert_cpu_handoff && o.expert_cpu_driver;
+  return o.expert_ticket && o.expert_mapped_output && o.expert_cpu_handoff && o.expert_cpu_driver &&
+         !o.profile && o.keep_expert_archive && o.expert_adapt && o.gpu_experts > 0;
 }
 
 std::string path_machine_prefix(const BackendOptions& o) {
@@ -914,7 +916,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete) {
         });
       });
     } else {
-      RowPool pool(size_t(r.cpu_threads));
+      RowPool pool(size_t(r.cpu_threads), /*spin=*/true);
       run_visits([&](size_t phase_rows, auto&& body) {
         pool.run(phase_rows, [&](size_t first, size_t stop) { body(first, stop); });
       });
@@ -958,6 +960,39 @@ bool is_cuda_context_fatal_code(int cuda_error) { return is_cuda_context_fatal(c
 
 void expert_path_probe_cuda_error_for_test(int cuda_error) {
   g_probe_cuda_error.store(cuda_error, std::memory_order_release);
+}
+
+uint64_t expert_path_rates_key_for_test(const BackendOptions& o) {
+  const std::string machine = path_rates_machine(o);
+  return machine.empty() ? 0 : expert_path_key(machine);
+}
+
+bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions& o, int round_rows) {
+  if (!effective_ticket_handoff(o)) return false;
+  const int rows = std::max(1, round_rows);
+  if (rows > 16) return false;  // ColdShape::chunk (hybrid_moe.cpp:384)
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  // Mirror offload_plan.cpp placement_blocks + hybrid_moe.cpp direct/ticketed/deferred gates:
+  // ticketed handoff requires at least one cold MoE block with a partial-hot placement (0 < hot < n_experts)
+  // and rows * top_k <= 128.
+  std::map<std::pair<int, int>, size_t> group_layers;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const auto& f = d.blocks[i].moe;
+    if (f.n_experts <= 0 || f.top_k <= 0 || o.gpu_experts >= f.n_experts) continue;
+    ++group_layers[{f.n_experts, f.top_k}];
+  }
+  for (const auto& [shape, layers] : group_layers) {
+    const auto [experts, top_k] = shape;
+    if (rows * top_k > 128) continue;
+    const int cold = experts - o.gpu_experts;
+    if (cold <= 0) continue;
+    // Under CPU-path consolidation (offload_plan.cpp:439-446), top_k >= 2 keeps hot >= 1 on every cold layer;
+    // top_k == 1 packs whole layers all-cold and leaves a partial-hot layer only when (layers * cold) % experts != 0.
+    if (top_k >= 2) return true;
+    if ((layers * size_t(cold)) % size_t(experts) != 0) return true;
+  }
+  return false;
 }
 
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {
@@ -1174,15 +1209,17 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       if (why) why->clear();
       return;
     }
-    const char* source = "";
-    PathRates r = expert_path_rates(*o, &source);
-    select_active_rates(*o, &r);
     // Gate 4: a drafter's width may change expert_path=auto only among bit-identical implementations (q8x on an
     // all-NVFP4/Q8_0 expert file with GPU-order CPU kernels enabled and prompt archive retained).  When the CPU path
     // uses placement-dependent arithmetic, price at the plain 1-row shape so enabling a drafter cannot switch
     // arithmetic contracts on the same split.
     const bool drafter_free = cpu_path_bit_identical(d, *o);
     const int round_rows = drafter_free ? std::max(1, o->round_rows) : 1;
+    BackendOptions probe_o = *o;
+    if (!expert_path_ticket_eligible(d, *o, round_rows)) probe_o.expert_ticket = false;
+    const char* source = "";
+    PathRates r = expert_path_rates(probe_o, &source);
+    select_active_rates(*o, &r);
     const double gu_share = nvfp4_expert_gu_share(d, o->gpu_experts);
     path = choose_expert_path(r, round_rows, true, gu_share);
     o->expert_path_chosen = true;

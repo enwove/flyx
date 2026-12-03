@@ -2845,7 +2845,11 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                    : offload.direct ? (bo.expert_hybrid ? int32_t(ExpertPath::hybrid) : int32_t(ExpertPath::mapped))
                                     : int32_t(ExpertPath::cpu);
   if (bo.expert_path_chosen) {
-    const PathRates r = expert_path_rates(bo);
+    const bool drafter_free = cpu_path_bit_identical(*desc, bo);
+    const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
+    BackendOptions probe_o = bo;
+    if (!expert_path_ticket_eligible(*desc, bo, round_rows)) probe_o.expert_ticket = false;
+    const PathRates r = expert_path_rates(probe_o);
     out->link_rate = r.link * 1e9;
     out->cold_dot_rate = (bo.expert_cpu_gpu_order && bo.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }

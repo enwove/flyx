@@ -5242,6 +5242,102 @@ void estimate_cold_path_and_fallback_routes() {
     api->close(m);
   }
 }
+
+// R2-M3: the visit probe must only benchmark ticketed handoff when runtime placement/options/rounds actually allow it.
+void ticket_handoff_probe_eligibility() {
+  constexpr int H = 256, I = 256, E = 8, V = 64;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
+  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 16;  // rows=9 => 144 > 128 ineligible; rows=8 => 128 eligible
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  BackendOptions elig{};
+  elig.gpu_experts = 4;
+  elig.expert_ticket = true;
+  elig.expert_mapped_output = true;
+  elig.expert_cpu_handoff = true;
+  elig.expert_cpu_driver = true;
+  elig.keep_expert_archive = true;
+  elig.expert_adapt = true;
+  elig.profile = false;
+
+  BackendOptions no_ticket = elig;
+  no_ticket.expert_ticket = false;
+  const uint64_t k_elig = expert_path_rates_key_for_test(elig);
+  const uint64_t k_sync = expert_path_rates_key_for_test(no_ticket);
+  require(k_elig != 0 && k_sync != 0 && k_elig != k_sync,
+          "R2-M3: eligible ticketed handoff has a distinct rates key from synchronous mode");
+  require(expert_path_ticket_eligible(d, elig, 1) && expert_path_ticket_eligible(d, elig, 8),
+          "R2-M3: partial-hot placement within rows<=16 and rows*top_k<=128 is ticket-eligible");
+  require(!expert_path_ticket_eligible(d, elig, 9) && !expert_path_ticket_eligible(d, elig, 17),
+          "R2-M3: rows*top_k > 128 or rows > 16 is not ticket-eligible");
+
+  // Each option/placement condition that disables runtime ticketed handoff must fold to the synchronous key.
+  auto check_ineligible = [&](const char* label, auto mutate) {
+    BackendOptions o = elig;
+    mutate(o);
+    require(!expert_path_ticket_eligible(d, o, 1), (std::string("R2-M3 ineligible: ") + label).c_str());
+    require(expert_path_rates_key_for_test(o) == k_sync,
+            (std::string("R2-M3 rates key matches sync when ineligible: ") + label).c_str());
+  };
+  check_ineligible("gpu_experts=0", [](BackendOptions& o) { o.gpu_experts = 0; });
+  check_ineligible("keep_expert_archive=false", [](BackendOptions& o) { o.keep_expert_archive = false; });
+  check_ineligible("expert_adapt=false", [](BackendOptions& o) { o.expert_adapt = false; });
+  check_ineligible("profile=true", [](BackendOptions& o) { o.profile = true; });
+
+  // Also verify resolve_expert_path writes the synchronous (non-ticketed) cache key for a ticket-configured but
+  // round-ineligible placement (rows=9, top_k=16 -> 144 > 128).
+  const auto dir = std::filesystem::temp_directory_path() / "flyx_r2_m3_ticket_probe";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  BackendOptions ro = elig;
+  ro.expert_path = int(ExpertPath::automatic);
+  ro.expert_path_cache = dir.string();
+  ro.round_rows = 9;
+  resolve_nvfp4_decode(d, &ro);
+  resolve_expert_path(d, &ro);
+  require(!std::filesystem::exists(expert_path_file(dir, k_elig)),
+          "R2-M3: resolve_expert_path must not write ticketed cache file when round_rows*top_k > 128");
+  std::filesystem::remove_all(dir, ec);
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -5334,6 +5430,7 @@ int main(int argc, char** argv) {
     probe_fatal_cuda_error_routing();
     host_commit_guard_all_formats_and_profiled_auto();
     estimate_cold_path_and_fallback_routes();
+    ticket_handoff_probe_eligibility();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

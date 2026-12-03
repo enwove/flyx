@@ -169,6 +169,10 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 // prompt archive retained so prompt passes > FLYX_MAX_ROWS stage to the GPU's prompt kernels.
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
 
+// Whether this model, option set, and decode round width can actually use the deferred ticketed CPU handoff at
+// runtime (matching offload_plan.cpp placement_blocks and hybrid_moe.cpp direct/ticketed/deferred gates).
+bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions& o, int round_rows);
+
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
 // probing or touching disk.  Pass nullptr to restore normal behavior.
 void expert_path_rates_override_for_test(const PathRates* rates);
@@ -180,6 +184,8 @@ void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx = nu
 bool is_cuda_context_fatal_code(int cuda_error);
 // Test hook: inject a CUDA runtime error code into expert_path_rates' link probe (0 = none).
 void expert_path_probe_cuda_error_for_test(int cuda_error);
+// Test helper: v4 rates cache key for the given options (0 if device properties cannot be queried).
+uint64_t expert_path_rates_key_for_test(const BackendOptions& o);
 
 // Check whether a CPU cold-expert plan of `bytes` host memory fits the host-room and (on Windows) commit-headroom
 // guards (device_vram: hypothetical VRAM budget for estimate_load, 0 queries live free VRAM).  Returns true when
