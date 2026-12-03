@@ -6073,11 +6073,13 @@ struct RelSeqsShape {
   int nh, nkv, hd, d_rel, rel_extent, window, ring;
   bool per_head;
 };
-// A sequence of a launch: its rows, its position before them, the rows of no sequence before it in the launch, and
-// whether it is a round that writes its next window itself (a plain round's: next_sel kSlotNext, skip kSkipIfStopped).
+// A sequence of a launch: its rows, its position before them, the rows of no sequence before it in the launch,
+// whether it is a round that writes its next window itself (a plain round's: next_sel kSlotNext, skip kSkipIfStopped),
+// and the bits of the low-bit copy its cache has beside the exact K/V (0: none).
 struct RelSeqSpec {
   int rows, position, gap = 0;
   bool direct = false, stopped = false;
+  int copy = 0;
 };
 
 std::vector<uint8_t> device_bytes(const void* p, size_t n) {
@@ -6137,6 +6139,8 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     float *ks, *vs;
     DevParams* P;
     float *win, *replay;
+    uint32_t *kq = nullptr, *vq = nullptr;  // the low-bit copy's words and grids, where the sequence has one
+    __half2 *kqs = nullptr, *vqs = nullptr;
     KvRef kv() const { return KvRef{k, v, ks, vs}; }
   };
   const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(FLYX_MAX_ROWS) * ch_total;
@@ -6181,11 +6185,24 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
       s->win = dev<float>(win.size());
       CK(cudaMemcpy(s->win, win.data(), win.size() * 4, cudaMemcpyHostToDevice));
       s->replay = dev<float>(kGdnReplaySlots * r_stride);
+      if (q.copy) {  // every word and grid 0xcd before the round: what the round's rows do not write stays so
+        const size_t words = size_t(strata_positions(int(cap))) * nkv * strata_words(hd, q.copy), grids = cap * nkv;
+        s->kq = dev<uint32_t>(words), s->vq = dev<uint32_t>(words);
+        s->kqs = dev<__half2>(grids), s->vqs = dev<__half2>(grids);
+        CK(cudaMemset(s->kq, 0xcd, words * 4));
+        CK(cudaMemset(s->vq, 0xcd, words * 4));
+        CK(cudaMemset(s->kqs, 0xcd, grids * sizeof(__half2)));
+        CK(cudaMemset(s->vqs, 0xcd, grids * sizeof(__half2)));
+      }
     }
   }
-  auto kv_of = [&](const State& s) {
+  auto kv_of = [&](int i, const State& s) {
     KvRef kv = s.kv();
     kv.ring = c.ring;
+    if (const int bits = specs[size_t(i)].copy) {
+      kv.kq = s.kq, kv.vq = s.vq, kv.kqs = s.kqs, kv.vqs = s.vqs;
+      kv.bits = bits, kv.words = strata_words(hd, bits);
+    }
     return kv;
   };
   auto next_sel = [&](int i) { return specs[size_t(i)].direct ? int(kSlotNext) : -1; };
@@ -6207,7 +6224,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   for (int i = 0; i < n; ++i) {
     const RelSeqSpec& q = specs[size_t(i)];
     const State& s = one[size_t(i)];
-    const KvRef kv = kv_of(s);
+    const KvRef kv = kv_of(i, s);
     const size_t at = size_t(first[size_t(i)]);
     const KvShortConv sc{d_kw, d_vw, d_kdyn ? d_kdyn + at * nkv * conv : nullptr,
                          d_vdyn ? d_vdyn + at * nkv * conv : nullptr, s.win, w_stride, kSlotCur, next_sel(i), skip(i),
@@ -6237,7 +6254,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   for (int i = 0; i < n; ++i) {
     const State& s = all[size_t(i)];
     RelSeq e;
-    e.kv = kv_of(s);
+    e.kv = kv_of(i, s);
     e.P = s.P;
     e.win = s.win;
     e.replay = s.replay;
@@ -6264,7 +6281,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   seqs_expect(what + ": q and r",
               device_bytes(q1, q_floats * 4) == device_bytes(q2, q_floats * 4) &&
                   device_bytes(r1, r_floats * 4) == device_bytes(r2, r_floats * 4));
-  bool cache = true, sconv = true;
+  bool cache = true, sconv = true, copies = true, any_copy = false;
   for (int i = 0; i < n; ++i) {
     const State &a = one[size_t(i)], &b = all[size_t(i)];
     const size_t bytes = slots[size_t(i)] * kv_dim * (fp8 ? 1 : 2), scales = slots[size_t(i)] * nkv * 4;
@@ -6273,11 +6290,23 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     if (fp8)
       cache = device_bytes(a.ks, scales) == device_bytes(b.ks, scales) &&
               device_bytes(a.vs, scales) == device_bytes(b.vs, scales) && cache;
+    if (const int bits = specs[size_t(i)].copy) {
+      const size_t words = size_t(strata_positions(int(slots[size_t(i)]))) * nkv * strata_words(hd, bits) * 4;
+      const size_t grids = slots[size_t(i)] * nkv * sizeof(__half2);
+      const auto kq = device_bytes(a.kq, words), kqs = device_bytes(a.kqs, grids);
+      copies = kq == device_bytes(b.kq, words) && device_bytes(a.vq, words) == device_bytes(b.vq, words) &&
+               kqs == device_bytes(b.kqs, grids) && device_bytes(a.vqs, grids) == device_bytes(b.vqs, grids) && copies;
+      // ... and the round wrote it: its first row's grid of KV head 0 is no longer the fill
+      const size_t g0 = size_t(specs[size_t(i)].position) * nkv * sizeof(__half2);
+      copies = !(kqs[g0] == 0xcd && kqs[g0 + 1] == 0xcd && kqs[g0 + 2] == 0xcd && kqs[g0 + 3] == 0xcd) && copies;
+      any_copy = true;
+    }
     sconv = device_bytes(a.win, FLYX_ROUND_SLOTS * w_stride * 4) == device_bytes(b.win, FLYX_ROUND_SLOTS * w_stride * 4) &&
             device_bytes(a.replay, kGdnReplaySlots * r_stride * 4) ==
                 device_bytes(b.replay, kGdnReplaySlots * r_stride * 4) && sconv;
   }
   seqs_expect(what + ": the caches" + (fp8 ? " and their scales" : ""), cache);
+  if (any_copy) seqs_expect(what + ": the low-bit copies' words and grids", copies);
   if (fused_sc) seqs_expect(what + ": the K/V ShortConv's replay rows and next windows", sconv);
   seqs_expect(what + ": float32 outputs", device_bytes(out1, q_floats * 4) == device_bytes(out2, q_floats * 4));
   if (staged) {
@@ -6368,7 +6397,8 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   }
   for (std::vector<State>* v : {&one, &all})
     for (const State& s : *v)
-      for (void* p : std::initializer_list<void*>{s.k, s.v, s.ks, s.vs, s.P, s.win, s.replay}) cudaFree(p);
+      for (void* p : std::initializer_list<void*>{s.k, s.v, s.ks, s.vs, s.P, s.win, s.replay, s.kq, s.vq, s.kqs, s.vqs})
+        cudaFree(p);
   for (void* p : std::initializer_list<void*>{d_qin, d_kin, d_vin, d_rin, d_gate, d_sink, d_rb, d_qcw, d_rcw, d_kw,
                                               d_vw, d_kdyn, d_vdyn, q1, q2, r1, r2, out1, out2, part1, part2,
                                               d_table})
@@ -6382,7 +6412,9 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
 // float32, in 8 bits and as bf16 parts at their rows' offsets; and the float32 outputs against the float64 attention.
 // 1 to 16 rows in all, sequences of 1 to 16 rows at their own positions (a key against thousands, sliding windows
 // that wrap their rings), rows of no sequence between them; Inkling-2-Mini's head shape (k_rel_round_gqa, with its
-// counters and with its reducer kernel), the grouped kernel's and the per-head kernel's.
+// counters and with its reducer kernel), the grouped kernel's and the per-head kernel's.  On the global shapes of
+// head dim 64 and more also sequences whose caches have a low-bit copy beside sequences whose caches have none (a
+// server's first session and its others): the copies' words and grids, byte for byte.
 void test_inkling2_rel_seqs() {
   std::printf("inkling2 rel_attn_prep_seqs + rel_attention_seqs\n");
   const RelSeqsShape shapes[] = {
@@ -6409,6 +6441,16 @@ void test_inkling2_rel_seqs() {
       rel_seqs_case(c, fp8, true, false, sets[1].second, sets[1].first);
       // a row over one key beside rows over thousands
       if (!c.ring) rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys");
+      // caches with a low-bit copy (2 bits: Inkling-2-Mini's; 3 bits) among caches without
+      if (!c.ring && c.hd >= 64) {
+        rel_seqs_case(c, fp8, true, true, {{3, 120, 0, false, false, 2}, {2, 497}, {4, 40, 1, false, false, 2}},
+                      "3 + 2 + 4 rows, the first and the last with a 2-bit copy");
+        rel_seqs_case(c, fp8, true, true, {{5, 33}, {1, 700, 0, true, false, 2}},
+                      "5 + 1 rows, the plain round with a 2-bit copy");
+        if (c.hd == 128)
+          rel_seqs_case(c, fp8, false, true, {{2, 250, 0, false, false, 3}, {6, 15, 0, false, false, 2}, {1, 90}},
+                        "2 + 6 + 1 rows, a 3-bit and a 2-bit copy");
+      }
     }
   {  // what a launch does not take: FP8 and binary16 caches together (false, nothing ran); a table whose entries are
      // not whole sequences' rows (an error)
