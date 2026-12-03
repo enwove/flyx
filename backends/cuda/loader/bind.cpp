@@ -3025,7 +3025,11 @@ uint64_t estimate_graph_room(const flyx_model_desc& desc, const BackendOptions& 
   const GraphPrices price = graph_prices(cc);
   const size_t base_spans = split_rounds ? (1 + split_spans) : 1;
   auto graph_bytes = [&](size_t kernels, size_t forks) -> uint64_t {
-    const uint64_t fork_b = forks ? kGraphForkBytes + (forks - 1) * kGraphForkMoreBytes : 0;
+    const size_t first_forks = std::min(base_spans, forks);
+    const uint64_t fork_b =
+        first_forks ? uint64_t(first_forks) * uint64_t(kGraphForkBytes) +
+                          uint64_t(forks - first_forks) * uint64_t(kGraphForkMoreBytes)
+                    : 0;
     return uint64_t(base_spans) * uint64_t(kGraphBytes) + uint64_t(kernels) * uint64_t(price.kernel) + fork_b;
   };
 

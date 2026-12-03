@@ -2410,7 +2410,8 @@ void graph_room_estimate_and_keep() {
       const uint64_t rel_tree = estimate_graph_room(df_tree_desc, bo, 120, false, false, -1, 0, true, 0, &rd_tree, 1);
       require(rel_tree == rel_no_tree, "H2: target with relative attention skips drafted tree graph room");
 
-      // (c) Split-round graphs: nonzero, scales with split_spans, omits batch & adaptive, returns 0 with DV.
+      // (c) Split-round graphs: nonzero, scales with split_spans (charging first-fork cost per fork-bearing span),
+      //     omits batch & adaptive, returns 0 with DV.
       const uint64_t sp0 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false, 0, nullptr, 0, -1, 0,
                                                FLYX_MAX_ROWS, true, 0);
       const uint64_t sp4 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false, 0, nullptr, 0, -1, 0,
@@ -2419,6 +2420,26 @@ void graph_room_estimate_and_keep() {
                                                        0, FLYX_MAX_ROWS, true, 4);
       require(sp0 > 0 && sp4 > sp0 && sp4 == sp4_noadapt,
               "H2: split-round graph room is nonzero, scales with split_spans, and omits batch/adaptive shares");
+      flyx_block fork_blks[12]{};
+      for (int l = 0; l < 6; ++l) {
+        fork_blks[2 * l].kind = FLYX_BLOCK_ATTN;
+        fork_blks[2 * l + 1].kind = FLYX_BLOCK_MLP;
+      }
+      flyx_state fork_kv{};
+      fork_kv.kind = FLYX_STATE_KV;
+      fork_kv.layers = 6;
+      flyx_model_desc fork_desc{};
+      fork_desc.blocks = fork_blks;
+      fork_desc.n_blocks = 12;
+      fork_desc.states = &fork_kv;
+      fork_desc.n_states = 1;
+      const uint64_t fk0 = estimate_graph_room(fork_desc, bo, 120, false, false, -1, -1, true, 0, nullptr, 0, -1, 0,
+                                               FLYX_MAX_ROWS, true, 0);
+      const uint64_t fk4 = estimate_graph_room(fork_desc, bo, 120, false, false, -1, -1, true, 0, nullptr, 0, -1, 0,
+                                               FLYX_MAX_ROWS, true, 4);
+      const uint64_t per_span_delta = uint64_t(kGraphBytes) + uint64_t(kGraphForkBytes - kGraphForkMoreBytes);
+      require(fk4 >= fk0 + 4 * per_span_delta,
+              "H1: each additional fork-bearing split span charges both header and first-fork graph cost");
       flyx_block dv_blks[3]{};
       dv_blks[0].kind = FLYX_BLOCK_ATTN;
       dv_blks[1].kind = FLYX_BLOCK_MLP;
@@ -3041,30 +3062,34 @@ void graph_room_live_plan_parity() {
     flyx_tensor_view t_g{"g", FLYX_DT_BF16, 2, {I, H}, gu_w.data(), size_t(I) * H * 2};
     flyx_tensor_view t_u{"u", FLYX_DT_BF16, 2, {I, H}, gu_w.data(), size_t(I) * H * 2};
     flyx_tensor_view t_d{"d", FLYX_DT_BF16, 2, {H, I}, dn_w.data(), dn_w.size() * 2};
-    flyx_weight w[9]{};
-    w[0].t = &t_emb;
-    w[1].t = &t_norm;
-    w[2].t = &t_q;
-    w[3].t = &t_k;
-    w[4].t = &t_v;
-    w[5].t = &t_o;
-    w[6].t = &t_g;
-    w[7].t = &t_u;
-    w[8].t = &t_d;
-    flyx_state st[2]{};
-    for (int l = 0; l < 2; ++l) {
-      st[l].kind = FLYX_STATE_KV;
-      st[l].layers = 1;
-      st[l].n_kv = nkv;
-      st[l].head_dim = hd;
+    constexpr int kSplitLayers = 6;
+    std::vector<flyx_weight> w;
+    w.reserve(2 + kSplitLayers * 7);
+    w.push_back(flyx_weight{&t_emb});
+    w.push_back(flyx_weight{&t_norm});
+    for (int l = 0; l < kSplitLayers; ++l) {
+      w.push_back(flyx_weight{&t_q});
+      w.push_back(flyx_weight{&t_k});
+      w.push_back(flyx_weight{&t_v});
+      w.push_back(flyx_weight{&t_o});
+      w.push_back(flyx_weight{&t_g});
+      w.push_back(flyx_weight{&t_u});
+      w.push_back(flyx_weight{&t_d});
     }
-    flyx_block blks[6]{};
+    std::vector<flyx_state> st(kSplitLayers);
+    for (int l = 0; l < kSplitLayers; ++l) {
+      st[size_t(l)].kind = FLYX_STATE_KV;
+      st[size_t(l)].layers = 1;
+      st[size_t(l)].n_kv = nkv;
+      st[size_t(l)].head_dim = hd;
+    }
+    std::vector<flyx_block> blks(size_t(2 + 2 * kSplitLayers));
     blks[0].kind = FLYX_BLOCK_EMBED;
     blks[0].embed.hidden = H;
     blks[0].embed.vocab = V;
     blks[0].embed.table = 0;
     blks[0].embed.norm = {-1, 0, 0.0, 1e-6};
-    auto fill_attn = [&](flyx_block& b, int layer) {
+    auto fill_attn = [&](flyx_block& b, int layer, int base_w) {
       b.kind = FLYX_BLOCK_ATTN;
       b.attn.hidden = H;
       b.attn.n_heads = nh;
@@ -3073,10 +3098,10 @@ void graph_room_live_plan_parity() {
       b.attn.rot_dim = hd;
       b.attn.theta = 10000.0;
       b.attn.norm = {1, 0, 0.0, 1e-5};
-      b.attn.q = 2;
-      b.attn.k = 3;
-      b.attn.v = 4;
-      b.attn.o = 5;
+      b.attn.q = base_w + 0;
+      b.attn.k = base_w + 1;
+      b.attn.v = base_w + 2;
+      b.attn.o = base_w + 3;
       b.attn.kv = layer;
       b.attn.q_norm = {-1, 0, 0.0, 1e-6};
       b.attn.k_norm = {-1, 0, 0.0, 1e-6};
@@ -3084,66 +3109,63 @@ void graph_room_live_plan_parity() {
       b.attn.index_q_norm = {-1, 0, 0.0, 1e-6};
       b.attn.index_k_norm = {-1, 0, 0.0, 1e-6};
     };
-    auto fill_mlp = [&](flyx_block& b) {
+    auto fill_mlp = [&](flyx_block& b, int base_w) {
       b.kind = FLYX_BLOCK_MLP;
       b.mlp.hidden = H;
       b.mlp.inter = I;
       b.mlp.norm = {1, 0, 0.0, 1e-5};
-      b.mlp.gate = 6;
-      b.mlp.up = 7;
-      b.mlp.down = 8;
+      b.mlp.gate = base_w + 4;
+      b.mlp.up = base_w + 5;
+      b.mlp.down = base_w + 6;
     };
-    fill_attn(blks[1], 0);
-    fill_mlp(blks[2]);
-    fill_attn(blks[3], 1);
-    fill_mlp(blks[4]);
-    blks[5].kind = FLYX_BLOCK_HEAD;
-    blks[5].head.hidden = H;
-    blks[5].head.vocab = V;
-    blks[5].head.norm = {1, 0, 0.0, 1e-5};
-    blks[5].head.w = 0;
+    for (int l = 0; l < kSplitLayers; ++l) {
+      const int base_w = 2 + l * 7;
+      fill_attn(blks[size_t(1 + 2 * l)], l, base_w);
+      fill_mlp(blks[size_t(2 + 2 * l)], base_w);
+    }
+    const int head_idx = 1 + 2 * kSplitLayers;
+    blks[size_t(head_idx)].kind = FLYX_BLOCK_HEAD;
+    blks[size_t(head_idx)].head.hidden = H;
+    blks[size_t(head_idx)].head.vocab = V;
+    blks[size_t(head_idx)].head.norm = {1, 0, 0.0, 1e-5};
+    blks[size_t(head_idx)].head.w = 0;
     flyx_model_desc sp_desc{};
     sp_desc.hidden = H;
     sp_desc.vocab = V;
-    sp_desc.weights = w;
-    sp_desc.n_weights = 9;
-    sp_desc.blocks = blks;
-    sp_desc.n_blocks = 6;
-    sp_desc.states = st;
-    sp_desc.n_states = 2;
+    sp_desc.weights = w.data();
+    sp_desc.n_weights = int32_t(w.size());
+    sp_desc.blocks = blks.data();
+    sp_desc.n_blocks = int32_t(blks.size());
+    sp_desc.states = st.data();
+    sp_desc.n_states = int32_t(st.size());
 
     auto run_split_case = [&](int32_t lk_narrow, uint8_t lk_wide, uint64_t* est_out, size_t* live_out) {
       flyx_open_options oo{};
       oo.max_ctx = 128;
       oo.options = "graphs=1,head_cert=0,wide=1";
-      oo.gpu_layers_plus_one = 2;  // 1 resident dense layer + 1 streamed dense layer -> split rounds
+      oo.gpu_layers_plus_one = 2;  // 1 resident dense layer + 5 streamed dense layers -> multi-span split rounds
       oo.lookup_plans = lk_narrow;
       oo.lookup_wide_plans = lk_wide;
       oo.round_fixed_width = 0;
       flyx_load_estimate est{};
       require(api->estimate_load(&sp_desc, &oo, 8ull << 30, 8ull << 30, &est) == 0,
-              "H2 live split: estimate_load");
+              "H1/H2 live split: estimate_load");
       *est_out = est.graph_room_bytes;
 
       flyx_bmodel* bm = nullptr;
-      require(api->open(&sp_desc, &oo, &bm) == 0 && bm != nullptr, "H2 live split: open");
-      require(!bm->allows_graphs() && bm->offload && bm->offload->split_spans() > 0,
-              "H2 live split: streamed dense layer disables monolithic graphs and records split_spans");
+      require(api->open(&sp_desc, &oo, &bm) == 0 && bm != nullptr, "H1/H2 live split: open");
+      require(!bm->allows_graphs() && bm->offload && bm->offload->split_spans() >= 5,
+              "H1/H2 live split: streamed dense layers disable monolithic graphs and record >=5 split_spans");
       std::vector<flyx_plan*> plans;
       auto lower_rd = [&](int width, bool given) {
         std::vector<flyx_node> nodes;
         if (given) nodes.push_back({FLYX_NODE_GIVEN, -1, width, 0});
-        nodes.push_back({FLYX_NODE_RUN, 0, 0, 0});
-        nodes.push_back({FLYX_NODE_RUN, 1, 0, 0});
-        nodes.push_back({FLYX_NODE_RUN, 2, 0, 0});
-        nodes.push_back({FLYX_NODE_RUN, 3, 0, 0});
-        nodes.push_back({FLYX_NODE_RUN, 4, 0, 0});
-        nodes.push_back({FLYX_NODE_RUN, 5, 0, 0});
+        for (int bi = 0; bi <= head_idx; ++bi) nodes.push_back({FLYX_NODE_RUN, bi, 0, 0});
         nodes.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
         nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
         const flyx_program prog{FLYX_PHASE_ROUND, width, width + 1, int32_t(nodes.size()), nodes.data(), 0, nullptr, 0};
         flyx_plan* p = nullptr;
-        require(api->lower(bm, &prog, &p) == 0 && p != nullptr, "H2 live split: lower");
+        require(api->lower(bm, &prog, &p) == 0 && p != nullptr, "H1/H2 live split: lower");
         plans.push_back(p);
       };
       lower_rd(0, false);
@@ -3156,7 +3178,7 @@ void graph_room_live_plan_parity() {
         for (int i = 0; i < std::min<int>(lk_wide, 3); ++i) lower_rd(ww[i], true);
       }
       flyx_seq* seq = nullptr;
-      require(api->seq_new(bm, 128, &seq) == 0 && seq != nullptr, "H2 live split: seq_new");
+      require(api->seq_new(bm, 128, &seq) == 0 && seq != nullptr, "H1/H2 live split: seq_new");
       *live_out = graph_room(*seq, true);
       api->seq_free(seq);
       for (auto* p : plans) api->plan_free(p);
@@ -3170,19 +3192,22 @@ void graph_room_live_plan_parity() {
     run_split_case(3, 3, &est_wide, &live_wide);
     require(est_plain > 0 && live_plain > 0 && est_narrow > est_plain && live_narrow > live_plain &&
                 est_wide > est_narrow && live_wide > live_narrow,
-            "H2 live split: pre-open and live split-round graph room are nonzero and grow with narrow+wide lookup plans");
-    // Pre-open estimate should track live split-round total closely (within 2x in either direction).
-    require(est_wide * 2 >= live_wide && live_wide * 2 >= est_wide,
-            "H2 live split: pre-open graph_room_bytes tracks live split-round graph_room within 2x");
-    // Tight optional-head room check: reserving split-round graph_room rejects an optional copy that fits with room=0.
+            "H1/H2 live split: pre-open and live split-round graph room are nonzero and grow with narrow+wide lookup");
+    // Pre-open estimate must cover the independently counted live split-round graph room (including per-span
+    // first-fork overhead) without wild inflation.
+    require(est_plain >= live_plain && est_narrow >= live_narrow && est_wide >= live_wide &&
+                est_wide <= live_wide * 2,
+            "H1/H2 live split: pre-open graph_room_bytes covers independently counted live split-round graph_room");
+    // Tight optional-head room check derived from independently counted live_wide (not est_wide):
+    // reserving est_wide must reject an optional copy that crowds live split-round graph room.
     flyx_open_options oo_tight{};
     oo_tight.device_reserve = 0;
     oo_tight.device_reserve_set = 1;
     const uint64_t copy_need = 32ull << 20;
-    const size_t tight_free = size_t(copy_need + est_wide / 2);
+    const size_t tight_free = size_t(copy_need + live_wide - 1);
     require(draft_copy_fits(tight_free, 16ull << 30, 0, &oo_tight, 0, 0, copy_need) &&
                 !draft_copy_fits(tight_free, 16ull << 30, 0, &oo_tight, 0, est_wide, copy_need),
-            "H2 live split: reserving split-round graph_room prevents optional head copy from crowding tight VRAM");
+            "H1/H2 live split: reserving split-round graph_room rejects optional head copy crowding live_wide");
   }
 }
 
