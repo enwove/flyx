@@ -2028,20 +2028,24 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
 
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
-  // Stage aligned 16-row prefill Strata writes in dead device memory (rv.b.act) and flush contiguously
-  // via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
-  const bool stage_strata =
-      !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 && R >= 16 && (R & 15) == 0 &&
-      (s->position & 15) == 0;
+  // A prompt pass's writes to a Strata copy in host memory: staged in dead device memory (rv.b.act) and flushed
+  // contiguously via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
+  // The copy keeps the words of 16 positions together, so the staging holds whole groups of 16 from the pass's first
+  // (stage_base); a pass that starts or ends inside a group first takes that group's words from the host, and what it
+  // flushes for the positions it does not write is what was there.
+  const bool stage_strata = !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0;
   const bool stage_grids = kb.copy_hosted;
-  const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
-  const size_t grid_cnt = size_t(R) * size_t(nkv);
+  const int stage_base = s->position & ~15, stage_lead = s->position & 15;
+  const int stage_groups = (stage_lead + R + 15) / 16;
+  const size_t group_words = size_t(16) * size_t(nkv) * size_t(kb.words);
+  const size_t q_words = size_t(stage_groups) * group_words;
+  const size_t grid_cnt = size_t(stage_lead + R) * size_t(nkv);
   const size_t need_bytes =
       2 * q_words * sizeof(uint32_t) + (stage_grids ? 2 * grid_cnt * sizeof(__half2) : 0);
   const bool use_stage = stage_strata && need_bytes <= size_t(R) * size_t(rv.ld_act) * sizeof(float);
   uint32_t *stg_kq = nullptr, *stg_vq = nullptr;
   __half2 *stg_kqs = nullptr, *stg_vqs = nullptr;
-  const size_t goff = size_t(s->position) * size_t(nkv);
+  const size_t goff = size_t(stage_base) * size_t(nkv);
   if (use_stage) {
     stg_kq = reinterpret_cast<uint32_t*>(rv.b.act);
     stg_vq = stg_kq + q_words;
@@ -2056,6 +2060,15 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       kv.kqs = kb.kqs + goff;
       kv.vqs = kb.vqs + goff;
     }
+    const size_t woff = strata_words_at(stage_base, 0, nkv, kb.words);
+    auto from_host = [&](int group) {
+      const size_t at = size_t(group) * group_words;
+      CK(cudaMemcpyAsync(stg_kq + at, kb.kq + woff + at, group_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+      CK(cudaMemcpyAsync(stg_vq + at, kb.vq + woff + at, group_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+    };
+    const bool ends_inside = ((stage_lead + R) & 15) != 0;
+    if (stage_lead) from_host(0);
+    if (ends_inside && (stage_groups > 1 || !stage_lead)) from_host(stage_groups - 1);
   }
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
@@ -2098,15 +2111,16 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
                   rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
                   a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
-                  rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr,
+                  rv.b.rel_q, kv, st, 0, use_stage ? stage_base : 0, fuse_kv_sc ? &kv_sc : nullptr,
                   ko.attn_prep_warp && !ps.round);
     if (use_stage) {
-      const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
+      const size_t woff = strata_words_at(stage_base, 0, nkv, kb.words);
       CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
       CK(cudaMemcpyAsync(kb.vq + woff, stg_vq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
-      if (stage_grids) {
-        CK(cudaMemcpyAsync(kb.kqs + goff, stg_kqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
-        CK(cudaMemcpyAsync(kb.vqs + goff, stg_vqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
+      if (stage_grids) {  // a position's own grid: the pass's positions alone
+        const size_t lead = size_t(stage_lead) * size_t(nkv), cnt = size_t(R) * size_t(nkv);
+        CK(cudaMemcpyAsync(kb.kqs + goff + lead, stg_kqs + lead, cnt * sizeof(__half2), cudaMemcpyDefault, st));
+        CK(cudaMemcpyAsync(kb.vqs + goff + lead, stg_vqs + lead, cnt * sizeof(__half2), cudaMemcpyDefault, st));
       }
     }
 
