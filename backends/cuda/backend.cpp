@@ -66,6 +66,7 @@ cudaError_t test_cuda_host_device_pointer(void** out, void* p);
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
 cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
 bool test_gpu_memory(size_t* free, size_t* total);
+cudaError_t test_round_launch_error();
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -140,6 +141,14 @@ cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
   return test_round_graph_launch(exec, st);
 #else
   return cudaGraphLaunch(exec, st);
+#endif
+}
+
+cudaError_t round_launch_error() {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_round_launch_error();
+#else
+  return cudaGetLastError();
 #endif
 }
 

@@ -88,6 +88,11 @@ cudaError_t registered_at_host_address(int* yes);
 // queued, so the round did not go out.  cudaGraphLaunch in production, the loader test's (which may refuse a launch,
 // launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
 cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+// The error a round's launches left (cudaGetLastError), asked once its work is queued (submit_round, launch_batch's
+// batched path): an error there fails the round after it went out (in a batch past launch_batch's checks, its
+// sequence's failure, or every member's).  The CUDA runtime's in production, the loader test's injected one when
+// compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t round_launch_error();
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);

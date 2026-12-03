@@ -2352,7 +2352,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     if (s->bus_bill) s->bus_bill->submitted(ps);
     if (p->resident_routes) s->m->offload->count_fully_resident(p->resident_routes * ps.rows);
     s->update_write_hi();
-    CK(cudaGetLastError());
+    CK(round_launch_error());
     return 0;
   });
 }
@@ -2630,7 +2630,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         s->update_write_hi();
         CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
       }
-      CK(cudaGetLastError());
+      CK(round_launch_error());
     } catch (const std::exception& e) {
       if (!queued) throw;
       fail_exception(e);  // its message (and a failed context's latch)

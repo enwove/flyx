@@ -83,6 +83,10 @@ constexpr cudaError_t kRoundGraphError = cudaErrorMemoryAllocation;  // as a gra
 int memory_calls = 0;        // the device's free memory asked (device_free_memory)
 int memory_fail_at = 0;      // 1-indexed ask to fail (0 = none)
 uint64_t memory_figure = 0;  // the free memory the device tells (0: its own)
+int launch_error_calls = 0;  // round_launch_error's asks: a round's work queued (submit_round, launch_batch)
+int launch_error_at = 0;     // 1-indexed ask that answers kLaunchError (0 = none)
+// A launch error the context does not keep (fail_exception tells no failed context): round_launch_error's injected one.
+constexpr cudaError_t kLaunchError = cudaErrorLaunchOutOfResources;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -1786,6 +1790,20 @@ void refused_page_moves() {
   require(calls >= 8, "first two page-move calls refused and a later request boundary exchanged pages");
 }
 
+// n bf16 values in [-0.25, 0.25) from a seeded generator.
+std::vector<uint16_t> random_bf16(size_t n, uint32_t seed) {
+  std::vector<uint16_t> v(n);
+  uint32_t s = seed;
+  for (size_t i = 0; i < n; ++i) {
+    s = s * 1664525u + 1013904223u;
+    const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, sizeof(bits));
+    v[i] = uint16_t(bits >> 16);
+  }
+  return v;
+}
+
 // A model of one MoE layer of 32 experts between an embedding and a head, its prefill and round programs, and two
 // prompts of 16 tokens.  Its gate|up in IQ2_XXS, the CPU's type (66 bytes a block of 256: the scale 2^-9 in binary16,
 // then random grid indices, signs and block scales): 2,162,688 bytes, more than a VMM granule.
@@ -1806,27 +1824,15 @@ struct TinyMoe {
   std::vector<int32_t> prompts[2] = {std::vector<int32_t>(16), std::vector<int32_t>(16)};
 
   TinyMoe() {
-    auto make_bf16 = [](size_t n, uint32_t seed) {
-      std::vector<uint16_t> v(n);
-      uint32_t s = seed;
-      for (size_t i = 0; i < n; ++i) {
-        s = s * 1664525u + 1013904223u;
-        const float x = (float(int32_t(s >> 8) & 0xFFFF) / 32768.f - 1.f) * 0.25f;
-        uint32_t bits = 0;
-        std::memcpy(&bits, &x, sizeof(bits));
-        v[i] = uint16_t(bits >> 16);
-      }
-      return v;
-    };
     uint32_t seed = 606u;
     for (size_t b = 0; b < gu_bytes.size(); b += 66) {
       gu_bytes[b] = 0x00, gu_bytes[b + 1] = 0x18;
       for (size_t k = 2; k < 66; ++k) gu_bytes[b + k] = uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
     }
-    embed_w = make_bf16(size_t(V) * H, 101u);
-    router_w = make_bf16(size_t(E) * H, 202u);
-    down_w = make_bf16(size_t(E) * H * I, 404u);
-    head_w = make_bf16(size_t(V) * H, 505u);
+    embed_w = random_bf16(size_t(V) * H, 101u);
+    router_w = random_bf16(size_t(E) * H, 202u);
+    down_w = random_bf16(size_t(E) * H * I, 404u);
+    head_w = random_bf16(size_t(V) * H, 505u);
     // Weights 0..5: the embedding, the MoE block's norm, router, gate|up and down, the head.
     auto view = [&](const char* name, int dtype, std::vector<int64_t> shape, const void* data, size_t bytes) {
       flyx_tensor_view v{};
@@ -2180,6 +2186,240 @@ void serial_batch_failure() {
     cleanup();
     throw;
   }
+}
+
+// A model of an attention layer (K/V state 0) and an MLP layer between an embedding and a head, bf16 weights of seeded
+// values and float32 norms of ones, and its prefill and round programs: no block of it serial_batch_model names, so
+// its rounds of several sessions run together (BatchRounds).
+struct TinyDense {
+  static constexpr int H = 128, I = 256, V = 256, kHeads = 2, kKv = 1, kHd = 64;
+  std::vector<uint16_t> embed_w, q_w, k_w, v_w, o_w, gate_w, up_w, down_w, head_w;
+  std::vector<float> ones = std::vector<float>(H, 1.f);
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state state{};
+  flyx_block blocks[4]{};
+  flyx_model_desc d{};
+  const flyx_node pf_nodes[4] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 4, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[6] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 6, rd_nodes, 0, nullptr, 0};
+
+  TinyDense() {
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int32_t(views.size() - 1);
+    };
+    auto matrix = [&](std::vector<uint16_t>* w, int64_t rows, int64_t cols, uint32_t seed) {
+      *w = random_bf16(size_t(rows * cols), seed);
+      return view(FLYX_DT_BF16, rows, cols, w->data(), w->size() * 2);
+    };
+    const int32_t norm = view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4);
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, matrix(&embed_w, V, H, 111u), 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blocks[1].attn;
+    a.hidden = H;
+    a.n_heads = kHeads;
+    a.n_kv = kKv;
+    a.head_dim = a.rot_dim = kHd;
+    a.theta = 10000.0;
+    a.norm = {norm, 0, 0.0, 1e-6};
+    a.q_norm.w = a.k_norm.w = -1;
+    a.q = matrix(&q_w, kHeads * kHd, H, 222u);
+    a.k = matrix(&k_w, kKv * kHd, H, 333u);
+    a.v = matrix(&v_w, kKv * kHd, H, 444u);
+    a.o = matrix(&o_w, H, kHeads * kHd, 555u);
+    a.kv = 0;
+    for (flyx_lora& l : a.lora) l = {-1, -1, 0, 0.f};
+    blocks[2].kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = blocks[2].mlp;
+    f.hidden = H;
+    f.inter = I;
+    f.norm = {norm, 0, 0.0, 1e-6};
+    f.gate = matrix(&gate_w, I, H, 666u);
+    f.up = matrix(&up_w, I, H, 777u);
+    f.down = matrix(&down_w, H, I, 888u);
+    for (flyx_lora& l : f.lora) l = {-1, -1, 0, 0.f};
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(&head_w, V, H, 999u), V, 0.f, 0};
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+    state.kind = FLYX_STATE_KV;
+    state.layers = 1;
+    state.n_kv = kKv;
+    state.head_dim = kHd;
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = &state;
+    d.n_states = 1;
+    d.blocks = blocks;
+    d.n_blocks = 4;
+  }
+  TinyDense(const TinyDense&) = delete;
+  TinyDense& operator=(const TinyDense&) = delete;
+};
+
+// A round that fails once its batch has passed launch_batch's checks: the error its launches left, asked once its work
+// is queued (round_launch_error, here kLaunchError injected).  On the serial path (launch_serial_batch: a model with
+// routed experts runs a batch's rounds one after the other) the submission of the second of three sequences fails, and
+// the failure is that sequence's; on the batched path (BatchRounds: a dense model) it is every member's, at an eager
+// batch and at one its graph runs.  The batch went out: launch_batch returns 0, so none of its rounds goes out again
+// (the scheduler launches the rounds of a batch refused one at a time: Scheduler::launch_rounds).  A failed sequence's
+// next ready(), read() and launch() report the failure until a rewind recovers it, and a batch with it is refused and
+// runs nothing; the others' rounds are read, once, and every later pass of theirs is the one each gets alone, as is
+// every pass of a failed sequence after its rewind.  Each check of that contract is made, every one that fails named,
+// before the test fails.
+void failure_past_checks(const char* path, const flyx_model_desc& d, const flyx_program& pf_prog,
+                         const flyx_program& rd_prog, const char* options, bool serial) {
+  constexpr int kSeqs = 3, kRounds = 12;
+  // The batches whose launch fails: on the serial path the second sequence's submission (round_launch_error's second
+  // ask of the batch's three), on the batched path the batch's one ask, at an eager batch and at one from its graph
+  // (the eighth batch of a key onto an idle stream is captured: BatchRounds::kGraphWarmHits).
+  const std::vector<int> failing = serial ? std::vector<int>{2} : std::vector<int>{1, 10};
+  const int ask = serial ? 2 : 1;
+  const std::vector<int> lost = serial ? std::vector<int>{1} : std::vector<int>{0, 1, 2};  // the failed sequences
+  const std::vector<int> kept = serial ? std::vector<int>{0, 2} : std::vector<int>{};      // the others
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const std::string why = cudaGetErrorString(kLaunchError);
+  std::string failed;  // the contract's checks that do not hold
+  auto check = [&](bool ok, const std::string& what) {
+    if (ok) return;
+    std::printf("  FAIL %s path, %s\n", path, what.c_str());
+    failed += "\n  " + what;
+  };
+  flyx_open_options opts{};
+  opts.options = options;
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, (std::string("open the ") + path + " path's model").c_str());
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[kSeqs] = {};
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(serial == (!m->batch || serial_batch_model(m)), "the model's batches take the path of the test");
+    require(api->lower(m, &pf_prog, &pf) == 0 && api->lower(m, &rd_prog, &rd) == 0, "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, 64, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 64;
+    flyx_plan* const plans[kSeqs] = {rd, rd, rd};
+    const flyx_gen_params* const gens[kSeqs] = {&gen, &gen, &gen};
+    flyx_round_result r{};
+    using Emitted = std::pair<int32_t, int32_t>;  // a pass's token and the position after it
+    auto read_pass = [&](int k, std::vector<Emitted>* got, const char* what) {
+      require(api->read(seqs[k], &r) == 0 && r.n_tokens == 1, what);
+      got->push_back({r.tokens[0], r.position});
+    };
+    auto start = [&](int k, std::vector<Emitted>* got) {
+      std::vector<int32_t> prompt(16);
+      for (int i = 0; i < 16; ++i) prompt[size_t(i)] = (i * (5 + 6 * k) + 3 + 4 * k) % d.vocab;
+      require(api->prefill(pf, seqs[k], prompt.data(), int32_t(prompt.size()), &gen) == 0, "prefill");
+      read_pass(k, got, "read the prefill's token");
+    };
+    auto alone = [&](int k, std::vector<Emitted>* got) {
+      require(api->launch(rd, seqs[k], &gen) == 0, "launch a round");
+      read_pass(k, got, "read a round's token");
+    };
+    auto reports = [&](int rc) { return rc < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr; };
+    // The rounds a sequence has in flight, read until a read fails (none, where the contract holds).
+    auto in_flight = [&](int k) {
+      int n = 0;
+      while (n < 16 && api->read(seqs[k], &r) == 0) ++n;
+      return n;
+    };
+    std::vector<Emitted> want[kSeqs], got[kSeqs];
+    for (int k = 0; k < kSeqs; ++k) {
+      start(k, &want[k]);
+      for (int round = 0; round < kRounds; ++round) alone(k, &want[k]);
+      require(api->rewind(seqs[k], 0, 0) == 1, "rewind to the start");
+    }
+    for (int k = 0; k < kSeqs; ++k) start(k, &got[k]);
+    for (int round = 0; round < kRounds; ++round) {
+      const bool fails = std::find(failing.begin(), failing.end(), round) != failing.end();
+      const uint64_t from_graph = seqs[0]->graph_stats.from_graph;
+      launch_error_at = fails ? launch_error_calls + ask : 0;
+      const int rc = api->launch_batch(plans, seqs, gens, kSeqs);
+      launch_error_at = 0;
+      if (!fails) {
+        require(rc == 0, "launch a batch of three rounds");
+        for (int k = 0; k < kSeqs; ++k) read_pass(k, &got[k], "read a batch's round");
+        continue;
+      }
+      const std::string at = "batch " + std::to_string(round) + ": ";
+      require(serial || (seqs[0]->graph_stats.from_graph > from_graph) == (round == failing.back()),
+              "the batched path's first failing batch eager, its last one from its graph");
+      if (rc != 0)  // refused: each round alone, as the scheduler launches them
+        for (int k = 0; k < kSeqs; ++k) api->launch(rd, seqs[k], &gen);
+      check(rc == 0, at + "a launch error past its checks, the batch went out: launch_batch returns 0");
+      bool once = true;
+      for (int k : kept) {
+        read_pass(k, &got[k], "read another sequence's round");
+        once = in_flight(k) == 0 && once;
+      }
+      if (!kept.empty()) check(once, at + "the others' rounds went out once, each read");
+      // A failed sequence's next calls report the failure: on the batched path the first one a read(), a ready() or
+      // a launch(), one sequence each; on the serial path ready() first.
+      for (size_t j = 0; j < lost.size(); ++j) {
+        const int k = lost[j], first = serial ? 1 : int(j);  // 0: read() first, 1: ready(), 2: launch()
+        const std::string of = at + "sequence " + std::to_string(k) + "'s ";
+        if (first == 1) {
+          CK(cudaStreamSynchronize(seqs[k]->st));  // its round's work done: ready() answers
+          check(reports(api->ready(seqs[k])), of + "ready() reports the failure");
+        }
+        if (first == 2) check(reports(api->launch(rd, seqs[k], &gen)), of + "launch() is refused, naming the failure");
+        check(reports(api->read(seqs[k], &r)), of + "read() reports the failure");
+        if (first != 2) check(reports(api->launch(rd, seqs[k], &gen)), of + "launch() is refused, naming the failure");
+      }
+      const bool refused = reports(api->launch_batch(plans, seqs, gens, kSeqs));
+      bool ran = false;
+      for (int k : kept) ran = in_flight(k) > 0 || ran;
+      check(refused && !ran, at + "a batch with a failed sequence is refused, naming the failure" +
+                                 (kept.empty() ? "" : ", and runs nothing"));
+      for (int k : lost) {
+        require(api->rewind(seqs[k], 0, 0) == 1, "a rewind to the start recovers a failed sequence");
+        got[k].clear();  // its passes from the prompt on, as want[k]
+        start(k, &got[k]);
+        for (int j = 0; j <= round; ++j) alone(k, &got[k]);  // the rounds the others have read
+      }
+    }
+    bool same = true;
+    for (int k : kept) same = got[k] == want[k] && same;
+    if (!kept.empty()) check(same, "every pass of the others the one each gets alone");
+    require(failed.empty(), (std::string(path) + " path: the contract's checks that fail:" + failed).c_str());
+    for (int k : lost)
+      require(got[k] == want[k], "every pass of a failed sequence after its rewind the one it gets alone");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
+// failure_past_checks on both of launch_batch's paths: the tiny MoE model's experts on the device, rounds one after
+// the other; the tiny dense model's, together.
+void batch_failure_past_checks() {
+  const TinyMoe moe;
+  failure_past_checks("serial", moe.d, moe.pf_prog, moe.rd_prog, "head_cert=0,blocks=packed,expert_profile=0", true);
+  const TinyDense dense;
+  failure_past_checks("batched", dense.d, dense.pf_prog, dense.rd_prog, "head_cert=0", false);
 }
 
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
@@ -8237,6 +8477,12 @@ bool test_gpu_memory(size_t* free, size_t* total) {
   if (memory_figure) *free = size_t(memory_figure);
   return true;
 }
+
+cudaError_t test_round_launch_error() {
+  ++launch_error_calls;
+  if (launch_error_at > 0 && launch_error_calls == launch_error_at) return kLaunchError;
+  return cudaGetLastError();
+}
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
@@ -8350,6 +8596,7 @@ int main(int argc, char** argv) {
     serial_batch_wakes();
     serial_batch_failure();
     serial_submit_order();
+    batch_failure_past_checks();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
