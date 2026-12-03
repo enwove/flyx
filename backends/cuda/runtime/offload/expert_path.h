@@ -184,6 +184,8 @@ void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx = nu
 bool is_cuda_context_fatal_code(int cuda_error);
 // Test hook: inject a CUDA runtime error code into expert_path_rates' link probe (0 = none).
 void expert_path_probe_cuda_error_for_test(int cuda_error);
+// Test hook: inject a CUDA runtime error code into expert_path_rates' capability query (0 = none).
+void expert_path_probe_cap_error_for_test(int cuda_error);
 // Test helper: v4 rates cache key for the given options (0 if device properties cannot be queried).
 uint64_t expert_path_rates_key_for_test(const BackendOptions& o);
 

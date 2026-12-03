@@ -5338,6 +5338,86 @@ void ticket_handoff_probe_eligibility() {
           "R2-M3: resolve_expert_path must not write ticketed cache file when round_rows*top_k > 128");
   std::filesystem::remove_all(dir, ec);
 }
+
+// R2-M4: transient capability-query failures must not be persisted or cached in-memory, and syntactically valid
+// checksummed disk records missing expected endpoints must be rejected, remeasured, and overwritten.
+void probe_capability_failure_and_incomplete_disk_record() {
+  const auto dir = std::filesystem::temp_directory_path() / "flyx_r2_m4_rates_cache";
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  std::filesystem::create_directories(dir, ec);
+  struct Cleanup {
+    std::filesystem::path d;
+    ~Cleanup() {
+      expert_path_probe_cap_error_for_test(0);
+      std::error_code e;
+      std::filesystem::remove_all(d, e);
+    }
+  } cleanup{dir};
+
+  // (1) Capability-query failure returns usable rates for the current decision, persists nothing, and retries cleanly.
+  BackendOptions o_cap{};
+  o_cap.expert_path_cache = dir.string();
+  o_cap.cpu_brand = "r2_m4_cap_fail_unique";
+  const uint64_t k_cap = expert_path_rates_key_for_test(o_cap);
+  require(k_cap != 0, "R2-M4: rates key available");
+  const auto file_cap = expert_path_file(dir, k_cap);
+
+  expert_path_probe_cap_error_for_test(int(cudaErrorMemoryAllocation));
+  const char* src1 = "";
+  const PathRates r1 = expert_path_rates(o_cap, &src1);
+  expert_path_probe_cap_error_for_test(0);
+  require(std::string(src1) == "measured" && r1.link > 0 && r1.cpu_ggml > 0,
+          "R2-M4: transient capability error still returns measured partial rates for the current decision");
+  require(!std::filesystem::exists(file_cap),
+          "R2-M4: transient capability error must not persist rates to disk");
+
+  const char* src2 = "";
+  const PathRates r2 = expert_path_rates(o_cap, &src2);
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.cpu_gpu_r1 > 0 && std::filesystem::exists(file_cap),
+          "R2-M4: retry after capability error remeasures (not kept) and persists complete record");
+  const char* src3 = "";
+  (void)expert_path_rates(o_cap, &src3);
+  require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
+
+  // (2) Syntactically valid checksummed v4 disk record with zero required endpoints must be rejected and overwritten.
+  BackendOptions o_inc{};
+  o_inc.expert_path_cache = dir.string();
+  o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
+  const uint64_t k_inc = expert_path_rates_key_for_test(o_inc);
+  require(k_inc != 0, "R2-M4: incomplete-record rates key available");
+  const auto file_inc = expert_path_file(dir, k_inc);
+
+  PathRates partial{};
+  partial.link = 35.0;
+  partial.cpu_ggml = 22.0;
+  partial.cpu_gpu = 20.0;
+  partial.exact_vec = 12.0;
+  partial.exact_q8 = 12.0;
+  partial.cpu_ggml_r1 = 15.0;
+  partial.cpu_ggml_r4 = 18.0;
+  partial.cpu_gpu_r1 = 0.0;   // missing required visit endpoint
+  partial.cpu_gpu_r4 = 0.0;   // missing required visit endpoint
+  partial.link_mapped = 0.0;  // missing mapped endpoint
+  const std::string encoded = encode_path_rates(k_inc, partial);
+  PathRates check_dec{};
+  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.cpu_gpu_r1 == 0.0,
+          "R2-M4: fixture writes a syntactically valid checksummed incomplete v4 record");
+  {
+    std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
+    out.write(encoded.data(), std::streamsize(encoded.size()));
+    require(out.good(), "R2-M4: write incomplete disk record");
+  }
+  const char* src_inc = "";
+  const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
+  require(std::string(src_inc) == "measured" && r_inc.cpu_gpu_r1 > 0 && r_inc.cpu_gpu_r4 > 0,
+          "R2-M4: incomplete disk record is rejected and remeasured");
+  const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
+  PathRates after{};
+  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.cpu_gpu_r1 > 0 &&
+              after.cpu_gpu_r4 > 0,
+          "R2-M4: remeasured complete record overwrites the incomplete disk file");
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -5431,6 +5511,7 @@ int main(int argc, char** argv) {
     host_commit_guard_all_formats_and_profiled_auto();
     estimate_cold_path_and_fallback_routes();
     ticket_handoff_probe_eligibility();
+    probe_capability_failure_and_incomplete_disk_record();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

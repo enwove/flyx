@@ -149,6 +149,7 @@ void invoke_probe_worker_hook(int stage, int worker) {
 }
 
 std::atomic<int> g_probe_cuda_error{0};
+std::atomic<int> g_probe_cap_error{0};
 
 // The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
 double measure_link() {
@@ -828,30 +829,47 @@ std::string path_rates_machine(const BackendOptions& o) {
   return s + part;
 }
 
-PathRates measure_rates(const BackendOptions& o, bool* complete) {
+std::optional<bool> query_can_map_host_memory() {
+  const int injected = g_probe_cap_error.load(std::memory_order_acquire);
+  if (injected != 0) {
+    throw_if_cuda_fatal(cudaError_t(injected), "expert path probe");
+    return std::nullopt;
+  }
+  int device = 0;
+  cudaDeviceProp prop{};
+  const cudaError_t dev_err = cudaGetDevice(&device);
+  if (dev_err != cudaSuccess) {
+    throw_if_cuda_fatal(dev_err, "expert path probe");
+    cudaGetLastError();
+    return std::nullopt;
+  }
+  const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
+  if (prop_err != cudaSuccess) {
+    throw_if_cuda_fatal(prop_err, "expert path probe");
+    cudaGetLastError();
+    return std::nullopt;
+  }
+  return prop.canMapHostMemory != 0;
+}
+
+bool rates_complete_for(const PathRates& r, std::optional<bool> can_map, bool use_ticket_handoff) {
+  if (!can_map.has_value()) return false;
+  const bool visit_expected = !use_ticket_handoff || *can_map;
+  const bool hybrid_expected = *can_map;
+  return r.link > 0 && r.cpu_ggml > 0 && r.cpu_gpu > 0 && r.exact_vec > 0 && r.exact_q8 > 0 &&
+         (!visit_expected ||
+          (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0 && r.cpu_gpu_r1 > 0 && r.cpu_gpu_r4 > 0)) &&
+         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
+                               r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
+}
+
+PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<bool> known_can_map = std::nullopt) {
   if (complete) *complete = false;
   PathRates r;
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
   r.hybrid_threads = hybrid_threads(o);
-  bool can_map = false;
-  {
-    int device = 0;
-    cudaDeviceProp prop{};
-    const cudaError_t dev_err = cudaGetDevice(&device);
-    if (dev_err != cudaSuccess) {
-      throw_if_cuda_fatal(dev_err, "expert path probe");
-      cudaGetLastError();
-    } else {
-      const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
-      if (prop_err != cudaSuccess) {
-        throw_if_cuda_fatal(prop_err, "expert path probe");
-        cudaGetLastError();
-      } else {
-        can_map = prop.canMapHostMemory != 0;
-      }
-    }
-  }
+  const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
   const bool use_planes = effective_cpu_planes(o);
   const bool use_ticket_handoff = effective_ticket_handoff(o);
   std::vector<uint8_t> plane;
@@ -926,15 +944,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete) {
     measure_hybrid_concurrent(plane.data(), r.hybrid_threads, hybrid_isa(o), &r.link_mapped, &r.hybrid_link_vec,
                               &r.hybrid_exact_vec, &r.hybrid_link_q8, &r.hybrid_exact_q8);
   });
-  const bool visit_expected = !use_ticket_handoff || can_map;
-  const bool hybrid_expected = can_map;
-  if (complete) {
-    *complete = r.link > 0 && r.cpu_ggml > 0 && r.cpu_gpu > 0 && r.exact_vec > 0 && r.exact_q8 > 0 &&
-                (!visit_expected ||
-                 (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0 && r.cpu_gpu_r1 > 0 && r.cpu_gpu_r4 > 0)) &&
-                (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
-                                      r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
-  }
+  if (complete) *complete = rates_complete_for(r, can_map, use_ticket_handoff);
   select_active_rates(o, &r);
   return r;
 }
@@ -960,6 +970,10 @@ bool is_cuda_context_fatal_code(int cuda_error) { return is_cuda_context_fatal(c
 
 void expert_path_probe_cuda_error_for_test(int cuda_error) {
   g_probe_cuda_error.store(cuda_error, std::memory_order_release);
+}
+
+void expert_path_probe_cap_error_for_test(int cuda_error) {
+  g_probe_cap_error.store(cuda_error, std::memory_order_release);
 }
 
 uint64_t expert_path_rates_key_for_test(const BackendOptions& o) {
@@ -1071,16 +1085,18 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
       return out;
     }
   PathRates r;
+  const std::optional<bool> can_map = query_can_map_host_memory();
+  const bool use_ticket_handoff = effective_ticket_handoff(o);
   const auto folder = expert_path_folder(o.expert_path_cache);
   const auto file = folder.empty() ? folder : expert_path_file(folder, key);
   bool cached = false;
   if (!file.empty()) {
     if (const auto text = interfaces::read_small_file(file, 64u << 10))
-      cached = decode_path_rates(*text, key, &r);
+      cached = decode_path_rates(*text, key, &r) && rates_complete_for(r, can_map, use_ticket_handoff);
   }
   bool complete = cached;
   if (!cached) {
-    r = measure_rates(o, &complete);
+    r = measure_rates(o, &complete, can_map);
     if (!file.empty() && complete) {
       const std::string encoded = encode_path_rates(key, r);
       if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
