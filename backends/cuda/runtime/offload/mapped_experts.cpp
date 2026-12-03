@@ -1265,7 +1265,6 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   struct SyntheticBank {
     const ResidentBank* rb = nullptr;
     bool has_prior = false;
-    bool has_nonuniform_prior = false;
   };
   std::vector<SyntheticBank> synthetic_banks;
   bool has_other_profile = false;
@@ -1276,15 +1275,12 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       SyntheticBank sb;
       sb.rb = &rb;
       if (profiles_enabled_ && rb.prior.size() == rb.experts) {
-        const uint16_t first = rb.prior[0];
-        bool any_nonzero = false;
-        bool nonuniform = false;
         for (uint16_t v : rb.prior) {
-          if (v != 0) any_nonzero = true;
-          if (v != first) nonuniform = true;
+          if (v != 0) {
+            sb.has_prior = true;
+            break;
+          }
         }
-        sb.has_prior = any_nonzero;
-        sb.has_nonuniform_prior = any_nonzero && nonuniform;
       }
       synthetic_banks.push_back(sb);
     }
@@ -1674,13 +1670,12 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       // has a nonzero prior. Report unavailable (0) whenever exact fresh-open placement cannot be guaranteed:
       //  - an attached cold target bank changes prior-admission state (has_prior_ != plain_has_prior, e.g. newly cold
       //    bank lacks a prior while an attached target bank had one admitted on the drafted open);
-      //  - plain_has_prior with 2+ cold target banks (rank_experts() redistributes device pages globally across banks);
-      //  - plain_has_prior with a nonuniform newly cold prior (ExpertOrder::update + thresholded promote(Load) depends
-      //    on logical ID layout and page-gain thresholds rather than sorted slot order).
+      //  - plain_has_prior is true: load_profile() runs promote(Placement::Load), which even for a single bank with a
+      //    flat positive prior can swap a full host page with a partly filled device page of another projection, and
+      //    for 2+ banks redistributes device pages globally across banks via rank_experts().
       size_t cold_attached_target_banks = 0;
       size_t cold_target_banks = 0;
       bool all_cold_have_prior = profiles_enabled_;
-      bool any_cold_synthetic_nonuniform_prior = false;
       for (const auto& [pair, h] : histograms_) {
         if (h.target_top_ks.empty()) continue;
         const auto git = split.find(pair.first);
@@ -1695,12 +1690,11 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
         if (git != split.end() && git->second.first < git->second.second) {
           ++cold_target_banks;
           if (!sb.has_prior) all_cold_have_prior = false;
-          if (sb.has_nonuniform_prior) any_cold_synthetic_nonuniform_prior = true;
         }
       }
       const bool plain_has_prior = profiles_enabled_ && cold_target_banks > 0 && all_cold_have_prior;
       if (cold_attached_target_banks > 0 && has_prior_ != plain_has_prior) return 0;
-      if (plain_has_prior && (cold_target_banks > 1 || any_cold_synthetic_nonuniform_prior)) return 0;
+      if (plain_has_prior) return 0;
       for (const auto& sb : synthetic_banks) {
         const ResidentBank& rb = *sb.rb;
         const auto git = split.find(rb.gate);

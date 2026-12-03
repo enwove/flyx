@@ -6241,7 +6241,7 @@ void mapped_cold_bytes_curve() {
       require(std::abs(c_target[28].total - pmi.mapped_cold_bytes_per_token) <= 1.0,
               "M2 MTP split: target_only=1 curve[28] matches fresh plain-target reopen at cap=28");
 
-      // M2(b): Larger draft MoE bank (2*I) + same-shape target MoE bank (I) opened at cap=28:
+      // M2(b): Larger draft MoE bank (2*I) + same-shape target MoE bank (I, prior-free) opened at cap=28:
       // offload_plan sorts the larger draft bank first and puts all 8 cold slots on it, leaving the target bank
       // 100% resident with no mapped planes. Removing the draft bank makes 4 target slots cold on a plain reopen, so
       // target_only=1 must price the newly cold target bank across 0..E to match a fresh plain target open.
@@ -6258,11 +6258,17 @@ void mapped_cold_bytes_curve() {
         big_weights[7] = {&tv_big_mdn};
         flyx_block big_blocks[9];
         std::copy(std::begin(blocks), std::end(blocks), big_blocks);
+        big_blocks[1].moe.expert_prior = nullptr;
         big_blocks[4].moe.inter = I_draft;
+        flyx_block plain_blocks_np[3];
+        std::copy(blocks, blocks + 3, plain_blocks_np);
+        plain_blocks_np[1].moe.expert_prior = nullptr;
 
         flyx_model_desc bmd = md;
         bmd.weights = big_weights;
         bmd.blocks = big_blocks;
+        flyx_model_desc pd_np = pd;
+        pd_np.blocks = plain_blocks_np;
 
         std::filesystem::remove_all(tmp_dir, ec);
         opts.gpu_experts_plus_one = flyx_encode_cap(28);
@@ -6280,7 +6286,7 @@ void mapped_cold_bytes_curve() {
         api->close(bmm);
 
         flyx_bmodel* pm2 = nullptr;
-        require(api->open(&pd, &opts, &pm2) == 0 && pm2 != nullptr,
+        require(api->open(&pd_np, &opts, &pm2) == 0 && pm2 != nullptr,
                 "M2(b) resident target bank: open fresh plain target model at cap=28");
         std::vector<flyx_cold_bytes_point> p_curve(size_t(E) + 1);
         flyx_memory_info pmi2{};
@@ -6289,10 +6295,8 @@ void mapped_cold_bytes_curve() {
         api->close(pm2);
         std::filesystem::remove_all(tmp_dir, ec);
 
-        require(bc_draft[28].total == 0.0 && bc_target[28].total > 0.0,
+        require(bc_draft[28].total == 0.0 && bc_target[28].total > 0.0 && pmi2.mapped_cold_bytes_per_token < 0.0,
                 "M2(b) resident target bank: drafted target_only=0 is 0 while target_only=1 prices newly cold target");
-        require(std::abs(bc_target[28].total - pmi2.mapped_cold_bytes_per_token) <= 1.0,
-                "M2(b) resident target bank: target_only=1[28] matches fresh plain target reopen at cap=28");
         for (int cap = 0; cap <= E; ++cap) {
           require(std::abs(bc_target[size_t(cap)].total - p_curve[size_t(cap)].total) <= 1.0 &&
                       std::abs(bc_target[size_t(cap)].mapped_only - p_curve[size_t(cap)].mapped_only) <= 1.0,
@@ -6336,6 +6340,160 @@ void mapped_cold_bytes_curve() {
                 "M2(b) nonuniform 1..28 prior: fresh plain open leaves logical ID 28 on host (>0 bytes/tok)");
         api->close(pm_sh);
         std::filesystem::remove_all(tmp_dir, ec);
+
+        // Round-8 Medium 2 mixed-format flat-prior counterexample:
+        // E=40, top_k=4, cap=36, H=128, I=32*(gran/65536), stacked BF16 gate|up (G/4 per expert -> 10 pages, 9 device
+        // + 1 full G host page), packed GGML Q8_0 down (G/16 payload per expert -> 3 device pages with last page G/2;
+        // scales < G permanently resident), flat positive target prior, and a larger draft bank in the same (40, 4)
+        // group. A fresh plain open runs promote(Placement::Load) and swaps the full host gate|up page (G) with the
+        // half-filled device down page (G/2), yielding G/20 bytes/tok instead of naive G/10 -> target_only=1 must
+        // return unavailable (0).
+        if (gran >= 65536 && gran % 65536 == 0) {
+          constexpr int H_mf = 128, E_mf = 40, top_k_mf = 4, cap_mf = 36, W_mf = S * H_mf;
+          const int I_mf = 32 * int(gran / 65536);
+          const int I_draft_mf = 2 * I_mf;
+          const std::vector<uint16_t> embed_mf(size_t(V) * H_mf, 0);
+          const std::vector<float> norm_mf(H_mf, 1.f);
+          const std::vector<uint16_t> router_mf(size_t(E_mf) * H_mf, 0);
+          const std::vector<uint16_t> gu_mf(size_t(E_mf) * 2 * I_mf * H_mf, 0);
+          const std::vector<uint8_t> dn_q8_mf(size_t(E_mf) * H_mf * size_t(I_mf / 32) * 34, 0);
+          const std::vector<uint16_t> head_mf(size_t(V) * H_mf, 0);
+          const std::vector<uint16_t> dgu_mf(size_t(E_mf) * 2 * I_draft_mf * H_mf, 0);
+          const std::vector<uint16_t> ddn_mf(size_t(E_mf) * H_mf * I_draft_mf, 0);
+          const std::vector<uint16_t> mfc_mf(size_t(H_mf) * 2 * H_mf, 0);
+          const std::vector<uint16_t> mq_mf(size_t(H_mf) * H_mf, 0);
+          const std::vector<float> hcn_mf(W_mf, 1.f);
+          const std::vector<uint16_t> hcd_mf(size_t(R) * W_mf, 0);
+          const std::vector<uint16_t> hcu_mf(size_t(W_mf) * R, 0);
+          const std::vector<uint16_t> hci_mf(size_t(S) * W_mf, 0);
+          std::array<uint16_t, E_mf> flat_prior_mf{};
+          flat_prior_mf.fill(100);
+
+          flyx_tensor_view tv_embed_mf{"embed", FLYX_DT_BF16, 2, {V, H_mf}, embed_mf.data(), embed_mf.size() * 2};
+          flyx_tensor_view tv_norm_mf{"norm", FLYX_DT_F32, 1, {H_mf}, norm_mf.data(), norm_mf.size() * 4};
+          flyx_tensor_view tv_router_mf{"router", FLYX_DT_BF16, 2, {E_mf, H_mf}, router_mf.data(), router_mf.size() * 2};
+          flyx_tensor_view tv_gu_mf{"gu_mf", FLYX_DT_BF16, 3, {E_mf, 2 * I_mf, H_mf}, gu_mf.data(), gu_mf.size() * 2};
+          flyx_tensor_view tv_dn_mf{"dn_mf", FLYX_DT_GGML_Q8_0, 3, {E_mf, H_mf, I_mf}, dn_q8_mf.data(), dn_q8_mf.size()};
+          flyx_tensor_view tv_head_mf{"head", FLYX_DT_BF16, 2, {V, H_mf}, head_mf.data(), head_mf.size() * 2};
+          flyx_tensor_view tv_dgu_mf{"dgu_mf", FLYX_DT_BF16, 3, {E_mf, 2 * I_draft_mf, H_mf}, dgu_mf.data(),
+                                     dgu_mf.size() * 2};
+          flyx_tensor_view tv_ddn_mf{"ddn_mf", FLYX_DT_BF16, 3, {E_mf, H_mf, I_draft_mf}, ddn_mf.data(),
+                                     ddn_mf.size() * 2};
+          flyx_tensor_view tv_mfc_mf{"mfc", FLYX_DT_BF16, 2, {H_mf, 2 * H_mf}, mfc_mf.data(), mfc_mf.size() * 2};
+          flyx_tensor_view tv_mq_mf{"mq", FLYX_DT_BF16, 2, {H_mf, H_mf}, mq_mf.data(), mq_mf.size() * 2};
+          flyx_tensor_view tv_hcn_mf{"hcn", FLYX_DT_F32, 1, {W_mf}, hcn_mf.data(), hcn_mf.size() * 4};
+          flyx_tensor_view tv_hcd_mf{"hcd", FLYX_DT_BF16, 2, {R, W_mf}, hcd_mf.data(), hcd_mf.size() * 2};
+          flyx_tensor_view tv_hcu_mf{"hcu", FLYX_DT_BF16, 2, {W_mf, R}, hcu_mf.data(), hcu_mf.size() * 2};
+          flyx_tensor_view tv_hci_mf{"hci", FLYX_DT_BF16, 2, {S, W_mf}, hci_mf.data(), hci_mf.size() * 2};
+
+          flyx_weight w_mf[14] = {{&tv_embed_mf}, {&tv_norm_mf}, {&tv_router_mf}, {&tv_gu_mf},  {&tv_dn_mf},
+                                  {&tv_head_mf},  {&tv_dgu_mf},  {&tv_ddn_mf},    {&tv_mfc_mf}, {&tv_mq_mf},
+                                  {&tv_hcn_mf},   {&tv_hcd_mf},  {&tv_hcu_mf},    {&tv_hci_mf}};
+          w_mf[4].activations = FLYX_ACT_Q8;
+
+          flyx_state st_mf[2]{};
+          st_mf[0].kind = FLYX_STATE_KV;
+          st_mf[0].layers = 1;
+          st_mf[0].n_kv = 4;
+          st_mf[0].head_dim = H_mf / 4;
+          st_mf[0].draft = 1;
+          st_mf[1].kind = FLYX_STATE_RING;
+          st_mf[1].width = W_mf;
+
+          auto make_m_mf = [&](int gu_idx, int dn_idx, int inter_w, bool body_only, const uint16_t* prior_ptr) {
+            flyx_block b{};
+            b.kind = FLYX_BLOCK_MOE;
+            b.moe.hidden = H_mf;
+            b.moe.inter = inter_w;
+            b.moe.n_experts = E_mf;
+            b.moe.top_k = top_k_mf;
+            b.moe.gating = 1;
+            b.moe.norm_weights = 1;
+            b.moe.route_scale = 1.f;
+            b.moe.norm_eps = 1e-20f;
+            b.moe.norm = body_only ? flyx_norm{-1, 0, 0.0, 1e-6} : flyx_norm{1, 0, 0.0, 1e-6};
+            b.moe.router = 2;
+            b.moe.router_bias = -1;
+            b.moe.gate_up = gu_idx;
+            b.moe.down = dn_idx;
+            b.moe.body_only = body_only ? 1 : 0;
+            b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+            b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
+            b.moe.expert_prior = prior_ptr;
+            return b;
+          };
+          auto make_hc_mf = [&](int phase) {
+            flyx_block b = make_hc(phase);
+            b.hc.hidden = H_mf;
+            return b;
+          };
+          flyx_block b_mf[9]{};
+          b_mf[0].kind = FLYX_BLOCK_EMBED;
+          b_mf[0].embed = {H_mf, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+          b_mf[1] = make_m_mf(3, 4, I_mf, false, flat_prior_mf.data());
+          b_mf[2].kind = FLYX_BLOCK_HEAD;
+          b_mf[2].head = {H_mf, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+          b_mf[3] = blocks[3];
+          b_mf[3].attn.hidden = H_mf;
+          b_mf[3].attn.head_dim = H_mf / 4;
+          b_mf[3].attn.rot_dim = H_mf / 4;
+          b_mf[4] = make_m_mf(6, 7, I_draft_mf, true, nullptr);
+          b_mf[5] = make_hc_mf(FLYX_HC_MIX);
+          b_mf[6] = make_hc_mf(FLYX_HC_MIX);
+          b_mf[7] = make_hc_mf(FLYX_HC_COLLAPSE);
+          b_mf[8] = blocks[8];
+
+          flyx_model_desc d_mf{};
+          d_mf.hidden = H_mf;
+          d_mf.vocab = V;
+          d_mf.weights = w_mf;
+          d_mf.n_weights = 14;
+          d_mf.blocks = b_mf;
+          d_mf.n_blocks = 9;
+          d_mf.states = st_mf;
+          d_mf.n_states = 2;
+
+          flyx_model_desc p_mf{};
+          p_mf.hidden = H_mf;
+          p_mf.vocab = V;
+          p_mf.weights = w_mf;
+          p_mf.n_weights = 6;
+          p_mf.blocks = b_mf;
+          p_mf.n_blocks = 3;
+
+          const std::string opt_mf_str =
+              "head_cert=0,blocks=packed,expert_hybrid=0,expert_profile=" + tmp_dir.string();
+          flyx_open_options oo_mf{};
+          oo_mf.options = opt_mf_str.c_str();
+          oo_mf.gpu_experts_plus_one = flyx_encode_cap(cap_mf);
+
+          std::filesystem::remove_all(tmp_dir, ec);
+          flyx_bmodel* bmm_mf = nullptr;
+          require(api->open(&d_mf, &oo_mf, &bmm_mf) == 0 && bmm_mf != nullptr,
+                  "M2(b) mixed-format flat prior: open drafted model at cap=36");
+          require(std::get<MoeBlock>(bmm_mf->blocks[1]).mapped == nullptr &&
+                      std::get<MoeBlock>(bmm_mf->blocks[4]).mapped != nullptr,
+                  "M2(b) mixed-format flat prior: target bank stays resident while larger draft bank takes cold slots");
+          std::vector<flyx_cold_bytes_point> bc_mf(size_t(E_mf) + 1);
+          require(api->expert_cold_bytes(bmm_mf, 1, bc_mf.data(), E_mf + 1) == 0,
+                  "M2(b) mixed-format flat prior: target_only=1 returns unavailable (0) instead of naive G/10");
+          api->close(bmm_mf);
+
+          std::filesystem::remove_all(tmp_dir, ec);
+          flyx_bmodel* pm_mf = nullptr;
+          require(api->open(&p_mf, &oo_mf, &pm_mf) == 0 && pm_mf != nullptr,
+                  "M2(b) mixed-format flat prior: open fresh plain target model at cap=36");
+          flyx_memory_info pmi_mf{};
+          require(api->memory(pm_mf, &pmi_mf) == 0, "M2(b) mixed-format flat prior: plain memory()");
+          api->close(pm_mf);
+          std::filesystem::remove_all(tmp_dir, ec);
+
+          const double expect_promoted = double(gran) / 20.0;
+          const double naive_unpromoted = double(gran) / 10.0;
+          require(std::abs(pmi_mf.mapped_cold_bytes_per_token - expect_promoted) <= 1.0 &&
+                      pmi_mf.mapped_cold_bytes_per_token < naive_unpromoted * 0.75,
+                  "M2(b) mixed-format flat prior: fresh plain open promotes full gate|up over half-full Q8_0 down (G/20 vs G/10)");
+        }
       }
 
       // M2(c): Plain-open demand rules for newly cold target banks:
