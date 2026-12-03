@@ -271,12 +271,15 @@ bash bench/tiers/run_tiers.sh verify bench/tiers/models/<model>.sh [<tier>...]
 ```
 
 It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` held as `fit` held it, half of
-`RANK_RAM` for flyx, no drafter named), on the card of `VRAM_SIZES` within 1 GiB of this GPU's memory (none: it stops),
-and prints `$OUT/verify/verify.md`: per tier the card table offers on that card, the drafter and context it offers it
-with (`cards.json`: its configuration, as `pack/<tier>.json` records the file's), and the ones the file got here, where
-the load must also log that it took the file's drafters and draft (as `pack` checks), or, for a pick of plain decoding,
-not draft. The file keeps its drafters by its own order and the context they get, the table by the card's speeds too
-(`MIN_TOK_S`), so they can differ. A tier the table does not offer there has nothing to check. A difference, a tier
-offered and not packed, or one the configuration does not name exits non-zero: report it with both logs
-(`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a user's card will not give.
-Give the table in `results.md` with the card, its driver and memory.total.
+`RANK_RAM` for flyx, no drafter named; a pick of plain decoding with `--no-spec`, as flyx loads a manifest's `none`, a
+drafted one with `--no-lookup`, so that its drafts are the drafter's), on the card of `VRAM_SIZES` within 1 GiB of this
+GPU's memory (none: it stops), and prints `$OUT/verify/verify.md`: per tier the card table offers on that card, the
+drafter and context it offers it with (`cards.json`: its configuration, as `pack/<tier>.json` records the file's), and
+the ones the file got here, where the load must end with its decode report and also log that it took the file's
+drafters and draft (as `pack` checks), or, for a pick of plain decoding, draft nothing. A `cards.json` ranked under
+another `RANK_RAM`, `MIN_CTX`, `MIN_TOK_S` or `MAX_KL` than the config's, or one in which `fit` measured nothing of
+this card, is refused: run `table` again. The file keeps its drafters by its own order and the context they get, the
+table by the card's speeds too (`MIN_TOK_S`), so they can differ. A tier the table does not offer there has nothing to
+check. A difference, a tier offered and not packed, or one the configuration does not name exits non-zero: report it
+with both logs (`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a user's card
+will not give. Give the table in `results.md` with the card, its driver and memory.total.

@@ -171,7 +171,9 @@ LAYERS = re.compile(r"(\d+) target layers resident on GPU")
 DROPPED = "skipped due to tight VRAM"  # flyx dropped the drafter named (engine.cpp's "drafter" adjustment)
 NVFP4 = "weights quantized to NVFP4 (4-bit) to save VRAM"  # flyx kept the drafter with 4-bit layers
 SWITCHED = re.compile(r"Drafter (\S+) for the longest context")  # a packed file's later drafter (#114)
-DRAFTS = re.compile(r"([\d.]+) drafts/round")
+# flyx run's report of a decode that ran to its end: its rounds, drafts a round, and the rounds by drafter and lookup's
+DECODED = re.compile(r"^\[prompt .* \| (\d+) rounds, [\d.]+ tokens/round, ([\d.]+) drafts/round(?: \| ([^|\]]*))? "
+                     r"\| finish -?\d+\]$", re.M)
 # --drafter words that choose (auto, all) or name none: no drafter a packed file can record (engine.cpp
 # recommended_drafters refuses them)
 NOT_PACKABLE = ("auto", "all", "none")
@@ -296,7 +298,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         return None
 
     def slow(c, t, d):  # slower on card c than --min-tok-s (a configuration why_not passes: it was timed)
-        return min_tok_s is not None and tok_s(c, t, d)[0] < min_tok_s
+        # within a rounding of it is not slower: a geometric mean exactly at the floor computes a hair under it
+        return min_tok_s is not None and tok_s(c, t, d)[0] < min_tok_s * (1 - 1e-9)
 
     def ctx_of(c, r, t, d):
         ld = loads[(c, r, t, d)]
@@ -310,9 +313,11 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     def missing_of(c, long_, allow):
         """The loads at rank_ram fit did not measure that could change card c's picks among the configurations
         allow(tier, drafter) lets in: a candidate's tier whose KL is no higher than long_'s (the long-context pick
-        ranked without them; every pick's KL is at most its), or any candidate's where there is none."""
+        ranked without them; every pick's KL is at most its), or any candidate's where there is none. A drafted one
+        slower than --min-tok-s on the card is none whatever it would load: no pick of its context."""
         return [f"{t} {d}" for t in tiers for d in drafters if allow(t, d) and (c, rank_ram, t, d) in unmeasured
-                and why_not(c, t, d) in (None, "plain decoding") and (long_ is None or kl_key(t) <= kl_key(long_))]
+                and why_not(c, t, d) in (None, "plain decoding") and not (d != plain and slow(c, t, d))
+                and (long_ is None or kl_key(t) <= kl_key(long_))]
 
     def fitted_on(c):
         return any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G")) for r in rams)
@@ -429,6 +434,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     if json_path:
         with open(json_path, "w") as f:
             json.dump({"model": model, "rams": rams, "rank_ram": rank_ram, "own": own, "min_ctx": min_ctx,
+                       "min_tok_s": min_tok_s, "max_kl": max_kl,
                        "ppl_basis": ppl_basis, "cards": picked, "incomplete": incomplete, "gpus": gpus,
                        "timing_gpu": timing, "files": block,
                        "measured": [str(c) for c in cards if any(os.path.isdir(os.path.join(out, "fit", f"{c}G.{r}G"))
@@ -437,7 +443,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     print("\nEvery load: context (on the GPU, and the layers kept there where flyx streamed the rest) at each RAM "
           "size; nvfp4: flyx kept the drafter with 4-bit layers; dropped: flyx ran without it (no candidate); slow: "
           "under --min-tok-s on the card; not measured: fit skipped it (this machine had less than half the RAM "
-          "size) or has no record of it\n")
+          "size, or the GPU less free memory than the card), has no record of it, or its log was cut short\n")
     print("| card GB | tier | drafter | " + " | ".join(f"RAM {r} GB" for r in rams) + " |")
     print("|" + "---|" * (3 + len(rams)))
     for c in cards:
@@ -585,22 +591,54 @@ def cards_table(paths):
                   "against another."))
 
 
-def verify(out, card, ram, tiers, words):
-    """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err) against the card table's
-    pick of each on the card of that size (OUT/cards.json): the configuration it offers the tier with (the drafter
-    the load kept, as the file's pack/<tier>.json records its configuration: two configurations may share a --drafter
-    word; words: each one's word, none for plain decoding) and its context at RAM ram. The load must also say it took
-    the file's drafters and draft with the one it kept, as pack checks; a pick of plain decoding (none: its file
-    records no drafter) must load and not draft. A tier the table does not offer on this card has nothing to check.
-    Exits 1 when a load differs."""
+def verify_cards(out, card, ram, policy):
+    """cards.json for --verify and --pick-flags: refused where there is none, where it was ranked under another policy
+    than the config's (policy: rank_ram, min_ctx, min_tok_s, max_kl; "" none), and for a card fit did not measure
+    or could not rank."""
     try:
         cards = json.load(open(os.path.join(out, "cards.json")))
     except FileNotFoundError:
         sys.exit(f"{out}/cards.json: none (run_tiers.sh table writes it)")
+    num = lambda v: None if v in (None, "") else float(v)  # noqa: E731
+    for key, want in dict(policy, rank_ram=ram).items():
+        if num(cards[key]) != num(want):
+            sys.exit(f"{out}/cards.json was ranked with {key} {cards[key]}, the config gives {want or 'none'}: run "
+                     "run_tiers.sh table again")
+    if str(card) not in cards["measured"]:
+        sys.exit(f"card {card}: fit measured no load of it (cards.json's measured): nothing to check it against")
     if str(card) in cards["incomplete"]:
         sys.exit(f"card {card}: the card table offers nothing there, fit not having measured it all at its RAM size")
-    offered = {p["tier"]: p for p in cards["cards"].get(str(card), []) if p["pick"] in ("quality", "long context",
-                                                                                          "both")}
+    return cards
+
+
+def offered_on(cards, card):
+    """The card's offered picks by tier: its quality and long-context tiers (the no-drafter row is the user's)."""
+    return {p["tier"]: p for p in cards["cards"].get(str(card), []) if p["pick"] in ("quality", "long context", "both")}
+
+
+def pick_flags(out, card, ram, policy, tier, words):
+    """The flags run_tiers.sh verify loads tier's packed file with on this card: --no-spec where the card's pick
+    decodes plainly (as flyx loads a flyx-tiers.json pick of none, and fit measured it: no prompt lookup either),
+    --no-lookup where it drafts (its drafts then the drafter's alone), nothing where the card does not offer it."""
+    pick = offered_on(verify_cards(out, card, ram, policy), card).get(tier)
+    if pick is None:
+        return ""
+    if pick["drafter"] not in words:
+        sys.exit(f"{pick['drafter']}: no --drafter word for it (--words NAME=WORD; plain decoding's is none)")
+    return "--no-spec" if words[pick["drafter"]] == "none" else "--no-lookup"
+
+
+def verify(out, card, ram, policy, tiers, words):
+    """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err, with --pick-flags' flags)
+    against the card table's pick of each on the card of that size (OUT/cards.json, refused as verify_cards says): the
+    configuration it offers the tier with (the drafter the load kept, as the file's pack/<tier>.json records its
+    configuration: two configurations may share a --drafter word; words: each one's word, none for plain decoding) and
+    its context at RAM ram. The load must end with flyx run's decode report; a drafted pick's must say it took the
+    file's drafters and drafted (with prompt lookup off, the drafter's drafts), a pick of plain decoding's (none,
+    loaded with --no-spec) that it drafted nothing. A tier the table does not offer on this card has nothing to check.
+    Exits 1 when a load differs."""
+    cards = verify_cards(out, card, ram, policy)
+    offered = offered_on(cards, card)
     k = lambda n: f"{n / 1024:.0f}K" if n >= 1024 else str(n)  # noqa: E731
     print(f"Card {card} GB, RAM {ram} GB: the card table's pick against the packed file on this card\n")
     print("| tier | file's drafters | table: drafter | table: context | here: drafter | here: context | same |")
@@ -629,15 +667,22 @@ def verify(out, card, ram, tiers, words):
         drafter = "-"
         if here:
             text = open(os.path.join(out, "verify", f"{t}.err"), errors="replace").read()
-            drafts = DRAFTS.findall(text)
-            drafted = bool(drafts) and float(drafts[-1]) > 0
-            if not listed:
+            report = DECODED.findall(text)
+            drafted = bool(report) and float(report[-1][1]) > 0
+            lookup = re.search(r"(?:^|, )lookup (\d+)", report[-1][2]) if report else None
+            if not report:
+                drafter = "no decode report"
+            elif expect == "none":  # loaded with --no-spec: nothing drafts, whatever the file holds
+                drafter = "drafted" if drafted else "none"
+            elif not listed:
                 drafter = "drafted" if drafted else "none"
             elif here["dropped"]:
                 drafter = "dropped"
             elif not re.search(rf"^flyx: the model file's recommended settings: drafter {re.escape(listed[0])}( |$)",
                                text, re.M):
                 drafter = "not the file's drafters"
+            elif lookup and int(lookup[1]) > 0:
+                drafter = "prompt lookup drafted"  # loaded with --no-lookup: its drafts are not the drafter's alone
             elif not drafted:
                 drafter = "did not draft"
             else:
@@ -760,10 +805,16 @@ def main(argv):
         files = dict(x.split("=", 1) for x in rest[rest.index("--") + 1:])
         words = dict(x.split("=", 1) for x in opts.get("--words", "").split())
         return manifest(out, mib, float(opts.get("--others", 0)), opts.get("--smaller"), files, words)
-    if argv[0] == "--verify":
-        if argv[4:5] != ["--words"]:
-            sys.exit("usage: tiers_table.py --verify OUT CARD RAM --words \"NAME=WORD ...\" TIER...")
-        return verify(argv[1], argv[2], argv[3], argv[6:], dict(x.split("=", 1) for x in argv[5].split()))
+    if argv[0] in ("--verify", "--pick-flags"):
+        if argv[4:5] != ["--words"] or argv[6:7] != ["--policy"]:
+            sys.exit(f"usage: tiers_table.py {argv[0]} OUT CARD RAM --words \"NAME=WORD ...\" --policy "
+                     "\"min_ctx=N min_tok_s=X max_kl=Y\" TIER...")
+        words = dict(x.split("=", 1) for x in argv[5].split())
+        policy = dict(x.split("=", 1) for x in argv[7].split())
+        if argv[0] == "--pick-flags":
+            print(pick_flags(argv[1], argv[2], argv[3], policy, argv[8], words))
+            return 0
+        return verify(argv[1], argv[2], argv[3], policy, argv[8:], words)
     out = argv[0]
     sep = argv.index("--")
     tiers, drafters = argv[1:sep], argv[sep + 1:]

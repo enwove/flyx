@@ -22,8 +22,10 @@
 #   run_tiers.sh manifest CONFIG  $OUT/pack/flyx-tiers.json from $OUT/cards.json (table after fit): per card the
 #                                 tiers to publish it with, for flyx run to pick from (README step 7)
 #   run_tiers.sh verify CONFIG [TIER...]   on a real card: each packed file loaded as fit loaded the tiers (--ctx
-#                                 max, VRAM_OTHERS held, half of RANK_RAM for flyx), its drafter and context against
-#                                 the card table's pick on the card of this size ($OUT/cards.json: table first)
+#                                 max, VRAM_OTHERS held, half of RANK_RAM for flyx; --no-spec for a pick of plain
+#                                 decoding, --no-lookup for a drafted one), its drafter and context against the card
+#                                 table's pick on the card of this size ($OUT/cards.json: table first, under this
+#                                 config's RANK_RAM, MIN_CTX, MIN_TOK_S and MAX_KL)
 #
 # A tier is one GGUF file (a split GGUF is not one).
 #
@@ -497,11 +499,15 @@ reserve() {
                                                      r = ((f < 0 ? 0 : f) + a) * 1048576 / 1e9; printf "%.2f", r }'
 }
 
-# verify: the packed files on this real card, loaded as fit loaded the tiers, against the card table's picks for the
-# card of this size ($OUT/cards.json)
+# policy: what table ranks the cards by beside RANK_RAM, as --verify and --pick-flags hold cards.json to it
+policy() { echo "min_ctx=$MIN_CTX min_tok_s=${MIN_TOK_S:-} max_kl=${MAX_KL:-}"; }
+
+# verify: the packed files on this real card, loaded as fit loaded the tiers (with --pick-flags': the card's pick of
+# plain decoding as flyx loads a manifest's none, a drafted one with prompt lookup off so that its drafts are the
+# drafter's), against the card table's picks for the card of this size ($OUT/cards.json)
 verify() {
-  local dir=$OUT/verify t total used res card= v best= m ram st tiers=("$@") known
-  total=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1)  # MiB
+  local dir=$OUT/verify t total used res card= v best= m ram st tiers=("$@") known flags
+  total=$(gpu_mib memory.total) || return 1
   for v in "${VRAM_SIZES[@]}"; do  # the card of VRAM_SIZES this one is: the nearest memory.total
     m=$(card_mib "$v")
     if [ -z "$best" ] || [ $(( (m - total) * (m - total) )) -lt "$best" ]; then
@@ -526,20 +532,23 @@ verify() {
     split_tier "$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')"
     local packed=$OUT/pack/$(basename "${file%.gguf}").flyx
     [ -f "$packed" ] || { echo "$t: $packed missing (pack it here, or copy it)" | tee "$dir/$t.err"; continue; }
-    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+    flags=$(python3 "$HERE/tiers_table.py" --pick-flags "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" \
+      --policy "$(policy)" "$t") || return 1
+    used=$(gpu_mib memory.used) || return 1
     res=$(reserve "$total" "$used" "$(card_mib "$card")" "$VRAM_OTHERS")
     [ -n "$res" ] || { echo "verify: $used MiB of this GPU in use: less free than the card fit loaded" >&2; return 1; }
     st=0
     ram=$(ram_flags "$RANK_RAM") || st=$?
     ram_status "$st" verify "$RANK_RAM" ||
       { [ "$st" != 3 ] || echo "verify: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
-    # shellcheck disable=SC2086  # ram_flags' words
-    if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram \
+    # shellcheck disable=SC2086  # ram_flags' and --pick-flags' words
+    if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram $flags \
          > "$dir/$t.out" 2> "$dir/$t.err"; then
       : > "$dir/$t.ok"
     fi
   done
-  python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" "${tiers[@]}" |
+  python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" --policy "$(policy)" \
+    "${tiers[@]}" |
     tee "$dir/verify.md"
 }
 
