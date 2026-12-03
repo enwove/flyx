@@ -5236,9 +5236,9 @@ void mapped_offload_abi_metrics() {
                 api->read(seq, &rr) == 0 && api->launch(rd, seq, &gen) == 0 && api->read(seq, &rr) == 0 &&
                 api->request_boundary(seq, 0) == 0,
             "mapped_offload_abi_metrics: M4(a) run bank-0-only decode");
+    api->seq_free(seq);
     flyx_memory_info mi{};
     require(api->memory(pm, &mi) == 0, "mapped_offload_abi_metrics: M4(a) memory()");
-    api->seq_free(seq);
     api->plan_free(rd);
     api->plan_free(pf);
     api->close(pm);
@@ -5250,7 +5250,8 @@ void mapped_offload_abi_metrics() {
     //     opened at cap=16: verbose=1 (which increments full_routes_) and verbose=0 must report identical
     //     mapped_cold_host_share == 0.5 (single dilution by resident_routed_slots_).
     constexpr int E_res = E / 2;
-    const std::vector<uint16_t> embed1(size_t(V) * H, 0x3f80u);  // bf16 1.0
+    std::vector<uint16_t> embed1(size_t(V) * H, 0xbf80u);  // prompt tokens 1..V-1: bf16 -1.0 -> route 0..3 (resident)
+    std::fill(embed1.begin(), embed1.begin() + H, 0x3f80u);  // greedy decode token 0: bf16 +1.0 -> route 16..19 (host)
     std::vector<uint16_t> router_cold(size_t(E) * H, 0);
     for (int e = E_res; e < E_res + 4; ++e)
       std::fill(router_cold.begin() + size_t(e) * H, router_cold.begin() + size_t(e + 1) * H, 0x3f80u);
@@ -5310,10 +5311,10 @@ void mapped_offload_abi_metrics() {
                   api->read(seq0, &rr) == 0 && api->launch(rp, seq0, &gen) == 0 && api->read(seq0, &rr) == 0 &&
                   api->request_boundary(seq0, 0) == 0,
               "mapped_offload_abi_metrics: M4(b) run decode");
-      flyx_memory_info mi{};
-      require(api->memory(rm, &mi) == 0, "mapped_offload_abi_metrics: M4(b) memory()");
       api->seq_free(seq1);
       api->seq_free(seq0);
+      flyx_memory_info mi{};
+      require(api->memory(rm, &mi) == 0, "mapped_offload_abi_metrics: M4(b) memory()");
       api->plan_free(rp);
       api->plan_free(pf);
       api->close(rm);
@@ -5632,8 +5633,9 @@ void mapped_cold_bytes_curve() {
     constexpr size_t step = 4;
     if (gran >= step * size_t(H) * 2 * sizeof(uint16_t) && gran % (step * size_t(H) * 2 * sizeof(uint16_t)) == 0) {
       const int I = int(gran / (step * size_t(H) * 2 * sizeof(uint16_t)));  // gu_stride == gran/4, dn_stride == gran/8
-      // BF16 1.0 == 0x3f80, +4.0 == 0x4080, -4.0 == 0xc080.
-      const std::vector<uint16_t> embed_w(size_t(V) * H, 0x3f80);
+      // BF16 +1.0 == 0x3f80, -1.0 == 0xbf80, +4.0 == 0x4080, -4.0 == 0xc080.
+      std::vector<uint16_t> embed_w(size_t(V) * H, 0xbf80);  // prompt tokens 1..V-1 -> route 0..3 (resident; no prefill swap)
+      std::fill(embed_w.begin(), embed_w.begin() + H, 0x3f80);  // greedy decode token 0 -> route 16..19 (gu page 4)
       const std::vector<float> norm_w(H, 1.f);
       // Route decode tokens exclusively to experts 16..19 (gu page 4), never to experts 12..15 (gu page 3).
       std::vector<uint16_t> router_w(size_t(E) * H, 0xc080);
@@ -5748,15 +5750,15 @@ void mapped_cold_bytes_curve() {
               "M1 lent_pages LIFO: set_expert_residency restores lent page 3 rather than hotter page 4");
       require(std::abs(pred[16].total - after[16].total) <= 1.0,
               "M1 lent_pages LIFO: predicted cold_bytes[16] matches actual cold_bytes[16] after LIFO restore");
-      // Sanity: pred[12] - pred[16] must reflect page 3's weight (~200/slot), NOT page 4's (~398/slot, ~2x larger).
+      // Sanity: dn page 1 covers slots 8..15 so it stays resident at cap=12 under mapped_plane_device_pages; only gu
+      // page 3 is evicted at 16 -> 12 and returned at 12 -> 16, so pred[12] - pred[16] must reflect page 3's weight
+      // (200/slot), NOT page 4's (398/slot, ~2x larger).
       const double gu_stride = double(2 * I) * H * sizeof(uint16_t);
-      const double dn_stride = double(H) * I * sizeof(uint16_t);
       const double total_heat = 12.0 * 100000.0 + 4.0 * 200.0 + 4.0 * 398.0 + 12.0 * 2.0;
-      const double expect_drop =
-          double(top_k) * ((4.0 * 200.0 * gu_stride + (4.0 * 100000.0 + 4.0 * 200.0) * dn_stride) / total_heat);
+      const double expect_drop = double(top_k) * ((4.0 * 200.0 * gu_stride) / total_heat);
       const double got_drop = pred[12].total - pred[16].total;
       require(std::abs(got_drop - expect_drop) <= 0.05 * expect_drop,
-              "M1 lent_pages LIFO: predicted grow saving matches exact lent page 3 + dn page 1 byte weight");
+              "M1 lent_pages LIFO: predicted grow saving matches exact lent gu page 3 byte weight");
 
       api->seq_free(seq1);
       api->seq_free(seq0);
