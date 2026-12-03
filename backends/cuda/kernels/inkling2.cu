@@ -84,19 +84,20 @@ struct RowSpan {
     else cooperative_groups::this_cluster().sync();
 #endif
   }
-  // The copy of the shared array a in the block of the row's thread t.
+  // The copy of the shared array a in the row's block b.
   template <class T>
-  __device__ static T* of_thread(T* a, int t) {
+  __device__ static T* of_block(T* a, int b) {
     if constexpr (CL == 1) return a;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    else return cooperative_groups::this_cluster().map_shared_rank(a, t / kThreads);
+    else return cooperative_groups::this_cluster().map_shared_rank(a, b);
 #else
     else return a;  // CL > 1 kernels are stubs in this image.
 #endif
   }
 };
 
-// block512_sum over the row of RowSpan<CL>: the same warp sums added in the same order.
+// block512_sum over the row of RowSpan<CL>: the same warp sums added in the same order.  A warp writes its sum to
+// every block's copy before the barrier, so no block reads another's shared memory after it.
 template <int CL>
 __device__ __forceinline__ float row512_sum(float v) {
   if constexpr (CL == 1) {
@@ -105,9 +106,9 @@ __device__ __forceinline__ float row512_sum(float v) {
     __shared__ float sh[16];
     const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
     v = warp_sum(v);
-    if (lane == 0) sh[warp] = v;
+    if (lane < CL) RowSpan<CL>::of_block(sh, lane)[warp] = v;
     RowSpan<CL>::sync();
-    const float t = lane < 16 ? RowSpan<CL>::of_thread(sh, lane * 32)[lane] : 0.f;
+    const float t = lane < 16 ? sh[lane] : 0.f;
     return warp_sum(t);
   }
 }
@@ -158,56 +159,58 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
   }
 }
 
-// Lean (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
-// The batch groups loads only: the same sums in the same order.
-template <bool Lean, class T, int NQ>
+// The loads a lane has in flight at once (the batch groups loads only: the same sums in the same order).  Lean
+// (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
+// Else few enough to bound the live float4s when several queries share the same state load; more in a round's
+// fused boundary (Fused), where a batch is a memory round trip the whole round waits for.
+template <int NQ, bool Lean, bool Fused>
+constexpr int kAttnResDotBatch = Lean ? (NQ == 4 ? 1 : 2) : Fused ? (NQ == 4 ? 6 : 9) : NQ == 1 ? 6 : 3;
+
+template <int Batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
                                                     float& ss, float (&dq)[NQ]) {
-  // Bound the number of live float4s when several queries share the same state load.
-  constexpr int batch = Lean ? (NQ == 4 ? 1 : 2) : NQ == 1 ? 6 : 3;
   int i = lane;
-  for (; i < count - 32 * (batch - 1); i += 32 * batch)
-    attn_res_dot_batch<batch>(src, queries, count, i, ss, dq);
+  for (; i < count - 32 * (Batch - 1); i += 32 * Batch)
+    attn_res_dot_batch<Batch>(src, queries, count, i, ss, dq);
   for (; i < count; i += 32) attn_res_dot_batch<1>(src, queries, count, i, ss, dq);
 }
 
-// CL > 1 (RowSpan): each state's values stay in the block of the warp that took them and every block copies all M,
-// so each takes the same softmax.
-template <int NQ, int CL = 1, bool Lean = false>
+// CL > 1 (RowSpan): the warp that took a state writes its values to every block's copy before the barrier, so each
+// block takes the same softmax from its own shared memory and none reads another's after the barrier.  Fused: the
+// fused boundary's load batches (kAttnResDotBatch).
+template <int NQ, int CL = 1, bool Lean = false, bool Fused = false>
 __device__ __forceinline__ void attn_res_weights(const AttnResRow& row, int M, const float* queries, int H,
                                                  bool vec4, float (&alpha)[NQ][kMaxResStates]) {
   const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
-  __shared__ float inv_own[kMaxResStates], dots[CL > 1 ? NQ : 1][kMaxResStates], inv_all[CL > 1 ? kMaxResStates : 1];
-  float* inv = inv_own;
-  float (*raw)[kMaxResStates] = CL > 1 ? dots : alpha;
+  __shared__ float inv[kMaxResStates];
+  constexpr int batch = kAttnResDotBatch<NQ, Lean, Fused>;
   const float inv_sqrt_h = rsqrtf(float(H));
   for (int m = warp; m < M; m += 16) {
     const float* src = row.state(m);
     float ss = 0.f, dq[NQ]{};
     if (vec4)
-      attn_res_state_dots<Lean>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
-                                H / 4, lane, ss, dq);
+      attn_res_state_dots<batch>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
+                                 H / 4, lane, ss, dq);
     else
-      attn_res_state_dots<Lean>(src, queries, H, lane, ss, dq);
+      attn_res_state_dots<batch>(src, queries, H, lane, ss, dq);
     const float inv_rms = rsqrtf(warp_sum(ss) / float(H) + 1e-6f);
     const float scale = inv_rms * inv_sqrt_h;
-    if (lane == 0) inv[m] = inv_rms;
+    if constexpr (CL == 1) {
+      if (lane == 0) inv[m] = inv_rms;
+    } else {
+      if (lane < CL) RowSpan<CL>::of_block(inv, lane)[m] = inv_rms;
+    }
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
       const float dot = warp_sum(dq[q]) * scale;
-      if (lane == 0) raw[q][m] = dot;
+      if constexpr (CL == 1) {
+        if (lane == 0) alpha[q][m] = dot;
+      } else {
+        if (lane < CL) RowSpan<CL>::of_block(&alpha[0][0], lane)[q * kMaxResStates + m] = dot;
+      }
     }
   }
   RowSpan<CL>::sync();
-  if constexpr (CL > 1) {
-    for (int k = threadIdx.x; k < (NQ + 1) * M; k += blockDim.x) {
-      const int q = k / M, m = k % M, owner = (m % 16) * 32;  // state m: warp m % 16
-      if (q < NQ) alpha[q][m] = RowSpan<CL>::of_thread(&dots[0][0], owner)[q * kMaxResStates + m];
-      else inv_all[m] = RowSpan<CL>::of_thread(inv_own, owner)[m];
-    }
-    inv = inv_all;
-    __syncthreads();
-  }
 
   // One warp per query evaluates the independent exponentials together. Both folds broadcast
   // exactly the M real states in ascending order, including when a lane owns a second state.
@@ -244,11 +247,11 @@ __device__ __forceinline__ void attn_res_add(float a, float4 v, float4& sum) {
 
 // The dot phase has finished reading cur. Each mixing thread owns its channels for the
 // whole state sweep, so it can replace them in-place with query zero in the fused kernel.
-template <int CL, class T, int NQ>
+// batch: the states whose loads a thread has in flight at once (the same sums in the same order).
+template <int CL, int batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int M, int count,
                                                       const float (&alpha)[NQ][kMaxResStates],
                                                       T* out0, T* out, size_t query_stride) {
-  constexpr int batch = 4;
   for (int i = RowSpan<CL>::tid(); i < count; i += 512) {
     T mix[NQ]{};
     for (int m = 0; m < M; m += batch) {
@@ -280,6 +283,58 @@ __device__ __forceinline__ void attn_res_mix_channels(const AttnResRow& row, int
   }
 }
 
+// A norm's mixes (the fused boundary's): every query's mix of the row's channels tid + 512 u, the channels rmsnorm
+// gives the thread, so the thread that squares a channel has mixed it: no barrier and no read of another thread's
+// values between the mix and the row's sum.  The first query's stay in mix0; the others' go to out (a query's rows
+// row.stride apart; null: nowhere).  attn_res_mix_channels' sums, a channel at a time.
+template <int NQ, int U, int CL>
+__device__ __forceinline__ void attn_res_mix_own(const AttnResRow& row, int M, int H,
+                                                 const float (&alpha)[NQ][kMaxResStates], float (&mix0)[U],
+                                                 float* out) {
+  constexpr int batch = U > 5 ? 4 : 8;
+  const int tid = RowSpan<CL>::tid();
+  float mix[NQ][U];
+#pragma unroll
+  for (int q = 0; q < NQ; ++q)
+#pragma unroll
+    for (int u = 0; u < U; ++u) mix[q][u] = 0.f;
+  for (int m = 0; m < M; m += batch) {
+    float v[batch][U], a[batch][NQ];
+#pragma unroll
+    for (int b = 0; b < batch; ++b) {
+      if (m + b < M) {
+        const float* src = row.state(m + b);
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+          if (tid + u * 512 < H) v[b][u] = src[tid + u * 512];
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) a[b][q] = alpha[q][m + b];
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < batch; ++b) {
+      if (m + b < M) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q)
+#pragma unroll
+          for (int u = 0; u < U; ++u)
+            if (tid + u * 512 < H) attn_res_add(a[b][q], v[b][u], mix[q][u]);
+      }
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u) mix0[u] = mix[0][u];
+  if constexpr (NQ > 1) {
+    if (out) {
+#pragma unroll
+      for (int q = 1; q < NQ; ++q)
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+          if (tid + u * 512 < H) out[size_t(q) * row.stride + tid + u * 512] = mix[q][u];
+    }
+  }
+}
+
 template <int NQ, int CL = 1, bool Lean = false>
 __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
@@ -287,10 +342,10 @@ __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const fl
   __shared__ float alpha[NQ][kMaxResStates];
   attn_res_weights<NQ, CL, Lean>(row, M, queries, H, vec4, alpha);
   if (vec4 && ((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0)
-    attn_res_mix_channels<CL>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
-                              reinterpret_cast<float4*>(out), row.stride / 4);
+    attn_res_mix_channels<CL, 4>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
+                                 reinterpret_cast<float4*>(out), row.stride / 4);
   else
-    attn_res_mix_channels<CL>(row, M, H, alpha, out0, out, row.stride);
+    attn_res_mix_channels<CL, 4>(row, M, H, alpha, out0, out, row.stride);
 }
 
 template <int NQ, bool Lean>
@@ -1268,14 +1323,61 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
   }
 }
 
+// put_q8 for a warp's groups grp0 + 16 u (u < U; in[u]: the row holds the group, v[u] its lane's value): each
+// group's steps as put_q8 takes them, the groups side by side, so that one group's shuffles do not wait for the
+// one before it.
+template <bool CONTIGUOUS, int U>
+__device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, const float (&v)[U],
+                                              const bool (&in)[U]) {
+  const int lane = threadIdx.x & 31;
+  float m[U], dg[U];
+  int p[U], s16[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) m[u] = fabsf(v[u]);
+#pragma unroll
+  for (int s = 16; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) m[u] = fmaxf(m[u], __shfl_xor_sync(0xffffffffu, m[u], s));
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    dg[u] = m[u] / 127.f;
+    p[u] = q8_of(v[u], dg[u]);
+    s16[u] = p[u];
+  }
+  if (!o.q8_sums) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      if (in[u]) {
+        const int grp = grp0 + 16 * u;
+        o.q8[size_t(row) * o.q8_k + 32 * grp + lane] = int8_t(p[u]);
+        if (!lane) o.q8_d[size_t(row) * (o.q8_k / 32) + grp] = dg[u];
+      }
+    }
+    return;
+  }
+#pragma unroll
+  for (int s = 8; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) s16[u] += __shfl_xor_sync(0xffffffffu, s16[u], s);
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+    if (in[u]) q8_store<CONTIGUOUS>(o, row, grp0 + 16 * u, lane, p[u], dg[u], s16[u], !(lane & 15), !lane);
+}
+
 // ---- shortconv_res_mix_norm ---------------------------------------------------------------
 // Fused sublayer boundary for rounds (1..16 rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
 //   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm
 //   (F32/MoeQ8/AttnQ8Split/AttnQ8).
-// The H-float shared row forwards the rounded residual to AttnRes and its first mixed query to RMSNorm.
+// One block a row: the H-float shared row forwards the rounded residual to AttnRes.
 // CL > 1: the row over a cluster of CL blocks (RowSpan), each thread the one-block row's thread tid, the residual
-// read back from x_dst and the mixed row from the block of the thread that mixed it; the host picks it for float4
-// rows only, so every sum is the one-block row's.
+// read back from x_dst; the host picks it for float4 rows only, so every sum is the one-block row's.  What one
+// block's threads compute for all (a state's dot products, the row sum's warp sums) they write to every block's
+// shared memory before the barrier the others wait at: no block reads another's memory, and none waits for the
+// others at its end.
+// A norm takes the first query's mix in the threads that mixed it (attn_res_mix_own), and its row's 8-bit groups
+// side by side (put_q8_groups).
 // The row's work, the code of k_shortconv_res_mix_norm and of k_shortconv_res_mix_norm_seqs for its sequence (the
 // same in both kernels).  Row r of the launch's `all` rows is row r - first of its sequence's seq_rows: the launch's
 // row and row count address the row buffers (post_raw, x_src, x_dst, mix_out, the norm's outputs), the bank's blocks
@@ -1400,52 +1502,59 @@ __device__ __forceinline__ void
                                       reinterpret_cast<uintptr_t>(queries)) &
                                      15u) == 0;
   float* dest = mix_out ? mix_out + offset : nullptr;
-  attn_res_mix_row<NQ, CL>(row, queries, H, vec4, NORM == SublayerNorm::None ? dest : shared_row, dest);
+  const int M = n_blocks + int(push) + 1;
+  __shared__ float alpha[NQ][kMaxResStates];
+  attn_res_weights<NQ, CL, false, true>(row, M, queries, H, vec4, alpha);
 
-  if constexpr (NORM != SublayerNorm::None) {
-    float weight[U];
+  if constexpr (NORM == SublayerNorm::None) {
+    // up to 8 states' loads at once: a bank of Inkling-2's depth in one memory round trip
+    if (vec4 && (reinterpret_cast<uintptr_t>(dest) & 15u) == 0)
+      attn_res_mix_channels<CL, 8>(row, M, H / 4, alpha, reinterpret_cast<float4*>(dest),
+                                   reinterpret_cast<float4*>(dest), row.stride / 4);
+    else
+      attn_res_mix_channels<CL, 8>(row, M, H, alpha, dest, dest, row.stride);
+  } else {
+    float weight[U], mix0[U];
+    bool in[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       const int c = tid + u * 512;
-      if (c < H) weight[u] = __ldg(norm_w + c);
+      in[u] = c < H;
+      weight[u] = in[u] ? __ldg(norm_w + c) : 0.f;
     }
-    // The vector mix owns consecutive float4s. Restore rmsnorm's tid + 512*u ownership before
-    // any square, so block512_sum and the Q8 groups see exactly the generic kernel's inputs.
-    RowSpan<CL>::sync();
-    float mix0[U], ss = 0.f;
+    // The mix in rmsnorm's tid + 512 * u ownership, so block512_sum and the Q8 groups see exactly the generic
+    // kernel's inputs.
+    attn_res_mix_own<NQ, U, CL>(row, M, H, alpha, mix0, dest);
+    float ss = 0.f;
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int c = tid + u * 512;
-      if (c < H) {
-        mix0[u] = RowSpan<CL>::of_thread(shared_row, (c / 4) % 512)[c];  // float4 c / 4: thread (c / 4) % 512
-        ss = __fmaf_rn(mix0[u], mix0[u], ss);
-      }
-    }
+    for (int u = 0; u < U; ++u)
+      if (in[u]) ss = __fmaf_rn(mix0[u], mix0[u], ss);
     const float inv_rms = rsqrtf(row512_sum<CL>(ss) / float(H) + norm_eps);
+    if constexpr (NORM == SublayerNorm::F32) {
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int c = tid + u * 512;
-      if (c < H) {
+      for (int u = 0; u < U; ++u)
+        if (in[u]) norm_o.y[size_t(r) * ldy + tid + u * 512] = (mix0[u] * inv_rms) * (norm_offset + weight[u]);
+    } else {
+      float v[U];
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        const int c = tid + u * 512;
         const float unit = mix0[u] * inv_rms;
         const float gain = norm_offset + weight[u];
-        if constexpr (NORM == SublayerNorm::F32) {
-          norm_o.y[size_t(r) * ldy + c] = unit * gain;
-        } else if constexpr (NORM == SublayerNorm::MoeQ8) {
-          const float v = unit * gain;
-          norm_o.y[size_t(r) * ldy + c] = v;
-          put_q8<true>(norm_o, r, u * 16 + warp, v);
-        } else if constexpr (NORM == SublayerNorm::AttnQ8Split) {
-          const float v = __fmul_rn(unit, gain);
-          put_q8<false>(norm_o, r, u * 16 + warp, v);
-          const size_t at = size_t(r) * H + c;
-          put(norm_o, at, at, v);
-        } else if constexpr (NORM == SublayerNorm::AttnQ8) {
-          put_q8<false>(norm_o, r, u * 16 + warp, __fmul_rn(unit, gain));
+        if constexpr (NORM == SublayerNorm::MoeQ8) {
+          v[u] = in[u] ? unit * gain : 0.f;
+          if (in[u]) norm_o.y[size_t(r) * ldy + c] = v[u];
+        } else {
+          v[u] = in[u] ? __fmul_rn(unit, gain) : 0.f;
+          if constexpr (NORM == SublayerNorm::AttnQ8Split) {
+            const size_t at = size_t(r) * H + c;
+            if (in[u]) put(norm_o, at, at, v[u]);
+          }
         }
       }
+      put_q8_groups<NORM == SublayerNorm::MoeQ8, U>(norm_o, r, warp, v, in);
     }
   }
-  if constexpr (CL > 1) RowSpan<CL>::sync();  // no block leaves while another reads its shared memory
 }
 
 template <SublayerNorm NORM, int NQ, int U, int CL = 1>
@@ -1512,14 +1621,12 @@ struct SublayerVariant {
   SeqsKernel seqs, seqs_clustered;
 };
 
-// Whether the device runs `kernel` over a cluster of `requested` blocks with the largest shared row its unroll takes
-// (all smaller rows fit the same cluster).
+// Whether the device runs `kernel` over a cluster of `requested` blocks (a clustered row takes no shared row).
 template <class Kernel>
-bool sublayer_cluster_fits(Kernel kernel, int requested, int unroll) {
+bool sublayer_cluster_fits(Kernel kernel, int requested) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(requested);
   cfg.blockDim = dim3(512 / requested);
-  cfg.dynamicSmemBytes = (unroll == 5 ? 2560 : 5120) * sizeof(float);
   int limit = 0;
   if (cudaOccupancyMaxPotentialClusterSize(&limit, kernel, &cfg) != cudaSuccess) {
     cudaGetLastError();
@@ -1534,12 +1641,12 @@ SublayerVariant sublayer_variant(int requested) {
                     1, k_shortconv_res_mix_norm_seqs<N, Q, U, 1>, nullptr};
   if (requested != 4 && requested != 8) return v;
   auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
-  if (sublayer_cluster_fits(kernel, requested, U)) {
+  if (sublayer_cluster_fits(kernel, requested)) {
     v.cluster = requested;
     v.clustered = kernel;
   }
   auto seqs = requested == 4 ? k_shortconv_res_mix_norm_seqs<N, Q, U, 4> : k_shortconv_res_mix_norm_seqs<N, Q, U, 8>;
-  if (sublayer_cluster_fits(seqs, requested, U)) {
+  if (sublayer_cluster_fits(seqs, requested)) {
     v.seqs_cluster = requested;
     v.seqs_clustered = seqs;
   }
@@ -5090,7 +5197,7 @@ static void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, cons
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
     cfg.blockDim = dim3(512 / cl);
-    cfg.dynamicSmemBytes = size_t(H) * sizeof(float);
+    cfg.dynamicSmemBytes = cl == 1 ? size_t(H) * sizeof(float) : 0;  // the one-block row's shared row
     cfg.stream = L.st;
     cudaLaunchAttribute at{};
     if (cl > 1) {
