@@ -81,6 +81,7 @@ struct MappedExpertPair {
   // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;
+  bool is_draft = false;
 };
 
 class ExpertAddressSpace {
@@ -88,10 +89,12 @@ public:
   void* allocate(flyx_bmodel* model, int weight, size_t bytes, size_t experts, size_t hot,
                  size_t layer_max_stride = 0);
   // views: router, router bias, gate|up (or gate) and down; up >= 0: the layer's separately stored up (block.up) and
-  // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
+  // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none);
+  // is_draft: true when the MoE block belongs to a drafter (e.g. HC/MTP) rather than a target RUN visit.
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
-              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
+              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr,
+              bool is_draft = false);
   // Record an unattached fully resident MoE layer in a mapped-expert model so cold_host_share() includes its
   // zero-cold routed slots and resident_ms_per_token() counts matching-shape resident visits.
   void note_resident_layer(const MoeBlock& block);
@@ -227,10 +230,12 @@ private:
     size_t desired = 0;
     std::atomic<bool> gather[2] = {false, false};
     int top_k = 0, visits = 0;  // visits: the program's to the layer (a repeated layer counts each route of each)
+    std::vector<int> target_top_ks;  // per-visit top_k across target RUN visits only (excludes draft-only MTP MoE)
     // The layer's recent decode rows, rows with a host expert, and cold routes (halved as new ones come), for gather.
     double observed_rows = 0, observed_host_rows = 0, observed_cold_routes = 0;
-    // Per-bank decode routed hits/slots observed under the current placement (reset on placement moves).
+    // Per-bank decode routed hits/slots and host-page bytes observed under the current placement (reset on moves).
     uint64_t observed_hits = 0, observed_slots = 0;
+    double observed_host_bytes = 0.0;
     uint8_t* resident = nullptr;     // resident() by physical slot on the device, for the round gathers
     uint8_t* cpu_ok = nullptr;       // cpu_readable(layer, slot, false): gate|up host-readable (hybrid layers)
     uint8_t* cpu_ok_down = nullptr;  // cpu_readable(layer, slot, true): gate|up and down host-readable (hybrid_down)
@@ -242,6 +247,8 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
+  size_t slot_host_bytes(std::pair<int, int> pair, size_t slot) const;
+  bool has_host_pages(std::pair<int, int> pair) const;
   bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;

@@ -820,7 +820,8 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan,
+             bool is_draft = false) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -849,8 +850,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate), L.t(b.down)},
-                                                  b.up, L.t(b.up), b.expert_prior);
-    else if (plan.direct)
+                                                  b.up, L.t(b.up), b.expert_prior, is_draft);
+    else if (plan.direct && !is_draft)
       L.model()->offload->mapped_experts().note_resident_layer(f);
   } else {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
@@ -861,8 +862,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
       L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
                                                   {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
                                                    L.t(b.gate_up), L.t(b.down)},
-                                                  -1, nullptr, b.expert_prior);
-    else if (plan.direct)
+                                                  -1, nullptr, b.expert_prior, is_draft);
+    else if (plan.direct && !is_draft)
       L.model()->offload->mapped_experts().note_resident_layer(f);
   }
   if (b.has_shared) {
@@ -2123,7 +2124,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload)); break;  // the plan's, as the target's
+      case FLYX_BLOCK_MOE:
+        put_block(m, i, moe(L, b.moe, sm, offload, /*is_draft=*/true));
+        break;  // the plan's, as the target's, but excluded from target offload metrics
       case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
       case FLYX_BLOCK_MTP: {
         MtpBlock t;

@@ -772,6 +772,56 @@ void mapped_plane_alignment() {
     require(std::abs(m->offload->mapped_experts().measured_host_bytes() - double(payload_bytes)) < 1.0,
             "measure_reads() excludes 100% device-resident scale plane bytes from host_bytes");
     api->close(m);
+
+    // With a prior concentrating weight on slot r_full_scale (down on host, gate/up payload + scales on device)
+    // and slot r_full_scale + 1 (down + gate/up payload on host, scales on device), mapped_cold_bytes_per_token
+    // must bill only the overlapping host-page bytes — excluding 100%-resident scale planes and device-resident
+    // payload planes of partially-cold slots.
+    if (r_full_scale + 1 < E) {
+      std::array<uint16_t, E> split_prior{};
+      for (size_t e = 0; e < r_full_scale; ++e) split_prior[e] = 1000;
+      split_prior[r_full_scale] = 500;
+      split_prior[r_full_scale + 1] = 500;
+      const uint16_t* saved_prior = mb.expert_prior;
+      mb.expert_prior = split_prior.data();
+      const auto split_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-split-host-bytes";
+      std::error_code sec;
+      std::filesystem::remove_all(split_dir, sec);
+      const std::string split_opt = "head_cert=0,blocks=packed,embed=gpu,expert_profile=" + split_dir.string();
+      flyx_open_options sopts{};
+      sopts.options = split_opt.c_str();
+      sopts.gpu_experts_plus_one = flyx_encode_cap(int(hot_full_scale));
+      flyx_bmodel* sm = nullptr;
+      require(api->open(&d, &sopts, &sm) == 0 && sm != nullptr, "open split-plane host-bytes model");
+      flyx_memory_info mi{};
+      require(api->memory(sm, &mi) == 0, "memory() succeeds on split-plane model");
+      auto host_overlap = [&](size_t slot, size_t stride, size_t dev_pages, size_t total_pages) {
+        const size_t begin = slot * stride, end = begin + stride;
+        size_t b = 0;
+        for (size_t p = begin / gran; p < total_pages && p * gran < end; ++p)
+          if (p >= dev_pages) b += std::min(end, (p + 1) * gran) - std::max(begin, p * gran);
+        return b;
+      };
+      const size_t gu_stride = size_t(I) * (H / 64) * 32;
+      const size_t gu_pages = (size_t(E) * gu_stride + gran - 1) / gran;
+      const size_t down_dev = mapped_plane_device_pages(down_pages, max_stride, E, r_full_scale, gran);
+      const size_t gu_dev = mapped_plane_device_pages(gu_pages, gu_stride, E, r_full_scale, gran);
+      const auto slot_hb = [&](size_t s) {
+        return host_overlap(s, max_stride, down_dev, down_pages) + 2 * host_overlap(s, gu_stride, gu_dev, gu_pages);
+      };
+      const double total_score = double(r_full_scale) * 1000.0 + 1000.0;
+      const double exact_bytes = double(mb.top_k) *
+                                 (500.0 * double(slot_hb(r_full_scale)) + 500.0 * double(slot_hb(r_full_scale + 1))) /
+                                 total_score;
+      const double naive_all_planes =
+          double(mb.top_k) * (1000.0 / total_score) * double(payload_bytes + 2 * scale_stride);
+      require(mi.mapped_cold_bytes_per_token > 0.0 && exact_bytes < naive_all_planes &&
+                  std::abs(mi.mapped_cold_bytes_per_token - exact_bytes) < 1.0,
+              "mapped_cold_bytes_per_token bills only host-page bytes (excluding resident scales and device payload planes)");
+      api->close(sm);
+      mb.expert_prior = saved_prior;
+      std::filesystem::remove_all(split_dir, sec);
+    }
   }
 
   {  // With a prior favoring upper half (e >= 16): promoted slots are complete across all planes, and a subsequent
@@ -3905,6 +3955,163 @@ void mapped_offload_abi_metrics() {
     const double want_cold_bytes = 2.0 * 4.0 * 0.25 * expert_stride;
     require(std::abs(mi.mapped_cold_bytes_per_token - want_cold_bytes) <= 1e-2 * want_cold_bytes,
             "mapped_offload_abi_metrics: mapped_cold_bytes_per_token matches exact per-bank visits*top_k*cold*stride");
+  }
+
+  // 5) Partial observation: bank 0 scored, bank 1 all-zero (unobserved with host pages) -> must return -1.0
+  //    for both cold_host_share and cold_bytes_per_token rather than silently dropping the unobserved bank.
+  for (int e = 0; e < E; ++e) {
+    prior0[size_t(e)] = e < E / 2 ? 100 : 300;
+    prior1[size_t(e)] = 0;
+  }
+  {
+    const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
+    require(mi.mapped_cold_host_share == -1.0,
+            "mapped_offload_abi_metrics: partial observation returns -1.0 cold_host_share");
+    require(mi.mapped_cold_bytes_per_token == -1.0,
+            "mapped_offload_abi_metrics: partial observation returns -1.0 cold_bytes_per_token");
+  }
+
+  // 6) Aliased bank with mixed top_k (block 1 top_k=2, block 3 top_k=6 -> sum 8, not visits*last=12):
+  //    Bank 0 (cold 0.25) has 2+6=8 routed slots; bank 1 (cold 0.0) has 4 routed slots.
+  //    cold_host_share == (8*0.25)/(8+4) = 1/6, cold_bytes_per_token == 8 * 0.25 * expert_stride.
+  for (int e = 0; e < E; ++e) {
+    prior0[size_t(e)] = e < E / 2 ? 100 : 300;
+    prior1[size_t(e)] = e < E / 2 ? 0 : 400;
+  }
+  blocks[1].moe.top_k = 2;
+  blocks[3].moe.top_k = 6;
+  {
+    const flyx_memory_info mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
+    require(std::abs(mi.mapped_cold_host_share - (1.0 / 6.0)) < 1e-4,
+            "mapped_offload_abi_metrics: aliased bank with mixed top_k sums per-visit top_k (expected 1/6)");
+    const double expert_stride = double(gu0_w.size() + down0_w.size()) * sizeof(uint16_t) / double(E);
+    const double want_cold_bytes = 8.0 * 0.25 * expert_stride;
+    require(std::abs(mi.mapped_cold_bytes_per_token - want_cold_bytes) <= 1e-2 * want_cold_bytes,
+            "mapped_offload_abi_metrics: aliased bank with mixed top_k weights cold bytes by sum(top_k)=8");
+  }
+  blocks[1].moe.top_k = 4;
+  blocks[3].moe.top_k = 4;
+
+  // 7) Draft-only HC/MTP MoE block (same shape as target MoE, with its own unmeasured/all-cold bank):
+  //    must be excluded from mapped_cold_host_share, mapped_cold_bytes_per_token, and mapped_resident_ms_per_token.
+  {
+    const flyx_memory_info base_mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
+    constexpr int S = 2, R = 2, W = S * H;
+    const std::vector<uint16_t> mtp_gu(size_t(E) * 2 * I * H, 0);
+    const std::vector<uint16_t> mtp_down(size_t(E) * H * I, 0);
+    const std::vector<uint16_t> mtp_fc(size_t(H) * 2 * H, 0);
+    const std::vector<uint16_t> mtp_q(size_t(H) * H, 0);
+    const std::vector<float> hc_norm(W, 1.f);
+    const std::vector<uint16_t> hc_down(size_t(R) * W, 0);
+    const std::vector<uint16_t> hc_up(size_t(W) * R, 0);
+    const std::vector<uint16_t> hc_inject(size_t(S) * W, 0);
+    std::array<uint16_t, E> prior_mtp{};
+    for (int e = 0; e < E; ++e) prior_mtp[size_t(e)] = 0;  // unobserved draft bank must NOT poison target metrics
+    flyx_tensor_view tv_mgu{"mtp_gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, mtp_gu.data(), mtp_gu.size() * 2};
+    flyx_tensor_view tv_mdn{"mtp_dn", FLYX_DT_BF16, 3, {E, H, I}, mtp_down.data(), mtp_down.size() * 2};
+    flyx_tensor_view tv_mfc{"mtp_fc", FLYX_DT_BF16, 2, {H, 2 * H}, mtp_fc.data(), mtp_fc.size() * 2};
+    flyx_tensor_view tv_mq{"mtp_q", FLYX_DT_BF16, 2, {H, H}, mtp_q.data(), mtp_q.size() * 2};
+    flyx_tensor_view tv_hcn{"hc_n", FLYX_DT_F32, 1, {W}, hc_norm.data(), hc_norm.size() * 4};
+    flyx_tensor_view tv_hcd{"hc_d", FLYX_DT_BF16, 2, {R, W}, hc_down.data(), hc_down.size() * 2};
+    flyx_tensor_view tv_hcu{"hc_u", FLYX_DT_BF16, 2, {W, R}, hc_up.data(), hc_up.size() * 2};
+    flyx_tensor_view tv_hci{"hc_i", FLYX_DT_BF16, 2, {S, W}, hc_inject.data(), hc_inject.size() * 2};
+    flyx_weight mweights[] = {{&tv_embed}, {&tv_norm},  {&tv_router}, {&tv_gu0},  {&tv_down0}, {&tv_gu1},
+                              {&tv_down1}, {&tv_head},  {&tv_mgu},    {&tv_mdn},  {&tv_mfc},   {&tv_mq},
+                              {&tv_hcn},   {&tv_hcd},   {&tv_hcu},    {&tv_hci}};
+    flyx_state mstates[2]{};
+    mstates[0].kind = FLYX_STATE_KV;
+    mstates[0].layers = 1;
+    mstates[0].n_kv = 4;
+    mstates[0].head_dim = H / 4;
+    mstates[0].draft = 1;
+    mstates[1].kind = FLYX_STATE_RING;
+    mstates[1].width = H;
+    flyx_block mblocks[11]{};
+    for (int i = 0; i < 5; ++i) mblocks[i] = blocks[i];
+    // Block 5: draft attn
+    mblocks[5].kind = FLYX_BLOCK_ATTN;
+    mblocks[5].attn.hidden = H;
+    mblocks[5].attn.n_heads = 4;
+    mblocks[5].attn.n_kv = 4;
+    mblocks[5].attn.head_dim = H / 4;
+    mblocks[5].attn.rot_dim = H / 4;
+    mblocks[5].attn.gate = FLYX_GATE_NONE;
+    mblocks[5].attn.theta = 10000.0;
+    mblocks[5].attn.norm = {-1, 0, 0.0, 1e-6};
+    mblocks[5].attn.q_norm = {-1, 0, 0.0, 1e-6};
+    mblocks[5].attn.k_norm = {-1, 0, 0.0, 1e-6};
+    mblocks[5].attn.q = mblocks[5].attn.k = mblocks[5].attn.v = mblocks[5].attn.o = 11;
+    mblocks[5].attn.kv = 0;
+    mblocks[5].attn.body_only = 1;
+    mblocks[5].attn.index_q = mblocks[5].attn.index_k = mblocks[5].attn.index_state = -1;
+    mblocks[5].attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+    mblocks[5].attn.index_k_norm = {-1, 0, 0.0, 1e-6};
+    // Block 6: draft-only MoE (body_only=1 for HC MTP)
+    mblocks[6] = make_moe(8, 9, prior_mtp.data());
+    mblocks[6].moe.body_only = 1;
+    mblocks[6].moe.norm = {-1, 0, 0.0, 1e-6};
+    auto make_hc = [&](int phase) {
+      flyx_block b{};
+      b.kind = FLYX_BLOCK_HC;
+      b.hc.phase = phase;
+      b.hc.hidden = H;
+      b.hc.streams = S;
+      b.hc.rank = R;
+      b.hc.norm = {12, 0, 0.0, 1e-6};
+      b.hc.down = 13;
+      b.hc.up = 14;
+      b.hc.inject = phase == FLYX_HC_MIX ? 15 : -1;
+      return b;
+    };
+    mblocks[7] = make_hc(FLYX_HC_MIX);
+    mblocks[8] = make_hc(FLYX_HC_MIX);
+    mblocks[9] = make_hc(FLYX_HC_COLLAPSE);
+    // Block 10: HC MTP block pointing at draft MoE (block 6)
+    mblocks[10].kind = FLYX_BLOCK_MTP;
+    mblocks[10].mtp.embed = 0;
+    mblocks[10].mtp.head = 4;
+    mblocks[10].mtp.attn = 5;
+    mblocks[10].mtp.mlp = 6;
+    mblocks[10].mtp.ring = 1;
+    mblocks[10].mtp.norm_emb = {1, 0, 0.0, 1e-6};
+    mblocks[10].mtp.norm_hidden = {1, 0, 0.0, 1e-6};
+    mblocks[10].mtp.norm = {-1, 0, 0.0, 1e-6};
+    mblocks[10].mtp.fc = 10;
+    mblocks[10].mtp.has_hc = 1;
+    mblocks[10].mtp.hc_attn = 7;
+    mblocks[10].mtp.hc_ffn = 8;
+    mblocks[10].mtp.hc_head = 9;
+
+    flyx_model_desc md{};
+    md.hidden = H;
+    md.vocab = V;
+    md.weights = mweights;
+    md.n_weights = 16;
+    md.blocks = mblocks;
+    md.n_blocks = 11;
+    md.states = mstates;
+    md.n_states = 2;
+
+    const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+    flyx_open_options opts{};
+    opts.options = opt_str.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* mm = nullptr;
+    require(api->open(&md, &opts, &mm) == 0 && mm != nullptr,
+            "mapped_offload_abi_metrics: open model with HC/MTP draft MoE");
+    flyx_memory_info mi{};
+    require(api->memory(mm, &mi) == 0, "mapped_offload_abi_metrics: memory() on HC/MTP model");
+    api->close(mm);
+
+    require(std::abs(mi.mapped_cold_host_share - base_mi.mapped_cold_host_share) < 1e-4,
+            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not alter mapped_cold_host_share");
+    require(std::abs(mi.mapped_cold_bytes_per_token - base_mi.mapped_cold_bytes_per_token) <=
+                1e-2 * base_mi.mapped_cold_bytes_per_token,
+            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not alter mapped_cold_bytes_per_token");
+    const double base_ratio = base_mi.mapped_resident_ms_per_token / base_mi.mapped_resident_visit_ms;
+    const double mtp_ratio = mi.mapped_resident_ms_per_token / mi.mapped_resident_visit_ms;
+    require(std::abs(mtp_ratio - base_ratio) < 1e-6,
+            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not inflate mapped_resident_ms_per_token visits");
   }
   std::filesystem::remove_all(tmp_dir, ec);
 }
