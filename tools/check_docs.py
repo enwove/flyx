@@ -10,6 +10,8 @@ Checks:
   decision 00xx, personal paths, CJK text, stray .patch/.txt files under docs/).
 * docs/server.md covers engine/server CLI flags, runtime environment variables and CUDA backend options, and each
   legacy environment spelling of a CUDA backend option has a row naming its option.
+* Engine and CUDA options have reference rows, audited option values and defaults match their parser contracts,
+  and shared CLI help points to the option reference.
 * First-party runtime sources route FLYX_* reads through the registry (core, apps) or backend options (backends);
   only the CUDA backend's table of its options' legacy environment spellings (kEnvAliases) reads names it computes.
 """
@@ -100,6 +102,64 @@ _CUDA_BACKEND = "backends/cuda/backend.cpp"
 def _cuda_env_aliases(src: str) -> list[tuple[str, str]]:
     m = re.search(r"\bkEnvAliases\[\]\s*=\s*\{(.*?)\n\};", src, re.S)
     return re.findall(r'\{"(FLYX_[A-Z0-9_]+)",\s*"([a-z0-9_]+)"', m.group(1)) if m else []
+
+
+def _check_backend_options(
+    doc: str, cuda_keys: set[str], engine_src: str, help_src: str, bad: list[str]
+) -> None:
+    heading = re.search(r"^## (\d+\. Backend Options .*)$", doc, re.M)
+    if not heading:
+        bad.append("docs/server.md: missing Backend Options section")
+        return
+    section = re.split(r"^## ", doc[heading.end():], maxsplit=1, flags=re.M)[0]
+    rows: dict[str, list[str]] = {}
+    for row in re.findall(r"^\|.*\|$", section, re.M):
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", row)[1:-1]]
+        if len(cells) == 4 and re.fullmatch(r"`[a-z0-9_]+`", cells[0]):
+            key = cells[0].strip("`")
+            if key in rows:
+                bad.append(f"docs/server.md: duplicate Backend Options row for `{key}`")
+            rows[key] = cells[1:]
+
+    # The engine strips these literal keys while interpreting the options or forwarding their typed equivalents.
+    engine_keys = set(re.findall(r'\bbackend_opt_strip\([^,\n]+,\s*"([a-z0-9_]+)"\)', engine_src))
+    for key in sorted((cuda_keys | engine_keys) - rows.keys()):
+        if key == "moe_vec_rounds" and "`moe_vec_rounds`" in rows.get("moe_nvfp4_rounds", ["", "", ""])[2]:
+            continue
+        bad.append(f"docs/server.md: missing Backend Options row for `{key}`")
+
+    # Focused contracts also exercised by the CUDA option parser and the engine's cost-fit tests.
+    contracts = {
+        "qsa_host": ("auto 0 1", "auto"),
+        "qsa_host_store": ("auto exact 0 q4_0 k8v4 sym4 nvfp4", "auto"),
+        "index_prec": ("fp32 fp16 fp8", "fp8"),
+        "expert_path": ("auto mapped hybrid cpu exact", "auto"),
+        "expert_cpu_planes": ("0 1", "1"),
+        "expert_path_cache": ("auto 0", "auto"),
+    }
+    for key, (values, default) in contracts.items():
+        if key not in rows:
+            continue  # reported above
+        options, documented_default, _ = rows[key]
+        if set(re.findall(r"`([^`]+)`", options)) != set(values.split()):
+            bad.append(f"docs/server.md: `{key}` must list these values: {values}")
+        if documented_default.strip("`") != default:
+            bad.append(f"docs/server.md: `{key}` default must be `{default}`")
+    if "cost_fit_long" in rows and rows["cost_fit_long"][:2] != ["`0`-`1`", "`0.1`"]:
+        bad.append("docs/server.md: `cost_fit_long` must document the range `0`-`1` and default `0.1`")
+    if "qsa_host_store" in rows and not re.search(r"`exact`\s*\(or `0`\)", rows["qsa_host_store"][0]):
+        bad.append("docs/server.md: list `0` as an alias for `exact` in the `qsa_host_store` row")
+    # These two eligibility rules are exercised by qwen4exp_cuda and qsa_load_plans.
+    if "qsa_host" in rows and "context exceeds the layer's sink" not in rows["qsa_host"][2]:
+        bad.append("docs/server.md: `qsa_host` must document the sink limit, including for forced hosting")
+    if "qsa_host_store" in rows and not re.search(
+        r"plain target keeps all QSA K/V on device.*`exact` store", rows["qsa_host_store"][2]
+    ):
+        bad.append("docs/server.md: `qsa_host_store` must document exact storage when adding drafting spills QSA K/V")
+
+    reference = f"docs/server.md#{_slugify(heading[1])}"
+    if reference not in help_src:
+        bad.append(f"apps/common/engine_flags.cpp: shared help must point to the backend option reference ({reference})")
 
 
 def _check_raw_env(root: Path, bad: list[str]) -> None:
@@ -219,12 +279,12 @@ def main(root: str) -> int:
         bad.append(f"{_CUDA_BACKEND}: failed to locate option_specs()")
     else:
         body = m_specs.group(1)
-        keys = set(re.findall(r'(?:_opt\(|^\s*\{)"([a-z0-9_]+)"', body, re.M))
+        keys = set(re.findall(r'_opt\("([a-z0-9_]+)"', body))
+        keys.update(re.findall(r'\{"([a-z0-9_]+)",\s*\[\]', body))
         if not keys:
             bad.append(f"{_CUDA_BACKEND}: failed to extract any CUDA backend options")
-        for key in sorted(keys):
-            if f"`{key}`" not in server_doc:
-                bad.append(f"docs/server.md: missing CUDA backend option `{key}` from {_CUDA_BACKEND}")
+    _check_backend_options(server_doc, keys, _read(os.path.join(root, "core/exec/engine.cpp")),
+                           _read(os.path.join(root, "apps/common/engine_flags.cpp")), bad)
     aliases = _cuda_env_aliases(cuda_src)
     if not aliases:
         bad.append(f"{_CUDA_BACKEND}: failed to locate the options' environment spellings (kEnvAliases)")

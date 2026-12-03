@@ -77,6 +77,7 @@ plan::AttentionCost measured() {
 }  // namespace
 
 int main() {
+  check(plan::LoadFitGuard{}.long_weight == 0.1, "cost_fit_long defaults to the documented long-request weight");
   flyx::test::print_passes = true;
   const plan::JointShape shape = nvfp4();
   plan::LoadFitGuard guard;

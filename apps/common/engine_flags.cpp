@@ -180,8 +180,11 @@ std::string engine_flags_help(int ctx) {
           : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
             "                       GPU and host memory hold together when that does not fit)\n";
   return ctx_line +
-         "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by free GPU memory; more is faster,\n"
-         "                       up to the backend's pass limit, which a longer one names at load)\n"
+         "  --prefill-chunk N    prompt rows per prefill pass (automatic base: 1024 to 4096 by GPU memory after\n"
+         "                       reserving session room; explicit widths must fit the backend's pass limit)\n"
+         "                       With automatic widths, an eligible long prompt can use a temporary workspace if\n"
+         "                       measured pass times show a gain after lending expert pages and taking them back\n"
+         "                       before decode.\n"
          "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
          "                       attention reads) or 16 (binary16, llama.cpp's); default 16 where 32 GB of GPU\n"
          "                       memory are left after the weights or on Llama models such as MiniCPM5 (where fp8\n"
@@ -218,6 +221,9 @@ std::string engine_flags_help(int ctx) {
          "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
          "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
+         "                       See qsa_host_store and index_prec for QSA, and expert_path and expert_cpu_planes\n"
+         "                       for expert offload. Values and defaults are in the option reference:\n"
+         "                       https://github.com/enwove/flyx/blob/main/docs/server.md#5-backend-options---backend-opt-kv\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
          "  --draft-trees        the drafter also drafts trees (DFlash2, DSpark: its candidates, best first; EAGLE-4:\n"

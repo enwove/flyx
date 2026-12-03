@@ -30,6 +30,11 @@ for args, begins in [(("--help",), "usage: flyx {run|"), (("-h",), "usage: flyx 
                      (("serve", "--help"), "usage: flyx serve"), (("monitor", "--help"), "usage: flyx monitor")]:
     rc, out, err = run(*args)
     assert rc == 0 and out.startswith(begins) and not err, (args, rc, out[:80], err[:200])
+    if args[0] != "monitor":
+        assert "docs/server.md#5-backend-options---backend-opt-kv" in out, (args, "missing backend option reference")
+        for key in ("qsa_host_store", "index_prec", "expert_path", "expert_cpu_planes"):
+            assert re.search(rf"\b{key}\b", out), (args, "missing backend option", key)
+        assert "measured pass times" in out and "before decode" in out and "more is faster" not in out, args
 
 for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown option --frobnicate"),
                    (("run", model, "-p", "hello", "-n"), "-n needs a value"),
@@ -47,6 +52,16 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
 
 rc, out, err = run("bench", "--help")
 assert rc == 0 and "--strict" in out and not err, (rc, out[:200], err[:200])
+
+# The engine validates the range and consumes this option before forwarding to cpu_ref,
+# whose option parser would reject it.
+for value in ("0", "0.1", "1", "-0.1", "1.1", "nan"):
+    rc, out, err = run("run", model, "--backend", "cpu_ref", "--ctx", "64", "-p", "hello", "-n", "1",
+                       "--backend-opt", f"cost_fit_long={value}")
+    if value in ("0", "0.1", "1"):
+        assert rc == 0, (value, rc, err)
+    else:
+        assert rc == 1 and "invalid cost_fit_long" in err, (value, rc, err)
 
 for cmd in ("run", "chat", "template", "serve"):
     for value in ("", "{", "{} trailing", "[]", '"text"', "1", "null", '{"enable_thinking":"false"}'):

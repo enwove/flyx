@@ -5943,6 +5943,30 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
 int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
                            flyx_backend_api& delegated);
 
+static void check_plan_environment() {
+  auto set = [](const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+  };
+  const std::string saved_plan = os::getenv_str(env::kPlan), saved_shadow = os::getenv_str(env::kPlanShadow);
+  for (const auto& [plan, shadow, want_shadow, want_live] :
+       {std::tuple{"", "", true, false}, std::tuple{"", "0", false, false}, std::tuple{"shadow", "0", false, false},
+        std::tuple{"shadow", "1", true, false}, std::tuple{"live", "0", true, true},
+        std::tuple{"off", "1", false, false}}) {
+    set(env::kPlan, plan);
+    set(env::kPlanShadow, shadow);
+    EngineOptions opt;
+    apply_environment(&opt);
+    flyx::test::check(opt.plan_shadow == want_shadow && opt.plan_live == want_live,
+                      std::string("FLYX_PLAN=") + plan + " with FLYX_PLAN_SHADOW=" + shadow);
+  }
+  set(env::kPlan, saved_plan.c_str());
+  set(env::kPlanShadow, saved_shadow.c_str());
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   // Isolate tests from the host machine's physical RAM, CMA, cgroup limits, and /proc/zoneinfo so results are
@@ -5983,6 +6007,7 @@ int main(int argc, char** argv) {
   }
   const std::string model = plans_only || widths_only || qsa_only || room_writer ? argv[2] : argv[1];
   const int backend_arg = room_writer ? 6 : (plans_only || widths_only || qsa_only ? 3 : 2);
+  if (!plans_only && !widths_only && !qsa_only && !room_writer) check_plan_environment();
 
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;

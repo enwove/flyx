@@ -26,6 +26,8 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "core/interfaces/atomic_file.h"
+#include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
 
@@ -2936,6 +2938,68 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
   return o;
 }
 
+void documented_options() {
+  const BackendOptions def = resolved("", {});
+  require(def.qsa_host == -1 && def.qsa_host_store == kQsaStoreAuto && def.kernels.index_prec == kIndexFp8 &&
+              def.expert_path == int(ExpertPath::automatic) && def.expert_cpu_planes && def.expert_path_cache == "auto",
+          "the documented backend option defaults");
+  for (const auto& [text, host] : {std::pair{"qsa_host=auto", -1}, std::pair{"qsa_host=0", 0},
+                                  std::pair{"qsa_host=1", 1}}) {
+    require(resolved(text, {}).qsa_host == host, text);
+  }
+  for (const auto& [text, store] :
+       {std::pair{"qsa_host_store=auto", kQsaStoreAuto}, std::pair{"qsa_host_store=exact", kQsaStoreExact},
+        std::pair{"qsa_host_store=0", kQsaStoreExact}, std::pair{"qsa_host_store=q4_0", kQsaStoreQ4_0},
+        std::pair{"qsa_host_store=k8v4", kQsaStoreK8V4}, std::pair{"qsa_host_store=sym4", kQsaStoreSym4},
+        std::pair{"qsa_host_store=nvfp4", kQsaStoreNvfp4}}) {
+    require(resolved(text, {}).qsa_host_store == store, text);
+  }
+  require(describe(resolved("qsa_host_store=0", {})) == "qsa_host_store=exact", "describe the alias canonically");
+  for (const auto& [text, prec] : {std::pair{"index_prec=fp8", kIndexFp8}, std::pair{"index_prec=fp16", kIndexFp16},
+                                  std::pair{"index_prec=fp32", kIndexFp32}}) {
+    require(resolved(text, {}).kernels.index_prec == prec, text);
+  }
+  for (const auto& [text, path] :
+       {std::pair{"expert_path=auto", ExpertPath::automatic}, std::pair{"expert_path=mapped", ExpertPath::mapped},
+        std::pair{"expert_path=hybrid", ExpertPath::hybrid}, std::pair{"expert_path=cpu", ExpertPath::cpu}}) {
+    require(resolved(text, {}).expert_path == int(path), text);
+  }
+  require(!resolved("expert_cpu_planes=0", {}).expert_cpu_planes &&
+              resolved("expert_cpu_planes=0,expert_cpu_planes=1", {}).expert_cpu_planes,
+          "expert_cpu_planes accepts both boolean values");
+}
+
+// Seed the disk cache for a real device identity so the repeat-load policy is tested without timing hardware.
+void expert_path_cache_off() {
+  CK(cudaSetDevice(0));
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("flyx-expert-path-cache-" + std::to_string(os::process_id()));
+  const auto opts = resolved(("expert_path_cache=" + os::from_path(dir)).c_str(), {});
+  const uint64_t key = expert_path_machine_key(opts);
+  const auto file = expert_path_file(dir, key);
+  struct Cleanup {
+    std::filesystem::path file;
+    ~Cleanup() {
+      std::error_code ignored;
+      std::filesystem::remove(file, ignored);
+      std::filesystem::remove(file.parent_path(), ignored);
+    }
+  } cleanup{file};
+  PathRates seed;
+  seed.link = 17;
+  seed.cpu_threads = seed.hybrid_threads = 1;
+  require(interfaces::write_file_atomic(file, encode_path_rates(key, seed)), "seed an expert path cache file");
+  const char* source = nullptr;
+  const auto first = expert_path_rates(opts, &source);
+  require(first.link == seed.link && std::strcmp(source, "cached") == 0, "first load reads configured disk cache");
+  require(std::filesystem::remove(file), "remove the disk cache record before the next load");
+  const BackendOptions disabled = resolved("expert_path_cache=0", {});
+  const auto second = expert_path_rates(disabled, &source);
+  require(second.link == first.link && std::strcmp(source, "kept") == 0 &&
+              expert_path_folder(disabled.expert_path_cache).empty() && std::filesystem::is_empty(dir),
+          "cache=0 skips disk but reuses matching in-process rates on a later load");
+}
+
 bool kernel_defaults(const KernelOptions& k) {
   const KernelOptions def;
   return k.sc_cluster == 8 && def.sc_cluster == 8 && !k.moe_vec && k.warm == 23 && def.warm == 23 &&
@@ -4299,6 +4363,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc > 1 && std::string(argv[1]) == "option-contracts") {
+      documented_options();
+      expert_path_cache_off();
+      return 0;
+    }
     {
       flyx_device_info dev{};
       require(flyx_backend_get_api()->probe(&dev) == 0 && dev.max_prefill_rows == kMaxPrefillRows,
