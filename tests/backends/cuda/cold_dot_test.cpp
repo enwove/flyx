@@ -88,6 +88,9 @@ int main() {
     PathRates r;
     r.link = 27.25, r.cpu = 58.5, r.exact = 41.125, r.cpu_threads = 7, r.hybrid_threads = 6;
     r.cpu_ggml = 58.5, r.cpu_gpu = 52.75, r.exact_vec = 41.125, r.exact_q8 = 47.5;
+    r.cpu_ggml_r1 = 42.5, r.cpu_ggml_r4 = 55.25, r.cpu_gpu_r1 = 38.0, r.cpu_gpu_r4 = 49.5;
+    r.link_mapped = 26.5, r.hybrid_link_vec = 21.0, r.hybrid_exact_vec = 31.5;
+    r.hybrid_link_q8 = 22.5, r.hybrid_exact_q8 = 35.0;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
     const std::string text = cuda::encode_path_rates(key, r);
     PathRates back, untouched;
@@ -96,12 +99,378 @@ int main() {
     test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link && back.cpu == r.cpu &&
                     back.exact == r.exact && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
                     back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
-                    back.exact_q8 == r.exact_q8 &&
+                    back.exact_q8 == r.exact_q8 && back.cpu_ggml_r1 == r.cpu_ggml_r1 &&
+                    back.cpu_ggml_r4 == r.cpu_ggml_r4 && back.cpu_gpu_r1 == r.cpu_gpu_r1 &&
+                    back.cpu_gpu_r4 == r.cpu_gpu_r4 && back.link_mapped == r.link_mapped &&
+                    back.hybrid_link_vec == r.hybrid_link_vec && back.hybrid_exact_vec == r.hybrid_exact_vec &&
+                    back.hybrid_link_q8 == r.hybrid_link_q8 && back.hybrid_exact_q8 == r.hybrid_exact_q8 &&
                     !cuda::decode_path_rates(text, key + 1, &untouched) &&
                     !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
-                "expert path rates: the file round-trips; another key or a broken checksum is not read");
+                "expert path rates: the v4 file round-trips; another key or a broken checksum is not read");
+    // M7: plan calibration machine ID stays pinned to v3 hash seed independent of rates cache version bumps, and
+    // returns 0 on empty identity strings.
+    {
+      const std::string id = "RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6";
+      const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
+      const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
+      test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v4 rates key) and maps empty to 0");
+    }
+    // L1: v4 decoder rejects trailing junk, extra fields, invalid versions/threads, and implausible extreme rates
+    // (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-range inputs; arithmetic
+    // degrades cleanly on extreme finite values.
+    {
+      auto with_sum = [](const std::string& body) {
+        char sum[40];
+        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                      static_cast<unsigned long long>(
+                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
+        return body + sum;
+      };
+      char key_hex[32];
+      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
+      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* visits,
+                           const char* hybrid) {
+        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
+               choices + "\nvisits " + visits + "\nhybrid " + hybrid + "\n";
+      };
+      const std::string valid_body =
+          make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5", "42.5 55.25 38.0 49.5",
+                    "26.5 21.0 31.5 22.5 35.0");
+      PathRates sentinel;
+      sentinel.link = 123.5;
+      auto rejected = [&](const std::string& bad) {
+        PathRates dst = sentinel;
+        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
+      };
+      test::check(rejected(text + "trailing\n") &&
+                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
+                      rejected(with_sum(valid_body + "extra 1\n")) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0 99.0"))),
+                  "L1: v4 decoder rejects trailing data after checksum or inside body without mutating *out");
+      test::check(rejected(with_sum(make_body("4", "1e300 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                              "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "1e9 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "-1.0 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 0 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4", "27.25 58.5 41.125 7 99999", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("40", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))) &&
+                      rejected(with_sum(make_body("4junk", "27.25 58.5 41.125 7 6", "58.5 52.75 41.125 47.5",
+                                                  "42.5 55.25 38.0 49.5", "26.5 21.0 31.5 22.5 35.0"))),
+                  "L1: v4 decoder rejects implausible rates, invalid thread counts, and bad versions even with valid sum");
+      PathRates bad_enc = r;
+      bad_enc.link = 1e9;
+      PathRates bad_thr = r;
+      bad_thr.cpu_threads = 0;
+      PathRates extreme{};
+      extreme.link = extreme.link_mapped = std::numeric_limits<double>::max();
+      extreme.cpu = extreme.cpu_r1 = extreme.cpu_r4 = std::numeric_limits<double>::max();
+      extreme.hybrid_link = extreme.hybrid_exact = std::numeric_limits<double>::max();
+      double em = 0, eh = 0, ec = 0;
+      cuda::expert_path_times(extreme, 4, &em, &eh, &ec);
+      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty() &&
+                      cuda::cpu_rate_at(extreme, 4) == 0.0 && std::isinf(em) && std::isinf(eh) && std::isinf(ec) &&
+                      cuda::choose_expert_path(extreme, 4) == ExpertPath::mapped,
+                  "L1: encoder refuses out-of-range inputs and arithmetic degrades safely on DBL_MAX");
+    }
+
+    // Round-shape pricing: visit-level CPU rate interpolates linearly in 1/R between R=1 and R=4, bounded by r.cpu.
+    // On a PCIe 5.0 x16 Windows host with DDR5 headroom, R=1 picks hybrid while R=4 picks cpu; saturated DDR stays
+    // mapped at R=1; on a slower link (PCIe 5.0 x8 / PCIe 4.0 x16), cpu wins at both R=1 and R=4.
+    {
+      PathRates win5;
+      win5.link = 57.8;
+      win5.link_mapped = 53.5;
+      win5.cpu = 68.9;
+      win5.cpu_r1 = 56.8;
+      win5.cpu_r4 = 69.4;
+      win5.exact = 60.0;
+      win5.hybrid_link = 32.4;
+      win5.hybrid_exact = 58.2;
+      const double r1 = cuda::cpu_rate_at(win5, 1), r2 = cuda::cpu_rate_at(win5, 2),
+                   r4 = cuda::cpu_rate_at(win5, 4), r8 = cuda::cpu_rate_at(win5, 8);
+      test::check(std::abs(r1 - 56.8) < 1e-9 && std::abs(r4 - 69.4) < 1e-9 && r1 < r2 && r2 < r4 &&
+                      r8 <= std::max(win5.cpu, win5.cpu_r4) + 1e-9,
+                  "cpu_rate_at: exact endpoints at R=1/R=4 and monotonic 1/R interpolation bounded by streaming rate");
+      test::check(cuda::choose_expert_path(win5, 1) == ExpertPath::hybrid &&
+                      cuda::choose_expert_path(win5, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(win5, 4, false) == ExpertPath::hybrid,
+                  "expert path: R=1 picks hybrid on fast link with DDR headroom, R=4 picks cpu, guard falls back to hybrid");
+      // Saturated DDR (concurrent GPU+CPU offers no headroom over solo mapped read) with slower R=1 visit rate:
+      // stays mapped at R=1 (and on guard fallback), picks cpu at R=4.
+      PathRates sat = win5;
+      sat.cpu_r1 = 34.0;
+      sat.cpu_r4 = 48.0;
+      sat.hybrid_link = 32.0;
+      sat.hybrid_exact = 22.0;
+      test::check(cuda::choose_expert_path(sat, 1) == ExpertPath::mapped &&
+                      cuda::choose_expert_path(sat, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(sat, 4, false) == ExpertPath::mapped,
+                  "expert path: saturated DDR stays mapped at R=1 (and on guard fallback) while R=4 picks cpu");
+      // Slower link (PCIe 5.0 x8 / PCIe 4.0 x16): CPU visit rate beats hybrid at both R=1 and R=4.
+      PathRates lin_x8;
+      lin_x8.link = 28.9;
+      lin_x8.link_mapped = 27.0;
+      lin_x8.cpu = 79.8;
+      lin_x8.cpu_r1 = 65.0;
+      lin_x8.cpu_r4 = 78.0;
+      lin_x8.exact = 65.0;
+      lin_x8.hybrid_link = 26.9;
+      lin_x8.hybrid_exact = 63.2;
+      test::check(cuda::choose_expert_path(lin_x8, 1) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(lin_x8, 4) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(lin_x8, 1, false) == ExpertPath::hybrid,
+                  "expert path: CPU wins at both R=1 and R=4 on x8 link, guard falls back to hybrid");
+      // M5: partial visit rates (only cpu_r4 populated, or only cpu_r1, or link_mapped without link) degrade cleanly.
+      PathRates only_r4;
+      only_r4.cpu = 80.0;
+      only_r4.cpu_r4 = 64.0;
+      test::check(std::abs(cuda::cpu_rate_at(only_r4, 1) - 64.0) < 1e-12 &&
+                      std::abs(cuda::cpu_rate_at(only_r4, 4) - 64.0) < 1e-12,
+                  "expert path: cpu_rate_at uses cpu_r4 when cpu_r1 is missing");
+      PathRates only_r1;
+      only_r1.cpu = 80.0;
+      only_r1.cpu_r1 = 35.0;
+      test::check(std::abs(cuda::cpu_rate_at(only_r1, 1) - 35.0) < 1e-12 &&
+                      std::abs(cuda::cpu_rate_at(only_r1, 4) - 35.0) < 1e-12,
+                  "expert path: cpu_rate_at uses cpu_r1 when cpu_r4 is missing");
+      PathRates mapped_only = lin_x8;
+      mapped_only.link = 0;
+      test::check(cuda::choose_expert_path(mapped_only, 1) == ExpertPath::cpu &&
+                      cuda::choose_expert_path(mapped_only, 1, false) == ExpertPath::hybrid,
+                  "expert path: choose_expert_path honors link_mapped even when r.link is 0");
+      // M6 + R2-M5: byte-weighted gate|up share across homogeneous, mixed-precision, separate gate/up,
+      // hybrid-ineligible, mixed-eligibility, and mapped_cold_split-redistributed MoE layers.
+      {
+        flyx_tensor_view t_gu{}, t_gate{}, t_up{}, t_down_nvfp4{}, t_down_q8{};
+        t_gu.dtype = FLYX_DT_GGML_NVFP4;
+        t_gu.ndim = 3;
+        t_gu.shape[0] = 8;
+        t_gu.shape[1] = 512;
+        t_gu.shape[2] = 256;
+        t_gu.nbytes = 7200;
+        t_gate.dtype = FLYX_DT_GGML_NVFP4;
+        t_gate.ndim = 3;
+        t_gate.shape[0] = 8;
+        t_gate.shape[1] = 256;
+        t_gate.shape[2] = 256;
+        t_gate.nbytes = 3600;
+        t_up = t_gate;
+        t_down_nvfp4.dtype = FLYX_DT_GGML_NVFP4;
+        t_down_nvfp4.ndim = 3;
+        t_down_nvfp4.shape[0] = 8;
+        t_down_nvfp4.shape[1] = 256;
+        t_down_nvfp4.shape[2] = 256;
+        t_down_nvfp4.nbytes = 3600;
+        t_down_q8.dtype = FLYX_DT_GGML_Q8_0;
+        t_down_q8.ndim = 3;
+        t_down_q8.shape[0] = 8;
+        t_down_q8.shape[1] = 256;
+        t_down_q8.shape[2] = 256;
+        t_down_q8.nbytes = 6800;
+
+        flyx_tensor_view t_gu_128 = t_gu;  // hidden=128 fails hidden % 256 == 0 hybrid check
+        t_gu_128.shape[2] = 128;
+        t_gu_128.nbytes = 7200;
+        flyx_tensor_view t_gu_128_big = t_gu_128;  // larger layer evicted first by mapped_cold_split
+        t_gu_128_big.shape[0] = 16;
+        t_gu_128_big.nbytes = 14400;
+        flyx_tensor_view t_gu_256_small = t_gu;
+        t_gu_256_small.shape[0] = 16;
+        t_gu_256_small.nbytes = 7200;
+        flyx_tensor_view t_up_q8 = t_up;
+        t_up_q8.dtype = FLYX_DT_GGML_Q8_0;
+        flyx_tensor_view t_up_bad_n = t_up;
+        t_up_bad_n.shape[1] = 128;
+
+        flyx_weight ws[10]{};
+        ws[0].t = &t_gu;
+        ws[1].t = &t_down_nvfp4;
+        ws[2].t = &t_down_q8;
+        ws[3].t = &t_gate;
+        ws[4].t = &t_up;
+        ws[5].t = &t_gu_128;
+        ws[6].t = &t_gu_128_big;
+        ws[7].t = &t_gu_256_small;
+        ws[8].t = &t_up_q8;
+        ws[8].activations = FLYX_ACT_Q8;
+        ws[9].t = &t_up_bad_n;
+
+        flyx_block b_hom{};
+        b_hom.kind = FLYX_BLOCK_MOE;
+        b_hom.moe.hidden = 256;
+        b_hom.moe.n_experts = 8;
+        b_hom.moe.top_k = 2;
+        b_hom.moe.gate_up = 0;
+        b_hom.moe.down = 1;
+        flyx_model_desc d_hom{};
+        d_hom.n_blocks = 1;
+        d_hom.blocks = &b_hom;
+        d_hom.n_weights = 10;
+        d_hom.weights = ws;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_hom, 4) - (2.0 / 3.0)) < 1e-12 &&
+                        std::abs(cuda::nvfp4_expert_gu_share(d_hom, 8) - (2.0 / 3.0)) < 1e-12,
+                    "M6: homogeneous NVFP4 gu_share == 2/3 (and falls back to 2/3 when all resident)");
+        flyx_block b_mix = b_hom;
+        b_mix.moe.down = 2;  // Q8_0 down: 7200 / (7200 + 6800) = 18 / 35
+        flyx_model_desc d_mix = d_hom;
+        d_mix.blocks = &b_mix;
+        const double want_mix = 7200.0 / (7200.0 + 6800.0);
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_mix, 4) - want_mix) < 1e-12,
+                    "M6: mixed NVFP4 gate|up + Q8_0 down uses byte-weighted gu_share");
+        flyx_block b_sep{};
+        b_sep.kind = FLYX_BLOCK_MOE;
+        b_sep.moe.hidden = 256;
+        b_sep.moe.n_experts = 8;
+        b_sep.moe.top_k = 2;
+        b_sep.moe.separate_gate_up = 1;
+        b_sep.moe.gate = 3;
+        b_sep.moe.up = 4;
+        b_sep.moe.down = 2;
+        flyx_model_desc d_sep = d_hom;
+        d_sep.blocks = &b_sep;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_sep, 4) - want_mix) < 1e-12,
+                    "M6: separate gate + up sums both tensors against down");
+
+        // R2-M5 (1): hidden=128 fails hybrid's hidden%256==0 predicate -> gu_share == 0 and stays mapped even when
+        // concurrent hybrid rate is 2x link.
+        flyx_block b_inelig = b_hom;
+        b_inelig.moe.hidden = 128;
+        b_inelig.moe.gate_up = 5;
+        flyx_model_desc d_inelig = d_hom;
+        d_inelig.blocks = &b_inelig;
+        test::check(cuda::nvfp4_expert_gu_share(d_inelig, 4) == 0.0,
+                    "R2-M5: hidden=128 NVFP4 layer is hybrid-ineligible (gu_share == 0)");
+        test::check(cuda::nvfp4_expert_gu_share(d_hom, 4, true, 0) == 0.0,
+                    "R2-M5: NVFP4 under MMA rounds (rounds=0) is hybrid-ineligible (gu_share == 0)");
+
+        // R2-M5 (2): separate gate/up with mismatched input precision (vec f32 NVFP4 + q8 Q8_0) or mismatched N.
+        flyx_block b_sep_f32_mismatch = b_sep;
+        b_sep_f32_mismatch.moe.up = 8;
+        flyx_model_desc d_sep_mis = d_hom;
+        d_sep_mis.blocks = &b_sep_f32_mismatch;
+        test::check(cuda::nvfp4_expert_gu_share(d_sep_mis, 4, true, 1) == 0.0 &&
+                        cuda::nvfp4_expert_gu_share(d_sep_mis, 4, true, 2) > 0.0,
+                    "R2-M5: separate NVFP4+Q8_0 rejects mismatched f32/q8 inputs under vec (rounds=1) and accepts q8");
+        flyx_block b_sep_n_mismatch = b_sep;
+        b_sep_n_mismatch.moe.up = 9;
+        flyx_model_desc d_sep_nmis = d_hom;
+        d_sep_nmis.blocks = &b_sep_n_mismatch;
+        test::check(cuda::nvfp4_expert_gu_share(d_sep_nmis, 4) == 0.0,
+                    "R2-M5: separate gate/up with mismatched output width N is hybrid-ineligible");
+
+        // R2-M5 (3): mixed-eligibility model charges ineligible layer's gate|up to serial bucket (7200 / 21600 = 1/3).
+        flyx_block bs_mixed[2] = {b_hom, b_inelig};
+        flyx_model_desc d_mixed_elig = d_hom;
+        d_mixed_elig.n_blocks = 2;
+        d_mixed_elig.blocks = bs_mixed;
+        test::check(std::abs(cuda::nvfp4_expert_gu_share(d_mixed_elig, 4) - (1.0 / 3.0)) < 1e-12,
+                    "R2-M5: mixed eligible + ineligible layers weight only eligible gate|up bytes");
+
+        // R2-M5 (4): mapped_cold_split consolidation (16 experts, top_k=2, gpu_experts=15 => total cold=2,
+        // rows_per_expert_route=8 => spread=1 => larger ineligible layer takes all 2 cold experts, smaller eligible
+        // layer stays all-hot => effective gu_share == 0.0).
+        flyx_block bs_redist[2]{};
+        bs_redist[0].kind = FLYX_BLOCK_MOE;
+        bs_redist[0].moe.hidden = 128;
+        bs_redist[0].moe.n_experts = 16;
+        bs_redist[0].moe.top_k = 2;
+        bs_redist[0].moe.gate_up = 6;  // 14400 bytes -> larger -> evicted first
+        bs_redist[0].moe.down = 1;
+        bs_redist[1].kind = FLYX_BLOCK_MOE;
+        bs_redist[1].moe.hidden = 256;
+        bs_redist[1].moe.n_experts = 16;
+        bs_redist[1].moe.top_k = 2;
+        bs_redist[1].moe.gate_up = 7;  // 7200 bytes -> smaller -> stays all-hot under mapped_cold_split
+        bs_redist[1].moe.down = 1;
+        flyx_model_desc d_redist = d_hom;
+        d_redist.n_blocks = 2;
+        d_redist.blocks = bs_redist;
+        test::check(cuda::nvfp4_expert_gu_share(d_redist, 15) == 0.0,
+                    "R2-M5: mapped_cold_split evicting only the larger ineligible layer yields gu_share == 0");
+
+        // Verify smaller gu_share increases hybrid time (less of the expert benefits from CPU overlap) and can flip
+        // hybrid -> mapped when down dominates or no gate|up is hybrid-eligible.
+        PathRates hy;
+        hy.link = hy.link_mapped = 40.0;
+        hy.cpu = hy.cpu_r1 = hy.cpu_r4 = 10.0;  // keep CPU out of contention
+        hy.hybrid_link = 40.0;
+        hy.hybrid_exact = 40.0;  // 2x aggregate on gate|up => at gu=2/3 speedup is 1 / (1/3 + 1/3) = 1.5x > 1.25x
+        double m1, h1, c1, m2, h2, c2;
+        cuda::expert_path_times(hy, 1, &m1, &h1, &c1, 2.0 / 3.0);
+        cuda::expert_path_times(hy, 1, &m2, &h2, &c2, 0.30);  // at gu=0.30 speedup is 1 / (0.15 + 0.70) = 1.176x < 1.25x
+        test::check(h2 > h1 && cuda::choose_expert_path(hy, 1, true, 2.0 / 3.0) == ExpertPath::hybrid &&
+                        cuda::choose_expert_path(hy, 1, true, 0.30) == ExpertPath::mapped &&
+                        cuda::choose_expert_path(hy, 1, true, cuda::nvfp4_expert_gu_share(d_inelig, 4)) ==
+                            ExpertPath::mapped,
+                    "M6+R2-M5: ineligible or low gu_share keeps mapped over hybrid");
+      }
+      // L3/N1: edge hints (0, negative, INT_MAX), uncapped R=8 ceiling, slow-wide noise guard, strict 1.25x hybrid
+      // threshold, and inclusive 0.70/0.85 CPU thresholds.
+      {
+        PathRates climb;
+        climb.cpu = 80.0;
+        climb.cpu_r1 = 10.0;
+        climb.cpu_r4 = 60.0;
+        // Exact analytical reciprocal-rate values: R=1 -> 10, R=2 -> 22.5, R=4 -> 60, R=8 -> capped at 80, INT_MAX -> 80.
+        test::check(std::abs(cuda::cpu_rate_at(climb, 0) - 10.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, -5) - 10.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 2) - 22.5) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 4) - 60.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, 8) - 80.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(climb, INT_MAX) - 80.0) < 1e-12,
+                    "L3: cpu_rate_at normalizes R<=0 to R=1, matches analytical 1/R curve, and caps R>=8/INT_MAX");
+        PathRates slow_wide;
+        slow_wide.cpu = 80.0;
+        slow_wide.cpu_r1 = 50.0;
+        slow_wide.cpu_r4 = 40.0;
+        test::check(std::abs(cuda::cpu_rate_at(slow_wide, 4) - 40.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(slow_wide, 8) - 40.0) < 1e-12 &&
+                        std::abs(cuda::cpu_rate_at(slow_wide, INT_MAX) - 40.0) < 1e-12,
+                    "L3: slow-wide (r4 < r1) noise guard never extrapolates slower past R=4");
+        // Strict 1.25x hybrid threshold: at gu=2/3, mapped=1/40, hybrid=1/50 gives mapped/hybrid = 1.25 exactly.
+        // Solve (2/3)/agg + (1/3)/40 = 1/50 => (2/3)/agg = 1/50 - 1/120 = 7/600 => agg = 400/7.
+        PathRates hy_eq;
+        hy_eq.link = hy_eq.link_mapped = 40.0;
+        hy_eq.cpu = hy_eq.cpu_r1 = hy_eq.cpu_r4 = 1.0;
+        hy_eq.hybrid_link = 200.0 / 7.0;
+        hy_eq.hybrid_exact = 200.0 / 7.0;
+        PathRates hy_over = hy_eq;
+        hy_over.hybrid_exact += 0.01;
+        test::check(cuda::choose_expert_path(hy_eq, 1) == ExpertPath::mapped &&
+                        cuda::choose_expert_path(hy_over, 1) == ExpertPath::hybrid,
+                    "L3: hybrid requires strict >1.25x gain over mapped (exact 1.25x stays mapped)");
+        // Inclusive 0.70 CPU vs mapped boundary.
+        PathRates cm_eq;
+        cm_eq.link = cm_eq.link_mapped = 50.0;
+        cm_eq.cpu = cm_eq.cpu_r1 = cm_eq.cpu_r4 = 35.0;  // 0.70 * 50.0
+        PathRates cm_below = cm_eq;
+        cm_below.cpu = cm_below.cpu_r1 = cm_below.cpu_r4 = 34.999;
+        test::check(cuda::choose_expert_path(cm_eq, 1) == ExpertPath::cpu &&
+                        cuda::choose_expert_path(cm_below, 1) == ExpertPath::mapped,
+                    "L3: CPU vs mapped boundary is inclusive at 0.70x");
+        // Inclusive 0.85 CPU vs qualifying hybrid boundary: mapped=40, agg=80 => hybrid time = (2/3)/80 + (1/3)/40 = 1/60,
+        // hybrid rate = 60 (> 1.25*40 = 50), so 0.85 * 60 = 51.0 exactly.
+        PathRates ch_eq;
+        ch_eq.link = ch_eq.link_mapped = 40.0;
+        ch_eq.hybrid_link = 40.0;
+        ch_eq.hybrid_exact = 40.0;
+        ch_eq.cpu = ch_eq.cpu_r1 = ch_eq.cpu_r4 = 51.0;
+        PathRates ch_below = ch_eq;
+        ch_below.cpu = ch_below.cpu_r1 = ch_below.cpu_r4 = 50.999;
+        test::check(cuda::choose_expert_path(ch_eq, 1) == ExpertPath::cpu &&
+                        cuda::choose_expert_path(ch_below, 1) == ExpertPath::hybrid,
+                    "L3: CPU vs qualifying hybrid boundary is inclusive at 0.85x");
+      }
+    }
 
     // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
     // output at every placement, what a choice leaves out, and the predicted cold time from that choice's own rates.
@@ -123,16 +492,16 @@ int main() {
     test::check(cuda::expert_choice_caveat(mapped).empty() && cuda::expert_choice_caveat(cpu_gpu).empty() &&
                     !cuda::expert_choice_caveat(hyb_mma).empty() && !cuda::expert_choice_caveat(cpu_half).empty(),
                 "expert choice: what a choice leaves out");
-    double m, h, c;
-    PathRates own = r;
-    own.cpu = r.cpu_ggml, own.exact = r.exact_q8;  // the hybrid under q8: its q8 kernel beside the CPU's reads
-    cuda::expert_path_times(own, &m, &h, &c);
-    test::check(cuda::expert_choice_seconds_per_byte(r, cpu_gpu) == 1 / r.cpu_gpu &&
-                    cuda::expert_choice_seconds_per_byte(r, cpu_ggml) == 1 / r.cpu_ggml &&
-                    cuda::expert_choice_seconds_per_byte(r, hyb_q8) == h &&
-                    cuda::expert_choice_seconds_per_byte(r, mapped) == 1 / r.link &&
-                    cuda::expert_choice_seconds_per_byte(r, hyb_mma) == 1 / r.link,
-                "expert choice: predicted cold time from the choice's own rates (the hybrid pairs nothing with mma)");
+    // Independent analytical hybrid formula: (2/3)/(hybrid_link_q8 + hybrid_exact_q8) + (1/3)/link_mapped.
+    const double want_hyb_q8 = (2.0 / 3.0) / (r.hybrid_link_q8 + r.hybrid_exact_q8) + (1.0 / 3.0) / r.link_mapped;
+    test::check(std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
+                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
+                "expert choice: predicted cold time (s/GB) matches independent analytical formulas per choice and row "
+                "count");
 
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): q8x on an NVFP4
     // expert file, the tensor cores, fast SiTU and ggml's order elsewhere; a given option keeps its value and the

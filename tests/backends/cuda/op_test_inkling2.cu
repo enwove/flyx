@@ -2514,6 +2514,45 @@ void test_inkling2_moe() {
     cudaFree(weights);
   }
 
+  // Force the merge to take 32 consecutive heads from one warp, then use equal scores from other warps.
+  // Nonfinite softmax rows also tie at the bottom while retaining their NaN weights.
+  {
+    constexpr int R = 5, E = 512, top_k = 48;
+    const double inf = std::numeric_limits<double>::infinity();
+    Vec logits(R * E, -10000.0);
+    std::fill_n(logits.begin(), 32, 10000.0);
+    std::fill_n(logits.begin() + E, E, -inf);
+    for (int e : {31, 32, 63, 64}) logits[E + e] = 10000.0;
+    logits[3 * E - 1] = inf;
+    logits[4 * E - 1] = std::numeric_limits<double>::quiet_NaN();
+    std::fill_n(logits.begin() + 4 * E, E, -inf);
+    float* dl = up(logits);
+    int* di = dev<int>(R * top_k);
+    float* dw = dev<float>(R * top_k);
+    moe_route(dl, nullptr, R, E, top_k, false, true, 1e-20f, 1.f, di, dw, TL);
+    const auto got_i = down_i(di, R * top_k);
+    const Vec got_w = down(dw, R * top_k);
+    for (int r = 0; r < 2; ++r) {
+      std::vector<int> want_i(top_k);
+      Vec want_w(top_k);
+      ops::moe_route(&logits[r * E], nullptr, E, top_k, false, true, 1e-20, 1.0, want_i.data(), want_w.data());
+      const std::string what = "moe_route softmax extreme row " + std::to_string(r);
+      if (!std::equal(want_i.begin(), want_i.end(), got_i.begin() + r * top_k))
+        throw std::runtime_error(what + " ranks");
+      expect(what + " weights", Vec(got_w.begin() + r * top_k, got_w.begin() + (r + 1) * top_k), want_w, 1e-5);
+    }
+    for (int r = 2; r < R; ++r) {
+      for (int k = 0; k < top_k; ++k) {
+        if (got_i[r * top_k + k] != k || !std::isnan(got_w[r * top_k + k]))
+          throw std::runtime_error("moe_route nonfinite softmax row " + std::to_string(r) + " rank " +
+                                   std::to_string(k));
+      }
+    }
+    cudaFree(dl);
+    cudaFree(di);
+    cudaFree(dw);
+  }
+
   // Exact tie-breaking across warps (including 31/32 and 63/64 boundaries), partial-warp E in {1, 17, 33, 60, 511},
   // top_k == E, multi-warp top_k > 32, E > 512 fallback, direct bit-for-bit parity between k_moe_route_512 and
   // k_moe_route for both sigmoid and softmax, and Gate 4 row-count invariance.

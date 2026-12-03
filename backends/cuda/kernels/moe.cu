@@ -222,7 +222,7 @@ __global__ void __launch_bounds__(512)
     float cv = lane < nw ? s_v[lane][0] : -INFINITY;
     int cid = lane < nw ? s_id[lane][0] : (E + 1024 + lane);
     float cp = lane < nw ? s_p[lane][0] : 0.f;
-    int pos = 0;
+    int next = 1;
     float sum_w = 0.f;
     for (int k = 0; k < top_k; ++k) {
       float bv = cv, bp = cp;
@@ -246,11 +246,13 @@ __global__ void __launch_bounds__(512)
         sum_w += bp;
       }
       if (lane == bsrc && lane < nw) {
-        ++pos;
-        if (pos < 32) {
-          cv = s_v[lane][pos];
-          cid = s_id[lane][pos];
-          cp = s_p[lane][pos];
+        // Slot zero is already in the head. Load from the next unread slot before advancing it.
+        // CUDA 13.0 ptxas for sm_90 can advance a pre-incremented shared-load index twice.
+        if (next < 32) {
+          cv = s_v[lane][next];
+          cid = s_id[lane][next];
+          cp = s_p[lane][next];
+          ++next;
         } else {
           cv = -INFINITY;
           cid = E + 1024 + lane;

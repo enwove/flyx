@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/prefill_slab.h"
 
 using namespace flyx::cuda;
 
@@ -773,9 +774,7 @@ void prefill_vmm_reclaim(flyx_bmodel* m) {
   if (!slab || slab->kept.empty() || !v.missing.empty()) return;
   const size_t have = slab->handles.size(), held = slab->held();
   const size_t keep = held > have ? std::min(slab->kept.size(), held - have) : 0;
-  for (size_t i = keep; i < slab->kept.size(); ++i)
-    if (slab->kept[i]) v.release(CUmemGenericAllocationHandle(slab->kept[i]));
-  slab->kept.resize(keep);
+  reclaim_prefill_tail(slab->kept, keep, [&](auto h) { return v.release(h) == CUDA_SUCCESS; });
   m->prefill_bytes = (slab->handles.size() + slab->kept.size()) * slab->gran;
 }
 
@@ -792,18 +791,27 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
     // The pieces past the narrower slab: unmapped here; released but where a pool still maps them (kept, in order,
     // before the ones an earlier narrowing kept): released while a pool maps one, the device would keep it anyway and
     // a wider slab would make another beside it.
-    const size_t held = slab->held();
     std::vector<unsigned long long> tail(slab->handles.begin() + std::ptrdiff_t(want), slab->handles.end());
     tail.insert(tail.end(), slab->kept.begin(), slab->kept.end());
     // Wait for any in-flight default-stream memset or kernel reading the slab before unmapping its tail pages.
     CK(cudaDeviceSynchronize());
-    for (size_t i = want; i < have; ++i) v.unmap(va + i * g, g);
+    const CUresult result = unmap_prefill_tail(
+        want, have, [&](size_t i) { return v.unmap(va + i * g, g); },
+        [&](size_t begin, size_t end) {
+          for (size_t i = begin; i < end; ++i) {
+            if (v.map(va + i * g, g, 0, slab->handles[i], 0) != CUDA_SUCCESS)
+              throw InvalidDeviceMapping("could not restore a prefill slab mapping");
+          }
+          CUmemAccessDesc access{};
+          access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+          access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+          if (v.set_access(va + begin * g, (end - begin) * g, &access, 1) != CUDA_SUCCESS)
+            throw InvalidDeviceMapping("could not restore access to the prefill slab");
+        });
+    piece_check(result, "unmapping the prefill slab's tail", total);
     slab->handles.resize(want);
-    slab->kept.clear();
-    for (size_t i = 0; i < tail.size(); ++i) {
-      if (want + i < held) slab->kept.push_back(tail[i]);
-      else if (tail[i]) v.release(CUmemGenericAllocationHandle(tail[i]));
-    }
+    slab->kept = std::move(tail);
+    prefill_vmm_reclaim(m);
   } else if (want > have) {
     CUmemAllocationProp dp{};
     dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -1054,6 +1062,7 @@ double lane_rate_probe(const void* host, void* dev, size_t bytes, cudaStream_t s
 }  // namespace
 
 void flyx_seq::pool_finish() {
+  // build_seq holds prefill_mu through sizing, holding and mapping the shared slab.
   if (staging.empty()) return;  // no cache in tiers: the copy, if any, has only its device home
   const Vmm& v = vmm();
   if (!v.missing.empty()) throw std::runtime_error("K/V in host memory: " + v.missing);
@@ -1178,8 +1187,8 @@ void flyx_seq::pool_finish() {
     check(v.map(va + i * v.gran, v.gran, 0, h, 0), "mapping the stagings");
   }
   if (shared_pieces > 0) {
-    shared_prefill = slab;
     slab->hold(shared_pieces);
+    shared_prefill = slab;
     for (size_t i = 0; i < shared_pieces; ++i)
       check(v.map(va + (owned_pieces + i) * v.gran, v.gran, 0,
                   CUmemGenericAllocationHandle(shared_prefill->handles[i]), 0),
@@ -1696,6 +1705,83 @@ size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_
   need = round_up(need, std::max<size_t>(1, gran));
   if (need > staging_bytes && prefill_avail > 0) return need - std::min(prefill_avail, need - staging_bytes);
   return std::max(staging_bytes, need);
+}
+
+namespace {
+
+CopyRingTiming measure_copy_graphs(int chunks) {
+  constexpr size_t bytes = 16ull << 20;  // the host link probe's smaller transfer
+  void *host = nullptr, *device = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t begin = nullptr, end = nullptr;
+  CopyRingTiming out;
+  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
+      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+      cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
+    std::memset(host, 0, bytes);
+    auto time_graph = [&](int copies, bool compute) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      double best = 0;
+      if (cudaGraphCreate(&graph, 0) != cudaSuccess) return best;
+      bool ok = true;
+      cudaGraphNode_t tail = nullptr;
+      for (int i = 0; ok && i < copies; ++i) {
+        cudaGraphNode_t node = nullptr;
+        const size_t part = bytes / copies, offset = part * i;
+        ok = cudaGraphAddMemcpyNode1D(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0,
+                                      static_cast<char*>(device) + offset, static_cast<char*>(host) + offset,
+                                      part, cudaMemcpyHostToDevice) == cudaSuccess;
+        tail = node;
+      }
+      // Repeated device writes provide a second lane with work between copies. Compare the same lane alone and
+      // running independently of the copy, so neither its launch overhead nor its bandwidth is assumed.
+      tail = nullptr;
+      for (int i = 0; ok && compute && i < chunks; ++i) {
+        cudaGraphNode_t node = nullptr;
+        cudaMemsetParams fill{};
+        fill.dst = static_cast<char*>(device) + bytes;
+        fill.elementSize = 4;
+        fill.width = bytes / 4;
+        fill.height = 1;
+        ok = cudaGraphAddMemsetNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &fill) == cudaSuccess;
+        tail = node;
+      }
+      ok = ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+           cudaGraphLaunch(exec, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+      for (int i = 0; ok && i < 3; ++i) {
+        float ms = 0;
+        ok = cudaEventRecord(begin, stream) == cudaSuccess && cudaGraphLaunch(exec, stream) == cudaSuccess &&
+             cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, begin, end) == cudaSuccess;
+        if (ok && ms > 0 && (best == 0 || ms < best)) best = ms;
+      }
+      cudaStreamSynchronize(stream);
+      if (exec) cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      return best;
+    };
+    const double whole = time_graph(1, false), split = time_graph(chunks, false);
+    const double device_only = time_graph(0, true), overlapped = time_graph(1, true);
+    if (whole > 0 && split > 0 && device_only > 0 && overlapped > 0)
+      out = {bytes / whole, std::max(0.0, (split - whole) / (chunks - 1)),
+             std::clamp((whole + device_only - overlapped) / std::min(whole, device_only), 0.0, 1.0)};
+  }
+  if (end) cudaEventDestroy(end);
+  if (begin) cudaEventDestroy(begin);
+  if (stream) cudaStreamDestroy(stream);
+  if (device) cudaFree(device);
+  if (host) cudaFreeHost(host);
+  cudaGetLastError();
+  return out;
+}
+
+}  // namespace
+
+CopyRingTiming flyx::cuda::copy_ring_timing(int chunks) {
+  static const CopyRingTiming timing = measure_copy_graphs(chunks);
+  return timing;
 }
 
 bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted, int copies,

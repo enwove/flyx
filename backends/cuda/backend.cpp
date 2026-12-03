@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/layers.h"
@@ -23,9 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <mutex>
-#include <tuple>
 #include <vector>
 
 namespace flyx::cuda {
@@ -170,11 +169,27 @@ int fail_device_lost() {
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
-  if (context_failed(&device)) {
+  const bool bad_mapping = dynamic_cast<const InvalidDeviceMapping*>(&e) != nullptr;
+  if (bad_mapping || context_failed(&device)) {
+    {
+      std::lock_guard<std::mutex> lock(g_device_lost_mu);
+      if (g_device_lost_why.empty()) {
+        if (bad_mapping)
+          g_device_lost_why = "the GPU's CUDA address space could not be restored (" + what + e.what() +
+                              "); restart flyx";
+        else
+          g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                              "); every later call on the GPU fails the same way: restart flyx";
+      }
+    }
+    g_device_lost.store(true, std::memory_order_release);
+    return fail_device_lost();
+  }
+  if (dynamic_cast<const CudaContextFatal*>(&e)) {
     {
       std::lock_guard<std::mutex> lock(g_device_lost_mu);
       if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
                             "); every later call on the GPU fails the same way: restart flyx";
     }
     g_device_lost.store(true, std::memory_order_release);
@@ -1093,12 +1108,12 @@ int probe(flyx_device_info* out) {
                 ", and the CUDA forward-compatibility driver in use runs on data-center GPUs only: update the driver");
   if (e != cudaSuccess || n == 0) return fail(std::string("no CUDA device: ") + cudaGetErrorString(e));
   cudaDeviceProp prop{};
-  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return fail("cannot query device 0");
+  if (cudaGetDeviceProperties(&prop, kBackendDevice) != cudaSuccess) return fail("cannot query device 0");
   if (prop.major < 8) return fail(std::string(prop.name) + ": needs compute capability 8.0 or newer");
   if (!device_supported())
     return fail(std::string(prop.name) + " (sm_" + std::to_string(prop.major) + std::to_string(prop.minor) +
                 "): this build of the CUDA backend has no code for it (FLYX_CUDA_ARCHS)");
-  remember_device(0);
+  remember_device(kBackendDevice);
   std::snprintf(out->name, sizeof(out->name), "%.95s", prop.name);
   out->sm_major = prop.major;
   out->sm_minor = prop.minor;
@@ -1130,7 +1145,7 @@ int probe(flyx_device_info* out) {
 
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
   cudaDeviceProp prop{};
-  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+  if (cudaGetDeviceProperties(&prop, kBackendDevice) != cudaSuccess) {
     cudaGetLastError();
     return *why = "cannot query device 0", false;
   }
@@ -1197,7 +1212,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   {
     BackendOptions resolved;
     cudaDeviceProp prop{};
-    cudaGetDeviceProperties(&prop, 0);
+    cudaGetDeviceProperties(&prop, kBackendDevice);
     std::string err;
     int auto_from = -1;  // flyx_bmodel::auto_from, the switch the open locks (the model is built from the options)
     if (opts) {
@@ -1220,10 +1235,16 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.host_room = opts->ple_host_room;
+      resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
+    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     std::string nvfp4_decode, expert_path;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
-    resolve_expert_path(*desc, &resolved, &expert_path);
+    try {
+      resolve_expert_path(*desc, &resolved, &expert_path);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "open_model: ");
+    }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -1250,7 +1271,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             free_b = total_b = 0;
           }
           flyx_load_estimate estimate{};
-          if (estimate_load(desc, opts, free_b, total_b, &estimate)) return -1;
+          if (const int rc = estimate_load(desc, opts, free_b, total_b, &estimate); rc != 0) return rc;
           ple_placement = estimate.ple_placement;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
@@ -1278,7 +1299,6 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
                   std::to_string(kMinLayerMajorSubRows) + " to " + std::to_string(kMaxPrefillRows));
-    resolved.keep_expert_archive = resolved.expert_prefill_min != 0;
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
@@ -1311,7 +1331,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   double t[6] = {load_clock(), 0, 0, 0, 0, 0};  // the load's steps, for its report
   LoadTimes load_times{};
   try {
-    CK(cudaSetDevice(0));
+    CK(cudaSetDevice(kBackendDevice));
     if (m->opt.strata_copy_timing && !m->opt.strata_copy_chunks) {
       const auto timing = copy_ring_timing(kCopyChunksAuto);
       if (m->verbose && timing.bytes_per_ms > 0)
@@ -1533,23 +1553,9 @@ int measure_link_rate(double* bytes_per_ms) {
 // rows (a group's positions times the KV heads) of K, each k_row_bytes, and as many of V, each v_row_bytes (a k8v4
 // store's K row is 66 bytes per 64 values, its V row 36), read lane_bytes a lane, at scattered places of a 64 MiB
 // mapped page-locked buffer (16 MiB where memory is tight), into device memory: one warmup launch, then the median of
-// five event-timed launches, each a scoring tile's fetch (its K rows, then its V rows).  Kept a process for each
-// shape: the planner asks once a load.
-int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
-                      double* bytes_per_ms) {
-  if (!bytes_per_ms || k_row_bytes <= 0 || v_row_bytes <= 0 || group_rows <= 0 || groups <= 0)
-    return fail("qsa_fetch_rate: no shape");
-  *bytes_per_ms = 0;
-  static std::mutex mu;
-  static std::map<std::tuple<int, int, int, int, int>, double> kept;
-  const auto key = std::make_tuple(k_row_bytes, v_row_bytes, lane_bytes, group_rows, groups);
-  std::lock_guard<std::mutex> lock(mu);
-  if (const auto it = kept.find(key); it != kept.end()) return *bytes_per_ms = it->second, 0;
-  if (device_lost()) return fail_device_lost();
-  if (cudaSetDevice(0) != cudaSuccess) {
-    (void)cudaGetLastError();
-    return fail("qsa_fetch_rate: no CUDA device");
-  }
+// five event-timed launches, each a scoring tile's fetch (its K rows, then its V rows).
+static int probe_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
+                           double* bytes_per_ms) {
   void* host = nullptr;
   void* dev = nullptr;
   int* rows_dev = nullptr;
@@ -1630,13 +1636,25 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
     std::sort(ms, ms + 5);
     if (!(ms[2] > 0.0f)) return fail("qsa_fetch_rate: zero elapsed time");
     *bytes_per_ms = double(n) * double(k_row_bytes + v_row_bytes) / double(ms[2]);
-    kept[key] = *bytes_per_ms;
     return 0;
   } catch (const OutOfDeviceMemory& e) {
     return fail_exception(e, "qsa_fetch_rate: ");
   } catch (const CudaError& e) {
     return fail_exception(e, "qsa_fetch_rate: ");
   }
+}
+
+int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
+                      double* bytes_per_ms) {
+  if (!bytes_per_ms || k_row_bytes <= 0 || v_row_bytes <= 0 || group_rows <= 0 || groups <= 0)
+    return fail("qsa_fetch_rate: no shape");
+  *bytes_per_ms = 0;
+  if (device_lost()) return fail_device_lost();
+  static HostLinkRateCache cache;
+  const auto status = cache.measure(
+      kBackendDevice, {k_row_bytes, v_row_bytes, lane_bytes, group_rows, groups}, bytes_per_ms,
+      [&](double* out) { return probe_qsa_fetch(k_row_bytes, v_row_bytes, lane_bytes, group_rows, groups, out); });
+  return status ? *status : fail("qsa_fetch_rate: could not select the CUDA device");
 }
 
 const flyx_backend_api kApi = {

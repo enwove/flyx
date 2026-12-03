@@ -13,7 +13,8 @@ void test_gemm() {
   std::printf("gemm\n");
   seed("gemm");
   struct S { int rows, N, K; };
-  for (S s : {S{1, 200, 256}, S{3, 77, 64}, S{16, 300, 512}, S{17, 130, 96}, S{64, 64, 2560}, S{200, 333, 136}}) {
+  for (S s : {S{1, 200, 256}, S{3, 77, 64}, S{4, 48, 16}, S{17, 64, 24}, S{16, 300, 512}, S{17, 130, 96},
+              S{64, 64, 2560}, S{200, 333, 136}}) {
     Vec x = randv(size_t(s.rows) * s.K), w = randv(size_t(s.N) * s.K, 1.0 / std::sqrt(s.K)), y0 = randv(size_t(s.rows) * s.N);
     std::vector<uint16_t> store;
     auto t = view_of(w, &store, s.N, s.K);
@@ -53,6 +54,26 @@ void test_gemm() {
       gemm_skinny(dx, s.K, dw, s.N, s.K, dy, s.N, s.rows, true, TL);
       expect("skinny accumulate " + tag, down(dy, want.size()), want_acc, 2e-5);
     }
+  }
+  // K not a multiple of 8 must be rejected cleanly before launching any vectorized 16-byte load kernel.
+  {
+    const int rows = 17, N = 32, K = 12;
+    float* dx = dev<float>(size_t(rows) * K);
+    bf16* dw = dev<bf16>(size_t(N) * K);
+    float* dy = dev<float>(size_t(rows) * N);
+    auto rejects = [&](auto fn) {
+      try {
+        fn();
+        return false;
+      } catch (const std::logic_error&) {
+        return true;
+      }
+    };
+    const bool ok = rejects([&] { gemm_rows(dx, K, dw, N, K, dy, N, rows, false, 0); }) &&
+                    rejects([&] { gemm_mma(dx, K, dw, N, K, dy, N, rows, false, 0); }) &&
+                    rejects([&] { gemm(dx, K, dw, N, K, dy, N, rows, false, TL); });
+    std::printf("  %-4s small K=12 rejected cleanly by gemm_rows, gemm_mma and gemm\n", ok ? "ok" : "FAIL");
+    g_fail += !ok;
   }
   // A row's result must not depend on the other rows (plain decoding == verification).
   {

@@ -40,7 +40,6 @@
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
-#include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -73,11 +72,16 @@ cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
+// A driver refusal left a virtual address that live plans can no longer use.
+struct InvalidDeviceMapping : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 // A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
 // the error it still fails to synchronize twice over, the second time with any error the context does not keep
 // cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
 // runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
-// is latched for the process (device_lost), its first error kept for every later message.
+// is latched for the process (device_lost), its first error kept for every later message. An address mapping that
+// could not be restored also latches the device before any later launch can use the address.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.
@@ -291,6 +295,8 @@ struct BackendOptions {
   int expert_path = 0;
   std::string expert_path_cache = "auto";
   bool expert_path_chosen = false;  // auto chose the path from the machine's rates (resolve_expert_path), not an option
+  bool expert_cpu_refused = false;  // resolve_expert_path refused the CPU path (host/commit guard or pinned budget)
+  std::string expert_cpu_refusal;
   bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
@@ -317,6 +323,9 @@ struct BackendOptions {
   // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
   // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
   uint64_t host_room = 0;
+  // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 76; 1: plain decoding,
+  // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
+  int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -368,6 +377,8 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // which overrides them.
 bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvLookup lookup = nullptr);
 
+// The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
+inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
 int device_stats(flyx_device_stats* out);
@@ -826,6 +837,15 @@ constexpr int kCopyChunksAuto = 16;
 // and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
 // the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
 size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+struct CopyRingTiming {
+  double bytes_per_ms = 0;
+  double extra_node_ms = 0;
+  double overlap = 0;
+};
+// Graph DMA throughput, the time added by splitting into copy nodes, and the fraction of device work that the
+// copy engine can overlap while a different buffer is in use. Zero throughput means the probe could not run.
+CopyRingTiming copy_ring_timing(int chunks);
+
 // strata_copy_chunks=0: whether a session's copies in host memory stream through the copy ring in chunks, not whole.
 // The engine's placement (core/plan/budget.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
 // positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
@@ -880,6 +900,7 @@ struct ModelAllocations {
 };
 
 struct flyx_bmodel : ModelAllocations {
+  bool cpu_expert_arithmetic = false;
   int ple_placement = FLYX_PLE_AUTO;
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
@@ -933,6 +954,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
   // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
   flyx::cuda::LayerMajor layer_major;
+  const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
@@ -997,8 +1019,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
   // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
-  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
-  // a success for the process).
+  // device room) is not retried by every later caller; a later load can try again through the process's link cache.
   bool host_copy_tried = false;
   double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):

@@ -38,9 +38,7 @@ void expect(bool ok, const std::string& what) {
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
 bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const OffloadPlan& plan) {
-  if (bo.expert_split_strict || nvfp4_rounds_of(bo.kernels) != kNvfp4RoundsQ8 || bo.kernels.moe_situ != kSituExact ||
-      !bo.cpu_uses_gpu_order() || !nvfp4_expert_file(d))
-    return true;
+  if (bo.expert_split_strict || !cpu_path_bit_identical(d, bo)) return true;
   for (int i = 0; i < d.n_weights; ++i) {
     if (!plan.experts[i] || plan.hot[i] >= d.weights[i].t->shape[0]) continue;
     const auto& w = d.weights[i];
@@ -338,7 +336,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.mrope_section[1] = b.mrope_section[1];
   a.mrope_section[2] = b.mrope_section[2];
   a.mrope_interleaved = b.mrope_interleaved;
-  rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
+  a.yarn = RopeYaRN::from(b.yarn);
+  if (a.yarn.active())
+    expect(std::isfinite(a.yarn.factor) && a.yarn.orig_ctx > 0 && std::isfinite(a.yarn.beta_fast) &&
+               a.yarn.beta_fast > 0.0 && std::isfinite(a.yarn.beta_slow) && a.yarn.beta_slow > 0.0 &&
+               std::isfinite(a.yarn.attn_factor) && a.yarn.attn_factor > 0.0 &&
+               std::isfinite(a.yarn.ext_factor) && a.yarn.ext_factor >= 0.0,
+           "invalid YaRN rotary scaling parameters");
+  rope_register(a.theta, a.rot, a.yarn);  // attn_prep's rotary factors, once
   a.gate = b.gate != FLYX_GATE_NONE;
   a.body_only = b.body_only != 0;
   a.norm = a.body_only ? Norm{} : norm(L, b.norm);
@@ -1898,6 +1903,12 @@ const char* held_precision(const std::vector<const Lin*>& lins) {
 }
 
 
+DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options) {
+  return resolve_hc_quant(options, options.packed_blocks && options.hc_quant < 0
+                                       ? target_quant(d, draft, options.packed_blocks)
+                                       : TargetQuant::kFloat);
+}
+
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -1951,7 +1962,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
+  m->layer_major_model_refusal = offload.layer_major_refusal;
+  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
+  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2055,7 +2068,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         break;
       }
       case FLYX_BLOCK_HC:
-        put_block(m, i, bind_hc(L, b.hc, hc_dq));
+        put_block(m, i, bind_hc(layers, b.hc, hc_dq));
         break;
       case FLYX_BLOCK_HEAD: {
         HeadBlock h;
@@ -2403,7 +2416,9 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
     bo.cpu_quota_milli = opts->cpu_quota_milli;
     bo.host_room = opts->ple_host_room;
+    bo.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
   }
+  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
   resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
   return 0;
@@ -2452,10 +2467,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
   }
 
-  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned());
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
   const auto& streamed = offload.stream;
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
@@ -2849,14 +2863,19 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
-  // The resolved plan may fall back to CPU archives even when the options requested mapped pages.
+  out->kv_mapping_granularity = uint32_t(vmm_granularity());
+  // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
+  // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
-  if (offload.cold.pairs)
-    out->cold_path = int32_t(ExpertPath::cpu);
-  else if (offload.direct)
-    out->cold_path = int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped);
+  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
+                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                                      : 0;
   if (bo.expert_path_chosen) {
-    const PathRates r = expert_path_rates(bo);
+    const bool drafter_free = cpu_path_bit_identical(*desc, bo);
+    const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
+    BackendOptions probe_o = bo;
+    if (!expert_path_ticket_eligible(*desc, bo, round_rows)) probe_o.expert_ticket = false;
+    const PathRates r = expert_path_rates(probe_o);
     out->link_rate = r.link * 1e9;
     out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
@@ -2865,8 +2884,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
   return 0;
 } catch (const std::exception& error) {
-  g_error = error.what();
-  return -1;
+  return fail_exception(error, "");
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
@@ -2893,8 +2911,7 @@ int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, d
   const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
   return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
 } catch (const std::exception& error) {
-  g_error = std::string("qsa_fetch_rate: ") + error.what();
-  return -1;
+  return fail_exception(error, "qsa_fetch_rate: ");
 }
 
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
@@ -2903,9 +2920,12 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
-  if (bo.expert_direct) return mapped_profile_routes(*desc, bo, rows, out, n_out);
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
-  if (plan.direct || plan.cpu_profile.empty()) return 0;
+  // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
+  // CPU, use the CPU placement's profile.
+  if (plan.direct || (bo.expert_direct && !plan.cold.pairs))
+    return mapped_profile_routes(*desc, bo, rows, out, n_out);
+  if (plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
   // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
   // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count

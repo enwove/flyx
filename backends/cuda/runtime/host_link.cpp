@@ -4,15 +4,67 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstring>
-#include <mutex>
+#include <cstdio>
 
 namespace flyx::cuda {
+namespace {
+
+// GPU UUID, PCI slot and CUDA driver. Empty if the target's link cannot be identified.
+std::string host_link_identity(int device) {
+  cudaDeviceProp properties{};
+  int driver = 0;
+  char bus[32];
+  if (cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
+      cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess ||
+      cudaDriverGetVersion(&driver) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  std::string identity;
+  char part[16];
+  for (unsigned char byte : properties.uuid.bytes) {
+    std::snprintf(part, sizeof(part), "%02x", unsigned(byte));
+    identity += part;
+  }
+  std::snprintf(part, sizeof(part), "%d", driver);
+  return identity + "|" + bus + "|" + part;
+}
+
+}  // namespace
+
+std::optional<int> HostLinkRateCache::measure(int device, const Shape& shape, double* bytes_per_ms,
+                                             const std::function<int(double*)>& probe) {
+  *bytes_per_ms = 0;
+  std::string identity = host_link_identity(device);
+  if (identity.empty()) return std::nullopt;
+  auto key = std::make_pair(std::move(identity), shape);
+  std::lock_guard lock(mutex_);
+  if (const auto it = rates_.find(key); it != rates_.end()) {
+    *bytes_per_ms = it->second;
+    return 0;
+  }
+
+  int caller = 0;
+  if (cudaGetDevice(&caller) != cudaSuccess || (caller != device && cudaSetDevice(device) != cudaSuccess)) {
+    (void)cudaGetLastError();
+    return std::nullopt;
+  }
+  struct RestoreDevice {
+    int caller, device;
+    ~RestoreDevice() {
+      if (caller != device && cudaSetDevice(caller) != cudaSuccess) (void)cudaGetLastError();
+    }
+  } restore{caller, device};
+
+  const int status = probe(bytes_per_ms);
+  if (status == 0 && *bytes_per_ms > 0) rates_.emplace(std::move(key), *bytes_per_ms);
+  return status;
+}
 
 namespace {
 
 // One sample size's rate: an untimed copy (the driver's first DMA setup), then the fastest of three; 0 on any error.
-double measure(size_t bytes) {
+double measure_bulk(size_t bytes) {
   void *host = nullptr, *device = nullptr;
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;
@@ -40,91 +92,17 @@ double measure(size_t bytes) {
   return best;
 }
 
-CopyRingTiming measure_copy_graphs(int chunks) {
-  constexpr size_t bytes = 16ull << 20;  // the host link probe's smaller transfer
-  void *host = nullptr, *device = nullptr;
-  cudaStream_t stream = nullptr;
-  cudaEvent_t begin = nullptr, end = nullptr;
-  CopyRingTiming out;
-  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
-      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
-      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
-      cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
-    std::memset(host, 0, bytes);
-    auto time_graph = [&](int copies, bool compute) {
-      cudaGraph_t graph = nullptr;
-      cudaGraphExec_t exec = nullptr;
-      double best = 0;
-      if (cudaGraphCreate(&graph, 0) != cudaSuccess) return best;
-      bool ok = true;
-      cudaGraphNode_t tail = nullptr;
-      for (int i = 0; ok && i < copies; ++i) {
-        cudaGraphNode_t node = nullptr;
-        const size_t part = bytes / copies, offset = part * i;
-        ok = cudaGraphAddMemcpyNode1D(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0,
-                                      static_cast<char*>(device) + offset, static_cast<char*>(host) + offset,
-                                      part, cudaMemcpyHostToDevice) == cudaSuccess;
-        tail = node;
-      }
-      // Repeated device writes provide a second lane with work between copies. Compare the same lane alone and
-      // running independently of the copy, so neither its launch overhead nor its bandwidth is assumed.
-      tail = nullptr;
-      for (int i = 0; ok && compute && i < chunks; ++i) {
-        cudaGraphNode_t node = nullptr;
-        cudaMemsetParams fill{};
-        fill.dst = static_cast<char*>(device) + bytes;
-        fill.elementSize = 4;
-        fill.width = bytes / 4;
-        fill.height = 1;
-        ok = cudaGraphAddMemsetNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &fill) == cudaSuccess;
-        tail = node;
-      }
-      ok = ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
-           cudaGraphLaunch(exec, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
-      for (int i = 0; ok && i < 3; ++i) {
-        float ms = 0;
-        ok = cudaEventRecord(begin, stream) == cudaSuccess && cudaGraphLaunch(exec, stream) == cudaSuccess &&
-             cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
-             cudaEventElapsedTime(&ms, begin, end) == cudaSuccess;
-        if (ok && ms > 0 && (best == 0 || ms < best)) best = ms;
-      }
-      cudaStreamSynchronize(stream);
-      if (exec) cudaGraphExecDestroy(exec);
-      cudaGraphDestroy(graph);
-      return best;
-    };
-    const double whole = time_graph(1, false), split = time_graph(chunks, false);
-    const double device_only = time_graph(0, true), overlapped = time_graph(1, true);
-    if (whole > 0 && split > 0 && device_only > 0 && overlapped > 0)
-      out = {bytes / whole, std::max(0.0, (split - whole) / (chunks - 1)),
-             std::clamp((whole + device_only - overlapped) / std::min(whole, device_only), 0.0, 1.0)};
-  }
-  if (end) cudaEventDestroy(end);
-  if (begin) cudaEventDestroy(begin);
-  if (stream) cudaStreamDestroy(stream);
-  if (device) cudaFree(device);
-  if (host) cudaFreeHost(host);
-  cudaGetLastError();
-  return out;
-}
-
 }  // namespace
 
-double host_copy_bytes_per_ms() {
-  static std::mutex mu;
-  static double measured = 0.0;  // 0: not yet measured successfully
-  std::lock_guard<std::mutex> lock(mu);
-  if (measured <= 0.0) {
-    double v = measure(64ull << 20);
-    if (v <= 0.0) v = measure(16ull << 20);
-    if (v > 0.0) measured = v;
-  }
-  return measured;
-}
-
-CopyRingTiming copy_ring_timing(int chunks) {
-  static const CopyRingTiming timing = measure_copy_graphs(chunks);
-  return timing;
+double host_copy_bytes_per_ms(int device) {
+  static HostLinkRateCache bulk;
+  double rate = 0;
+  bulk.measure(device, {}, &rate, [](double* out) {
+    *out = measure_bulk(size_t(64) << 20);
+    if (*out <= 0) *out = measure_bulk(size_t(16) << 20);
+    return *out > 0 ? 0 : -1;
+  });
+  return rate;
 }
 
 }  // namespace flyx::cuda
