@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -247,8 +248,12 @@ struct RefSeq {
   int head_pos = -1;                   // sequence position head_h was captured for (-1: none)
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
+  // Its round's failure in a batch (launch_batch: its rows' computation failed, the state past its position unknown):
+  // what its read reports, and its launches, until a rewind, restore or snapshot load.
+  std::optional<std::string> failed;
   std::deque<flyx_round_result> ring;
-  // A launch_batch member's failure after a member before it ran: read from it once its rounds before are read.
+  // A launch_batch member that launch() refused after a member before it ran, its state as it was: read from it once
+  // its rounds before are read.
   std::string failed_launch;
   uint64_t seq_no = 0;
   std::vector<int32_t> oracle;
@@ -303,6 +308,7 @@ void reset_state(RefSeq* s) {
   s->prev_pos3d_at = -1;
   s->head_pos = -1;
   s->stopped = false;
+  s->failed.reset();
 }
 
 // residual16: a target pass whose residual is bf16 (residual_add), where an injected row is stored so too.
@@ -2961,12 +2967,20 @@ void verify_given_tree(RefPlan* plan, RefSeq* s) {
   std::copy(parents.begin(), parents.end(), result.parents);
 }
 
-int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
-  RefPlan* p = as_p(bp);
-  RefSeq* s = as_s(bs);
+// What launch() refuses before it runs anything: a sequence that keeps a failure, a plan of no round, relaxed
+// acceptance.
+int round_refused(const RefPlan* p, const RefSeq* s, const flyx_gen_params* g) {
+  if (s->failed) return fail(*s->failed);
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
   if (p->width > 0 && (g->accept_min_p > 0.f || g->accept_typical > 0.f))
     return fail("relaxed acceptance: not in this backend");
+  return 0;
+}
+
+int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
+  RefPlan* p = as_p(bp);
+  RefSeq* s = as_s(bs);
+  if (const int rc = round_refused(p, s, g)) return rc;
   s->gen = *g;
   s->noop = false;
   try {
@@ -2985,6 +2999,10 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
 
 int read_result(flyx_seq* bs, flyx_round_result* out) {
   RefSeq* s = as_s(bs);
+  if (s->failed) {
+    s->ring.clear();  // its rounds' results go with the failure
+    return fail(*s->failed);
+  }
   if (s->ring.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
   if (s->ring.empty()) return fail("no round in flight");
   *out = s->ring.front();
@@ -2994,6 +3012,13 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
 
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
+  if (s->failed) {  // what its failed round wrote is not known: the state from position 0
+    s->ring.clear();
+    s->failed_launch.clear();
+    reset_state(s);
+    s->anchor = anchor;
+    return pos == 0;
+  }
   if (pos > s->position) return fail("cannot rewind forward");
   s->ring.clear();
   s->failed_launch.clear();
@@ -3064,6 +3089,7 @@ int restore(flyx_seq* bs, int32_t c, int32_t anchor) {
               s->hidden_at.begin() + size_t(s->position - 1) * s->m->ring_width);
   s->anchor = anchor;
   s->stopped = false;
+  s->failed.reset();
   s->ring.clear();
   s->failed_launch.clear();
   return s->position;
@@ -3269,6 +3295,7 @@ int snapshot_load(flyx_seq* bs, const flyx_host_pieces* src, uint64_t bytes, int
   s->prev_pos3d_at = -1;
   s->anchor = anchor;
   s->stopped = false;
+  s->failed.reset();
   s->ring.clear();
   s->failed_launch.clear();
   return s->position;
@@ -3307,7 +3334,12 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
   return 0;
 }
 
-// The float64 reference runs each sequence's round in turn: what each gets alone, by definition.
+// The float64 reference runs each sequence's round in turn: what each gets alone, by definition.  A batch of one is
+// launch().  A refused batch is launched again member by member (core/exec/scheduler.cpp), so it fails only before any
+// member's round went out: at a member a failed round left (RefSeq::failed), or where launch() refuses the first one.
+// A later member launch() refuses keeps its state, and its refusal for its read once its rounds before are read
+// (RefSeq::failed_launch); a member whose round ran and failed is its sequence's failure (RefSeq::failed), the state
+// past its position unknown.  The others run.
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
   int rows = 0;
@@ -3317,13 +3349,18 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     rows += as_p(plans[i])->width + 1;
   }
   if (n < 1 || rows > FLYX_MAX_ROWS) return fail("launch_batch: 1 to FLYX_MAX_ROWS rows");
-  // A refused batch is launched again member by member (core/exec/scheduler.cpp): it fails only before any member
-  // ran.  A member that fails after one ran fails alone, its error read from it.
+  if (n == 1) return launch(plans[0], seqs[0], gens[0]);  // a round alone: its failure is the call's
   for (int32_t i = 0; i < n; ++i)
-    if (launch(plans[i], seqs[i], gens[i]) != 0) {
-      if (i == 0) return -1;
-      as_s(seqs[i])->failed_launch = g_error;
+    if (as_s(seqs[i])->failed) return fail(*as_s(seqs[i])->failed);
+  for (int32_t i = 0; i < n; ++i) {
+    RefSeq* s = as_s(seqs[i]);
+    if (const int rc = round_refused(as_p(plans[i]), s, gens[i])) {
+      if (i == 0) return rc;
+      s->failed_launch = g_error;
+    } else if (launch(plans[i], seqs[i], gens[i]) != 0) {
+      s->failed = g_error;
     }
+  }
   return 0;
 }
 

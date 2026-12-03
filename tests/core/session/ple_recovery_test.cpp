@@ -118,6 +118,36 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
     if (backend->prefill(engine.prefill_plan(), s->seq(), prompt, 3, &gen) ||
         backend->read(s->seq(), &result)) return *err = backend->last_error(), false;
   }
+  // A batch with a member the backend refuses (a prefill plan in a round's place).  CUDA validates every member before
+  // the first goes out, so the batch runs none of its rounds.  The reference backend runs each member's round in turn
+  // and refuses the batch only at its first member: with the first member's round gone out, the second keeps its
+  // state, and its refusal for its read, which gives the round it launched alone before the batch first, then the
+  // refusal, once (an earlier unread round, then the later failure).
+  {
+    flyx_plan* mixed_plans[] = {plan, engine.prefill_plan()};
+    flyx_seq* mixed[] = {healthy.seq(), reference.seq()};
+    const flyx_gen_params* mixed_gens[] = {&gen, &gen};
+    if (cuda_backend) {
+      check(backend->launch_batch(mixed_plans, mixed, mixed_gens, 2) != 0, "a batch with a prefill plan is refused");
+      check(backend->read(healthy.seq(), &result) != 0, "a refused batch ran no round of its first member");
+    } else {
+      flyx_round_result first{}, earlier{};
+      if (backend->launch(plan, reference.seq(), &gen)) return *err = backend->last_error(), false;
+      check(backend->launch_batch(mixed_plans, mixed, mixed_gens, 2) == 0,
+            "a batch whose second member is refused once its first ran returns 0 (that round would run again)");
+      check(backend->read(healthy.seq(), &first) == 0 && backend->read(healthy.seq(), &result) != 0,
+            "its first member reads its round, once");
+      check(backend->read(reference.seq(), &earlier) == 0 && earlier.position == first.position &&
+                earlier.n_tokens == 1 && earlier.tokens[0] == first.tokens[0],
+            "the refused member's read gives the round it launched before the batch first");
+      check(backend->read(reference.seq(), &result) != 0 &&
+                std::string(backend->last_error()).find("not a round plan") != std::string::npos,
+            "then its refusal");
+      check(backend->read(reference.seq(), &result) != 0 &&
+                std::string(backend->last_error()).find("no round in flight") != std::string::npos,
+            "and its refusal once");
+    }
+  }
   fail_next = true;
   const bool fault = backend->prefill(engine.prefill_plan(), faulted.seq(), prompt, 3, &gen) != 0;
   check(fault && !fail_next, "second sequence experienced a real disk fault");
@@ -126,11 +156,29 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
   const flyx_gen_params* gens[] = {&gen, &gen};
   // cpu_ref completes reads synchronously. Exercise the CUDA fallback with the same live CPU
   // sequences and known failure; on CUDA the host callback owns the actual sticky error.
+  std::vector<int> failed;
   int rc = cuda_backend ? backend->launch_batch(plans, seqs, gens, 2) :
       cuda::launch_serial_batch(2, [&](int i) { return i == 1 && fault ? -1 : 0; },
-                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); }, [](int) {});
-  check(rc != 0, "latched error rejects the two-sequence batch");
+                                [&](int i) { return backend->launch(plans[i], seqs[i], gens[i]); },
+                                [&](int i) { failed.push_back(i); });
+  check(rc != 0 && failed.empty(), "latched error rejects the two-sequence batch");
   check(backend->read(healthy.seq(), &result) != 0, "batch rejection queued no round on the healthy sequence");
+  // Once its first member's round went out a batch goes out: a member whose submission fails then is its own failure,
+  // and the others' rounds go out and read once, each what it gets alone.
+  {
+    const int sent = cuda::launch_serial_batch(
+        2, [](int) { return 0; }, [&](int i) { return i == 0 ? backend->launch(plan, healthy.seq(), &gen) : -1; },
+        [&](int i) { failed.push_back(i); });
+    flyx_round_result expected{};
+    check(sent == 0 && failed == std::vector<int>{1},
+          "a member whose submission fails after another's went out fails alone");
+    if (backend->read(healthy.seq(), &result) || backend->launch(plan, reference.seq(), &gen) ||
+        backend->read(reference.seq(), &expected))
+      return *err = backend->last_error(), false;
+    check(result.position == expected.position && result.n_tokens == 1 && result.tokens[0] == expected.tokens[0],
+          "the round that went out is the one it gets alone");
+    check(backend->read(healthy.seq(), &result) != 0, "the batch launched one round of the member that went out");
+  }
   for (int round = 0; round < 6; ++round) {
     flyx_round_result expected{};
     for (auto* seq : {healthy.seq(), reference.seq()})

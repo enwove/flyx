@@ -349,6 +349,7 @@ void reset_state(flyx_seq* s, int anchor) {
   set_params(s, 0, anchor, 0);
   s->ple_failed.store(false, std::memory_order_release);
   s->unread_dropped = false;
+  s->failed.reset();
   if (s->hybrid_timing)
     for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
 }
@@ -470,6 +471,26 @@ void check_ple_io(flyx_seq* s) {
   if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
 }
 
+// The sequence's failure (flyx_seq::failed), a CPU cold-expert visit's that the driver hands over taken into it first:
+// thrown to every call until a rewind, restore or whole snapshot load recovers it, the rounds the sequence has in
+// flight retired first, as drain_failed_ple retires those of a failed PLE read.
+void check_failed(flyx_seq* s) {
+  if (!s->failed && s->m->offload) {
+    try {
+      s->m->offload->take_cold_error(s);
+    } catch (const std::exception& e) {
+      s->failed = e.what();
+    }
+  }
+  if (!s->failed) return;
+  if (!s->pending.empty()) {
+    sync_stream(s);
+    s->pending.clear();
+    s->read_no.store(s->seq_no, std::memory_order_release);  // after the wait, as read_result's
+  }
+  throw std::runtime_error(*s->failed);
+}
+
 // recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
 // are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
 // fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
@@ -477,8 +498,12 @@ void check_ple_io(flyx_seq* s) {
 void check_idle(flyx_seq* s, bool recover = false) {
   if (recover && !s->pending.empty() && !s->ple_stages.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
-  if (recover) drain_failed_ple(s, sync_stream);
-  else check_ple_io(s);
+  if (recover) {
+    drain_failed_ple(s, sync_stream);
+  } else {
+    check_ple_io(s);
+    check_failed(s);
+  }
   if (recover && !s->pending.empty()) {
     sync_stream(s);
     s->pending.clear();
@@ -2117,23 +2142,27 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   }
   return guarded([&] {
     check_ple_io(s);
+    check_failed(s);
     return 0;
   });
 }
 
-// A callback that fails after preflight is observed by ready/read, including when more
-// than one valid round has already been submitted. Do not recheck the latch mid-batch.
-// take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
-// to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
+// A failure a callback reports once the round passed its checks (validate_round), a PLE read's (ple_failed) or a CPU
+// cold-expert visit's (taken into flyx_seq::failed), is the sequence's: ready and read report it, including when more
+// than one valid round has already been submitted.  Neither is checked again here, mid-batch.
 // launch: the round's wake of the hybrid's workers is a launch (HybridPool::wake): every round of launch()'s, the
 // first of a batch whose rounds run one after the other (the batch one launch).
-static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true,
-                        bool launch = true) {
+// went_out: set once the round's work is queued (its graph launched, a split round's launch or record() under way);
+// a failure before it queued none of it (launch_batch's serial path: flyx_seq::failed_launch).
+static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool launch = true,
+                        bool* went_out = nullptr) {
   s->snap_pos = -1;  // rounds write the round slots
   s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
+  auto out = [went_out] {
+    if (went_out) *went_out = true;
+  };
   return guarded([&] {
     if (s->m->offload) {
-      if (take_cold) s->m->offload->take_cold_error(s);
       // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock
       // held yet: they take it alone).
       s->m->offload->start_rounds(s->st);
@@ -2302,14 +2331,17 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     }
     if (it != s->graph.end()) {
       if (it->second.split) {
+        out();
         it->second.split->launch(ps);
         copy_ring(s);
       } else {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        CK(round_graph_launch(it->second.exec, s->st));
+        out();
       }
       it->second.used = s->seq_no + 1;
       ++s->graph_stats.from_graph;
     } else {
+      out();
       record();
       ++s->graph_stats.without_graph;
     }
@@ -2388,20 +2420,26 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: round plans of the sequences' model");
     for (int j = 0; j < i; ++j)
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
-    // Its cold experts' failure, left for its own launch to take and report (one not taken here would be taken by its
-    // submission, after the members before it went out).
-    if (m->offload && m->offload->cold_error_pending(seqs[i]))
-      return fail("launch_batch: a sequence whose cold experts failed");
     return validate_round(plans[i], seqs[i], gens[i]);
   };
   // Offloaded models without batched rounds (no BatchRounds: streamed layers, cold experts) submit on each sequence's
   // stream so every round uses its host or copy dependencies, and a serial batch model's rounds (serial_batch_model)
   // run one after the other too.  Their MoE layers may ring the CPU's workers (hybrid experts): each round wakes them
   // as launch()'s does, after every round is valid, the first as the batch's launch (HybridPool::wake takes the time
-  // between launches for a round's).
+  // between launches for a round's).  A round that fails once it went out (submit_round's went_out: its work queued)
+  // is its sequence's failure (flyx_seq::failed: its message, the state past it unknown), the members after it
+  // submitted all the same.  A later member whose submission fails before its round went out keeps its sequence's
+  // state, and its error for its read (flyx_seq::failed_launch); only the first member's failing so refuses the batch.
   if (!m->batch || serial_batch_model(m))
     return launch_serial_batch(
-        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false, i == 0); },
+        n, validate,
+        [&](int i) {
+          bool went_out = false;
+          const int rc = submit_round(plans[i], seqs[i], gens[i], i == 0, &went_out);
+          if (rc == 0 || !went_out) return rc;
+          seqs[i]->failed = g_error;
+          return 0;
+        },
         [&](int i) { seqs[i]->failed_launch = g_error; });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
@@ -2561,31 +2599,49 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
       }
     }
-    if (it != B.graphs.end()) {
-      it->second.used = uint64_t(B.launched);
-      for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-      CK(cudaGraphLaunch(it->second.exec, B.st));
-    } else {
-      record();
+    // Once the batch's work is queued (its graph launched, or record() under way) its rounds have gone out: a failure
+    // past that is every member's (flyx_seq::failed, which their reads report), each sequence's stream after what the
+    // batch queued, and the call returns 0; one before it is a refusal, which ran nothing.
+    bool queued = false;
+    try {
+      if (it != B.graphs.end()) {
+        it->second.used = uint64_t(B.launched);
+        for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+        CK(cudaGraphLaunch(it->second.exec, B.st));
+        queued = true;
+      } else {
+        queued = true;
+        record();
+      }
+      B.eager_last = it == B.graphs.end();
+      for (int i = 0; i < n; ++i) {
+        auto& stats = seqs[i]->graph_stats;
+        ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
+      }
+      CK(cudaEventRecord(B.done, B.st));
+      for (int i = 0; i < n; ++i) {
+        flyx_seq* s = seqs[ord[i]];
+        ++s->seq_no;
+        CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
+        const auto& phase = bp.seq[size_t(i)];
+        s->pending.push_back({'R', phase.rows});
+        if (s->bus_bill) s->bus_bill->submitted(phase);
+        if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
+        s->update_write_hi();
+        CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
+      }
+      CK(cudaGetLastError());
+    } catch (const std::exception& e) {
+      if (!queued) throw;
+      fail_exception(e);  // its message (and a failed context's latch)
+      const std::string why = g_error;
+      cudaEventRecord(B.done, B.st);
+      for (int i = 0; i < n; ++i) {
+        seqs[i]->failed = why;
+        cudaStreamWaitEvent(seqs[i]->st, B.done, 0);
+      }
+      cudaGetLastError();
     }
-    B.eager_last = it == B.graphs.end();
-    for (int i = 0; i < n; ++i) {
-      auto& stats = seqs[i]->graph_stats;
-      ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
-    }
-    CK(cudaEventRecord(B.done, B.st));
-    for (int i = 0; i < n; ++i) {
-      flyx_seq* s = seqs[ord[i]];
-      ++s->seq_no;
-      CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
-      const auto& phase = bp.seq[size_t(i)];
-      s->pending.push_back({'R', phase.rows});
-      if (s->bus_bill) s->bus_bill->submitted(phase);
-      if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
-      s->update_write_hi();
-      CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
-    }
-    CK(cudaGetLastError());
     return 0;
   });
 }
@@ -2594,6 +2650,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   if (!s) return no_sequence("read");
   return guarded([&] {
     check_ple_io(s);
+    check_failed(s);
     if (s->pending.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
     if (s->pending.empty()) return fail("no round in flight");
     const unsigned long long seq = s->read_no.load(std::memory_order_relaxed) + 1;
@@ -2605,8 +2662,8 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
       poll_event(s->ev[seq % kRing], 0);
     check_ple_io(s);
     // The CPU cold-expert path's driver computed this round's cold experts (cold_driver.h): a failure there is this
-    // round's.
-    if (s->m->offload) s->m->offload->take_cold_error(s);
+    // round's, and the sequence's from then on.
+    check_failed(s);
     *out = s->ring_host[seq % kRing];
     if (out->seq_no != seq) return fail("ring entry out of order (" + std::to_string(out->seq_no) + ")");
     s->read_no.store(seq, std::memory_order_release);  // after the wait: a batch graph's drop reads it (acquire)
@@ -2654,6 +2711,7 @@ int read_logits(flyx_seq* s, int32_t row, float* out) {
   return guarded([&] {
     sync_stream(s);
     check_ple_io(s);
+    check_failed(s);
     CK(cudaMemcpy(out, s->logits + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
                   cudaMemcpyDeviceToHost));
     return 0;
@@ -2674,7 +2732,7 @@ int ready(flyx_seq* s) {
     check_ple_io(s);
     if (r == cudaErrorNotReady) return 0;
     CK(r);
-    if (s->m->offload) s->m->offload->take_cold_error(s);
+    check_failed(s);  // a CPU cold-expert visit's failure the sequence keeps: the read that follows reports it too
     return 1;
   });
 }
@@ -2869,6 +2927,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
         if (ck.pos > s->position) ck.valid = false;
       s->ple_failed.store(false, std::memory_order_release);
       s->unread_dropped = false;
+      s->failed.reset();
     }
     return s->position;
   });
@@ -3260,9 +3319,11 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     set_params(s, h.pos, anchor, s->round);
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
-    if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {
+    // The flags of a failed call, each cleared: where one was set, none of the sequence's checkpoints stands.
+    const bool ple = s->ple_failed.exchange(false), dropped = std::exchange(s->unread_dropped, false);
+    const bool failed = std::exchange(s->failed, std::nullopt).has_value();
+    if (ple || dropped || failed)
       for (auto& ck : s->ckp) ck.valid = false;
-    }
     return s->position;
   });
 }
@@ -3270,7 +3331,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
   if (!s) return no_sequence("replay_head");
   if (!sample) {
-    if (s->ple_failed.load(std::memory_order_acquire)) return 0;
+    if (s->ple_failed.load(std::memory_order_acquire) || s->failed) return 0;
     return s->head_pos > 0 ? s->head_pos : 0;
   }
   if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");

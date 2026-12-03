@@ -84,6 +84,10 @@ cudaError_t host_alloc_mapped(void** out, size_t bytes);
 cudaError_t host_register_mapped(void* p, size_t bytes);
 cudaError_t host_device_pointer(void** out, void* p);
 cudaError_t registered_at_host_address(int* yes);
+// A round's graph launched on its sequence's stream (submit_round): an error here comes before the round's work is
+// queued, so the round did not go out.  cudaGraphLaunch in production, the loader test's (which may refuse a launch,
+// launching nothing) when compiled with FLYX_TEST_DEVICE_ALLOC.
+cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
@@ -1390,9 +1394,16 @@ struct flyx_seq {
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
   bool unread_dropped = false;
-  bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
-  // A batch member's round that failed after another member's went out (launch_serial_batch): its read reports this
-  // after its rounds before; a rewind, restore or snapshot load clears it.
+  // A failure the sequence keeps until a rewind, restore or whole snapshot load recovers it, every call on it until
+  // then reporting it (check_failed), the state past the position the host knows unknown: a CPU cold-expert visit's,
+  // which the driver hands over once (OffloadRuntime::take_cold_error), or that of its round in a batch once the round
+  // went out (launch_batch: on the serial path its submission's once its work was queued, on the batched one every
+  // member's once the batch's work is queued).
+  std::optional<std::string> failed;
+  bool state_unknown() const { return unread_dropped || failed || ple_failed.load(std::memory_order_acquire); }
+  // A batch member's submission that failed before its round went out, another member's having gone out
+  // (launch_serial_batch's keep(i)): the state is as it was, and its read reports this once, after its rounds before;
+  // a rewind, restore or snapshot load clears it.
   std::string failed_launch;
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
