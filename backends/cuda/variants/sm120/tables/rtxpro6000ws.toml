@@ -8,6 +8,10 @@
 sku = "rtxpro6000ws"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Workstation Edition"]
 inherit = "rtxpro6000"
+# The experts a round asks L2 for ahead of a sparse MoE: the Server Edition's counts were measured on that card alone,
+# so this one takes the options' defaults (0) until its own rounds are timed.
+guess_experts = 0
+prefetch_experts = 0
 
 [[gemm]]  # bf16 34816x5120
 format = "bf16"
