@@ -3889,6 +3889,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         if (est.experts_per_layer > 0) opened_expert_fit = ExpertArithmetic{experts, est.cpu_experts != 0};
         if ((fit_experts || plain_probe_experts) && probe == Probe::none && model_->drafters() > 0 && plain_experts &&
             !matches_plain_experts(est, experts)) {
+          // An estimated split can disagree with the allocator. Keep the diagnostic probe that finds a split
+          // the caller can explicitly give both loads, without accepting an automatic mismatch.
+          if (!plain_probe_experts && experts != plain_experts->experts) {
+            kept_split_for_drafter = true;
+            if (begin_plain_probe()) continue;
+          }
           if (restart_mapped(split_name(plain_experts->experts) + ", whose arithmetic the retained placement changes"))
             continue;
           fast_fail_err =
