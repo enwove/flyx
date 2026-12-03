@@ -1877,8 +1877,11 @@ typedef struct flyx_backend_api {
    * so that every row keeps the bits passes of `most` give it (numerics.md: K); a backend names other rows only
    * where a row's bits are the same in passes of any length past FLYX_MAX_ROWS rows (the CUDA backend: not beside
    * adapters).  Unlike prefill_rows_like's (ABI 70), which become the engine's passes themselves (wider ones in a plain
-   * pass's memory), these are at most `most` and move none of the caller's pass ends, checkpoints or passes of
-   * FLYX_MAX_ROWS rows or fewer.  NULL: `most`. */
+   * pass's memory), these are at most `most`, and they move the caller's pass ends inside such a run only (rows of 3968
+   * within passes of 4096: ends at 3968, 7936, ... in place of 4096, 8192, ...): every checkpoint stays where the
+   * caller's passes keep it, at a pass's end or as the state a pass keeps inside it (prefill_snapshot, within
+   * seq_limits' max_snap_lag of its end), every pass of FLYX_MAX_ROWS rows or fewer stays as it is, and every row
+   * keeps the bits passes of `most` give it.  NULL: `most`. */
   int32_t (*prefill_rows)(flyx_bmodel* m, int32_t most);
   /* Where a later step first reads what the next prefill call leaves (ABI 88): `pos`, the first position past the
    * pass's start at which the engine takes a checkpoint, or the prompt's end, where drafting starts.  What only the
