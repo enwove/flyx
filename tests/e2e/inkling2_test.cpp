@@ -1596,27 +1596,35 @@ constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
 // kl_limit bounds the placements with every expert on the GPU and cpu_kl_limit those with experts on the CPU, whose
 // default arithmetic (expert_cpu_kernels: ggml's 8-bit inputs on NVFP4 and Q8_0) is its own.  extra: options before
 // each placement's; exact: every placement's logits the resident ones bit for bit instead (the CPU path in the GPU's
-// order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).  all_on_cpu false: without the
-// placements that keep no expert on the GPU (a file whose logits the CPU path's own arithmetic moves past
-// cpu_kl_limit there).  chunk: the engines' prompt chunk (the prompt is one pass: no longer than it).
+// order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).  all_on_cpu false: the placements
+// that keep no expert on the GPU are held to their own generic layers alone (the tokens those decode, the round's
+// row against the row alone, the fused logits against the generic ones), not to the resident logits: a file on
+// which the CPU path's own arithmetic turns a choice between two tokens the resident logits hold a hair apart, so
+// that its reply goes another way from there (the tiny file of Inkling-2-Mini's head shape: KL 0.000014 on the
+// reply's third row, which picks the other token; with other weights of the same shape 0.000013 at most and the
+// resident tokens).  chunk: the engines' prompt chunk (the prompt is one pass: no longer than it).
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
                        double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false,
                        bool all_on_cpu = true, int chunk = 32) {
-  std::vector<int32_t> want;
+  std::vector<int32_t> resident_want, own_want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
        {"fusion=0", "fusion=1", "fusion=0,gpu_experts=2", "fusion=1,gpu_experts=2", "fusion=0,gpu_experts=0",
         "fusion=1,gpu_experts=0", "fusion=0,gpu_experts=2,expert_prefill_min=2",
         "fusion=1,gpu_experts=2,expert_prefill_min=2", "fusion=0,gpu_experts=0,expert_prefill_min=2",
         "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
-    if (!all_on_cpu && fusion.find("gpu_experts=0") != std::string::npos) continue;
+    const bool own = !all_on_cpu && fusion.find("gpu_experts=0") != std::string::npos;
+    const bool is_generic = fusion.compare(0, 8, "fusion=0") == 0;
     const std::string opts = "head_cert=0,blocks=packed," + extra + fusion;
     auto e = load_engine(path.string(), "cuda",
                          {.speculative = true, .lookup = true, .prefill_chunk = chunk, .backend_opts = opts});
     if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
       throw std::runtime_error("missing plain or three-draft test plan");
     const int vocab = e->model().desc().vocab;
-    if (want.empty()) want = fresh_gen(*e, prompt, 5);
+    if (resident_want.empty()) resident_want = fresh_gen(*e, prompt, 5);
+    // The continuation the round's drafts are taken from: the resident one, or this placement's generic layers'.
+    if (own && is_generic) own_want = fresh_gen(*e, prompt, 5);
+    const std::vector<int32_t>& want = own ? own_want : resident_want;
     if (want.size() != 5) throw std::runtime_error("missing reference continuation");
 
     Session s(e.get());
@@ -1656,11 +1664,12 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
     matches = matches && r.n_tokens == 1 && r.tokens[0] == want[2] &&
               std::memcmp(logits.data() + vocab, logits.data() + 5 * vocab, vocab * sizeof(float)) == 0;
     if (resident_logits.empty()) resident_logits = logits;
-    if (fusion.compare(0, 8, "fusion=0") == 0) generic_logits = logits;
+    if (is_generic) generic_logits = logits;
     check(matches && logits == generic_logits, model +
                                                    ": greedy tokens, rewind and all six rows of fused logits match "
                                                    "generic at this placement (" +
                                                    fusion + ")");
+    if (own) continue;  // held to its own generic layers above
 
     // A one-ulp change in an expert sum can cross a quantization boundary in a
     // later layer. Compare every token probability across placements, including
