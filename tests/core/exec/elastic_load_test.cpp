@@ -297,7 +297,7 @@ uint64_t g_unestimated_fixed_bytes = 0;
 uint64_t g_est_session_capped_delta = 0;
 // Optional backend prefill row cap reported by hook_probe and enforced in hook_lower (0 = pass through backend).
 int32_t g_max_prefill_rows = 0;
-// Optional pre-open round-graph room reported by hook_estimate_load (ABI 75) and open options observed in hook_open.
+// Optional pre-open round-graph room reported by hook_estimate_load (ABI 76) and open options observed in hook_open.
 uint64_t g_est_graph_room = 0;
 uint64_t g_est_lookup_graph_bytes = 0;
 uint64_t g_seen_device_reserve = 0;
@@ -310,7 +310,7 @@ uint8_t g_seen_device_reserve_set = 0;
 int32_t g_seen_n_round_drafters = 0;
 int32_t g_est_same_model_nolookup_drafters = -1;
 flyx_round_drafter_plan g_seen_round_drafters[4]{};
-// Offload drafter evaluation test hooks (ABI 75 mapped read metrics, deterministic per-round delay, adaptive tracking).
+// Offload drafter evaluation test hooks (ABI 76 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
 double g_mapped_cold_host_share = -1.0;
 double g_mapped_resident_visit_ms = 0.0;
@@ -4079,7 +4079,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload keeps drafter when saved_ms ~ 0 (drafter=" + std::string(e.drafter()) +
               ", kept=" + std::to_string(kept) + "): " + err);
   }
-  {  // Warm-placed cold_host_share (ABI 75): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
+  {  // Warm-placed cold_host_share (ABI 76): same slow mapped_rate (1e3 B/ms) where uniform routing disabled the 15 ms
      // drafter, but warm placement leaves only 0.1% cold traffic -> small saved_ms -> drafter stays enabled!
     setup_moe(1e3, 20000, 15000);
     g_mapped_cold_host_share = 0.001;
@@ -4116,7 +4116,7 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
           "real MoE offload fallback 90% floor keeps fast drafter when resident_visit_ms == 0 (drafter=" +
               std::string(e.drafter()) + "): " + err);
   }
-  {  // Hardware-derived resident_visit_ms floor (ABI 75):
+  {  // Hardware-derived resident_visit_ms floor (ABI 76):
      // (a) High resident floor (moe_visits * resident_visit_ms = 18 ms on 20 ms plain) bounds max_reclaim_ms <= 2 ms,
      //     so the 8 ms drafter stays enabled even with tiny mapped_rate = 1.0 B/ms (where 90% fallback dropped to 2 ms).
     setup_moe(1.0, 20000, 8000);
@@ -5924,7 +5924,7 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
           "write packed recommended fixtures for offload drafter policy: " + werr);
   }
 
-  // 2) Finite mapped-read rate (ABI 75 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
+  // 2) Finite mapped-read rate (ABI 76 mapped_read_bytes_per_ms): saved_ms > 0 decides between keep vs disable.
   ScopedFakeClock fake_clock;
   //    With 4 resident experts + 512 MiB DFlash2, reclaiming DFlash2 recovers 4 experts (512 MiB pinned).
   //    On the virtual clock, plain = 20.0 ms and the slow drafter = 8.0 ms (beats 20.0 ms plain at any p >= 0!).
