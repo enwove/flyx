@@ -1841,7 +1841,8 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   static std::vector<int> splits;
   delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
     *out = {};
-    out->path = 3;
+    out->path = plan::kCpuPath;
+    out->link = 16e9;
     g_cost_fit_splits = &splits;
     return 0;
   };
@@ -1853,7 +1854,7 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     g_allocator_experts = 300;
     g_expert_bytes = 1ull << 20;
     g_free_vram = g_target_bytes + 300 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
-                  (32ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+                  (512ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
     EngineOptions eo = request_plans_options("cost_fit=on," + options);
     eo.prefill_chunk = 0;
     eo.ctx_given = true;
@@ -1864,12 +1865,18 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     g_cost_fit_splits = nullptr;
     return loaded;
   };
-  check(load("cost_switch=off") && !splits.empty() && splits.front() >= 65 &&
+  const bool loaded = load("cost_switch=off");
+  const std::string tested = splits.empty()
+                                 ? "no splits"
+                                 : std::to_string(splits.front()) + " down to " +
+                                       std::to_string(*std::min_element(splits.begin(), splits.end()));
+  check(loaded && !splits.empty() && splits.front() >= 65 &&
             std::find(splits.begin(), splits.end(), splits.front() - 65) != splits.end() &&
             std::find(splits.begin(), splits.end(), 0) != splits.end(),
-        "cost fit visits splits 65 experts below the load and down to zero while K/V remains on the host: " + err);
+        "cost fit visits splits 65 experts below the load and down to zero while K/V remains on the host (" +
+            tested + "): " + err);
 
-  const auto dir = std::filesystem::temp_directory_path() / "flyx-cost-fit-cache-test";
+  const auto dir = std::filesystem::temp_directory_path() / ("flyx-cost-fit-cache-" + std::to_string(os::process_id()));
   const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
