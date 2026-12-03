@@ -1752,7 +1752,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (w > 0 && w <= FLYX_MAX_ROWS - 1 && (lookup_cap < 0 || w <= lookup_cap)) ++count;
     return count > 0 ? count : -1;
   };
-  auto make_open_options = [&]() {
+  auto make_open_options = [&](const interfaces::Model* for_model = nullptr) {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
     oo.gpu_layers_plus_one = flyx_encode_cap(resident_layers);
@@ -1777,6 +1777,46 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     oo.lookup_plans = planned_lookup_count(opt_.lookup && opt_.speculative, lookup_max_width_);
     oo.round_fixed_width = opt_.width == 0 ? -1 : (opt_.width > 0 ? opt_.width : 0);
     oo.round_adaptive_off = opt_.adaptive ? 0 : 1;
+    const interfaces::Model* plan_model = for_model ? for_model : model_.get();
+    if (plan_model && opt_.speculative) {
+      const flyx_model_desc& dsc = plan_model->desc();
+      const int nd = plan_model->drafters();
+      for (int d = 0; d < nd && oo.n_round_drafters < 4; ++d) {
+        const std::vector<int> widths = plan_model->draft_widths(d);
+        if (widths.empty()) continue;
+        int32_t kind = 0;
+        const auto prog = plan_model->round_program(widths.front(), d, false);
+        for (const flyx_node& node : prog) {
+          if (node.kind == FLYX_NODE_DRAFT && node.block >= 0 && node.block < dsc.n_blocks) {
+            kind = dsc.blocks[node.block].kind;
+            break;
+          }
+        }
+        if (!kind && dsc.blocks) {
+          int seen = 0;
+          for (int i = 0; i < dsc.n_blocks; ++i) {
+            const int32_t k = dsc.blocks[i].kind;
+            if (k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE ||
+                k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV) {
+              if (seen++ == d) {
+                kind = k;
+                break;
+              }
+            }
+          }
+        }
+        if (!kind) continue;
+        flyx_round_drafter_plan& p = oo.round_drafters[oo.n_round_drafters++];
+        p.block_kind = uint8_t(kind);
+        p.n_widths = uint8_t(std::min<size_t>(widths.size(), 8));
+        for (int i = 0; i < p.n_widths; ++i) p.widths[i] = uint8_t(std::clamp(widths[size_t(i)], 0, 255));
+        const std::vector<int> cps = plan_model->adaptive_checkpoints(d);
+        if (cps.size() > 1) {
+          p.adaptive_checkpoints = uint8_t(std::min<size_t>(cps.size(), 255));
+          p.adaptive_max_width = uint8_t(std::clamp(cps.back(), 0, 255));
+        }
+      }
+    }
     const resources::CoreLedger& cores = resources::CoreLedger::process();
     oo.cpu_cap = cores.cap();
     oo.cpu_brand = cores.brand().c_str();
@@ -1799,7 +1839,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto joint_fit_of = [&](const interfaces::Model& model, int rows, int method, int bits,
                           std::vector<plan::JointCandidate>* all) -> std::optional<std::pair<int, flyx_load_estimate>> {
     const uint64_t room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
-    const auto oo = make_open_options();
+    const auto oo = make_open_options(&model);
     flyx_load_estimate whole{};
     if (api_->estimate_load(&model.desc(), &oo, device_.mem_free, device_.mem_total, &whole) != 0 ||
         whole.experts_per_layer <= 0 || !whole.target_kv_bytes_per_position)
@@ -1820,7 +1860,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const plan::ResidencyFitter::HostRoom host = tiers.pageable_host ? joint_host_rooms().minus(session_host)
                                                                      : joint_host_rooms().minus_mapped(session_host);
     auto estimate_at = [&](int experts) -> std::optional<flyx_load_estimate> {
-      auto opts = make_open_options();
+      auto opts = make_open_options(&model);
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
       flyx_load_estimate est{};
       if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0) return std::nullopt;
@@ -1919,7 +1959,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       // it then has is no later.  An explicit GPU cap or strata_from selects its own switch.  Of the target alone,
       // never a drafter's.
       if (opt_.kv_gpu < 0 && opt_.kv_ram != 0 && api_->estimate_load && device_.mem_total) {
-        const auto oo = make_open_options();
+        const auto oo = make_open_options(&target);
         flyx_load_estimate base{};
         if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &base) == 0 &&
             base.target_kv_bytes_per_position) {
@@ -1937,7 +1977,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             const Caps before{resident_experts < 0 ? base.experts_per_layer : resident_experts,
                               resident_layers < 0 ? base.dense_layers : resident_layers};
             auto at = [&](Caps trial) -> std::optional<flyx_load_estimate> {
-              auto opts = make_open_options();
+              auto opts = make_open_options(&target);
               if (trial[0] != before[0]) opts.gpu_experts_plus_one = flyx_encode_cap(trial[0]);
               if (trial[1] != before[1]) opts.gpu_layers_plus_one = flyx_encode_cap(trial[1]);
               flyx_load_estimate est{};
@@ -1951,7 +1991,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
             };
             auto mapped_pinned = [&](int experts) -> uint64_t {
-              auto opts = make_open_options();
+              auto opts = make_open_options(&target);
               opts.gpu_experts_plus_one = flyx_encode_cap(experts);
               opts.gpu_layers_plus_one = flyx_encode_cap(base.dense_layers);
               flyx_load_estimate em{};
@@ -1973,7 +2013,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (opt_.elastic_load && !opt_.prefill_chunk && opt_.kv_ram != 0 && api_->estimate_load &&
         device_.mem_total > 0 && device_.mem_free > 0) {
-      auto oo = make_open_options();
+      auto oo = make_open_options(&target);
       oo.max_ctx = joint_ctx;
       flyx_load_estimate t{};
       if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &t) == 0 &&
@@ -5031,6 +5071,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             int cand_lay = resident_layers;
             auto base_oo = eval_oo;
             base_oo.lookup_plans = cand_lookup_plans;
+            base_oo.n_round_drafters = 0;
             flyx_load_estimate base_cur{};
             if (api_->estimate_load(&target_m.desc(), &base_oo, eval_free, eval_total, &base_cur) != 0) {
               if (out_exp) *out_exp = cand_exp;

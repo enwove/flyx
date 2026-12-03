@@ -44,13 +44,15 @@ extern "C" {
  * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
  *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
  * ABI 75: flyx_open_options::device_reserve, device_reserve_set, prefill_rows, lookup_plans (0 = default, < 0 = off),
- *         round_fixed_width, and round_adaptive_off; flyx_load_estimate::graph_room_bytes (estimated round-graph
- *         headroom from graph_prices(cc) and model blocks/drafters/lookup plans); flyx_memory_info::
+ *         round_fixed_width, round_adaptive_off, n_round_drafters, and round_drafters (planned drafter widths and
+ *         adaptive checkpoints); flyx_load_estimate::graph_room_bytes (estimated round-graph headroom from
+ *         graph_prices(cc) and model blocks/drafters/lookup plans) and offload_stream_bytes; flyx_memory_info::
  *         mapped_read_bytes_per_ms (measured mapped cold-expert read rate in bytes/ms, 0 = none),
  *         mapped_cold_host_share (actual cold-route share in [0, 1] from placement histograms / decode observations,
  *         < 0 = unmeasured), mapped_resident_visit_ms (measured 1-row all-device MoE visit time in ms, 0 = unmeasured),
  *         mapped_cold_bytes_per_token (expected cold expert bytes per token across all MoE layers, < 0 = unmeasured),
- *         and mapped_resident_ms_per_token (shape-matched all-device 1-row MoE compute floor per token in ms). */
+ *         and mapped_resident_ms_per_token (shape-matched all-device 1-row MoE compute floor per token in ms);
+ *         flyx_backend_api::expert_cold_bytes (exact page-aligned cold-byte curve over resident expert caps). */
 #define FLYX_BACKEND_ABI_VERSION 75u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1184,6 +1186,16 @@ typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
 } flyx_ple_placement;
 
+/* Planned drafter widths and adaptive checkpoints for pre-open graph_room_bytes (ABI 75). */
+typedef struct {
+  uint8_t block_kind;           /* FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPARK,
+                                   FLYX_BLOCK_EAGLE4, or FLYX_BLOCK_DV */
+  uint8_t n_widths;             /* 0..8: entries in widths[], matching Model::draft_widths(d) */
+  uint8_t widths[8];            /* ascending draft widths lowered in auto mode */
+  uint8_t adaptive_checkpoints; /* adaptive checkpoint count (0 or 1 = none; >1 = Model::adaptive_checkpoints(d).size()) */
+  uint8_t adaptive_max_width;   /* widest adaptive checkpoint (0 = none; Model::adaptive_checkpoints(d).back()) */
+} flyx_round_drafter_plan;
+
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
   int32_t verbose;
@@ -1231,11 +1243,15 @@ typedef struct {
    *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
    *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
    * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive).
-   * device_reserve_set: nonzero when device_reserve was explicitly populated by the caller (allows 0). */
+   * device_reserve_set: nonzero when device_reserve was explicitly populated by the caller (allows 0).
+   * n_round_drafters / round_drafters: planned per-drafter width ladders and adaptive checkpoints from
+   * Model::draft_widths() and Model::adaptive_checkpoints() (0 = infer defaults from the model descriptor). */
   int32_t round_fixed_width;
   uint8_t round_adaptive_off;
   uint8_t device_reserve_set;
-  uint8_t open_flags_pad[2];
+  uint8_t n_round_drafters;
+  uint8_t open_flags_pad;
+  flyx_round_drafter_plan round_drafters[4];
 } flyx_open_options;
 
 /* Pre-flight device memory estimate before open() allocates (ABI 48).

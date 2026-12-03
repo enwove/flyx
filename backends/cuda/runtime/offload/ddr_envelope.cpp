@@ -8,9 +8,11 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
@@ -208,6 +210,9 @@ void save(const std::filesystem::path& file, uint64_t key, const DdrEnvelope& en
   encoded << "sum " << std::hex << fingerprint_bytes(key, body.data(), body.size()) << '\n';
   (void)interfaces::write_file_atomic(file, encoded.str());
 }
+
+std::mutex g_ddr_memo_mu;
+std::unordered_map<std::string, DdrEnvelope> g_ddr_memo;
 }  // namespace
 
 DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
@@ -232,12 +237,28 @@ DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
     const auto id = machine.str();
     const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
     const auto folder = expert_path_folder(o.expert_path_cache);
-    const auto file = folder.empty() ? folder : folder / ("ddr-v2-" + std::to_string(key) + ".txt");
-    auto envelope = file.empty() ? DdrEnvelope{} : cached(file, key, counts);
-    const bool hit = !envelope.points.empty();
+    const std::string memo_key = std::to_string(key) + "|" + folder.string();
+    DdrEnvelope envelope;
+    bool hit = false;
+    {
+      std::lock_guard<std::mutex> lock(g_ddr_memo_mu);
+      if (const auto it = g_ddr_memo.find(memo_key); it != g_ddr_memo.end()) {
+        envelope = it->second;
+        hit = !envelope.points.empty();
+      }
+    }
     if (!hit) {
-      envelope = measure(p.multiProcessorCount, counts);
-      if (!file.empty()) save(file, key, envelope);
+      const auto file = folder.empty() ? folder : folder / ("ddr-v2-" + std::to_string(key) + ".txt");
+      envelope = file.empty() ? DdrEnvelope{} : cached(file, key, counts);
+      hit = !envelope.points.empty();
+      if (!hit) {
+        envelope = measure(p.multiProcessorCount, counts);
+        if (!file.empty()) save(file, key, envelope);
+      }
+      if (!envelope.points.empty()) {
+        std::lock_guard<std::mutex> lock(g_ddr_memo_mu);
+        g_ddr_memo[memo_key] = envelope;
+      }
     }
     if (verbose) {
       std::fprintf(stderr, "flyx-cuda: DDR envelope %s in %.3f ms\n", hit ? "cached" : "measured",

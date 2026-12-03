@@ -1874,19 +1874,13 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       // (moe_nvfp4_rounds=vec) or on 8-bit inputs (q8: FLYX_DT_GGML_NVFP4): the GPU kernels the CPU reproduces
       // (cpu_gate_up.h); the tensor-core rounds (mma) it cannot.
       const int rounds = nvfp4_rounds_of(model->opt.kernels);
-      auto mat_dtype = [&](const ExpertMat& m) -> int {
-        if (m.packed()) return m.blk.q8 ? m.blk.dtype : 0;
-        if (m.q && m.s && rounds != kNvfp4RoundsMma)
-          return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
-        return 0;
+      auto mat_desc = [](const ExpertMat& m) -> HybridMatDesc {
+        return {m.packed(), m.blk.q8, !m.packed() && m.q != nullptr && m.s != nullptr, m.blk.dtype, m.N};
       };
-      const int dtype = mat_dtype(g);
-      const int up_dtype = layer.separate ? mat_dtype(layer.up.mat) : dtype;
-      if (!cpu_gate_up_type(dtype) ||
-          (layer.separate && (!cpu_gate_up_type(up_dtype) || cpu_gate_up_f32(up_dtype) != cpu_gate_up_f32(dtype) ||
-                              layer.up.mat.N != g.N)) ||
-          layer.hidden % 256 || layer.hidden > kCpuGateUpMaxK)
-        continue;
+      const HybridLayerEligibility elig = hybrid_layer_eligibility(
+          layer.separate, layer.hidden, mat_desc(g), mat_desc(layer.up.mat), mat_desc(layer.down.mat),
+          rounds == kNvfp4RoundsVec, rounds == kNvfp4RoundsQ8, o.expert_hybrid, o.kernels.moe_situ == kSituExact);
+      if (!elig.gate_up) continue;
       // Its gate|up (or gate and up, plus down for expert_hybrid >= 1) payload and scale planes: the host reads of
       // their host pages, and the workers' map of them.  A scale plane small enough to sit in device memory leaves the
       // CPU a host copy; a payload plane that small keeps the layer's experts the GPU's.
@@ -1931,19 +1925,10 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
       };
       if (!grant_mat(g, &layer.cpu_scales) || (layer.separate && !grant_mat(layer.up.mat, &layer.up_cpu_scales)))
         continue;
-      if (o.expert_hybrid >= 1 && o.kernels.moe_situ == kSituExact && !cpu_gate_up_f32(dtype) &&
-          (!layer.separate || up_dtype == dtype)) {
-        const ExpertMat& d = layer.down.mat;
-        const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
-        const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
-        const int I = layer.separate ? g.N : g.N / 2;
-        if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
-            (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 && I % 32 == 0 &&
-            I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
-          layer.hybrid_down = true;
-          hybrid_down_ = true;
-          hybrid_N_ = std::max(hybrid_N_, d.N);
-        }
+      if (elig.down && grant_mat(layer.down.mat, &layer.down_cpu_scales)) {
+        layer.hybrid_down = true;
+        hybrid_down_ = true;
+        hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
       }
       auto& h = histograms_.at(layer.weights);
       if (!h.cpu_ok) h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());

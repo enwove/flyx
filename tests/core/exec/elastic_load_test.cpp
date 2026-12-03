@@ -296,6 +296,8 @@ int32_t g_seen_lookup_plans = 0;
 int32_t g_seen_round_fixed_width = 0;
 uint8_t g_seen_round_adaptive_off = 0;
 uint8_t g_seen_device_reserve_set = 0;
+int32_t g_seen_n_round_drafters = 0;
+flyx_round_drafter_plan g_seen_round_drafters[4]{};
 // Offload drafter evaluation test hooks (ABI 75 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
 double g_mapped_cold_host_share = -1.0;
@@ -465,6 +467,11 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_seen_round_fixed_width = opts ? opts->round_fixed_width : 0;
   g_seen_round_adaptive_off = opts ? opts->round_adaptive_off : 0;
   g_seen_device_reserve_set = opts ? opts->device_reserve_set : 0;
+  g_seen_n_round_drafters = opts ? opts->n_round_drafters : 0;
+  std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
+  if (opts && opts->n_round_drafters > 0)
+    for (int i = 0; i < std::min<int>(opts->n_round_drafters, 4); ++i)
+      g_seen_round_drafters[i] = opts->round_drafters[i];
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_mapped = g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
@@ -1157,6 +1164,8 @@ void reset_hooks() {
   g_seen_round_fixed_width = 0;
   g_seen_round_adaptive_off = 0;
   g_seen_device_reserve_set = 0;
+  g_seen_n_round_drafters = 0;
+  std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
   g_mapped_read_bytes_per_ms = 0.0;
   g_mapped_cold_host_share = -1.0;
   g_mapped_resident_visit_ms = 0.0;
@@ -5374,6 +5383,11 @@ void test_host_keep_engine_path(const std::string& model) {
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_graph_room_and_open_options(const std::string& model) {
   auto setup = [](uint64_t graph_room) {
     reset_hooks();
@@ -5461,6 +5475,7 @@ void test_graph_room_and_open_options(const std::string& model) {
     g_free_vram += 1ull << 30;
     EngineOptions eo = opts();
     eo.speculative = true;
+    eo.drafter = "mtp";
     eo.width = 1;
     eo.adaptive = false;
     eo.lookup = false;
@@ -5469,15 +5484,38 @@ void test_graph_room_and_open_options(const std::string& model) {
     check(loaded && g_seen_round_fixed_width == 1 && g_seen_round_adaptive_off == 1 && g_seen_lookup_plans == -1,
           "m5 --width 1 --no-adaptive --no-lookup forwards round_fixed_width=1, adaptive_off=1, lookup_plans=-1: " +
               err);
+    const auto& rd0 = g_seen_round_drafters[0];
+    check(g_seen_n_round_drafters == 1 && rd0.block_kind == FLYX_BLOCK_MTP && rd0.n_widths == 5 &&
+              rd0.widths[0] == 1 && rd0.widths[1] == 3 && rd0.widths[2] == 5 && rd0.widths[3] == 7 &&
+              rd0.widths[4] == 15 && rd0.adaptive_checkpoints == 5 && rd0.adaptive_max_width == 15,
+          "m5 forwards MTP planned width ladder {1,3,5,7,15} and 5 adaptive checkpoints via round_drafters (n=" +
+              std::to_string(g_seen_n_round_drafters) + ", kind=" + std::to_string(rd0.block_kind) + ", nw=" +
+              std::to_string(rd0.n_widths) + ", max_w=" + std::to_string(rd0.widths[4]) + ", cps=" +
+              std::to_string(rd0.adaptive_checkpoints) + ")");
     setup(0);
     g_free_vram += 1ull << 30;
+    eo.drafter = "dflash2";
     eo.width = 0;
     eo.adaptive = true;
     eo.lookup = true;
     Engine e0;
     const bool loaded0 = e0.load(model, eo, &err);
-    check(loaded0 && g_seen_round_fixed_width == -1 && g_seen_round_adaptive_off == 0 && g_seen_lookup_plans == 3,
-          "m5 --width 0 forwards round_fixed_width=-1 and lookup_plans=3: " + err);
+    const auto& rdf = g_seen_round_drafters[0];
+    check(loaded0 && g_seen_round_fixed_width == -1 && g_seen_round_adaptive_off == 0 && g_seen_lookup_plans == 3 &&
+              g_seen_n_round_drafters == 1 && rdf.block_kind == FLYX_BLOCK_DFLASH2 && rdf.n_widths >= 2 &&
+              rdf.adaptive_checkpoints == 0 && rdf.adaptive_max_width == 0,
+          "m5 --width 0 forwards round_fixed_width=-1, lookup_plans=3, and dense DFlash2 plan (n=" +
+              std::to_string(g_seen_n_round_drafters) + ", kind=" + std::to_string(rdf.block_kind) + ", nw=" +
+              std::to_string(rdf.n_widths) + ", cps=" + std::to_string(rdf.adaptive_checkpoints) + "): " + err);
+    setup(0);
+    g_free_vram += 1ull << 30;
+    EngineOptions eo_plain = opts();
+    eo_plain.speculative = false;
+    Engine ep;
+    const bool loaded_p = ep.load(model, eo_plain, &err);
+    check(loaded_p && g_seen_n_round_drafters == 0,
+          "m5 speculative=false forwards n_round_drafters=0 (got " + std::to_string(g_seen_n_round_drafters) + "): " +
+              err);
   }
   {  // Dense-layer OOM when session_extra (0) < extra (120 MiB) <= graph_room_bytes (160 MiB):
      // external allocation during open #1 causes session OOM (352 MiB < 376 MiB) while measured extra (120 MiB) is

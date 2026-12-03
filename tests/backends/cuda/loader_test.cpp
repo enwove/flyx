@@ -2065,7 +2065,9 @@ void graph_room_estimate_and_keep() {
     w_rt.nbytes = rt_buf.size() * sizeof(uint16_t);
     flyx_weight mtp_weights[3]{};
     mtp_weights[0].t = &w_gu;
+    mtp_weights[0].activations = FLYX_ACT_Q8;
     mtp_weights[1].t = &w_dn;
+    mtp_weights[1].activations = FLYX_ACT_Q8;
     mtp_weights[2].t = &w_rt;
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = mH;
@@ -2079,22 +2081,160 @@ void graph_room_estimate_and_keep() {
     const uint64_t mtp_auto = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false);
     const uint64_t mtp_no_adapt = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, true);
     const uint64_t mtp_w1 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 1, false);
+    const uint64_t mtp_w5 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 5, false);
+    const uint64_t mtp_w7 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 7, false);
+    const uint64_t mtp_w15 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 15, false);
     const uint64_t mtp_w0 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, -1, false);
-    require(mtp_auto > mtp_no_adapt && mtp_no_adapt > mtp_w1 && mtp_w1 > mtp_w0 && mtp_w0 > 0,
-            "M5: MTP graph room reflects auto > no-adaptive > fixed --width 1 > plain --width 0");
+    require(mtp_auto > mtp_no_adapt && mtp_no_adapt > mtp_w15 && mtp_w15 > mtp_w7 && mtp_w7 > mtp_w5 &&
+                mtp_w5 > mtp_w1 && mtp_w1 > mtp_w0 && mtp_w0 > 0,
+            "M5: MTP graph room prices wide widths (1 < 5 < 7 < 15) and auto > no-adaptive > fixed > plain");
 
-    // Hybrid multiplicity (1 + hybrid_timed + hybrid_down): plain mapped (1x) < timed-only (2x) < timed+down (3x).
+    // Forwarded flyx_round_drafter_plan: narrow {1,3,5} vs full {1,3,5,7,15}.
+    flyx_round_drafter_plan mtp_narrow{};
+    mtp_narrow.block_kind = FLYX_BLOCK_MTP;
+    mtp_narrow.n_widths = 3;
+    mtp_narrow.widths[0] = 1;
+    mtp_narrow.widths[1] = 3;
+    mtp_narrow.widths[2] = 5;
+    mtp_narrow.adaptive_checkpoints = 3;
+    mtp_narrow.adaptive_max_width = 5;
+    const uint64_t mtp_auto_narrow =
+        estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false, 0, &mtp_narrow, 1);
+    require(mtp_auto > mtp_auto_narrow && mtp_auto_narrow > mtp_w5,
+            "M5: forwarded MTP round_drafters distinguishes {1,3,5,7,15} from {1,3,5}");
+
+    // Sparse MoE + DFlash2 enables adaptive checkpoints; dense + DFlash2 does not.
+    {
+      std::vector<flyx_block> df_sparse_blocks = mtp_blocks;
+      df_sparse_blocks.back() = flyx_block{};
+      df_sparse_blocks.back().kind = FLYX_BLOCK_DFLASH2;
+      df_sparse_blocks.back().dflash2.layers = 2;
+      df_sparse_blocks.back().dflash2.block = 8;
+      df_sparse_blocks.back().dflash2.draft_from = 1;
+      flyx_model_desc df_sparse = mtp_desc;
+      df_sparse.n_blocks = int32_t(df_sparse_blocks.size());
+      df_sparse.blocks = df_sparse_blocks.data();
+      const uint64_t sp_adapt = estimate_graph_room(df_sparse, bo, 120, false, true, -1, 0, false);
+      const uint64_t sp_noadapt = estimate_graph_room(df_sparse, bo, 120, false, true, -1, 0, true);
+      require(sp_adapt > sp_noadapt, "M5: sparse MoE + DFlash2 prices adaptive conditional graph when enabled");
+
+      std::vector<flyx_block> df_dense_blocks;
+      for (int i = 0; i < 4; ++i) {
+        flyx_block a{};
+        a.kind = FLYX_BLOCK_ATTN;
+        df_dense_blocks.push_back(a);
+        flyx_block mlp{};
+        mlp.kind = FLYX_BLOCK_MLP;
+        df_dense_blocks.push_back(mlp);
+      }
+      df_dense_blocks.push_back(df_sparse_blocks.back());
+      flyx_model_desc df_dense = df_sparse;
+      df_dense.n_blocks = int32_t(df_dense_blocks.size());
+      df_dense.blocks = df_dense_blocks.data();
+      const uint64_t dn_adapt = estimate_graph_room(df_dense, bo, 120, false, true, -1, 0, false);
+      const uint64_t dn_noadapt = estimate_graph_room(df_dense, bo, 120, false, true, -1, 0, true);
+      require(dn_adapt == dn_noadapt, "M5: dense + DFlash2 omits adaptive body (matching models/model.cpp)");
+    }
+
+    // Hybrid multiplicity (1 + hybrid_timed + hybrid_down): plain mapped (1x) < timed-only (2x) < timed+down (3x),
+    // and ddr_available=0 drops the timed multiplier (2x -> 1x, 3x -> 2x) matching runtime/graphs.cpp.
     BackendOptions bo_hyb = bo;
     bo_hyb.expert_direct = true;
     bo_hyb.expert_hybrid = 2;
     bo_hyb.expert_hybrid_share = -3;
     bo_hyb.kernels.moe_situ = kSituFast;
-    const uint64_t mapped_1x = estimate_graph_room(mtp_desc, bo, 120, true, false, -1, -1, false);
-    const uint64_t hyb_timed_2x = estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false);
+    const uint64_t mapped_1x = estimate_graph_room(mtp_desc, bo, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+    const uint64_t hyb_timed_2x =
+        estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+    const uint64_t hyb_noddr_1x =
+        estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 0);
     bo_hyb.kernels.moe_situ = kSituExact;
-    const uint64_t hyb_both_3x = estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false);
+    const uint64_t hyb_both_3x =
+        estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+    const uint64_t hyb_noddr_2x =
+        estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 0);
     require(hyb_timed_2x == 2 * mapped_1x && hyb_both_3x == 3 * mapped_1x,
             "M5: hybrid multiplicity scales pre-open round graphs by (1 + hybrid_timed + hybrid_down)");
+    require(hyb_noddr_1x == mapped_1x && hyb_noddr_2x == 2 * mapped_1x,
+            "M5: unavailable DDR envelope drops timed hybrid multiplicity (2x -> 1x, 3x -> 2x)");
+    // Non-Q8 packed activations are ineligible for hybrid (matching ExpertAddressSpace::start_hybrid).
+    mtp_weights[0].activations = 0;
+    require(estimate_graph_room(mtp_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 1) == mapped_1x,
+            "M5: non-Q8 packed GGML gate_up is excluded from hybrid multiplicity");
+    mtp_weights[0].activations = FLYX_ACT_Q8;
+
+    // #145 separate_gate_up hybrid multiplicity (both Q8_0 and GGML NVFP4 under moe_nvfp4_rounds=q8).
+    {
+      const std::vector<uint8_t> g_buf(uint64_t(mE) * mI * mH * 34 / 32, 0);
+      const std::vector<uint8_t> u_buf(uint64_t(mE) * mI * mH * 34 / 32, 0);
+      flyx_tensor_view w_g{}, w_u{};
+      w_g.name = "g";
+      w_g.dtype = FLYX_DT_GGML_Q8_0;
+      w_g.ndim = 3;
+      w_g.shape[0] = mE;
+      w_g.shape[1] = mI;
+      w_g.shape[2] = mH;
+      w_g.data = g_buf.data();
+      w_g.nbytes = g_buf.size();
+      w_u = w_g;
+      w_u.name = "u";
+      w_u.data = u_buf.data();
+      flyx_weight sep_weights[4]{};
+      sep_weights[0].t = &w_g;
+      sep_weights[0].activations = FLYX_ACT_Q8;
+      sep_weights[1].t = &w_u;
+      sep_weights[1].activations = FLYX_ACT_Q8;
+      sep_weights[2].t = &w_dn;
+      sep_weights[2].activations = FLYX_ACT_Q8;
+      sep_weights[3].t = &w_rt;
+      std::vector<flyx_block> sep_blocks = mtp_blocks;
+      for (auto& blk : sep_blocks) {
+        if (blk.kind != FLYX_BLOCK_MOE) continue;
+        blk.moe.separate_gate_up = 1;
+        blk.moe.gate_up = -1;
+        blk.moe.gate = 0;
+        blk.moe.up = 1;
+        blk.moe.down = 2;
+        blk.moe.router = 3;
+      }
+      flyx_model_desc sep_desc = mtp_desc;
+      sep_desc.blocks = sep_blocks.data();
+      sep_desc.n_weights = 4;
+      sep_desc.weights = sep_weights;
+      bo_hyb.kernels.moe_situ = kSituFast;
+      const uint64_t sep_1x = estimate_graph_room(sep_desc, bo, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+      const uint64_t sep_2x = estimate_graph_room(sep_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+      bo_hyb.kernels.moe_situ = kSituExact;
+      const uint64_t sep_3x = estimate_graph_room(sep_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+      const uint64_t sep_noddr_2x =
+          estimate_graph_room(sep_desc, bo_hyb, 120, true, false, -1, -1, false, 0, nullptr, 0, 0);
+      require(sep_2x == 2 * sep_1x && sep_3x == 3 * sep_1x && sep_noddr_2x == 2 * sep_1x,
+              "M5: #145 separate_gate_up Q8_0 scales pre-open hybrid multiplicity 1x / 2x / 3x and honors DDR flag");
+
+      // Also verify GGML NVFP4 separate_gate_up under moe_nvfp4_rounds=q8 vs mma.
+      const std::vector<uint8_t> fp4_gu(uint64_t(mE) * mI * (mH / 64) * 36, 0);
+      const std::vector<uint8_t> fp4_dn(uint64_t(mE) * mH * (mI / 64) * 36, 0);
+      flyx_tensor_view w_fg = w_g, w_fu = w_u, w_fd = w_dn;
+      w_fg.dtype = w_fu.dtype = w_fd.dtype = FLYX_DT_GGML_NVFP4;
+      w_fg.data = w_fu.data = fp4_gu.data();
+      w_fg.nbytes = w_fu.nbytes = fp4_gu.size();
+      w_fd.data = fp4_dn.data();
+      w_fd.nbytes = fp4_dn.size();
+      flyx_weight fp4_weights[4]{};
+      fp4_weights[0].t = &w_fg;
+      fp4_weights[1].t = &w_fu;
+      fp4_weights[2].t = &w_fd;
+      fp4_weights[3].t = &w_rt;
+      flyx_model_desc fp4_desc = sep_desc;
+      fp4_desc.weights = fp4_weights;
+      BackendOptions bo_fp4 = bo_hyb;
+      bo_fp4.kernels.moe_nvfp4_rounds = kNvfp4RoundsMma;
+      require(estimate_graph_room(fp4_desc, bo_fp4, 120, true, false, -1, -1, false, 0, nullptr, 0, 1) == sep_1x,
+              "M5: GGML NVFP4 separate_gate_up under mma rounds stays 1x");
+      bo_fp4.kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      require(estimate_graph_room(fp4_desc, bo_fp4, 120, true, false, -1, -1, false, 0, nullptr, 0, 1) == 3 * sep_1x,
+              "M5: GGML NVFP4 separate_gate_up under q8 rounds + exact SiTU scales to 3x");
+    }
 
     // Zero hot residency (gpu_experts_plus_one = 1 -> 0 hot experts) still maps experts via offload.direct.
     if (vmm_supported() && expert_pages_supported() && vmm_granularity() <= (4u << 20)) {
@@ -2184,6 +2324,429 @@ void graph_room_estimate_and_keep() {
   forget_graphs(&m, &adaptive);
   forget_graphs(&m, &regular);
   m.batch.reset();
+}
+
+// M5 live plan-inventory parity: open real tiny models, lower actual production round plan sets, and check that
+// pre-open estimate_load().graph_room_bytes tracks live graph_room(*seq, true) for wide MTP (5 < 7 < 15 and adaptive),
+// sparse MoE + DFlash2 (adaptive ON > OFF), and #145 separate_gate_up hybrid MoE (1x / 1+timed / 2+timed).
+void graph_room_live_plan_parity() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int H = 64, I = 128, V = 64, nh = 2, nkv = 2, hd = 32;
+  const std::vector<uint16_t> emb_w(size_t(V) * H, 0x3c00);
+  const std::vector<float> norm_w(size_t(H), 1.f);
+  const std::vector<float> qk_norm_w(size_t(hd), 1.f);
+  const std::vector<uint16_t> sq_w(size_t(H) * H, 0);
+  const std::vector<uint16_t> gu_w(size_t(I) * H, 0);
+  const std::vector<uint16_t> dn_w(size_t(H) * I, 0);
+  const std::vector<uint16_t> fc_w(size_t(H) * (2 * H), 0);
+
+  flyx_tensor_view tv_emb{"emb", FLYX_DT_BF16, 2, {V, H}, emb_w.data(), emb_w.size() * 2};
+  flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+  flyx_tensor_view tv_qkn{"qkn", FLYX_DT_F32, 1, {hd}, qk_norm_w.data(), qk_norm_w.size() * 4};
+  flyx_tensor_view tv_sq{"sq", FLYX_DT_BF16, 2, {H, H}, sq_w.data(), sq_w.size() * 2};
+  flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 2, {I, H}, gu_w.data(), gu_w.size() * 2};
+  flyx_tensor_view tv_dn{"dn", FLYX_DT_BF16, 2, {H, I}, dn_w.data(), dn_w.size() * 2};
+  flyx_tensor_view tv_fc{"fc", FLYX_DT_BF16, 2, {H, 2 * H}, fc_w.data(), fc_w.size() * 2};
+
+  // (1) Live wide MTP: --width 5 < --width 7 < --width 15, and auto {1,3,5,7,15} adaptive ON > OFF.
+  {
+    flyx_weight weights[] = {{&tv_emb}, {&tv_norm}, {&tv_sq}, {&tv_gu}, {&tv_dn}, {&tv_fc}};
+    flyx_state states[3]{};
+    states[0] = {FLYX_STATE_KV, 0, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    states[1] = {FLYX_STATE_KV, 1, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    states[2] = {FLYX_STATE_RING, 1, 0, 0, 0, 0, 0, 0, H, 0, 0, 0, 0, 0};
+    flyx_block blocks[7]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    auto make_attn = [&](int kv_state) {
+      flyx_block b{};
+      b.kind = FLYX_BLOCK_ATTN;
+      b.attn.hidden = H;
+      b.attn.n_heads = nh;
+      b.attn.n_kv = nkv;
+      b.attn.head_dim = hd;
+      b.attn.rot_dim = hd;
+      b.attn.theta = 10000.0;
+      b.attn.norm = {1, 0, 0.0, 1e-6};
+      b.attn.q_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.k_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.q = b.attn.k = b.attn.v = b.attn.o = 2;
+      b.attn.kv = kv_state;
+      b.attn.index_q = b.attn.index_k = b.attn.index_state = -1;
+      b.attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.index_k_norm = {-1, 0, 0.0, 1e-6};
+      return b;
+    };
+    auto make_mlp = [&]() {
+      flyx_block b{};
+      b.kind = FLYX_BLOCK_MLP;
+      b.mlp.hidden = H;
+      b.mlp.inter = I;
+      b.mlp.norm = {1, 0, 0.0, 1e-6};
+      b.mlp.gate = b.mlp.up = 3;
+      b.mlp.down = 4;
+      return b;
+    };
+    blocks[1] = make_attn(0);
+    blocks[2] = make_mlp();
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+    blocks[4] = make_attn(1);
+    blocks[5] = make_mlp();
+    blocks[6].kind = FLYX_BLOCK_MTP;
+    blocks[6].mtp.embed = 0;
+    blocks[6].mtp.head = 3;
+    blocks[6].mtp.attn = 4;
+    blocks[6].mtp.mlp = 5;
+    blocks[6].mtp.norm_emb = {1, 0, 0.0, 1e-6};
+    blocks[6].mtp.norm_hidden = {1, 0, 0.0, 1e-6};
+    blocks[6].mtp.norm = {1, 0, 0.0, 1e-6};
+    blocks[6].mtp.fc = 5;
+    blocks[6].mtp.ring = 2;
+
+    flyx_model_desc desc{};
+    desc.hidden = H;
+    desc.vocab = V;
+    desc.weights = weights;
+    desc.n_weights = 6;
+    desc.blocks = blocks;
+    desc.n_blocks = 7;
+    desc.states = states;
+    desc.n_states = 3;
+
+    auto make_mtp_opts = [&](int fixed_w, bool adaptive_off) {
+      flyx_open_options oo{};
+      oo.max_ctx = 64;
+      oo.options = "graphs=1,head_cert=0";
+      oo.lookup_plans = -1;
+      oo.round_fixed_width = fixed_w;
+      oo.round_adaptive_off = adaptive_off ? 1 : 0;
+      oo.n_round_drafters = 1;
+      oo.round_drafters[0].block_kind = FLYX_BLOCK_MTP;
+      oo.round_drafters[0].n_widths = 5;
+      oo.round_drafters[0].widths[0] = 1;
+      oo.round_drafters[0].widths[1] = 3;
+      oo.round_drafters[0].widths[2] = 5;
+      oo.round_drafters[0].widths[3] = 7;
+      oo.round_drafters[0].widths[4] = 15;
+      oo.round_drafters[0].adaptive_checkpoints = 5;
+      oo.round_drafters[0].adaptive_max_width = 15;
+      return oo;
+    };
+    auto measure_live_mtp = [&](const std::vector<int>& widths, bool with_adaptive) -> size_t {
+      flyx_open_options oo = make_mtp_opts(0, !with_adaptive);
+      flyx_bmodel* bm = nullptr;
+      require(api->open(&desc, &oo, &bm) == 0 && bm != nullptr, "M5 live MTP: open");
+      std::vector<flyx_plan*> plans;
+      auto add_round = [&](int w, const std::vector<int>& cps) {
+        std::vector<flyx_node> nodes;
+        if (w > 0) nodes.push_back({FLYX_NODE_DRAFT, 6, w, 0});
+        nodes.push_back({FLYX_NODE_RUN, 0, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 1, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 2, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 3, 0, 0});
+        nodes.push_back({FLYX_NODE_ACCEPT, -1, w, 0});
+        nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+        nodes.push_back({FLYX_NODE_CONTEXT, 6, 0, 0});
+        const flyx_program prog{FLYX_PHASE_ROUND, w, w + 1, int32_t(nodes.size()), nodes.data(),
+                                int32_t(cps.size()), cps.empty() ? nullptr : cps.data(), 0};
+        flyx_plan* p = nullptr;
+        require(api->lower(bm, &prog, &p) == 0 && p != nullptr, "M5 live MTP: lower round");
+        plans.push_back(p);
+      };
+      for (int w : widths) add_round(w, {});
+      if (with_adaptive) add_round(15, {1, 3, 5, 7, 15});
+      flyx_seq* seq = nullptr;
+      require(api->seq_new(bm, 64, &seq) == 0 && seq != nullptr, "M5 live MTP: seq_new");
+      const size_t room = graph_room(*seq, true);
+      api->seq_free(seq);
+      for (auto* p : plans) api->plan_free(p);
+      api->close(bm);
+      return room;
+    };
+
+    flyx_load_estimate e5{}, e7{}, e15{}, e_auto_on{}, e_auto_off{};
+    const auto oo5 = make_mtp_opts(5, false);
+    const auto oo7 = make_mtp_opts(7, false);
+    const auto oo15 = make_mtp_opts(15, false);
+    const auto oo_on = make_mtp_opts(0, false);
+    const auto oo_off = make_mtp_opts(0, true);
+    require(api->estimate_load(&desc, &oo5, 8ull << 30, 8ull << 30, &e5) == 0 &&
+                api->estimate_load(&desc, &oo7, 8ull << 30, 8ull << 30, &e7) == 0 &&
+                api->estimate_load(&desc, &oo15, 8ull << 30, 8ull << 30, &e15) == 0 &&
+                api->estimate_load(&desc, &oo_on, 8ull << 30, 8ull << 30, &e_auto_on) == 0 &&
+                api->estimate_load(&desc, &oo_off, 8ull << 30, 8ull << 30, &e_auto_off) == 0,
+            "M5 live MTP: estimate_load succeeds across wide widths and adaptive modes");
+    const size_t live5 = measure_live_mtp({5}, false);
+    const size_t live7 = measure_live_mtp({7}, false);
+    const size_t live15 = measure_live_mtp({15}, false);
+    const size_t live_auto_off = measure_live_mtp({0, 1, 3, 5, 7, 15}, false);
+    const size_t live_auto_on = measure_live_mtp({0, 1, 3, 5, 7, 15}, true);
+    require(live5 > 0 && live5 < live7 && live7 < live15 && live15 < live_auto_off && live_auto_off < live_auto_on,
+            "M5 live MTP: actual graph_room strictly increases across w=5 < w=7 < w=15 < auto-off < auto-on");
+    require(e5.graph_room_bytes < e7.graph_room_bytes && e7.graph_room_bytes < e15.graph_room_bytes &&
+                e15.graph_room_bytes < e_auto_off.graph_room_bytes &&
+                e_auto_off.graph_room_bytes < e_auto_on.graph_room_bytes,
+            "M5 live MTP: pre-open graph_room_bytes mirrors live plan inventory across w=5, 7, 15 and adaptive");
+  }
+
+  // (2) Live sparse MoE + DFlash2: adaptive ON > OFF in both actual lowered graph_room and pre-open estimate_load.
+  {
+    constexpr int dE = 4;
+    const std::vector<uint16_t> rt_w(size_t(dE) * H, 0);
+    const std::vector<uint16_t> moe_gu(size_t(dE) * (2 * I) * H, 0);
+    const std::vector<uint16_t> moe_dn(size_t(dE) * H * I, 0);
+    flyx_tensor_view tv_rt{"rt", FLYX_DT_BF16, 2, {dE, H}, rt_w.data(), rt_w.size() * 2};
+    flyx_tensor_view tv_mgu{"mgu", FLYX_DT_BF16, 3, {dE, 2 * I, H}, moe_gu.data(), moe_gu.size() * 2};
+    flyx_tensor_view tv_mdn{"mdn", FLYX_DT_BF16, 3, {dE, H, I}, moe_dn.data(), moe_dn.size() * 2};
+    flyx_weight weights[] = {{&tv_emb}, {&tv_norm}, {&tv_sq},  {&tv_gu}, {&tv_dn},
+                             {&tv_qkn}, {&tv_rt},   {&tv_mgu}, {&tv_mdn}};
+    flyx_state states[2]{};
+    states[0] = {FLYX_STATE_KV, 0, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    states[1] = {FLYX_STATE_KV, 1, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    flyx_block blocks[6]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_ATTN;
+    blocks[1].attn.hidden = H;
+    blocks[1].attn.n_heads = nh;
+    blocks[1].attn.n_kv = nkv;
+    blocks[1].attn.head_dim = hd;
+    blocks[1].attn.rot_dim = hd;
+    blocks[1].attn.theta = 10000.0;
+    blocks[1].attn.norm = {1, 0, 0.0, 1e-6};
+    blocks[1].attn.q_norm = {-1, 0, 0.0, 1e-6};
+    blocks[1].attn.k_norm = {-1, 0, 0.0, 1e-6};
+    blocks[1].attn.q = blocks[1].attn.k = blocks[1].attn.v = blocks[1].attn.o = 2;
+    blocks[1].attn.kv = 0;
+    blocks[1].attn.index_q = blocks[1].attn.index_k = blocks[1].attn.index_state = -1;
+    blocks[1].attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+    blocks[1].attn.index_k_norm = {-1, 0, 0.0, 1e-6};
+    blocks[2].kind = FLYX_BLOCK_MOE;
+    blocks[2].moe.hidden = H;
+    blocks[2].moe.inter = I;
+    blocks[2].moe.n_experts = dE;
+    blocks[2].moe.top_k = 2;
+    blocks[2].moe.gating = 0;
+    blocks[2].moe.norm = {1, 0, 0.0, 1e-6};
+    blocks[2].moe.router = 6;
+    blocks[2].moe.router_bias = -1;
+    blocks[2].moe.gate_up = 7;
+    blocks[2].moe.down = 8;
+    blocks[2].moe.post_conv = blocks[2].moe.res_query = blocks[2].moe.sconv = -1;
+    blocks[2].moe.loop_ctrl_down = blocks[2].moe.loop_ctrl_gain = blocks[2].moe.loop_ctrl_forget = -1;
+    blocks[2].moe.shared_router = blocks[2].moe.shared_gate = blocks[2].moe.shared_up = blocks[2].moe.shared_down = -1;
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+    blocks[4].kind = FLYX_BLOCK_DFLASH2_LAYER;
+    blocks[4].dflash2_layer.norm = {1, 0, 0.0, 1e-6};
+    blocks[4].dflash2_layer.post_norm = {1, 0, 0.0, 1e-6};
+    blocks[4].dflash2_layer.q_norm = {5, 0, 0.0, 1e-6};
+    blocks[4].dflash2_layer.k_norm = {5, 0, 0.0, 1e-6};
+    blocks[4].dflash2_layer.q = blocks[4].dflash2_layer.k = blocks[4].dflash2_layer.v = blocks[4].dflash2_layer.o = 2;
+    blocks[4].dflash2_layer.gate = blocks[4].dflash2_layer.up = 3;
+    blocks[4].dflash2_layer.down = 4;
+    blocks[4].dflash2_layer.attn_conv_proj = blocks[4].dflash2_layer.mlp_conv_proj = -1;
+    blocks[4].dflash2_layer.attn_conv_base = blocks[4].dflash2_layer.mlp_conv_base = -1;
+    blocks[5].kind = FLYX_BLOCK_DFLASH2;
+    blocks[5].dflash2.hidden = H;
+    blocks[5].dflash2.n_heads = nh;
+    blocks[5].dflash2.n_kv = nkv;
+    blocks[5].dflash2.head_dim = hd;
+    blocks[5].dflash2.inter = I;
+    blocks[5].dflash2.block = 8;
+    blocks[5].dflash2.mask_token = 0;
+    blocks[5].dflash2.n_taps = 1;
+    blocks[5].dflash2.conv_taps = 0;
+    blocks[5].dflash2.sel_rank = 0;
+    blocks[5].dflash2.sel_topk = 1;
+    blocks[5].dflash2.theta = 10000.0;
+    blocks[5].dflash2.embed = 0;
+    blocks[5].dflash2.head = 3;
+    blocks[5].dflash2.first_layer = 4;
+    blocks[5].dflash2.layers = 1;
+    blocks[5].dflash2.hidden_norm = {1, 0, 0.0, 1e-6};
+    blocks[5].dflash2.norm = {1, 0, 0.0, 1e-6};
+    blocks[5].dflash2.fc = 2;
+    blocks[5].dflash2.sel_pred = blocks[5].dflash2.sel_succ = blocks[5].dflash2.sel_hid = -1;
+    blocks[5].dflash2.kv = 1;
+    blocks[5].dflash2.draft_from = 1;
+
+    flyx_model_desc desc{};
+    desc.hidden = H;
+    desc.vocab = V;
+    desc.weights = weights;
+    desc.n_weights = 9;
+    desc.blocks = blocks;
+    desc.n_blocks = 6;
+    desc.states = states;
+    desc.n_states = 2;
+
+    auto make_df_opts = [&](bool adaptive_off) {
+      flyx_open_options oo{};
+      oo.max_ctx = 64;
+      oo.options = "graphs=1,head_cert=0";
+      oo.lookup_plans = -1;
+      oo.round_fixed_width = 0;
+      oo.round_adaptive_off = adaptive_off ? 1 : 0;
+      oo.n_round_drafters = 1;
+      oo.round_drafters[0].block_kind = FLYX_BLOCK_DFLASH2;
+      oo.round_drafters[0].n_widths = 5;
+      oo.round_drafters[0].widths[0] = 1;
+      oo.round_drafters[0].widths[1] = 2;
+      oo.round_drafters[0].widths[2] = 3;
+      oo.round_drafters[0].widths[3] = 5;
+      oo.round_drafters[0].widths[4] = 7;
+      oo.round_drafters[0].adaptive_checkpoints = 5;
+      oo.round_drafters[0].adaptive_max_width = 7;
+      return oo;
+    };
+    auto measure_live_df = [&](bool with_adaptive) -> size_t {
+      flyx_open_options oo = make_df_opts(!with_adaptive);
+      flyx_bmodel* bm = nullptr;
+      require(api->open(&desc, &oo, &bm) == 0 && bm != nullptr, "M5 live DFlash2: open");
+      std::vector<flyx_plan*> plans;
+      auto add_round = [&](int w, const std::vector<int>& cps) {
+        std::vector<flyx_node> nodes;
+        if (w > 0) nodes.push_back({FLYX_NODE_DRAFT, 5, w, 0});
+        nodes.push_back({FLYX_NODE_RUN, 0, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 1, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 2, 0, 0});
+        nodes.push_back({FLYX_NODE_TAP, 5, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 3, 0, 0});
+        nodes.push_back({FLYX_NODE_ACCEPT, -1, w, 0});
+        nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+        nodes.push_back({FLYX_NODE_CONTEXT, 5, 0, 0});
+        const flyx_program prog{FLYX_PHASE_ROUND, w, w + 1, int32_t(nodes.size()), nodes.data(),
+                                int32_t(cps.size()), cps.empty() ? nullptr : cps.data(), 0};
+        flyx_plan* p = nullptr;
+        require(api->lower(bm, &prog, &p) == 0 && p != nullptr, "M5 live DFlash2: lower round");
+        plans.push_back(p);
+      };
+      for (int w : {0, 1, 2, 3, 5, 7}) add_round(w, {});
+      if (with_adaptive) add_round(7, {1, 2, 3, 5, 7});
+      flyx_seq* seq = nullptr;
+      require(api->seq_new(bm, 64, &seq) == 0 && seq != nullptr, "M5 live DFlash2: seq_new");
+      const size_t room = graph_room(*seq, true);
+      api->seq_free(seq);
+      for (auto* p : plans) api->plan_free(p);
+      api->close(bm);
+      return room;
+    };
+
+    flyx_load_estimate e_on{}, e_off{};
+    const auto oo_on = make_df_opts(false);
+    const auto oo_off = make_df_opts(true);
+    require(api->estimate_load(&desc, &oo_on, 8ull << 30, 8ull << 30, &e_on) == 0 &&
+                api->estimate_load(&desc, &oo_off, 8ull << 30, 8ull << 30, &e_off) == 0,
+            "M5 live DFlash2: estimate_load succeeds");
+    const size_t live_off = measure_live_df(false);
+    const size_t live_on = measure_live_df(true);
+    require(live_on > live_off && e_on.graph_room_bytes > e_off.graph_room_bytes,
+            "M5 live sparse DFlash2: adaptive ON increases both live graph_room and pre-open graph_room_bytes");
+  }
+
+  // (3) Live #145 separate_gate_up GGML NVFP4 hybrid MoE: pre-open graph_room_bytes matches live hybrid multiplicity
+  // (1x mapped vs 1+timed hybrid_fast vs 2+timed hybrid_exact) against open+lowered graph_room(*seq, true).
+  if (vmm_supported() && expert_pages_supported() && vmm_granularity() <= (4u << 20)) {
+    constexpr int sH = 512, sI = 1024, sE = 16, sV = 64;
+    const std::vector<uint16_t> s_emb(size_t(sV) * sH, 0x3c00);
+    const std::vector<float> s_norm(size_t(sH), 1.f);
+    const std::vector<uint16_t> s_rt(size_t(sE) * sH, 0);
+    const std::vector<uint8_t> s_gu(size_t(sE) * sI * (sH / 64) * 36, 0);
+    const std::vector<uint8_t> s_dn(size_t(sE) * sH * (sI / 64) * 36, 0);
+    flyx_tensor_view t_emb{"emb", FLYX_DT_BF16, 2, {sV, sH}, s_emb.data(), s_emb.size() * 2};
+    flyx_tensor_view t_norm{"norm", FLYX_DT_F32, 1, {sH}, s_norm.data(), s_norm.size() * 4};
+    flyx_tensor_view t_rt{"rt", FLYX_DT_BF16, 2, {sE, sH}, s_rt.data(), s_rt.size() * 2};
+    flyx_tensor_view t_g{"g", FLYX_DT_GGML_NVFP4, 3, {sE, sI, sH}, s_gu.data(), s_gu.size()};
+    flyx_tensor_view t_u{"u", FLYX_DT_GGML_NVFP4, 3, {sE, sI, sH}, s_gu.data(), s_gu.size()};
+    flyx_tensor_view t_d{"d", FLYX_DT_GGML_NVFP4, 3, {sE, sH, sI}, s_dn.data(), s_dn.size()};
+    flyx_weight s_weights[] = {{&t_emb}, {&t_norm}, {&t_rt}, {&t_g}, {&t_u}, {&t_d}};
+
+    flyx_block s_blocks[3]{};
+    s_blocks[0].kind = FLYX_BLOCK_EMBED;
+    s_blocks[0].embed = {sH, sV, 0, 0, {-1, 0, 0.0, 1e-6}};
+    s_blocks[1].kind = FLYX_BLOCK_MOE;
+    auto& mb = s_blocks[1].moe;
+    mb.hidden = sH;
+    mb.inter = sI;
+    mb.n_experts = sE;
+    mb.top_k = 2;
+    mb.gating = 1;
+    mb.norm_weights = 1;
+    mb.route_scale = 1.f;
+    mb.norm_eps = 1e-20f;
+    mb.norm = {1, 0, 0.0, 1e-6};
+    mb.router = 2;
+    mb.router_bias = -1;
+    mb.gate_up = -1;
+    mb.separate_gate_up = 1;
+    mb.gate = 3;
+    mb.up = 4;
+    mb.down = 5;
+    mb.post_conv = mb.res_query = mb.sconv = -1;
+    mb.loop_ctrl_down = mb.loop_ctrl_gain = mb.loop_ctrl_forget = -1;
+    mb.shared_router = mb.shared_gate = mb.shared_up = mb.shared_down = -1;
+    s_blocks[2].kind = FLYX_BLOCK_HEAD;
+    s_blocks[2].head = {sH, sV, {1, 0, 0.0, 1e-6}, 0, sV, 0.f, 0};
+
+    flyx_model_desc s_desc{};
+    s_desc.hidden = sH;
+    s_desc.vocab = sV;
+    s_desc.weights = s_weights;
+    s_desc.n_weights = 6;
+    s_desc.blocks = s_blocks;
+    s_desc.n_blocks = 3;
+
+    auto run_sep_mode = [&](const char* opt_str, bool expect_hybrid, bool expect_down, uint64_t* est_out,
+                            size_t* live_out, size_t* mult_out) {
+      flyx_open_options oo{};
+      oo.max_ctx = 64;
+      oo.options = opt_str;
+      oo.lookup_plans = -1;
+      oo.round_fixed_width = -1;
+      oo.gpu_experts_plus_one = 5;  // 4 hot / 12 cold mapped experts
+      flyx_load_estimate est{};
+      require(api->estimate_load(&s_desc, &oo, 8ull << 30, 8ull << 30, &est) == 0,
+              "M5 live separate_gate_up: estimate_load");
+      *est_out = est.graph_room_bytes;
+
+      flyx_bmodel* bm = nullptr;
+      require(api->open(&s_desc, &oo, &bm) == 0 && bm != nullptr, "M5 live separate_gate_up: open");
+      require((bm->offload && bm->offload->hybrid() != nullptr) == expect_hybrid,
+              "M5 live separate_gate_up: live hybrid active matches expectation");
+      require((bm->offload && bm->offload->has_hybrid_down()) == expect_down,
+              "M5 live separate_gate_up: live hybrid_down matches expectation");
+      const bool timed = expect_hybrid && bm->opt.expert_hybrid_share == -3 && !bm->ddr.points.empty();
+      *mult_out = 1 + size_t(timed) + size_t(expect_down);
+      const flyx_node rd_nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                    {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+      const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 5, rd_nodes, 0, nullptr, 0};
+      flyx_plan* rd = nullptr;
+      flyx_seq* seq = nullptr;
+      require(api->lower(bm, &rd_prog, &rd) == 0 && rd != nullptr && api->seq_new(bm, 64, &seq) == 0 && seq != nullptr,
+              "M5 live separate_gate_up: lower and seq_new");
+      *live_out = graph_room(*seq, true);
+      api->seq_free(seq);
+      api->plan_free(rd);
+      api->close(bm);
+    };
+
+    uint64_t est_map = 0, est_fast = 0, est_exact = 0;
+    size_t live_map = 0, live_fast = 0, live_exact = 0;
+    size_t mult_map = 0, mult_fast = 0, mult_exact = 0;
+    run_sep_mode("graphs=1,head_cert=0,expert_path=mapped,moe_nvfp4_rounds=q8,moe_situ=exact", false, false, &est_map,
+                 &live_map, &mult_map);
+    run_sep_mode("graphs=1,head_cert=0,expert_path=hybrid,moe_nvfp4_rounds=q8,moe_situ=fast", true, false, &est_fast,
+                 &live_fast, &mult_fast);
+    run_sep_mode("graphs=1,head_cert=0,expert_path=hybrid,moe_nvfp4_rounds=q8,moe_situ=exact", true, true, &est_exact,
+                 &live_exact, &mult_exact);
+    // With allows_batch=true and 1 plain round graph, total keep = (mult + 1) * plain_graph.
+    require(mult_map == 1 && mult_exact == mult_fast + 1 && live_exact > live_fast && live_fast >= live_map,
+            "M5 live separate_gate_up: live graph_room reflects hybrid_timed + hybrid_down");
+    require(est_exact > est_fast && (mult_fast > 1 ? est_fast > est_map : est_fast == est_map),
+            "M5 live separate_gate_up: pre-open graph_room_bytes matches live separate_gate_up hybrid multiplicity");
+  }
 }
 
 // Optional 1-bit draft head copies (make_draft_weights) honor opts->device_reserve and graph_room so tight VRAM
@@ -5234,6 +5797,7 @@ int main(int argc, char** argv) {
     estimate_load_wide_rows();
     graph_host_copies();
     graph_room_estimate_and_keep();
+    graph_room_live_plan_parity();
     draft_weights_respects_reserve();
     mapped_plane_alignment();
     single_row_bank_and_gather();

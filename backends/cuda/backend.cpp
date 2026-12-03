@@ -1323,7 +1323,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         allows_graphs ? estimate_graph_room(*desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(),
                                             m->batch != nullptr, opts ? opts->lookup_plans : 0,
                                             opts ? opts->round_fixed_width : 0, opts && opts->round_adaptive_off != 0,
-                                            hybrid_mult)
+                                            hybrid_mult, opts ? opts->round_drafters : nullptr,
+                                            opts ? opts->n_round_drafters : 0)
                       : 0;
     make_draft_weights(m.get(), opts, graph_room);
     t[4] = load_clock();
