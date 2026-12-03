@@ -5322,185 +5322,199 @@ void mapped_cold_bytes_curve() {
   const flyx_backend_api* api = flyx_backend_get_api();
   require(api->expert_cold_bytes != nullptr, "mapped_cold_bytes_curve: CUDA backend exposes expert_cold_bytes");
 
-  // 1) Page plateau and page boundary: 32 BF16 experts with gate_up stride = 512 KiB (gran/4 at 2 MiB) and
-  //    down stride = 256 KiB. Caps 0..step-1 all place 0 device pages (plateau: identical cold bytes, zero delta),
-  //    while cap == step crosses the first page boundary and drops cold bytes cleanly.
+  // 1) Page plateau and page boundary: 32 BF16 experts sized from VMM granularity so gate_up stride = gran/4 and
+  //    down stride = gran/8 (step = 4 on 1/2/4 MiB drivers). Caps 0..step-1 all place 0 device pages (plateau:
+  //    identical cold bytes, zero delta), while cap == step crosses the first page boundary and drops cleanly.
   {
-    constexpr int H = 256, I = 512, E = 32, V = 64, top_k = 4;
-    const size_t gu_stride = size_t(2 * I) * H * sizeof(uint16_t);
-    const size_t dn_stride = size_t(H) * I * sizeof(uint16_t);
-    const size_t step = gran / gu_stride;  // 4 at 2 MiB gran, 8 at 4 MiB gran
-    require(step >= 4 && gran % gu_stride == 0 && gran % dn_stride == 0,
-            "mapped_cold_bytes_curve: stride divides mapping granularity cleanly");
+    constexpr int H = 256, E = 32, V = 64, top_k = 4;
+    constexpr size_t step = 4;
+    const size_t unit = step * size_t(H) * 2 * sizeof(uint16_t);
+    if (gran < unit || gran % unit != 0) {
+      std::printf("  skip mapped_cold_bytes_curve (plateau): unsupported VMM granularity %zu\n", gran);
+    } else {
+      const int I = int(gran / unit);  // gu_stride == gran/4, dn_stride == gran/8
+      const size_t gu_stride = size_t(2 * I) * H * sizeof(uint16_t);
+      const size_t dn_stride = size_t(H) * I * sizeof(uint16_t);
+      require(gran / gu_stride == step && gran % gu_stride == 0 && gran % dn_stride == 0,
+              "mapped_cold_bytes_curve: stride divides mapping granularity cleanly");
 
-    const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
-    const std::vector<float> norm_w(H, 1.f);
-    const std::vector<uint16_t> router_w(size_t(E) * H, 0);
-    const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
-    const std::vector<uint16_t> dn_w(size_t(E) * H * I, 0);
-    const std::vector<uint16_t> head_w(size_t(V) * H, 0);
-    std::array<uint16_t, E> flat_prior{};
-    flat_prior.fill(100);
+      const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+      const std::vector<float> norm_w(H, 1.f);
+      const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+      const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+      const std::vector<uint16_t> dn_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+      std::array<uint16_t, E> flat_prior{};
+      flat_prior.fill(100);
 
-    flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
-    flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
-    flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
-    flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
-    flyx_tensor_view tv_dn{"dn", FLYX_DT_BF16, 3, {E, H, I}, dn_w.data(), dn_w.size() * 2};
-    flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
-    flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_dn}, {&tv_head}};
+      flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+      flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+      flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+      flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+      flyx_tensor_view tv_dn{"dn", FLYX_DT_BF16, 3, {E, H, I}, dn_w.data(), dn_w.size() * 2};
+      flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+      flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu}, {&tv_dn}, {&tv_head}};
 
-    flyx_block blocks[4]{};
-    blocks[0].kind = FLYX_BLOCK_EMBED;
-    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
-    auto make_m = [&](int k) {
-      flyx_block b{};
-      b.kind = FLYX_BLOCK_MOE;
-      b.moe.hidden = H;
-      b.moe.inter = I;
-      b.moe.n_experts = E;
-      b.moe.top_k = k;
-      b.moe.gating = 1;
-      b.moe.norm_weights = 1;
-      b.moe.route_scale = 1.f;
-      b.moe.norm_eps = 1e-20f;
-      b.moe.norm = {1, 0, 0.0, 1e-6};
-      b.moe.router = 2;
-      b.moe.router_bias = -1;
-      b.moe.gate_up = 3;
-      b.moe.down = 4;
-      b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
-      b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
-      b.moe.expert_prior = flat_prior.data();
-      return b;
-    };
-    // Alias the same bank across two target visits with mixed top_k (2 + 6 = 8 total routed slots).
-    blocks[1] = make_m(2);
-    blocks[2] = make_m(6);
-    blocks[3].kind = FLYX_BLOCK_HEAD;
-    blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+      flyx_block blocks[4]{};
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      auto make_m = [&](int k) {
+        flyx_block b{};
+        b.kind = FLYX_BLOCK_MOE;
+        b.moe.hidden = H;
+        b.moe.inter = I;
+        b.moe.n_experts = E;
+        b.moe.top_k = k;
+        b.moe.gating = 1;
+        b.moe.norm_weights = 1;
+        b.moe.route_scale = 1.f;
+        b.moe.norm_eps = 1e-20f;
+        b.moe.norm = {1, 0, 0.0, 1e-6};
+        b.moe.router = 2;
+        b.moe.router_bias = -1;
+        b.moe.gate_up = 3;
+        b.moe.down = 4;
+        b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+        b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
+        b.moe.expert_prior = flat_prior.data();
+        return b;
+      };
+      // Alias the same bank across two target visits with mixed top_k (2 + 6 = 8 total routed slots).
+      blocks[1] = make_m(2);
+      blocks[2] = make_m(6);
+      blocks[3].kind = FLYX_BLOCK_HEAD;
+      blocks[3].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
 
-    flyx_model_desc d{};
-    d.hidden = H;
-    d.vocab = V;
-    d.weights = weights;
-    d.n_weights = 6;
-    d.blocks = blocks;
-    d.n_blocks = 4;
+      flyx_model_desc d{};
+      d.hidden = H;
+      d.vocab = V;
+      d.weights = weights;
+      d.n_weights = 6;
+      d.blocks = blocks;
+      d.n_blocks = 4;
 
-    const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-cold-bytes-curve";
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-    const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
-    flyx_open_options opts{};
-    opts.options = opt_str.c_str();
-    opts.gpu_experts_plus_one = flyx_encode_cap(1);
-    flyx_bmodel* m = nullptr;
-    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open plateau model");
-    std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
-    require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
-            "mapped_cold_bytes_curve: expert_cold_bytes returns E+1 entries");
-    api->close(m);
-    std::filesystem::remove_all(tmp_dir, ec);
+      const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-cold-bytes-curve";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(1);
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open plateau model");
+      std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
+      require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
+              "mapped_cold_bytes_curve: expert_cold_bytes returns E+1 entries");
+      api->close(m);
+      std::filesystem::remove_all(tmp_dir, ec);
 
-    // Plateau: caps 0..step-1 all map 0 device pages -> exact full bank cold bytes (0.0 delta across plateau).
-    const double full_b = double(2 + 6) * double(gu_stride + dn_stride);
-    require(std::abs(curve[0].total - full_b) < 1.0 && curve[0].mapped_only == curve[0].total &&
-                curve[0].hybrid_gu == 0.0 && curve[0].hybrid_gu_down == 0.0 && curve[0].hybrid_whole == 0.0 &&
-                curve[1].total == curve[0].total && curve[step - 1].total == curve[1].total,
-            "mapped_cold_bytes_curve: page plateau caps 0..step-1 report identical cold bytes (zero delta)");
-    // Page boundary at cap == step: 1 page of gate_up (gran bytes) and 1 page of down (gran bytes) move to device.
-    const double drop_at_step = double(2 + 6) * (double(2 * gran) / double(E));
-    require(curve[step].total < curve[step - 1].total &&
-                std::abs((curve[step - 1].total - curve[step].total) - drop_at_step) < 1.0,
-            "mapped_cold_bytes_curve: page boundary at cap==step drops by exact 1 gate_up + 1 down page bytes");
-    require(curve[E].total == 0.0, "mapped_cold_bytes_curve: cap==E reports exact 0.0 cold bytes");
+      // Plateau: caps 0..step-1 all map 0 device pages -> exact full bank cold bytes (0.0 delta across plateau).
+      const double full_b = double(2 + 6) * double(gu_stride + dn_stride);
+      require(std::abs(curve[0].total - full_b) < 1.0 && curve[0].mapped_only == curve[0].total &&
+                  curve[0].hybrid_gu == 0.0 && curve[0].hybrid_gu_down == 0.0 && curve[0].hybrid_whole == 0.0 &&
+                  curve[1].total == curve[0].total && curve[step - 1].total == curve[1].total,
+              "mapped_cold_bytes_curve: page plateau caps 0..step-1 report identical cold bytes (zero delta)");
+      // Page boundary at cap == step: 1 page of gate_up (gran bytes) and 1 page of down (gran bytes) move to device.
+      const double drop_at_step = double(2 + 6) * (double(2 * gran) / double(E));
+      require(curve[step].total < curve[step - 1].total &&
+                  std::abs((curve[step - 1].total - curve[step].total) - drop_at_step) < 1.0,
+              "mapped_cold_bytes_curve: page boundary at cap==step drops by exact 1 gate_up + 1 down page bytes");
+      require(curve[E].total == 0.0, "mapped_cold_bytes_curve: cap==E reports exact 0.0 cold bytes");
+    }
   }
 
-  // 2) Concentrated split: 4 identical mapped layers (E=32, top_k=2 -> rows_per_expert_route=16).
+  // 2) Concentrated split: 4 identical mapped layers (E=32, top_k=2 -> rows_per_expert_route=16), sized from VMM
+  //    granularity so each layer has 8 gate_up + 4 down pages across 1/2/4 MiB drivers.
   //    At cap=28 (cold=4 per layer, total=16), mapped_cold_split concentrates ALL 16 cold experts onto layer 0
   //    and leaves layers 1..3 100% resident ({16, 0, 0, 0}). With layer 0 having cold-tail score 0 and layers 1..3
   //    having flat scores, curve[28] must be 0.0 (not 3/4 * uniform cold bytes!).
   {
-    constexpr int H = 256, I = 512, E = 32, V = 64, L = 4;
-    const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
-    const std::vector<float> norm_w(H, 1.f);
-    const std::vector<uint16_t> router_w(size_t(E) * H, 0);
-    const std::vector<uint16_t> head_w(size_t(V) * H, 0);
-    std::vector<std::vector<uint16_t>> gus(L, std::vector<uint16_t>(size_t(E) * 2 * I * H, 0));
-    std::vector<std::vector<uint16_t>> dns(L, std::vector<uint16_t>(size_t(E) * H * I, 0));
-    std::array<uint16_t, E> prior_l0{}, prior_rest{};
-    for (int e = 0; e < E; ++e) {
-      prior_l0[size_t(e)] = e < E / 2 ? 1000 : 0;  // top 16 experts take 100% of layer 0's traffic
-      prior_rest[size_t(e)] = 100;                 // flat traffic on layers 1..3
+    constexpr int H = 256, E = 32, V = 64, L = 4;
+    constexpr size_t step = 4;
+    const size_t unit = step * size_t(H) * 2 * sizeof(uint16_t);
+    if (gran < unit || gran % unit != 0) {
+      std::printf("  skip mapped_cold_bytes_curve (concentrated split): unsupported VMM granularity %zu\n", gran);
+    } else {
+      const int I = int(gran / unit);  // gu_stride == gran/4, dn_stride == gran/8
+      const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+      const std::vector<float> norm_w(H, 1.f);
+      const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+      const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+      std::vector<std::vector<uint16_t>> gus(L, std::vector<uint16_t>(size_t(E) * 2 * I * H, 0));
+      std::vector<std::vector<uint16_t>> dns(L, std::vector<uint16_t>(size_t(E) * H * I, 0));
+      std::array<uint16_t, E> prior_l0{}, prior_rest{};
+      for (int e = 0; e < E; ++e) {
+        prior_l0[size_t(e)] = e < E / 2 ? 1000 : 0;  // top 16 experts take 100% of layer 0's traffic
+        prior_rest[size_t(e)] = 100;                 // flat traffic on layers 1..3
+      }
+      std::vector<flyx_tensor_view> views;
+      views.reserve(4 + 2 * L);
+      views.push_back({"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2});
+      views.push_back({"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4});
+      views.push_back({"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2});
+      views.push_back({"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2});
+      for (int l = 0; l < L; ++l) {
+        views.push_back({"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gus[size_t(l)].data(), gus[size_t(l)].size() * 2});
+        views.push_back({"dn", FLYX_DT_BF16, 3, {E, H, I}, dns[size_t(l)].data(), dns[size_t(l)].size() * 2});
+      }
+      std::vector<flyx_weight> weights(views.size());
+      for (size_t i = 0; i < views.size(); ++i) weights[i] = {&views[i]};
+
+      std::vector<flyx_block> blocks(size_t(L) + 2);
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      for (int l = 0; l < L; ++l) {
+        auto& b = blocks[size_t(l) + 1];
+        b.kind = FLYX_BLOCK_MOE;
+        b.moe.hidden = H;
+        b.moe.inter = I;
+        b.moe.n_experts = E;
+        b.moe.top_k = 2;
+        b.moe.gating = 1;
+        b.moe.norm_weights = 1;
+        b.moe.route_scale = 1.f;
+        b.moe.norm_eps = 1e-20f;
+        b.moe.norm = {1, 0, 0.0, 1e-6};
+        b.moe.router = 2;
+        b.moe.router_bias = -1;
+        b.moe.gate_up = 4 + 2 * l;
+        b.moe.down = 5 + 2 * l;
+        b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+        b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
+        b.moe.expert_prior = (l == 0) ? prior_l0.data() : prior_rest.data();
+      }
+      blocks[size_t(L) + 1].kind = FLYX_BLOCK_HEAD;
+      blocks[size_t(L) + 1].head = {H, V, {1, 0, 0.0, 1e-6}, 3, V, 0.f, 0};
+
+      flyx_model_desc d{};
+      d.hidden = H;
+      d.vocab = V;
+      d.weights = weights.data();
+      d.n_weights = int32_t(weights.size());
+      d.blocks = blocks.data();
+      d.n_blocks = int32_t(blocks.size());
+
+      const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-concentrated-split";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);  // open at 16/32 so all 4 layers are paged
+      flyx_bmodel* m = nullptr;
+      require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open concentrated-split model");
+      std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
+      require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
+              "mapped_cold_bytes_curve: concentrated split returns E+1 entries");
+      api->close(m);
+      std::filesystem::remove_all(tmp_dir, ec);
+
+      // At cap=16 (open split), layers 1..3 each have 50% cold traffic -> curve[16] > 0.
+      // At cap=28, concentrated split {16, 0, 0, 0} puts all cold experts on layer 0 (whose cold half has score 0)
+      // and keeps layers 1..3 100% resident -> curve[28] == 0.0!
+      require(curve[16].total > 0.0 && curve[28].total == 0.0,
+              "mapped_cold_bytes_curve: concentrated split at cap=28 yields 0.0 cold bytes while cap=16 is positive");
     }
-    std::vector<flyx_tensor_view> views;
-    views.reserve(4 + 2 * L);
-    views.push_back({"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2});
-    views.push_back({"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4});
-    views.push_back({"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2});
-    views.push_back({"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2});
-    for (int l = 0; l < L; ++l) {
-      views.push_back({"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gus[size_t(l)].data(), gus[size_t(l)].size() * 2});
-      views.push_back({"dn", FLYX_DT_BF16, 3, {E, H, I}, dns[size_t(l)].data(), dns[size_t(l)].size() * 2});
-    }
-    std::vector<flyx_weight> weights(views.size());
-    for (size_t i = 0; i < views.size(); ++i) weights[i] = {&views[i]};
-
-    std::vector<flyx_block> blocks(size_t(L) + 2);
-    blocks[0].kind = FLYX_BLOCK_EMBED;
-    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
-    for (int l = 0; l < L; ++l) {
-      auto& b = blocks[size_t(l) + 1];
-      b.kind = FLYX_BLOCK_MOE;
-      b.moe.hidden = H;
-      b.moe.inter = I;
-      b.moe.n_experts = E;
-      b.moe.top_k = 2;
-      b.moe.gating = 1;
-      b.moe.norm_weights = 1;
-      b.moe.route_scale = 1.f;
-      b.moe.norm_eps = 1e-20f;
-      b.moe.norm = {1, 0, 0.0, 1e-6};
-      b.moe.router = 2;
-      b.moe.router_bias = -1;
-      b.moe.gate_up = 4 + 2 * l;
-      b.moe.down = 5 + 2 * l;
-      b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
-      b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
-      b.moe.expert_prior = (l == 0) ? prior_l0.data() : prior_rest.data();
-    }
-    blocks[size_t(L) + 1].kind = FLYX_BLOCK_HEAD;
-    blocks[size_t(L) + 1].head = {H, V, {1, 0, 0.0, 1e-6}, 3, V, 0.f, 0};
-
-    flyx_model_desc d{};
-    d.hidden = H;
-    d.vocab = V;
-    d.weights = weights.data();
-    d.n_weights = int32_t(weights.size());
-    d.blocks = blocks.data();
-    d.n_blocks = int32_t(blocks.size());
-
-    const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-concentrated-split";
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-    const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
-    flyx_open_options opts{};
-    opts.options = opt_str.c_str();
-    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);  // open at 16/32 so all 4 layers are paged
-    flyx_bmodel* m = nullptr;
-    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open concentrated-split model");
-    std::vector<flyx_cold_bytes_point> curve(size_t(E) + 1);
-    require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
-            "mapped_cold_bytes_curve: concentrated split returns E+1 entries");
-    api->close(m);
-    std::filesystem::remove_all(tmp_dir, ec);
-
-    // At cap=16 (open split), layers 1..3 each have 50% cold traffic -> curve[16] > 0.
-    // At cap=28, concentrated split {16, 0, 0, 0} puts all cold experts on layer 0 (whose cold half has score 0)
-    // and keeps layers 1..3 100% resident -> curve[28] == 0.0!
-    require(curve[16].total > 0.0 && curve[28].total == 0.0,
-            "mapped_cold_bytes_curve: concentrated split at cap=28 yields 0.0 cold bytes while cap=16 is positive");
   }
 
   // 3) H1: Two MoE blocks sharing gate|up with distinct down projections produce an empty split group
