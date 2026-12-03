@@ -1221,6 +1221,9 @@ typedef struct {
   int32_t cpu_quota_milli, round_rows;
 } flyx_open_options;
 
+/* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
+enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
+
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
  * Storage estimates are in bytes for the current device, model and open options. */
 typedef struct {
@@ -1257,11 +1260,12 @@ typedef struct {
    * to): a session whose rounds reach R rows (R >= 1) takes R * gather_row_bytes more.  Zero where no expert is
    * mapped. */
   uint64_t gather_row_bytes;
-  /* ABI 72: the cold-expert path these options take (1 mapped, 2 hybrid, 3 the CPU path; 0: none offloaded or not
-   * chosen by the machine's rates) and the streaming reference rates in bytes/s (0: not measured): pinned
-   * host-to-device copies (`link_rate`) and streaming CPU cold-expert dots in the options' order (`cold_dot_rate`).
-   * `expert_path=auto` also uses visit-level (1-row/4-row) and concurrent hybrid rates internally to choose
-   * `cold_path`. */
+  /* ABI 72: the cold-expert path (1 mapped, 2 hybrid, 3 the CPU path; 0: no cold experts or unknown) and the streaming
+   * reference rates in bytes/s (0: not measured): pinned host-to-device copies (`link_rate`) and streaming CPU
+   * cold-expert dots in the options' order (`cold_dot_rate`). `expert_path=auto` also uses visit-level (1-row/4-row)
+   * and concurrent hybrid rates internally to choose `cold_path`. FLYX_ESTIMATE_COLD_PATH_RESOLVED in cold_pad means
+   * cold_path includes placement fallbacks; older backends leave cold_pad at zero and can report the configured path
+   * even after a fallback. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
   /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is

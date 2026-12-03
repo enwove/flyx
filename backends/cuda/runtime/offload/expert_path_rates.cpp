@@ -752,7 +752,7 @@ CpuIsa hybrid_isa(const BackendOptions& o) {
 }
 
 void select_active_rates(const BackendOptions& o, PathRates* r) {
-  const bool gpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels;
+  const bool gpu = o.cpu_uses_gpu_order();
   r->cpu = gpu ? r->cpu_gpu : r->cpu_ggml;
   r->cpu_r1 = gpu ? r->cpu_gpu_r1 : r->cpu_ggml_r1;
   r->cpu_r4 = gpu ? r->cpu_gpu_r4 : r->cpu_ggml_r4;
@@ -1154,11 +1154,13 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   o->expert_cpu_gpu_order = c.cpu_gpu_order;
   if (!why || !file) return;
   const char* rounds[] = {"mma", "vec", "q8"};
-  *why = std::string(c.rounds == kNvfp4RoundsQ8 && c.exact_situ && c.cpu_gpu_order ? "q8x" : "not q8x") +
+  const bool q8x = c.rounds == kNvfp4RoundsQ8 && c.exact_situ && o->cpu_uses_gpu_order() &&
+                   nvfp4_expert_file(d, o->packed_blocks);
+  *why = std::string(q8x ? "q8x" : "not q8x") +
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
          (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +
-         (o->expert_cpu_order_given ? " (given)" : "");
+         (o->expert_cpu_order_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
 }
 
 namespace {

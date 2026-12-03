@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Calibration text validation parity between tools/plan_calibrate.py and core/plan/chooser.cpp."""
+"""Calibration text validation parity and QSA matched-prefill replay tests for tools/plan_calibrate.py."""
 
 import argparse
 from pathlib import Path
@@ -199,6 +199,28 @@ class PlanCalibrateSharedCorpusTest(unittest.TestCase):
                 with self.subTest(cli_rejects=bad_name):
                     with self.assertRaises(ValueError):
                         pc.cmd_validate(args)
+
+
+class PlanCalibrateTest(unittest.TestCase):
+    def test_matched_prefill_keeps_observation(self):
+        inputs = {
+            "loaded": {"path": 1, "rounds": 0, "gpu_order": False, "pass_rows": 1024, "drafter": False},
+            "rates": {"link": 1e6, "mapped": 0.0},
+            "shape": {"states": 0, "kv_bytes": 0, "copy_bytes": 0, "expert_bytes": 0},
+        }
+        layout = {
+            "fits": True, "device_positions": 1024, "strata_from": 1024, "hosted": 0,
+            "qsa_sink": 576, "qsa_prompt_bytes": 20000,
+        }
+        request = {"prompt_start": 1023, "prompt_rows": 1, "outputs": 0, "rows": 1, "tokens_per_round": 1}
+        observed = {
+            "path": 1, "rows": 1, "length": 1024, "round_ms": 10, "cold_pairs": 0,
+            "prompt_start": 1023, "prompt_rows": 1, "passes": 1, "prompt_ms": 10,
+        }
+        candidate = pc.loaded_candidate(inputs)
+        forecast = pc.forecast_one(inputs, pc.new_calibration(), observed, request,
+                                   candidate, layout, layout)
+        self.assertEqual(forecast["prefill_ms"], 10)
 
 
 if __name__ == "__main__":

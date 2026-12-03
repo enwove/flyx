@@ -37,8 +37,17 @@ void expect(bool ok, const std::string& what) {
 // Whether cold experts on the CPU make the tokens depend on the split: not under q8x on an NVFP4 expert file
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
-bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
-  return bo.expert_split_strict || !cpu_path_bit_identical(d, bo);
+bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const OffloadPlan& plan) {
+  if (bo.expert_split_strict || !cpu_path_bit_identical(d, bo)) return true;
+  for (int i = 0; i < d.n_weights; ++i) {
+    if (!plan.experts[i] || plan.hot[i] >= d.weights[i].t->shape[0]) continue;
+    const auto& w = d.weights[i];
+    const auto format = expert_layout(w, bo.packed_blocks).format;
+    if (format != ExpertLayout::nvfp4 &&
+        (format != ExpertLayout::ggml_blocks || w.t->dtype != FLYX_DT_GGML_Q8_0 || w.activations != FLYX_ACT_Q8))
+      return true;
+  }
+  return false;
 }
 
 // Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give
@@ -1940,7 +1949,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt)) say_cpu_path(offload.cpu_why);
+  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2783,7 +2792,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split;
   // not under q8x on an NVFP4 expert file (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the
   // GPU's order give the GPU's bits at every placement), unless expert_split_strict asks for the report before q8x.
-  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo);
+  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo, offload);
   // DeviceArena maps physical VRAM in weight_arena_piece() chunks for weights carved while m->packing is true;
   // mapped expert pages and post-packing allocations bypass the arena.
   const uint64_t arena_base = size_add(
@@ -2841,9 +2850,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
   // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
   // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
-  out->cold_path = (!offload.direct && !offload.cold.pairs) ? 0
-                   : offload.direct ? (bo.expert_hybrid ? int32_t(ExpertPath::hybrid) : int32_t(ExpertPath::mapped))
-                                    : int32_t(ExpertPath::cpu);
+  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
+  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
+                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                                      : 0;
   if (bo.expert_path_chosen) {
     const bool drafter_free = cpu_path_bit_identical(*desc, bo);
     const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
@@ -2851,7 +2861,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (!expert_path_ticket_eligible(*desc, bo, round_rows)) probe_o.expert_ticket = false;
     const PathRates r = expert_path_rates(probe_o);
     out->link_rate = r.link * 1e9;
-    out->cold_dot_rate = (bo.expert_cpu_gpu_order && bo.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml) * 1e9;
+    out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =

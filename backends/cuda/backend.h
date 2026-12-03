@@ -245,6 +245,7 @@ struct BackendOptions {
   // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
   // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
   bool expert_cpu_gpu_order = false;
+  bool cpu_uses_gpu_order() const { return expert_cpu_kernels && expert_cpu_gpu_order; }
   // Under expert_cpu_order=gpu with the bank archive kept, compute cold NVFP4 and Q8_0 experts directly from the bank
   // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0, which
   // keeps the copy (for comparison).  On by default: the same bits, no slower anywhere measured, and the cold experts

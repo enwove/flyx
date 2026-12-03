@@ -789,7 +789,7 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
                                              m_->opt.expert_cpu_gpu_order);
     auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, !use_planes);
     matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
-                    m_->opt.expert_cpu_kernels && m_->opt.expert_cpu_gpu_order,
+                    m_->opt.cpu_uses_gpu_order(),
                     m_->opt.kernels.moe_situ == kSituExact, use_planes);
     if (m_->opt.keep_expert_archive) {
       uint8_t* pinned = nullptr;

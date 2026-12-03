@@ -31,8 +31,12 @@ double hybrid_visit_gain(const HybridTake& take, const HybridValue& value, int p
 // of fewer than kHybridTakeWideRows rows, and of more).
 struct HybridTakeEntry {
   int dtype = 0, N = 0, K = 0, host = 0;
+  bool separate = false;
   HybridTake take[2];
   HybridValue value[2];
+  bool matches(int type, int n, int k, bool split) const {
+    return dtype == type && N == n && K == k && separate == split;
+  }
 };
 
 // Kernel dispatch knobs that affect calibrate_take's round timings: fused vs unfused round GEMM, moe_dp4a override, and
