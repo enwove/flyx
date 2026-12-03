@@ -206,9 +206,8 @@ inline Q8Rows q8_rows(int rows, int K) {
 }
 
 // What a round's 8-bit producer writes of rows of K values by the float64 reference (ops::round_q8 a row): the
-// integers where round_q8_at puts them and each group's scale times the sum of each 16.  For values whose integers
-// fit 8 bits, which every group with a normal float32 scale gives; the kernels sum the integers before they narrow
-// them, and a subnormal scale (or none) tells the two apart: those groups are held to the staging kernels' bytes
+// integers where round_q8_at puts them and each group's scale times the sum of each 16.  Non-finite groups (where
+// ops::round_q8 zeros the scale while kernels keep m / 127) and subnormal edge groups are held to blocks_stage's bytes
 // (test_rmsnorm_q8_split).
 inline Q8Rows reference_round_q8(const Vec& values, int K) {
   Q8Rows out;
