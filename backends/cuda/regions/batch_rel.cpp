@@ -10,8 +10,9 @@
 // shortconv_pass_seqs, rel_attn_prep_seqs, rel_attention_seqs: a block finds its row's sequence in the round's
 // table, seq_tables), the generic ones once a sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a
 // sequence's blocks are those of a round of its own, on its rows' values: the same bits.
-// A DSpark drafter beside that stack: the sequences that draft run its block a group at a time (dspark_draft_group),
-// so its layers' weights too are read once for the group; each one's attention and draft steps stay its own.
+// A DSpark drafter beside that stack: the sequences that draft run its block a group at a time (dspark_draft_group)
+// and its context runs on every row (dspark_context_rows), so its weights too are read once for the sequences; each
+// one's attention, draft steps, hidden ring and caches stay its own.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -267,7 +268,49 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   }
 }
 
+// DSpark's context of a round's rows (dspark_context) for every sequence at once: the mixes of the tapped rows, their
+// norms and the K/V projections of the three layers on all the rows (the weights read once), each sequence's rows of
+// them into its own hidden ring and drafter caches at its positions.  A row's mix, norm and projection are its own
+// whatever rows run with it: what dspark_context writes for the sequence.
+void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
+  const RowView& v = bp.v;
+  const flyx_bmodel* m = bp.seq[0].s->m;
+  const int H = b.hidden, R = bp.rows, nkv = b.nkv, hd = b.hd;
+  const cudaStream_t st = v.L.st;
+  const float* feats = v.b.feats + b.feats_offset;
+  dspark_ctx_mix_norm(feats, v.ld_feats, b.markov_ctx_mix, b.markov_ctx_norm.w, b.markov_ctx_norm.eps, b.n_taps, R, H,
+                      v.b.cx, st);
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& q = bp.seq[i];
+    hring_put(q.s->P, kPosStart, true, v.b.cx + size_t(bp.first[i]) * H, H, q.rows, q.s->ring, H, st);
+  }
+  for (int j = 0; j < b.layers(); ++j) {
+    const auto& l = block<DSparkLayer>(m, b.first_layer + j);
+    dspark_ctx_mix_norm(feats, v.ld_feats, l.ctx_mix, l.ctx_norm.w, l.ctx_norm.eps, b.n_taps, R, H, v.b.cx, st);
+    if (l.stacked_ctx_kv) {
+      gemm(v.b.cx, H, l.w_ctx_kv, 2 * nkv * hd, H, v.b.ckv, v.ld_ckv, R, false, v.L);
+    } else {
+      gemm(v.b.cx, H, l.w_k_ctx, nkv * hd, H, v.b.ckv, v.ld_ckv, R, false, v.L);
+      gemm(v.b.cx, H, l.w_v_ctx, nkv * hd, H, v.b.ckv + nkv * hd, v.ld_ckv, R, false, v.L);
+    }
+    for (size_t i = 0; i < bp.seq.size(); ++i) {
+      const Pass& q = bp.seq[i];
+      const KvBuf& kv = q.s->kv[size_t(l.kv)];
+      draft_ctx_kv(v.b.ckv + size_t(bp.first[i]) * v.ld_ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1,
+                   nkv, hd, q.rows, q.s->P, kPosStart, true, kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+    }
+  }
+}
+
 }  // namespace
+
+bool SharedRows::context(const flyx_node& n, const Block* b) {
+  if (!all.res || n.kind != FLYX_NODE_CONTEXT || !b) return false;
+  const auto* d = std::get_if<DSparkBlock>(b);
+  if (!d) return false;
+  dspark_context_rows(bp_, *d);
+  return true;
+}
 
 bool SharedRows::drafts(size_t i) {
   const Pass& q = bp_.seq[i];

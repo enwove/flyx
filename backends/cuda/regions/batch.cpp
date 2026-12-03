@@ -553,8 +553,9 @@ void run_batch(const BatchPass& bp) {
       }
       continue;
     }
+    if (shared.context(n, b)) continue;  // (DSpark's of that stack: its context's GEMMs on every row)
     // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
-    // DSpark's per-layer K/V + Markov context update, HC MTP, and EAGLE-4's context run a sequence at a time below.
+    // a DSpark context not shared above, HC MTP, and EAGLE-4's context run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT && !std::holds_alternative<DvBlock>(*b) &&
         !std::holds_alternative<DSparkBlock>(*b) && !std::holds_alternative<Eagle4Block>(*b)) {
       if (const auto* t = std::get_if<MtpBlock>(b)) {

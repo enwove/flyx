@@ -138,7 +138,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // drafting from its plan's own node (false: the node runs as it is); draft() then runs the block once for each group
 // of them whose block rows fit a sequence's draft buffers together (the drafter's layers and the head's 1-bit copy
 // read once a group), each sequence's attention and draft steps its own, and gives every sequence the drafts its own
-// node drafts.
+// node drafts.  context: DSpark's context node on every row at once (its mixes, norms and K/V projections; each
+// sequence's rows into its own ring and caches), false for any other node.
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
@@ -147,6 +148,7 @@ struct SharedRows {
   bool bank_node(const flyx_node& n, const Block* b);
   bool drafts(size_t i);
   void draft();
+  bool context(const flyx_node& n, const Block* b);
   ResState res{};
   Pass all;
 
