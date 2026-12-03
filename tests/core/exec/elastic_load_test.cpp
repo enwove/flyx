@@ -2432,6 +2432,33 @@ void request_plans(const std::string& model, flyx_backend_api* delegated) {
     delegated->estimate_cold_routes = old_routes;
     check(opened && pre_open_profile_queries > 0, "joint fit asks for the decode routing curve before opening");
     check(opened && post_open_profile_queries > 0, "joint fit asks for the curve again when pricing the placed session");
+    // The load estimate can fit the full context, but the larger live sequence bill leaves some exact positions
+    // in host memory. The uniform route penalty outweighs those small reads, while a saved curve makes room for them.
+    int splits[2] = {};
+    int gpu_positions[2] = {};
+    for (int i : {0, 1}) {
+      setup();
+      g_kv_row_bytes = 4;
+      models_before = g_open_now;
+      if (i == 1)
+        delegated->estimate_cold_routes = [](const flyx_model_desc*, const flyx_open_options*, int32_t rows,
+                                              double* out, int32_t n) -> int32_t {
+          if (g_open_now <= models_before || rows != 1 || n != 5) return 0;
+          std::fill_n(out, n, 0.0);
+          out[0] = 1.0;
+          return n;
+        };
+      Engine placed;
+      const bool loaded = placed.load(model, eo, &err);
+      delegated->estimate_cold_routes = old_routes;
+      if (!loaded) return check(false, "joint fit placed-curve fixture: " + err);
+      splits[i] = placed.plan_facts(placed.full_session()).experts;
+      gpu_positions[i] = placed.kv_layout().device_positions;
+    }
+    check(splits[1] < splits[0] && gpu_positions[1] > gpu_positions[0],
+          "the saved routes buy more device positions during the placed-session refit (" +
+              std::to_string(splits[0]) + " -> " + std::to_string(splits[1]) + " experts, " +
+              std::to_string(gpu_positions[0]) + " -> " + std::to_string(gpu_positions[1]) + " positions)");
     // Deprecated --backend-opt joint_fit=on still works; explicit --joint-fit off takes precedence.
     setup();
     EngineOptions legacy_eo = options("joint_fit=on");
