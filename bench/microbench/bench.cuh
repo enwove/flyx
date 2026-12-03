@@ -198,5 +198,6 @@ int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
 int bench_paging(int argc, char** argv);   // paging.cu
 void bench_relflash(int argc, char** argv);  // relflash.cu
+void bench_relround(int argc, char** argv);  // relround.cu
 
 }  // namespace flyx::bench
