@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "core/plan/host_keep.h"
+#include "core/plan/joint_fit.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
 
@@ -36,7 +37,12 @@ enum class CtxLimit { kNone, kGpu, kHost };
 struct SessionPlan {
   flyx_seq_layout layout{};
   flyx_seq_size size{};
+  QsaLayout qsa = {};
 };
+
+// Size a layout and retain the per-arena pricing facts where the backend supplies them.
+int size_session(const flyx_backend_api* api, flyx_bmodel* bm, SessionPlan* plan, int layer_hint = 0);
+QsaLayout session_qsa(const flyx_backend_api* api, flyx_bmodel* bm, const flyx_seq_layout& layout, int layer_hint);
 
 // Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
 // logical AUTO switch are fixed by the load. Fall back to the verified full layout if the projection differs.

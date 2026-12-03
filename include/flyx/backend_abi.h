@@ -46,8 +46,9 @@ extern "C" {
  * ABI 75 (prefill loans): request_boundary
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
  *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
- *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages. */
-#define FLYX_BACKEND_ABI_VERSION 75u
+ *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages.
+ * ABI 77: allocator-specific host bills, indexed attention layout facts and a dry-run expert residency bill. */
+#define FLYX_BACKEND_ABI_VERSION 77u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1221,6 +1222,11 @@ typedef struct {
 /* cold_pad value for estimates whose cold_path describes resolved allocations, including fallback. */
 enum { FLYX_ESTIMATE_COLD_PATH_RESOLVED = 1 };
 
+/* ABI 77: host backing reserved by the backend, in bytes. Only driver_pool can reuse the driver's idle host pages. */
+typedef struct {
+  uint64_t pinned, driver_pool, pageable;
+} flyx_host_bill;
+
 /* Pre-flight device memory estimate before open() allocates (ABI 48).
  * Storage estimates are in bytes for the current device, model and open options. */
 typedef struct {
@@ -1270,6 +1276,9 @@ typedef struct {
   /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
    * 0 where no QSA layer is hosted). */
   int32_t qsa_tile_rows, qsa_tile_pad;
+  /* ABI 77: allocator split of offload_pinned_bytes and offload_pageable_bytes, when host_bill_valid is set. */
+  flyx_host_bill host_bill;
+  int32_t host_bill_valid, host_bill_pad;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
@@ -1279,6 +1288,12 @@ typedef struct {
   uint32_t pages;
   double ms;
 } flyx_residency_cost;
+
+/* ABI 77: physical pages copied in each direction. Shrinks give back device bytes and take driver-pool host bytes.
+ * Grows do the reverse. A move can do both; shrinks happen first, so their full host bill must fit up front. */
+typedef struct {
+  uint64_t to_host, to_device;
+} flyx_residency_bill;
 
 /* ABI 75 (see the version note): what a session's own state lets one prefill pass take
  * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
@@ -1377,7 +1392,25 @@ typedef struct {
    * measured on this model's rounds; before any, as if groups were selected at random); 0: none there.
    * qsa_prompt_bytes: the same for a row of a prompt pass (measured on prompt passes' tiles). */
   uint64_t qsa_round_bytes, qsa_prompt_bytes;
+  /* ABI 77: the sampled physical host bill, and the non-pool reservation including any automatic spill allowance.
+   * host and host_mapped keep their prior admission semantics. */
+  flyx_host_bill host_bill;
+  uint64_t host_spill_bytes;
 } flyx_seq_size;
+
+enum {
+  FLYX_QSA_STORE_EXACT = 0, FLYX_QSA_STORE_SYM4 = 1, FLYX_QSA_STORE_Q4_0 = 2,
+  FLYX_QSA_STORE_K8V4 = 3, FLYX_QSA_STORE_NVFP4 = 4,
+};
+
+/* ABI 77: one entry per indexed attention block, keyed by its descriptor block index. Blocks that share a cache
+ * refer to the same arena. Only the first entry for that arena has owns_arena set; charge its bytes once.
+ * The host footprint includes packed-store checkpoints. Transfer bytes include FP8 scales where present. */
+typedef struct {
+  int32_t block, arena, owns_arena, hosted;
+  int32_t store, exact_window, sink, staged;
+  uint64_t host_bytes, position_bytes, round_bytes, prompt_bytes;
+} flyx_qsa_layout;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
  * backend that measures its attention once to recommend the switch FLYX_STRATA_ADVISE reports. */
@@ -1726,7 +1759,25 @@ typedef struct flyx_backend_api {
    * A prefill loan's lend, workspace and return then neither free nor take device memory.  Returns 0, negative on
    * error.  NULL: memory is freed and taken as pages move. */
   int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
+  /* ABI 77: dry size of a candidate layout before open, beside the supplied prefill width (0: backend default).
+   * Same inputs as estimate_load. layout may be smaller than opts->max_ctx, which remains the open's max context.
+   * These two sizing calls return 0 on success. They write up to layer_cap indexed-block records to layers
+   * (NULL and 0 to omit them), and set layer_count to the full count regardless of layer_cap. */
+  int (*estimate_layout)(const flyx_model_desc* model, const flyx_open_options* opts, uint64_t free_vram,
+                         uint64_t total_vram, const flyx_seq_layout* layout, int32_t prefill_rows,
+                         flyx_seq_size* size, flyx_qsa_layout* layers, int32_t layer_cap, int32_t* layer_count);
+  /* Same sizing on the opened model, with its actual pass width and measured QSA reuse when available. */
+  int (*seq_layout_bill)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size,
+                         flyx_qsa_layout* layers, int32_t layer_cap, int32_t* layer_count);
+  /* Same layout change as set_expert_residency, without moving anything. 0 on success, 2 where residency cannot move. */
+  int (*expert_residency_bill)(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_bill* out);
 } flyx_backend_api;
+
+/* ABI 75 is the compatible prefix. Its sizing calls only fill the original fields; callers zero-initialize outputs. */
+#define FLYX_BACKEND_ABI_75_SIZE offsetof(flyx_backend_api, estimate_layout)
+static inline int flyx_has_host_bills(const flyx_backend_api* api) {
+  return api && api->abi_version >= 77u && api->struct_size >= sizeof(flyx_backend_api);
+}
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);
 

@@ -57,6 +57,7 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
       qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
     if (a.kv < 0 || a.kv >= d.n_states) continue;
     const flyx_state& st = d.states[a.kv];
+    if (est.host_bill_valid && sparse[size_t(a.kv)]) continue;
     sparse[size_t(a.kv)] = true;
     const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
     s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
@@ -186,11 +187,11 @@ double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ct
 }
 
 double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
-                   int strata_from, double bytes[3]) {
+                   int strata_from, double bytes[3], QsaLayout layout) {
   int lengths[3];
   joint_lengths(std::max(1, req.ctx), lengths);
-  const double qsa = qsa_prior_row_bytes(shape, device_positions, std::max(1, req.ctx));
-  const PlanPoint p{experts, device_positions, hosted, strata_from, 0, qsa, qsa};
+  const double qsa = layout ? 0 : qsa_prior_row_bytes(shape, device_positions, std::max(1, req.ctx));
+  const PlanPoint p{experts, device_positions, hosted, strata_from, 0, qsa, qsa, req.ctx, std::move(layout)};
   double sum = 0;
   for (int i = 0; i < 3; ++i) sum += bytes[i] = round_link_bytes(shape, req.rows, p, lengths[i]);
   return sum / 3;

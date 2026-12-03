@@ -1465,9 +1465,10 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
 }
 
 // Compare the pre-open layout charges with the allocator on the opened model.
-void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, int wide, bool mixed = false) {
+void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, std::string_view wide,
+                            bool mixed = false) {
   const auto opt = [wide](const char* host, const char* store) {
-    return "wide=" + std::to_string(wide) + ",pageable_kv=off,qsa_stage=0,qsa_host=" + host + ",qsa_host_store=" + store;
+    return "wide=" + std::string(wide) + ",pageable_kv=off,qsa_stage=0,qsa_host=" + host + ",qsa_host_store=" + store;
   };
   const auto open = [&](const std::string& options, flyx_load_estimate* est) {
     flyx_open_options oo{};
@@ -1544,7 +1545,19 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
-  for (int wide : {0, 1}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
+  for (const char* wide : {"0", "1", "auto"}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
+  {
+    auto shared = plain.model().desc();
+    std::vector<flyx_block> blocks(shared.blocks, shared.blocks + shared.n_blocks);
+    const auto indexed = std::find_if(blocks.begin(), blocks.end(), [](const flyx_block& b) {
+      return b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer;
+    });
+    require(indexed != blocks.end(), "the shared arena fixture has indexed attention");
+    blocks.push_back(*indexed);
+    shared.blocks = blocks.data();
+    shared.n_blocks = int(blocks.size());
+    test_joint_cache_bills(plain.api(), shared, "auto");
+  }
   const auto small = plain.plan_for_capacity(5120);
   check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
         "shortening below the device split keeps the full plan's rounded QSA reads");
@@ -1732,7 +1745,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   mixed.n_states = int(states.size());
   mixed.blocks = mixed_blocks.data();
   mixed.n_blocks = int(mixed_blocks.size());
-  for (int wide : {0, 1}) test_joint_cache_bills(api, mixed, wide, true);
+  for (const char* wide : {"0", "1", "auto"}) test_joint_cache_bills(api, mixed, wide, true);
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;

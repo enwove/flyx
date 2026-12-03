@@ -116,6 +116,45 @@ std::optional<LendFit> lend_to_fit(int base, uint64_t need,
   return fit;
 }
 
+std::optional<LendFit> lend_to_fit(int base, uint64_t need, const ResidencyBillAt& bill_at) {
+  if (base <= 0) return std::nullopt;
+  std::optional<LendFit> fit;
+  int lo = 0, hi = base - 1;
+  while (lo <= hi) {
+    const int mid = lo + (hi - lo) / 2;
+    const auto bill = bill_at(mid);
+    if (!bill) return std::nullopt;
+    const uint64_t freed = bill->to_host - std::min(bill->to_host, bill->to_device);
+    if (freed >= need) {
+      fit = LendFit{mid, freed, bill->to_host, bill->to_device};
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return fit;
+}
+
+int residency_seed_step(int base, int high, const ResidencyBillAt& bill_at) {
+  if (base > 0) {
+    const auto fit = lend_to_fit(base, 1, bill_at);
+    return fit ? base - fit->experts : 0;
+  }
+  int step = 0, lo = 1, hi = high;
+  while (lo <= hi) {
+    const int mid = lo + (hi - lo) / 2;
+    const auto bill = bill_at(mid);
+    if (!bill) return 0;
+    if (bill->to_device > bill->to_host) {
+      step = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return step;
+}
+
 CostLine fit_cost_line(const std::vector<std::pair<double, double>>& points) {
   CostLine line;
   if (points.empty()) return line;
@@ -179,7 +218,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     out.why = "the backend's or the session's pass cap does not exceed the base pass width";
     return out;
   }
-  if (!req.weights_at || !req.workspace_at) {
+  if ((!req.weights_at && !req.residency_bill_at) || !req.workspace_at) {
     out.why = "missing memory estimators";
     return out;
   }
@@ -216,8 +255,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return it->second;
   };
 
-  const auto& base_w = weights_at(base_experts);
-  if (!base_w) {
+  if (!req.residency_bill_at && !weights_at(base_experts)) {
     out.why = "cannot estimate weights at base expert residency";
     return out;
   }
@@ -235,12 +273,14 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     int loan_experts = base_experts;
     uint64_t lend_bytes = 0;
     uint64_t host_bytes = 0;
+    uint64_t to_device = 0;
     if (need_vram > 0) {
       if (base_experts == 0) {
         saw_vram_short = true;
         continue;
       }
-      const auto fit = lend_to_fit(base_experts, need_vram, weights_at);
+      const auto fit = req.residency_bill_at ? lend_to_fit(base_experts, need_vram, req.residency_bill_at)
+                                             : lend_to_fit(base_experts, need_vram, weights_at);
       if (!fit) {
         saw_vram_short = true;
         continue;
@@ -248,6 +288,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
       loan_experts = fit->experts;
       lend_bytes = fit->lend_bytes;
       host_bytes = fit->host_bytes;
+      to_device = fit->to_device;
       if (host_bytes > req.host_free) {
         saw_host_short = true;
         continue;
@@ -268,8 +309,9 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     });
     if (!wide) continue;
     c.prefill_ms = *wide;
-    c.lend_ms = loan_lend_ms(lend_bytes, req.link);
-    c.return_ms = loan_return_ms(lend_bytes, req.link);
+    const uint64_t moved = req.residency_bill_at ? host_bytes : lend_bytes;
+    c.lend_ms = loan_lend_ms(moved, req.link) + loan_return_ms(to_device, req.link);
+    c.return_ms = loan_return_ms(moved, req.link) + loan_lend_ms(to_device, req.link);
     c.alloc_free_ms = req.workspace.ms(ws_bytes);
     c.total_ms = c.prefill_ms + c.lend_ms + c.return_ms + c.alloc_free_ms;
     feasible.push_back(c);

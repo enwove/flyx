@@ -52,6 +52,7 @@ struct PassWidth {
   bool qsa_stage = false;  // stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_hosted = false; // QSA layers' K/V live in host memory
   int qsa_device_positions = 0;  // device position budget for the hosted QSA caches
+  QsaLayout qsa = {};
 };
 
 // The reference requests' cost on `w` (reference_cost: its passes' cold expert reads, QSA host K/V prefill reads when

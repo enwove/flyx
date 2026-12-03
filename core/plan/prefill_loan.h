@@ -50,6 +50,8 @@
 
 namespace flyx::plan {
 
+using ResidencyBillAt = std::function<std::optional<flyx_residency_bill>(int)>;
+
 // fixed + bytes x per_byte, in ms.
 struct CostLine {
   double fixed_ms = 0, ms_per_byte = 0;
@@ -143,6 +145,7 @@ struct LoanRequest {
   WorkspaceCost workspace;  // the temporary workspace's allocation and free
   // Estimated {device_weight_bytes, host_weight_bytes} at `experts` resident experts per layer.
   std::function<std::optional<std::pair<uint64_t, uint64_t>>(int experts)> weights_at;
+  ResidencyBillAt residency_bill_at;  // physical move from the current placement, when available
   // Estimated temporary wide workspace device bytes for a loan plan of `rows` rows.
   std::function<uint64_t(int rows)> workspace_at;
   // The measured prompt passes (nullptr or empty: no loan is priced).
@@ -173,9 +176,12 @@ struct LoanChoice {
 struct LendFit {
   int experts = 0;
   uint64_t lend_bytes = 0, host_bytes = 0;
+  uint64_t to_device = 0;  // pages grown during this shrink, if a partial move left mixed targets
 };
 std::optional<LendFit> lend_to_fit(int base, uint64_t need,
                                    const std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)>& weights_at);
+std::optional<LendFit> lend_to_fit(int base, uint64_t need, const ResidencyBillAt& bill_at);
+int residency_seed_step(int base, int high, const ResidencyBillAt& bill_at);
 
 // A loan's residency changes priced as the request plans' moves: `bytes` lent (shrink) and returned (grow), each at
 // its way's measured rate and fixed time, scaled by link.switch_scale.

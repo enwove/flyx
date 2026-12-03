@@ -563,13 +563,37 @@ bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers
   return true;
 }
 
+int size_session(const flyx_backend_api* api, flyx_bmodel* bm, SessionPlan* plan, int layer_hint) {
+  plan->qsa.reset();
+  plan->size = {};
+  if (!flyx_has_host_bills(api) || !api->seq_layout_bill)
+    return api->seq_size(bm, &plan->layout, &plan->size);
+  auto layers = std::make_shared<std::vector<flyx_qsa_layout>>(size_t(layer_hint));
+  int32_t count = 0;
+  int rc = api->seq_layout_bill(bm, &plan->layout, &plan->size, layers->data(), layer_hint, &count);
+  if (rc != 0) return rc;
+  layers->resize(size_t(count));
+  if (count > layer_hint) {
+    rc = api->seq_layout_bill(bm, &plan->layout, &plan->size, layers->data(), count, &count);
+    if (rc != 0) return rc;
+  }
+  plan->qsa = std::move(layers);
+  return 0;
+}
+
+QsaLayout session_qsa(const flyx_backend_api* api, flyx_bmodel* bm, const flyx_seq_layout& layout, int layer_hint) {
+  if (!flyx_has_host_bills(api) || !api->seq_layout_bill) return {};
+  SessionPlan plan{layout};
+  return size_session(api, bm, &plan, layer_hint) == 0 ? plan.qsa : QsaLayout{};
+}
+
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
                               uint64_t device_room, uint64_t host_room, uint64_t host_pageable_room) {
   if (capacity <= 0 || capacity >= full.layout.max_ctx) return full;
   SessionPlan short_plan{full.layout, {}};
   short_plan.layout.max_ctx = capacity;
   auto& size = short_plan.size;
-  if (api->seq_size(bm, &short_plan.layout, &size) != 0) return full;
+  if (size_session(api, bm, &short_plan, full.qsa ? int(full.qsa->size()) : 0) != 0) return full;
   if (full.layout.method == FLYX_KV_AUTO &&
       (std::min(size.strata_from, capacity) != std::min(full.size.strata_from, capacity) ||
        (capacity > full.size.strata_from && size.copies != full.size.copies))) return full;

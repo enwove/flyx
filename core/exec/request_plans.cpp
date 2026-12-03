@@ -220,11 +220,20 @@ std::optional<std::pair<uint64_t, uint64_t>> Engine::plan_weights_at(int experts
   return w;
 }
 
+plan::ResidencyBillAt Engine::residency_bill_at() const {
+  if (!flyx_has_host_bills(api_) || !api_->expert_residency_bill) return {};
+  return [this](int experts) -> std::optional<flyx_residency_bill> {
+    flyx_residency_bill bill{};
+    if (api_->expert_residency_bill(bm_, experts, &bill) != 0) return std::nullopt;
+    return bill;
+  };
+}
+
 plan::PlanPoint Engine::plan_point(const plan::SessionPlan& session, int experts) const {
   const flyx_seq_layout& l = session.layout;
   return {experts, std::min(l.device_positions, l.max_ctx), std::min(l.copy_host, session.size.copies),
           session.size.strata_from, prefill_chunk_, double(session.size.qsa_round_bytes),
-          double(session.size.qsa_prompt_bytes), l.max_ctx};
+          double(session.size.qsa_prompt_bytes), l.max_ctx, session.qsa};
 }
 
 std::vector<int> Engine::plan_widths() const {
@@ -329,6 +338,7 @@ Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
   f.copies = session.size.copies;
   f.qsa_round = double(session.size.qsa_round_bytes);
   f.qsa_prompt = double(session.size.qsa_prompt_bytes);
+  f.qsa = session.qsa;
   f.strata_from = session.size.strata_from;
   f.rows = prefill_chunk_;
   return f;
@@ -418,6 +428,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     return false;
   placed->layout = l;
   placed->size = sz;
+  placed->qsa = keep ? session.qsa : plan::session_qsa(api_, bm_, l, session.qsa ? int(session.qsa->size()) : 0);
   *point = plan_point(*placed, experts);
   point->rows = rows;
   *room_left = room > sz.device ? room - sz.device : 0;
@@ -689,9 +700,9 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
   // leg timed apart: the device giving pages to host memory and taking them back cost differently.  A page's
   // relocation is driver work beside its copy, and a split's pages move beyond the estimates' difference: at the copy
   // rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and took 1.90 s (766 pages).
-  // The step (seed_step): past one device piece in every expert plane, whose pages move by whole pieces.
+  // The step crosses a physical page boundary (a zero step means the backend found no measurable move).
   double seed_ms = 0;
-  if (const int e = dyn_.experts; e >= 0) {
+  if (const int e = dyn_.experts; e >= 0 && seed_step > 0) {
     const int other = e > 0 ? std::max(0, e - std::max(1, seed_step)) : std::min(dyn_.high, e + std::max(1, seed_step));
     if (other >= 0 && other <= dyn_.high && other != e) {
       flyx_residency_cost down{}, up{};
@@ -823,7 +834,7 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     reverses = direction != 0 && direction == -dyn_.last_direction && dyn_.since_switch < dyn_.policy.dwell;
   }
   const plan::PlanPoint next{est.experts, est.device_positions, est.copies_host, est.strata_from, est.rows,
-                             est.qsa_round, est.qsa_prompt, current.layout.max_ctx};
+                             est.qsa_round, est.qsa_prompt, current.layout.max_ctx, est.session.qsa};
   // Requests like this one and the recent ones, this one the newest; a later request the new plan would slow moves back
   // at its own boundary: it loses a switch's time at most.
   past.insert(past.begin(), span);
@@ -1212,7 +1223,7 @@ void Engine::plan_observe(const PlanFacts& ran, int reused, int prompt, int outp
   const double rate = dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs;
   const plan::PlanPoint point{ran.experts, std::min(ran.layout.device_positions, ran.layout.max_ctx),
                               std::min(ran.layout.copy_host, ran.copies), ran.strata_from, ran.rows, ran.qsa_round,
-                              ran.qsa_prompt, ran.layout.max_ctx};
+                              ran.qsa_prompt, ran.layout.max_ctx, ran.qsa};
   const int at = prompt + std::max(0, output) / 2;
   const int r = std::max(1, int(std::lround(rows)));
   const plan::RoundSample sample{usage.decode_ms / usage.rounds,
@@ -1342,6 +1353,7 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
   req.free_vram = ledger_.available();
   req.host_free = prefill_loan_host_room();
   req.weights_at = [this](int e) { return plan_weights_at(e); };
+  req.residency_bill_at = residency_bill_at();
   req.workspace_at = [this](int r) { return loan_workspace_at(r); };
   req.pass_times = &pass_times;
 
@@ -1717,6 +1729,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     return true;
   }
   auto weights_at = [this](int e) { return plan_weights_at(e); };
+  const auto bill_at = residency_bill_at();
   auto why = [this](const char* what) {
     const char* e = api_->last_error();
     return std::string(what) + (e && *e ? std::string(" (") + e + ")" : std::string());
@@ -1773,6 +1786,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     const uint64_t room = ledger_.available() > seq_bytes ? ledger_.available() - seq_bytes : 0;
     // Each fit is relative to load_experts. Compare the cumulative lend with the room before any pages moved.
     const uint64_t host_room = prefill_loan_host_room();
+    uint64_t lent = 0;
     keep.emplace(api_, bm_);
     std::vector<int32_t> tokens;
     double last_row_ms = 0;
@@ -1780,13 +1794,15 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
       int want = experts;
       if (rows > base) {
         const uint64_t ws = loan_workspace_at(rows);
-        if (ws > room) {
-          const auto fit = plan::lend_to_fit(load_experts, ws - room, weights_at);
+        const uint64_t available = room + lent;
+        if (ws > available) {
+          const auto fit = bill_at ? plan::lend_to_fit(experts, ws - available, bill_at)
+                                  : plan::lend_to_fit(load_experts, ws - room, weights_at);
           if (!fit) {
             stopped = std::to_string(rows) + " rows: no split leaves room for their workspace";
             break;
           }
-          if (fit->host_bytes > host_room) {
+          if (fit->host_bytes > host_room - std::min(host_room, lent)) {
             stopped = std::to_string(rows) + " rows: the lend exceeds host headroom";
             break;
           }
@@ -1801,6 +1817,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         if (rc == 0) experts = want;
         if (cost.pages) moved = true;
         api_->memory(bm_, &after);
+        if (bill_at && before.weights > after.weights) lent += before.weights - after.weights;
         if (after.weights != before.weights) plan_follow_weights(after.weights, nullptr);
         if (rc != 0) {
           stopped = std::to_string(rows) + " rows: " + why("the lend was refused");

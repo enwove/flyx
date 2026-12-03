@@ -1754,6 +1754,15 @@ struct RuntimeShape {
   size_t gather_pool = 0, gather_lse = 0;
 };
 
+struct LayoutEstimateRequest {
+  const flyx_seq_layout* layout;
+  int rows;
+  flyx_seq_size* size;
+  flyx_qsa_layout* layers;
+  int layer_cap;
+  int32_t* layer_count;
+};
+
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
 // buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
@@ -1761,7 +1770,8 @@ struct RuntimeShape {
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
+                                          std::optional<uint64_t> free_after_weights,
+                                          const LayoutEstimateRequest* candidate) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
@@ -1778,6 +1788,13 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk)) return std::nullopt;
   settle_rows(&m, d, free_after_weights);
   init_qsa_stage_shape(&m);
+  if (candidate) {
+    m.prefill_rows = candidate->rows;
+    if (seq_layout_bill(&m, candidate->layout, candidate->size, candidate->layers,
+                        candidate->layer_cap, candidate->layer_count) != 0)
+      return std::nullopt;
+    return RuntimeShape{};
+  }
   // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
   // auto's) or every position exactly.
   const int ctx = opts->max_ctx;
@@ -2409,8 +2426,8 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   return 0;
 }
 
-int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out) try {
+static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                              uint64_t total_vram, flyx_load_estimate* out, const LayoutEstimateRequest* candidate) try {
   if (!desc || !out) return -1;
   *out = {};
   BackendOptions bo{};
@@ -2829,6 +2846,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
+  out->host_bill = {offload.pinned_bytes - offload.driver_pool_bytes, offload.driver_pool_bytes,
+                    out->offload_pageable_bytes};
+  out->host_bill_valid = 1;
   std::optional<uint64_t> free_after_weights;
   if (free_vram > 0) {
     free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
@@ -2841,8 +2861,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       cudaGetLastError();
     }
   }
-  if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
+  const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
+                               is_mtp_blk, free_after_weights, candidate);
+  if (candidate) return r ? 0 : fail("could not size candidate layout before open");
+  if (r) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
@@ -2867,6 +2889,22 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 } catch (const std::exception& error) {
   g_error = error.what();
   return -1;
+}
+
+int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                  uint64_t total_vram, flyx_load_estimate* out) {
+  return estimate_load_impl(desc, opts, free_vram, total_vram, out, nullptr);
+}
+
+int estimate_layout(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram, uint64_t total_vram,
+                    const flyx_seq_layout* layout, int32_t prefill_rows, flyx_seq_size* size, flyx_qsa_layout* layers,
+                    int32_t layer_cap, int32_t* layer_count) {
+  if (!opts || !layout || !size || layout->max_ctx <= 0 || layout->max_ctx > opts->max_ctx ||
+      prefill_rows < 0 || layer_cap < 0 || (layer_cap && !layers))
+    return fail("invalid pre-open layout bill arguments");
+  flyx_load_estimate estimate{};
+  const LayoutEstimateRequest candidate{layout, prefill_rows, size, layers, layer_cap, layer_count};
+  return estimate_load_impl(desc, opts, free_vram, total_vram, &estimate, &candidate);
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {

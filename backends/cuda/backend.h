@@ -1520,6 +1520,8 @@ struct flyx_seq {
   bool capture_only = false;
   size_t dry_bytes = 0, dry_host_bytes = 0;
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
+  size_t dry_pageable_bytes = 0;
+  std::vector<size_t> dry_qsa_host_bytes;  // per K/V arena, including its packed store's checkpoints
   // Per-session slab arenas: sized in a dry pass so seq_new() does 1 cudaMalloc + 1 cudaHostAlloc instead of
   // 600+ per-layer driver calls (eliminates ~800 ms WDDM/WSL stalls when opening a concurrent session).
   size_t arena_dev_bytes = 0, arena_host_bytes = 0;
@@ -2088,6 +2090,12 @@ int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse);
+int seq_layout_bill(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, flyx_qsa_layout* layers,
+                    int32_t layer_cap, int32_t* layer_count);
+int estimate_layout(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram, uint64_t total_vram,
+                    const flyx_seq_layout* layout, int32_t prefill_rows, flyx_seq_size* size, flyx_qsa_layout* layers,
+                    int32_t layer_cap, int32_t* layer_count);
+int expert_residency_bill(flyx_bmodel* m, int32_t experts, flyx_residency_bill* out);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times

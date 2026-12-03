@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,9 @@
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
+
+// A null pointer means the backend does not report per-arena traffic. An empty report means no indexed caches.
+using QsaLayout = std::shared_ptr<const std::vector<flyx_qsa_layout>>;
 
 // What the joint fit reads of the model (the plan chooser's Shape: its MoE visits a token and experts a visit, an
 // expert's mean bytes, the low-bit copy's bytes a position and state and the full-attention states that hold one).
@@ -130,7 +134,7 @@ void joint_lengths(int ctx, int lengths[3]);
 // `device_positions` exact positions on the device, `hosted` copies in host memory and AUTO's switch at `strata_from`
 // (the context or past it: exact everywhere); returns their mean.
 double joint_bytes(const JointShape& shape, const JointRequest& req, int experts, int device_positions, int hosted,
-                   int strata_from, double bytes[3]);
+                   int strata_from, double bytes[3], QsaLayout qsa = {});
 
 // Where one session would sit beside `w` (account()'s rule, from the shape's bytes a position) and what its rounds move.
 JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req, int experts, const JointWeights& w);

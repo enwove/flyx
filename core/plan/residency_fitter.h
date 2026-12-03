@@ -96,6 +96,8 @@ class ResidencyFitter {
   }
   static OffloadHostBytes classify_offload(const flyx_load_estimate& est, Caps trial, Caps limits,
                                            uint64_t mapped_only_pinned = UINT64_MAX) {
+    if (est.host_bill_valid)
+      return {est.host_bill.driver_pool, est.host_bill.pinned + est.host_bill.pageable};
     const uint64_t p = est.offload_pinned_bytes;
     const uint64_t q = est.offload_pageable_bytes;
     const int n_lay = est.dense_layers > 0 ? est.dense_layers : limits[1];
@@ -128,7 +130,8 @@ class ResidencyFitter {
         uint64_t mapped_only = UINT64_MAX;
         if constexpr (!std::is_same_v<std::decay_t<MappedPinned>, std::nullptr_t>) {
           const int n_lay = estimate->dense_layers > 0 ? estimate->dense_layers : limits[1];
-          if (available.pinned > available.pageable && maps_experts(*estimate) && n_lay > 0 && trial[1] >= 0 &&
+          if (!estimate->host_bill_valid && available.pinned > available.pageable && maps_experts(*estimate) &&
+              n_lay > 0 && trial[1] >= 0 &&
               trial[1] < n_lay) {
             mapped_only = mapped_pinned(trial[0]);
           }

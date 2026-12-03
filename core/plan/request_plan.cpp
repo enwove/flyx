@@ -64,11 +64,31 @@ int qsa_start(const JointShape& shape, const PlanPoint& p) {
 
 double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
 
+double qsa_round_bytes(const QsaLayout& qsa, int at) {
+  double bytes = 0;
+  for (const auto& layer : *qsa)
+    if (layer.owns_arena && layer.hosted && at > layer.sink) bytes += double(layer.round_bytes);
+  return bytes;
+}
+
+QsaPrefillBytes qsa_prefill_bytes(const QsaLayout& qsa, int at, int end) {
+  QsaPrefillBytes bytes;
+  for (const auto& layer : *qsa) {
+    if (!layer.owns_arena || !layer.hosted) continue;
+    if (layer.staged && end - at > FLYX_MAX_ROWS && at > layer.sink)
+      bytes.staged += double(at - layer.sink) * double(layer.position_bytes);
+    else
+      bytes.fetched += double(std::max(0, end - std::max(at, layer.sink))) * double(layer.prompt_bytes);
+  }
+  return bytes;
+}
+
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
+  const double qsa = p.qsa ? qsa_round_bytes(p.qsa, at) : (at > qsa_start(shape, p) ? p.qsa_round : 0.0);
   return cold_cost * cold_bytes(shape, rows, p.experts) +
-         other_cost * (scan + exact_host_bytes(shape, p, at, true) + (at > qsa_start(shape, p) ? p.qsa_round : 0.0));
+         other_cost * (scan + exact_host_bytes(shape, p, at, true) + qsa);
 }
 
 namespace {
@@ -151,7 +171,10 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
   for (int at = from; at < to;) {
     const int end = std::min(to, at + c);
     bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
-    if (stage && end - at > FLYX_MAX_ROWS && at > sink)
+    if (p.qsa) {
+      const auto qsa = qsa_prefill_bytes(p.qsa, at, end);
+      bytes += qsa.staged + qsa.fetched;
+    } else if (stage && end - at > FLYX_MAX_ROWS && at > sink)
       bytes += double(at - sink) * shape.qsa_states * double(shape.qsa_kv_bytes);
     else
       bytes += double(std::max(0, end - std::max(at, sink))) * p.qsa_prompt;

@@ -1022,6 +1022,12 @@ bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
   return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
 }
 
+size_t qsa_checkpoint_bytes(const KvSpec& k, int exact_window) {
+  const size_t heads = size_mul(size_t(exact_window), size_t(k.nkv));
+  return 2 * (checkpoint_align(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16))) +
+              (k.fp8 ? checkpoint_align(size_mul(heads, sizeof(float))) : 0));
+}
+
 // Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits.
 bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
@@ -1547,29 +1553,57 @@ double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int grou
 
 // What a row of a decode round, and of a prompt pass, reads into the caches of the QSA layers in host memory
 // (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes).
-void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t* prompt) {
+void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t* prompt,
+                   flyx_qsa_layout* layers, int layer_cap, int32_t* layer_count) {
   flyx_bmodel::QsaReuse r, p;
   {
     std::lock_guard<std::mutex> lock(m->qsa_mu);
     r = m->qsa_reuse, p = m->qsa_prompt_reuse;
   }
   double a = 0, b = 0;
-  for (const KvBuf& kb : s.kv) {
+  std::vector<flyx_qsa_layout> arenas;
+  if (layer_count) arenas.resize(s.kv.size());
+  for (size_t i = 0; i < s.kv.size(); ++i) {
+    const KvBuf& kb = s.kv[i];
     if (!kb.qsa_host()) continue;
     const QsaCache& c = kb.qsa;
-    const double group =
-        double(c.group) * (double(c.host_k_row) + double(c.host_v_row) + (kb.ks ? 2.0 * c.nkv * sizeof(float) : 0.0));
+    const uint64_t position = uint64_t(c.host_k_row) + c.host_v_row + (kb.ks ? 2 * c.nkv * sizeof(float) : 0);
+    const double group = double(c.group) * double(position);
     const int groups = std::max(1, s.max_ctx / c.group);
-    a += qsa_fetched(r, c.slots, c.keep, groups) * group;
-    b += qsa_fetched(p, c.slots, c.keep, groups) * group;
+    const double decode = qsa_fetched(r, c.slots, c.keep, groups) * group;
+    const double prefill = qsa_fetched(p, c.slots, c.keep, groups) * group;
+    a += decode;
+    b += prefill;
+    if (layer_count)
+      arenas[i] = {0, int(i), 1, 1, c.host_store, c.exact_window, c.sink, m->qsa_stage_cap_bytes > 0,
+                   s.dry_qsa_host_bytes[i], position, uint64_t(decode + 0.5), uint64_t(prefill + 0.5)};
+  }
+  if (layer_count) {
+    *layer_count = 0;
+    for (size_t i = 0; i < m->blocks.size(); ++i) {
+      const auto* attn = std::get_if<AttnBlock>(&m->blocks[i]);
+      if (!attn || attn->index_state < 0 || attn->kv < 0 || size_t(attn->kv) >= arenas.size()) continue;
+      auto& arena = arenas[size_t(attn->kv)];
+      auto layer = arena;
+      layer.block = int(i);
+      layer.arena = attn->kv;
+      if (!layer.hosted) {
+        layer.sink = kv_storage::qsa_sink(attn->group, attn->group > 0 ? attn->budget / attn->group : 0);
+        layer.owns_arena = !arena.block;
+      }
+      if (*layer_count < layer_cap) layers[*layer_count] = layer;
+      ++*layer_count;
+      arena.owns_arena = 0;
+      arena.block = 1;  // seen, including a resident arena
+    }
   }
   *round = uint64_t(a + 0.5), *prompt = uint64_t(b + 0.5);
 }
 
 }  // namespace
 
-int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
-                        size_t* gather_lse) {
+static int size_layout(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                       size_t* gather_lse, flyx_qsa_layout* layers, int layer_cap, int32_t* layer_count) {
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
@@ -1591,13 +1625,27 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device = s.dry_bytes + arena_pad + s.page_spill_vram + room;
   out->host = s.dry_host_bytes + s.page_spill_host;
   out->host_mapped = s.dry_mapped_bytes;
+  out->host_bill = {s.dry_host_bytes - s.dry_mapped_bytes - s.dry_pageable_bytes,
+                    s.dry_mapped_bytes, s.dry_pageable_bytes};
+  out->host_spill_bytes = s.page_spill_host;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
-  qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
+  qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes, layers, layer_cap, layer_count);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;
   if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
   return 0;
+}
+
+int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                        size_t* gather_lse) {
+  return size_layout(m, layout, out, gather_pool, gather_lse, nullptr, 0, nullptr);
+}
+
+int seq_layout_bill(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, flyx_qsa_layout* layers,
+                    int32_t layer_cap, int32_t* layer_count) {
+  if (!m || !layout || !size || layer_cap < 0 || (layer_cap && !layers)) return fail("invalid layout bill arguments");
+  return size_layout(m, layout, size, nullptr, nullptr, layers, layer_cap, layer_count);
 }
 
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
@@ -1750,9 +1798,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       const QsaShape qs = qsa_shape(m, int(i));
       const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
       if (qsa_hosted(m, s, qs) && qsa_store_packed(mode)) {
-        const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
-        add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16)), 2);
-        if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
+        n = size_add(n, qsa_checkpoint_bytes(k, qs.keep * qs.group));
       }
     }
   }
@@ -1992,6 +2038,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   int copy_i = 0, copy_streamed = 0;
   s->max_pass_rows = kMaxPrefillRows;
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
+  if (s->dry) s->dry_qsa_host_bytes.resize(m->states.kv.size());
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
   for (const KvSpec& k : m->states.kv) {
@@ -2184,6 +2231,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
       QsaCache& c = b.qsa;
+      const size_t host_before = s->dry_host_bytes;
       c.host_k = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_k_row));
       c.host_v = s->host_alloc<uint8_t>(size_t(s->cap) * size_t(c.host_v_row));
       if (k.fp8) {
@@ -2195,6 +2243,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           max_qsa_enc_k_row = std::max(max_qsa_enc_k_row, c.host_k_row);
         max_qsa_enc_v_row = std::max(max_qsa_enc_v_row, c.host_v_row);
       }
+      if (s->dry)
+        s->dry_qsa_host_bytes[s->kv.size()] = s->dry_host_bytes - host_before +
+            (c.packed_host() ? FLYX_CHECKPOINTS * qsa_checkpoint_bytes(k, c.exact_window) : 0);
       const int groups = s->cap / c.group + 1;
       c.map = s->alloc<int>(size_t(groups));
       c.owner = s->alloc<int>(size_t(c.slots));

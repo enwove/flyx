@@ -38,7 +38,14 @@ struct PlanPoint {
   double qsa_round = 0;      // a round's reads into the QSA layers' device caches (flyx_seq_size::qsa_round_bytes)
   double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
   int max_ctx = 0;           // the sequence's allocation capacity, for resolving automatic QSA hosting
+  QsaLayout qsa = {};        // backend's placement and bytes per indexed cache
 };
+
+double qsa_round_bytes(const QsaLayout& qsa, int at);
+struct QsaPrefillBytes {
+  double staged = 0, fetched = 0;
+};
+QsaPrefillBytes qsa_prefill_bytes(const QsaLayout& qsa, int at, int end);
 
 // Pre-request reply length prior (tokens) before any request finishes: shared by load-time pass-width pricing
 // (pass_width.cpp) and per-request plan estimation (request_plans.cpp), replaced on the first completed request by the

@@ -495,6 +495,7 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
           plan.resident_expert_bytes = size_add(plan.resident_expert_bytes, device);
           plan.mapped_expert_bytes = size_add(plan.mapped_expert_bytes, device);
           plan.pinned_bytes = size_add(plan.pinned_bytes, total - device);
+          plan.driver_pool_bytes = size_add(plan.driver_pool_bytes, total - device);
           plan.pageable_bytes =
               size_add(plan.pageable_bytes, size_mul(total / granule, sizeof(uint8_t) + sizeof(unsigned long long)));
         }

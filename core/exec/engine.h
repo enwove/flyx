@@ -478,6 +478,7 @@ class Engine {
     int rows = 0;          // the rows a prefill pass took at most
     double qsa_round = 0;  // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
     double qsa_prompt = 0;  // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
+    plan::QsaLayout qsa = {};
   };
   // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
   // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
@@ -667,6 +668,7 @@ class Engine {
   uint64_t loan_workspace_at(int rows) const;
   // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
+  plan::ResidencyBillAt residency_bill_at() const;
   // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
   // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
   // it); the host budget gives the pinned pages the experts left on the host theirs, never more than the load's.

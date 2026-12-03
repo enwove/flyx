@@ -61,6 +61,7 @@ struct OffloadPlan {
   // placement buffers).  estimate_load() rounds only the arena-carved remainder to weight_arena_piece().
   size_t mapped_expert_bytes = 0, post_bind_workspace_bytes = 0;
   size_t pinned_bytes = 0, pageable_bytes = 0;
+  size_t driver_pool_bytes = 0;  // mapped expert backing, included in pinned_bytes
   bool bounce_layers = false, direct = false;
   // Where cold experts take the CPU path (cold.pairs: the CPU's arithmetic, so the tokens depend on the split), why:
   // expert_direct=0, or what keeps them off mapped pages (the driver's VMM, the pinned budget, a plane under its

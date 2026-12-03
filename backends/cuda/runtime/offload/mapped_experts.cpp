@@ -1100,6 +1100,58 @@ int ExpertAddressSpace::cold_routes(int rows, double* out, int n_out) {
   return n;
 }
 
+ExpertAddressSpace::ResidentTargets ExpertAddressSpace::resident_targets(int current, int experts) const {
+  // A plane's pages on the device at a split by the load's aligned formula: every plane of a layer covers the same
+  // complete resident slots (mapped_layer_resident_slots / mapped_plane_device_pages); every page where the layer
+  // keeps every expert (the load's model memory), the last expert's tail among them.
+  auto formula = [&](const std::map<int, std::pair<int, int>>& split, int n, const Plane& plane) {
+    const auto it = split.find(plane.weight);
+    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, INT_MAX};
+    if (hot >= all) return plane.hot.size();
+    const size_t slots =
+        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
+    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
+  };
+  // Each plane takes the formula's change between the split its pages were set to (the load's at first) and this one,
+  // from the pages it holds: a warm start's placement across layers (promote) and the exchanges since keep their
+  // difference from the formula, so the same split moves no page and a change and its way back return every plane's
+  // pages (setting each plane to the formula's count undid that placement).  Pages a change stopped part way moved
+  // (stopped_pages_) are no part of that difference, and what a plane's range cut off a target (clamped_pages_: every
+  // page at every expert, none at none) still is: the way back from the most experts restores the placement.
+  const auto split = split_at(experts), was = split_at(current);
+  ResidentTargets result;
+  result.have.resize(planes_.size());
+  result.target.resize(planes_.size());
+  result.wanted.resize(planes_.size());
+  for (size_t i = 0; i < planes_.size(); ++i) {
+    const Plane& plane = planes_[i];
+    if (plane.hot.empty()) continue;
+    const size_t have = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
+    const int64_t clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
+    const int64_t stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
+    const int64_t wanted = int64_t(formula(split, experts, plane)) - int64_t(formula(was, current, plane)) +
+                           int64_t(have) + clamped - stopped;
+    result.have[i] = have;
+    result.wanted[i] = wanted;
+    result.target[i] = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
+  }
+  return result;
+}
+
+int ExpertAddressSpace::residency_bill(flyx_bmodel* model, int experts, flyx_residency_bill* out) {
+  std::shared_lock pages(pages_mu_);
+  std::lock_guard lock(mutex_);
+  if (failed_ || !scratch_) return 2;
+  const auto [have, target, wanted] = resident_targets(count_ < 0 ? model->opt.gpu_experts : count_, experts);
+  for (size_t i = 0; i < target.size(); ++i) {
+    if (target[i] < have[i])
+      out->to_host += (have[i] - target[i]) * granule_;
+    else
+      out->to_device += (target[i] - have[i]) * granule_;
+  }
+  return 0;
+}
+
 int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out) {
   const auto started = std::chrono::steady_clock::now();
   std::unique_lock pages(pages_mu_);
@@ -1126,37 +1178,10 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   bool short_of_room = false;
   std::pair<Plane*, size_t> moving{};  // the page being moved
   std::string refusal;
-  // A plane's pages on the device at a split by the load's aligned formula: every plane of a layer covers the same
-  // complete resident slots (mapped_layer_resident_slots / mapped_plane_device_pages); every page where the layer
-  // keeps every expert (the load's model memory), the last expert's tail among them.
-  auto formula = [&](const std::map<int, std::pair<int, int>>& split, int n, const Plane& plane) {
-    const auto it = split.find(plane.weight);
-    const auto [hot, all] = it != split.end() ? it->second : std::pair<int, int>{n, INT_MAX};
-    if (hot >= all) return plane.hot.size();
-    const size_t slots =
-        mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), granule_);
-    return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
-  };
-  // Each plane takes the formula's change between the split its pages were set to (the load's at first) and this one,
-  // from the pages it holds: a warm start's placement across layers (promote) and the exchanges since keep their
-  // difference from the formula, so the same split moves no page and a change and its way back return every plane's
-  // pages (setting each plane to the formula's count undid that placement).  Pages a change stopped part way moved
-  // (stopped_pages_) are no part of that difference, and what a plane's range cut off a target (clamped_pages_: every
-  // page at every expert, none at none) still is: the way back from the most experts restores the placement.
   if (count_ < 0) count_ = model->opt.gpu_experts;
   if (stopped_pages_.size() != planes_.size()) stopped_pages_.assign(planes_.size(), 0);
   if (clamped_pages_.size() != planes_.size()) clamped_pages_.assign(planes_.size(), 0);
-  const auto split = split_at(experts), was = split_at(count_);
-  std::vector<size_t> targets(planes_.size(), 0), had(planes_.size(), 0);
-  std::vector<int64_t> wanted(planes_.size(), 0);
-  for (size_t i = 0; i < planes_.size(); ++i) {
-    const Plane& plane = planes_[i];
-    if (plane.hot.empty()) continue;
-    had[i] = size_t(std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)));
-    wanted[i] = int64_t(formula(split, experts, plane)) - int64_t(formula(was, count_, plane)) + int64_t(had[i]) +
-                clamped_pages_[i] - stopped_pages_[i];
-    targets[i] = size_t(std::clamp<int64_t>(wanted[i], 0, int64_t(plane.hot.size())));
-  }
+  const auto [had, targets, wanted] = resident_targets(count_, experts);
   try {
     // The planes giving pages back first: their room is the device's for the ones taking pages.
     for (const bool giving : {true, false}) {

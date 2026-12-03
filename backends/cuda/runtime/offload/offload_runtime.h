@@ -37,6 +37,7 @@ class OffloadRuntime {
   // set_expert_residency (ABI 62): 1 refused (a request open), 2 never for this load (no mapped experts), 0 moved
   // (experts -1: would move, nothing moved).
   int set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out);
+  int expert_residency_bill(flyx_bmodel* m, int experts, flyx_residency_bill* out);
   // A failure in the host side of sequence's round visits (expert_cpu_driver, cold_driver.h) since the last call:
   // thrown here, once.
   void take_cold_error(const flyx_seq* sequence);

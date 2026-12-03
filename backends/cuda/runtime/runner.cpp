@@ -764,6 +764,13 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
   return guarded([&] { return m->offload->set_expert_residency(m, experts_per_layer, out); });
 }
 
+int expert_residency_bill(flyx_bmodel* m, int32_t experts, flyx_residency_bill* out) {
+  if (!m || !out || experts < 0) return fail("invalid expert residency bill arguments");
+  *out = {};
+  if (!m->offload) return 2;
+  return guarded([&] { return m->offload->expert_residency_bill(m, experts, out); });
+}
+
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
   if (!m || !bytes_per_ms) return fail("host_copy_rate: a null model or result");
   {

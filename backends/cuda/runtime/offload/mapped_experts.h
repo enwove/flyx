@@ -108,6 +108,7 @@ public:
   // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  int residency_bill(flyx_bmodel* model, int experts, flyx_residency_bill* out);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -279,6 +280,11 @@ private:
   // The ms a decoded row spends on a byte of the layer's experts in host pages (measure_reads, measure_copies).
   double read_ms_per_byte(const Histogram& h) const;
   std::array<DevicePieces, 2> prefill_backing_;
+  struct ResidentTargets {
+    std::vector<size_t> have, target;
+    std::vector<int64_t> wanted;
+  };
+  ResidentTargets resident_targets(int current, int experts) const;
   std::deque<Plane> planes_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<2> prefill_ring_;  // drains before the views or their backing are released

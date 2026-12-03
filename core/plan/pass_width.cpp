@@ -85,8 +85,24 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
 double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link,
                        const PassCompute* compute) {
   const int all = std::max(2, ctx);
-  const double qsa_round = w.qsa_hosted ? qsa_prior_row_bytes(shape, w.qsa_device_positions, all) : 0.0;
+  const double qsa_round = !w.qsa && w.qsa_hosted ? qsa_prior_row_bytes(shape, w.qsa_device_positions, all) : 0.0;
   double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all, 0, qsa_round}, ctx, w.rows, 0, link, compute);
+  if (w.qsa) {
+    const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+    const double fetch_rate = link.qsa_fetch_bytes_per_ms > 0 ? link.qsa_fetch_bytes_per_ms : rate;
+    RequestSpan spans[3];
+    reference_spans(ctx, w.rows, spans);
+    double qsa_ms = 0;
+    for (const RequestSpan& s : spans) {
+      for (int at = s.reused; at < s.begin; at += s.chunk) {
+        const auto bytes = qsa_prefill_bytes(w.qsa, at, std::min(s.begin, at + s.chunk));
+        qsa_ms += bytes.staged / rate + bytes.fetched / fetch_rate;
+      }
+      qsa_ms += (qsa_round_bytes(w.qsa, s.begin) + qsa_round_bytes(w.qsa, s.end)) *
+                (s.end - s.begin) / (2.0 * rate);
+    }
+    return total + qsa_ms / 3.0;
+  }
   if (w.qsa_hosted && shape.qsa_states > 0 && shape.qsa_keep > 0 && shape.qsa_group > 0 && shape.qsa_kv_bytes > 0) {
     // Unstaged, a wide pass fetches each scoring tile's selected groups from host memory (the backend's tile:
     // shape.qsa_tile_rows rows) at the rate the backend measured for that fetch (link.qsa_fetch_bytes_per_ms: its
