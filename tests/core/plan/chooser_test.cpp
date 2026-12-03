@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "core/plan/chooser.h"
+#include "core/plan/plans.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -362,6 +363,61 @@ void calibration_text() {
         "a per-phase plan's name");
 }
 
+void expected_round_rows_cases() {
+  struct FakeDrafter {
+    std::vector<int> widths;
+    std::vector<int> cps;
+    bool tree_only = false;
+  };
+  struct FakeModel final : interfaces::Model {
+    std::vector<FakeDrafter> ds;
+    flyx_model_desc d{};
+    const flyx_model_desc& desc() const override { return d; }
+    int drafters() const override { return int(ds.size()); }
+    const char* drafter_name(int) const override { return "fake"; }
+    const char* drafter() const override { return "fake"; }
+    std::vector<int> draft_widths(int i) const override { return ds[size_t(i)].widths; }
+    std::vector<int> adaptive_checkpoints(int i) const override { return ds[size_t(i)].cps; }
+    int block_drafts(int i) const override { return ds[size_t(i)].widths.empty() ? 0 : ds[size_t(i)].widths.back(); }
+    int trained_ctx() const override { return 4096; }
+    bool drafts_trees(int i) const override { return ds[size_t(i)].tree_only; }
+    bool kv_fp8_by_default() const override { return false; }
+    std::vector<flyx_node> prefill_program() const override { return {}; }
+    std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+  };
+  // Tree-only drafter (like DV): fixed width pins to min(fixed_width, widths.back()) + 1, not median.
+  FakeModel tree_only;
+  tree_only.ds.push_back({{3, 7, 15, 31}, {}, true});
+  check(plan::expected_round_rows(tree_only, true, 3, true) == 4,
+        "pinned tree-only drafter width=3 -> 4 rows");
+  check(plan::expected_round_rows(tree_only, true, 15, true) == 16,
+        "pinned tree-only drafter width=15 -> 16 rows");
+  check(plan::expected_round_rows(tree_only, true, 64, true) == 32,
+        "pinned tree-only drafter caps at widths.back() -> 32 rows");
+  check(plan::expected_round_rows(tree_only, true, -1, true) == 8,
+        "unpinned tree-only drafter uses median widths[(size-1)/2] + 1 == 8");
+  check(plan::expected_round_rows(tree_only, true, 0, true) == 1 &&
+            plan::expected_round_rows(tree_only, false, 15, true) == 1,
+        "width=0 or speculative=false returns 1 row");
+
+  // Mixed chain + tree-only: fixed_width > 0 pins exclusively to the tree-only drafter (matching plans.cpp).
+  FakeModel mixed;
+  mixed.ds.push_back({{3, 7, 15}, {1, 3, 5, 7}, false});
+  mixed.ds.push_back({{3, 7}, {}, true});
+  check(plan::expected_round_rows(mixed, true, 12, true) == 8,
+        "fixed width pins exclusively to tree-only drafter (capped at its widest 7 -> 8, ignoring wider chain 12 -> 13)");
+  check(plan::expected_round_rows(mixed, true, -1, true) == 4,
+        "unpinned adaptive takes max across drafters: max(cps[(4-1)/2]=3, widths[(2-1)/2]=3) + 1 == 4");
+  // Exact adaptive checkpoint median vs non-adaptive widths median and multi-drafter max.
+  FakeModel multi;
+  multi.ds.push_back({{1, 3, 7, 15}, {2, 4, 6, 8, 10}, false});  // cps median = 6 -> 7; widths median = 3 -> 4
+  multi.ds.push_back({{1, 5, 9}, {1, 2}, false});                // cps median = 1 -> 2; widths median = 5 -> 6
+  check(plan::expected_round_rows(multi, true, -1, true) == 7,
+        "adaptive multi-drafter takes max of exact checkpoint medians: max(6+1, 1+1) == 7");
+  check(plan::expected_round_rows(multi, true, -1, false) == 6,
+        "non-adaptive multi-drafter takes max of widths medians: max(3+1, 5+1) == 6");
+}
+
 }  // namespace
 
 int main() {
@@ -370,5 +426,6 @@ int main() {
   drafter_footprint();
   hysteresis();
   calibration_text();
+  expected_round_rows_cases();
   return flyx::test::finish("plan_chooser_test");
 }

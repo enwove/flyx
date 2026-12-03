@@ -1691,26 +1691,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
   }
   auto expected_round_rows = [&](const interfaces::Model& m) {
-    if (!opt_.speculative || opt_.width == 0 || m.drafters() <= 0) return 1;
-    int rows = 1;
-    for (int d = 0; d < m.drafters(); ++d) {
-      const std::vector<int> widths = m.draft_widths(d);
-      if (widths.empty()) continue;
-      int draft = 0;
-      if (opt_.width > 0 && !m.drafts_trees(d)) {
-        draft = std::min(opt_.width, widths.back());
-      } else if (opt_.adaptive && opt_.width < 0) {
-        const std::vector<int> cps = m.adaptive_checkpoints(d);
-        if (cps.size() >= 2 && cps.size() <= FLYX_MAX_STOP_BUCKETS)
-          draft = cps[(cps.size() - 1) / 2];
-        else
-          draft = widths[(widths.size() - 1) / 2];
-      } else {
-        draft = widths[(widths.size() - 1) / 2];
-      }
-      rows = std::max(rows, draft + 1);
-    }
-    return rows;
+    return plan::expected_round_rows(m, opt_.speculative, opt_.width, opt_.adaptive);
   };
   auto make_open_options = [&](const interfaces::Model& for_model) {
     flyx_open_options oo{};
