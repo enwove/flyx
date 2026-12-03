@@ -330,6 +330,7 @@ uint8_t g_seen_round_adaptive_off = 0;
 uint8_t g_seen_device_reserve_set = 0;
 int32_t g_seen_n_round_drafters = 0;
 int32_t g_est_same_model_nolookup_drafters = -1;
+int g_est_same_model_nolookup_calls = 0;
 std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
 flyx_round_drafter_plan g_seen_round_drafters[4]{};
 // Offload drafter evaluation test hooks (ABI 76 mapped read metrics, deterministic per-round delay, adaptive tracking).
@@ -505,7 +506,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
         break;
       }
     }
-    if (has_d) g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+    if (has_d) {
+      g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+      if (!g_est_quiet && g_open_calls > 0) ++g_est_same_model_nolookup_calls;
+    }
   }
   if (!g_est_quiet && opts && opts->n_round_drafters > 0) {
     g_est_drafter_tree_counts.emplace_back(int(opts->round_drafters[0].block_kind),
@@ -1324,6 +1328,7 @@ void reset_hooks() {
   g_seen_device_reserve_set = 0;
   g_seen_n_round_drafters = 0;
   g_est_same_model_nolookup_drafters = -1;
+  g_est_same_model_nolookup_calls = 0;
   g_est_drafter_tree_counts.clear();
   std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
   g_mapped_read_bytes_per_ms = 0.0;
@@ -6760,7 +6765,7 @@ void test_graph_room_and_open_options(const std::string& model) {
     g_est_graph_room = 64ull << 20;
     g_est_lookup_graph_bytes = 16ull << 20;
     g_free_vram = (2ull << 30) + 5 * (128ull << 20) + (900ull << 20);
-    g_round_delay_us_fn = [](int width, int drafter_kind, bool /*is_adaptive*/) -> int {
+    g_round_delay_us_fn = [](int drafter_kind, int width, bool /*is_adaptive*/) -> int {
       if (drafter_kind == FLYX_BLOCK_MTP) return 100;
       if (width > 0) return 5000;
       return 300;
@@ -6772,9 +6777,13 @@ void test_graph_room_and_open_options(const std::string& model) {
     eo_sm.gpu_layers = 4;
     Engine esm;
     const bool loaded_sm = esm.load(model, eo_sm, &err);
-    check(loaded_sm && g_est_same_model_nolookup_drafters == 1,
-          "H2 same-model lookup evaluation on drafted offloaded model retains n_round_drafters=1 (got " +
-              std::to_string(g_est_same_model_nolookup_drafters) + "): " + err);
+    check(loaded_sm && g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_drafters == 1 &&
+              std::string_view(esm.drafter()) == "mtp" && esm.lookup_widths().empty(),
+          "H2 same-model lookup evaluation on drafted offloaded model observes lookup-off estimate with "
+          "n_round_drafters=1 (calls=" +
+              std::to_string(g_est_same_model_nolookup_calls) + ", drafters=" +
+              std::to_string(g_est_same_model_nolookup_drafters) + ", drafter=" + std::string(esm.drafter()) +
+              ", n_lw=" + std::to_string(esm.lookup_widths().size()) + "): " + err);
     setup(0);
     g_free_vram += 1ull << 30;
     EngineOptions eo_plain = opts();
