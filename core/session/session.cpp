@@ -26,8 +26,9 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   std::lock_guard admission_lock(e_->session_mu_);
   std::string why;
   // A plan can have been selected before the permanent pass width changed. Charge the width seq_new_in will use.
-  plan::SessionPlan plan;
-  if (!e_->session_plan(requested.layout, &plan, &why)) return refused(std::move(why));
+  plan::SessionPlan plan = requested;
+  if (plan.prefill_rows != e_->prefill_chunk() && !e_->session_plan(requested.layout, &plan, &why))
+    return refused(std::move(why));
   if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));

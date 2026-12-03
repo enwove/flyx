@@ -320,6 +320,7 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
     plan::SessionPlan priced;
     if (!session_plan(full_session_.layout, &priced, err)) return false;
     full_session_.size = priced.size;
+    full_session_.prefill_rows = priced.prefill_rows;
     budget_.session_bytes = priced.size.device;
     budget_.session_host_bytes = priced.size.host;
     budget_.session_host_mapped = priced.size.host_mapped;
@@ -446,6 +447,7 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
     return false;
   placed->layout = l;
   placed->size = sz;
+  placed->prefill_rows = keep && !reallocate ? session.prefill_rows : prefill_chunk_;
   *point = plan_point(*placed, experts);
   point->rows = rows;
   *room_left = room > sz.device ? room - sz.device : 0;

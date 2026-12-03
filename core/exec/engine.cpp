@@ -4927,6 +4927,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
 
   if (opt_.verbose && has_vision()) log::info("flyx: vision encoder loaded");
   full_session_.layout = budget_.layout;
+  full_session_.prefill_rows = prefill_chunk_;
   if (api_->seq_size(bm_, &full_session_.layout, &full_session_.size) != 0) {
     *err = api_->last_error();
     return false;
@@ -5197,6 +5198,7 @@ bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out,
     return *err = "another K/V method, copy or AUTO switch than the loaded sessions'", false;
   *out = {};
   out->layout = layout;
+  out->prefill_rows = prefill_chunk_;
   if (api_->seq_size(bm_, &layout, &out->size) != 0) {
     const char* detail = api_->last_error();
     return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;

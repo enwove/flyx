@@ -35,6 +35,7 @@ enum class CtxLimit { kNone, kGpu, kHost };
 struct SessionPlan {
   flyx_seq_layout layout{};
   flyx_seq_size size{};
+  int prefill_rows = 0;  // the permanent width at which this bill was measured
 };
 
 // Project the loaded placement onto a shorter capacity; the device boundary, copy policy, precision and
