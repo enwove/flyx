@@ -1354,7 +1354,7 @@ def check_fit(open_page, remembered):
     # A model served, loaded by the repository's name alone: the others against its budget (the engine's, other
     # programs and the reserve out); its own row (the file GET /v1/load says it serves) by the engine's own bill, as
     # the one served.  11.9 GB of the 12 GB budget used: the ledger takes no more than its budget.
-    served = dict(remembered, model=REPO, lora="acme/Tiny-27B-coder-lora", name="tiny-api",
+    served = dict(remembered, model=REPO, lora="acme/Tiny-27B-coder-lora", name="tiny-api", prefer="quality",
                   mmproj=REPO + ":mmproj-BF16.gguf", drafter="mtp", drafters=[REPO + ":mtp.gguf"])
     tm = telemetry(served)
     tm["load"]["loaded_file"] = CACHE + "\\Tiny-27B-Q4_K_M.gguf"
@@ -1368,19 +1368,22 @@ def check_fit(open_page, remembered):
     title_has(page, "Q4_K_M", "11.1", "11.2 GiB")
     expect(page.locator('#mf-files .mrow[data-name$=":Q4_K_M"] .tag2.live')).to_have_count(1)  # "serving"
     # Its row chosen: the model served, nothing to switch to; a setting changed, a reload of the load as it was asked
-    # (by the repository's name), its LoRA, projector, drafter and API name kept.
+    # (by the repository's name), its LoRA, projector, drafter, API name and --prefer kept, the command line the same.
     page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
     expect(page.locator("#mf-load")).to_have_text("Loaded")
     expect(page.locator("#mf-load")).to_be_disabled()
     expect(page.locator("#mf-chosen-s")).to_contain_text("This is the model being served.")
     view(page, "current")
     page.locator("#mf-ctx").fill("4096")
+    args = command(page)
+    assert args[2] == REPO and args[args.index("--prefer") + 1] == "quality" and "4096" in args, args
     view(page, "library")
     expect(page.locator("#mf-load")).to_have_text("Reload with these settings")
     confirm(page, "#mf-load", "Reload")
     body = server.posted[-1]
-    assert (body["model"], body["ctx"], body["lora"], body["name"], body["mmproj"], body["drafter"], body["drafters"]) == (
-        REPO, 4096, served["lora"], "tiny-api", served["mmproj"], "mtp", served["drafters"]), body
+    assert (body["model"], body["ctx"], body["lora"], body["name"], body["mmproj"], body["drafter"], body["drafters"],
+            body["prefer"]) == (REPO, 4096, served["lora"], "tiny-api", served["mmproj"], "mtp", served["drafters"],
+                                "quality"), body
     page.close()
 
 

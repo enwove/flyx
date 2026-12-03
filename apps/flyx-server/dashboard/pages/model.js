@@ -758,6 +758,9 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.
   const isServed = (name, disk) => !!loadedWant &&
     (name === loadedWant.model || (!!disk && typeof L.loaded_file === "string" && eqPath(disk, L.loaded_file)));
+  // What a load of a row asks for: the load served, by the name it was loaded with, where the row is its file (a reload
+  // of it as it was asked, its --prefer the load's); else the row's name.  The load button and the command line alike.
+  const loadNameOf = (name, disk) => isServed(name, disk) ? loadedWant.model : name;
   async function removeCached(m) {
     const d = describe(m, winPaths);
     const ok = await confirmBox("Delete " + (d.quant || d.file || m.name) + "?",
@@ -1330,7 +1333,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     // The row of the file served, by whatever name it was loaded ("org/model" served, its "org/model:QUANT" row): the
     // load as it was asked, so the action is a reload of it with its settings (LoRA, projector, drafter, API name).
     const row = rows.find((r) => r.name === target && !r.off);
-    const name = !row ? "" : isServed(row.name, row.disk) ? loadedWant.model : row.name;
+    const name = !row ? "" : loadNameOf(row.name, row.disk);
     const same = !!loadedWant && name === loadedWant.model, m = entryOf(name) || (row && entryOf(row.name));
     const eff = settingsFor(name, overrides), effNow = shown(loadBody(name, eff, Boolean(loadedWant)));
     const effChanged = before ? diffShown(before, effNow) : [];
@@ -1781,7 +1784,15 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   : pickedModel ? [pickedModel.name]
                   : atCache ? modelsOf(cacheDir).filter(standalone).map((m) => m.name)
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];
-  const cmdModel = shownRows.includes(target) ? target : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
+  // The file of a row shown (its disk, as the rows give it): the catalog's or the folder's entry, else the Hub's file.
+  const diskOf = (name) => {
+    const m = entryOf(name) || (pickedModel && pickedModel.name === name ? pickedModel : null) ||
+      (dir ? dir.models.find((x) => x.name === name) : null);
+    const g = !m && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
+    return (m && m.path) || (g && g.disk) || null;
+  };
+  const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target))
+                 : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
   // The Hub's adapters, asked for when the LoRA tab is shown, again for another model or another base.  A base typed
   // by hand is the model's then shown: another model's is its own again.
   useEffect(() => setLoraBase(""), [cmdModel]);
