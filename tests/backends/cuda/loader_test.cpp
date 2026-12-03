@@ -547,32 +547,66 @@ void hybrid_arm_snapshot_consistency() {
   std::array<uint8_t, kHybridSlots> shares{};
   pool.tune(shares.data(), /*start=*/0, /*ceiling=*/255, /*per_token=*/false, /*spin_first=*/false,
             /*whole_pair=*/false, /*both_modes=*/true);
+  std::atomic<int> phase{0};
   std::atomic<bool> done{false};
+  std::atomic<bool> writer_ok{true};
   std::thread writer([&] {
-    for (int i = 0; i < 2000; ++i) {
-      const bool whole = (i & 1) != 0;
-      require(pool.restart(whole ? 255 : 0, 255, whole ? 2 : 1),
-              "hybrid_arm_snapshot_consistency: restart toggles mode and shares together");
+    auto do_restart = [&](bool whole) -> bool {
+      if (!pool.restart(whole ? 255 : 0, 255, whole ? 2 : 1)) {
+        writer_ok.store(false, std::memory_order_release);
+        return false;
+      }
+      return true;
+    };
+    // Deterministic two-way handshake guaranteeing both mode 1 and mode 2 are observed before the concurrent stress
+    // loop, followed by unthrottled concurrent restarts to exercise lock-protected tearing prevention.
+    if (do_restart(false)) {
+      phase.store(1, std::memory_order_release);
+      while (phase.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+      if (do_restart(true)) {
+        phase.store(3, std::memory_order_release);
+        while (phase.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        for (int i = 0; i < 2000; ++i) {
+          if (!do_restart((i & 1) != 0)) break;
+        }
+      }
     }
+    phase.store(5, std::memory_order_release);
     done.store(true, std::memory_order_release);
   });
-  int reads = 0;
+  bool reader_ok = true;
   bool saw_mode1 = false, saw_mode2 = false;
-  while (!done.load(std::memory_order_acquire) || reads < 64) {
-    const auto snap = pool.arm_snapshot(1);
+  auto check_snap = [&](const HybridPool::ArmSnapshot& snap) {
     const bool whole = HybridPool::down_arm(snap.revision);
     const int expected = whole ? 255 : 0;
     if (whole) saw_mode2 = true;
     else saw_mode1 = true;
     for (int slot = 0; slot < kHybridSlots; slot += 2) {
-      require(snap.share(slot) == expected,
-              "hybrid_arm_snapshot_consistency: arm revision and share table never tear across concurrent restart()");
+      if (snap.share(slot) != expected) reader_ok = false;
     }
+  };
+  while (phase.load(std::memory_order_acquire) < 1) std::this_thread::yield();
+  if (phase.load(std::memory_order_acquire) == 1) {
+    check_snap(pool.arm_snapshot(1));
+    phase.store(2, std::memory_order_release);
+    while (phase.load(std::memory_order_acquire) < 3) std::this_thread::yield();
+    if (phase.load(std::memory_order_acquire) == 3) {
+      check_snap(pool.arm_snapshot(1));
+      phase.store(4, std::memory_order_release);
+    }
+  }
+  int reads = 0;
+  while (!done.load(std::memory_order_acquire) || reads < 64) {
+    check_snap(pool.arm_snapshot(1));
     ++reads;
   }
   writer.join();
-  require(reads >= 64 && (saw_mode1 || saw_mode2),
-          "hybrid_arm_snapshot_consistency: observed synchronized snapshots under concurrent updates");
+  require(writer_ok.load(std::memory_order_acquire),
+          "hybrid_arm_snapshot_consistency: restart toggles mode and shares together");
+  require(reader_ok,
+          "hybrid_arm_snapshot_consistency: arm revision and share table never tear across concurrent restart()");
+  require(reads >= 64 && saw_mode1 && saw_mode2,
+          "hybrid_arm_snapshot_consistency: observed both mode 1 and mode 2 synchronized snapshots");
 
   // Fixed-mode HybridPool::modes() reads the published atomic revision (down_mode(1)) safely alongside concurrent
   // set_mode() / restart() calls without racing on down_mode_[0] or deadlocking restart()'s own modes() check.
