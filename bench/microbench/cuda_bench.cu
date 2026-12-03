@@ -33,6 +33,9 @@
 //   cuda_bench pass T LAYER ROWS  one prefill pass's GEMM (inputs in 8 bits) on one layer (for a profiler)
 //   cuda_bench stack ROWS K T:N [T:N ...]  a stack of projections of one input, one launch per run of a block type,
 //                          against each run alone
+//   cuda_bench group T K N:IN[,N:IN ...] [ROWS[,ROWS ...]]  a group's runs of block type T (run i: N columns on input
+//                          IN) in one launch (gemm_blocks_round_group): as the rules run it, in every dp4a
+//                          configuration and on the split kernels, against a launch a run and the bytes' bus time
 //   cuda_bench mma        peak rate of each tensor-core instruction the GEMMs could use (ours: f16 -> f32;
 //                          llama.cpp's batches on GGML blocks: s8 -> s32), and the host's clock against the GPU's
 //   cuda_bench stream      reading memory: GB/s against the bytes an SM has on their way (in registers, in a
@@ -67,6 +70,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -2664,6 +2668,159 @@ void bench_stack(int argc, char** argv) {
   if (!same) std::exit(1);
 }
 
+// A group's runs in one round launch: cuda_bench group TYPE K N:IN[,N:IN ...] [ROWS[,ROWS ...]] (run i: N columns on
+// the rows of input IN, 0..2; K % 256 == 0; ROWS: 1, 2, 3, 4, 6, 8 and 16 unless given).  Per row count, us and GB/s
+// of weights: a launch a run by each run's own rules (in turn, on one stream), the group as the rules run it (the
+// kernel they name for the runs' columns together), every dp4a configuration that holds the rows and the split
+// kernels either way round; and what the weights' bytes take at `bus` GB/s (FLYX_BENCH_BUS, 1530 unless given)
+// plus a microsecond.  The sets of weights rotate through more than L2 holds; every launch's outputs are checked
+// against a launch a run's on the first set (the same bits).
+void bench_group(int argc, char** argv) {
+  const BlockType* t = nullptr;
+  for (const BlockType& b : kBlockTypes)
+    if (argc > 2 && std::string(argv[2]) == b.name) t = &b;
+  const int K = argc > 3 ? std::atoi(argv[3]) : 0;
+  std::vector<int> widths, input_of, row_counts;
+  auto list = [](const char* arg, auto&& item) {  // the comma-separated items of arg
+    std::stringstream in(arg);
+    for (std::string part; std::getline(in, part, ',');) item(part);
+  };
+  int inputs = 0, columns = 0;
+  if (argc > 4)
+    list(argv[4], [&](const std::string& part) {
+      int n = 0, in = 0;
+      if (std::sscanf(part.c_str(), "%d:%d", &n, &in) < 1) n = 0;
+      widths.push_back(n);
+      input_of.push_back(in);
+      inputs = std::max(inputs, in + 1);
+      columns += n;
+    });
+  if (argc > 5) list(argv[5], [&](const std::string& part) { row_counts.push_back(std::atoi(part.c_str())); });
+  else row_counts = {1, 2, 3, 4, 6, 8, 16};
+  bool ok = t && K >= 256 && K <= 5632 && K % 256 == 0 && !widths.empty() && int(widths.size()) <= kRoundGroupRuns &&
+            inputs <= kRoundGroupInputs && gemm_blocks_round_group_compiled(t ? t->dtype : 0);
+  for (size_t i = 0; i < widths.size(); ++i) ok = ok && widths[i] >= 1 && widths[i] <= 65536 && input_of[i] >= 0;
+  for (int rows : row_counts) ok = ok && rows >= 1 && rows <= 16;
+  if (!ok) {
+    std::printf("usage: cuda_bench group TYPE K N:IN[,N:IN ...] [ROWS[,ROWS ...]]  (a type compiled for groups; "
+                "K %% 256 == 0, at most 5632; 1..%d runs on inputs 0..%d; ROWS 1..16)\n", kRoundGroupRuns,
+                kRoundGroupInputs - 1);
+    std::exit(2);
+  }
+  header();
+  const int n = int(widths.size()), max_rows = 16;
+  const Launch L{0, &g_bench_scratch, &g_bench_opts};
+  const BlockLayout l = blocks_layout(t->dtype);
+  const size_t bytes = size_t(columns) * K / l.values * (l.stride + 2 * l.scales);
+  const size_t sets = (512ull << 20) / bytes + 1;  // more than L2 holds
+  std::vector<std::vector<BlockMat>> w(n);
+  for (int i = 0; i < n; ++i) {
+    const size_t blocks = size_t(widths[i]) * K / l.values;
+    for (size_t c = 0; c < sets; ++c) {
+      uint8_t* data;
+      uint16_t* scales;
+      CK(cudaMalloc(&data, blocks * l.stride));
+      CK(cudaMalloc(&scales, blocks * l.scales * 2));
+      k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + uint32_t(c) + 977u * uint32_t(i), 0, 0);
+      k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c) + 977u * uint32_t(i));
+      w[i].push_back({data, scales, t->dtype, widths[i], true});
+    }
+  }
+  float *x, *y;
+  CK(cudaMalloc(&x, size_t(inputs) * max_rows * K * 4));
+  k_fill_f<<<64, 256>>>(x, size_t(inputs) * max_rows * K, 7u, -1.f, 2.f);
+  std::vector<int> at(n);
+  int floats = 0;
+  for (int i = 0; i < n; ++i) at[i] = floats, floats += max_rows * widths[i];
+  CK(cudaMalloc(&y, size_t(floats) * 4));
+  const double bus = std::getenv("FLYX_BENCH_BUS") ? std::atof(std::getenv("FLYX_BENCH_BUS")) : 1530;
+  std::printf("%s, K %d, %d runs (", t->name, K, n);
+  for (int i = 0; i < n; ++i) std::printf("%s%d:%d", i ? ", " : "", widths[i], input_of[i]);
+  std::printf("), %d inputs, %d columns, %.2f MB of weights: %.2f us at %.0f GB/s plus 1 us\n", inputs, columns,
+              bytes / 1e6, bytes / (bus * 1e3) + 1, bus);
+  size_t set = 0;
+  RoundGroupRun runs[kRoundGroupRuns];
+  auto take = [&](size_t c) {
+    for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{w[i][c % sets], input_of[i], y + at[i], widths[i]};
+  };
+  for (int rows : row_counts) {
+    for (int g = 0; g < inputs; ++g) {  // each input's rows staged where the group reads them
+      const Scratch in = group_input(g_bench_scratch, g, rows, K);
+      Launch on = L;
+      on.scratch = &in;
+      blocks_stage(x + size_t(g) * max_rows * K, K, K, rows, on, true);
+    }
+    auto alone = [&] {
+      take(set++);
+      for (int i = 0; i < n; ++i) {
+        const Scratch in = group_input(g_bench_scratch, input_of[i], rows, K);
+        Launch on = L;
+        on.scratch = &in;
+        gemm_blocks_staged(runs[i].W, K, runs[i].y, runs[i].ldy, rows, false, on);
+      }
+    };
+    auto outputs = [&](auto&& launch) {  // the first set's outputs
+      CK(cudaMemset(y, 0xFF, size_t(floats) * 4));
+      set = 0;
+      launch();
+      CK(cudaDeviceSynchronize());
+      std::vector<float> out(static_cast<size_t>(floats));
+      CK(cudaMemcpy(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost));
+      return out;
+    };
+    const std::vector<float> want = outputs(alone);
+    bool same = true;
+    // us of a way to run the group (0: it did not run), its outputs first held to a launch a run's.
+    auto timed = [&](auto&& launch) {
+      bool ran = true;
+      const std::vector<float> got = outputs([&] {
+        take(set++);
+        ran = launch();
+      });
+      if (!ran) return 0.0;
+      same = same && std::memcmp(got.data(), want.data(), got.size() * 4) == 0;
+      auto run = [&] {
+        take(set++);
+        launch();
+      };
+      for (int k = 0; k < 40; ++k) run();
+      double best = 1e30;
+      for (int pass = 0; pass < 3; ++pass) best = std::min(best, time_ms(run, 100) * 1e3);
+      return best;
+    };
+    auto line = [&](const std::string& what, double us) {
+      if (us > 0) std::printf("  %2d rows  %-44s %7.2f us  %5.0f GB/s\n", rows, what.c_str(), us, bytes / (us * 1e3));
+    };
+    for (int k = 0; k < 40; ++k) alone();
+    double alone_us = 1e30;
+    for (int pass = 0; pass < 3; ++pass) alone_us = std::min(alone_us, time_ms(alone, 100) * 1e3);
+    line("a launch a run (each run's rules)", alone_us);
+    const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, t->dtype, columns, rows);
+    const int rule = gemm_blocks_round_default(g_bench_opts.tuning, t->dtype, columns, rows);
+    char name[96];
+    std::snprintf(name, sizeof name, "the rules' (kernel %d, configuration %d): %s", kernel, rule,
+                  gemm_blocks_round_group_takes(runs, n, inputs, K, rows, L) ? "one launch" : "a launch a run");
+    line(name, timed([&] {
+      gemm_blocks_round_group(runs, n, inputs, K, rows, L);
+      return true;
+    }));
+    for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+      const BlocksRoundConfig& cfg = kBlocksRoundConfigs[c];
+      if (rows > cfg.rows) continue;
+      std::snprintf(name, sizeof name, "dp4a %2d: rows %d columns %d ahead %d warps %d staged %d parts %d", c, cfg.rows,
+                    cfg.columns, cfg.ahead, cfg.warps, cfg.staged, cfg.parts);
+      line(name, timed([&] { return gemm_blocks_round_group_cfg(c, runs, n, inputs, K, rows, L); }));
+    }
+    line("split", timed([&] { return gemm_blocks_round_group_split(false, runs, n, inputs, K, rows, L); }));
+    line("split, the columns in the MMA's first operand",
+         timed([&] { return gemm_blocks_round_group_split(true, runs, n, inputs, K, rows, L); }));
+    std::printf("  %2d rows  %s bits as a launch a run\n", rows, same ? "the same" : "OTHER");
+    if (!same) std::exit(1);
+  }
+  for (auto& copies : w) free_copies(copies);
+  for (void* q : {(void*)x, (void*)y}) cudaFree(q);
+}
+
 // One prefill pass's GEMM on one layer with inputs in 8 bits, for a profiler: cuda_bench pass TYPE LAYER|NxK ROWS
 // (LAYER as for `round`, ROWS 17..8192): 10 runs to settle, 10 timed (ms and int8 TOPS of 2 M N K), then one more on
 // the first copy of the weights whose outputs' FNV-1a hash it prints, as `round` does.
@@ -3502,6 +3659,7 @@ int main(int argc, char** argv) {
   else if (what == "glu") bench_glu(argc, argv);
   else if (what == "pass") bench_pass(argc, argv);
   else if (what == "stack") bench_stack(argc, argv);
+  else if (what == "group") bench_group(argc, argv);
   else if (what == "mma") bench_mma();
   else if (what == "host_read") bench_host_read();
   else if (what == "stream") bench_stream();
@@ -3512,7 +3670,8 @@ int main(int argc, char** argv) {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
                 "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|moe_pass|route|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+                "round|moe|moepf|cold_dot|moe_pass|route|glu|pass|stack|group|mma|host_read|stream|graphs|paging|mt|"
+                "qsa|planes|planes4\n");
     return 2;
   }
   return 0;
