@@ -523,7 +523,8 @@ std::string plan_record_text(const PlanRecord& r) {
   for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
     const plan::Forecast* best = nullptr;
     for (const plan::Forecast& f : r.matched)
-      if (f.feasible && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms)) best = &f;
+      if (f.feasible && !f.plan.lent_scratch && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms))
+        best = &f;
     if (best) row(*best);
   }
   return s;
