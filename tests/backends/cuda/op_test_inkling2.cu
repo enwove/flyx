@@ -913,7 +913,9 @@ void test_inkling2_shortconv() {
 // byte: the output rows (assigned, accumulated onto out, added to res_src), each sequence's replay rows and every
 // window slot.  Sequences of 1 to 16 rows at different rounds (window slots) with and without dynamic taps: plain
 // rounds (the next window written in the pass, one of them stopped: nothing written), rounds with drafts (the replay
-// alone), and rows of no sequence left as they were.
+// alone), and rows of no sequence left as they were.  And against the float64 convolution of each sequence's rows
+// from its round's window (ops::shortconv): the output rows, the next window a plain round writes (the
+// reference's state) and the replay rows (the rows' inputs).
 void test_inkling2_shortconv_seqs() {
   std::printf("inkling2 shortconv_pass_seqs\n");
   struct Spec {
@@ -942,6 +944,11 @@ void test_inkling2_shortconv_seqs() {
       const Vec x = randv(size_t(R) * C, 1.0), w = randv(size_t(C) * conv, 0.3);
       const Vec dyn = with_dyn ? randv(size_t(R) * nh * conv, 0.2) : Vec{};
       const Vec base = randv(size_t(R) * C, 0.7), res = randv(size_t(R) * C, 0.6);
+      auto f32 = [](Vec v) {  // the values float32 holds: what the kernels read
+        for (double& e : v) e = double(float(e));
+        return v;
+      };
+      const Vec x32 = f32(x), w32 = f32(w), dyn32 = f32(dyn), base32 = f32(base), res32 = f32(res);
       float* d_x = up(x);
       float* d_w = up(w);
       float* d_dyn = with_dyn ? up(dyn) : nullptr;
@@ -1019,6 +1026,46 @@ void test_inkling2_shortconv_seqs() {
           expect_bits("shortconv_pass_seqs: rows of no sequence untouched, " + tag, tail,
                       Vec(base.begin() + size_t(used) * C, base.end()));
         }
+        // The float64 convolution of each sequence's rows from the window of its round: the outputs within the
+        // accumulation's tolerance; the next window of a plain round the reference's state and the replay rows the
+        // rows' inputs, both copies (a stopped plain round writes neither).
+        Vec want_out = outs[1];  // (the rows of no sequence: checked above)
+        bool windows = true, replays = true;
+        const size_t win_size = FLYX_ROUND_SLOTS * w_stride, rep_size = kGdnReplaySlots * r_stride;
+        for (size_t i = 0, at = 0; i < n; at += size_t(specs[i].rows), ++i) {
+          const Spec& q = specs[i];
+          const size_t count = size_t(q.rows) * C;
+          const bool skipped = q.plain && q.stopped;
+          const size_t in = size_t(flyx_round_slot(q.round)) * w_stride;
+          Vec st(size_t(hist) * C), y(count);
+          for (int k = 0; k < hist; ++k)
+            for (int c = 0; c < C; ++c)
+              st[size_t(k) * C + c] = double(float(win0[i][in + size_t(k) * ch_total + ch_off + c]));
+          ops::shortconv(x32.data() + at * C, w32.data(), with_dyn ? dyn32.data() + at * nh * conv : nullptr,
+                         st.data(), q.rows, C, conv, nh, y.data());
+          for (size_t e = 0; e < count; ++e)
+            want_out[at * C + e] = mode == 0 ? y[e] : (mode == 1 ? base32 : res32)[at * C + e] + y[e];
+          const double* win = wins[1].data() + i * win_size;
+          const double* rep = reps[1].data() + i * rep_size;
+          if (q.plain) {
+            const size_t next = size_t(flyx_round_slot(q.round + 1)) * w_stride;
+            for (int k = 0; k < hist; ++k)
+              for (int c = 0; c < C; ++c) {
+                const size_t e = next + size_t(k) * ch_total + ch_off + c;
+                windows = windows && win[e] == (skipped ? double(float(win0[i][e])) : st[size_t(k) * C + c]);
+              }
+          }
+          const size_t slot = size_t(q.round % kGdnReplaySlots) * r_stride;
+          for (int r = 0; r < q.rows; ++r)
+            for (int c = 0; c < C; ++c) {
+              const size_t e = slot + size_t(r) * ch_total + ch_off + c;
+              replays = replays && rep[e] == (skipped ? double(float(rep0[i][e])) : x32[(at + size_t(r)) * C + c]);
+            }
+        }
+        expect("shortconv_pass_seqs vs float64, " + tag, outs[1], want_out, 1e-5);
+        std::printf("  %-4s shortconv_pass_seqs vs float64, %s: the plain rounds' next windows, the replay rows\n",
+                    windows && replays ? "ok" : "FAIL", tag.c_str());
+        if (!(windows && replays)) ++g_fail;
       }
       for (size_t i = 0; i < n; ++i) {
         cudaFree(P[i]);
