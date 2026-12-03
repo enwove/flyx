@@ -3087,8 +3087,16 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
   // A stack of relative-position attention whose sequences share rounds: the tables its sequences' kernels find
-  // their rows' sequence in (regions/batch_rel.cpp seq_tables).
-  if (m->need.max_bank > 0 && !m->states.sconv.empty() && !serial_batch_model(m)) {
+  // their rows' sequence in (regions/batch_rel.cpp seq_tables), a table a ShortConv state.  A state's table holds the
+  // K/V cache of the one attention block whose visit the state is: none where two blocks share a state.
+  bool own_states = true;
+  std::vector<bool> named(m->states.sconv.size(), false);
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<RelAttnBlock>(&blk)) {
+      own_states = own_states && a->sconv >= 0 && !named[size_t(a->sconv)];
+      if (a->sconv >= 0) named[size_t(a->sconv)] = true;
+    }
+  if (m->need.max_bank > 0 && !m->states.sconv.empty() && own_states && !serial_batch_model(m)) {
     B->seq_entries = m->states.sconv.size() * size_t(FLYX_MAX_ROWS);
     B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
     B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);

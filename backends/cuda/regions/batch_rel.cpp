@@ -6,10 +6,10 @@
 // the K and V halves of the ShortConv rows) take the round's rows as their stride.  What reads or writes a
 // sequence's own state runs here for each sequence on its rows: the ShortConv windows and replay (the sublayer
 // boundaries' convolutions, K's and V's), and the K/V a block writes and attends over at the sequence's positions.
-// The fused layers launch each of those once for every sequence's rows (shortconv_pass_seqs, rel_attn_prep_seqs,
-// rel_attention_seqs: a block finds its row's sequence in the round's table, seq_tables), the generic ones once a
-// sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a sequence's blocks are those of a round of
-// its own, on its rows' values: the same bits.
+// The fused layers launch each of those once for every sequence's rows (shortconv_res_mix_norm_seqs,
+// shortconv_pass_seqs, rel_attn_prep_seqs, rel_attention_seqs: a block finds its row's sequence in the round's
+// table, seq_tables), the generic ones once a sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a
+// sequence's blocks are those of a round of its own, on its rows' values: the same bits.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -54,15 +54,24 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   CK(cudaEventSynchronize(B.seq_ev[slot]));
   RelSeq* host = B.seq_host + size_t(slot) * B.seq_entries;
   std::fill(host, host + B.seq_entries, RelSeq{});
+  // Every ShortConv state's table: each sequence's window and replay there, for whichever block's convolution runs
+  // through it; the state of a relative attention block also the cache that block's rows go to.
+  for (size_t state = 0; state < m->states.sconv.size(); ++state) {
+    RelSeq* t = host + state * FLYX_MAX_ROWS;
+    for (size_t i = 0; i < bp->seq.size(); ++i) {
+      const Pass& q = bp->seq[i];
+      const RoundConv c = round_conv(q, int(state));
+      const RelSeq e{KvRef{}, q.s->P, c.win, c.replay, bp->first[i], q.rows, c.next_sel, c.skip};
+      for (int r = 0; r < q.rows; ++r) t[bp->first[i] + r] = e;
+    }
+  }
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<RelAttnBlock>(&blk);
     if (!a) continue;
     RelSeq* t = host + size_t(a->sconv) * FLYX_MAX_ROWS;
     for (size_t i = 0; i < bp->seq.size(); ++i) {
-      const Pass& q = bp->seq[i];
-      const RoundConv c = round_conv(q, a->sconv);
-      const RelSeq e{q.s->kv[size_t(a->kv)].ref(), q.s->P, c.win, c.replay, bp->first[i], q.rows, c.next_sel, c.skip};
-      for (int r = 0; r < q.rows; ++r) t[bp->first[i] + r] = e;
+      const KvRef kv = bp->seq[i].s->kv[size_t(a->kv)].ref();
+      for (int r = 0; r < bp->seq[i].rows; ++r) t[bp->first[i] + r].kv = kv;
     }
   }
   CK(cudaMemcpyAsync(B.seq_dev, host, B.seq_entries * sizeof(RelSeq), cudaMemcpyHostToDevice, B.st));
@@ -91,6 +100,17 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
                    C, conv, n_heads, q.s->P, q.rows, out + first * size_t(ldo), ldo, ps.v.L.st, accumulate,
                    res_src ? res_src + first * size_t(ldo) : nullptr);
   }
+}
+
+void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const Norm& norm,
+                   float* norm_y, const MoeScratch* msc, bool moe_mins) {
+  const BatchPass& bp = *ps.batch;
+  const int H = ps.s->m->hidden;
+  shortconv_res_mix_norm_seqs(table_of(bp.seqs, sconv), table_of(bp.seqs_dev, sconv), ps.rows, sc, x_src, x_dst,
+                              ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
+                              norm_mode == SublayerNorm::None ? nullptr : norm.w, norm.offset, norm.eps, norm_y, H, msc,
+                              moe_mins, H, ps.v.L);
 }
 
 bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,

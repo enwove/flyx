@@ -1766,8 +1766,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   bool group_staged = false;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences runs the boundary's parts: each sequence's convolution, then one mix and norm.)
-  const bool can_fuse_sub = has_pending && round_q8 && a.res_query && rv.b.post_out && H <= 5120 && !ps.batch &&
+  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs; without them the
+  // boundary's parts, each sequence's convolution, then one mix and norm.)
+  const bool can_fuse_sub = has_pending && round_q8 && a.res_query && rv.b.post_out && H <= 5120 &&
+                            (!ps.batch || ps.batch->seqs) &&
                             (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
@@ -1783,12 +1785,17 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     // A group's one input: the mix's norm in 8 bits, for every projection.
     const bool group_norm = grouped && a.loop_rank == 0 && is_swa && same_in_norm;
     const bool mix_normed = fuse_q_norm || group_norm;
-    shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq,
-                           (mix_normed && is_swa) ? nullptr : rv.b.attn_in,
-                           fuse_q_norm ? SublayerNorm::AttnQ8Split
-                                       : group_norm ? SublayerNorm::AttnQ8 : SublayerNorm::None,
-                           mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
-                           nullptr, false, s->P, R, H, L);
+    const SublayerNorm nmode =
+        fuse_q_norm ? SublayerNorm::AttnQ8Split : group_norm ? SublayerNorm::AttnQ8 : SublayerNorm::None;
+    float* mix_out = (mix_normed && is_swa) ? nullptr : rv.b.attn_in;
+    if (ps.batch) {
+      sublayer_seqs(ps, pend.sconv, spc, x_src, x_dst, a.res_query, nq, mix_out, nmode, a.q_norm_in, nullptr, nullptr,
+                    false);
+    } else {
+      shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq, mix_out, nmode,
+                             mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
+                             nullptr, false, s->P, R, H, L);
+    }
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -2904,9 +2911,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const float* cur = rv.b.x;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  // (A round of several sequences runs the boundary's parts: each sequence's convolution, then one mix and norm.)
+  // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs; without them the
+  // boundary's parts, each sequence's convolution, then one mix and norm.)
   const bool can_fuse_sub = has_pending && fused && ps.round && R <= FLYX_MAX_ROWS && f.res_query && rv.b.post_out &&
-                            H <= 5120 && !ps.batch && (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
+                            H <= 5120 && (!ps.batch || ps.batch->seqs) &&
+                            (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
@@ -2914,10 +2923,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     SublayerNorm nmode = SublayerNorm::None;
     if (f.loop_rank == 0) nmode = (round_q8 && H % 32 == 0) ? SublayerNorm::MoeQ8 : SublayerNorm::F32;
-    shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, f.res_query, 1,
-                           nmode == SublayerNorm::None ? rv.b.attn_in : nullptr, nmode, f.norm.w, f.norm.offset,
-                           f.norm.eps, rv.b.h, H, msc,
-                           moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)), s->P, R, H, L);
+    float* mix_out = nmode == SublayerNorm::None ? rv.b.attn_in : nullptr;
+    const bool q8_mins = moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up));
+    if (ps.batch) {
+      sublayer_seqs(ps, pend.sconv, spc, x_src, x_dst, f.res_query, 1, mix_out, nmode, f.norm, rv.b.h, msc, q8_mins);
+    } else {
+      shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, f.res_query, 1, mix_out, nmode,
+                             f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, msc, q8_mins, s->P, R, H, L);
+    }
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;

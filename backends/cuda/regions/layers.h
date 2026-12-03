@@ -108,6 +108,10 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // shortconv_seqs: the ShortConv of rows x (ldx apart; C channels from ch_off of the ShortConv state `sconv`; dyn: a
 // global layer's taps, n_heads x conv a row) into out, each sequence's rows through its own window and replay as its
 // own round's shortconv_pass takes them (plain decoding writes the next window, a round with drafts the replay);
+// sublayer_seqs: the fused sublayer boundary (shortconv_res_mix_norm: the pending ShortConv `sc` of state `sconv`,
+// the residual's step from x_src to x_dst, the bank's push, the mix by `queries` and the norm) on every row of the
+// round in one launch, each sequence's rows through its own window and replay; with the round's tables only
+// (BatchPass::seqs), the bank and its depth the pass's;
 // rel_attn_seqs: rel_attn_prep and rel_attention on each sequence's rows of the round's projections (k_dyn, v_dyn: a
 // global layer's taps; kv_conv: K's and V's ShortConv in the prep kernel, rel_attn_layer's fuse_kv_sc), its K/V
 // written to and read from its own cache at its positions.  The attention's rows: float32 in the round's act (false),
@@ -116,12 +120,15 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
                     int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src,
                     bool one_launch);
+void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                   const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode, const Norm& norm,
+                   float* norm_y, const MoeScratch* msc, bool moe_mins);
 bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,
                    bool one_launch, bool q8_rows, bool split_rows);
-// The round's tables for those launches, an entry a row for each ShortConv state (a block's visit: its K/V cache
-// too): written for this round's sequences and sent to the device on the batch's stream ahead of the round
-// (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.  Nothing where the model
-// has none (BatchRounds::seq_dev).
+// The round's tables for those launches, an entry a row for each ShortConv state (the state of a relative attention
+// block's visit: its K/V cache too): written for this round's sequences and sent to the device on the batch's stream
+// ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.
+// Nothing where the model has none (BatchRounds::seq_dev).
 void seq_tables(BatchRounds& B, BatchPass* bp);
 // The round's rows all together, for run_batch: the pass its row-by-row layers take, with the residual's state
 // between the nodes as a sequence's own pass keeps it (forward_nodes' ResState; a stack with an AttnRes bank).
