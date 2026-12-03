@@ -11,11 +11,19 @@ namespace flyx {
 Session::~Session() {
   if (seq_) {
     e_->api()->seq_free(seq_);
-    e_->release_host_usage(plan_.size.host, plan_.size.host_mapped);
+    release_leases(plan_.size);
   }
 }
 
-bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure) {
+void Session::release_leases(const flyx_seq_size& size) {
+  std::lock_guard lock(e_->session_mu_);
+  e_->release_mapped(size.host_mapped);
+  pageable_lease_.release();
+  host_lease_.release();
+  lease_.release();
+}
+
+bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFailure* failure) {
   if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "session already initialized", false;
   auto refused = [&](std::string why) {
@@ -23,16 +31,26 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     *err = std::move(why);
     return false;
   };
+  std::unique_lock admission_lock(e_->session_mu_);
   std::string why;
-  if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
+  // Returning to the old pass width can leave wider backend buffers. Reprice any bill saved before lowering.
+  plan::SessionPlan plan = requested;
+  if (plan.sizing_epoch != e_->session_bill_epoch_ && !e_->session_plan(requested.layout, &plan, &why))
+    return refused(std::move(why));
+  const int rows = e_->prefill_chunk();
+  if (!e_->reserve_session(plan, &lease_, &host_lease_, &pageable_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
   }
   const auto hk_before = e_->begin_host_keep_measure(plan);
+  struct PendingAllocation {
+    std::atomic<int>& count;
+    explicit PendingAllocation(std::atomic<int>& n) : count(n) { ++count; }
+    ~PendingAllocation() { --count; }
+  } pending(e_->session_allocations_);
+  admission_lock.unlock();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
-    e_->release_host_usage(plan.size.host, plan.size.host_mapped);
-    host_lease_.release();
-    lease_.release();
+    release_leases(plan.size);
     const char* detail = e_->api()->last_error();
     const std::string seq_err = detail && *detail ? detail : "backend allocation failed";
     if (rc == FLYX_ERR_OOM) {
@@ -44,7 +62,7 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
   }
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
-  seq_rows_ = e_->prefill_chunk();
+  seq_rows_ = rows;
   init_error_.clear();
   return true;
 }
@@ -97,9 +115,7 @@ bool Session::detach(Parked* out, std::string* err) {
   // The sequence and its leases go: the next layout may need their room.
   api->seq_free(seq_);
   seq_ = nullptr;
-  e_->release_host_usage(plan_.size.host, plan_.size.host_mapped);
-  host_lease_.release();
-  lease_.release();
+  release_leases(plan_.size);
   init_error_ = "the session is between layouts";
   return true;
 }
@@ -134,9 +150,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
                   : "relayout: the state came back at another position";
       api->seq_free(seq_);
       seq_ = nullptr;
-      e_->release_host_usage(to.size.host, to.size.host_mapped);
-      host_lease_.release();
-      lease_.release();
+      release_leases(plan_.size);
       init_error_ = "the session is between layouts";
       out->ms = os::now_ms() - parked.t0;
       return *err = why + " (the state kept for another layout)", false;

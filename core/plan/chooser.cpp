@@ -2,16 +2,165 @@
 #include "core/plan/chooser.h"
 
 #include <algorithm>
-#include <cerrno>
+#include <charconv>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <sstream>
+#include <string_view>
+#include <vector>
+
+#include "core/interfaces/atomic_file.h"
+#include "core/os/path.h"
 
 namespace flyx::plan {
 namespace {
 constexpr const char* kCalibrationMagic = "flyx plan calibration 1";
+
+bool is_ascii_space(char c) { return c == ' ' || c == '\t'; }
+bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+bool valid_ascii_float(std::string_view s) {
+  size_t i = 0;
+  if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+  size_t int_digits = 0;
+  while (i < s.size() && is_ascii_digit(s[i])) {
+    ++i;
+    ++int_digits;
+  }
+  size_t frac_digits = 0;
+  if (i < s.size() && s[i] == '.') {
+    ++i;
+    while (i < s.size() && is_ascii_digit(s[i])) {
+      ++i;
+      ++frac_digits;
+    }
+  }
+  if (int_digits == 0 && frac_digits == 0) return false;
+  if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+    ++i;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+    size_t exp_digits = 0;
+    while (i < s.size() && is_ascii_digit(s[i])) {
+      ++i;
+      ++exp_digits;
+    }
+    if (exp_digits == 0) return false;
+  }
+  return i == s.size();
+}
+
+bool parse_calib_double(std::string_view tok, double* out) {
+  if (!valid_ascii_float(tok)) return false;
+  const bool neg = !tok.empty() && tok.front() == '-';
+  // std::from_chars rejects a leading '+'; valid_ascii_float already validated the sign grammar.
+  const std::string_view body = (!tok.empty() && tok.front() == '+') ? tok.substr(1) : tok;
+  double v = 0.0;
+  const char* begin = body.data();
+  const char* end = body.data() + body.size();
+  const auto res = std::from_chars(begin, end, v);
+  if (res.ptr != end) return false;
+  if (res.ec == std::errc{}) {
+    if (!std::isfinite(v)) return false;
+    *out = v;
+    return true;
+  }
+  if (res.ec == std::errc::result_out_of_range) {
+    // Distinguish underflow (finite 0.0, matching Python float("1e-500")) from overflow (reject).
+    size_t i = (!body.empty() && body[0] == '-') ? 1 : 0;
+    int64_t sig_pos = 0;
+    bool seen_dot = false, seen_nz = false;
+    while (i < body.size() && body[i] != 'e' && body[i] != 'E') {
+      if (body[i] == '.') {
+        seen_dot = true;
+      } else if (!seen_nz) {
+        if (body[i] != '0') {
+          seen_nz = true;
+          if (seen_dot) --sig_pos;
+        } else if (seen_dot) {
+          --sig_pos;
+        }
+      } else if (!seen_dot) {
+        ++sig_pos;
+      }
+      ++i;
+    }
+    if (!seen_nz) {
+      *out = neg ? -0.0 : 0.0;
+      return true;
+    }
+    int64_t exp10 = 0;
+    if (i < body.size() && (body[i] == 'e' || body[i] == 'E')) {
+      ++i;
+      bool eneg = false;
+      if (i < body.size() && (body[i] == '+' || body[i] == '-')) eneg = body[i++] == '-';
+      while (i < body.size() && is_ascii_digit(body[i])) {
+        if (exp10 < 1000000) exp10 = exp10 * 10 + (body[i] - '0');
+        ++i;
+      }
+      if (eneg) exp10 = -exp10;
+    }
+    if (sig_pos + exp10 < 0) {
+      *out = neg ? -0.0 : 0.0;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parse_calib_int32(std::string_view tok, int* out) {
+  if (tok.empty()) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (tok[i] == '+' || tok[i] == '-') {
+    neg = tok[i] == '-';
+    ++i;
+  }
+  if (i == tok.size()) return false;
+  const uint64_t limit = neg ? (uint64_t(1) << 31) : ((uint64_t(1) << 31) - 1);
+  uint64_t acc = 0;
+  for (; i < tok.size(); ++i) {
+    if (!is_ascii_digit(tok[i])) return false;
+    const uint64_t d = uint64_t(tok[i] - '0');
+    if (acc > (limit - d) / 10) return false;
+    acc = acc * 10 + d;
+  }
+  *out = neg ? (acc == (uint64_t(1) << 31) ? INT_MIN : -int(acc)) : int(acc);
+  return true;
+}
+
+bool parse_calib_hex64_nonzero(std::string_view tok, uint64_t* out) {
+  if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok.remove_prefix(2);
+  if (tok.empty()) return false;
+  uint64_t acc = 0;
+  for (char c : tok) {
+    uint64_t d = 0;
+    if (c >= '0' && c <= '9') d = uint64_t(c - '0');
+    else if (c >= 'a' && c <= 'f') d = uint64_t(10 + (c - 'a'));
+    else if (c >= 'A' && c <= 'F') d = uint64_t(10 + (c - 'A'));
+    else return false;
+    if (acc > (UINT64_MAX - d) / 16) return false;
+    acc = acc * 16 + d;
+  }
+  if (acc == 0) return false;
+  *out = acc;
+  return true;
+}
+
+std::vector<std::string_view> split_ascii_fields(std::string_view line) {
+  std::vector<std::string_view> out;
+  size_t i = 0;
+  while (i < line.size()) {
+    while (i < line.size() && is_ascii_space(line[i])) ++i;
+    if (i == line.size()) break;
+    const size_t start = i;
+    while (i < line.size() && !is_ascii_space(line[i])) ++i;
+    out.push_back(line.substr(start, i - start));
+  }
+  return out;
+}
 
 bool mapped_family(int path) { return path == kMapped || path == kHybrid; }
 
@@ -83,11 +232,25 @@ std::string candidate_name(const Candidate& c) {
 }
 
 bool decode_calibration(const std::string& text, Calibration* out) {
-  std::istringstream in(text);
-  std::string line;
-  if (!std::getline(in, line)) return false;
-  if (!line.empty() && line.back() == '\r') line.pop_back();
-  if (line.rfind(kCalibrationMagic, 0) != 0) return false;
+  if (text.empty()) return false;
+  auto next_line = [&](size_t& pos, std::string_view* line) {
+    if (pos >= text.size()) return false;
+    const size_t nl = text.find('\n', pos);
+    std::string_view raw = nl == std::string::npos ? std::string_view(text).substr(pos)
+                                                   : std::string_view(text).substr(pos, nl - pos);
+    pos = nl == std::string::npos ? text.size() : nl + 1;
+    if (!raw.empty() && raw.back() == '\r') raw.remove_suffix(1);
+    *line = raw;
+    return true;
+  };
+  size_t pos = 0;
+  std::string_view line;
+  if (!next_line(pos, &line)) return false;
+  const size_t magic_len = std::strlen(kCalibrationMagic);
+  if (line.size() < magic_len || line.compare(0, magic_len, kCalibrationMagic) != 0) return false;
+  for (size_t i = magic_len; i < line.size(); ++i)
+    if (!is_ascii_space(line[i])) return false;
+
   Calibration c;
   enum class Domain { kPos, kNonNeg, kAny };
   struct Field {
@@ -114,68 +277,66 @@ bool decode_calibration(const std::string& text, Calibration* out) {
                           {"pass_fixed_ms", &c.pass_fixed_ms, Domain::kNonNeg},
                           {"pass_row_ms", &c.pass_row_ms, Domain::kNonNeg},
                           {"pass_attn_ms", &c.pass_attn_ms, Domain::kNonNeg}};
-  auto no_trailing = [](std::istringstream& l) {
-    std::string extra;
-    return !(l >> extra);
-  };
-  auto read_double = [](std::istringstream& l, double* v) { return bool(l >> *v) && std::isfinite(*v); };
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+
+  while (next_line(pos, &line)) {
     if (line.empty() || line[0] == '#') continue;
-    std::istringstream l(line);
-    std::string key;
-    if (!(l >> key)) continue;
+    const auto f = split_ascii_fields(line);
+    if (f.empty()) continue;
+    const std::string_view key = f[0];
     if (key == "machine") {
-      std::string hex;
-      if (!(l >> hex) || !no_trailing(l) || hex.empty() || hex[0] == '-' || hex[0] == '+') return false;
-      char* end = nullptr;
-      errno = 0;
-      const unsigned long long val = std::strtoull(hex.c_str(), &end, 16);
-      if (errno != 0 || end != hex.c_str() + hex.size() || val == 0) return false;
-      c.machine = uint64_t(val);
+      if (f.size() != 2 || !parse_calib_hex64_nonzero(f[1], &c.machine)) return false;
       continue;
     }
     if (key == "pass_row_extra_ms") {
-      for (double& v : c.pass_row_extra_ms)
-        if (!read_double(l, &v)) return false;
-      if (!no_trailing(l)) return false;
+      if (f.size() != 5) return false;
+      for (size_t i = 0; i < 4; ++i)
+        if (!parse_calib_double(f[i + 1], &c.pass_row_extra_ms[i])) return false;
       continue;
     }
     if (key == "pass_ms") {
-      for (double& v : c.pass_ms)
-        if (!read_double(l, &v)) return false;
-      if (!no_trailing(l)) return false;
+      if (f.size() != 5) return false;
+      for (size_t i = 0; i < 4; ++i)
+        if (!parse_calib_double(f[i + 1], &c.pass_ms[i])) return false;
       continue;
     }
     if (key == "measured_rounds") {  // measured_rounds PATH MASK
       int path = 0, mask = 0;
-      if (!(l >> path >> mask) || !no_trailing(l) || path < 0 || path > 3 || mask < 0) return false;
+      if (f.size() != 3 || !parse_calib_int32(f[1], &path) || !parse_calib_int32(f[2], &mask) || path < 0 ||
+          path > 3 || mask < 0)
+        return false;
       c.measured_rounds[path] = mask;
       continue;
     }
     if (key == "switch_ms") {  // switch_ms FROM TO MS
       int from = 0, to = 0;
       double ms = 0;
-      if (!(l >> from >> to) || !read_double(l, &ms) || !no_trailing(l) || from < 0 || from > 3 || to < 0 || to > 3 ||
-          ms < 0)
+      if (f.size() != 4 || !parse_calib_int32(f[1], &from) || !parse_calib_int32(f[2], &to) ||
+          !parse_calib_double(f[3], &ms) || from < 0 || from > 3 || to < 0 || to > 3 || ms < 0)
         return false;
       c.switch_ms[from][to] = ms;
       continue;
     }
     bool known = false;
-    for (const Field& f : fields)
-      if (key == f.key) {
+    for (const Field& fld : fields)
+      if (key == fld.key) {
         double v = 0;
-        if (!read_double(l, &v) || !no_trailing(l)) return false;
-        if (f.domain == Domain::kPos && !(v > 0)) return false;
-        if (f.domain == Domain::kNonNeg && !(v >= 0)) return false;
-        *f.value = v;
+        if (f.size() != 2 || !parse_calib_double(f[1], &v)) return false;
+        if (fld.domain == Domain::kPos && !(v > 0)) return false;
+        if (fld.domain == Domain::kNonNeg && !(v >= 0)) return false;
+        *fld.value = v;
         known = true;
+        break;
       }
     if (!known) return false;
   }
   *out = c;
   return true;
+}
+
+bool read_calibration_file(const std::string& path, Calibration* out) {
+  if (!out) return false;
+  const auto text = interfaces::read_small_file(os::to_path(path), kCalibrationMaxBytes);
+  return text.has_value() && decode_calibration(*text, out);
 }
 
 std::string encode_calibration(const Calibration& c) {

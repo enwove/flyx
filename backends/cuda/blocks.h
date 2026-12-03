@@ -124,6 +124,7 @@ struct AttnBlock {
   double theta = 0;
   int mrope_section[3] = {0, 0, 0};
   int mrope_interleaved = 0;
+  RopeYaRN yarn{};
   bool body_only = false;
   bool gate = false;           // the q projection is [q (nh*hd) | gate (nh*hd)]
   Norm norm, q_norm, k_norm;   // q_norm and k_norm share offset and eps; w null: none (Llama's heads as projected)
@@ -136,7 +137,7 @@ struct AttnBlock {
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
   int n_in() const { return q_width() + 2 * nkv * hd; }
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
-    return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d};
+    return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};
   }
 };
 

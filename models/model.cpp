@@ -288,6 +288,44 @@ flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, int64_t 
   return a;
 }
 
+// llama.cpp's converter writes two matrices that read the same input as one, their rows one after the other
+// (ggml-org/llama.cpp#31028, #32102: [a | b] along the output rows), from an unquantized checkpoint: a GDN layer's
+// attn_qkv and attn_gate as attn_qkv_gate, ssm_beta and ssm_alpha as ssm_beta_alpha, a dense MLP's ffn_gate and
+// ffn_up as ffn_gate_up, and a hyper-connection's down and inject as hc_{attn,ffn}_down_inject.  Here each part is a
+// zero-copy view of its rows of the merged matrix under the part's own name (rows are whole blocks in every GGUF type:
+// a row range is a byte range), so the blocks read the weights they read from a file with them apart; no tensor is
+// rewritten.
+void Tables::split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
+                          const char* second, int64_t second_rows) {
+  const std::string full = prefix + merged;
+  const flyx_tensor_view* m = tensor(full);
+  if (!m || !split_.insert(full).second) return;
+  if (has(prefix + first) || has(prefix + second))
+    throw std::runtime_error(full + ": the file also holds its parts apart");
+  // A scale beside it (F8_E4M3, NVFP4: NAME.scale) would be its parts' to apply, which their views do not find.
+  constexpr std::string_view kWeight = ".weight";
+  const std::string_view mv(merged);
+  if (mv.ends_with(kWeight)) {
+    const std::string stem(mv.substr(0, mv.size() - kWeight.size()));
+    if (has(prefix + stem + ".scale"))
+      throw std::runtime_error(full + ": a merged matrix with a scale is not read");
+  }
+  if (m->ndim != 2 || m->shape[0] != first_rows + second_rows || m->nbytes % uint64_t(m->shape[0]) != 0)
+    throw std::runtime_error(full + ": not " + std::to_string(first_rows) + " + " + std::to_string(second_rows) +
+                             " rows");
+  const uint64_t row_bytes = m->nbytes / uint64_t(m->shape[0]);
+  int64_t at = 0;
+  for (const auto& [name, rows] : {std::pair{first, first_rows}, std::pair{second, second_rows}}) {
+    flyx_tensor_view part = *m;
+    part.shape[0] = rows;
+    part.data = static_cast<const uint8_t*>(m->data) + uint64_t(at) * row_bytes;
+    part.nbytes = uint64_t(rows) * row_bytes;
+    part.file_offset = m->file_offset + uint64_t(at) * row_bytes;
+    add_view(prefix + name, part);
+    at += rows;
+  }
+}
+
 int Tables::weight(const std::string& name, std::vector<int64_t> shape, const std::string& ggml_scale_name) {
   auto it = index_.find(name);
   if (it != index_.end()) return it->second;
@@ -577,15 +615,19 @@ int32_t find_added_token(const ModelFile& file, std::string_view content) {
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
   if (const ArchEntry* entry = find_architecture(file.arch())) {
+    const std::string alias_note =
+        file.arch() != entry->name ? "'" + file.arch() + "' is read as " + entry->name + ": " : "";
     std::vector<std::string> reads;
     if (entry->reads) reads.emplace_back(entry->reads);
     if (!reads_required(file, reads, err)) return nullptr;
     try {
       if (std::string why = GgufMeta::rotated_basis(file.header()); !why.empty())
-        return *err = "bad model file: " + why, nullptr;
-      return entry->open(file, o, err);
+        return *err = "bad model file: " + alias_note + why, nullptr;
+      auto m = entry->open(file, o, err);
+      if (!m && err && !err->empty() && !alias_note.empty()) *err = alias_note + *err;
+      return m;
     } catch (const std::exception& e) {
-      *err = std::string("bad model file: ") + e.what();
+      *err = "bad model file: " + alias_note + e.what();
       return nullptr;
     }
   }

@@ -420,9 +420,9 @@ class Engine {
 
   // The model leases weights and workspace once. session_bytes() is the full-context sequence bill.
   ResourceLedger& ledger() { return ledger_; }
-  uint64_t session_bytes() const { return budget_.session_bytes; }
+  uint64_t session_bytes() const { return full_session().size.device; }
   // Host memory a session's K/V take (0: none), and what the K/V may take in all.
-  uint64_t session_host_bytes() const { return budget_.session_host_bytes; }
+  uint64_t session_host_bytes() const { return full_session().size.host; }
   uint64_t host_budget() const { return budget_.host_budget; }
   // Host memory the sessions' K/V hold mapped for the device only, which no process memory figure counts
   // (flyx_seq_size.host_mapped): monitors add it to the process's own.
@@ -436,22 +436,24 @@ class Engine {
   // memory.
   const flyx_seq_layout& kv_layout() const { return budget_.layout; }
   int sessions_that_fit() const;  // more sessions the budget allows now (large number if unknown)
-  const plan::SessionPlan& full_session() const { return full_session_; }
+  plan::SessionPlan full_session() const {
+    std::lock_guard lock(session_mu_);
+    return full_session_;
+  }
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
-  bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err);
+  bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
-  void release_host_usage(uint64_t host_bytes, uint64_t mapped_bytes) {
-    host_mapped_.fetch_sub(mapped_bytes);
-    host_unmapped_.fetch_sub(host_bytes > mapped_bytes ? host_bytes - mapped_bytes : 0);
-  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
-  uint64_t host_pageable_room() const { return host_pageable_budget_; }
-  uint64_t host_unmapped_in_use() const { return host_unmapped_.load(); }
+  uint64_t host_pageable_room() const {
+    std::lock_guard lock(session_mu_);
+    return host_pageable_budget_;
+  }
+  uint64_t host_unmapped_in_use() const { return pageable_ledger_.used(); }
   plan::HostKeepProfile host_keep_profile() const {
     std::lock_guard<std::mutex> lock(host_keep_mu_);
     return host_keep_profile_;
@@ -523,8 +525,14 @@ class Engine {
     plan::SessionPlan session; // the session's plan there
     plan::RequestSpan span;    // the request it priced
   };
-  bool plan_dynamic() const { return dyn_.on; }
-  const std::string& plan_dynamic_off() const { return dyn_.off_why; }
+  bool plan_dynamic() const {
+    std::lock_guard lock(plan_mu_);
+    return dyn_.on;
+  }
+  std::string plan_dynamic_off() const {
+    std::lock_guard lock(plan_mu_);
+    return dyn_.off_why;
+  }
   double link_bytes_per_ms() const { return link_bytes_per_ms_; }
   uint64_t plan_epoch() const;
   std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
@@ -572,13 +580,13 @@ class Engine {
     // with the device room they take at the load's placement; widths: whether a request's plan may change them (no
     // --prefill-chunk).
     int base_rows = 0, planned = 2;
-    uint64_t planned_room = 0;
     // At load: the weights memory() reported, the weights' lease, the sessions' room and the K/V's host budget.  A
     // residency change sets the lease, the room and the host budget from these and the weights the device holds then
     // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
     // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
     // the load's and lowered in full, lost every undone grow for good).
-    uint64_t weights_at_load = 0, lease_at_load = 0, room_at_load = 0, host_at_load = 0, host_pageable_at_load = 0;
+    uint64_t weights_at_load = 0, lease_at_load = 0, workspace_at_load = 0, room_at_load = 0;
+    uint64_t host_at_load = 0, host_pageable_at_load = 0;
     // The most device bytes a residency change towards more experts took beyond the estimate's difference (pages are
     // placed a plane at a time: about 54 MB for one expert a layer more on Q2_K_XL, 71 MB for sixteen), measured on
     // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
@@ -641,14 +649,17 @@ class Engine {
     int current_experts = -1;  // the split while lent
     uint64_t lend_bytes = 0;
     uint64_t ws_bytes = 0;
+    uint64_t restore_weights = 0;  // the base weights' lease before lending
     Lease ws_lease;
+    bool split_known = true;
     // The backend refused the return (another request open at the barrier): the pages stay lent at current_experts,
     // and the request boundary that closes the last open request returns them (settle_loan_return).
     bool return_due = false;
   };
   // Back to `base` from `from` experts a layer (the backend refusing a count for a moment tries it three times, and
   // one short of room the next lower one): 0 landed (*landed), 1 refused while a request is open (nothing moved), 2
-  // residency changes stopped for the load, negative where the pages' split is unknown.  Under loan_mu_.
+  // residency changes stopped for the load, negative where the pages' split is unknown. Holds the loan and
+  // session admission locks.
   int return_lent_experts(int base, int from, int* landed, flyx_residency_cost* cost);
   // A residency change from `from` to `to` experts that took the backend `ms`: a sample of the link's switch_scale
   // against its pages' price (the estimates' difference, the way's rate and fixed time), as a request plan's move.
@@ -671,6 +682,7 @@ class Engine {
   // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
   // it); the host budget gives the pinned pages the experts left on the host theirs, never more than the load's.
   bool plan_follow_weights(uint64_t weights, std::string* why);
+  void plan_update_session_room();
   // Per-request plans off from now on (the backend's residency stopped moving: set_expert_residency's 2).
   void plans_off(const char* why);
   // `target` is not chosen again from where the engine is (`from_experts`, `from_rows`) and `session` is (plan_refused).
@@ -680,10 +692,10 @@ class Engine {
                            const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit);
   // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
   // session's plan there; false where none fits.
-  // own_held: the session's leases are still held (its own room counts as free for it).  keep: the session stays
-  // where it is (its placement and sequence: plan_move in place), the split and passes moving around it.
+  // own_held: the session's leases are still held (its own room counts as free for it). keep: keep its placement.
+  // A kept sequence keeps its bill too. A replacement at the active width is sized again.
   bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows, plan::PlanPoint* point,
-                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false) const;
+                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false, bool reallocate = false) const;
   // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
   // context, and the current (just the current where they are given).
   std::vector<int> plan_widths() const;
@@ -836,16 +848,21 @@ class Engine {
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
+  uint64_t session_bill_epoch_ = 0;
   int qsa_auto_rounded_sink_ = 0;
   bool qsa_rounds(const flyx_seq_layout& l) const {
     return qsa_auto_rounded_sink_ > 0 && l.max_ctx > qsa_auto_rounded_sink_ && l.device_positions < l.max_ctx;
   }
   ResourceLedger host_ledger_;
+  ResourceLedger pageable_ledger_;  // the pageable subset of each host lease
   uint64_t host_pageable_budget_ = 0;
-  std::mutex session_mu_;
+  friend class Session;
+  // Serializes session sizing and reservation with replanning and loan transfers. A permanent move can
+  // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
+  mutable std::recursive_mutex session_mu_;
+  std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
   std::unique_ptr<PlanShadow> plan_shadow_;
-  std::atomic<uint64_t> host_unmapped_{0};
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;
   std::string host_keep_dir_, host_keep_key_;

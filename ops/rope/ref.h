@@ -2,17 +2,58 @@
 // Rotary position embedding.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+
+#include "flyx/backend_abi.h"
 
 namespace flyx::ops {
 
-// Rotate-half RoPE on the first rot_dim dims of one head.
-inline void rope(double* x, int pos, double theta, int rot_dim) {
-  int half = rot_dim / 2;
+inline bool rope_yarn_active(const flyx_rope_yarn& y) { return y.factor > 1.0; }
+
+inline double rope_yarn_mscale(const flyx_rope_yarn& y) {
+  if (!rope_yarn_active(y)) return 1.0;
+  return y.attn_factor > 0.0 ? y.attn_factor : (0.1 * std::log(y.factor) + 1.0);
+}
+
+inline flyx_rope_yarn rope_yarn_params(double factor, int orig_ctx, double beta_fast = 32.0, double beta_slow = 1.0,
+                                       double attn_factor = 0.0, double ext_factor = 1.0, int truncate = 1) {
+  const double af = attn_factor > 0.0 ? attn_factor : (factor > 1.0 ? 0.1 * std::log(factor) + 1.0 : 1.0);
+  return {factor, orig_ctx, truncate, beta_fast, beta_slow, af, ext_factor};
+}
+
+// Inverse rotary frequency for pair i in [0, rot_dim / 2), plain or YaRN-scaled.
+inline double rope_inv_freq(int i, double theta, int rot_dim, const flyx_rope_yarn& y = {}) {
+  const double pos_freq = std::pow(theta, (2.0 * i) / rot_dim);
+  const double inv_extrap = 1.0 / pos_freq;
+  if (!rope_yarn_active(y)) return inv_extrap;
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  const double bf = y.beta_fast > 0.0 ? y.beta_fast : 32.0;
+  const double bs = y.beta_slow > 0.0 ? y.beta_slow : 1.0;
+  const double log_base = 2.0 * std::log(theta);
+  double low = (rot_dim * std::log(double(y.orig_ctx) / (bf * kTwoPi))) / log_base;
+  double high = (rot_dim * std::log(double(y.orig_ctx) / (bs * kTwoPi))) / log_base;
+  if (y.truncate) {
+    low = std::floor(low);
+    high = std::ceil(high);
+  }
+  low = std::max(low, 0.0);
+  high = std::min(high, double(rot_dim - 1));
+  if (low == high) high += 0.001;
+  const double ramp = std::clamp((double(i) - low) / (high - low), 0.0, 1.0);
+  const double extrap = (1.0 - ramp) * y.ext_factor;
+  const double inv_interp = 1.0 / (y.factor * pos_freq);
+  return inv_interp * (1.0 - extrap) + inv_extrap * extrap;
+}
+
+// Rotate-half RoPE on the first rot_dim dims of one head (optional YaRN scaling on the rotary dims only).
+inline void rope(double* x, int pos, double theta, int rot_dim, const flyx_rope_yarn& yarn = {}) {
+  const int half = rot_dim / 2;
+  const double mscale = rope_yarn_mscale(yarn);
   for (int i = 0; i < half; ++i) {
-    double inv = 1.0 / std::pow(theta, (2.0 * i) / rot_dim);
-    double a = pos * inv, c = std::cos(a), s = std::sin(a);
-    double x1 = x[i], x2 = x[i + half];
+    const double inv = rope_inv_freq(i, theta, rot_dim, yarn);
+    const double a = pos * inv, c = std::cos(a) * mscale, s = std::sin(a) * mscale;
+    const double x1 = x[i], x2 = x[i + half];
     x[i] = x1 * c - x2 * s;
     x[i + half] = x2 * c + x1 * s;
   }
@@ -33,15 +74,16 @@ inline int mrope_axis(int i, const int sec[3], bool interleaved) {
 }
 
 // 3D Multimodal RoPE (interleaved or contiguous sections) on the first rot_dim dims of one head.
-// When pt == ph == pw == pos, reduces identically to rope(x, pos, theta, rot_dim).
+// When pt == ph == pw == pos, reduces identically to rope(x, pos, theta, rot_dim, yarn).
 inline void rope_3d(double* x, int pt, int ph, int pw, double theta, int rot_dim, const int sec[3],
-                    bool interleaved) {
+                    bool interleaved, const flyx_rope_yarn& yarn = {}) {
   const int p[3] = {pt, ph, pw};
   const int half = rot_dim / 2;
+  const double mscale = rope_yarn_mscale(yarn);
   for (int i = 0; i < half; ++i) {
     const int pos = p[mrope_axis(i, sec, interleaved)];
-    const double inv = 1.0 / std::pow(theta, (2.0 * i) / rot_dim);
-    const double a = pos * inv, c = std::cos(a), s = std::sin(a);
+    const double inv = rope_inv_freq(i, theta, rot_dim, yarn);
+    const double a = pos * inv, c = std::cos(a) * mscale, s = std::sin(a) * mscale;
     const double x1 = x[i], x2 = x[i + half];
     x[i] = x1 * c - x2 * s;
     x[i + half] = x2 * c + x1 * s;

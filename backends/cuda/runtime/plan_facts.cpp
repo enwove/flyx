@@ -21,6 +21,7 @@ int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down
 
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!m || !out) return -1;
+  if (device_lost()) return fail_device_lost();
   *out = {};
   const OffloadRuntime* o = m->offload.get();
   if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
@@ -73,12 +74,13 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
     return 0;
   } catch (const std::exception& e) {
-    return fail(std::string("plan_facts: ") + e.what());
+    return fail_exception(e, "plan_facts: ");
   }
 }
 
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out) {
   if (!m || !out) return -1;
+  if (device_lost()) return fail_device_lost();
   *out = {};
   out->hybrid_cap = out->hybrid_ceiling = -1;
   const OffloadRuntime* o = m->offload.get();
@@ -125,7 +127,7 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
     }
     return 0;
   } catch (const std::exception& e) {
-    return fail(std::string("plan_apply: ") + e.what());
+    return fail_exception(e, "plan_apply: ");
   }
 }
 

@@ -60,13 +60,50 @@ def _gdn(x, g):
     return _linear((y * gated).flatten(1), g.out_proj)
 
 
+def _rope_yarn(x, pos, rp, rot_dim):
+    theta = float(rp["rope_theta"])
+    if rp.get("rope_type", "default") != "yarn":
+        return rope(x, pos, theta, rot_dim)
+    factor = float(rp["factor"])
+    orig_ctx = int(rp["original_max_position_embeddings"])
+    beta_fast = float(rp.get("beta_fast") or 32.0)
+    beta_slow = float(rp.get("beta_slow") or 1.0)
+    truncate = rp.get("truncate", True)
+    attn_factor = rp.get("attention_factor")
+    if attn_factor is None:
+        mscale = rp.get("mscale")
+        mscale_all_dim = rp.get("mscale_all_dim")
+        get_mscale = lambda s, m=1.0: 1.0 if s <= 1.0 else (0.1 * m * math.log(s) + 1.0)
+        attn_factor = (get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim)
+                       if (mscale and mscale_all_dim) else get_mscale(factor))
+    attn_factor = float(attn_factor)
+    half = rot_dim // 2
+    idx = torch.arange(half, dtype=torch.float64)
+    pos_freqs = theta ** ((2.0 * idx) / rot_dim)
+    low = (rot_dim * math.log(orig_ctx / (beta_fast * 2.0 * math.pi))) / (2.0 * math.log(theta))
+    high = (rot_dim * math.log(orig_ctx / (beta_slow * 2.0 * math.pi))) / (2.0 * math.log(theta))
+    if truncate:
+        low, high = math.floor(low), math.ceil(high)
+    low, high = max(low, 0.0), min(high, float(rot_dim - 1))
+    if low == high:
+        high += 0.001
+    ramp = ((idx - low) / (high - low)).clamp(0.0, 1.0)
+    extrap = 1.0 - ramp
+    inv = (1.0 / (factor * pos_freqs)) * (1.0 - extrap) + (1.0 / pos_freqs) * extrap
+    ang = pos[:, None].double() * inv[None, :]
+    c = ang.cos()[:, None, :] * attn_factor
+    s = ang.sin()[:, None, :] * attn_factor
+    x1, x2 = x[..., :half], x[..., half:rot_dim]
+    return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s, x[..., rot_dim:]], dim=-1)
+
+
 def _attention(x, a, cfg):
     t, dim = len(x), a.head_dim
     pos = torch.arange(t)
     rp = cfg.rope_parameters
     rot = int(dim * rp["partial_rotary_factor"])
     def rotate(z, p):
-        return rope(z, p, rp["rope_theta"], rot)
+        return _rope_yarn(z, p, rp, rot)
     q, gate = _linear(x, a.q_proj).reshape(t, -1, 2 * dim).chunk(2, -1)
     q = rotate(_norm(q, a.q_norm), pos)
     k = rotate(_norm(_linear(x, a.k_proj).reshape(t, -1, dim), a.k_norm), pos)

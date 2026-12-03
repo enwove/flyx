@@ -19,7 +19,7 @@
 #include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
-void ddr_mapped_read(const void*, size_t, unsigned*, int, cudaStream_t);
+cudaError_t ddr_mapped_read(const void*, size_t, unsigned*, int, cudaStream_t);
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
@@ -54,7 +54,7 @@ struct GpuScan {
   double run(int passes) {
     CK(cudaMemsetAsync(check, 0, sizeof(*check), stream));
     CK(cudaEventRecord(begin, stream));
-    for (int i = 0; i < passes; ++i) ddr_mapped_read(mapped, kGpuBytes, check, sms, stream);
+    for (int i = 0; i < passes; ++i) CK(ddr_mapped_read(mapped, kGpuBytes, check, sms, stream));
     CK(cudaEventRecord(end, stream));
     CK(cudaEventSynchronize(end));
     float ms = 0;

@@ -11,6 +11,7 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
@@ -482,21 +483,25 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     plan.pinned_bytes = size_add(plan.pinned_bytes, sizeof(uint32_t));
   return plan;
 }
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned) {
+OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
+                         uint64_t device_vram) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU: expert_path=cpu (or auto's choice from the machine's rates) or expert_direct=0 asks for
   // it, else what keeps them off mapped pages (said at load).
   auto said = [&](OffloadPlan& p, std::string why) {
     if (p.cold.pairs) p.cpu_why = std::move(why);
   };
+  bool fell_back_to_cpu = false;
   // The refusal is asked only where it is said: asking it probes the driver, which a plan with no cold expert must not
   // (make_plan's rule).
   if (!options.expert_direct)
     said(plan, options.expert_path == 3      ? "expert_path=cpu asks for it"
                : options.expert_path_chosen ? "expert_path=auto chose it from this machine's measured rates"
                                             : "expert_direct=0 asks for it");
-  else if (!plan.direct && plan.cold.pairs) said(plan, expert_pages_refusal());
-  if (!plan.direct && !plan.pinned_bytes) return plan;
+  else if (!plan.direct && plan.cold.pairs) {
+    said(plan, expert_pages_refusal());
+    fell_back_to_cpu = true;
+  }
   const uint64_t live = query_pinned_budget(options);
   const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
@@ -515,8 +520,31 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     cpu.expert_direct = false;
     plan = make_plan(desc, cpu);
     said(plan, why);
+    fell_back_to_cpu = plan.cold.pairs != 0;
   }
-  plan.fit_pinned(budget);
+  const bool auto_cpu = options.expert_path_chosen && !options.expert_direct;
+  if (!plan.direct && !plan.pinned_bytes && !fell_back_to_cpu && !auto_cpu) return plan;
+  if (plan.direct || plan.pinned_bytes) plan.fit_pinned(budget);
+  // Enforce the host-room / Windows-commit guard on every implicit mapped -> CPU fallback (regardless of weight
+  // format) and every automatic CPU placement so no automatic/fallback path can exceed the guard; explicit
+  // expert_path=cpu / expert_direct=0 remains exempt.
+  if ((fell_back_to_cpu || auto_cpu) && plan.cold.pairs) {
+    const uint64_t cpu_host_bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
+    std::string guard_why;
+    if (fell_back_to_cpu && options.expert_cpu_refused) {
+      guard_why = options.expert_cpu_refusal.empty() ? "the host/commit guard refused the CPU path"
+                                                     : options.expert_cpu_refusal;
+    } else if (!check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
+      if (guard_why.empty()) guard_why = "the host/commit guard refused the CPU path";
+    }
+    if (!guard_why.empty()) {
+      if (fell_back_to_cpu) {
+        throw std::runtime_error("cannot fall back from mapped experts to the CPU path (" + plan.cpu_why + "): " +
+                                 guard_why);
+      }
+      throw std::runtime_error("cannot place cold experts on the CPU path (expert_path=auto): " + guard_why);
+    }
+  }
   return plan;
 }
 }  // namespace flyx::cuda

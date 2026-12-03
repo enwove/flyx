@@ -711,6 +711,9 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
   const bool fp4 = major == kFp4;
   if (!fp4) {
+    if (K0 <= 0 || K0 % 8 != 0)
+      throw std::runtime_error(std::string(t(ws[0])->name) + ": CUDA GEMM requires K (" + std::to_string(K0) +
+                               ") to be a positive multiple of 8");
     L.w = (!any_order && ws.size() == 1) ? mat(ws[0]) : stack(ws, rows_out, orders);
     if (rows_out && !any_order && ws.size() == 1) *rows_out = int(t(ws[0])->shape[0]);
     if (!any_order) lins_[ws] = L;
