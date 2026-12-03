@@ -613,6 +613,7 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 # bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
 # model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
+flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})

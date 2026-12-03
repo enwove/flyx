@@ -2,20 +2,45 @@
 #include "core/exec/plan_shadow.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <map>
 
 #include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
 #include "core/os/path.h"
+#include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
 
 namespace flyx {
 namespace {
 
+// The exact target bytes per position include indexed attention. Only ordinary global K/V scans that whole suffix.
+uint64_t indexed_kv_position_bytes(const flyx_model_desc& model, bool kv_fp8) {
+  std::vector<bool> seen(size_t(model.n_states), false);
+  uint64_t bytes = 0;
+  for (int i = 0; i < model.n_blocks; ++i) {
+    const flyx_block& block = model.blocks[i];
+    if (block.kind != FLYX_BLOCK_ATTN) continue;
+    const flyx_attn_block& a = block.attn;
+    if (!a.has_indexer || a.group_size <= 0 || a.token_budget <= 0 || a.kv < 0 || a.kv >= model.n_states ||
+        seen[size_t(a.kv)])
+      continue;
+    seen[size_t(a.kv)] = true;
+    const flyx_state& st = model.states[a.kv];
+    if (st.kind != FLYX_STATE_KV || st.draft || st.window > 0) continue;
+    const uint64_t head = uint64_t(st.head_dim);
+    const uint64_t head_bytes = kv_fp8 && st.layers == 1 ? head + sizeof(float) : head * sizeof(uint16_t);
+    bytes += 2 * uint64_t(st.layers) * uint64_t(st.n_kv) * head_bytes;
+  }
+  return bytes;
+}
+
 // The model's MoE visits a token (its plain round's MoE nodes: looped layers count each visit), the mean bytes of an
 // expert over them, the cold experts' bytes at `resident` experts a layer, and the full-attention states.
-plan::Shape shape_of_model(const interfaces::Model& model, double resident, uint64_t kv_bytes_per_position) {
+plan::Shape shape_of_model(const interfaces::Model& model, double resident, const flyx_load_estimate& estimate,
+                           const flyx_seq_layout& layout, bool kv_fp8) {
   plan::Shape s;
   const flyx_model_desc& d = model.desc();
   double experts = 0, cold = 0;
@@ -34,17 +59,18 @@ plan::Shape shape_of_model(const interfaces::Model& model, double resident, uint
   }
   if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
   s.cold_set_bytes = cold;
-  // The estimate's exact K/V bytes a position count every visit's cache, sliding windows' too (Inkling-2-Mini: 48 at
-  // 2,112 B in FP8): a full-attention state's share is their mean.
-  int visits = 0;
+  // Window caches are fixed-size device rings. Indexed layers and their indices are priced separately.
   for (int i = 0; i < d.n_states; ++i) {
     const flyx_state& st = d.states[i];
-    if (st.kind != FLYX_STATE_KV || st.draft) continue;
-    visits += std::max(1, st.layers);
-    if (st.window == 0) s.states += std::max(1, st.layers);
+    if (st.kind == FLYX_STATE_KV && !st.draft && st.window == 0) s.states += std::max(1, st.layers);
   }
-  s.copy_bytes = double(plan::copy_position_bytes(d, 2));
-  if (visits && kv_bytes_per_position) s.kv_bytes = double(kv_bytes_per_position) / visits;
+  if (layout.method != FLYX_KV_READ_ALL)
+    s.copy_bytes = double(plan::copy_position_bytes(d, layout.method_arg ? layout.method_arg : 2));
+  if (s.states > 0) {
+    const uint64_t global = estimate.target_kv_bytes_per_position;
+    const uint64_t indexed = indexed_kv_position_bytes(d, kv_fp8) + estimate.qsa_index_bytes_per_position;
+    s.kv_bytes = double(global - std::min(global, indexed)) / s.states;
+  }
   return s;
 }
 
@@ -57,9 +83,16 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
                              {"drafter_freed", c.drafter_freed}, {"lent_scratch", c.lent_scratch}}},
                            {"feasible", f.feasible}};
   if (!f.why.empty()) j["why"] = f.why;
-  j["layout"] = {{"fits", f.layout.fits},       {"device_positions", f.layout.device_positions},
+  j["layout"] = {{"fits", f.layout.fits},       {"capacity", f.layout.ctx},
+                 {"device_positions", f.layout.device_positions},
                  {"strata_from", f.layout.strata_from}, {"hosted_copies", f.layout.hosted},
                  {"copies", f.layout.copies},   {"room_delta", f.layout.room_delta}};
+  j["layout"]["qsa_round_bytes"] = f.layout.qsa_round_bytes;
+  j["layout"]["qsa_prompt_bytes"] = f.layout.qsa_prompt_bytes;
+  j["layout"]["qsa_sink"] = f.layout.qsa_sink;
+  if (f.layout.exact_host_row_bytes) j["layout"]["exact_host_row_bytes"] = *f.layout.exact_host_row_bytes;
+  if (f.layout.hosted_copy_row_bytes) j["layout"]["hosted_copy_row_bytes"] = *f.layout.hosted_copy_row_bytes;
+  if (c.lent_scratch) j["hypothetical"] = true;
   if (f.layout.refused) j["layout"]["refused"] = true;
   if (!f.feasible) return j;
   j["round_ms"] = f.round_ms;
@@ -85,11 +118,41 @@ const char* access_path(int path) {
 }
 }  // namespace
 
+plan::Layout PlanShadow::priced_layout(const flyx_seq_layout& l, const flyx_seq_size& size, int64_t room_delta) const {
+  plan::Layout out;
+  out.fits = true;
+  out.ctx = l.max_ctx;
+  out.device_positions = std::min(size.device_positions, l.max_ctx);
+  out.copies = size.copies;
+  out.hosted = l.method == FLYX_KV_READ_ALL || l.device_positions == INT32_MAX ? 0 : std::min(l.copy_host, size.copies);
+  out.strata_from = size.strata_from;
+  out.room_delta = room_delta;
+  out.qsa_round_bytes = size.qsa_round_bytes;
+  out.qsa_prompt_bytes = size.qsa_prompt_bytes;
+  out.qsa_sink = out.qsa_round_bytes || out.qsa_prompt_bytes ? qsa_sink_ : 0;
+  out.exact_host_row_bytes = exact_host_row_bytes_;
+  const int copies = int(tiered_caches_.size());
+  if (out.hosted > 0 && copies == size.copies) {
+    uint64_t bytes = 0;
+    const int bits = l.method_arg ? l.method_arg : 2;
+    for (int i = 0; i < copies; ++i) {
+      // CUDA's tuned edge placements apply only to equal-sized copies, so they give the same total.
+      if (!kv_storage::hosted_copy_at(i, copies, out.hosted)) continue;
+      const KvCache& k = tiered_caches_[size_t(i)];
+      const int words = kv_storage::hosted_copy_words(plan::copy_words(k.head_dim, bits), k.head_dim, bits,
+                                                     compact_hosted_copies_);
+      bytes += 2 * uint64_t(k.heads) * (uint64_t(words) * sizeof(uint32_t) + 2 * sizeof(uint16_t));
+    }
+    out.hosted_copy_row_bytes = bytes;
+  }
+  return out;
+}
+
 bool PlanShadow::init(const LoadState& s) {
   active_ = false;
   verbose_ = s.verbose;
   live_ = s.live && s.api && s.api->plan_apply;
-  if (!s.api || !s.api->plan_facts || !s.bm || !s.model || !s.budget || !s.estimate) return false;
+  if (!s.api || !s.api->plan_facts || !s.api->seq_size || !s.bm || !s.model || !s.budget || !s.estimate) return false;
   flyx_plan_facts f{};
   if (s.api->plan_facts(s.bm, &f) != 0 || !f.choice || f.path <= plan::kNoPath) return false;
 
@@ -97,7 +160,42 @@ bool PlanShadow::init(const LoadState& s) {
   const std::string loaded_opt = std::string("expert_path=") + plan::cold_path_name(f.path);
   if (!s.estimate(loaded_opt, false, &loaded)) return false;
   const double resident = s.resident_experts >= 0 ? double(s.resident_experts) : f.resident;
-  in_.shape = shape_of_model(*s.model, resident, loaded.target_kv_bytes_per_position);
+  in_.shape = shape_of_model(*s.model, resident, loaded, s.budget->layout, s.kv_fp8);
+  const auto& desc = s.model->desc();
+  std::vector<bool> indexed(size_t(desc.n_states), false);
+  int sink = INT32_MAX;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& block = desc.blocks[i];
+    if (block.kind != FLYX_BLOCK_ATTN) continue;
+    const flyx_attn_block& a = block.attn;
+    if (!a.has_indexer || a.kv < 0 || a.kv >= desc.n_states) continue;
+    indexed[size_t(a.kv)] = true;
+    if (a.group_size > 0 && a.token_budget >= a.group_size)
+      sink = std::min(sink, kv_storage::qsa_sink(a.group_size, a.token_budget / a.group_size));
+  }
+  qsa_sink_ = sink < INT32_MAX ? sink : 0;
+  compact_hosted_copies_ = s.compact_hosted_copies;
+  tiered_caches_.clear();
+  exact_host_row_bytes_.reset();
+  if (s.cuda_storage) {
+    std::map<uint64_t, int> row_counts;
+    std::vector<uint64_t> rows(size_t(desc.n_states), 0);
+    for (int i = 0; i < desc.n_states; ++i) {
+      const flyx_state& st = desc.states[i];
+      if (st.kind == FLYX_STATE_KV && kv_storage::tier_candidate(st.layers, st.draft, st.window, indexed[size_t(i)])) {
+        rows[size_t(i)] = kv_storage::row_bytes(st.n_kv, st.head_dim, s.kv_fp8);
+        ++row_counts[rows[size_t(i)]];
+      }
+    }
+    exact_host_row_bytes_ = 0;
+    for (int i = 0; i < desc.n_states; ++i) {
+      const uint64_t row = rows[size_t(i)];
+      if (row == 0 || row_counts[row] < 2) continue;
+      const flyx_state& st = desc.states[i];
+      tiered_caches_.push_back({st.n_kv, st.head_dim});
+      *exact_host_row_bytes_ += 2 * (row + (s.kv_fp8 ? uint64_t(st.n_kv) * sizeof(float) : 0));
+    }
+  }
   in_.rates.link = f.link;
   in_.rates.mapped = f.n_ddr > 0 ? f.ddr[0].gpu_read : 0;
   in_.rates.cpu[0] = f.cpu_dot[0];
@@ -204,18 +302,22 @@ bool PlanShadow::init(const LoadState& s) {
     int rows;
     bool operator==(const Key&) const = default;
   };
-  std::vector<std::pair<Key, plan::Layout>> cache;
-  flyx_load_estimate target_loaded{};
-  const bool have_target = s.estimate(loaded_opt, true, &target_loaded) && target_loaded.target_kv_bytes_per_position;
-  auto switch_of = [&](const flyx_load_estimate& e) {
-    uint64_t room = s.free_vram;
-    for (uint64_t held : {e.weights_bytes, e.min_runtime_bytes, s.device_reserve}) room -= std::min(room, held);
-    return e.target_kv_bytes_per_position ? double(room) / double(e.target_kv_bytes_per_position) : 0.0;
-  };
-  auto layout_of = [&](const Key& k) -> plan::Layout {
+  auto placement_path = [](int path) { return path == plan::kHybrid ? int(plan::kMapped) : path; };
+  std::array<int, 4> reload_switches{FLYX_STRATA_ADVISE, FLYX_STRATA_ADVISE, FLYX_STRATA_ADVISE, FLYX_STRATA_ADVISE};
+  if (s.auto_switch_room) {
+    for (int path : {int(plan::kMapped), int(plan::kCpuPath)}) {
+      if (path == placement_path(f.path)) continue;
+      flyx_load_estimate target{};
+      if (s.estimate(std::string("expert_path=") + plan::cold_path_name(path), true, &target))
+        reload_switches[size_t(path)] = plan::auto_kv_switch(target, *s.auto_switch_room);
+    }
+  }
+  using Placement = std::pair<flyx_seq_layout, plan::Layout>;
+  std::vector<std::pair<Key, Placement>> cache;
+  auto layout_of = [&](const Key& k) -> Placement {
     for (const auto& [key, l] : cache)
       if (key == k) return l;
-    plan::Layout l;
+    auto [sl, l] = Placement{};
     flyx_load_estimate e{};
     const std::string opt = std::string("expert_path=") + plan::cold_path_name(k.path);
     if (s.estimate(opt, k.freed, &e)) {
@@ -228,31 +330,38 @@ bool PlanShadow::init(const LoadState& s) {
         ws = -int64_t(double(workspace) * (1.0 - double(k.rows) / s.prefill_chunk));
       l.room_delta = held_loaded - held - ws;
       const int64_t room = std::max<int64_t>(0, int64_t(b.sessions_room) + l.room_delta);
-      flyx_seq_layout sl{};
       flyx_seq_size sz{};
-      if (plan::place_in_room(s.api, s.bm, s.tiers, b, uint64_t(room), &sl, &sz)) {
-        l.fits = true;
-        l.ctx = sl.max_ctx;
-        l.device_positions = std::min(sl.device_positions, sl.max_ctx);
-        l.copies = sz.copies;
-        l.hosted = sl.method == FLYX_KV_READ_ALL ? 0 : std::min(sl.copy_host, sz.copies);
-        l.strata_from = sz.strata_from;
-        // Each path's own switch (frozen per path, RFC 3.8): the target-only room per position of its load, moved
-        // from the loaded path's as the two loads' estimates differ.
-        flyx_load_estimate t{};
-        if (have_target && sz.strata_from < sl.max_ctx && s.estimate(opt, true, &t)) {
-          const double moved = switch_of(t) - switch_of(target_loaded);
-          l.strata_from = int(std::clamp(double(sz.strata_from) + moved, 0.0, double(INT32_MAX)));
-        }
+      const int reload = reload_switches[size_t(k.path)];
+      const int from = reload == FLYX_STRATA_ADVISE ? b.layout.strata_from : reload == 0 ? FLYX_STRATA_AT_ZERO
+                                                                                      : reload;
+      plan::Budget probe;
+      probe.layout = b.layout;
+      probe.host_pageable_budget = b.host_pageable_budget;
+      const bool override_pin = s.loaded_switch_pinned && reload >= 0;
+      if (override_pin) probe.layout.method = reload >= b.layout.max_ctx ? FLYX_KV_READ_ALL : FLYX_KV_STRATA;
+      if (plan::place_in_room(s.api, s.bm, s.tiers, probe, uint64_t(room), b.host_budget, &sl, &sz,
+                              b.layout.max_ctx, from, b.host_pageable_budget)) {
+        // A fitted switch pinned at open outranks AUTO layouts on this model. Size the reload with the requested
+        // copy presence and keep its estimated switch in the forecast.
+        if (override_pin) sz.strata_from = std::min(reload, sl.max_ctx);
+        l = priced_layout(sl, sz, l.room_delta);
       }
     }
-    cache.push_back({k, l});
-    return l;
+    cache.push_back({k, {sl, l}});
+    return {sl, l};
   };
   layouts_.clear();
-  for (const plan::Candidate& c : candidates_) {
-    const int layout_path = c.prefill_path == plan::kHybrid ? plan::kMapped : c.prefill_path;
-    layouts_.push_back(layout_of({layout_path, c.drafter_freed, c.lent_scratch ? s.prefill_chunk : c.pass_rows}));
+  placements_.clear();
+  flyx_seq_size loaded_size{};
+  if (s.api->seq_size(s.bm, &b.layout, &loaded_size) != 0) return false;
+  layouts_.push_back(priced_layout(b.layout, loaded_size));
+  placements_.push_back(b.layout);
+  for (size_t i = 1; i < candidates_.size(); ++i) {
+    const plan::Candidate& c = candidates_[i];
+    const auto [sl, l] = layout_of({placement_path(c.prefill_path), c.drafter_freed,
+                                   c.lent_scratch ? s.prefill_chunk : c.pass_rows});
+    placements_.push_back(sl);
+    layouts_.push_back(l);
     layouts_.back().refused =
         s.cpu_split_refused && c.drafter && (c.decode_path == plan::kCpuPath || c.prefill_path == plan::kCpuPath);
   }
@@ -304,8 +413,48 @@ double PlanShadow::lendable(const plan::Layout& l, int reach) const {
   return exact + copies;
 }
 
-std::vector<plan::Layout> PlanShadow::request_layouts(int prompt_start, int prompt_rows, int outputs) const {
+std::vector<plan::Layout> PlanShadow::session_layouts(const flyx_backend_api* api, flyx_bmodel* bm,
+                                                      const plan::SessionPlan* session) const {
   std::vector<plan::Layout> ls = layouts_;
+  if (!session) return ls;
+  const plan::Layout actual = priced_layout(session->layout, session->size);
+  const int loaded = in_.loaded_path == plan::kHybrid ? plan::kMapped : in_.loaded_path;
+  std::map<std::array<int, 6>, flyx_seq_size> sizes;
+  for (size_t i = 0; i < candidates_.size(); ++i) {
+    const plan::Candidate& c = candidates_[i];
+    if (int(i) == incumbent_ || (c.prefill_path == loaded && !c.drafter_freed &&
+                                 (c.pass_rows == chunk_ || c.lent_scratch))) {
+      const bool refused = ls[i].refused;
+      ls[i] = actual;
+      ls[i].refused = refused;
+    } else if (ls[i].fits && actual.ctx < ls[i].ctx) {
+      flyx_seq_layout short_layout = placements_[i];
+      short_layout.max_ctx = actual.ctx;
+      // An alternate reload sized as STRATA to bypass the incumbent's pinned AUTO switch can end below its switch.
+      if (short_layout.method == FLYX_KV_STRATA && ls[i].strata_from >= actual.ctx)
+        short_layout.method = FLYX_KV_READ_ALL;
+      const std::array<int, 6> key{short_layout.max_ctx, short_layout.device_positions, short_layout.method,
+                                   short_layout.method_arg, short_layout.copy_host, short_layout.strata_from};
+      auto [pos, fresh] = sizes.try_emplace(key);
+      if (fresh && api->seq_size(bm, &short_layout, &pos->second) != 0) pos->second.device_positions = -1;
+      if (pos->second.device_positions < 0) {
+        ls[i].fits = false;
+      } else {
+        const bool refused = ls[i].refused;
+        const int sw = ls[i].strata_from;
+        ls[i] = priced_layout(short_layout, pos->second, ls[i].room_delta);
+        ls[i].refused = refused;
+        // Keep the simulated reload's switch when seq_size was asked for a fixed method.
+        if (short_layout.method != FLYX_KV_AUTO) ls[i].strata_from = std::min(actual.ctx, sw);
+      }
+    }
+  }
+  return ls;
+}
+
+std::vector<plan::Layout> PlanShadow::request_layouts(const std::vector<plan::Layout>& layouts, int prompt_start,
+                                                     int prompt_rows, int outputs) const {
+  std::vector<plan::Layout> ls = layouts;
   const int reach = prompt_start + prompt_rows + std::max(0, outputs);
   for (size_t i = 0; i < candidates_.size(); ++i) {
     const plan::Candidate& c = candidates_[i];
@@ -317,17 +466,19 @@ std::vector<plan::Layout> PlanShadow::request_layouts(int prompt_start, int prom
 }
 
 PlanShadow::Begin PlanShadow::begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows,
-                                    int outputs) {
+                                    int outputs, const plan::SessionPlan* session) {
   Begin b;
   if (!active_) return b;
   b.ok = api->plan_facts(bm, &b.facts) == 0;
+  if (!b.ok) return b;
+  b.layouts = session_layouts(api, bm, session);
   std::lock_guard lock(mu_);
   if (basis_.round_ms > 0) {
     // The forecast this request starts with: the last request's basis, this request's prompt and outputs (the
     // outputs as asked, else as the last requests had them).
     const int expected = outputs > 0 ? outputs : int(std::lround(outputs_ewma_));
     b.at_start = plan::forecast(in_, basis_, shape_of(prompt_start, prompt_rows, expected), candidates_,
-                                request_layouts(prompt_start, prompt_rows, expected));
+                                request_layouts(b.layouts, prompt_start, prompt_rows, expected), &basis_layout_);
     b.choice_at_start = plan::choose(&b.at_start, incumbent_);
   }
   return b;
@@ -434,12 +585,13 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : incumbent_)]);
   if (o.round_ms > 0) {
     basis_ = o;
+    basis_layout_ = b.layouts[size_t(incumbent_)];
     rows_ = r.rows;
     tokens_per_round_ = o.tokens_per_round;
-    r.gpu_ms = plan::gpu_ms_of(in_, o, layouts_[size_t(incumbent_)]);
+    r.gpu_ms = plan::gpu_ms_of(in_, o, basis_layout_);
     // The matched forecast: this request's own prompt and outputs, every candidate from what this request measured.
     r.matched = plan::forecast(in_, o, shape_of(prompt_start, prompt_rows, new_tokens), candidates_,
-                               request_layouts(prompt_start, prompt_rows, new_tokens));
+                               request_layouts(b.layouts, prompt_start, prompt_rows, new_tokens), &basis_layout_);
     // The prompt's other orders on each path.
     const int reach = prompt_start + prompt_rows + new_tokens;
     for (int path : {int(plan::kMapped), int(plan::kCpuPath)}) {
@@ -454,8 +606,8 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
         p.fits = true;
         r.prompt_plans.push_back(p);
         if (rows > chunk_) {
-          p.order = "lent";
-          p.fits = lendable(layouts_[size_t(incumbent_)], reach) >= p.memory_bytes;
+          p.order = "hypothetical_lent";
+          p.fits = lendable(basis_layout_, reach) >= p.memory_bytes;
           r.prompt_plans.push_back(p);
         }
       }
@@ -470,7 +622,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       p.prompt_ms = std::max(0.0, plan::prompt_ms(in_, o, path, chunk_, prompt_start, prompt_rows) -
                                       std::max(0, passes_now - 1) * per_pass);
       p.memory_bytes = moe_row_bytes_ * prompt_rows;
-      p.fits = lendable(layouts_[size_t(incumbent_)], reach) + double(workspace_) >= p.memory_bytes;
+      p.fits = lendable(basis_layout_, reach) + double(workspace_) >= p.memory_bytes;
       r.prompt_plans.push_back(p);
     }
     r.choice = plan::choose(&r.matched, incumbent_);
@@ -519,7 +671,8 @@ std::string plan_record_text(const PlanRecord& r) {
   for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
     const plan::Forecast* best = nullptr;
     for (const plan::Forecast& f : r.matched)
-      if (f.feasible && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms)) best = &f;
+      if (f.feasible && !f.plan.lent_scratch && f.plan.decode_path == path && (!best || f.whole_ms < best->whole_ms))
+        best = &f;
     if (best) row(*best);
   }
   return s;
@@ -598,7 +751,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     for (int path : {int(plan::kMapped), int(plan::kHybrid), int(plan::kCpuPath)}) {
       int best = -1;
       for (size_t i = 0; i < r.matched.size(); ++i)
-        if (r.matched[i].feasible && r.matched[i].plan.decode_path == path &&
+        if (r.matched[i].feasible && !r.matched[i].plan.lent_scratch && r.matched[i].plan.decode_path == path &&
             (best < 0 || r.matched[i].whole_ms < r.matched[size_t(best)].whole_ms))
           best = int(i);
       add(best);

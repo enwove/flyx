@@ -175,11 +175,17 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
     mapped_rate = (rt["mapped"] if rt["mapped"] > 0 else rt["link"]) * c["mapped_eff"]
     scan_rate = rt["link"] * c["scan_eff"]
     R = max(1, rows)
-    scan_bytes = l["hosted"] * sh["copy_bytes"] * length if length >= l["strata_from"] else 0.0
-    exact_bytes = sh["states"] * sh["kv_bytes"] * max(0, length - l["device_positions"]) \
-        if length < l["strata_from"] else 0.0
+    scan_row = l.get("hosted_copy_row_bytes", l["hosted"] * sh["copy_bytes"])
+    exact_row = l.get("exact_host_row_bytes", sh["states"] * sh["kv_bytes"])
+    scan_bytes = scan_row * length if length >= l["strata_from"] else 0.0
+    exact_bytes = exact_row * max(0, length - l["device_positions"]) \
+        if l.get("copies", 1) == 0 or length < l["strata_from"] else 0.0
     p = {"gpu": gpu_ms, "cold": 0.0, "scan": 0.0, "exact": 0.0, "fixed": 0.0}
     p["exact"] = exact_bytes / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
+    if rt["link"] > 0:
+        sink = l.get("qsa_sink")
+        qsa_rows = R if sink is None else min(R, max(0, length - sink))
+        p["exact"] += l.get("qsa_round_bytes", 0) * qsa_rows / rt["link"] * 1e3
     scan_ms = scan_bytes / scan_rate * 1e3 if scan_rate > 0 else 0.0
     pair_bytes = cold_pairs * sh["expert_bytes"]
     if path == CPU:
@@ -219,7 +225,7 @@ def path_ms(inp, c, o, l):
     return cold + p["scan"] + p["exact"] + p["fixed"]
 
 
-def prompt_ms(c, o, path, pass_rows, start, rows):
+def prompt_ms(c, o, path, pass_rows, start, rows, observed_qsa=0):
     if rows <= 0:
         return 0.0
     model = c["pass_fixed_ms"] > 0 or c["pass_row_ms"] > 0 or c["pass_attn_ms"] > 0
@@ -229,7 +235,7 @@ def prompt_ms(c, o, path, pass_rows, start, rows):
         base = modelled_prompt_ms(c, 0, pass_rows, start, rows) if model else 0
         rx = c.get("pass_row_extra_ms", [0.0] * 4)
         oq, q = min(max(o["path"], 0), 3), min(max(path, 0), 3)
-        own = o["prompt_ms"] - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][oq] - o["prompt_rows"] * rx[oq]
+        own = o["prompt_ms"] - observed_qsa - passes_of(o["prompt_rows"], o_pass) * c["pass_ms"][oq] - o["prompt_rows"] * rx[oq]
         scaled = own * base / o_base if model and o_base > 0 else own * rows / o["prompt_rows"]
         return max(0.0, scaled) + passes_of(rows, pass_rows) * c["pass_ms"][q] + rows * rx[q]
     return modelled_prompt_ms(c, path, pass_rows, start, rows) if model else 0.0
@@ -263,7 +269,25 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     rm, parts = round_ms(inp, c, cand["decode"], cand["rounds"], cand["gpu_order"], layout, length, R, pairs, g)
     out = {"round_ms": rm, "ms_per_token": rm / tpr, "parts": parts}
     out["decode_ms"] = out["ms_per_token"] * max(0, req["outputs"])
-    out["prefill_ms"] = prompt_ms(c, o, cand["prefill"], cand["pass_rows"], req["prompt_start"], req["prompt_rows"])
+    rate = inp["rates"]["link"]
+    def qsa_prompt(l, start, rows):
+        after_sink = max(0, rows - max(0, (l.get("qsa_sink") or 0) - start))
+        return l.get("qsa_prompt_bytes", 0) * after_sink / rate * 1e3 if rate > 0 else 0.0
+
+    start, rows = req["prompt_start"], req["prompt_rows"]
+    if layout.get("qsa_sink") is None and ran_layout.get("qsa_sink") is None and rate > 0:
+        delta = layout.get("qsa_prompt_bytes", 0) - ran_layout.get("qsa_prompt_bytes", 0)
+        out["prefill_ms"] = max(0, prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows)
+                                + delta * max(0, rows) / rate * 1e3)
+    else:
+        observed_qsa = qsa_prompt(ran_layout, o["prompt_start"], o["prompt_rows"])
+        qsa_ms = qsa_prompt(layout, start, rows)
+        matched_prompt = (rows > 0 and o["prompt_ms"] > 0 and start == o["prompt_start"] and
+                          rows == o["prompt_rows"] and cand["prefill"] == o["path"] and
+                          cand["pass_rows"] == inp["loaded"]["pass_rows"] and qsa_ms == observed_qsa)
+        out["prefill_ms"] = (o["prompt_ms"] if matched_prompt else
+                             prompt_ms(c, o, cand["prefill"], cand["pass_rows"], start, rows, observed_qsa) + qsa_ms)
+    out["hypothetical"] = cand.get("lent_scratch", False)
     sw = c["switch_ms"]
     lp = inp["loaded"]["path"]
     out["switch_ms"] = (sw[lp][cand["prefill"]] if cand["prefill"] != lp else 0) + \
@@ -279,7 +303,7 @@ def choose(fs, incumbent, slack=0.05, min_gain=0.02):
     inc = fs[incumbent] if 0 <= incumbent < len(fs) else None
     best = -1
     for i, f in enumerate(fs):
-        if f is None:
+        if f is None or f.get("hypothetical"):
             continue
         if inc is not None and i != incumbent:
             if f["prefill_ms"] + f["switch_ms"] > (1 + slack) * inc["prefill_ms"] + 1e-9 or                     f["round_ms"] > (1 + slack) * inc["round_ms"] + 1e-9:
@@ -357,7 +381,9 @@ def runs_of(files):
 def layout_of(fc):
     l = fc["layout"]
     return {"fits": l["fits"], "device_positions": l["device_positions"], "strata_from": l["strata_from"],
-            "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False)}
+            "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False),
+            "qsa_round_bytes": l.get("qsa_round_bytes", 0), "qsa_prompt_bytes": l.get("qsa_prompt_bytes", 0),
+            **{k: l[k] for k in ("qsa_sink", "hosted_copy_row_bytes", "exact_host_row_bytes") if k in l}}
 
 
 def ran_layout(run):

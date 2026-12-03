@@ -8,6 +8,7 @@
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "flyx/gemm_tables.inc"
+#include "flyx/kv_storage.h"
 #include "ops/sampling/sampling.h"
 
 #include <algorithm>
@@ -734,7 +735,7 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     if (!k.sparse) continue;
     const int keep = a->budget / a->group;
     if (keep <= 0) continue;
-    const int sink = (keep + 1) * a->group;
+    const int sink = kv_storage::qsa_sink(a->group, keep);
     ++layers;
     min_sink = std::min(min_sink, sink);
     min_group = std::min(min_group, a->group);
@@ -988,16 +989,16 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);
 
 namespace {
 
-size_t kv_row_bytes(const KvSpec& k) { return size_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)); }
+size_t kv_row_bytes(const KvSpec& k) { return size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fp8)); }
 
 // Caches in tiers: the target's, one layer's each, of a size two or more share, since the caches of a size share
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
 // drafter's stays on the device: its draft steps read it a row at a time.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  if (k.layers != 1 || k.draft || k.window > 0 || k.sparse) return false;
+  if (!kv_storage::tier_candidate(k.layers, k.draft, k.window, k.sparse)) return false;
   int n = 0;
   for (const KvSpec& o : m->states.kv)
-    n += o.layers == 1 && !o.draft && !o.sparse && o.window == 0 && kv_row_bytes(o) == kv_row_bytes(k);
+    n += kv_storage::tier_candidate(o.layers, o.draft, o.window, o.sparse) && kv_row_bytes(o) == kv_row_bytes(k);
   return n >= 2;
 }
 
@@ -1017,7 +1018,7 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
 // else: a QSA layer's device cells are as many at any split (KvBuf::qsa).
 bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
   if (q.group <= 0 || q.keep <= 0 || m->opt.qsa_host == 0) return false;
-  if (s->cap <= (q.keep + 1) * q.group) return false;
+  if (s->cap <= kv_storage::qsa_sink(q.group, q.keep)) return false;
   return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
 }
 
@@ -1813,7 +1814,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   auto hosted = [&](int i) {
     if (i < edge || i >= s->copies - edge) return true;
     const int count = s->copies - 2 * edge, hosts = in_host - 2 * edge;
-    return (i - edge + 1) * hosts / count > (i - edge) * hosts / count;
+    return kv_storage::hosted_copy_at(i - edge, count, hosts);
   };
   auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
   // Hybrid WDDM pinned + pageable host K/V split:
@@ -1872,9 +1873,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       for (const KvSpec& k : m->states.kv) {
         if (!tiered_cache(m, k)) continue;
         const int idx = ci++;
-        int words = strata_words(k.hd, s->kv_bits);
-        if (m->opt.strata_compact && hosted(idx) && m->opt.kernels.strata_mma && k.hd == 256 && s->kv_bits == 3)
-          words = 24;
+        const int words = kv_storage::hosted_copy_words(strata_words(k.hd, s->kv_bits), k.hd, s->kv_bits,
+                                                       m->opt.strata_compact && hosted(idx) && m->opt.kernels.strata_mma);
         const uint64_t q_bytes = uint64_t(strata_positions(s->cap)) * k.nkv * words * sizeof(uint32_t);
         if (hosted(idx)) {
           prio1_base += 2 * q_bytes + 2 * uint64_t(s->cap) * k.nkv * sizeof(__half2);
@@ -2046,7 +2046,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       QsaCache& c = b.qsa;
       c.group = qs.group;
       c.keep = qs.keep;
-      c.sink = (qs.keep + 1) * qs.group;
+      c.sink = kv_storage::qsa_sink(qs.group, qs.keep);
       // The ring: the most rows a pass writes and two groups (the one before the pass's first position, and one
       // the rows of a round before it may have reached past it); in a round it holds the positions before the round
       // that a prompt pass's rows would take.  The slots: the cells the layout gives the device past sink and the
@@ -2116,8 +2116,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.words = strata_words(k.hd, b.bits);
         b.grid = m->opt.kernels.strata_grid;
         const int i = copy_i++;
-        if (m->opt.strata_compact && b.vk && hosted(i) && m->opt.kernels.strata_mma && k.hd == 256 && b.bits == 3)
-          b.words = 24;
+        b.words = kv_storage::hosted_copy_words(b.words, k.hd, b.bits,
+                                              m->opt.strata_compact && b.vk && hosted(i) && m->opt.kernels.strata_mma);
         const size_t qn = size_t(strata_positions(s->cap)) * k.nkv * b.words;  // whole tiles (0071)
         if (b.vk) {  // with a staging: in the pool the stagings share (homes set by pool_finish)
           b.q_bytes = qn * sizeof(uint32_t);

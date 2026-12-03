@@ -239,16 +239,22 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
   const double mapped_rate = (in.rates.mapped > 0 ? in.rates.mapped : in.rates.link) * c.mapped_eff;
   const double scan_rate = in.rates.link * c.scan_eff;
   const int R = std::max(1, rows);
-  // A hosted copy past the switch: 576 B a position and state, a round (its rows share one scan).  Before the switch
-  // every row reads every position exactly, those past the device's part over the bus.
-  const double scan_bytes =
-      length >= layout.strata_from ? double(layout.hosted) * sh.copy_bytes * double(length) : 0.0;
-  const double exact_bytes = length < layout.strata_from
-                                 ? double(sh.states) * sh.kv_bytes * double(std::max(0, length - layout.device_positions))
+  // A hosted copy past the switch shares one scan across a round's rows. Before the switch the ordinary attention
+  // reads the host suffix exactly. QSA's selected groups are billed separately from the ordinary suffix.
+  const double scan_row = layout.hosted_copy_row_bytes ? double(*layout.hosted_copy_row_bytes)
+                                                       : double(layout.hosted) * sh.copy_bytes;
+  const double exact_row = layout.exact_host_row_bytes ? double(*layout.exact_host_row_bytes)
+                                                       : double(sh.states) * sh.kv_bytes;
+  const double scan_bytes = length >= layout.strata_from ? scan_row * double(length) : 0.0;
+  const double exact_bytes = (layout.copies == 0 || length < layout.strata_from)
+                                 ? exact_row * double(std::max(0, length - layout.device_positions))
                                  : 0.0;
   Forecast parts;
   parts.gpu_ms = gpu_ms;
   parts.exact_ms = mapped_rate > 0 ? exact_bytes / mapped_rate * 1e3 : 0;
+  if (in.rates.link > 0)
+    parts.exact_ms += double(layout.qsa_round_bytes) * std::clamp(length - layout.qsa_sink, 0, R) /
+                      in.rates.link * 1e3;
   const double scan_ms = scan_rate > 0 ? scan_bytes / scan_rate * 1e3 : 0;
   const double pair_bytes = cold_pairs * sh.expert_bytes;
   if (path == kCpuPath) {
@@ -301,7 +307,8 @@ double gpu_ms_of(const ChooserInputs& in, const Observed& o, const Layout& layou
   return std::max(0.0, o.round_ms - path_ms(in, o, layout));
 }
 
-double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows) {
+double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows,
+                 double observed_qsa_ms) {
   if (rows <= 0) return 0;
   const Calibration& c = in.calib;
   const bool model = c.pass_fixed_ms > 0 || c.pass_row_ms > 0 || c.pass_attn_ms > 0;
@@ -310,7 +317,8 @@ double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_
     const int o_pass = o.passes > 0 ? (o.prompt_rows + o.passes - 1) / o.passes : pass_rows;
     const double o_base = model ? modelled_prompt_ms(c, kNoPath, o_pass, o.prompt_start, o.prompt_rows) : 0;
     const double base = model ? modelled_prompt_ms(c, kNoPath, pass_rows, start, rows) : 0;
-    const double own = o.prompt_ms - passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)] -
+    const double own = o.prompt_ms - observed_qsa_ms -
+                       passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)] -
                        double(o.prompt_rows) * c.pass_row_extra_ms[std::clamp(o.path, 0, 3)];
     const double scaled = model && o_base > 0 ? own * base / o_base : own * double(rows) / o.prompt_rows;
     return std::max(0.0, scaled) + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(path, 0, 3)] +
@@ -320,7 +328,8 @@ double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_
 }
 
 std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o, const RequestShape& req,
-                               const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts) {
+                               const std::vector<Candidate>& candidates, const std::vector<Layout>& layouts,
+                               const Layout* observed_layout) {
   std::vector<Forecast> out(candidates.size());
   // Where the CPU path ran and its counters timed its cold work, its rate is what they measured (the calibration's
   // row shape kept): every CPU-path forecast, either order, starts from it.
@@ -330,13 +339,19 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     round_ms(in, kCpuPath, in.loaded_rounds, in.loaded_gpu_order, Layout{}, 0, o.rows, o.cold_pairs, 0, &probe);
     if (probe.cold_ms > 0) in.calib.cpu_eff *= probe.cold_ms / o.cpu_ms;
   }
-  // G where the plan that ran was: its round less its path's part, on its own layout (the loaded one).
-  const Layout* ran = nullptr;
-  for (size_t i = 0; i < candidates.size() && i < layouts.size(); ++i)
-    if (candidates[i] == loaded_candidate(in)) ran = &layouts[i];
+  // The observation can be from a different session than this request.
+  const Layout* ran = observed_layout;
+  if (!ran)
+    for (size_t i = 0; i < candidates.size() && i < layouts.size(); ++i)
+      if (candidates[i] == loaded_candidate(in)) ran = &layouts[i];
   const bool have_round = o.round_ms > 0 && ran;
   const double g_observed = have_round ? gpu_ms_of(in, o, *ran) : 0;
   const double g_observed_layout = have_round ? gpu_at(in.calib, *ran, o.length, o.rows) : 0;
+  auto qsa_prompt = [&](const Layout& l, int start, int rows) {
+    const int after_sink = std::max(0, rows - std::max(0, l.qsa_sink - start));
+    return in.rates.link > 0 ? double(l.qsa_prompt_bytes) * after_sink / in.rates.link * 1e3 : 0.0;
+  };
+  const double observed_qsa = have_round ? qsa_prompt(*ran, o.prompt_start, o.prompt_rows) : 0;
   const int length = req.prompt_start + req.prompt_rows + std::max(0, req.outputs) / 2;
   for (size_t i = 0; i < candidates.size(); ++i) {
     Forecast& f = out[i];
@@ -375,7 +390,14 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     f.round_ms = round_ms(in, c.decode_path, c.rounds, c.gpu_order, l, length, R, pairs, g, &f);
     f.ms_per_token = f.round_ms / tpr;
     f.decode_ms = f.ms_per_token * std::max(0, req.outputs);
-    f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows);
+    const double qsa_ms = qsa_prompt(l, req.prompt_start, req.prompt_rows);
+    const bool matched_prompt = req.prompt_rows > 0 && o.prompt_ms > 0 && req.prompt_start == o.prompt_start &&
+                                req.prompt_rows == o.prompt_rows && c.prefill_path == o.path &&
+                                c.pass_rows == in.loaded_pass_rows && qsa_ms == observed_qsa;
+    // An estimated QSA bill can exceed the whole observation. A matched prompt already measured that traffic.
+    f.prefill_ms = matched_prompt ? o.prompt_ms
+                                  : prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows,
+                                              observed_qsa) + qsa_ms;
     const auto& sw = in.calib.switch_ms;
     f.switch_ms = (c.prefill_path != in.loaded_path ? sw[std::clamp(in.loaded_path, 0, 3)][c.prefill_path] : 0) +
                   (c.decode_path != c.prefill_path ? sw[c.prefill_path][c.decode_path] : 0);
@@ -403,6 +425,10 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double
   for (size_t i = 0; i < fs.size(); ++i) {
     Forecast& f = fs[i];
     if (!f.feasible) continue;
+    if (f.plan.lent_scratch) {
+      f.why = "hypothetical reuse of unwritten KV capacity";
+      continue;
+    }
     if (!finite_forecast(f)) {
       f.feasible = false;
       f.why = "non-finite forecast";
