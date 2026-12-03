@@ -183,7 +183,7 @@ CpuIsa hybrid_isa(const BackendOptions& o) {
 }
 
 void select_active_rates(const BackendOptions& o, PathRates* r) {
-  r->cpu = o.expert_cpu_gpu_order && o.expert_cpu_kernels ? r->cpu_gpu : r->cpu_ggml;
+  r->cpu = o.cpu_uses_gpu_order() ? r->cpu_gpu : r->cpu_ggml;
   const int rounds = nvfp4_rounds_of(o.kernels);
   r->exact = rounds == kNvfp4RoundsQ8 ? r->exact_q8 : rounds == kNvfp4RoundsVec ? r->exact_vec : 0;
 }
@@ -305,11 +305,13 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   o->expert_cpu_gpu_order = c.cpu_gpu_order;
   if (!why || !file) return;
   const char* rounds[] = {"mma", "vec", "q8"};
-  *why = std::string(c.rounds == kNvfp4RoundsQ8 && c.exact_situ && c.cpu_gpu_order ? "q8x" : "not q8x") +
+  const bool q8x = c.rounds == kNvfp4RoundsQ8 && c.exact_situ && o->cpu_uses_gpu_order() &&
+                   nvfp4_expert_file(d, o->packed_blocks);
+  *why = std::string(q8x ? "q8x" : "not q8x") +
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
          (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +
-         (o->expert_cpu_order_given ? " (given)" : "");
+         (o->expert_cpu_order_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
 }
 
 namespace {
@@ -341,7 +343,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
     PathRates r = expert_path_rates(*o, &source);
     // The options' own CPU-side rates: the CPU path's order; the hybrid's kernel for the rounds (none under mma).
     const int rounds = nvfp4_rounds_of(o->kernels);
-    r.cpu = o->expert_cpu_gpu_order && o->expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml;
+    r.cpu = o->cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml;
     r.exact = rounds == kNvfp4RoundsQ8 ? r.exact_q8 : rounds == kNvfp4RoundsVec ? r.exact_vec : 0;
     path = choose_expert_path(r);
     o->expert_path_chosen = true;
@@ -385,7 +387,7 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
                         "; not the CPU path: its offload plan exceeds the pinned host memory budget");
       } else if (o->host_room && !cpu_path_fits_host(bytes, o->host_room)) {
         path = choose_expert_path(r, false);
-        const char* what = o->expert_cpu_planes && o->expert_cpu_gpu_order && o->expert_cpu_kernels
+        const char* what = o->expert_cpu_planes && o->cpu_uses_gpu_order()
                                ? "the cold experts' planes"
                                : "the cold experts' planes and the CPU's copy of them";
         if (n > 0 && size_t(n) < sizeof(reason))

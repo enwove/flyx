@@ -771,7 +771,7 @@ int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room) {
 
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx,
-                   int32_t strata_from, uint64_t host_pageable_budget) {
+                   int32_t strata_from, std::optional<uint64_t> host_pageable_budget) {
   KvTiers t = tiers;
   t.method = budget.layout.method;
   t.method_arg = budget.layout.method_arg;
@@ -780,7 +780,7 @@ bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& 
                                                       : FLYX_STRATA_ADVISE;
   Budget b;  // the placer's notes; it reads the host budget
   b.host_budget = host_budget;
-  b.host_pageable_budget = std::min(host_pageable_budget, budget.host_pageable_budget);
+  b.host_pageable_budget = host_pageable_budget.value_or(budget.host_pageable_budget);
   const TierPlacer placer{api, bm, t, room, &b};
   std::string note;
   return placer.place(max_ctx > 0 ? max_ctx : budget.layout.max_ctx, layout, size, &note, false);

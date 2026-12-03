@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 #include "flyx/backend_abi.h"
@@ -99,7 +100,8 @@ bool nvfp4_expert_offload(const flyx_model_desc& d, int gpu_experts);
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after).  Not a file of
 // other GGML blocks beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor
 // flyx's own NVFP4 planes (FLYX_DT_NVFP4, which the CPU path's GPU order does not read).
-bool nvfp4_expert_file(const flyx_model_desc& d);
+// With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.
+bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
 // expert_path_rates.cpp sets them): on an NVFP4 expert file q8x, the q8 rounds, the exact SiTU and the CPU path in the
 // GPU's order, under which the mapped path, the hybrid and the CPU path give the same output at every placement (the
