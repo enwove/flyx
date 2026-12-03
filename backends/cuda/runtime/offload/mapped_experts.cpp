@@ -1154,7 +1154,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   } quiet(this, hybrid_.get());
   uint32_t moved = 0;
   bool short_of_room = false;
-  std::pair<Plane*, size_t> moving{};  // the page being moved
+  std::pair<Plane*, size_t> moving{nullptr, SIZE_MAX};  // the page being moved, if any
   std::string refusal;
   // A plane's pages on the device at a split by the load's aligned formula: every plane of a layer covers the same
   // complete resident slots (mapped_layer_resident_slots / mapped_plane_device_pages); every page where the layer
@@ -1188,6 +1188,10 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
     targets[i] = size_t(std::clamp<int64_t>(wanted[i], 0, int64_t(plane.hot.size())));
   }
   try {
+#ifdef _WIN32
+    // A retry may ask for the unchanged split. Finish any retained cleanup even when no plane moves.
+    if (model->opt.expert_relocate_batch) relocation_staging_.release();
+#endif
     // The planes giving pages back first: their room is the device's for the ones taking pages.
     for (const bool giving : {true, false}) {
       for (size_t i = 0; i < planes_.size(); ++i) {

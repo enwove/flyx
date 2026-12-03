@@ -622,11 +622,15 @@ ExpertRelocationStaging::~ExpertRelocationStaging() {
     std::fprintf(stderr, "flyx-cuda: the driver still refused expert staging cleanup at close (%d)\n", r);
 }
 
+void ExpertRelocationStaging::release() {
+  if (const auto r = CUresult(clear())) refused("cleaning up expert relocation staging", r);
+}
+
 void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
                            ExpertRelocationStaging& staging, size_t& changing,
                            const std::function<void(size_t)>& committed) {
   changing = SIZE_MAX;
-  if (const auto r = CUresult(staging.clear())) refused("cleaning up expert relocation staging", r);
+  staging.release();
   if (pages.empty()) return;
   const Vmm& v = vmm();
   std::vector<FreshExpertPage> fresh;
@@ -683,7 +687,7 @@ void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, 
     }
     // The fresh handles retain the copies. Clear staging before publishing any remaps so a failed cleanup
     // can leave the batch uncommitted, including when its handles came from the prefill loan pool.
-    if (const auto r = CUresult(staging.clear())) refused("cleaning up expert relocation staging", r);
+    staging.release();
     for (size_t i = 0; i < ready; ++i) {
       changing = pages[first + i];
       commit_expert_page(v, pieces, changing, fresh[i], to_device, lent);

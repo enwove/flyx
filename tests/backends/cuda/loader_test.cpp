@@ -925,8 +925,13 @@ void mapped_plane_alignment() {
             "a staging cleanup refusal leaves the loan return uncommitted");
     require(read_resident(m, nullptr) == resident_at_3, "a refused staging cleanup preserves the published residency");
     check_down();
-    // The retry retains the refused alias and tries to unmap it first. A single transient refusal there clears.
+    // Even the unchanged split reclaims the retained alias. The first unmap refuses once and the next succeeds.
     vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);
+    const int cleanup = api->set_expert_residency(m, 3, &cost);
+    const int retried_calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(cleanup == 0 && retried_calls == 2 && cost.pages == 0 && m->lent_pages.kept() == ws_handles.size(),
+            "the unchanged split retries cleanup of the retained alias without moving any loan pages");
 #endif
     const int returned = api->set_expert_residency(m, 6, &cost);
 #ifdef _WIN32

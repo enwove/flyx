@@ -784,6 +784,7 @@ struct ExpertRelocationStaging {
   ExpertRelocationStaging& operator=(const ExpertRelocationStaging&) = delete;
   ~ExpertRelocationStaging();
   int clear();  // zero on success, otherwise the driver's result, with unfinished cleanup retained
+  void release();  // throws PageMoveRefused while unfinished cleanup is still owned
 };
 // Relocate a plane's pages in order, reducing the batch size if its staging reservation is refused.
 // The callback publishes a committed page's residency and prompt aliases.
