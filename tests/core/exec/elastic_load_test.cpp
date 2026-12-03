@@ -4722,11 +4722,6 @@ void test_host_keep_engine_path(const std::string& model) {
   }
 }
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__)
-__attribute__((noinline))
-#endif
 void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated) {
   reset_hooks();
   const auto saved = delegated.prefill_rows_like;
@@ -4748,6 +4743,11 @@ void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated
         "a 257-token layer-major prompt keeps the one-row tail on the rounds' arithmetic");
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
 void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegated) {
   auto list_pc_files = [](const std::string& d) {
     std::vector<std::filesystem::path> out;
