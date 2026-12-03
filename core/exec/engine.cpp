@@ -5190,12 +5190,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             double resident_visit_ms = 0.0;
             double cold_bytes_per_token = -1.0;
             double resident_ms_per_token = 0.0;
+            bool resident_ms_valid = false;
             if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0) {
               mapped_rate = mi.mapped_read_bytes_per_ms;
               cold_host_share = mi.mapped_cold_host_share;
               resident_visit_ms = mi.mapped_resident_visit_ms;
               cold_bytes_per_token = mi.mapped_cold_bytes_per_token;
               resident_ms_per_token = mi.mapped_resident_ms_per_token;
+              resident_ms_valid = mi.mapped_resident_ms_valid != 0;
             }
             flyx_plan_facts pf{};
             const bool have_pf = api_->plan_facts && api_->plan_facts(bm_, &pf) == 0 && pf.path > 0;
@@ -5274,10 +5276,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // measure_reads()), apply a documented 90% fallback heuristic safety floor so plain_ms_est stays positive.
             constexpr double kFallbackReclaimShare = 0.9;
             const double measured_floor_ms =
-                resident_ms_per_token > 0.0
-                    ? resident_ms_per_token
-                    : ((resident_visit_ms > 0.0 && shape.moe_visits > 0) ? double(shape.moe_visits) * resident_visit_ms
-                                                                         : 0.0);
+                resident_ms_valid
+                    ? std::max(0.0, resident_ms_per_token)
+                    : (resident_ms_per_token > 0.0
+                           ? resident_ms_per_token
+                           : ((resident_visit_ms > 0.0 && shape.moe_visits > 0)
+                                  ? double(shape.moe_visits) * resident_visit_ms
+                                  : 0.0));
             const double max_reclaim_ms =
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;

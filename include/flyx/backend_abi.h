@@ -1385,8 +1385,11 @@ typedef struct {
    * 0 cold bytes. */
   double mapped_cold_bytes_per_token;
   /* ABI 76: measured lower bound on all-device 1-row MoE compute time per target decode token in milliseconds
-   * (0 when unmeasured), summing resident_visit_ms only across MoE visits matching the timed layer's shape/dtype. */
+   * (0 when unmeasured or when the timed layer's shape matched zero target visits), summing resident_visit_ms only
+   * across MoE visits matching the timed layer's shape/dtype.  When mapped_resident_ms_valid is nonzero, core trusts
+   * mapped_resident_ms_per_token directly (including a valid 0.0) without extrapolating mapped_resident_visit_ms. */
   double mapped_resident_ms_per_token;
+  int32_t mapped_resident_ms_valid, mapped_resident_ms_pad;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;

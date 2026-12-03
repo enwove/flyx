@@ -316,6 +316,7 @@ double g_mapped_cold_host_share = -1.0;
 double g_mapped_resident_visit_ms = 0.0;
 double g_mapped_cold_bytes_per_token = -1.0;
 double g_mapped_resident_ms_per_token = 0.0;
+int32_t g_mapped_resident_ms_valid = 0;
 struct HookPlanMeta {
   int width = 0;
   int drafter_kind = 0;  // 0 = plain/given, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_MTP, ...
@@ -866,6 +867,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
     out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     return 0;
   }
   if (!g_custom_memory) {
@@ -875,7 +877,9 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
       if (g_mapped_cold_host_share >= 0.0) out->mapped_cold_host_share = g_mapped_cold_host_share;
       if (g_mapped_resident_visit_ms > 0.0) out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
       if (g_mapped_cold_bytes_per_token >= 0.0) out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
-      if (g_mapped_resident_ms_per_token > 0.0) out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+      if (g_mapped_resident_ms_per_token > 0.0 || g_mapped_resident_ms_valid)
+        out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+      if (g_mapped_resident_ms_valid) out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     }
     return rc;
   }
@@ -891,6 +895,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
   out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
   out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+  out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
   return 0;
 }
 
@@ -1217,6 +1222,7 @@ void reset_hooks() {
   g_mapped_resident_visit_ms = 0.0;
   g_mapped_cold_bytes_per_token = -1.0;
   g_mapped_resident_ms_per_token = 0.0;
+  g_mapped_resident_ms_valid = 0;
   g_open_block_kinds.clear();
   g_plan_meta.clear();
   g_allow_adaptive_mock = false;
@@ -4121,6 +4127,20 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
     const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
     check(loaded && std::string_view(e.drafter()) != "none" && kept == 2 && tokens(e) == plain_ref,
           "m2 mapped_resident_ms_per_token overrides single-layer resident_visit_ms extrapolation (drafter=" +
+              std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
+  }
+  {  // M3: mapped_resident_ms_valid=1 with mapped_resident_ms_per_token=0.0 (e.g., measure_reads timed a differently
+     // shaped bank matching zero target visits) must NOT extrapolate mapped_resident_visit_ms across all target visits.
+    setup_moe(1.0, 20000, 8000);
+    g_mapped_resident_visit_ms = 18.0 / double(moe_visits);  // would cap reclaim <= 2 ms if extrapolated
+    g_mapped_resident_ms_per_token = 0.0;
+    g_mapped_resident_ms_valid = 1;
+    EngineOptions eo = base_opts();
+    Engine e;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    check(loaded && std::string_view(e.drafter()) == "none" && kept == 4 && tokens(e) == plain_ref,
+          "m3 mapped_resident_ms_valid=1 with 0 per-token floor suppresses resident_visit_ms extrapolation (drafter=" +
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
   test_moe_offload_reclaim_m3(packed_moe_df, plain_ref, delegated);

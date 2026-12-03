@@ -2747,9 +2747,13 @@ double ExpertAddressSpace::cold_bytes_per_token() const {
   return (any_target_bank || resident_routed_slots_ > 0) ? total_cold_bytes : -1.0;
 }
 
-double ExpertAddressSpace::resident_ms_per_token() const {
+double ExpertAddressSpace::resident_ms_per_token(bool* valid) const {
   std::lock_guard lock(mutex_);
-  if (resident_visit_ms_ <= 0.0 || !has_measured_shape_) return 0.0;
+  if (resident_visit_ms_ <= 0.0 || !has_measured_shape_) {
+    if (valid) *valid = false;
+    return 0.0;
+  }
+  if (valid) *valid = true;
   size_t matching = 0;
   for (const auto& p : pairs_)
     if (!p.is_draft && shape_of(p) == measured_shape_) ++matching;

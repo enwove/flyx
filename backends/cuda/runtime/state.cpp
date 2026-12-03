@@ -1643,7 +1643,9 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_cold_host_share = me.cold_host_share();
     out->mapped_resident_visit_ms = me.resident_visit_ms();
     out->mapped_cold_bytes_per_token = me.cold_bytes_per_token();
-    out->mapped_resident_ms_per_token = me.resident_ms_per_token();
+    bool resident_ms_valid = false;
+    out->mapped_resident_ms_per_token = me.resident_ms_per_token(&resident_ms_valid);
+    out->mapped_resident_ms_valid = resident_ms_valid ? 1 : 0;
   }
   return 0;
 }

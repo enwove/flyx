@@ -5099,6 +5099,49 @@ void mapped_offload_abi_metrics() {
     };
     run_mtp_case(prior_mtp.data(), /*expect_exact_base=*/false, "unobserved-draft");
     run_mtp_case(prior1.data(), /*expect_exact_base=*/true, "matched-prior-draft");
+
+    // 8) M3: When target MoE layers are fully resident at cap=E and only a differently shaped draft MTP MoE bank
+    //    (E_mtp=2*E, top_k=2) is split, measure_reads() times the MTP bank, which matches zero target visits.
+    //    memory() must report mapped_resident_visit_ms > 0, mapped_resident_ms_valid == 1, and
+    //    mapped_resident_ms_per_token == 0.0 so core does not extrapolate resident_visit_ms across target visits.
+    {
+      constexpr int E_mtp = 2 * E;
+      const std::vector<uint16_t> mtp_router2(size_t(E_mtp) * H, 0);
+      const std::vector<uint16_t> mtp_gu2(size_t(E_mtp) * 2 * I * H, 0);
+      const std::vector<uint16_t> mtp_down2(size_t(E_mtp) * H * I, 0);
+      std::vector<uint16_t> prior_mtp2(size_t(E_mtp), 100);
+      flyx_tensor_view tv_mr2{"mtp_r2", FLYX_DT_BF16, 2, {E_mtp, H}, mtp_router2.data(), mtp_router2.size() * 2};
+      flyx_tensor_view tv_mgu2{"mtp_gu2", FLYX_DT_BF16, 3, {E_mtp, 2 * I, H}, mtp_gu2.data(), mtp_gu2.size() * 2};
+      flyx_tensor_view tv_mdn2{"mtp_dn2", FLYX_DT_BF16, 3, {E_mtp, H, I}, mtp_down2.data(), mtp_down2.size() * 2};
+      flyx_weight mweights2[] = {{&tv_embed}, {&tv_norm},  {&tv_router}, {&tv_gu0},  {&tv_down0}, {&tv_gu1},
+                                 {&tv_down1}, {&tv_head},  {&tv_mgu2},   {&tv_mdn2}, {&tv_mfc},   {&tv_mq},
+                                 {&tv_hcn},   {&tv_hcd},   {&tv_hcu},    {&tv_hci},  {&tv_mr2}};
+      flyx_block mblocks2[11]{};
+      for (int i = 0; i < 11; ++i) mblocks2[i] = mblocks[i];
+      mblocks2[6].moe.n_experts = E_mtp;
+      mblocks2[6].moe.top_k = 2;
+      mblocks2[6].moe.router = 16;
+      mblocks2[6].moe.expert_prior = prior_mtp2.data();
+      flyx_model_desc md2 = md;
+      md2.weights = mweights2;
+      md2.n_weights = 17;
+      md2.blocks = mblocks2;
+
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(E);  // target E=32 fully resident; MTP E_mtp=64 split 32/64
+      flyx_bmodel* mm = nullptr;
+      require(api->open(&md2, &opts, &mm) == 0 && mm != nullptr,
+              "mapped_offload_abi_metrics: M3 open with resident target + split different-shape MTP");
+      flyx_memory_info mi{};
+      require(api->memory(mm, &mi) == 0, "mapped_offload_abi_metrics: M3 memory()");
+      api->close(mm);
+      require(mi.mapped_resident_visit_ms > 0.0 && mi.mapped_resident_ms_valid == 1 &&
+                  mi.mapped_resident_ms_per_token == 0.0,
+              "mapped_offload_abi_metrics: M3 reports valid=1 and per_token=0.0 when measured bank matches 0 target "
+              "visits");
+    }
   }
   std::filesystem::remove_all(tmp_dir, ec);
 }

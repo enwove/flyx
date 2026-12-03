@@ -190,8 +190,9 @@ public:
   // scored/observed routes are resident). Computed per physical mapped bank using exact visits, top_k, and stride.
   double cold_bytes_per_token() const;
   // Lower bound on all-device 1-row MoE compute time per target decode token (ms), summing resident_visit_ms across
-  // MoE visits matching the timed layer's shape/dtype (0 if unmeasured).
-  double resident_ms_per_token() const;
+  // MoE visits matching the timed layer's shape/dtype (0 if unmeasured or when no target visit matches; *valid is true
+  // whenever measure_reads() timed a layer with a recorded shape).
+  double resident_ms_per_token(bool* valid = nullptr) const;
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
