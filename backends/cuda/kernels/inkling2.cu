@@ -1220,7 +1220,8 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
 
 // ---- shortconv_res_mix_norm ---------------------------------------------------------------
 // Fused sublayer boundary for rounds (1..16 rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
-//   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm (F32/MoeQ8/AttnQ8Split).
+//   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm
+//   (F32/MoeQ8/AttnQ8Split/AttnQ8).
 // The H-float shared row forwards the rounded residual to AttnRes and its first mixed query to RMSNorm.
 // CL > 1: the row over a cluster of CL blocks (RowSpan), each thread the one-block row's thread tid, the residual
 // read back from x_dst and the mixed row from the block of the thread that mixed it; the host picks it for float4
@@ -1379,6 +1380,8 @@ __device__ __forceinline__ void
           put_q8<false>(norm_o, r, u * 16 + warp, v);
           const size_t at = size_t(r) * H + c;
           put(norm_o, at, at, v);
+        } else if constexpr (NORM == SublayerNorm::AttnQ8) {
+          put_q8<false>(norm_o, r, u * 16 + warp, __fmul_rn(unit, gain));
         }
       }
     }
@@ -1430,7 +1433,7 @@ SublayerVariant sublayer_variant(int requested) {
   return v;
 }
 
-using SublayerVariants = std::array<SublayerVariant, 12>;
+using SublayerVariants = std::array<SublayerVariant, 14>;
 
 SublayerVariants make_sublayer_variants(int cl) {
   using N = SublayerNorm;
@@ -1439,7 +1442,8 @@ SublayerVariants make_sublayer_variants(int cl) {
           sublayer_variant<N::F32, 1, 5>(cl), sublayer_variant<N::F32, 1, 10>(cl),
           sublayer_variant<N::MoeQ8, 1, 5>(cl), sublayer_variant<N::MoeQ8, 1, 10>(cl),
           sublayer_variant<N::AttnQ8Split, 1, 5>(cl), sublayer_variant<N::AttnQ8Split, 1, 10>(cl),
-          sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl)};
+          sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl),
+          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 1, 10>(cl)};
 }
 
 // The variants for a requested cluster size (KernelOptions::sc_cluster: 4 or 8, else one block), each size's
@@ -3753,6 +3757,9 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
     o.hi = parts.hi;
     o.mid = parts.mid;
     o.lo = parts.lo;
+  } else if (norm_mode == SublayerNorm::AttnQ8) {
+    if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8 needs H % 32 == 0");
+    o = split_out(L, rows, H, true);
   }
   // A row over a cluster of 8 SMs (float4 rows only: the one-block row's sums); option sc_cluster=1 keeps the
   // one-block row (4: 4 blocks).  RTX 5090, Inkling-2-Mini UD-IQ4_XS plain decoding 219.1 -> 222.2 tok/s.

@@ -134,6 +134,26 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, con
   }
 }
 
+// k_rmsnorm_q8<None> for the rows of up to kRoundGroupInputs inputs at once, grid (rows, ceil(n / 512), inputs): input
+// blockIdx.z's row blockIdx.x through that input's norm, written as the staged row inputs' rows before it and its
+// own (a group launch's layout, gemm_blocks_round_group).  A block does for its row what k_rmsnorm_q8's does: its bits.
+struct NormInputs {
+  const float* x[kRoundGroupInputs];
+  const float* w[kRoundGroupInputs];
+  int ldx[kRoundGroupInputs];
+  float offset[kRoundGroupInputs], eps[kRoundGroupInputs];
+};
+__global__ void __launch_bounds__(512) k_rmsnorm_q8_inputs(NormInputs in, Out o, int n) {
+  pdl_trigger();
+  const int g = blockIdx.z;
+  const float* xr = in.x[g] + size_t(blockIdx.x) * in.ldx[g];
+  const int grp = int(blockIdx.y) * 16 + int(threadIdx.x >> 5), i = 32 * grp + (threadIdx.x & 31);
+  const float wi = i < n ? in.w[g][i] : 0.f;
+  float xi = 0.f;
+  const float inv = rms_inv_spread(xr, n, in.eps[g], int(blockIdx.y), i, &xi);
+  if (i < n) put_q8<false, true>(o, g * int(gridDim.x) + int(blockIdx.x), grp, rms_value(xi, inv, in.offset[g], wi));
+}
+
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
 // ceil(n / 512)), every block the row's 1 / rms as k_rmsnorm does, then a value a thread: the bits of k_rmsnorm,
 // which ran a round's one row on one SM.
@@ -327,6 +347,28 @@ void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, flo
   o.mid = parts.mid;
   o.lo = parts.lo;
   k_rmsnorm_q8<Q8Also::Split><<<dim3(rows, ceil_div(n, 512)), 512, 0, L.st>>>(x, ldx, w, offset, eps, o, n, n);
+}
+
+void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L) {
+  if (inputs < 1 || inputs > kRoundGroupInputs || rows < 1 || rows > 16 || n <= 0 || n % 32)
+    throw std::runtime_error("rmsnorm_q8_inputs: expected 1..16 rows of complete Q8 groups of up to 3 inputs");
+  NormInputs ni{};
+  for (int g = 0; g < inputs; ++g) {
+    ni.x[g] = in[g].x;
+    ni.w[g] = in[g].w;
+    ni.ldx[g] = in[g].ldx;
+    ni.offset[g] = in[g].offset;
+    ni.eps[g] = in[g].eps;
+  }
+  // The inputs' rows one after the other, laid out as a round's (split_out's q8 rows of each input).
+  const Scratch& sc = scratch(L);
+  check_fits(size_t(inputs) * rows * n, sc.q8_round_cap, "a group's inputs in 8 bits");
+  Out o{nullptr, nullptr, nullptr, nullptr};
+  o.q8 = sc.q8;
+  o.q8_d = sc.q8_scale;
+  o.q8_sums = sc.q8_sums;
+  o.q8_k = n;
+  k_rmsnorm_q8_inputs<<<dim3(rows, ceil_div(n, 512), inputs), 512, 0, L.st>>>(ni, o, n);
 }
 
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,

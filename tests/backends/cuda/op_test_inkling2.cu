@@ -5059,6 +5059,9 @@ void test_inkling2_sublayer_fusion() {
       {16, 2592, 15, 1, Norm::AttnQ8Split, false, false, false},
       {16, 3072, 17, 3, Norm::AttnQ8Split, true, false, false},
       {16, 5120, 4, 3, Norm::AttnQ8Split, true, false, false},
+      {16, 2304, 9, 1, Norm::AttnQ8, false, false, false},
+      {16, 2592, 15, 1, Norm::AttnQ8, true, false, false},
+      {16, 5120, 4, 1, Norm::AttnQ8, false, true, false},
   };
   // The compact bank makes every legal state count and row count inexpensive to exercise.
   for (int m = 1; m <= 64; ++m)
@@ -5127,6 +5130,9 @@ void test_inkling2_sublayer_fusion() {
       rmsnorm_moe_q8(d_mix_ref, H, d_nw, noff, neps, d_ny_ref, H, R, H, msc_ref, tc.moe_mins, 0);
     else if (tc.norm == Norm::AttnQ8Split)
       rmsnorm_q8_split(d_mix_ref, H, d_nw, noff, neps, R, H, TL);
+    else if (tc.norm == Norm::AttnQ8)
+      rmsnorm_split(d_mix_ref, H, d_nw, noff, neps, R, H, TL, true);
+    const bool q8_rows = tc.norm == Norm::AttnQ8Split || tc.norm == Norm::AttnQ8;  // a round's 8-bit rows, with sums
 
     // Every prefix has the same causal ShortConv inputs. Only the strides between bank states and
     // between query outputs change. The separately launched operations at R give one oracle for all prefixes, and
@@ -5151,7 +5157,7 @@ void test_inkling2_sublayer_fusion() {
         CK(cudaMemset2D(d_rep_got + ch_off, ch_total * sizeof(float), 0x55, H * sizeof(float), rows));
         if (tc.direct)
           CK(cudaMemset2D(d_win_got + w_stride + ch_off, ch_total * sizeof(float), 0x55, H * sizeof(float), hist));
-        if (tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8Split) CK(cudaMemset(scratch_mem, 0x55, scratch_size));
+        if (tc.norm == Norm::MoeQ8 || q8_rows) CK(cudaMemset(scratch_mem, 0x55, scratch_size));
 
         SublayerPostConv spc{d_raw, d_cw, d_win_got, w_stride, kSlotCur, next_sel, kSkipNever,
                              d_rep_got, r_stride, kSlotCur, ch_off, ch_total, conv, tc.push};
@@ -5188,11 +5194,18 @@ void test_inkling2_sublayer_fusion() {
         for (int q = tc.norm == Norm::None ? 0 : 1; q < nq; ++q)
           check("mix q=" + std::to_string(q), d_mix_got + q * count, d_mix_ref + q * elems, count);
         if (tc.norm == Norm::F32 || tc.norm == Norm::MoeQ8) check("norm_y", d_ny_got, d_ny_ref, count);
-        if (tc.norm == Norm::MoeQ8 || tc.norm == Norm::AttnQ8Split) {
+        if (tc.norm == Norm::MoeQ8 || q8_rows) {
           check("Q8 bytes", scratch.q8, TL.scratch->q8, count);
           check("Q8 scales", scratch.q8_scale, TL.scratch->q8_scale, count / 32);
-          if (tc.moe_mins || tc.norm == Norm::AttnQ8Split)
-            check("Q8 sums", scratch.q8_sums, TL.scratch->q8_sums, count / 16);
+          if (tc.moe_mins || q8_rows) check("Q8 sums", scratch.q8_sums, TL.scratch->q8_sums, count / 16);
+        }
+        if (tc.norm == Norm::AttnQ8) {  // the 8-bit rows alone: no bf16 part
+          std::vector<uint8_t> part(count * sizeof(bf16));
+          CK(cudaMemcpy(part.data(), scratch.plane(0, rows, H, "the test"), part.size(), cudaMemcpyDeviceToHost));
+          if (std::any_of(part.begin(), part.end(), [](uint8_t b) { return b != 0x55; })) {
+            std::printf("  FAIL %s cluster=%d wrote a BF16 part\n", tag.c_str(), cluster);
+            ok = false;
+          }
         }
         if (tc.norm == Norm::AttnQ8Split)
           for (int i = 0; i < 3; ++i)

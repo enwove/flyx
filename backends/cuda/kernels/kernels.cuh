@@ -2059,6 +2059,16 @@ void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float e
 // (rmsnorm_split's q8 rows) and as the skinny GEMM's three bf16 parts, which lie apart in the scratch.
 void rmsnorm_q8_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n,
                       const Launch& L);
+// A round's 1..16 rows (n % 32 == 0) of up to kRoundGroupInputs inputs, each through its own norm, in 8 bits in one
+// launch: input g's rows the staged rows g rows .. of the scratch (rmsnorm_split's q8 rows of each input, the same
+// bits), as a group launch reads them (gemm_blocks_round_group).
+struct NormRows {
+  const float* x = nullptr;  // [rows][ldx]
+  int ldx = 0;
+  const float* w = nullptr;
+  float offset = 0.f, eps = 0.f;
+};
+void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const Launch& L);
 // An MLP's adapters' second products on gate and up (lora_up's, the same bits) taken by the SwiGLU as it reads them:
 // u [rows][ldu] (gate's at 0, up's at rank, unscaled), gate and up their b's [I, rank].  rank 0: none.
 struct LoraGlu {
@@ -2326,7 +2336,8 @@ struct KvShortConv {
 // Fused Inkling-2 sublayer boundary for rounds (1..16 rows, H <= 5120):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
 // Runs 1 block (512 threads) per row (zero redundant ShortConv/bank reads), bit-identical to
-// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8).
+// separate shortconv_pass + res_push + attn_res_mix + rmsnorm(_q8_split / _moe_q8; AttnQ8: rmsnorm_split's rows in
+// 8 bits alone, for projections that all read them so).
 struct SublayerPostConv {
   const float* post_raw = nullptr;
   const float* conv_w = nullptr;
@@ -2339,7 +2350,7 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
-enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split };
+enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split, AttnQ8 };
 struct MoeScratch;
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
