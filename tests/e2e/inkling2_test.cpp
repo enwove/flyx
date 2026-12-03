@@ -3,7 +3,7 @@
 // on self-contained synthetic GGUF models (no PyTorch/assets dependency):
 //   * Looped core (prelude + 3-pass core + postlude), AttnRes, cross-pass loop gates, ShortConv (static + dynamic),
 //     relative-position-bias attention (SWA ring + Global log-scaled), padded->unpadded vocab + softcap,
-//     sparse MoE (SiTU, 3D NVFP4 with per-expert .scale, MXFP4, Q2_0, Q8_0, BF16), and BF16/F32 sinks and taps.
+//     sparse MoE (SiTU, 3D NVFP4 with per-expert .scale, MXFP4, Q2_0, Q8_0, BF16), and BF16/F32/Q8_0 sinks and taps.
 //   * Gate 2: fusion=0 == fusion=1 bit-identical.
 //   * Gate 3: CUDA == float64 cpu_ref (greedy, seeded sampling with penalties, prefill chunking, rewind, edit).
 //   * Gate 4: Plain == DSpark speculative decoding (greedy & seeded sampling with penalties), CUDA graphs on/off,
@@ -363,6 +363,7 @@ struct TinySpec {
   bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
   bool gguf_experts = false;  // every layer's experts GGUF NVFP4 (even layers) or Q8_0 (odd): the CPU path's GPU order
   bool nvfp4_gate_q8_down = false;  // every layer's gate|up GGUF NVFP4 (>50% bytes) and down GGUF Q8_0
+  bool q8_attn = false;  // every attention projection, the sink and a global layer's taps Q8_0 (a mixed-quant file's)
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -515,7 +516,7 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
     const bool swa = c.is_swa[size_t(i)];
     const int extent = swa ? c.window : c.rel_extent;
     // Exercise both the split BF16 companion GEMM and the exact float32 control projection beside Q8 inputs.
-    const uint32_t companion_dt = mixed_quant && i % 3 != 1 ? kGgmlBF16 : kGgmlF32;
+    const uint32_t companion_dt = c.q8_attn ? kGgmlQ8_0 : mixed_quant && i % 3 != 1 ? kGgmlBF16 : kGgmlF32;
     if (swa) {
       add_vec(b + "attn_norm.weight", {uint64_t(c.H)}, 1.f, 0.1f);
     } else {
@@ -525,7 +526,9 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       add_mat(b + "attn_k_conv_proj.weight", c.conv * c.nkv, c.H, companion_dt, 0.05f);
       add_mat(b + "attn_v_conv_proj.weight", c.conv * c.nkv, c.H, companion_dt, 0.05f);
     }
-    const uint32_t attn_dt = mixed_quant ? (i % 3 == 0 ? kGgmlQ8_0 : i % 3 == 1 ? kGgmlMXFP4 : kGgmlQ2_0) : kGgmlBF16;
+    const uint32_t attn_dt = c.q8_attn    ? kGgmlQ8_0
+                             : mixed_quant ? (i % 3 == 0 ? kGgmlQ8_0 : i % 3 == 1 ? kGgmlMXFP4 : kGgmlQ2_0)
+                                           : kGgmlBF16;
     add_mat(b + "attn_q.weight", q_dim, c.H, attn_dt);
     add_mat(b + "attn_k.weight", kv_dim, c.H, attn_dt);
     add_mat(b + "attn_v.weight", kv_dim, c.H, attn_dt);
@@ -868,10 +871,16 @@ struct LoadOpts {
   int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
 };
 
+// FLYX_TEST_CUDA_OPTIONS: options every CUDA load of a run takes before its own (ctest's inkling2_cuda_pdl and
+// inkling2_cuda_no_pdl: the whole file with programmatic dependent launch on and off).  FLYX_BACKEND_OPTIONS would
+// reach the float64 backend's loads too, which take none of CUDA's options.
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, const LoadOpts& o = {}) {
   EngineOptions eo;
   eo.backend = backend;
   eo.backend_options = o.backend_opts;
+  if (backend == "cuda")
+    if (const std::string run = os::getenv_str("FLYX_TEST_CUDA_OPTIONS"); !run.empty())
+      eo.backend_options = eo.backend_options.empty() ? run : run + "," + eo.backend_options;
   eo.max_ctx = o.max_ctx;
   eo.prefill_chunk = o.prefill_chunk;
   eo.lookup = o.lookup;
@@ -5388,6 +5397,114 @@ int main(int argc, char** argv) {
       const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
       check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
             "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
+
+      // ---- 4b. Every dense projection Q8_0, the sinks and the taps too (ggml-org's Inkling-2-Mini NVFP4): a round's
+      // attention inputs where no projection has a floating-point companion ----
+      std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts\n");
+      {
+        TinySpec packed = spec;
+        packed.gguf_experts = true;
+        packed.q8_attn = true;
+        const auto path = dir / "tiny_inkling2_q8_proj.gguf";
+        write_tiny_inkling2(path, packed, true, 2006);
+        // Gate 2 on a plain round, a four-row round with a rejected draft and the round after a rewind, at every
+        // expert placement: the fused layers against the generic ones.
+        const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
+        test_fused_rounds(path, "Q8_0 projections", prompt, 0, 0, q8x, true);
+        // Every row of rounds of 1, 4, 8 and 16 rows (their drafts given: the generic layers' greedy tokens, all
+        // accepted): the logits of the generic layers bit for bit, with graphs and without them, with and without
+        // programmatic dependent launch.
+        std::vector<int32_t> want;
+        {
+          auto generic = load_engine(path.string(), "cuda", {.backend_opts = "head_cert=0,fusion=0"});
+          want = fresh_gen(*generic, prompt, 32, false);
+        }
+        std::vector<int32_t> cu_tokens;
+        auto rounds = [&](const std::string& opts) {
+          auto e = load_engine(path.string(), "cuda",
+                               {.speculative = true, .lookup = true, .backend_opts = "head_cert=0," + opts});
+          Session s(e.get());
+          std::string err;
+          if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+          const auto* api = e->api();
+          const int vocab = e->model().desc().vocab, prefix = int(prompt.size());
+          flyx_gen_params plain{};
+          plain.top_p = 1.f;
+          flyx_round_result r{};
+          if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+            throw std::runtime_error(api->last_error());
+          std::vector<int32_t> tokens(r.tokens, r.tokens + r.n_tokens);
+          std::vector<float> logits;
+          auto round = [&](flyx_plan* p, const flyx_gen_params& g, int rows) {
+            if (api->launch(p, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+            tokens.insert(tokens.end(), r.tokens, r.tokens + r.n_tokens);
+            for (int row = 0; row < rows; ++row) {
+              const size_t at = logits.size();
+              logits.resize(at + vocab);
+              if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+            }
+          };
+          round(e->round_plan(0), plain, 1);
+          for (size_t i = 0; i < e->lookup_widths().size(); ++i) {  // 3, 7 and 15 drafts
+            const int width = e->lookup_widths()[i];
+            if (tokens.size() + size_t(width) + 1 > want.size()) break;
+            flyx_gen_params given = plain;
+            given.drafts = want.data() + tokens.size();
+            given.n_drafts = width;
+            given.drafts_at = prefix + int(tokens.size());
+            round(e->lookup_plan(i), given, width + 1);
+          }
+          if (cu_tokens.empty()) cu_tokens = tokens;
+          check(tokens == cu_tokens, "Q8_0 projections: the rounds' tokens (" + opts + ")");
+          return logits;
+        };
+        const auto generic = rounds("fusion=0");
+        check(cu_tokens.size() == 30, "Q8_0 projections: rounds of 1, 4, 8 and 16 rows ran (" +
+                                          std::to_string(cu_tokens.size()) + " tokens)");
+        check(!generic.empty() && rounds("fusion=1") == generic,
+              "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows == generic logits");
+        check(rounds("graphs=0") == generic, "Q8_0 projections: launched kernel by kernel == generic logits");
+        check(rounds("pdl=0") == generic && rounds("pdl=1") == generic,
+              "Q8_0 projections: with and without programmatic dependent launch == generic logits");
+        // Gate 4.
+        auto cu = load_engine(path.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+        auto cu_dspark = load_engine(path.string(), "cuda",
+                                     {.speculative = true,
+                                      .prefill_chunk = 32,
+                                      .drafter = "dspark",
+                                      .drafter_files = {dspark_q8.string()}});
+        const auto greedy = fresh_gen(*cu, prompt, 24, false), sampled = fresh_gen(*cu, prompt, 24, true);
+        check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, false), greedy),
+              "Q8_0 projections Gate 4: Q8 DSpark greedy == cuda plain");
+        check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, true), sampled),
+              "Q8_0 projections Gate 4: Q8 DSpark sampled+penalties == cuda plain");
+        // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
+        // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
+        // rounds its input to 8 bits, where the mixed file's check (15 of 16) has a third of them: 14 of 16 here
+        // (RTX PRO 6000), the generic layers' count too (their logits are these, bit for bit).
+        TinySpec mixed = spec;
+        mixed.q8_attn = true;
+        const auto mixed_path = dir / "tiny_inkling2_q8_proj_mixed.gguf";
+        write_tiny_inkling2(mixed_path, mixed, true, 2007);
+        auto ref = load_engine(mixed_path.string(), "cpu_ref");
+        auto cu_mixed = load_engine(mixed_path.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+        auto cu_mixed_dspark = load_engine(mixed_path.string(), "cuda",
+                                           {.speculative = true,
+                                            .prefill_chunk = 32,
+                                            .drafter = "dspark",
+                                            .drafter_files = {dspark_q8.string()}});
+        const int agree = teacher_forced_matches(*cu_mixed, prompt, fresh_gen(*ref, prompt, 16, false));
+        check(agree >= 13, "Q8_0 projections, mixed experts: cuda teacher-forced vs cpu_ref (" +
+                               std::to_string(agree) + "/16)");
+        {
+          auto generic = load_engine(mixed_path.string(), "cuda",
+                                     {.prefill_chunk = 32, .backend_opts = "head_cert=0,fusion=0"});
+          check(fresh_gen(*generic, prompt, 24, false) == fresh_gen(*cu_mixed, prompt, 24, false),
+                "Q8_0 projections, mixed experts Gate 2: fusion=0 == fusion=1");
+        }
+        check(same_tokens(fresh_gen(*cu_mixed_dspark, prompt, 24, false), fresh_gen(*cu_mixed, prompt, 24, false)),
+              "Q8_0 projections, mixed experts Gate 4: Q8 DSpark greedy == cuda plain");
+      }
 
       // ---- 5. FP8 KV, 2/3-bit StrataFlux, auto switch, host-RAM windowed prefill, and DSpark KV rings ----
       std::printf("Inkling-2 FP8 KV, StrataFlux (2/3-bit & auto), windowed prefill, and DSpark KV rings\n");

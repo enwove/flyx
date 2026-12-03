@@ -937,6 +937,14 @@ if(TARGET flyx-cuda)
   add_test(NAME cuda_ops COMMAND cuda_op_test)
   add_dependencies(inkling2_test flyx-cuda)
   flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda)
+  # The same run with programmatic dependent launch on and off in every CUDA load (golden_cuda_pdl's and
+  # golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one before it wrote ahead of
+  # its wait fails the run's own checks (fused against generic logits, DSpark against plain decoding, cpu_ref).
+  # The run's own variable, not FLYX_BACKEND_OPTIONS: its float64 loads take none of CUDA's options.
+  flyx_register_test(inkling2_cuda_pdl inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_pdl cuda)
+  flyx_register_test(inkling2_cuda_no_pdl inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_no_pdl cuda)
+  set_tests_properties(inkling2_cuda_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=1)
+  set_tests_properties(inkling2_cuda_no_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=0)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
