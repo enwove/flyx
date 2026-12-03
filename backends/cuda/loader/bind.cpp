@@ -38,8 +38,8 @@ void expect(bool ok, const std::string& what) {
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
 bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
-  const bool q8x = nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
-                   bo.kernels.moe_situ == kSituExact && bo.cpu_uses_gpu_order();
+  const bool q8x = nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 && bo.kernels.moe_situ == kSituExact &&
+                   bo.cpu_uses_gpu_order() && nvfp4_expert_file(d, /*require_q8_inputs=*/true);
   return bo.expert_split_strict || !q8x;
 }
 
@@ -2841,6 +2841,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
   // The resolved plan may fall back to CPU archives even when the options requested mapped pages.
+  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (offload.cold.pairs)
     out->cold_path = int32_t(ExpertPath::cpu);
   else if (offload.direct)

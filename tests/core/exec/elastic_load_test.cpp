@@ -323,6 +323,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   *out = {};
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (g_cost_fit_splits && opts->gpu_experts_plus_one)
     g_cost_fit_splits->push_back(int(opts->gpu_experts_plus_one - 1));
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
@@ -3622,6 +3623,34 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
       check(ok && kept < 4 && g_open_calls == 2,
             "post-open joint-fit passes pg_left as host_pageable_budget (not max_ctx) and reopens at fewer experts "
             "(kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {
+      reset_hooks();
+      g_expert_caps = g_cpu_experts = g_split_memory = g_strata = true;
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+      g_total_vram = 16ull << 30;
+      g_dspark_bytes = 0;  // only the real session's extra device bytes surprise the estimate
+      g_extra_fn = [](int, bool, bool) -> uint64_t { return 256ull << 20; };
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    4096 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      auto eo = request_plans_options("expert_path=cpu,expert_cpu_kernels=0");
+      eo.joint_fit = "on";
+      eo.ctx_given = true;
+      eo.drafter = "dspark";
+      eo.speculative = true;
+      eo.drafter_files = {(std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf").string()};
+      eo.plan_switch = "off";
+      Engine drafted;
+      std::string err;
+      const bool ok = drafted.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && std::string(drafted.drafter()) == "dspark" && kept == 4 && g_open_calls == 1 &&
+                drafted.kv_layout().device_positions < eo.max_ctx,
+            "post-open joint fit keeps full expert residency beside DSpark with generic CPU dots (kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
   }

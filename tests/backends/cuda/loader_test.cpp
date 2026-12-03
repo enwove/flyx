@@ -3623,6 +3623,7 @@ void separate_gate_up_cpu_offload() {
     flyx_load_estimate est{};
     require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
     require(est.experts_per_layer == E && est.cpu_experts == 0 && est.cold_path == int32_t(ExpertPath::cpu) &&
+                est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
                 est.offload_pinned_bytes == sep_plan.pinned_bytes && est.offload_pinned_bytes > 0,
             "NVFP4 separate_gate_up q8x reports GPU-identical arithmetic and a pinned CPU archive");
     if (planes == 0)
@@ -3671,6 +3672,21 @@ void separate_gate_up_cpu_offload() {
   flyx_tensor_view tv_gate_q8{"gate_q8", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, q8_gu.data(), q8_gu.size()};
   flyx_tensor_view tv_up_q4{"up_q4", FLYX_DT_GGML_Q4_0, 3, {E, I, H}, q4_up.data(), q4_up.size()};
   flyx_tensor_view tv_dn_q8{"dn_q8", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, q8_dn.data(), q8_dn.size()};
+  flyx_weight weights_nvfp4_q8[] = {
+      {&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate}, {&tv_up}, {&tv_dn_q8}, {&tv_head},
+  };
+  flyx_model_desc d_nvfp4_q8 = d;
+  d_nvfp4_q8.weights = weights_nvfp4_q8;
+  flyx_open_options opts_nvfp4_q8{};
+  opts_nvfp4_q8.options = "expert_path=cpu,expert_profile=0,blocks=packed";
+  opts_nvfp4_q8.gpu_experts_plus_one = flyx_encode_cap(4);
+  for (int act : {FLYX_ACT_Q8, FLYX_ACT_FORMAT}) {
+    weights_nvfp4_q8[5].activations = act;
+    flyx_load_estimate est{};
+    require(estimate_load(&d_nvfp4_q8, &opts_nvfp4_q8, 0, 0, &est) == 0 &&
+                bool(est.cpu_experts) == (act == FLYX_ACT_FORMAT),
+            "mixed NVFP4/Q8_0 q8x is placement-invariant only with Q8_0 inputs in Q8");
+  }
   flyx_weight weights_mix[] = {
       {&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate_q8}, {&tv_up_q4}, {&tv_dn_q8}, {&tv_head},
   };

@@ -305,7 +305,9 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   o->expert_cpu_gpu_order = c.cpu_gpu_order;
   if (!why || !file) return;
   const char* rounds[] = {"mma", "vec", "q8"};
-  *why = std::string(c.rounds == kNvfp4RoundsQ8 && c.exact_situ && o->cpu_uses_gpu_order() ? "q8x" : "not q8x") +
+  const bool q8x = c.rounds == kNvfp4RoundsQ8 && c.exact_situ && o->cpu_uses_gpu_order() &&
+                   nvfp4_expert_file(d, /*require_q8_inputs=*/true);
+  *why = std::string(q8x ? "q8x" : "not q8x") +
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
          (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=" + (c.cpu_gpu_order ? "gpu" : "ggml") +

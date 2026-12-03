@@ -1752,13 +1752,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       mapped = mapped_only_pinned(model, opts, est.dense_layers, free, total);
     return Fitter::classify_offload(est, {0, layers}, {0, est.dense_layers}, mapped);
   };
-  auto host_after_offload = [](Fitter::HostRoom room, Fitter::OffloadHostBytes from, Fitter::OffloadHostBytes to)
-      -> std::optional<Fitter::HostRoom> {
-    const uint64_t mapped = to.pool_pinned - std::min(to.pool_pinned, from.pool_pinned);
-    const uint64_t ordinary = to.non_pool - std::min(to.non_pool, from.non_pool);
-    if (!room.fits(mapped, ordinary)) return std::nullopt;
-    return room.minus(ordinary).minus_mapped(mapped);
-  };
   struct WeightEstimate {
     uint64_t device;
     Fitter::OffloadHostBytes host;
@@ -2932,7 +2925,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const int64_t ws = int64_t(double(ws_now) * double(rows) / double(prefill_chunk_));
       const int64_t grows = int64_t(w->device) - int64_t(base_w.device) + ws - int64_t(ws_now);
       const int64_t room = int64_t(budget_.sessions_room) - grows;
-      const auto host_left = host_after_offload(host, base_w.host, w->host);
+      const auto host_left = Fitter::host_after_reopen(host, base_w.host, w->host, at.ram);
       if (room <= 0 || !host_left) return c;
       flyx_seq_layout l{};
       flyx_seq_size s{};
@@ -4350,7 +4343,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             auto opts = make_open_options();
             opts.gpu_experts_plus_one = flyx_encode_cap(experts);
             flyx_load_estimate e{};
-            if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0) return std::nullopt;
+            if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0 || e.cpu_experts) return std::nullopt;
             return WeightEstimate{e.weights_bytes + e.min_runtime_bytes,
                                   offload_host(*model_, e, opts, free, total, host.pinned > host.pageable)};
           };
@@ -4360,7 +4353,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           for (int n = have - 1; held && n >= 0; --n) {
             const auto w = weights_at(n);
             if (!w || w->device >= held->device) continue;
-            const auto host_left = host_after_offload(host, held->host, w->host);
+            const auto host_left = Fitter::host_after_reopen(host, held->host, w->host, attempt_tiers.ram);
             flyx_seq_layout l{};
             flyx_seq_size s{};
             if (!host_left ||
