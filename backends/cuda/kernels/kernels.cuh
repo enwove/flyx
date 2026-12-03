@@ -244,6 +244,8 @@ struct KernelOptions {
   bool attn_gqa_block = true;      // ... a block takes a key/value head's whole query group (each key tile read once)
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
+  bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
+                                   // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
@@ -2387,7 +2389,16 @@ struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;
   float* state = nullptr;  // [rows][nh][kFlashStateFloats(hd)]: M, L, A[hd] carried across windows
   bool first = true, last = true;
+  // A prompt pass without key windows (state null) whose rows have keys beyond the bias extent: room for the rows'
+  // softmax state, [rows][nh][kFlashStateFloats(hd)], with which the far key tiles run on a kernel of their own
+  // (option attn_far_tiles; rel_far_pass says which passes gain).  Null: every tile on one kernel.  The same bits.
+  float* far_state = nullptr;
 };
+// Whether a prompt pass of `rows` rows from `position` gains from the far kernel: its last rows have kRelFarKeys
+// keys or more beyond the bias extent.  A group of 16 rows with fewer such keys than a few hundred gains nothing
+// from them (the state it hands between the two kernels costs as much), and one without any takes no part in it.
+constexpr int kRelFarKeys = 512;
+bool rel_far_pass(int position, int rows, int rel_extent, int window);
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.
 // q8 (a round's 1..16 rows, out == nullptr, no window state): the outputs in 8 bits where the output projection

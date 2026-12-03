@@ -7,7 +7,8 @@
 //   the global visit's far key tiles alone (keys at least the bias extent before every row, their softmax state
 //   written as a pass of key windows carries it),
 // each over binary16 and FP8 caches and under each block shape (a KV head's query group a block, a head a block,
-// and what this GPU's tuning table takes): ms a launch and TFLOPS of the QK^T and PV products, to hold against the
+// and what this GPU's tuning table takes), the global visit also with the far key tiles on their own kernel (option
+// attn_far_tiles, the softmax state lent): ms a launch and TFLOPS of the QK^T and PV products, to hold against the
 // card's tensor-core peak (cuda_bench mma).
 // With `probe`: the f16 tensor-core instruction's rate by the warps a block and the independent sums a warp has in
 // flight: what a kernel's warps an SM and dependency chains can reach of that peak.
@@ -178,8 +179,9 @@ void bench_relflash(int argc, char** argv) {
     KvRef ring_kv = fp8 ? KvRef{K8, V8, ks, vs} : KvRef{Kr, Vr, nullptr, nullptr};  // FP8: the ring's slots of K8, V8
     ring_kv.ring = ring;
     const KvRef kv = fp8 ? KvRef{K8, V8, ks, vs} : KvRef{K, V, nullptr, nullptr};
-    std::printf("\n%s caches, %d rows at %d: ms a launch (TFLOPS)\n%-28s %22s %22s %22s\n", fp8 ? "FP8" : "binary16",
-                rows, ctx, "block shape", "sliding window", "global", "global, far tiles");
+    std::printf("\n%s caches, %d rows at %d: ms a launch (TFLOPS)\n%-28s %22s %22s %22s %22s\n",
+                fp8 ? "FP8" : "binary16", rows, ctx, "block shape", "sliding window", "global", "global, far kernel",
+                "far tiles alone");
     const double flop_swa = 4.0 * double(rows) * window * nh * hd;
     const double flop_global = 4.0 * (double(rows) * ctx + double(rows) * (rows + 1) / 2) * nh * hd;
     const double flop_far = 4.0 * double(rows) * far_keys * nh * hd;
@@ -192,8 +194,14 @@ void bench_relflash(int argc, char** argv) {
         rel_attention(q, r, kv, bias, sink, nh, nullptr, 0, nh, nkv, hd, d_rel, extent, 0, rows, P, out, nh * hd,
                       nullptr, 8, s.L);
       }, 3);
-      std::printf("%-28s %10.3f (%6.1f)    %10.3f (%6.1f)   ", s.name, swa, flop_swa / (swa * 1e9), global,
-                  flop_global / (global * 1e9));
+      RelWindow lent;
+      lent.far_state = state;
+      const double split = time_ms([&] {
+        rel_attention(q, r, kv, bias, sink, nh, nullptr, 0, nh, nkv, hd, d_rel, extent, 0, rows, P, out, nh * hd,
+                      nullptr, 8, s.L, 0, lent);
+      }, 3);
+      std::printf("%-28s %10.3f (%6.1f)    %10.3f (%6.1f)    %10.3f (%6.1f)   ", s.name, swa, flop_swa / (swa * 1e9),
+                  global, flop_global / (global * 1e9), split, flop_global / (split * 1e9));
       if (far_keys > 0) {
         const RelWindow far{0, far_keys, state, true, false};
         const double ms = time_ms([&] {

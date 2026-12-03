@@ -990,6 +990,15 @@ void test_inkling2_rel_attn() {
       // The head shape the tuning tables name ([[rel_flash]]: 24 query heads over 8 KV heads), both cache types
       {"swa ring f16 hd128 24/8 R=40", 24, 8, 128, 16, 32, 32, 96, 110, 40, false},
       {"swa ring fp8 hd128 24/8 R=40", 24, 8, 128, 16, 32, 32, 96, 110, 40, true},
+      // Global passes with key tiles beyond the bias extent (option attn_far_tiles): that shape; a pass that starts
+      // before the extent, so that its first groups of 16 rows have no far tile and a block's groups differ in
+      // theirs; and one with 33 far tiles, a last block of 6 rows
+      {"global f16 hd128 24/8 R=40 far", 24, 8, 128, 16, 32, 0, 0, 200, 40, false},
+      {"global fp8 hd128 24/8 R=40 far", 24, 8, 128, 16, 32, 0, 0, 200, 40, true},
+      {"global f16 G3 hd128 R=150 from 40", 6, 2, 128, 16, 64, 0, 0, 40, 150, false},
+      {"global fp8 G3 hd128 R=150 from 40", 6, 2, 128, 16, 64, 0, 0, 40, 150, true},
+      {"global f16 G3 hd128 R=70 far 1100", 6, 2, 128, 16, 32, 0, 0, 1100, 70, false},
+      {"global fp8 G3 hd128 R=70 far 1100", 6, 2, 128, 16, 32, 0, 0, 1100, 70, true},
   };
   // Two KV heads exercise the cache/scales' head stride while keeping the long float64 checks inexpensive.
   for (bool fp8 : {false, true}) {
@@ -1332,6 +1341,51 @@ void test_inkling2_rel_attn() {
                     down(d_os, size_t(c.rows) * q_dim), got_o);
       }
       staged.tuning = opts(TL).tuning;
+      // attn_far_tiles (head dim 128, three query heads a KV head, no window): each group of 16 rows' key tiles beyond
+      // the bias extent on the far kernel, the rest from the softmax state it leaves, lent by the caller
+      // (RelWindow::far_state, poisoned first): alone, with the group block, and with every option, on one-head
+      // blocks and the group's; without the option the state stays untouched.
+      if (c.hd == 128 && c.nh == 3 * c.nkv && c.window == 0) {
+        const size_t state_n = size_t(c.rows) * c.nh * kFlashStateFloats(c.hd);
+        float* d_fs = dev<float>(state_n);
+        RelWindow far;
+        far.far_state = d_fs;
+        auto with_far = [&](const char* what) {
+          CK(cudaMemset(d_fs, 0xFF, state_n * sizeof(float)));
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls, 0, far);
+          expect_bits(std::string("rel_attn ") + what + " == generic " + c.name, down(d_os, size_t(c.rows) * q_dim),
+                      got_o);
+        };
+        staged = opts(TL);
+        with_far("far_state without attn_far_tiles");
+        const Vec state = down(d_fs, state_n);
+        const bool untouched = std::all_of(state.begin(), state.end(), [](double v) { return v != v; });
+        std::printf("  %-4s rel_attn without attn_far_tiles leaves the lent state alone (%s)\n", untouched ? "ok" : "FAIL",
+                    c.name);
+        g_fail += !untouched;
+        staged.attn_far_tiles = true;
+        with_far("attn_far_tiles");
+        staged.attn_gqa_block = true;
+        with_far("attn_far_tiles + gqa_block");
+        staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = true;
+        with_far("attn_far_tiles + gqa_block + rb_stage + kv_prefetch + full_tiles");
+        staged.attn_gqa_block = false;
+        with_far("attn_far_tiles + rb_stage + kv_prefetch + full_tiles");
+        // Class K with the far kernel: a pass cut in two has other groups of 16 rows, so other far tiles a row.
+        constexpr int far_cut = FLYX_MAX_ROWS + 1;
+        if (c.rows >= 2 * far_cut) {
+          for (int start : {0, far_cut}) {
+            const int count = start == 0 ? far_cut : c.rows - far_cut;
+            rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
+                          c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window,
+                          count, P, d_os + start * q_dim, q_dim, d_part, splits, Ls, start, far);
+          }
+          expect_bits(std::string("rel_attn attn_far_tiles cut vs whole ") + c.name, down(d_os, got_o.size()), got_o);
+        }
+        cudaFree(d_fs);
+        staged = opts(TL);
+      }
       // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer, FP8 caches):
       // blocks_stage's bits of the generic kernel's float32 rows (d_out), with no options and with every attention
       // option; binary16 caches refuse them (the layer does not ask)
@@ -1355,20 +1409,33 @@ void test_inkling2_rel_attn() {
         CK(cudaMemcpy(q_want.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(d_want.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
         staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
-        for (const Launch* lq : {&TL, &Ls}) {
+        staged.attn_far_tiles = true;
+        float* d_fs = dev<float>(size_t(c.rows) * c.nh * kFlashStateFloats(c.hd));
+        RelWindow far;  // the far kernel too, where the case has its tiles
+        far.far_state = d_fs;
+        const struct {
+          const Launch* L;
+          const RelWindow* win;
+          const char* what;
+        } q8_runs[] = {{&TL, nullptr, "no options"},
+                       {&Ls, nullptr, "every attention option"},
+                       {&Ls, &far, "every attention option, far state lent"}};
+        for (const auto& run : q8_runs) {
           CK(cudaMemset(TL.scratch->q8, 0x55, n));
           CK(cudaMemset(TL.scratch->q8_scale, 0xFF, n / 32 * 4));
           rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
-                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, *lq, 0, {}, true);
+                        c.rel_extent, c.window, c.rows, P, nullptr, q_dim, d_part, splits, *run.L, 0,
+                        run.win ? *run.win : RelWindow{}, true);
           CK(cudaGetLastError());
           CK(cudaMemcpy(q_got.data(), TL.scratch->q8, n, cudaMemcpyDeviceToHost));
           CK(cudaMemcpy(d_got.data(), TL.scratch->q8_scale, n / 32 * 4, cudaMemcpyDeviceToHost));
           const bool same = q_got == q_want &&
                             std::memcmp(d_got.data(), d_want.data(), d_got.size() * sizeof(float)) == 0;
           std::printf("  %-4s rel_attn flash 8-bit output rows == blocks_stage of the float32 rows (%s, %s)\n",
-                      same ? "ok" : "FAIL", c.name, lq == &TL ? "no options" : "every attention option");
+                      same ? "ok" : "FAIL", c.name, run.what);
           g_fail += !same;
         }
+        cudaFree(d_fs);
       }
       cudaFree(d_os);
     }

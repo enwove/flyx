@@ -949,6 +949,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
       kernel_flag_opt("attn_gqa_block", &KernelOptions::attn_gqa_block),
       kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
+      kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
