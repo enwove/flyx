@@ -1676,10 +1676,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // already holds (the MoE's sublayer boundary, router and routing): a one-row round's as its attention ends, beside
   // the output projection; those of a round of more rows, whose output projection they would slow by more than they
   // gain, once that is done.  Beside the Q/K/V projections or the attention they and those kernels wait on each
-  // other.  RTX PRO 6000, Inkling-2-Mini NVFP4 with DSpark, ms a round: 3 rows 8.00 with no requests, 7.63 with
-  // them; one row 5.37 with none, 4.98 with them, 5.07 with them held until the output projection is done.  Where
-  // a round of 3 rows sends them, in a build that could send them at each point: at once 7.73, as the attention
-  // starts 7.82, as it ends 7.70, once the output projection is done 7.50, against 8.06 with none.
+  // other.  How many experts a GPU asks for is its tuning table's (guess_experts, prefetch_experts: measured as the
+  // head of variants/sm120/tables/rtxpro6000.toml says).
   // Each guess consumes the residual on the expert stream. Only that read must finish before an in-place ShortConv
   // or the next layer can reuse the row/bank. Prefetching weights can continue.
   bool expert_read_pending = false;
