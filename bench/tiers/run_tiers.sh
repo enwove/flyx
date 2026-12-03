@@ -410,6 +410,7 @@ pack() {
     if [ "$name" = "$tier" ]; then found=1; break; fi
   done
   [ -n "$found" ] || { echo "pack: no tier $tier in $CONFIG" >&2; return 2; }
+  lock_tiers "$tier" || return 1
   if [ $# -eq 0 ]; then  # the measured order
     local measured
     measured=$(python3 "$HERE/tiers_table.py" --order "$OUT" "$tier" --choosers "$(choosers)" \
@@ -436,11 +437,11 @@ pack() {
     words+=("$word") named+=("$d=$word") files+=("$@")
     [ -n "$first_flags" ] || first_flags=$flags
   done
-  # The file is packed into unverified/<this run's PID>/ (another pack of the tier running beside it has its own),
-  # beside the logs of its runs, and moved into pack/ (what manifest and verify read, its drafters from its own header)
-  # once its texts matched: a pack that fails leaves no file of the tier there. Its logs move to pack/ once it has
-  # decided, under the names the messages give.
-  local flyx_name rec=() stage=$dir/unverified/$$
+  # The file is packed into unverified/<TIER>/ (this pack's alone: lock_tiers), beside the logs of its runs, and moved
+  # into pack/ (what manifest and verify read, its drafters from its own header) once its texts matched: a pack that
+  # fails or is stopped leaves no file of the tier there, and the next pack of the tier starts its stage over. Its
+  # logs move to pack/ once it has decided, under the names the messages give.
+  local flyx_name rec=() stage=$dir/unverified/$tier
   flyx_name=$(basename "${file%.gguf}").flyx
   local packed=$stage/$flyx_name
   rm -rf "$stage"
@@ -465,8 +466,7 @@ pack() {
   if [ ${#named[@]} -eq 0 ]; then
     echo "$tier: packed with no drafter, nothing to compare it with"
     pack_logs "$stage" "$dir" "$tier" || return 1
-    mv "$packed" "$dir/$flyx_name" ||
-      { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
+    mv "$packed" "$dir/$flyx_name" || { echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
     rm -rf "$stage"
     return 0
   fi
@@ -475,10 +475,10 @@ pack() {
   for wl in code cache list reason; do
     set_workload_args "$wl"
     # prompt lookup off in both drafted runs: the packed file's drafts are then its drafter's (--drafted), and the two
-    # speeds compare
+    # speeds compare; its rounds (--rounds) beside its log, as --drafted reads them
     run_start "$stage/$tier.packed.$wl.err" "pack $tier $wl: the packed file"
-    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup > "$stage/$tier.packed.$wl.out" \
-      2>> "$stage/$tier.packed.$wl.err"
+    "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup --rounds "$stage/$tier.packed.$wl.rounds" \
+      > "$stage/$tier.packed.$wl.out" 2>> "$stage/$tier.packed.$wl.err"
     a=$?
     # shellcheck disable=SC2086  # flags are words
     "$BIN/flyx" run "$path" "${workload_args[@]}" $flags --no-lookup > "$stage/$tier.gguf.$wl.out" \
@@ -495,8 +495,8 @@ pack() {
     fi
     # Equal texts do not show that it drafted (greedy decoding is the same with any drafter or none): the packed file
     # must say it took its first recommended drafter (this GPU gives every drafter the context asked) and neither
-    # dropped it nor took another, and its decode's report must be complete and give drafts, no round of prompt
-    # lookup's (tiers_table.py --drafted).
+    # dropped it nor took another, its decode's report must be complete with no round of prompt lookup's, and its
+    # rounds must give that drafter's drafts (tiers_table.py --drafted).
     if ! python3 "$HERE/tiers_table.py" --drafted "$stage/$tier.packed.$wl.err" "$word"; then
       echo "  $tier $wl: the packed file did not draft with its recommended drafter $word" \
         "(see $dir/$tier.packed.$wl.err)" | tee -a "$dir/mismatches.txt" >&2
@@ -507,16 +507,34 @@ pack() {
   done
   pack_logs "$stage" "$dir" "$tier" || return 1
   [ -n "$ok" ] || { echo "pack: $tier: $packed stays unverified, not in $dir" >&2; return 1; }
-  mv "$packed" "$dir/$flyx_name" ||
-    { rm -f "$dir/$flyx_name"; echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
+  mv "$packed" "$dir/$flyx_name" || { echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
   rm -rf "$stage"
   echo "$tier: $dir/$flyx_name"
 }
 
-# pack_logs STAGE DIR TIER: a pack's logs of TIER (flyx pack's, its runs'), written in its STAGE, moved to DIR under
-# the same names; 1 where they could not be
+# pack_logs STAGE DIR TIER: a pack's logs of TIER (flyx pack's, its runs' and their rounds), written in its STAGE,
+# moved to DIR under the same names in place of an earlier pack's; 1 where they could not be
 pack_logs() {
-  mv -f "$1/$3".*.out "$1/$3".*.err "$2/" || { echo "pack: $3: its logs not moved from $1 into $2" >&2; return 1; }
+  local f
+  rm -f "$2/$3".pack.{out,err} "$2/$3".{packed,gguf,plain}.*.{out,err,rounds}
+  for f in "$1/$3".*.out "$1/$3".*.err "$1/$3".*.rounds; do
+    [ -e "$f" ] || continue
+    mv -f "$f" "$2/" || { echo "pack: $3: its logs not moved from $1 into $2" >&2; return 1; }
+  done
+}
+
+# lock_tiers TIER...: each TIER's $OUT/pack/.lock.<TIER> locked (flock, exclusive) until this script exits, on file
+# descriptors 10 and up: a pack of a tier replaces the file and logs a verify of it reads, and two packs or verifies
+# of one tier would mix theirs. None waits: 1, said, where another holds one.
+lock_tiers() {
+  local fd=10 t locked=" "
+  mkdir -p "$OUT/pack" || return 1
+  for t in "$@"; do
+    case $locked in *" $t "*) continue ;; esac
+    eval "exec $fd>> \"\$OUT/pack/.lock.\$t\"" || return 1
+    flock -n "$fd" || { echo "another pack or verify of $t is running" >&2; return 1; }
+    locked+="$t " fd=$((fd + 1))
+  done
 }
 
 # drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
@@ -598,12 +616,13 @@ verify() {
     known=$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')
     [ -n "$known" ] || { echo "verify: no tier $t in $CONFIG" >&2; return 2; }
   done
+  lock_tiers "${tiers[@]}" || return 1  # all of them, to the check of every load against cards.json below
   mkdir -p "$dir"
   header | tee "$dir/header.txt" || return 1
   echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (half of it for flyx)" |
     tee -a "$dir/header.txt"
   for t in "${tiers[@]}"; do
-    rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok"  # an earlier run's load is not this one's
+    rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok" "$dir/$t.rounds"  # an earlier run's load is not this one's
     split_tier "$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')"
     local packed=$OUT/pack/$(basename "${file%.gguf}").flyx
     named+=("$t=$(basename "$packed")")
@@ -620,7 +639,7 @@ verify() {
     run_start "$dir/$t.err" "verify $t"
     # shellcheck disable=SC2086  # ram_flags' and --pick-flags' words
     if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram $flags \
-         > "$dir/$t.out" 2>> "$dir/$t.err"; then
+         --rounds "$dir/$t.rounds" > "$dir/$t.out" 2>> "$dir/$t.err"; then
       : > "$dir/$t.ok"
     fi
   done
@@ -713,6 +732,10 @@ for d in "${DRAFTERS[@]}"; do  # flags flyx run would refuse, refused here once 
   [ "$st" != 2 ] || exit 2
 done
 case $PHASE in speed | oneoff | kl | fit | pack | verify) GPU=$(gpu_id) || exit 1 ;; esac  # the GPU they measure
+case $PHASE in
+  pack | verify) command -v flock > /dev/null ||
+    { echo "$PHASE: no flock (util-linux), which locks the tiers it packs or verifies (lock_tiers)" >&2; exit 1; } ;;
+esac
 
 case $PHASE in
   fetch) fetch "$@" ;;
