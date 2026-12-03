@@ -764,7 +764,12 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
                           has([](const hub::RepoFile& f) {
                             return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
                           });
-  if (manifest == r.files.end() || !choice.machine || !hub::gguf_choices(r).empty() || checkpoint) return true;
+  // A manifest the Hub lists beside a path that a case-insensitive file system names as it (the cache, holding one,
+  // may show either spelling or neither as flyx-tiers.json): no manifest to read, and none absent either.
+  const bool manifest_aliased = hub::is_aliased(r, kTiersFile);
+  if ((manifest == r.files.end() && !manifest_aliased) || !choice.machine || !hub::gguf_choices(r).empty() ||
+      checkpoint)
+    return true;
   // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
   // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
   const auto refuse = [&](const std::string& why) {
@@ -786,6 +791,9 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
     return refuse("flyx-tiers.json chooses a tier by the card, and no backend opened to tell it (" +
                   machine.probe_error + ")");
   if (machine.gpu_mib == 0) return true;
+  if (manifest_aliased)
+    return refuse(std::string(kTiersFile) + " is one name with another of its paths on a case-insensitive file system: "
+                                            "neither is read");
   if (manifest->size > kTiersMaxBytes)
     return refuse(std::string(kTiersFile) + " is " + std::to_string(manifest->size) + " bytes, past 1 MiB");
   // By its commit: the branch's ref moves once the tier is fetched, not for a manifest refused or nothing fitting.
@@ -805,15 +813,13 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   if (!pick_tier(text, names, machine, choice.prefer_quality, &pick, &why)) return refuse(why);
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
-  // Not a tier: not in the cache, not in the repository, or beside a path a case-insensitive file system names as it
-  // (hub::select serves neither of those)
-  const bool held =
-      std::any_of(r.files.begin(), r.files.end(), [&](const hub::RepoFile& f) { return f.path == pick.file; }) ||
-      std::find(r.aliased.begin(), r.aliased.end(), pick.file) != r.aliased.end();
+  // Not a tier: not in the cache, not in the repository, or one name with another of its paths on a case-insensitive
+  // file system (hub::select serves neither of those)
+  const bool aliased = hub::is_aliased(r, pick.file);
   if (files->empty())
     return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
-                  (held ? "is one name with another of its paths on a case-insensitive file system: neither is "
-                          "served"
+                  (aliased ? "is one name with another of its paths on a case-insensitive file system: neither "
+                             "is served"
                    : r.from_cache ? "is not in the cache, and the Hub is not reached"
                                   : "the repository does not hold at its top"));
   *note = pick.reason;

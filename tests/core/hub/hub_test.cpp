@@ -397,6 +397,14 @@ void choices() {
                   flyx::hub::flyx_tiers(dotted).size() == 1,
               ".flyx files: a sibling with trailing spaces or dots no tier beside it (\"" + alias + "\": " + err + ")");
       }
+      // the repository's one .flyx file, beside a path of its name that is no .flyx: no file a bare name serves
+      flyx::hub::Repo lone;
+      lone.id = "acme/Lone-flyx";
+      lone.files = {file("Tiny-Q8_0.flyx", 1), file("Tiny-Q8_0.flyx.", 1)};
+      check(!flyx::hub::select(lone, {lone.id}, &files, &err) &&
+                err.find("no name loads one:\n  Tiny-Q8_0.flyx  (0.0 GB; no name loads it: beside Tiny-Q8_0.flyx., ") !=
+                    std::string::npos,
+            ".flyx files: a lone file one name with another path served by no name (" + err + ")");
     }
     {  // a file no name can take (a space) is no tier: its quantization is no other's, listed once
       flyx::hub::Repo spaced;
@@ -1168,12 +1176,73 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
   }
 }
 
+// ---- the Hub's paths that are one name on a case-insensitive file system, kept beside the cache ------------------
+void aliased_cache(const fs::path& tmp) {
+  const std::string commit = "4444444444444444444444444444444444444444";
+  set_env("HF_HUB_CACHE", from_path(tmp));
+  set_env("HF_HUB_OFFLINE", "1");
+  const fs::path repo = tmp / "models--acme--Cased-flyx", record = repo / "flyx-aliased" / commit;
+  put(repo, commit, "TINY-Q8_0.FLYX", "third");
+  fs::create_directories(repo / "refs");
+  std::ofstream(repo / "refs" / "main", std::ios::binary) << commit;
+  fs::create_directories(record.parent_path());
+  const auto keep = [&](const std::string& text) { std::ofstream(record, std::ios::binary | std::ios::trunc) << text; };
+  flyx::hub::Repo r;
+  std::vector<flyx::hub::RepoFile> files;
+  std::vector<std::string> paths;
+  std::string err;
+  // A record that cannot be read: the snapshot is not trusted (any file in it could stand for another), and so said.
+  for (const std::string& bad : {std::string("[\"Tiny-Q8_0.flyx\""), std::string("{}"), std::string("[\"../x\"]"),
+                                 std::string()}) {
+    keep(bad);
+    check(!flyx::hub::describe("acme/Cased-flyx", "main", &r, &err) &&
+              err.find("flyx-aliased") != std::string::npos && err.find("cannot be read") != std::string::npos &&
+              flyx::hub::cached().empty(),
+          "offline, a record of the names one that cannot be read (\"" + bad + "\"): the snapshot not trusted, not "
+          "listed (" + err + ")");
+  }
+  // The Hub lists Tiny-Q8_0.flyx and tiny-q8_0.flyx; the cache holds a third spelling of that name.
+  keep(R"(["Tiny-Q8_0.flyx","tiny-q8_0.flyx"])");
+  check(flyx::hub::describe("acme/Cased-flyx", "main", &r, &err) && r.from_cache && r.files.size() == 1 &&
+            r.files[0].path == "TINY-Q8_0.FLYX" && flyx::hub::is_aliased(r, "TINY-Q8_0.FLYX") &&
+            !flyx::hub::select(r, {r.id}, &files, &err) &&
+            err.find("holds several .flyx files, and no name loads one:\n  TINY-Q8_0.FLYX  (") != std::string::npos,
+        "offline, a third spelling of two the Hub lists as one name: a bare name does not serve it (" + err + ")");
+  check(!flyx::hub::fetch(r, r.files, &paths, {}, nullptr, &err) &&
+            err.find("TINY-Q8_0.FLYX is the same name as another of its files") != std::string::npos,
+        "  nor does fetching it by that spelling (" + err + ")");
+  const auto listed = flyx::hub::cached();
+  check(listed.size() == 1 && listed[0].aliased == std::vector<std::string>{"Tiny-Q8_0.flyx", "tiny-q8_0.flyx"},
+        "the cache's listing (/v1/hub/cached) carries the names one, as the Hub's (/v1/hub/files) does");
+  // Kept whole: written beside the snapshots, nothing else left there; nothing through a link.
+  r.aliased = {"Q8_0.flyx", "Q8_0.flyx."};
+  check(flyx::hub::detail::write_aliased(r, {}) &&
+            read_all(record) == R"(["Q8_0.flyx","Q8_0.flyx."])" &&
+            std::distance(fs::directory_iterator(record.parent_path()), fs::directory_iterator()) == 1,
+        "the names one kept beside the snapshots, whole, nothing else left there");
+  fs::remove_all(record.parent_path());
+  std::error_code ec;
+  fs::create_directories(tmp / "elsewhere");
+  fs::create_directory_symlink(tmp / "elsewhere", record.parent_path(), ec);
+  if (!ec)
+    check(!flyx::hub::detail::write_aliased(r, {}) && fs::is_empty(tmp / "elsewhere") &&
+              !flyx::hub::describe("acme/Cased-flyx", "main", &r, &err),
+          "nothing kept through a link, and a snapshot whose record is one not trusted (" + err + ")");
+  set_env("HF_HUB_OFFLINE", "");
+}
+
 // ---- a fake Hub ------------------------------------------------------------------------------------------------
 struct FakeHub {
   const std::string commit = "0123456789abcdef0123456789abcdef01234567";
   std::map<std::string, std::string> files;  // path -> content
   const std::map<std::string, std::string> aliased = {
       {"Tiny-Q8_0.flyx", "upper Q8"}, {"tiny-q8_0.flyx", "lower q8"}, {"Tiny-Q4_K_M.flyx", "the Q4_K_M"}};
+  // two files one name on a case-insensitive file system, and a third whose quantization is that name
+  const std::map<std::string, std::string> cold = {
+      {"Q8_0.flyx", "cold Q8"}, {"q8_0.flyx", "cold q8"}, {"Tiny-Q8_0.flyx.flyx", "cold tiny"}};
+  const std::map<std::string, std::string>& flyx_repo(const std::string& name) const {
+    return name == "Cold-flyx" ? cold : aliased;
+  }
   httplib::Server http;
   int port = 0;
   std::thread serving;
@@ -1204,9 +1273,10 @@ struct FakeHub {
     });
     // .flyx files of which two are one on a case-insensitive file system (case), as Windows' and macOS's caches hold
     // one entry for both
-    http.Get("/api/models/acme/Aliased-flyx/revision/main", [this](const httplib::Request&, httplib::Response& res) {
+    http.Get(R"(/api/models/acme/(Aliased-flyx|Cold-flyx)/revision/main)",
+             [this](const httplib::Request& q, httplib::Response& res) {
       nlohmann::json sib = nlohmann::json::array();
-      for (const auto& [path, content] : aliased) {
+      for (const auto& [path, content] : flyx_repo(q.matches[1].str())) {
         const std::string id = sha(content, true);
         sib.push_back({{"rfilename", path}, {"size", content.size()}, {"blobId", id.substr(0, 40)},
                        {"lfs", {{"sha256", id}, {"size", content.size()}}}});
@@ -1268,6 +1338,14 @@ struct FakeHub {
     http.Get(R"(/acme/tiny-GGUF/resolve/([0-9a-f]+)/(.*))", [this](const httplib::Request& q, httplib::Response& res) {
       res.status = 302;  // to the storage, an address relative to this host as the Hub gives
       res.set_header("Location", "/storage/" + q.matches[2].str() + "?sig=" + std::to_string(++sig));
+    });
+    http.Get(R"(/acme/(Aliased-flyx|Cold-flyx)/resolve/([0-9a-f]+)/(.*))",
+             [this](const httplib::Request& q, httplib::Response& res) {
+      ++storage;
+      const auto& in = flyx_repo(q.matches[1].str());
+      const auto it = in.find(q.matches[3].str());
+      if (it == in.end()) return void(res.status = 404);
+      res.set_content(it->second, "application/octet-stream");  // httplib answers the request's range of it
     });
     http.Get(R"(/storage/(.*))", [this](const httplib::Request& q, httplib::Response& res) {
       ++storage;
@@ -1394,6 +1472,80 @@ void fetching(const fs::path& tmp) {
     fs::remove_all(aliased_repo);
     check(flyx::hub::describe("acme/Aliased-flyx", "main", &fresh, &err) && !fs::exists(aliased_repo),
           "a repository not in the cache: listing it writes nothing there (" + err + ")");
+    set_env("HF_HUB_CACHE", cache);
+  }
+  {
+    // An empty cache: a name refused online writes nothing, then another tier is fetched; the names that are one on a
+    // case-insensitive file system are kept with what that fetch placed, so offline the refused name is refused still,
+    // not read as the fetched tier's quantization.
+    set_env("HF_HUB_CACHE", from_path(tmp / "cold"));
+    const fs::path cold_repo = tmp / "cold" / "models--acme--Cold-flyx";
+    std::vector<flyx::hub::RepoFile> picked;
+    std::vector<std::string> placed;
+    flyx::hub::Repo listed;
+    check(flyx::hub::describe("acme/Cold-flyx", "main", &listed, &err) &&
+              !flyx::hub::select(listed, {listed.id, "Q8_0.flyx"}, &picked, &err) &&
+              err.find("which no name loads: beside ") != std::string::npos && !fs::exists(cold_repo),
+          "an empty cache, online: :Q8_0.flyx refused, nothing written (" + err + ")");
+    check(flyx::hub::select(listed, {listed.id, "Tiny-Q8_0.flyx.flyx"}, &picked, &err) &&
+              flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && placed.size() == 1 &&
+              read_all(to_path(placed[0])) == hub.cold.at("Tiny-Q8_0.flyx.flyx") &&
+              fs::exists(cold_repo / "flyx-aliased" / hub.commit),
+          "  then another tier fetched, the names one on a case-insensitive file system kept with it (" + err + ")");
+    set_env("HF_HUB_OFFLINE", "1");
+    const int before_offline = hub.storage;
+    for (const std::string& rev : {std::string("main"), hub.commit}) {
+      flyx::hub::Repo offline_repo;
+      check(flyx::hub::describe("acme/Cold-flyx", rev, &offline_repo, &err) && offline_repo.from_cache &&
+                !flyx::hub::select(offline_repo, {offline_repo.id, "Q8_0.flyx", rev}, &picked, &err) &&
+                err.find("which no name loads: beside ") != std::string::npos && hub.storage == before_offline,
+            "  offline (" + rev + "): :Q8_0.flyx refused, not the fetched tier read as its quantization (" + err + ")");
+    }
+    set_env("HF_HUB_OFFLINE", "");
+  }
+  {
+    // A snapshot entry with another file's bytes of the same length (a case-insensitive file system's own folding,
+    // Unicode's, put another path's file under its name): online it is no file of this revision's, for it is not
+    // its blob: the file is fetched again and placed, its own bytes served.
+    set_env("HF_HUB_CACHE", from_path(tmp / "swapped"));
+    const fs::path swapped_repo = tmp / "swapped" / "models--acme--Aliased-flyx";
+    const std::string right = hub.aliased.at("Tiny-Q4_K_M.flyx"), wrong(right.size(), 'w');
+    put(swapped_repo, hub.commit, "Tiny-Q4_K_M.flyx", wrong);
+    std::vector<flyx::hub::RepoFile> picked;
+    std::vector<std::string> placed;
+    flyx::hub::Repo listed;
+    const int before_swap = hub.storage;
+    check(flyx::hub::describe("acme/Aliased-flyx", "main", &listed, &err) &&
+              flyx::hub::select(listed, {listed.id, "Q4_K_M"}, &picked, &err) &&
+              flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && placed.size() == 1 &&
+              read_all(to_path(placed[0])) == right && hub.storage > before_swap,
+          "online, an entry of the file's length that is not its blob: fetched again, its own bytes (" + err + ")");
+    const int fetched_once = hub.storage;
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              hub.storage == fetched_once,
+          "  then its blob is the entry: served from the cache, nothing requested (" + err + ")");
+    // A copy of the blob (as place() leaves where it can make no link): placed again from the blob beside it.
+    const fs::path entry = to_path(placed[0]), blob = swapped_repo / "blobs" / sha(right, true);
+    std::error_code ec;
+    fs::remove(entry, ec);
+    fs::copy_file(blob, entry, ec);
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              hub.storage == fetched_once,
+          "  an entry that is not its blob, the blob there: placed from it again, nothing requested (" + err + ")");
+    // The file itself with no blob (huggingface_hub's cache where it makes no link): its SHA-256 the Hub's, it becomes
+    // the blob, nothing requested; another file's bytes of that length are fetched.
+    fs::remove(entry, ec);
+    fs::remove(blob, ec);
+    std::ofstream(entry, std::ios::binary) << right;
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              hub.storage == fetched_once && fs::equivalent(entry, blob, ec),
+          "  the file itself with no blob: taken as its blob, nothing requested (" + err + ")");
+    fs::remove(entry, ec);
+    fs::remove(blob, ec);
+    std::ofstream(entry, std::ios::binary) << wrong;
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              hub.storage > fetched_once,
+          "  another file's bytes there with no blob: fetched (" + err + ")");
     set_env("HF_HUB_CACHE", cache);
   }
   set_env("HF_HUB_OFFLINE", "1");
@@ -1597,6 +1749,7 @@ int main(int argc, char** argv) {
   cached_drafter_kinds(tmp.path / "kinds");
   cached_allow_path_guard();
   secondary_cache_policy_and_traversal(tmp.path / "p");
+  aliased_cache(tmp.path / "aliased");
 #if !defined(_WIN32)
   void* curl = dlopen("libcurl.so.4", RTLD_NOW);
   if (!curl) curl = dlopen("libcurl.4.dylib", RTLD_NOW);

@@ -159,7 +159,7 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
   for (const hub::Cached& c : snapshots) {
     hub::Repo r;
     r.id = c.repo, r.revision = c.current ? "main" : c.commit, r.commit = c.commit, r.files = c.files;
-    r.architectures = c.architectures, r.from_cache = true;
+    r.architectures = c.architectures, r.aliased = c.aliased, r.from_cache = true;
     const std::string suffix = c.current ? "" : "@" + c.commit;
     auto disk_of = [&](const std::string& path) { return from_path((to_path(c.dir) / to_path(path)).make_preferred()); };
     auto entry = [&](const std::string& name, const std::string& kind, const std::string& quant,

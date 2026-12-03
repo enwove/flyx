@@ -56,6 +56,9 @@ struct Repo {
   // holds at most one of them.
   std::vector<std::string> aliased;
 };
+// Whether a case-insensitive file system gives the name `path` (whatever its case) to two of r's paths: its files', and
+// r.aliased.  select() serves no such file, nor fetch() one of r.aliased.
+bool is_aliased(const Repo& r, const std::string& path);
 
 // Structured failure category from a Hub API query so callers map HTTP statuses without matching prose.
 enum class HubError {
@@ -218,7 +221,9 @@ struct Progress {
 using ProgressFn = std::function<void(const Progress&)>;
 
 // The files on disk, in the cache's snapshot of r.commit, fetched when missing (all of them: `paths` in the same
-// order).  `stop`, when set, ends a fetch early; what came stays for the next try.  progress: about four times a second.
+// order); from the Hub's listing an entry that is not the file's blob (by the id listed) is missing, and r.aliased is
+// kept beside the cache before a file is placed.  `stop`, when set, ends a fetch early; what came stays for the next
+// try.  progress: about four times a second.
 bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::string>* paths,
            const ProgressFn& progress, const std::atomic<bool>* stop, std::string* err,
            const PathAllowFn& allow_path = {});
@@ -243,6 +248,7 @@ struct Cached {
   bool current = false;         // the snapshot refs/main names
   std::vector<RepoFile> files;  // sizes only
   std::vector<std::string> architectures;  // its config.json's, when it has one
+  std::vector<std::string> aliased;        // as Repo::aliased, read back from the cache
 };
 // Injectable filesystem operations for deterministic tests verifying cache policy, link handling, and identity errors.
 struct CacheFs {

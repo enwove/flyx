@@ -34,12 +34,15 @@ std::vector<std::string> auth_headers(const ResolvedSetting& ep);
 std::filesystem::path repo_dir(const std::string& repo);
 std::string read_text(const std::filesystem::path& p);
 bool has_size(const std::filesystem::path& path, uint64_t size);
+// A revision's snapshot as the cache holds it; false where there is none, or (*why says so) its record of the Hub's
+// paths that are one name on a case-insensitive file system (write_aliased's) cannot be read.
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path = {},
-                const CacheFs* fs_ops = nullptr);
+                const CacheFs* fs_ops = nullptr, std::string* why = nullptr);
 void write_ref(const Repo& r);
-// r.aliased (from the Hub's listing) kept beside the repository's snapshots, for from_cache to read back offline:
-// where the repository is in the cache already and allow_path takes the paths, and none when r has none.
-void write_aliased(const Repo& r, const PathAllowFn& allow_path);
+// r.aliased (from the Hub's listing) kept beside the repository's snapshots (flyx-aliased/<commit>, written whole or
+// not at all), for from_cache to read back offline; nothing written where the repository is not in the cache or r
+// has none.  false: it could not be kept (allow_path refuses it, a link there, a failed write).
+bool write_aliased(const Repo& r, const PathAllowFn& allow_path);
 bool place(const std::filesystem::path& blob, const std::filesystem::path& dst, std::string* err);
 
 }  // namespace flyx::hub::detail

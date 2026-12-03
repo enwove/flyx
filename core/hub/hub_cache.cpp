@@ -7,7 +7,9 @@
 #include <deque>
 #include <fstream>
 #include <mutex>
+#include <optional>
 
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/json_depth.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
@@ -185,6 +187,39 @@ bool same_contents(const fs::path& a, const fs::path& b, uint64_t size) {
   return true;
 }
 
+// write_aliased's record of a commit: <repo>/flyx-aliased/<commit>, a JSON list of paths, never larger than the Hub's
+// listing it came from (describe reads at most 64 MiB of it).
+constexpr size_t kAliasedMaxBytes = size_t(64) << 20;
+
+fs::path aliased_record(const fs::path& repo_dir, const std::string& commit) {
+  return repo_dir / "flyx-aliased" / to_path(commit);
+}
+
+// The paths write_aliased kept for `commit` into *out: none when there is no record (none to keep, or a snapshot no
+// flyx has listed online since an older one fetched it).  false when the record cannot be trusted (allow_path refuses
+// it, a link, unreadable, empty, past the cap, not a list of the repository's paths): nothing of the snapshot is then,
+// for a file there could stand for another.
+bool read_aliased(const fs::path& repo_dir, const std::string& commit, const PathAllowFn& allow_path,
+                  const CacheFs& ops, std::vector<std::string>* out) {
+  out->clear();
+  const fs::path record = aliased_record(repo_dir, commit);
+  if (allow_path && !(allow_path(from_path(record.parent_path())) && allow_path(from_path(record)))) return false;
+  std::error_code ec;
+  if (ops.is_symlink(record.parent_path(), ec) || ec || ops.is_symlink(record, ec) || ec) return false;
+  const fs::file_status st = fs::status(record, ec);
+  if (st.type() == fs::file_type::not_found) return true;
+  if (ec || !fs::is_regular_file(st)) return false;
+  const std::optional<std::string> text = interfaces::read_small_file(record, kAliasedMaxBytes);
+  if (!text) return false;
+  const auto j = nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false);
+  if (!j.is_array() || j.empty()) return false;
+  for (const auto& p : j) {
+    if (!p.is_string() || !detail::safe_path(p.get<std::string>())) return out->clear(), false;
+    out->push_back(p.get<std::string>());
+  }
+  return true;
+}
+
 }  // namespace
 
 namespace detail {
@@ -221,7 +256,7 @@ bool has_size(const fs::path& path, uint64_t size) {
 }
 
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path,
-                const CacheFs* fs_ops) {
+                const CacheFs* fs_ops, std::string* why) {
   if (!valid_repo(repo) || !valid_word(revision)) return false;
   const CacheFs ops = resolve_cache_fs(fs_ops);
   const std::string root_str = ops.root_override.empty() ? cache_dir() : ops.root_override;
@@ -254,19 +289,18 @@ bool from_cache(const std::string& repo, const std::string& revision, Repo* out,
   const fs::path snap = snaps / to_path(commit);
   if (allow_path && !allow_path(from_path(snap))) return false;
   if (!is_real_dir(snap, ops)) return false;
+  std::vector<std::string> aliased;  // write_aliased's, from the Hub's listing
+  if (!read_aliased(dir, commit, allow_path, ops, &aliased)) {
+    if (why)
+      *why = repo + ": " + from_path(aliased_record(dir, commit)) +
+             " (the paths the Hub lists that are one name on a case-insensitive file system) cannot be read, so its "
+             "snapshot is not trusted; listing the repository online writes it again";
+    return false;
+  }
   out->commit = commit;
   out->files = snapshot_files(snap, allow_path, ops, /*bounded=*/false);
   out->architectures = architectures_of(snap, allow_path, ops);
-  out->aliased.clear();
-  const fs::path aliased = dir / "flyx-aliased" / to_path(commit);  // write_aliased's, from the Hub's listing
-  ec.clear();
-  if ((!allow_path || allow_path(from_path(aliased))) && !ops.is_symlink(aliased, ec) && !ec)
-    if (const std::string text = ops.read_text(aliased); !text.empty()) {
-      const auto j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
-      if (j.is_array())
-        for (const auto& p : j)
-          if (p.is_string() && safe_path(p.get<std::string>())) out->aliased.push_back(p.get<std::string>());
-    }
+  out->aliased = std::move(aliased);
   out->from_cache = true;
   return true;
 }
@@ -281,25 +315,24 @@ void write_ref(const Repo& r) {
   std::ofstream(refs / to_path(r.revision), std::ios::binary | std::ios::trunc) << r.commit;
 }
 
-void write_aliased(const Repo& r, const PathAllowFn& allow_path) {
-  if (r.aliased.empty() || !valid_repo(r.id) || !is_commit(r.commit)) return;
+bool write_aliased(const Repo& r, const PathAllowFn& allow_path) {
+  if (r.aliased.empty() || !valid_repo(r.id) || !is_commit(r.commit)) return true;
   const fs::path dir = repo_dir(r.id);
   std::error_code ec;
-  if (!fs::is_directory(dir, ec) || ec) return;  // nothing of it cached for a snapshot to stand for these
-  const fs::path keep = dir / "flyx-aliased", file = keep / to_path(r.commit);
-  const fs::path part = to_path(from_path(file) + ".part-" + std::to_string(os::process_id()));
-  if (allow_path && !(allow_path(from_path(dir)) && allow_path(from_path(keep)) && allow_path(from_path(file)) &&
-                      allow_path(from_path(part))))
-    return;
-  fs::create_directories(keep, ec);
-  if (ec) return;
-  {
-    std::ofstream out(part, std::ios::binary | std::ios::trunc);
-    out << nlohmann::json(r.aliased).dump();
-    if (!out.flush()) return void(fs::remove(part, ec));
+  if (!fs::is_directory(dir, ec) || ec) return true;  // nothing of it cached for a snapshot to stand for these
+  const fs::path record = aliased_record(dir, r.commit);
+  if (allow_path && !(allow_path(from_path(dir)) && allow_path(from_path(record.parent_path())) &&
+                      allow_path(from_path(record))))
+    return false;
+  if (is_symlink_or_junction(record.parent_path(), ec) || ec || is_symlink_or_junction(record, ec) || ec)
+    return false;  // as read_aliased refuses it: nothing written through a link
+  try {
+    const std::string text = nlohmann::json(r.aliased).dump();
+    if (const auto kept = interfaces::read_small_file(record, text.size()); kept && *kept == text) return true;
+    return interfaces::write_file_atomic(record, text);  // whole or not at all
+  } catch (const std::exception&) {  // a path that is no UTF-8 (the Hub's never are)
+    return false;
   }
-  fs::rename(part, file, ec);  // whole or not at all
-  if (ec) fs::remove(part, ec);
 }
 
 // Places a fetched blob at its snapshot path: a link to it as huggingface_hub makes, else (Windows without the right
@@ -489,6 +522,8 @@ std::vector<Cached> cached(const PathAllowFn& allow_path, const CacheFs* fs_ops)
           Cached c;
           c.repo = repo, c.commit = s.commit, c.current = s.commit == main;
           c.dir = from_path(snap_dir);
+          // a snapshot from_cache does not trust is not listed: nothing of it is loaded offline
+          if (!read_aliased(repo_entry, s.commit, allow_path, ops, &c.aliased)) continue;
           c.files = snapshot_files(snap_dir, allow_path, ops, /*bounded=*/true);
           c.architectures = architectures_of(snap_dir, allow_path, ops);
           if (!c.files.empty()) out.push_back(std::move(c));

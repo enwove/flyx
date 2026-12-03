@@ -298,6 +298,44 @@ int main(int argc, char** argv) {
                     std::string::npos,
             "from the cache, the pick beside a name that differs in case alone: refused, saying so: " + err);
     }
+    // From the cache, with the Hub's paths that are one name on a case-insensitive file system kept beside it
+    // (flyx-aliased/<commit>), the cache holding one spelling of each: a repository of its own each.
+    const auto aliased_repo = [&](const std::string& name, const std::string& record, const std::string& tier,
+                                  const std::string& manifest_name, const std::string& pick) {
+      const fs::path dir = tmp / "cache" / ("models--acme--" + name), at = dir / "snapshots" / commit;
+      fs::create_directories(dir / "refs");
+      fs::create_directories(dir / "flyx-aliased");
+      fs::create_directories(at);
+      std::ofstream(dir / "refs" / "main", std::ios::binary) << commit;
+      std::ofstream(dir / "flyx-aliased" / commit, std::ios::binary) << record;
+      flyx::ModelFile packed;
+      check(packed.open(from_path(model), &err) &&
+                flyx::modelfile::write_packed(packed, {}, from_path(at / tier), &err),
+            name + ": its tier packed: " + err);
+      std::ofstream(at / manifest_name, std::ios::binary)
+          << R"({"format": 1, "rams": [16], "cards": [{"vram_gb": 16, "card_mib": 16303, "headless": false,
+                 "long_context": {"file": ")" + pick + R"(", "drafter": "mtp", "ctx": {"16": 16384}}}]})";
+      return "acme/" + name;
+    };
+    // The manifest the Hub lists beside FLYX-TIERS.JSON, the cache holding that: neither read, nor its tier served
+    // as by a repository with no manifest.
+    ok = tiered(aliased_repo("Ink-Cased-Manifest-flyx", R"(["FLYX-TIERS.JSON","flyx-tiers.json"])",
+                             "Ink-Tiny-Q4_K_M.flyx", "FLYX-TIERS.JSON", "Ink-Tiny-Q4_K_M.flyx"),
+                16303, false);
+    check(!ok && err.find("flyx-tiers.json is one name with another of its paths on a case-insensitive file system: "
+                          "neither is read") != std::string::npos,
+          "from the cache, a manifest one name with another: refused, not taken as no manifest: " +
+              (ok ? file_of() : err));
+    // The pick beside Ink-Tiny-Q8_0.flyx. (Win32's trailing dot), the cache's one .flyx file: refused, and no word
+    // of running it by its path (that is for a file no name loads alone, in a directory).
+    ok = tiered(aliased_repo("Ink-Dotted-flyx", R"(["Ink-Tiny-Q8_0.flyx","Ink-Tiny-Q8_0.flyx."])",
+                             "Ink-Tiny-Q8_0.flyx", "flyx-tiers.json", "Ink-Tiny-Q8_0.flyx"),
+                16303, false);
+    check(!ok && err.find("which is one name with another of its paths on a case-insensitive file system") !=
+                     std::string::npos &&
+              err.find("run it by its path") == std::string::npos &&
+              err.find("Ink-Tiny-Q8_0.flyx  (") != std::string::npos,
+          "from the cache, the pick one name with a path that is no .flyx: refused, no run-by-path hint: " + err);
   }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);
