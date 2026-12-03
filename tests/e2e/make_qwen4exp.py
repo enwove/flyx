@@ -747,7 +747,7 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
 
 
 def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, ple=False, mtp=False, qsa=True,
-                     gdn=True, variant=None, norm_topk=True, extra=()):
+                     gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=()):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -762,7 +762,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
     H, C, R, D, I, DI = 64, 4, 32, 64, 32, 32
-    nk, nv, dk = 2, 4, 32
+    nk, nv, dk = 2, 4, gdn_dim
     layers, interval = 4, 4 if gdn else 1
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
     tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
@@ -1041,6 +1041,7 @@ def write_qwen4_family(out):
     _write_gguf(out / "qwen4_bad_norms.gguf", "qwen4_dense", keys,
                 merged + [("blk.0.ffn_norm.weight", np.ones(64, np.float32), None)], tok)
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
+    write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
     write_qwen4_size(out, "qwen4_unnormed", "qwen4moe", experts=16, norm_topk=False,
                      extra=[("bool", "expert_weights_norm", False), ("u32", "expert_gating_func", 1),
                             ("f32", "expert_weights_scale", 0.0)])

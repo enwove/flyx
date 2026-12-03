@@ -1018,7 +1018,7 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
 // else: a QSA layer's device cells are as many at any split (KvBuf::qsa).
 bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q) {
   if (q.group <= 0 || q.keep <= 0 || m->opt.qsa_host == 0) return false;
-  if (s->cap <= kv_storage::qsa_sink(q.group, q.keep)) return false;
+  if (s->max_ctx <= kv_storage::qsa_sink(q.group, q.keep)) return false;  // speculative padding cannot extend the context
   return m->opt.qsa_host == 1 || (s->device_positions >= 0 && s->device_positions < s->max_ctx);
 }
 
@@ -1870,7 +1870,16 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       layer_kv_pinned.reserve(size_t(s->copies));
       layer_drain.reserve(size_t(s->copies));
       uint64_t all_kv_pinned = 0;
+      int kv = 0;
       for (const KvSpec& k : m->states.kv) {
+        const QsaShape qs = k.sparse ? qsa_shape(m, kv) : QsaShape{};
+        ++kv;
+        if (qsa_hosted(m, s, qs)) {
+          const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
+          prio1_base += checkpoint_align(size_t(s->cap) * qsa_host_k_row(store, k.nkv, k.hd, k.fp8));
+          prio1_base += checkpoint_align(size_t(s->cap) * qsa_host_v_row(store, k.nkv, k.hd, k.fp8));
+          if (k.fp8) prio1_base += 2 * checkpoint_align(size_t(s->cap) * k.nkv * sizeof(float));
+        }
         if (!tiered_cache(m, k)) continue;
         const int idx = ci++;
         const int words = kv_storage::hosted_copy_words(strata_words(k.hd, s->kv_bits), k.hd, s->kv_bits,
@@ -1943,6 +1952,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
   if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
+  s->ring_snap_cap = kMaxPrefillRows;
   const int index_prec = m->opt.kernels.index_prec;
   for (const IndexSpec& ix : m->states.index) {
     IndexBuf ib;
@@ -1955,6 +1965,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     const int round_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
     const int need_raw = FLYX_ROUND_SLOTS * round_rows + std::max(s->rows_cap, round_rows) + 2 * ib.group;
     ib.raw_ring = ((need_raw + ib.group - 1) / ib.group) * ib.group;
+    // A snapshot must still be able to read the start of its incomplete group after a temporary pass ends.
+    if (ib.group > 1) s->ring_snap_cap = std::min(s->ring_snap_cap, ib.raw_ring - (ib.group - 1));
     if (ib.prec == kIndexFp8) {
       ib.groups = s->alloc<uint8_t>(size_t(ib.max_groups) * ib.dim);
       ib.group_scales = s->alloc<float>(size_t(ib.max_groups));
@@ -1979,7 +1991,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   }
   int copy_i = 0, copy_streamed = 0;
   s->max_pass_rows = kMaxPrefillRows;
-  s->ring_snap_cap = kMaxPrefillRows;
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
