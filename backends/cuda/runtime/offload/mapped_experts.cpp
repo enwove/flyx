@@ -1079,13 +1079,38 @@ void ExpertAddressSpace::save_learned() noexcept {
   }
 }
 
-std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
+std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts, bool target_only,
+                                                                std::set<int>* topology_changed_weights) const {
   std::map<int, std::pair<int, int>> hot;
   auto paged = [&](int weight) {
     return std::any_of(planes_.begin(), planes_.end(),
                        [&](const Plane& p) { return p.weight == weight && !p.hot.empty(); });
   };
   for (const auto& g : split_) {
+    const bool has_draft =
+        target_only && g.draft_only.size() == g.layers.size() &&
+        std::any_of(g.draft_only.begin(), g.draft_only.end(), [](uint8_t d) { return d != 0; });
+    if (has_draft) {
+      // Removing draft-only MoE banks (e.g. HC/MTP) changes group membership and reopens the plain target cleanly:
+      // recompute mapped_cold_split over only the surviving target layers without shifting by the drafted open's pages.
+      std::vector<std::pair<int, int>> target_layers;
+      target_layers.reserve(g.layers.size());
+      for (size_t i = 0; i < g.layers.size(); ++i)
+        if (!g.draft_only[i]) target_layers.push_back(g.layers[i]);
+      const auto cold = mapped_cold_split(g.experts, g.routed, target_layers.size(), experts);
+      for (size_t i = 0; i < target_layers.size(); ++i) {
+        hot[target_layers[i].first] = hot[target_layers[i].second] = {g.experts - cold[i], g.experts};
+        if (topology_changed_weights) {
+          topology_changed_weights->insert(target_layers[i].first);
+          topology_changed_weights->insert(target_layers[i].second);
+        }
+        if (const auto up = ups_.find(target_layers[i].first); up != ups_.end()) {
+          hot[up->second] = hot[target_layers[i].first];
+          if (topology_changed_weights) topology_changed_weights->insert(up->second);
+        }
+      }
+      continue;
+    }
     auto cold = mapped_cold_split(g.experts, g.routed, g.layers.size(), experts);
     std::vector<size_t> with;
     size_t spare = 0, held = 0;
@@ -1211,7 +1236,7 @@ static std::vector<std::pair<size_t, bool>> order_plane_pages(const std::vector<
   return order;
 }
 
-int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
+int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, double* out, int n_out) const {
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   if (histograms_.empty() || n_out <= 0 || granule_ == 0) return 0;
@@ -1246,7 +1271,8 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
   if (!any_target_bank && resident_routed_slots_ == 0) return 0;
 
   const int cur = count_ >= 0 ? count_ : (cur_cap >= 0 ? cur_cap : most);
-  const auto was = split_at(cur);
+  std::set<int> changed_weights;
+  const auto was = split_at(cur, target_only, target_only ? &changed_weights : nullptr);
   auto formula = [&](const std::map<int, std::pair<int, int>>& split, int cap, const Plane& plane) -> size_t {
     const auto it = split.find(plane.weight);
     const int fallback_all = plane.experts > 0 ? int(plane.experts) : INT_MAX;
@@ -1257,20 +1283,23 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
     return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, granule_);
   };
 
-  // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return) and prefix
-  // cold-byte deltas so evaluating every candidate cap n = 0 .. n - 1 is O(1) per plane.
+  // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return for in-place
+  // moves; fresh demand order for topology-changed target-only reopen) and prefix cold-byte deltas so evaluating
+  // every candidate cap n = 0 .. n - 1 is O(1) per plane.
   struct PlaneCurve {
     size_t idx = 0;
     size_t had = 0;
     size_t base_formula = 0;
     int64_t clamped = 0;
     int64_t stopped = 0;
+    bool topology_changed = false;
     double base_host_bytes = 0.0;
     std::vector<double> grow_save;   // grow_save[k]: host bytes saved by promoting first k pages in grow order
     std::vector<double> shrink_add;  // shrink_add[k]: host bytes added by evicting first k pages in shrink order
   };
   std::vector<PlaneCurve> curves;
   curves.reserve(planes_.size());
+  const std::vector<size_t> no_lent;
   for (size_t i = 0; i < planes_.size(); ++i) {
     const Plane& plane = planes_[i];
     if (plane.hot.empty() || plane.stride == 0) continue;  // permanently device-resident plane: 0 host bytes
@@ -1290,6 +1319,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
 
     PlaneCurve pc;
     pc.idx = i;
+    pc.topology_changed = target_only && changed_weights.count(plane.weight) != 0;
     pc.base_formula = formula(was, cur, plane);
     pc.clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
     pc.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
@@ -1312,10 +1342,11 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
         pc.base_host_bytes += b;
       }
     }
+    const auto& lent = pc.topology_changed ? no_lent : plane.lent_pages;
     const auto grow_order =
-        order_plane_pages(plane.hot, plane.lent_pages, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/false);
+        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/false);
     const auto shrink_order =
-        order_plane_pages(plane.hot, plane.lent_pages, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/true);
+        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, granule_, /*shrink=*/true);
     pc.grow_save.assign(grow_order.size() + 1, 0.0);
     for (size_t k = 0; k < grow_order.size(); ++k) pc.grow_save[k + 1] = pc.grow_save[k] + page_bytes[grow_order[k].first];
     pc.shrink_add.assign(shrink_order.size() + 1, 0.0);
@@ -1325,12 +1356,14 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, double* out, int n_out) const {
   }
 
   for (int cap = 0; cap < n; ++cap) {
-    const auto split = split_at(cap);
+    const auto split = split_at(cap, target_only);
     double total_b = 0.0;
     for (const auto& pc : curves) {
       const Plane& plane = planes_[pc.idx];
-      const int64_t wanted = int64_t(formula(split, cap, plane)) - int64_t(pc.base_formula) + int64_t(pc.had) +
-                             pc.clamped - pc.stopped;
+      const int64_t wanted = pc.topology_changed
+                                 ? int64_t(formula(split, cap, plane))
+                                 : (int64_t(formula(split, cap, plane)) - int64_t(pc.base_formula) + int64_t(pc.had) +
+                                    pc.clamped - pc.stopped);
       const size_t target = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
       if (target == pc.had) {
         total_b += pc.base_host_bytes;

@@ -404,6 +404,16 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     link(f.down, first(f));
   }
   plan.hot.assign(size_t(d.n_weights), o.gpu_experts);
+  std::vector<uint8_t> draft_moe_block(size_t(std::max(0, d.n_blocks)), 0);
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MTP) continue;
+    const int mlp = d.blocks[i].mtp.mlp;
+    if (mlp >= 0 && mlp < d.n_blocks && d.blocks[mlp].kind == FLYX_BLOCK_MOE) draft_moe_block[size_t(mlp)] = 1;
+  }
+  std::set<int> target_first;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind == FLYX_BLOCK_MOE && !draft_moe_block[size_t(i)]) target_first.insert(first(d.blocks[i].moe));
+  }
   std::set<int> seen;
   std::map<std::pair<int, int>, std::vector<const flyx_moe_block*>> groups;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -429,7 +439,10 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       auto& kept = plan.groups.emplace_back();
       kept.experts = experts;
       kept.routed = routed;
-      for (const auto* f : group) kept.layers.emplace_back(first(*f), f->down);
+      for (const auto* f : group) {
+        kept.layers.emplace_back(first(*f), f->down);
+        kept.draft_only.push_back(target_first.count(first(*f)) ? 0 : 1);
+      }
       const auto split = mapped_cold_split(experts, routed, group.size(), o.gpu_experts);
       for (size_t i = 0; i < group.size(); ++i)
         for (int w : projections(*group[i])) plan.hot[w] = experts - split[i];

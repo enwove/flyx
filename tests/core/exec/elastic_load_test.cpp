@@ -3874,7 +3874,7 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   //     resident cap 2 and reclaimed cap 4 -> zero latency credit -> keeps winning 15 ms drafter.
   static bool s_plateau = false;
   auto* orig_bytes = delegated->expert_cold_bytes;
-  delegated->expert_cold_bytes = [](flyx_bmodel*, double* out, int n) -> int {
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t /*target_only*/, double* out, int n) -> int {
     if (!out || n < 5) return 0;
     if (s_plateau) {
       for (int i = 0; i < 5; ++i) out[i] = 40000.0;
@@ -3899,11 +3899,11 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
          "mapped page boundary credits cold-byte drop and drops drafter");
   // (l) H1 unpriced mapped curve: empty (0) or short (< cand_exp + 1) expert_cold_bytes must withhold mapped credit
   //     instead of falling back to ideal per-expert linear stepping across page plateaus.
-  delegated->expert_cold_bytes = [](flyx_bmodel*, double*, int) -> int { return 0; };
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, double*, int) -> int { return 0; };
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
          "empty mapped cold curve withholds credit instead of linear fallback");
-  delegated->expert_cold_bytes = [](flyx_bmodel*, double* out, int n) -> int {
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t, double* out, int n) -> int {
     if (!out || n < 3) return 0;
     out[0] = out[1] = out[2] = 40000.0;
     return 3;  // covers resident cap 2 but stops short of cand cap 4
@@ -3911,6 +3911,29 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
          "short mapped cold curve missing cand endpoint withholds credit");
+  // (m) M2 target_only split for plain-target reopen: drafted split (target_only=0) is flat at 40000 B across
+  //     caps 0..4, while target-only split (target_only=1) drops to 0 B at cap 4 -> core must query target_only=1
+  //     for the plain-target candidate, credit the 40 ms de-concentration drop, and drop the drafter.
+  static int s_seen_target_only_0 = 0;
+  static int s_seen_target_only_1 = 0;
+  s_seen_target_only_0 = 0;
+  s_seen_target_only_1 = 0;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, double* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (target_only != 0) {
+      ++s_seen_target_only_1;
+      for (int i = 0; i < 5; ++i) out[i] = 0.0;
+    } else {
+      ++s_seen_target_only_0;
+      for (int i = 0; i < 5; ++i) out[i] = 40000.0;
+    }
+    return 5;
+  };
+  run_m3(/*path=*/1, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "M2 plain-reopen candidate queries target_only=1 curve and credits de-concentration");
+  check(s_seen_target_only_0 > 0 && s_seen_target_only_1 > 0,
+        "M2 core queried both target_only=0 (current) and target_only=1 (plain reopen)");
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;

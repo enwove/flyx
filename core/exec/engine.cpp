@@ -5181,7 +5181,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             if (out_exp) *out_exp = cand_exp;
             if (out_lay) *out_lay = cand_lay;
-            if (cand_exp <= resident_experts && cand_lay <= resident_layers) return plain_ms;
+            const bool cand_plain_reopen = (&target_m != model_.get());
+            const bool may_deconcentrate = cand_plain_reopen && off_exp && !cur_est.cpu_experts &&
+                                           cand_exp >= resident_experts && api_->expert_cold_bytes != nullptr;
+            if (cand_exp <= resident_experts && cand_lay <= resident_layers && !may_deconcentrate) return plain_ms;
             double mapped_rate = 0.0;
             double cold_host_share = -1.0;
             double resident_visit_ms = 0.0;
@@ -5205,7 +5208,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               return cur_est.cold_dot_rate > 0.0 ? cur_est.cold_dot_rate / 1e3 : 0.0;
             }();
             const bool need_dma =
-                cand_lay > resident_layers || (cand_exp > resident_experts && cold_path <= 1 && mapped_rate <= 0.0);
+                cand_lay > resident_layers ||
+                ((cand_exp > resident_experts || may_deconcentrate) && cold_path <= 1 && mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             const plan::JointShape shape =
@@ -5278,7 +5282,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if (cand_exp > resident_experts && exp_rate > 0.0) {
+            if ((cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) && exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
@@ -5298,12 +5302,27 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     used_cold_curve = true;
                   }
                 } else if (cold_path != 3 && api_->expert_cold_bytes) {
-                  if (cand_exp <= shape.experts) {
-                    std::vector<double> bytes(size_t(shape.experts) + 1, 0.0);
-                    const int nb = api_->expert_cold_bytes(bm_, bytes.data(), int(bytes.size()));
-                    if (nb > cand_exp && resident_experts >= 0 && resident_experts < nb) {
-                      const double cur_b = std::max(0.0, bytes[size_t(resident_experts)]);
-                      const double cand_b = std::max(0.0, bytes[size_t(cand_exp)]);
+                  if (cand_exp <= shape.experts && resident_experts >= 0) {
+                    std::vector<double> cur_curve(size_t(shape.experts) + 1, 0.0);
+                    const int nb_cur = api_->expert_cold_bytes(bm_, /*target_only=*/0, cur_curve.data(),
+                                                               int(cur_curve.size()));
+                    bool have_both = false;
+                    double cur_b = 0.0, cand_b = 0.0;
+                    if (cand_plain_reopen) {
+                      std::vector<double> cand_curve(size_t(shape.experts) + 1, 0.0);
+                      const int nb_cand = api_->expert_cold_bytes(bm_, /*target_only=*/1, cand_curve.data(),
+                                                                  int(cand_curve.size()));
+                      if (nb_cur > resident_experts && nb_cand > cand_exp && cand_exp >= 0) {
+                        cur_b = std::max(0.0, cur_curve[size_t(resident_experts)]);
+                        cand_b = std::max(0.0, cand_curve[size_t(cand_exp)]);
+                        have_both = true;
+                      }
+                    } else if (nb_cur > cand_exp && resident_experts < nb_cur) {
+                      cur_b = std::max(0.0, cur_curve[size_t(resident_experts)]);
+                      cand_b = std::max(0.0, cur_curve[size_t(cand_exp)]);
+                      have_both = true;
+                    }
+                    if (have_both) {
                       const double saved_b = std::max(0.0, cur_b - cand_b);
                       exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
                       const double effective_cur_b =

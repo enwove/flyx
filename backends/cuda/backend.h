@@ -2078,7 +2078,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
-int32_t expert_cold_bytes(flyx_bmodel* m, double* out, int32_t n_out);
+int32_t expert_cold_bytes(flyx_bmodel* m, int32_t target_only, double* out, int32_t n_out);
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
 // loader/bind.cpp: estimate_load's companion (ABI 72).
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,

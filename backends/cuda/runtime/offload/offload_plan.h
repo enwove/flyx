@@ -38,6 +38,8 @@ struct ExpertGroup {
   // (gate|up, down) weights, in eviction order; a layer whose gate and up are stored apart names its gate, and the
   // address space knows its up (ExpertAddressSpace::attach).
   std::vector<std::pair<int, int>> layers;
+  // Parallel to layers: 1 when only drafter (e.g. HC/MTP) MoE blocks reference this layer's weights, 0 for target.
+  std::vector<uint8_t> draft_only;
 };
 
 struct OffloadPlan {

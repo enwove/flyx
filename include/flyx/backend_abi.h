@@ -1800,10 +1800,12 @@ typedef struct flyx_backend_api {
   /* ABI 76: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
    * n = 0 .. n_out - 1 under the placement owner's actual page layout (mapped split_at, page quantization via
    * mapped_layer_resident_slots / mapped_plane_device_pages, per-plane host-page overlap, target-only visits weighted
-   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks).  Caps on a page plateau that move
-   * no host pages onto the device report identical values (zero byte delta).  Returns entries written (at most n_out;
-   * 0 when no mapped expert space is active).  Reads only: no page moves. */
-  int32_t (*expert_cold_bytes)(flyx_bmodel* m, double* out, int32_t n_out);
+   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks).  When target_only != 0, any
+   * draft-only MoE banks (e.g. HC/MTP) are removed from mapped split groups before running mapped_cold_split so the
+   * curve prices a fresh plain-target reopen rather than the drafted model's concentrated split.  Caps on a page
+   * plateau that move no host pages onto the device report identical values (zero byte delta).  Returns entries
+   * written (at most n_out; 0 when no mapped expert space is active).  Reads only: no page moves. */
+  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t target_only, double* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

@@ -5063,7 +5063,7 @@ void mapped_offload_abi_metrics() {
       require(api->memory(mm, &mi) == 0,
               (std::string("mapped_offload_abi_metrics: memory() (") + tag + ")").c_str());
       std::vector<double> mtp_curve(size_t(E) + 1, -1.0);
-      require(api->expert_cold_bytes(mm, mtp_curve.data(), E + 1) == E + 1,
+      require(api->expert_cold_bytes(mm, 0, mtp_curve.data(), E + 1) == E + 1,
               (std::string("mapped_offload_abi_metrics: expert_cold_bytes returns E+1 (") + tag + ")").c_str());
       api->close(mm);
 
@@ -5191,7 +5191,7 @@ void mapped_cold_bytes_curve() {
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open plateau model");
     std::vector<double> curve(size_t(E) + 1, -1.0);
-    require(api->expert_cold_bytes(m, curve.data(), E + 1) == E + 1,
+    require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
             "mapped_cold_bytes_curve: expert_cold_bytes returns E+1 entries");
     api->close(m);
     std::filesystem::remove_all(tmp_dir, ec);
@@ -5281,7 +5281,7 @@ void mapped_cold_bytes_curve() {
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "mapped_cold_bytes_curve: open concentrated-split model");
     std::vector<double> curve(size_t(E) + 1, -1.0);
-    require(api->expert_cold_bytes(m, curve.data(), E + 1) == E + 1,
+    require(api->expert_cold_bytes(m, 0, curve.data(), E + 1) == E + 1,
             "mapped_cold_bytes_curve: concentrated split returns E+1 entries");
     api->close(m);
     std::filesystem::remove_all(tmp_dir, ec);
@@ -5368,7 +5368,7 @@ void mapped_cold_bytes_curve() {
       require(api->open(&d, &opts, &m) == 0 && m != nullptr,
               "mapped_cold_bytes_curve: open shared-gate_up / distinct-down model");
       std::vector<double> curve(size_t(E) + 1, -1.0);
-      const int nb = api->expert_cold_bytes(m, curve.data(), E + 1);
+      const int nb = api->expert_cold_bytes(m, 0, curve.data(), E + 1);
       api->close(m);
       std::filesystem::remove_all(tmp_dir, ec);
 
@@ -5491,11 +5491,11 @@ void mapped_cold_bytes_curve() {
       require(sw_pages == 0, "M1 lent_pages LIFO: short burst does not redistribute pages");
 
       std::vector<double> pred(size_t(E) + 1, -1.0);
-      require(api->expert_cold_bytes(m, pred.data(), E + 1) == E + 1,
+      require(api->expert_cold_bytes(m, 0, pred.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes before grow");
       require(api->set_expert_residency(m, 16, &cost) == 0 && cost.pages > 0, "M1 lent_pages LIFO: grow 12 -> 16");
       std::vector<double> after(size_t(E) + 1, -1.0);
-      require(api->expert_cold_bytes(m, after.data(), E + 1) == E + 1,
+      require(api->expert_cold_bytes(m, 0, after.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes after grow");
       const auto res_after = read_resident(m, nullptr);
       // LIFO return must have restored page 3 (experts 12..15), leaving hotter page 4 (experts 16..19) on host.
@@ -5519,6 +5519,186 @@ void mapped_cold_bytes_curve() {
       api->plan_free(pf);
       api->close(m);
       std::filesystem::remove_all(tmp_dir, ec);
+    }
+  }
+
+  // 5) M2: target_only=1 excludes draft-only HC/MTP MoE banks from split_ so removing an MTP drafter prices the
+  //    plain target reopen's de-concentrated split instead of the drafted model's concentrated split.
+  //    With 1 target MoE + 1 equal-sized MTP MoE (E=32, top_k=4, flat prior) opened at cap=16:
+  //    at cap=28, target_only=0 concentrates 8 cold slots on target ({8, 0}), whereas target_only=1 runs
+  //    mapped_cold_split on the single target layer ({4}), matching a plain target reopen at cap=28.
+  {
+    constexpr int H = 256, E = 32, V = 64, top_k = 4, S = 2, R = 2, W = S * H;
+    constexpr size_t step = 4;
+    if (gran >= step * size_t(H) * 2 * sizeof(uint16_t) && gran % (step * size_t(H) * 2 * sizeof(uint16_t)) == 0) {
+      const int I = int(gran / (step * size_t(H) * 2 * sizeof(uint16_t)));
+      const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
+      const std::vector<float> norm_w(H, 1.f);
+      const std::vector<uint16_t> router_w(size_t(E) * H, 0);
+      const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+      const std::vector<uint16_t> dn_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> head_w(size_t(V) * H, 0);
+      const std::vector<uint16_t> mgu_w(size_t(E) * 2 * I * H, 0);
+      const std::vector<uint16_t> mdn_w(size_t(E) * H * I, 0);
+      const std::vector<uint16_t> mfc_w(size_t(H) * 2 * H, 0);
+      const std::vector<uint16_t> mq_w(size_t(H) * H, 0);
+      const std::vector<float> hcn_w(W, 1.f);
+      const std::vector<uint16_t> hcd_w(size_t(R) * W, 0);
+      const std::vector<uint16_t> hcu_w(size_t(W) * R, 0);
+      const std::vector<uint16_t> hci_w(size_t(S) * W, 0);
+      std::array<uint16_t, E> flat_prior{};
+      flat_prior.fill(100);
+
+      flyx_tensor_view tv_embed{"embed", FLYX_DT_BF16, 2, {V, H}, embed_w.data(), embed_w.size() * 2};
+      flyx_tensor_view tv_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+      flyx_tensor_view tv_router{"router", FLYX_DT_BF16, 2, {E, H}, router_w.data(), router_w.size() * 2};
+      flyx_tensor_view tv_gu{"gu", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_w.data(), gu_w.size() * 2};
+      flyx_tensor_view tv_dn{"dn", FLYX_DT_BF16, 3, {E, H, I}, dn_w.data(), dn_w.size() * 2};
+      flyx_tensor_view tv_head{"head", FLYX_DT_BF16, 2, {V, H}, head_w.data(), head_w.size() * 2};
+      flyx_tensor_view tv_mgu{"mgu", FLYX_DT_BF16, 3, {E, 2 * I, H}, mgu_w.data(), mgu_w.size() * 2};
+      flyx_tensor_view tv_mdn{"mdn", FLYX_DT_BF16, 3, {E, H, I}, mdn_w.data(), mdn_w.size() * 2};
+      flyx_tensor_view tv_mfc{"mfc", FLYX_DT_BF16, 2, {H, 2 * H}, mfc_w.data(), mfc_w.size() * 2};
+      flyx_tensor_view tv_mq{"mq", FLYX_DT_BF16, 2, {H, H}, mq_w.data(), mq_w.size() * 2};
+      flyx_tensor_view tv_hcn{"hcn", FLYX_DT_F32, 1, {W}, hcn_w.data(), hcn_w.size() * 4};
+      flyx_tensor_view tv_hcd{"hcd", FLYX_DT_BF16, 2, {R, W}, hcd_w.data(), hcd_w.size() * 2};
+      flyx_tensor_view tv_hcu{"hcu", FLYX_DT_BF16, 2, {W, R}, hcu_w.data(), hcu_w.size() * 2};
+      flyx_tensor_view tv_hci{"hci", FLYX_DT_BF16, 2, {S, W}, hci_w.data(), hci_w.size() * 2};
+      flyx_weight weights[] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu},  {&tv_dn},  {&tv_head}, {&tv_mgu},
+                               {&tv_mdn},   {&tv_mfc},  {&tv_mq},     {&tv_hcn}, {&tv_hcd}, {&tv_hcu},  {&tv_hci}};
+
+      auto make_m = [&](int gu_idx, int dn_idx, bool body_only) {
+        flyx_block b{};
+        b.kind = FLYX_BLOCK_MOE;
+        b.moe.hidden = H;
+        b.moe.inter = I;
+        b.moe.n_experts = E;
+        b.moe.top_k = top_k;
+        b.moe.gating = 1;
+        b.moe.norm_weights = 1;
+        b.moe.route_scale = 1.f;
+        b.moe.norm_eps = 1e-20f;
+        b.moe.norm = body_only ? flyx_norm{-1, 0, 0.0, 1e-6} : flyx_norm{1, 0, 0.0, 1e-6};
+        b.moe.router = 2;
+        b.moe.router_bias = -1;
+        b.moe.gate_up = gu_idx;
+        b.moe.down = dn_idx;
+        b.moe.body_only = body_only ? 1 : 0;
+        b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
+        b.moe.loop_ctrl_down = b.moe.loop_ctrl_gain = b.moe.loop_ctrl_forget = -1;
+        b.moe.expert_prior = flat_prior.data();
+        return b;
+      };
+      auto make_hc = [&](int phase) {
+        flyx_block b{};
+        b.kind = FLYX_BLOCK_HC;
+        b.hc.phase = phase;
+        b.hc.hidden = H;
+        b.hc.streams = S;
+        b.hc.rank = R;
+        b.hc.norm = {10, 0, 0.0, 1e-6};
+        b.hc.down = 11;
+        b.hc.up = 12;
+        b.hc.inject = phase == FLYX_HC_MIX ? 13 : -1;
+        return b;
+      };
+      flyx_state states[2]{};
+      states[0].kind = FLYX_STATE_KV;
+      states[0].layers = 1;
+      states[0].n_kv = 4;
+      states[0].head_dim = H / 4;
+      states[0].draft = 1;
+      states[1].kind = FLYX_STATE_RING;
+      states[1].width = W;
+
+      flyx_block blocks[9]{};
+      blocks[0].kind = FLYX_BLOCK_EMBED;
+      blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+      blocks[1] = make_m(3, 4, false);
+      blocks[2].kind = FLYX_BLOCK_HEAD;
+      blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 5, V, 0.f, 0};
+      blocks[3].kind = FLYX_BLOCK_ATTN;
+      blocks[3].attn.hidden = H;
+      blocks[3].attn.n_heads = 4;
+      blocks[3].attn.n_kv = 4;
+      blocks[3].attn.head_dim = H / 4;
+      blocks[3].attn.rot_dim = H / 4;
+      blocks[3].attn.gate = FLYX_GATE_NONE;
+      blocks[3].attn.theta = 10000.0;
+      blocks[3].attn.norm = {-1, 0, 0.0, 1e-6};
+      blocks[3].attn.q_norm = {-1, 0, 0.0, 1e-6};
+      blocks[3].attn.k_norm = {-1, 0, 0.0, 1e-6};
+      blocks[3].attn.q = blocks[3].attn.k = blocks[3].attn.v = blocks[3].attn.o = 9;
+      blocks[3].attn.kv = 0;
+      blocks[3].attn.body_only = 1;
+      blocks[3].attn.index_q = blocks[3].attn.index_k = blocks[3].attn.index_state = -1;
+      blocks[3].attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+      blocks[3].attn.index_k_norm = {-1, 0, 0.0, 1e-6};
+      blocks[4] = make_m(6, 7, true);  // draft-only MTP MoE bank
+      blocks[5] = make_hc(FLYX_HC_MIX);
+      blocks[6] = make_hc(FLYX_HC_MIX);
+      blocks[7] = make_hc(FLYX_HC_COLLAPSE);
+      blocks[8].kind = FLYX_BLOCK_MTP;
+      blocks[8].mtp.embed = 0;
+      blocks[8].mtp.head = 2;
+      blocks[8].mtp.attn = 3;
+      blocks[8].mtp.mlp = 4;
+      blocks[8].mtp.ring = 1;
+      blocks[8].mtp.norm_emb = {1, 0, 0.0, 1e-6};
+      blocks[8].mtp.norm_hidden = {1, 0, 0.0, 1e-6};
+      blocks[8].mtp.norm = {-1, 0, 0.0, 1e-6};
+      blocks[8].mtp.fc = 8;
+      blocks[8].mtp.has_hc = 1;
+      blocks[8].mtp.hc_attn = 5;
+      blocks[8].mtp.hc_ffn = 6;
+      blocks[8].mtp.hc_head = 7;
+
+      flyx_model_desc md{};
+      md.hidden = H;
+      md.vocab = V;
+      md.weights = weights;
+      md.n_weights = 14;
+      md.blocks = blocks;
+      md.n_blocks = 9;
+      md.states = states;
+      md.n_states = 2;
+
+      flyx_model_desc pd{};
+      pd.hidden = H;
+      pd.vocab = V;
+      pd.weights = weights;
+      pd.n_weights = 6;
+      pd.blocks = blocks;
+      pd.n_blocks = 3;
+
+      const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx-loader-test-m2-mtp-split";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(16);
+      flyx_bmodel* mm = nullptr;
+      require(api->open(&md, &opts, &mm) == 0 && mm != nullptr, "M2 MTP split: open drafted model at cap=16");
+      std::vector<double> c_draft(size_t(E) + 1, -1.0), c_target(size_t(E) + 1, -1.0);
+      require(api->expert_cold_bytes(mm, 0, c_draft.data(), E + 1) == E + 1 &&
+                  api->expert_cold_bytes(mm, 1, c_target.data(), E + 1) == E + 1,
+              "M2 MTP split: expert_cold_bytes returns E+1 for target_only=0 and target_only=1");
+      api->close(mm);
+
+      // Open the plain target descriptor at cap=28 and compare against c_target[28].
+      opts.gpu_experts_plus_one = flyx_encode_cap(28);
+      flyx_bmodel* pm = nullptr;
+      require(api->open(&pd, &opts, &pm) == 0 && pm != nullptr, "M2 MTP split: open plain target model at cap=28");
+      flyx_memory_info pmi{};
+      require(api->memory(pm, &pmi) == 0, "M2 MTP split: plain memory()");
+      api->close(pm);
+      std::filesystem::remove_all(tmp_dir, ec);
+
+      // Drafted split at cap=28 concentrates 8 cold experts on target ({8,0}); target-only split gives 4 ({4}).
+      require(c_draft[28] > c_target[28] * 1.5,
+              "M2 MTP split: target_only=0 concentrates 8 cold slots on target while target_only=1 de-concentrates to 4");
+      require(std::abs(c_target[28] - pmi.mapped_cold_bytes_per_token) <= 1.0,
+              "M2 MTP split: target_only=1 curve[28] matches fresh plain-target reopen at cap=28");
     }
   }
 }

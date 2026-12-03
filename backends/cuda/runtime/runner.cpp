@@ -787,11 +787,11 @@ int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_
   return n;
 }
 
-int32_t expert_cold_bytes(flyx_bmodel* m, double* out, int32_t n_out) {
+int32_t expert_cold_bytes(flyx_bmodel* m, int32_t target_only, double* out, int32_t n_out) {
   if (!m || !out || n_out <= 0 || !m->offload) return 0;
   int32_t n = 0;
   guarded([&] {
-    n = m->offload->expert_cold_bytes(m->opt.gpu_experts, out, n_out);
+    n = m->offload->expert_cold_bytes(m->opt.gpu_experts, target_only != 0, out, n_out);
     return 0;
   });
   return n;
