@@ -2618,6 +2618,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const bool offloaded = fit_experts && resident_experts >= 0 && resident_experts < est.experts_per_layer &&
                            est.offload_pinned_bytes && !est.cpu_experts && shape.moe_visits > 0;
     auto hosts_qsa = [&](const flyx_load_estimate& e, int rows) {
+      if (!e.qsa_host_bytes_per_position) return false;
       int positions = fit_ctx;
       if (opt_.kv_ram != 0) {
         if (opt_.kv_gpu >= 0) positions = std::min(positions, opt_.kv_gpu);
@@ -2626,7 +2627,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           positions = int(std::min(uint64_t(positions), left / e.target_kv_bytes_per_position));
         }
       }
-      return e.qsa_host_bytes_per_position > 0 && shape.hosts_qsa(positions, fit_ctx);
+      return shape.hosts_qsa(positions, fit_ctx);
     };
     const bool qsa_hosted = hosts_qsa(est, least);
     const bool try_staging = qsa_stage_auto && !shape.qsa_stage &&
@@ -2702,8 +2703,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           if (!fitted) break;
           n = *fitted;
         }
-        const auto at_width = n == resident_experts ? std::optional{est} : at_opt(n, false);
-        const bool hosted = at_width && hosts_qsa(*at_width, rows);
+        bool hosted = false;
+        if (est.qsa_host_bytes_per_position) {
+          const auto at_width = n == resident_experts ? std::optional{est} : at_opt(n, false);
+          hosted = at_width && hosts_qsa(*at_width, rows);
+        }
         widths.push_back({n, rows, shape.qsa_stage, hosted});
         if (hosted && est_stg) {
           if (n == resident_experts && fits(*est_stg, rows)) {

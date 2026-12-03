@@ -1172,7 +1172,8 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     delegated->qsa_fetch_rate = nullptr;
     log::set_sink(nullptr);
     check(loaded && e.kv_layout().device_positions == eo.max_ctx &&
-              (stage ? pricing.find("rows +qsa_stage") != std::string::npos
+              (stage ? pricing.find("rows +qsa_stage") != std::string::npos &&
+                           pricing.find("rows +qsa_stage 0 ms") == std::string::npos
                      : pricing.find("unstaged QSA fetch 0.25 GB/s measured") != std::string::npos),
           "full device positions price forced hosted QSA with qsa_stage=" + std::to_string(stage) + ": " + pricing);
   }

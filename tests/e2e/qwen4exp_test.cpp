@@ -1573,7 +1573,9 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
     pass(wide.get(), a.get(), 0, pos + lim.max_snap_lag);
     require(api->checkpoint(a.get(), 0) == pos && api->restore(a.get(), 0, anchor) == pos, api->last_error());
-    check(pass(base.get(), a.get(), pos, base_rows) == pass(base.get(), b.get(), pos, base_rows),
+    pass(base.get(), a.get(), pos, base_rows);
+    pass(base.get(), b.get(), pos, base_rows);
+    check(pass(base.get(), a.get(), pos + base_rows, base_rows) == pass(base.get(), b.get(), pos + base_rows, base_rows),
           "restoring an in-range partial index group reproduces the continuation of a pass ending at the snapshot");
     const int vocab = desc.vocab;
     std::vector<float> got(vocab), want(vocab);
