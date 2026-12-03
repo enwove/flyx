@@ -77,6 +77,13 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
       for (int r = 0; r < bp->seq[i].rows; ++r) t[bp->first[i] + r].kv = kv;
     }
   }
+  // What of these tables picks the attention launches' kernels: a graph of the round's rows made for other
+  // sequences serves these where it is the same (launch_batch).
+  B.seq_kernels.clear();
+  for (const Block& blk : m->blocks)
+    if (const auto* a = std::get_if<RelAttnBlock>(&blk))
+      B.seq_kernels.push_back(
+          static_cast<signed char>(rel_seqs_kernels(host + size_t(a->sconv) * FLYX_MAX_ROWS, bp->rows, a->hd)));
   CK(cudaMemcpyAsync(B.seq_dev, host, B.seq_entries * sizeof(RelSeq), cudaMemcpyHostToDevice, B.st));
   CK(cudaEventRecord(B.seq_ev[slot], B.st));
   bp->seqs = host;

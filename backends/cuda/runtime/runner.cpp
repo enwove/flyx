@@ -2375,6 +2375,47 @@ bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx
   return rows <= FLYX_MAX_ROWS;
 }
 
+// Whether a round's rows run apart from what each sequence launches itself (run_batch's parts): the plan's target is
+// the rows' nodes (blocks, taps, the AttnRes bank's and the loop's) up to the head, then the sequences' own nodes,
+// and its relative attention and MoE blocks run fused, their launches on a sequence's state through the round's
+// tables.
+bool rows_apart(const flyx_plan* p) {
+  bool head = false, own = false;
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    const bool rows = n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_RES_RESET ||
+                      n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
+    if (!rows) {
+      own = true;
+      continue;
+    }
+    if (head || own) return false;  // (a node of the rows after the head, or after one of a sequence's own)
+    const Block* b = p->block[k];
+    if (n.kind != FLYX_NODE_RUN || !b) continue;
+    if (std::holds_alternative<HeadBlock>(*b)) head = true;
+    else if (!std::holds_alternative<EmbedBlock>(*b) && generic_impl(p->impl[k])) return false;
+  }
+  return head;
+}
+
+// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
+// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
+// model keeps no count of.
+int target_class(flyx_bmodel* m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto it = m->round_graphs.find(p);
+  if (it == m->round_graphs.end()) return 0;
+  if (!it->second.target) {
+    for (const auto& [q, g] : m->round_graphs)
+      if (g.target && same_target(q, p)) {
+        it->second.target = g.target;
+        break;
+      }
+    if (!it->second.target) it->second.target = ++m->targets;
+  }
+  return it->second.target;
+}
+
 // A sequence's slice of the batch's rows, from row `first`; the scratch buffers (attention partials, the GEMM
 // staging) are shared, as one sequence's kernels at a time use them.
 RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
@@ -2525,11 +2566,34 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     ++B.launched;
     B.rows += rows;
     B.sequences += n;
+    // A stack whose rows' pass launches nothing of a sequence's own (its tables give every such kernel one launch
+    // for all the rows): that pass is a graph of its own, kept by the lead sequence (whose buffers hold the rows),
+    // the rows and the plans' target, whichever sequences the rows are; what each sequence launches itself (its
+    // drafting and its rows' tokens before, its choice, accept, commit and context after) is launched around it.
+    // Kept for other sequences, it serves these where their caches pick the same kernels (BatchRounds::seq_kernels).
+    bool rows_only = B.rows_graphs && bp.seqs && !any_page_exact && rows_apart(plans[ord[0]]);
+    for (const signed char kernels : B.seq_kernels) rows_only = rows_only && kernels >= 0;
+    const int target = rows_only ? target_class(m, plans[ord[0]]) : 0;
+    rows_only = target > 0;
+    const int holders = rows_only ? 1 : n;  // the sequences in whose rooms the graph is held
+    if (rows_only) {
+      key = BatchKey{};
+      key.n = 1;
+      key.cert = bp.cert;
+      key.seqs[0] = {uintptr_t(lead), uintptr_t(target), rows | kRowsGraph};
+    }
     auto record = [&] {
+      if (rows_only) return run_batch(bp, kBatchRows);
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    if (rows_only) run_batch(bp, kBatchBefore);
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
+    if (rows_only && it != B.graphs.end() && it->second.kernels != B.seq_kernels) {  // other kernels than these rows'
+      bool synced = false;
+      drop_batch_graph(B, it, &synced);
+      it = B.graphs.end();
+    }
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
@@ -2540,7 +2604,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         Captured c;
         cudaGraphExec_t exec = nullptr;
         std::vector<flyx_seq*> members;
-        for (int i = 0; i < n; ++i) members.push_back(seqs[ord[i]]);
+        for (int i = 0; i < holders; ++i) members.push_back(seqs[ord[i]]);
         // DV's canvas passes inline in every member's rounds from now on (as launch does for one sequence): where a
         // conditional one was refused or its body not given, before the batches give up their graphs.
         auto inline_canvas = [&] {
@@ -2557,10 +2621,14 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           ok = capture_graph(B.st, record, &c.graph);
           size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         }
+        // A graph of the rows that holds a sequence's own launch after all (a layer that is not fused, a kernel
+        // without a launch for all rows) is not kept, nor made again: the model's rounds keep their whole graphs.
+        const bool keeps = !(rows_only && bp.by_sequence);
+        if (!keeps) B.rows_graphs = false;
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes kGraphWarmHits times more before the next capture).
-        const size_t share = (size.bytes + size_t(n) - 1) / size_t(n);
-        const bool room = ok && make_batch_room(B, members.data(), n, share);
+        const size_t share = (size.bytes + size_t(holders) - 1) / size_t(holders);
+        const bool room = ok && keeps && make_batch_room(B, members.data(), holders, share);
         if (room && B.graphs.size() >= BatchRounds::kMaxGraphs) {  // before the new one is made: nothing to leak
           auto victim = B.graphs.begin();
           for (auto g = B.graphs.begin(); g != B.graphs.end(); ++g)
@@ -2571,23 +2639,28 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         if (room && instantiate(c, &exec)) {
           it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
           it->second.by_sequence = bp.by_sequence;
+          if (rows_only) it->second.kernels = B.seq_kernels;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
           }
-          say_graph(m, "batch round", rows, int(key.cert), size);
-        } else if ((!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a conditional
-          B.graphs_ok = false;                              // canvas pass: the next capture with it inline
+          say_graph(m, rows_only ? "batch rows" : "batch round", rows, int(key.cert), size);
+        } else if (keeps && (!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a
+          B.graphs_ok = false;                                     // conditional canvas pass: the next capture inline
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
       }
     }
     if (it != B.graphs.end()) {
       it->second.used = uint64_t(B.launched);
-      for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+      for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
       CK(cudaGraphLaunch(it->second.exec, B.st));
     } else {
       record();
+    }
+    if (rows_only) {
+      run_batch(bp, kBatchAfter);
+      for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     }
     if (it != B.graphs.end()) ++B.graphed;
     if (it != B.graphs.end() ? it->second.by_sequence : bp.by_sequence) ++B.by_sequence;

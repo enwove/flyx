@@ -673,13 +673,17 @@ struct PlanGraph {
   size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
   int mtp_steps = 0;      // its MTP draft steps
   bool counted = false;
+  int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
 // never take each other's place, round after round).
 constexpr unsigned long long kGraphRecent = 8;
 
-// Fixed-capacity graph cache key for a batch round (no heap allocation per launch).
+// Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone
+// (launch_batch: a stack whose rows' pass launches nothing of a sequence's own) has one entry: the lead sequence,
+// whose buffers hold the rows, the target's class in `plan` and the rows with kRowsGraph in `flags`.
+constexpr int kRowsGraph = 1 << 30;
 struct BatchKey {
   int n = 0;
   bool cert = false;
@@ -718,7 +722,8 @@ struct BatchDFlash {
 // rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
 // the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
 // sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what it takes in each
-// one's graph_held.
+// one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead sequence, the rows and the target, in
+// the lead's room.
 struct BatchRounds {
   static constexpr size_t kMaxGraphs = 64;        // LRU cap on cached batch graphs
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
@@ -729,6 +734,7 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
+    std::vector<signed char> kernels;  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
@@ -741,6 +747,11 @@ struct BatchRounds {
   size_t seq_entries = 0;
   unsigned seq_slot = 0;
   cudaEvent_t seq_ev[kSeqSlots]{};
+  // What picks the kernels of the round's attention launches, a value a relative attention block (seq_tables writes
+  // them with the tables: rel_seqs_kernels; -1: sequences a launch does not take together), and whether the rows'
+  // pass of this model's rounds is kept as a graph of its own (false once such a pass launched a sequence's own).
+  std::vector<signed char> seq_kernels;
+  bool rows_graphs = true;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
@@ -1156,6 +1167,7 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
