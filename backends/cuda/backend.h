@@ -728,6 +728,7 @@ struct BatchRounds {
     uint64_t used = 0;   // `launched` at its last launch
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
+    bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
@@ -744,8 +745,9 @@ struct BatchRounds {
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
-  // batches of two sequences and more (verbose report); graphed: those launched from a graph
-  long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0;
+  // batches of two sequences and more (verbose report); graphed: those launched from a graph; by_sequence: those
+  // with a launch a sequence of a kernel on the sequences' own state (BatchPass::by_sequence)
+  long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
   std::mutex mu;
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
@@ -2224,6 +2226,9 @@ struct BatchPass {
   bool cert = false;       // every sequence chooses with the certified head
   // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's.
   const RelSeq *seqs = nullptr, *seqs_dev = nullptr;
+  // run_batch says so: a kernel on a sequence's own state ran a launch a sequence (the generic layers; caches one
+  // launch does not take together) where the round's tables give one launch for every sequence's rows.
+  mutable bool by_sequence = false;
 };
 void run_batch(const BatchPass& bp);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,

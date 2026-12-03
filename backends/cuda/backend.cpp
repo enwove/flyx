@@ -1673,12 +1673,19 @@ void close_model(flyx_bmodel* m) {
   if (!m) return;
   note_open_model(m, false);
   const auto& batch = m->batch;
-  if (batch && m->verbose && batch->launched)
+  // (tests/e2e/inkling2_test.cpp reads this line: the rounds of several sequences, and those a launch a sequence)
+  if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
                  "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
-                 "the %ld graphs captured\n",
+                 "the %ld graphs captured",
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
                  batch->graphed, batch->captured);
+    // A stack whose rounds have their tables (BatchRounds::seq_dev): the rounds that still launched a sequence's
+    // own state a sequence at a time.
+    if (batch->seq_dev)
+      std::fprintf(stderr, ", %ld of them a launch a sequence on its own state", batch->by_sequence);
+    std::fprintf(stderr, "\n");
+  }
   if (m->offload) m->offload->report(stderr);
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;

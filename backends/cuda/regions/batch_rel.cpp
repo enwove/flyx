@@ -91,6 +91,7 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
                         ps.v.L.st, accumulate, res_src);
     return;
   }
+  bp.by_sequence = true;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
     const size_t first = size_t(bp.first[i]);
@@ -132,6 +133,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
                                  a.eps, a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, a.window > 0, rv.b.qbuf,
                                  rv.b.rel_q, rv.L.st, kv_conv ? &kv_sc : nullptr);
   }
+  if (!prepped) bp.by_sequence = true;
   if (!prepped)
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& q = bp.seq[i];
@@ -155,6 +157,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
                                   rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window,
                                   staged ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, rv.L, staged && q8_rows);
   if (attended) return staged;
+  bp.by_sequence = true;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
     const size_t first = size_t(bp.first[i]);

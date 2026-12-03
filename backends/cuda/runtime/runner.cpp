@@ -2570,6 +2570,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
         if (room && instantiate(c, &exec)) {
           it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
+          it->second.by_sequence = bp.by_sequence;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
@@ -2589,6 +2590,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       record();
     }
     if (it != B.graphs.end()) ++B.graphed;
+    if (it != B.graphs.end() ? it->second.by_sequence : bp.by_sequence) ++B.by_sequence;
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);

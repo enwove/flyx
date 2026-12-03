@@ -4406,6 +4406,19 @@ long shared_rounds_reported(const std::string& log) {
   return total;
 }
 
+// Of those rounds, the ones the backend reports it launched a sequence at a time on the sequences' own state (the
+// generic layers do; the fused ones launch once for every sequence's rows): -1 where its report does not say.
+long shared_rounds_by_sequence(const std::string& log) {
+  const std::string key = " of them a launch a sequence";
+  long total = -1;
+  for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    size_t b = at;
+    while (b > 0 && log[b - 1] >= '0' && log[b - 1] <= '9') --b;
+    if (b < at) total = std::max(total, 0L) + std::stol(log.substr(b, at - b));
+  }
+  return total;
+}
+
 // Sequences of an Inkling-2 target share rounds (regions/batch_rel.cpp): plain decoding, DSpark's rounds of every
 // width and lookup rounds together; requests that sample, with penalties, under a mask; past the sliding windows'
 // rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on.  With the fused
@@ -4466,9 +4479,13 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                                    {seeded_prompt(9, 50, 13), plain, 0, seeded}},
                                   "a plain sequence stopping among others" + tag, rounds);
       }
-      const long ran = shared_rounds_reported(log.finish());
+      const std::string report = log.finish();
+      const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
       check(ran == together, "plain decoding" + tag + ": every round of several sequences ran their rows together (" +
                                  std::to_string(ran) + " of " + std::to_string(together) + ")");
+      check(by_seq == (opts == "fusion=0" ? together : 0),
+            "plain decoding" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic " +
+                "ones' a launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
     }
     {
       StderrCapture log(dir / "shared_rounds_dspark.log");
@@ -4556,9 +4573,13 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                              {seeded_prompt(9, 50, 13), width(3), 0, seeded}},
                             "lookup rounds of 15 and 7 beside DSpark 3 (28 rows), one after the other" + tag, 4);
       }
-      const long ran = shared_rounds_reported(log.finish());
+      const std::string report = log.finish();
+      const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
       check(ran == together, "DSpark" + tag + ": every round of several sequences with fixed widths ran their rows " +
                                  "together (" + std::to_string(ran) + " of " + std::to_string(together) + ")");
+      check(by_seq == (opts == "fusion=0" ? together : 0),
+            "DSpark" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a " +
+                "launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
     }
   }
 }
