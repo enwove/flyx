@@ -265,6 +265,7 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
   const int had = prefill_chunk_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
   auto take = [&](flyx_plan* plan, int plan_rows) {
     api_->plan_free(plans_.prefill);
+    std::lock_guard lock(plan_mu_);
     plans_.prefill = plan;
     prefill_chunk_ = plan_rows;
     unmerged_chunk_ = plan_rows > base ? base : 0;
@@ -340,7 +341,6 @@ std::vector<Engine::PlanChange> Engine::plan_changes() const {
 }
 
 Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
-  std::lock_guard admission_lock(session_mu_);
   std::lock_guard<std::mutex> lock(plan_mu_);
   PlanFacts f;
   f.epoch = dyn_.epoch;
