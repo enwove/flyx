@@ -37,10 +37,19 @@ void expect(bool ok, const std::string& what) {
 // Whether cold experts on the CPU make the tokens depend on the split: not under q8x on an NVFP4 expert file
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
-bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
-  const bool q8x = nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 && bo.kernels.moe_situ == kSituExact &&
-                   bo.cpu_uses_gpu_order() && nvfp4_expert_file(d, /*require_q8_inputs=*/true);
-  return bo.expert_split_strict || !q8x;
+bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const OffloadPlan& plan) {
+  if (bo.expert_split_strict || nvfp4_rounds_of(bo.kernels) != kNvfp4RoundsQ8 || bo.kernels.moe_situ != kSituExact ||
+      !bo.cpu_uses_gpu_order() || !nvfp4_expert_file(d))
+    return true;
+  for (int i = 0; i < d.n_weights; ++i) {
+    if (!plan.experts[i] || plan.hot[i] >= d.weights[i].t->shape[0]) continue;
+    const auto& w = d.weights[i];
+    const auto format = expert_layout(w, bo.packed_blocks).format;
+    if (format != ExpertLayout::nvfp4 &&
+        (format != ExpertLayout::ggml_blocks || w.t->dtype != FLYX_DT_GGML_Q8_0 || w.activations != FLYX_ACT_Q8))
+      return true;
+  }
+  return false;
 }
 
 // Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give
@@ -1942,7 +1951,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt)) say_cpu_path(offload.cpu_why);
+  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2784,7 +2793,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split;
   // not under q8x on an NVFP4 expert file (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the
   // GPU's order give the GPU's bits at every placement), unless expert_split_strict asks for the report before q8x.
-  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo);
+  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo, offload);
   // DeviceArena maps physical VRAM in weight_arena_piece() chunks for weights carved while m->packing is true;
   // mapped expert pages and post-packing allocations bypass the arena.
   const uint64_t arena_base = size_add(

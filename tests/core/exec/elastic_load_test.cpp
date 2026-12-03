@@ -234,6 +234,7 @@ bool g_pinned_only_offload = false;
 // the cold experts' host pages, with any offloaded dense layer's, exceed what the driver may pin and no CPU path takes
 // them (offload_plan.cpp), and its estimate is the one with every expert resident.
 uint64_t g_expert_pin_budget = 0;
+bool g_pin_fallback_cpu = false;
 
 int desc_max_swa_window(const flyx_model_desc* desc) {
   int w = 0;
@@ -356,14 +357,17 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     const uint64_t total_lay = 8ull * g_layer_bytes;
     const uint64_t kept_lay = uint64_t(kept_l) * g_layer_bytes;
     out->weights_bytes = g_target_bytes + draft_b + kept_exp + kept_lay;
-    out->offload_pageable_bytes = (total_exp - kept_exp) + (total_lay - kept_lay);
-    if (g_mapped_experts) out->offload_pinned_bytes = total_exp - kept_exp;
+    const uint64_t cold_exp = total_exp - kept_exp, cold_lay = total_lay - kept_lay;
+    out->offload_pageable_bytes = g_pinned_only_offload ? 0 : cold_exp + cold_lay;
+    out->offload_pinned_bytes = (g_mapped_experts ? cold_exp : 0) + (g_pinned_only_offload ? cold_lay : 0);
     out->cpu_experts = g_cpu_experts && kept_e < g_model_experts;
     if (kept_e < g_model_experts) out->cold_path = g_mapped_experts ? plan::kMapped : plan::kCpuPath;
   } else if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
     int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
-    if (g_expert_caps && g_expert_pin_budget && uint64_t(g_model_experts - kept) * g_expert_bytes > g_expert_pin_budget)
+    const bool pin_exceeded = g_expert_caps && g_expert_pin_budget &&
+                              uint64_t(g_model_experts - kept) * g_expert_bytes > g_expert_pin_budget;
+    if (pin_exceeded && !g_pin_fallback_cpu)
       kept = g_model_experts;
     out->experts_per_layer = g_expert_caps ? g_model_experts : 0;
     out->dense_layers = g_layer_caps ? 8 : 0;
@@ -381,7 +385,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
     }
-    out->cpu_experts = g_cpu_experts && g_expert_caps && kept < g_model_experts;
+    out->cpu_experts = (g_cpu_experts && g_expert_caps && kept < g_model_experts) || (pin_exceeded && g_pin_fallback_cpu);
     if (g_auto_cpu_path) {
       const std::string_view o = opts->options ? opts->options : "";
       out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
@@ -994,6 +998,7 @@ void reset_hooks() {
   g_host_staging_bytes = 0;
   g_gpu_only_kv = false;
   g_expert_pin_budget = 0;
+  g_pin_fallback_cpu = false;
   g_window_kv_row_bytes = 0;
   g_swa_window = 0;
   g_open_desc_swa_window = 0;
@@ -3627,6 +3632,34 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
     }
     {
       reset_hooks();
+      g_expert_caps = g_mapped_experts = g_split_memory = g_strata = g_pinned_only_offload = true;
+      g_model_experts = 4;
+      g_target_bytes = 1ull << 30;
+      g_expert_bytes = 256ull << 20;
+      g_expert_pin_budget = g_expert_bytes;  // the first cold expert maps; a smaller split falls back to CPU dots
+      g_pin_fallback_cpu = true;
+      g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+      g_total_vram = 16ull << 30;
+      g_dspark_bytes = 512ull << 20;
+      g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                    4096 * g_seq_per_ctx_bytes + (16ull << 20) + reserve;
+      auto eo = request_plans_options("expert_path=mapped");
+      eo.joint_fit = "on";
+      eo.ctx_given = true;
+      eo.drafter = "dspark";
+      eo.speculative = true;
+      eo.drafter_files = {(std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf").string()};
+      eo.plan_switch = "off";
+      Engine drafted;
+      std::string err;
+      const bool ok = drafted.load(model, eo, &err);
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      check(ok && std::string(drafted.drafter()) == "dspark" && kept == 3 && g_open_calls == 1,
+            "pre-open joint fit rejects splits that exceed the mapped pin budget beside DSpark (kept=" +
+                std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
+    }
+    {
+      reset_hooks();
       g_expert_caps = g_cpu_experts = g_split_memory = g_strata = true;
       g_model_experts = 4;
       g_target_bytes = 1ull << 30;
@@ -3653,6 +3686,49 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
             "post-open joint fit keeps full expert residency beside DSpark with generic CPU dots (kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
+  }
+  {
+    // The initial split streams five layers and maps one expert. The pre-open fit reserves space for all K/V in
+    // host memory, but most K/V lands on the GPU. Moving one more expert to mapped pages to fit it all costs 256 MiB.
+    constexpr uint64_t GiB = 1ull << 30;
+    const uint64_t reserve = plan::device_reserve(16 * GiB, os::gpu_memory_paged());
+    const int other_models = g_open_now;
+    int first_loaded = -1;
+    const os::ScopedHostMemoryForTest shared_host([&] {
+      os::HostMemory m;
+      m.total = m.host_total = 32ull << 30;
+      const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      const bool loaded = g_open_now > other_models;
+      if (loaded && first_loaded < 0) first_loaded = kept;
+      const uint64_t offload = loaded ? 5 * g_layer_bytes + uint64_t(g_model_experts - kept) * g_expert_bytes : 0;
+      m.available = m.host_available = (5ull << 30) - offload;
+      return m;
+    });
+    reset_hooks();
+    g_expert_caps = g_layer_caps = g_mapped_experts = g_strata = g_pinned_only_offload = true;
+    g_model_experts = 4;
+    g_target_bytes = GiB;
+    g_expert_bytes = 256ull << 20;
+    g_layer_bytes = 768ull << 20;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+    g_ws_per_row = 4096;
+    g_total_vram = 16 * GiB;
+    g_free_vram = g_target_bytes + 3 * g_expert_bytes + 3 * g_layer_bytes + (880ull << 20) + reserve;
+    auto eo = request_plans_options("");
+    eo.joint_fit = "on";
+    eo.ctx_given = true;
+    eo.gpu_layers = 3;
+    eo.kv_ram = -1;
+    eo.ram_reserve = 0;
+    eo.plan_switch = "off";
+    Engine mixed;
+    std::string err;
+    const bool ok = mixed.load(model, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+    check(ok && first_loaded == 3 && kept == 2 && g_open_calls == 2 && g_used_layers == flyx_encode_cap(3),
+          "mixed allocators reopen from 4 to 4.25 GiB of offload with 1 GiB of equal host room (kept " +
+              std::to_string(first_loaded) + " -> " + std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) +
+              "): " + err);
   }
 }
 

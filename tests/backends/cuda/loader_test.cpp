@@ -3098,6 +3098,8 @@ void env_aliases() {
     require(is(load(""), q8x) && std::get<4>(load("")).rfind("not q8x", 0) == 0,
             "NVFP4 decode: exact Q8_0 inputs keep the GPU defaults without advertising placement invariance");
     weights[2].activations = FLYX_ACT_Q8;
+    require(is(load("blocks=bf16"), q8x) && std::get<4>(load("blocks=bf16")).rfind("not q8x", 0) == 0,
+            "NVFP4 decode: a Q8_0 projection expanded to BF16 cannot advertise placement invariance");
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, false, true}) &&
                 is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false, true}) &&
@@ -3693,6 +3695,22 @@ void separate_gate_up_cpu_offload() {
                 bool(est.cpu_experts) == (act == FLYX_ACT_FORMAT),
             "mixed NVFP4/Q8_0 q8x is placement-invariant only with Q8_0 inputs in Q8");
   }
+  weights_nvfp4_q8[5].activations = FLYX_ACT_Q8;
+  opts_nvfp4_q8.options = "expert_path=cpu,expert_profile=0,blocks=bf16,expert_simd=0";
+  {
+    BackendOptions dense_opt{};
+    require(parse_options(opts_nvfp4_q8.options, &dense_opt, &err), err.c_str());
+    dense_opt.gpu_experts = 4;
+    resolve_nvfp4_decode(d_nvfp4_q8, &dense_opt);
+    resolve_expert_path(d_nvfp4_q8, &dense_opt);
+    flyx_bmodel m(dense_opt);
+    bind(&m, d_nvfp4_q8);
+    const auto& f = std::get<MoeBlock>(m.blocks[1]);
+    require(f.cold_down && f.down.w && !f.down.q, "blocks=bf16 binds the Q8_0 down projection as BF16");
+  }
+  flyx_load_estimate dense_est{};
+  require(estimate_load(&d_nvfp4_q8, &opts_nvfp4_q8, 0, 0, &dense_est) == 0 && dense_est.cpu_experts,
+          "a BF16 cold projection is placement-dependent even with the Q8 input tag");
   flyx_weight weights_mix[] = {
       {&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gate_q8}, {&tv_up_q4}, {&tv_dn_q8}, {&tv_head},
   };

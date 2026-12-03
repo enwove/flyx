@@ -1809,6 +1809,18 @@ int main() {
         const auto capped = Fitter::host_after_reopen({0, 0}, {0, 3 * kGiB}, {}, /*kv_ram=*/0);
         check(capped && capped->pinned == 0 && capped->pageable == 0,
               "reopen: released archives do not increase a fixed K/V host budget");
+        const Fitter::HostRoom before{4 * kGiB, kGiB / 2};
+        const auto released = Fitter::host_after_reopen(before, {0, 3 * kGiB}, {2 * kGiB, 0});
+        const auto api = fake();
+        plan::Budget b;
+        b.layout = {32768, 0, FLYX_KV_READ_ALL};
+        b.host_budget = before.pinned;
+        b.host_pageable_budget = before.pageable;
+        flyx_seq_layout layout{};
+        flyx_seq_size size{};
+        check(released && plan::place_in_room(&api, nullptr, {}, b, kGiB, released->pinned, &layout, &size, 0,
+                                               FLYX_STRATA_ADVISE, released->pageable) && size.host == 2 * kGiB,
+              "reopen: the session can use the ordinary room released by closing the old archive");
         flyx_load_estimate e_stream{};
         e_stream.experts_per_layer = 8;
         e_stream.dense_layers = 8;

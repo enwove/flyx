@@ -1747,6 +1747,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   auto offload_host = [&](const interfaces::Model& model, const flyx_load_estimate& est,
                           const flyx_open_options& opts, uint64_t free, uint64_t total, bool split_pools) {
     const int layers = opts.gpu_layers_plus_one ? int(opts.gpu_layers_plus_one - 1) : est.dense_layers;
+    // A reopen needs the allocator split even when the current host ceilings happen to be equal.
     uint64_t mapped = UINT64_MAX;
     if (split_pools && Fitter::maps_experts(est) && layers < est.dense_layers)
       mapped = mapped_only_pinned(model, opts, est.dense_layers, free, total);
@@ -1770,7 +1771,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // `rows` rows move the fewest bytes over the link at the session's context, its K/V and low-bit copies placed beside
   // it as account() places them; nullopt where the model has no expert axis or no split fits.
   auto joint_fit_of = [&](const interfaces::Model& model, int rows, int method, int bits,
-                          std::vector<plan::JointCandidate>* all) -> std::optional<std::pair<int, flyx_load_estimate>> {
+                          std::vector<plan::JointCandidate>* all, bool require_same_arithmetic = false)
+      -> std::optional<std::pair<int, flyx_load_estimate>> {
     const uint64_t room = device_.mem_free - std::min(device_.mem_free, base_device_reserve(device_.mem_total));
     const auto oo = make_open_options();
     flyx_load_estimate whole{};
@@ -1796,7 +1798,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       auto opts = make_open_options();
       opts.gpu_experts_plus_one = flyx_encode_cap(experts);  // every split asked by its count, whatever the load's now
       flyx_load_estimate est{};
-      if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0) return std::nullopt;
+      if (api_->estimate_load(&model.desc(), &opts, device_.mem_free, device_.mem_total, &est) != 0 ||
+          (require_same_arithmetic && est.cpu_experts))
+        return std::nullopt;
       const auto hb = offload_host(model, est, opts, device_.mem_free, device_.mem_total, host.pinned > host.pageable);
       if (!host.fits(hb.pool_pinned, hb.non_pool)) return std::nullopt;
       return est;
@@ -2913,7 +2917,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       opts.gpu_experts_plus_one = flyx_encode_cap(n);
       flyx_load_estimate e{};
       if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0 || e.cpu_experts) return nullptr;
-      return &(held[n] = {e.weights_bytes, offload_host(*model_, e, opts, free, total, host.pinned > host.pageable)});
+      return &(held[n] = {e.weights_bytes, offload_host(*model_, e, opts, free, total, /*split_pools=*/true)});
     };
     const auto* now_w = weights_at(have);
     if (!now_w) return keep;
@@ -3465,23 +3469,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (opt_.elastic_load && fit_experts && joint_split && api_->estimate_load) {
       int split = *joint_split;
       std::vector<plan::JointCandidate> all;
-      if (model_->drafters() > 0) {
-        flyx_load_estimate whole{}, fewer{};
-        const auto oo = make_open_options();
-        bool cpu = false;
-        if (api_->estimate_load(&model_->desc(), &oo, device_.mem_free, device_.mem_total, &whole) == 0 &&
-            whole.experts_per_layer > 0) {
-          auto opts = oo;
-          opts.gpu_experts_plus_one = flyx_encode_cap(whole.experts_per_layer - 1);
-          cpu = api_->estimate_load(&model_->desc(), &opts, device_.mem_free, device_.mem_total, &fewer) == 0 &&
-                fewer.cpu_experts;
-        }
+      if (model_->drafters() > 0 && joint_estimate && !joint_estimate->cpu_experts) {
         // One row's cold experts, as plain decoding's: uniform routing counts a drafter's rows as if each chose its own,
         // where consecutive tokens route much alike (a marginal NVFP4 expert saves a DSpark w3 round on PCIe 5.0 x16
         // 3.0-4.4 ms a GB, RFC 1.5: about 0.19 link bytes a byte of residency, against 0.45 at four independent rows
         // and 0.13 at one), so it would keep experts whose room the copies make better use of.
-        if (!cpu)
-          if (const auto j = joint_fit_of(*model_, 1, tiers.method, tiers.method_arg, &all)) split = j->first;
+        const auto j = joint_fit_of(*model_, 1, tiers.method, tiers.method_arg, &all,
+                                    /*require_same_arithmetic=*/true);
+        if (!j) return;  // keep the weight fit when no joint candidate preserves the target's arithmetic
+        split = j->first;
       }
       if (resident_experts < 0 || split < resident_experts) {
         flyx_load_estimate whole{};
@@ -4345,7 +4341,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             flyx_load_estimate e{};
             if (api_->estimate_load(&model_->desc(), &opts, free, total, &e) != 0 || e.cpu_experts) return std::nullopt;
             return WeightEstimate{e.weights_bytes + e.min_runtime_bytes,
-                                  offload_host(*model_, e, opts, free, total, host.pinned > host.pageable)};
+                                  offload_host(*model_, e, opts, free, total, /*split_pools=*/true)};
           };
           const auto held = weights_at(have);
           double least = current;
