@@ -43,7 +43,11 @@ extern "C" {
  * ABI 73: flyx_attention_point and flyx_backend_api::measure_attention.
  * ABI 74: flyx_seq_size::qsa_round_bytes and qsa_prompt_bytes, flyx_load_estimate::qsa_host_bytes_per_position,
  *         qsa_index_bytes_per_position and qsa_tile_rows, flyx_backend_api::qsa_fetch_rate.
- * ABI 75: flyx_open_options::device_reserve, device_reserve_set, prefill_rows, lookup_plans (0 = default, < 0 = off),
+ * ABI 75 (prefill loans): request_boundary
+ *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
+ *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
+ *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages.
+ * ABI 76: flyx_open_options::device_reserve, device_reserve_set, prefill_rows, lookup_plans (0 = default, < 0 = off),
  *         round_fixed_width, round_adaptive_off, n_round_drafters, and round_drafters (planned drafter widths and
  *         adaptive checkpoints); flyx_load_estimate::graph_room_bytes (estimated round-graph headroom from
  *         graph_prices(cc) and model blocks/drafters/lookup plans) and offload_stream_bytes; flyx_memory_info::
@@ -53,7 +57,7 @@ extern "C" {
  *         mapped_cold_bytes_per_token (expected cold expert bytes per token across all MoE layers, < 0 = unmeasured),
  *         and mapped_resident_ms_per_token (shape-matched all-device 1-row MoE compute floor per token in ms);
  *         flyx_backend_api::expert_cold_bytes (exact page-aligned cold-byte curve over resident expert caps). */
-#define FLYX_BACKEND_ABI_VERSION 75u
+#define FLYX_BACKEND_ABI_VERSION 76u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -936,6 +940,10 @@ typedef struct {
    * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
    * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
   int32_t earlier_checkpoints;
+  /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
+   * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
+   * as they are (the sessions keep reading them).  0: the plan borrows the load's buffers, grown to max_rows. */
+  int32_t temporary;
 } flyx_program;
 
 /* Drafter-agnostic online confidence stopping parameters (ABI 41): computed by core/speculation/ from observed
@@ -1186,7 +1194,7 @@ typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
 } flyx_ple_placement;
 
-/* Planned drafter widths and adaptive checkpoints for pre-open graph_room_bytes (ABI 75). */
+/* Planned drafter widths and adaptive checkpoints for pre-open graph_room_bytes (ABI 76). */
 typedef struct {
   uint8_t block_kind;           /* FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPARK,
                                    FLYX_BLOCK_EAGLE4, or FLYX_BLOCK_DV */
@@ -1228,17 +1236,17 @@ typedef struct {
   const volatile int32_t* cpu_cap;
   const char* cpu_brand;
   int32_t cpu_quota_milli, cpu_pad;
-  /* ABI 75: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
+  /* ABI 76: caller's effective device VRAM reserve (plan::effective_device_reserve: honors Windows WDDM paging,
    * --vram-reserve, and backend floor) and planned prefill pass width, so optional open-time allocations (such as
    * 1-bit or NVFP4 draft head copies) stay within the same headroom contract as the planner.  When device_reserve_set
    * is nonzero, device_reserve is honored even if 0; otherwise 0 falls back to the backend default for direct callers. */
   uint64_t device_reserve;
   int32_t prefill_rows;
-  /* ABI 75: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
+  /* ABI 76: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
    * 0 = default (3 narrow lookup plans when no neural drafter is active), < 0 = lookup off (0 lookup plans),
    * > 0 = that many narrow lookup plans. */
   int32_t lookup_plans;
-  /* ABI 75: round-plan intent for pre-open graph_room_bytes (0 = default/auto):
+  /* ABI 76: round-plan intent for pre-open graph_room_bytes (0 = default/auto):
    * round_fixed_width: 0 = automatic widths (plain + drafter fixed + adaptive when enabled),
    *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
    *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
@@ -1302,12 +1310,12 @@ typedef struct {
   /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
    * 0 where no QSA layer is hosted). */
   int32_t qsa_tile_rows, qsa_tile_pad;
-  /* ABI 75: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
+  /* ABI 76: estimated device bytes for a session's round CUDA graphs derived from the device's per-node graph prices
    * (graph_prices(cc)) and the model's blocks and active drafters, separate from session_bytes (which sizes only the
    * session's own buffers) and min_runtime_bytes (which AUTO's switch keeps reading).  0 where graphs are off or not
    * sized. */
   uint64_t graph_room_bytes;
-  /* ABI 75: logical host bytes of streamed dense-layer weight images transferred per token (excluding pinned
+  /* ABI 76: logical host bytes of streamed dense-layer weight images transferred per token (excluding pinned
    * bounce-ring staging capacity and host PLE tables, which remain in offload_pinned_bytes / offload_pageable_bytes
    * for host-memory admission).  0 when no dense layers are streamed or the backend does not report it separately. */
   uint64_t offload_stream_bytes;
@@ -1320,6 +1328,17 @@ typedef struct {
   uint32_t pages;
   double ms;
 } flyx_residency_cost;
+
+/* ABI 75 (see the version note): what a session's own state lets one prefill pass take
+ * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
+ * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
+ * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
+ * prefill_snapshot asked it to keep (a window ring holds the window there behind that many); prefill fails where the
+ * snapshot asked for lies further back.  INT32_MAX where nothing limits it. */
+typedef struct {
+  int32_t max_rows;
+  int32_t max_snap_lag;
+} flyx_seq_limits;
 
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
 typedef struct {
@@ -1346,23 +1365,23 @@ typedef struct {
    * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
    * past max(its own, this).  0: all of it. */
   uint64_t workspace_kept;
-  /* ABI 75: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
+  /* ABI 76: measured in-place zero-copy read throughput of mapped host expert pages during decode, in bytes per
    * millisecond (0 when unmeasured or no mapped experts). */
   double mapped_read_bytes_per_ms;
-  /* ABI 75: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
+  /* ABI 76: actual fraction [0, 1] of routed MoE visits hitting host experts at the current residency, weighted
    * linearly across all target MoE layers (attached mapped layers and unattached fully resident layers) by routed slots
    * per token and bounded below by observed decode hits (< 0 when unmeasured or no mapped experts; 0.0 means all
    * scored/observed routes are resident). */
   double mapped_cold_host_share;
-  /* ABI 75: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
+  /* ABI 76: measured 1-row all-device MoE visit time (gate|up + down with 0 host experts) in milliseconds from
    * measure_reads() (0 when unmeasured). */
   double mapped_resident_visit_ms;
-  /* ABI 75: expected cold expert bytes read per target decode token across all MoE layers (< 0 when unmeasured or no
+  /* ABI 76: expected cold expert bytes read per target decode token across all MoE layers (< 0 when unmeasured or no
    * mapped experts; 0.0 means all scored/observed routes are resident). Computed per physical mapped bank using exact
    * bank visits, top_k, and physical per-expert stride (payload + scales); unattached fully resident layers contribute
    * 0 cold bytes. */
   double mapped_cold_bytes_per_token;
-  /* ABI 75: measured lower bound on all-device 1-row MoE compute time per target decode token in milliseconds
+  /* ABI 76: measured lower bound on all-device 1-row MoE compute time per target decode token in milliseconds
    * (0 when unmeasured), summing resident_visit_ms only across MoE visits matching the timed layer's shape/dtype. */
   double mapped_resident_ms_per_token;
 } flyx_memory_info;
@@ -1684,13 +1703,24 @@ typedef struct flyx_backend_api {
    * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
   int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
                                flyx_strata_report* out);
-  /* ABI 62: optional request lifetime notification. A successful begin is paired with an end after the
-   * reply, including on cancellation or error. Concurrent requests can use different sequences. */
+  /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
+   * reply, including on cancellation or error. Concurrent requests can use different sequences.
+   * Prefill quiescence barrier (begin = 2, ABI 75): when this request is the sole open request and its
+   * prefill pass has completed (no decode rounds in flight), marks the request quiescent so set_expert_residency may
+   * return temporarily lent experts before decode begins or between passes while preserving prompt-end route rankings
+   * and move_due. Cleared automatically on the next submission (prefill/launch/launch_batch), on another request's
+   * begin = 1, or on begin = 0.  Returns 1 where the barrier is not set (another request is open, or nothing here
+   * moves residency): set_expert_residency then refuses (1) as for any open request. */
   int (*request_boundary)(flyx_seq* s, int32_t begin);
   /* ABI 62: optional.  Change how many routed experts a layer keeps in device memory, on average, where the experts
    * are mapped over host pages (the split changes no value): pages move between device and pinned host memory with
-   * their addresses kept, the coldest leaving and the hottest coming first, and memory() reports the device bytes
-   * after.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary); 2 (refused,
+   * their addresses kept, and memory() reports the device bytes after.  A shrink takes each plane's coldest device
+   * pages (by the routes the backend ranks experts by; ties the highest page first, so a layer's low slots stay) and
+   * remembers them; a grow brings back first the pages shrinks took since the last page exchange, the last taken
+   * first (a prefill loan's return lands the split it lent from, as a request plan's way back does), then the hottest
+   * other host pages (ties the lowest page first).  ABI 75: before, a grow took the hottest host pages
+   * and ties went by page order either way.  Only at quiescence: 1 (refused, nothing moved) while any request is open (request_boundary) unless the
+   * sole open request entered the prefill quiescence barrier (begin = 2); 2 (refused,
    * nothing moved, and never otherwise for this load) where it maps no expert whose residency moves (every expert
    * resident, cold experts computed on the CPU or exchanged, residency changes off, or its pages failed before); 0
    * with *out filled; negative on error (the device's room: FLYX_ERR_OOM, the pages that moved standing).
@@ -1754,7 +1784,17 @@ typedef struct flyx_backend_api {
    * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
    * (the planner then prices the fetch at the link's rate). */
   int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
-  /* ABI 75: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
+  /* ABI 75: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
+   * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
+  int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
+  /* ABI 75: optional.  on 1: the device memory set_expert_residency's shrinks free from now on is kept, for the
+   * buffers of a temporary plan (flyx_program::temporary) lowered next, which take it before any other device memory
+   * (what they leave is freed once they are made), and a temporary plan's plan_free keeps its buffers' memory for the
+   * grow that follows, which takes it before any other.  on 0: what is still kept is freed, and pages move as before.
+   * A prefill loan's lend, workspace and return then neither free nor take device memory.  Returns 0, negative on
+   * error.  NULL: memory is freed and taken as pages move. */
+  int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
+  /* ABI 76: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
    * n = 0 .. n_out - 1 under the placement owner's actual page layout (mapped split_at, page quantization via
    * mapped_layer_resident_slots / mapped_plane_device_pages, per-plane host-page overlap, target-only visits weighted
    * by sum(top_k), excluding permanently resident planes and draft-only MoE banks).  Caps on a page plateau that move

@@ -172,20 +172,22 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   return c;
 }
 
-double pages_ms(uint64_t bytes, const LinkModel& link) {
-  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
-                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
-                                                   : kDefaultLinkBytesPerMs;
-  return link.switch_fixed_ms + double(bytes) / rate;
+namespace {
+double page_rate(const LinkModel& link, PageWay way) {
+  const PageRate& r = link.pages(way);
+  return r.bytes_per_ms > 0 ? r.bytes_per_ms : link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+}
+}  // namespace
+
+double pages_ms(uint64_t bytes, const LinkModel& link, PageWay way) {
+  return std::max(0.0, link.pages(way).fixed_ms) + double(bytes) / page_rate(link, way);
 }
 
-double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes) {
+double switch_ms(uint64_t bytes, const LinkModel& link, PageWay way, uint64_t state_bytes) {
   const double scale = std::max(1.0, link.switch_scale);
-  const double pages = pages_ms(bytes, link) * scale + std::max(0.0, link.relayout_ms);
+  const double pages = pages_ms(bytes, link, way) * scale + std::max(0.0, link.relayout_ms);
   if (!state_bytes) return pages;
-  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
-                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
-                                                   : kDefaultLinkBytesPerMs;
+  const double rate = page_rate(link, way);
   return pages + (link.state_bytes_per_ms > 0 ? 2.0 * double(state_bytes) / link.state_bytes_per_ms
                                               : 2.0 * double(state_bytes) / rate * scale);
 }
@@ -210,7 +212,7 @@ SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const 
   v.request_ms = a.total();
   v.gain_ms = a.total() - b.total();
   v.later_ms = later_ms;
-  v.cost_ms = switch_ms(switch_bytes, link, state_bytes);
+  v.cost_ms = switch_ms(switch_bytes, link, page_way(now.experts, next.experts), state_bytes);
   const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
   const int later = std::max(1, policy.horizon) - 1;
   const double over_horizon = v.gain_ms + double(later) * later_ms;

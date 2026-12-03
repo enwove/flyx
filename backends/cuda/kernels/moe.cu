@@ -1306,20 +1306,32 @@ bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc) {
          moe_w4a4_supported();
 }
 
+// Maximum rows per MoE task group so max_work_tiles(rows * top_k, n_experts, bm) <= kMaxGridY and rows <= kMaxGridY
+// (CUDA hardware limit maxGridSize[1] == 65,535).
+int moe_grid_rows(int n_experts, int top_k, int bm) {
+  const int tk = std::max(1, top_k);
+  const size_t max_pairs =
+      n_experts < kMaxGridY ? size_t(kMaxGridY - n_experts) * size_t(std::max(1, bm)) + size_t(n_experts)
+                            : size_t(kMaxGridY);
+  return std::max(1, int(std::min<size_t>(max_pairs / size_t(tk), size_t(kMaxGridY))));
+}
+
 // The rows a chunk of a call takes: the scratch's 256-row chunks, or in a prompt pass that moe_nvfp4 groups the
 // scratch's group, as many as the planes (NVFP4 inputs) or the staged bf16 rows (`row_values` each) hold.
-int nvfp4_chunk_rows(const Launch& L, int rows, int top_k, int K, size_t row_values, const MoeScratch* sc,
-                     bool a4_ok, bool* a4) {
+int nvfp4_chunk_rows(const Launch& L, int rows, int n_experts, int top_k, int K, size_t row_values,
+                     const MoeScratch* sc, bool a4_ok, bool* a4) {
   *a4 = false;
   const int chunk = std::max(1, sc->chunk_rows);
   if (!nvfp4_prompt(L, rows)) return chunk;
   const int group = std::min(rows, nvfp4_group_rows(sc, top_k));
-  if (a4_ok && nvfp4_a4_take(L, group * int(row_values / size_t(K)), K, sc)) {
+  const int a4_group = std::min(group, moe_grid_rows(n_experts, top_k, kMoeA4Rows));
+  if (a4_ok && nvfp4_a4_take(L, a4_group * int(row_values / size_t(K)), K, sc)) {
     *a4 = true;
-    return group;
+    return a4_group;
   }
+  const int mma_group = std::min(group, moe_grid_rows(n_experts, top_k, 16));
   const size_t staged = sc->bf16_a && row_values ? sc->stage_elems / row_values : 0;
-  return std::max(chunk, std::min(group, int(std::min<size_t>(staged, size_t(INT_MAX)))));
+  return std::max(chunk, std::min(mma_group, int(std::min<size_t>(staged, size_t(INT_MAX)))));
 }
 
 // Whether a call stages its chunk of rc of its `rows` rows in form `kind`, updating the caller's record (BankRange::
@@ -1344,8 +1356,9 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                       top_k <= sc->max_top_k;
   const bool vec = moe_nvfp4_vec(L, rows);
   bool a4 = false;
-  const int capacity = has_sc ? nvfp4_chunk_rows(L, rows, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
-                              : rows;
+  const int capacity =
+      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
+             : rows;
   if (a4) {
     // A prompt pass's groups on NVFP4 inputs: 64-row tasks (one group: its tiles serve the down GEMM).  Gate|up
     // stacked and fused: SiTU of the pairs; otherwise the matrix's raw columns.
@@ -1467,7 +1480,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   bool a4 = false;
   const int capacity =
       has_down ? (act_bf16 ? std::max(1, sc->chunk_rows)
-                           : nvfp4_chunk_rows(L, rows, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4))
+                           : nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4))
                : rows;
   // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: each chunk's
   // pairs at their own place.
@@ -1719,12 +1732,13 @@ int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool m
 
 // A larger route group changes only the number of rows sharing weights. Preserve the old
 // chunk for rounds, legacy kernels and callers with only a chunk of input staging.
-int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, int top_k, size_t inputs, bool mmq) {
+int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, int n_experts, int top_k,
+                     size_t inputs, bool mmq) {
   if (!sc) return rows;
   const int chunk = std::max(1, sc->chunk_rows);
   if (!sc->q8_a || !moe_prompt_mmq(L, pass, mmq) || sc->group_rows <= chunk) return chunk;
-  // The MMQ grid's y dimension holds at most one task per routed pair.
-  const int group = std::min({rows, sc->group_rows, 65535 / std::max(1, top_k)});
+  // MMQ tiles rows by kMoeMmqRows per expert, so grid.y = max_work_tiles(rows * top_k, n_experts, kMoeMmqRows).
+  const int group = std::min({rows, sc->group_rows, moe_grid_rows(n_experts, top_k, kMoeMmqRows)});
   return group > chunk && sc->q8_capacity() / size_t(group) >= inputs ? group : chunk;
 }
 
@@ -2310,8 +2324,8 @@ bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const Moe
   if (sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K)) return false;
   const bool has_sc = sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
   const int pass = L.pass_rows ? L.pass_rows : rows;
-  const int chunk =
-      moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K, W.blk.q8 && ops->mmq);
+  const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(top_k) * K,
+                                     W.blk.q8 && ops->mmq);
   return rows <= chunk;
 }
 
@@ -2378,7 +2392,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int pass = L.pass_rows ? L.pass_rows : rows;
     const bool mmq = !W_up && ops->mmq && (!fuse_act || W.N == 2 * I);
-    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(K), W.blk.q8 && mmq);
+    const int chunk =
+        moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(K), W.blk.q8 && mmq);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0);
@@ -2467,7 +2482,7 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
     const bool has_sc =
         sc && sc->tasks && sc->pairs && sc->down_buf && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
     const int pass = L.pass_rows ? L.pass_rows : rows;
-    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, top_k, size_t(top_k) * K,
+    const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass, W.n_experts, top_k, size_t(top_k) * K,
                                        W.blk.q8 && ops->mmq);
     if (q8_ready && (rows > chunk || !W.blk.q8 || !sc || !sc->q8_a || !sc->q8_d || !sc->down_buf ||
                      (ops->mins && (!sc->q8_s || K % 128 != 0)) ||

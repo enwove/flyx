@@ -193,6 +193,7 @@ add_library(flyx_core STATIC
   core/plan/host_keep.cpp
   core/plan/joint_fit.cpp
   core/plan/pass_width.cpp
+  core/plan/prefill_loan.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
   core/session/session.cpp

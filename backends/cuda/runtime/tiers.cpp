@@ -208,11 +208,13 @@ void DevicePieces::release() {
     }
     v.address_free(CUdeviceptr(va), bytes);
   }
-  for (unsigned long long h : handles) v.release(CUmemGenericAllocationHandle(h));
+  for (unsigned long long h : handles)
+    if (!lent || !lent->keep(h)) v.release(CUmemGenericAllocationHandle(h));
   handles.clear();
   va = 0;
   bytes = mapped = 0;
   granule_mappings = false;
+  lent = nullptr;
 }
 
 namespace {
@@ -349,6 +351,76 @@ void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, 
   copy_page_bytes(bp, scratch, gran, nullptr);
 }
 
+void LentPages::set(bool keep_on) {
+  std::vector<unsigned long long> out;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    on = keep_on;
+    if (!on) out.swap(handles);
+  }
+  if (out.empty()) return;
+  const Vmm& v = vmm();
+  for (auto h : out) v.release(CUmemGenericAllocationHandle(h));
+}
+
+bool LentPages::take(unsigned long long* h) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (handles.empty()) return false;
+  *h = handles.back();
+  handles.pop_back();
+  return true;
+}
+
+bool LentPages::keep(unsigned long long h) {
+  std::lock_guard<std::mutex> lock(mu);
+  if (!on) return false;
+  handles.push_back(h);
+  return true;
+}
+
+size_t LentPages::kept() {
+  std::lock_guard<std::mutex> lock(mu);
+  return handles.size();
+}
+
+void LentPages::free_kept() {
+  std::vector<unsigned long long> out;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    out.swap(handles);
+  }
+  if (out.empty()) return;
+  const Vmm& v = vmm();
+  for (auto h : out) v.release(CUmemGenericAllocationHandle(h));
+}
+
+void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent) {
+  const Vmm& v = vmm();
+  if (!vmm_supported() || bytes == 0) return nullptr;
+  const size_t total = round_up(bytes, v.gran), kept = std::min(lent->kept() * v.gran, total);
+  if (kept < total) device_room(total - kept, floor_of(v));  // the room the kept pages do not give
+  return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
+    out->granule_mappings = true;
+    out->lent = lent;  // on any error below, the pages back to it (map_range's release)
+    out->handles.reserve(total / v.gran);
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device};
+    for (size_t offset = 0; offset < total; offset += v.gran) {
+      unsigned long long h = 0;
+      if (!lent->take(&h)) {
+        CUmemGenericAllocationHandle fresh{};
+        piece_check(v.create(&fresh, v.gran, &prop, 0), "allocating a prefill loan's device page", v.gran);
+        h = fresh;
+      }
+      out->handles.push_back(h);
+      piece_check(v.map(va + offset, v.gran, 0, CUmemGenericAllocationHandle(h), 0),
+                  "mapping a prefill loan's device page", v.gran);
+      out->mapped += v.gran;
+    }
+  });
+}
+
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out) {
   return map_range(size_mul(handles.size(), vmm_granularity()), out, [&](const Vmm& v, CUdeviceptr va, size_t) {
     out->granule_mappings = true;
@@ -444,24 +516,32 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
   std::swap(a.handles[ai], b.handles[bi]);  // the tables follow only a whole exchange
 }
 
-void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent) {
   const Vmm& v = vmm();
   const CUdeviceptr at = CUdeviceptr(pieces.va + page * v.gran);
   CUmemAllocationProp prop{};
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   prop.location = to_device ? CUmemLocation{CU_MEM_LOCATION_TYPE_DEVICE, v.device}
                             : CUmemLocation{CU_MEM_LOCATION_TYPE_HOST, 0};
-  if (to_device) device_room(v.gran, floor_of(v));
   CUmemGenericAllocationHandle fresh{};
-  expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
-  // The new piece goes back on any refusal below; the old one only once the page's address holds the new.
+  unsigned long long kept = 0;
+  const bool from_lent = to_device && lent && lent->take(&kept);  // a device page a loan's lend kept
+  if (from_lent) {
+    fresh = CUmemGenericAllocationHandle(kept);
+  } else {
+    if (to_device) device_room(v.gran, floor_of(v));
+    expert_page_check(v.create(&fresh, v.gran, &prop, 0), !to_device, v.gran, "allocating a relocated expert page");
+  }
+  // The new piece goes back on any refusal below (a kept one to the lent pages); the old one only once the page's
+  // address holds the new.
   struct Fresh {
     const Vmm& v;
     CUmemGenericAllocationHandle h;
+    LentPages* lent;
     ~Fresh() {
-      if (h) v.release(h);
+      if (h && (!lent || !lent->keep(h))) v.release(h);
     }
-  } owned{v, fresh};
+  } owned{v, fresh, from_lent ? lent : nullptr};
   // The page's bytes into the new piece through a temporary address, then the page's own address onto the piece.
   CUdeviceptr tmp = 0;
   if (const CUresult r = v.reserve(&tmp, v.gran, v.gran, 0, 0)) refused("an address for a relocated expert page", r);
@@ -484,7 +564,9 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device) {
   if (const CUresult r = move_unmap(v, at)) refused("unmapping an expert page to relocate", r);
   if (const CUresult r = move_map(v, at, fresh)) refused("remapping a relocated expert page", r);
   if (const CUresult r = move_access(v, at)) refused("access to a relocated expert page", r);
-  v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
+  // A device page leaving: kept for the loan's workspace while the lent pages keep them.
+  if (to_device || !lent || !lent->keep(pieces.handles[page]))
+    v.release(CUmemGenericAllocationHandle(pieces.handles[page]));
   pieces.handles[page] = fresh;
   owned.h = 0;
 }
