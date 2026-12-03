@@ -275,6 +275,15 @@ def main(root: str) -> int:
                 bad.append(f"include/flyx/backend_abi.h: {name} ({code}) must document its ABI version as `{name} ({code}, ABI <N>)`")
             elif not (1 <= int(m_tag.group(1)) <= abi_ver):
                 bad.append(f"include/flyx/backend_abi.h: {name} ABI tag {m_tag.group(1)} exceeds FLYX_BACKEND_ABI_VERSION ({abi_ver})")
+        arch_doc = _read(os.path.join(root, "docs/design/architecture.md"))
+        for needle in (
+            f"backend_abi.h, version {abi_ver}",
+            f"backend ABI `{abi_ver}u`",
+            f"rebuild against ABI `{abi_ver}u`",
+            f"ABI {abi_ver} adds",
+        ):
+            if needle not in arch_doc:
+                bad.append(f"docs/design/architecture.md: missing current backend ABI {abi_ver} reference `{needle}`")
 
     for b in bad:
         print("FAIL", b)
