@@ -3573,22 +3573,28 @@ void resolve_expert_path_guards() {
       require(estimate_load(&desc, &oo_arch, 0, 0, &est_arch) == 0 && o5_arch.expert_direct &&
                   o5_arch.expert_hybrid > 0 && est_arch.cold_path == 2,
               "L3: expert_prefill_min=1 under mid_room refuses CPU and picks hybrid in both open and estimate");
-      // 3) Separate gate/up auto-eligible all-NVFP4 model (Qwen4Exp layout with >=50% NVFP4): crosses both the
-      //    archive host-room threshold (min=0 -> CPU, min=1 -> hybrid) and the 1r/4r round-shape threshold.
+      // 3) Separate gate/up auto-eligible all-NVFP4 model (Qwen4Exp layout with >=50% NVFP4): use 2*inter per
+      //    projection so each separate plane is 2 MiB (>= VMM mapping granularity), crossing both the archive
+      //    host-room threshold (min=0 -> CPU, min=1 -> hybrid) and the 1r/4r round-shape threshold.
+      const int s_inter = 2 * inter;
       flyx_tensor_view s_gate = views[0], s_up = views[0], s_down = views[1], s_router = views[2];
       s_gate.name = "gate";
-      s_gate.shape[1] = inter;
-      s_gate.nbytes = gu_bytes / 2;
+      s_gate.shape[1] = s_inter;
+      s_gate.nbytes = gu_bytes;
       s_up.name = "up";
-      s_up.shape[1] = inter;
-      s_up.nbytes = gu_bytes / 2;
-      s_up.data = gu_buf.data() + gu_bytes / 2;
+      s_up.shape[1] = s_inter;
+      s_up.nbytes = gu_bytes;
+      s_down.name = "down";
+      s_down.shape[2] = s_inter;
+      s_down.data = gu_buf.data();
+      s_down.nbytes = gu_bytes;
       flyx_weight s_weights[4]{};
       s_weights[0].t = &s_gate;
       s_weights[1].t = &s_up;
       s_weights[2].t = &s_down;
       s_weights[3].t = &s_router;
       flyx_block s_blk = blk;
+      s_blk.moe.inter = s_inter;
       s_blk.moe.separate_gate_up = 1;
       s_blk.moe.gate_up = -1;
       s_blk.moe.gate = 0;
