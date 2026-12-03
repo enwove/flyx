@@ -806,10 +806,15 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   if (!pick_tier(text, names, machine, choice.prefer_quality, &pick, &why)) return refuse(why);
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
+  // Not a tier: not in the cache, not in the repository, or beside a file whose name differs from it in case alone
+  // (hub::select serves neither of those)
+  const bool held =
+      std::any_of(r.files.begin(), r.files.end(), [&](const hub::RepoFile& f) { return f.path == pick.file; });
   if (files->empty())
     return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
-                  (r.from_cache ? "is not in the cache, and the Hub is not reached"
-                                : "the repository does not hold at its top"));
+                  (held             ? "another file's name differs from in case alone: neither is served"
+                   : r.from_cache ? "is not in the cache, and the Hub is not reached"
+                                    : "the repository does not hold at its top"));
   *note = pick.reason;
   *drafter = pick.drafter;
   return true;

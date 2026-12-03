@@ -284,6 +284,19 @@ int main(int argc, char** argv) {
               err.find("No name loads its .flyx file, sub/Ink-Tiny-Q8_0.flyx: download it and run it by its path") !=
                   std::string::npos,
           "from the cache, a file in a directory alone: the manifest's pick refused, not that file served: " + err);
+    // The pick beside a file whose name differs from it in case alone (a case-sensitive file system holds both):
+    // refused, saying so, neither served.  A case-insensitive one keeps one file: nothing to check there.
+    fs::copy_file(snap / "sub" / "Ink-Tiny-Q8_0.flyx", snap / "Ink-Tiny-Q8_0.flyx");
+    std::ofstream(snap / "ink-tiny-q8_0.flyx", std::ios::binary) << "x";
+    size_t top = 0;
+    for (const auto& e : fs::directory_iterator(snap)) top += e.path().extension() == ".flyx";
+    if (top == 2) {
+      ok = tiered("acme/Ink-Tiers-flyx", 16303, true);
+      check(!ok && err.find("picks Ink-Tiny-Q8_0.flyx for this machine") != std::string::npos &&
+                err.find("which another file's name differs from in case alone: neither is served") !=
+                    std::string::npos,
+            "from the cache, the pick beside a name that differs in case alone: refused, saying so: " + err);
+    }
   }
   const std::string plain = cached_repo("Ink-Plain-GGUF", {{"dspark-Ink-Tiny-Q8_0.gguf", 0}});
   ok = fetched(plain + ":Q4_K_M", {}, true, &f, &err);
