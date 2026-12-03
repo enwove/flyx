@@ -835,6 +835,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
     out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     return 0;
   }
   if (g_split_memory) {
@@ -851,6 +852,7 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->mapped_resident_visit_ms = g_mapped_resident_visit_ms;
     out->mapped_cold_bytes_per_token = g_mapped_cold_bytes_per_token;
     out->mapped_resident_ms_per_token = g_mapped_resident_ms_per_token;
+    out->mapped_resident_ms_valid = g_mapped_resident_ms_valid;
     return 0;
   }
   if (g_session_bytes) {
