@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV]]]]]]: a round's relative-position attention core
+// cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV [SEQS]]]]]]]: a round's relative-position attention core
 // (rel_attn_prep, then rel_attention) at Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128,
 // d_rel 16, bias extent 1024), as a round's graph replays it: the pair's launches of a round's visits one after the
 // other, each visit its own cache and K/V ShortConv state, on a session at position CTX (300):
@@ -17,6 +17,11 @@
 // those of the options as they are ('=' after its time: the same bytes; '!': not; a form with other far tiles than
 // the options' is other bits where rows have far tiles).  KIND: swa, global or all (the default); KV: f16, fp8 or
 // all.
+// SEQS (1): with 2 to 16, a round of that many sequences instead (rel_attn_prep_seqs, then rel_attention_seqs: one
+// launch of each a visit for the rows of every sequence, each sequence its own cache and K/V ShortConv state at
+// position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 16, the rows dealt evenly: us a visit of the prep, of
+// the attention and of the pair, and of the attention as a launch a sequence (rel_attention on each sequence's rows,
+// float32 rows out: what a round does where one launch does not take its sequences together).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -167,6 +172,40 @@ struct Bench {
                   nullptr, kQDim, part, kSplits, BL(st), 0, {}, true);
   }
 
+  // A visit of several sequences (cuda_bench relround ... SEQS): the launch's table an entry a row, on the device.
+  void prep_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
+    const bool swa = window > 0;
+    const KvShortConv sc{k_w,      v_w,        swa ? nullptr : k_dyn, swa ? nullptr : v_dyn, nullptr,
+                         size_t(kHist) * kChannels, kSlotCur,  -1,
+                         kSkipNever, nullptr,   size_t(kMaxRows) * kChannels,
+                         kSlotCur, kChannels,  kConv};
+    const int rows = int(table.size());
+    rel_attn_prep_seqs(table.data(), dev, rows, q_in, kQDim, kv_in, kKvDim, kv_in + size_t(rows) * kKvDim, kKvDim,
+                       r_in, kNh * kDr, qcw, rcw, 6.f, 4.f, 1e-6f, 1024, 0.25f, kNh, kNkv, kHd, kDr, swa, qbuf, rel_q,
+                       st, &sc);
+  }
+  void attend_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
+    rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,
+                       kHd, kDr, kExtent, window, nullptr, kQDim, part, kSplits, BL(st), true);
+  }
+  // The same rows a launch a sequence, float32 rows out.
+  void attend_each(const std::vector<RelSeq>& table, int window) {
+    for (size_t r = 0; r < table.size(); r += size_t(table[r].rows)) {
+      const RelSeq& e = table[r];
+      rel_attention(qbuf + r * kQDim, rel_q + r * kNh * kDr, e.kv, rel_bias, sink + r * kNh, kNh, gate + r * kQDim,
+                    kQDim, kNh, kNkv, kHd, kDr, kExtent, window, e.rows, P, out_f + r * kQDim, kQDim, part, kSplits,
+                    BL(st));
+    }
+  }
+  std::vector<float> outputs_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
+    rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,
+                       kHd, kDr, kExtent, window, out_f, kQDim, part, kSplits, BL(st));
+    CK(cudaStreamSynchronize(st));
+    std::vector<float> h(table.size() * kQDim);
+    CK(cudaMemcpy(h.data(), out_f, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  }
+
   // The float32 outputs of a visit's attention (its prep run before).
   std::vector<float> outputs(const Visit& v, int window, int rows) {
     rel_attention(qbuf, rel_q, v.kv, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv, kHd, kDr, kExtent, window, rows, P,
@@ -198,6 +237,101 @@ struct Bench {
   }
 };
 
+struct Form {
+  std::string name;
+  int lean, ctas, far;
+};
+
+// A round of `seqs` sequences: one launch of each kernel a visit for the rows of them all.
+void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& forms, const std::string& kinds,
+                   const std::string& kvs, int seqs) {
+  const KernelOptions as_set = g_bench_opts;
+  std::printf("a round of %d sequences, its relative-position attention core in one launch of each kernel a visit, "
+              "%d query heads over %d KV heads of %d, every sequence at position %d; %d MB read between two visits; "
+              "us a visit (the mean of %d replays of a graph of the visits)\n",
+              seqs, kNh, kNkv, kHd, ctx, flush_mb, reps);
+  struct Kind {
+    const char* name;
+    int window, visits;
+  };
+  for (const Kind& kind : {Kind{"sliding window", kWindow, 40}, Kind{"global", 0, 8}}) {
+    if (kinds != "all" && kinds != (kind.window > 0 ? "swa" : "global")) continue;
+    for (bool fp8 : {false, true}) {
+      if (kvs != "all" && kvs != (fp8 ? "fp8" : "f16")) continue;
+      Bench b(ctx, flush_mb);
+      // each visit's sequences, and its table on the device
+      std::vector<std::vector<Visit>> visits(static_cast<size_t>(kind.visits));
+      std::vector<RelSeq*> dev;
+      const int slots = kind.window > 0 ? kRing : ctx + 64;
+      for (int i = 0; i < kind.visits; ++i) {
+        for (int q = 0; q < seqs; ++q)
+          visits[size_t(i)].push_back(
+              b.visit(slots, kind.window > 0 ? kRing : 0, fp8, 1000u + 10u * uint32_t(i * seqs + q)));
+        dev.push_back(take<RelSeq>(b.owned, kMaxRows));
+      }
+      CK(cudaDeviceSynchronize());
+      const int keys = kind.window > 0 ? std::min(ctx + 1, kind.window) : ctx + 1;
+      std::printf("\n%s visits, %s K/V, %d keys a row\n%5s %10s %10s %10s %12s", kind.name,
+                  fp8 ? "FP8" : "binary16", keys, "rows", "prep", "attention", "the pair", "a sequence");
+      for (const Form& f : forms) std::printf(" %10s", f.name.c_str());
+      std::printf("\n");
+      for (int rows = seqs; rows <= kMaxRows; rows += seqs) {
+        // the tables: a sequence's rows one after the other; a sequence of one row writes its next window itself
+        const int each = rows / seqs;
+        std::vector<std::vector<RelSeq>> tables(visits.size());
+        for (size_t i = 0; i < visits.size(); ++i) {
+          for (int q = 0; q < seqs; ++q) {
+            const Visit& v = visits[i][size_t(q)];
+            const RelSeq e{v.kv,     b.P,  v.win, v.replay, q * each, each, each == 1 ? int(kSlotNext) : -1,
+                           each == 1 ? int(kSkipIfStopped) : int(kSkipNever)};
+            for (int r = 0; r < each; ++r) tables[i].push_back(e);
+          }
+          CK(cudaMemcpy(dev[i], tables[i].data(), tables[i].size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+        }
+        const int n = kind.window > 0 || ctx < 8192 ? reps : std::max(8, reps / 16);
+        const double base = flush_mb ? b.graph_us([&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n)
+                                     : 0.0;
+        auto per_visit = [&](double us) { return (us - base) / double(visits.size()); };
+        auto prep_all = [&] {
+          for (size_t i = 0; i < visits.size(); ++i) b.prep_seqs(tables[i], dev[i], kind.window);
+        };
+        auto attn_us = [&] {
+          return per_visit(b.graph_us([&] {
+            for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.attend_seqs(tables[i], dev[i], kind.window);
+          }, n));
+        };
+        prep_all();  // once first, so that the attention alone reads the rows' keys
+        const double attn = attn_us();
+        const double each_us = per_visit(b.graph_us([&] {
+          for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.attend_each(tables[i], kind.window);
+        }, n));
+        const double prep = per_visit(b.graph_us([&] {
+          for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.prep_seqs(tables[i], dev[i], kind.window);
+        }, n));
+        const double pair = per_visit(b.graph_us([&] {
+          for (size_t i = 0; i < visits.size(); ++i)
+            b.flush_bytes(), b.prep_seqs(tables[i], dev[i], kind.window), b.attend_seqs(tables[i], dev[i], kind.window);
+        }, n));
+        std::printf("%5d %10.2f %10.2f %10.2f %12.2f", rows, prep, attn, pair, each_us);
+        if (!forms.empty()) {
+          prep_all();
+          const std::vector<float> want = b.outputs_seqs(tables[0], dev[0], kind.window);
+          for (const Form& f : forms) {
+            g_bench_opts.attn_round_lean = f.lean != 0;
+            g_bench_opts.attn_round_ctas = f.ctas;
+            if (f.far >= 0) g_bench_opts.attn_round_far = f.far;
+            const double us = attn_us();
+            std::printf(" %9.2f%c", us, b.outputs_seqs(tables[0], dev[0], kind.window) == want ? '=' : '!');
+            g_bench_opts = as_set;
+          }
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void bench_relround(int argc, char** argv) {
@@ -205,10 +339,6 @@ void bench_relround(int argc, char** argv) {
   const int ctx = argc > 2 ? std::atoi(argv[2]) : 300;
   const int flush_mb = argc > 3 ? std::atoi(argv[3]) : 0;
   const int reps = argc > 4 ? std::atoi(argv[4]) : 200;
-  struct Form {
-    std::string name;
-    int lean, ctas, far;
-  };
   std::vector<Form> forms;
   for (const char* c = argc > 5 ? argv[5] : ""; *c;) {
     Form f{};
@@ -225,6 +355,15 @@ void bench_relround(int argc, char** argv) {
     c = *end ? end + 1 : end;
   }
   const std::string kinds = argc > 6 ? argv[6] : "all", kvs = argc > 7 ? argv[7] : "all";
+  const int seqs = argc > 8 ? std::atoi(argv[8]) : 1;
+  if (seqs < 1 || seqs > kMaxRows) {
+    std::printf("relround: SEQS is 1 to %d sequences, not %s\n", kMaxRows, argv[8]);
+    return;
+  }
+  if (seqs > 1) {
+    relround_seqs(ctx, flush_mb, reps, forms, kinds, kvs, seqs);
+    return;
+  }
   const KernelOptions as_set = g_bench_opts;
   std::printf("a round's relative-position attention core, %d query heads over %d KV heads of %d, position %d; "
               "%d MB read between two visits; us a visit (the mean of %d replays of a graph of the visits)\n",

@@ -12,9 +12,9 @@
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench relflash [ROWS [CTX [probe]]]  Inkling-2-Mini's relative-position attention in a prompt pass: a
 //                          sliding-window visit, a global one and its far key tiles, per block shape (relflash.cu)
-//   cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV]]]]]]  Inkling-2-Mini's relative-position attention
-//                          core in a round: the prep, the attention and the pair, us a visit by rows, and the
-//                          attention's kernel in other forms (relround.cu)
+//   cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV [SEQS]]]]]]]  Inkling-2-Mini's relative-position
+//                          attention core in a round: the prep, the attention and the pair, us a visit by rows, the
+//                          attention's kernel in other forms, a round of several sequences (relround.cu)
 //   cuda_bench sublayer [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]  Inkling-2-Mini's fused sublayer boundary in a graph of a
 //                          round's visits: us a visit by norm mode and rows, for one sequence, for several in one
 //                          launch and in a launch each, and with the projections that read its rows (sublayer.cu)
