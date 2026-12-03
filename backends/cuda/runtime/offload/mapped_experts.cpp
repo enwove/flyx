@@ -1301,9 +1301,16 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   };
 
   // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return for in-place
-  // moves; fresh demand order for topology-changed target-only reopen) and 4-bucket prefix cold-byte deltas
-  // [0=mapped_only, 1=hybrid_gu, 2=hybrid_gu_down, 3=hybrid_whole] so evaluating every cap n = 0 .. n - 1 is O(1).
+  // moves; fresh demand order for topology-changed target-only reopen). When one-row hybrid execution is inactive or
+  // running plain rounds, all cold bytes land in mapped_only and 1-bucket prefix sums evaluate every cap in O(1).
+  // When one-row hybrid is active, materialize each plane's hot-page mask at each cap and classify each slot by actual
+  // one-row executability (cpu_readable for gate|up / whole-pair) and active layer mode (positive take & paying gain).
   using Buckets = std::array<double, 4>;
+  const uint64_t rev_1 = hybrid_ ? hybrid_->revision(1) : 0;
+  const bool hybrid_active_1 = hybrid_ != nullptr && !HybridPool::plain_arm(rev_1);
+  const bool hybrid_down_1 = hybrid_active_1 && HybridPool::down_arm(rev_1);
+  const std::vector<size_t> no_lent;
+
   struct PlaneCurve {
     size_t idx = 0;
     size_t had = 0;
@@ -1311,110 +1318,286 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     int64_t clamped = 0;
     int64_t stopped = 0;
     bool topology_changed = false;
-    Buckets base_host{};
-    std::vector<Buckets> grow_save;   // grow_save[k]: host bytes saved by promoting first k pages in grow order
-    std::vector<Buckets> shrink_add;  // shrink_add[k]: host bytes added by evicting first k pages in shrink order
+    double base_host = 0.0;
+    std::vector<double> grow_save;
+    std::vector<double> shrink_add;
   };
-  const bool hybrid_down_1 = hybrid_ && hybrid_->down_mode(1);
+  struct PlaneOrder {
+    size_t idx = 0;
+    size_t had = 0;
+    size_t base_formula = 0;
+    int64_t clamped = 0;
+    int64_t stopped = 0;
+    bool topology_changed = false;
+    std::vector<size_t> grow_pages;
+    std::vector<size_t> shrink_pages;
+  };
+  struct ProjCheck {
+    bool eligible = false;
+    std::vector<size_t> planes;
+  };
+  struct HybridPairInfo {
+    const MappedExpertPair* pair = nullptr;
+    const std::vector<double>* share = nullptr;
+    double top_k = 1.0;
+    int pairs_1 = 1;
+    bool takes_any_1 = false;
+    ProjCheck gate_chk, up_chk, down_chk;
+    std::vector<size_t> gu_planes, dn_planes;
+  };
+
   std::vector<PlaneCurve> curves;
-  curves.reserve(planes_.size());
-  const std::vector<size_t> no_lent;
-  for (size_t i = 0; i < planes_.size(); ++i) {
-    const Plane& plane = planes_[i];
-    if (plane.hot.empty() || plane.stride == 0) continue;  // permanently device-resident plane: 0 host bytes
-    // Demand scores for set_resident() page ordering across all banks holding this plane.
-    std::vector<uint64_t> scores;
-    for (const auto& [pair, h] : histograms_) {
-      if (!holds(pair, plane.weight)) continue;
-      scores.resize(std::max(scores.size(), h.order.id.size()), 0);
-      for (size_t slot = 0; slot < h.order.id.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
-    }
-    // Classify per-slot target traffic on this plane into the 4 cold execution buckets.
-    std::vector<Buckets> slot_w;
-    for (const auto& p : pairs_) {
-      if (p.is_draft || !holds(p.weights, plane.weight)) continue;
-      const auto sit = bank_slot_share.find(p.weights);
-      if (sit == bank_slot_share.end()) continue;
-      const bool is_down = plane.weight == p.weights.second;
-      const bool is_gu =
-          plane.weight == p.weights.first ||
-          (p.separate && ups_.count(p.weights.first) != 0 && ups_.at(p.weights.first) == plane.weight);
-      int bucket = 0;  // mapped_only
-      if (hybrid_ && p.cpu_ok) {
-        if (p.hybrid_down && hybrid_down_1) {
-          bucket = plane.host_reads ? 3 : 0;  // hybrid_whole
-        } else if (is_gu && plane.host_reads) {
-          bucket = 1;  // hybrid_gu
-        } else if (is_down) {
-          bucket = 2;  // hybrid_gu_down
+  std::vector<PlaneOrder> plane_orders;
+  std::vector<HybridPairInfo> hybrid_pairs;
+  if (!hybrid_active_1) {
+    curves.reserve(planes_.size());
+    for (size_t i = 0; i < planes_.size(); ++i) {
+      const Plane& plane = planes_[i];
+      if (plane.hot.empty() || plane.stride == 0) continue;  // permanently device-resident plane: 0 host bytes
+      std::vector<uint64_t> scores;
+      for (const auto& [pair, h] : histograms_) {
+        if (!holds(pair, plane.weight)) continue;
+        scores.resize(std::max(scores.size(), h.order.id.size()), 0);
+        for (size_t slot = 0; slot < h.order.id.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+      }
+      std::vector<double> slot_w;
+      for (const auto& p : pairs_) {
+        if (p.is_draft || !holds(p.weights, plane.weight)) continue;
+        const auto sit = bank_slot_share.find(p.weights);
+        if (sit == bank_slot_share.end()) continue;
+        const double top_k = double(std::max(1, p.top_k));
+        slot_w.resize(std::max(slot_w.size(), sit->second.size()), 0.0);
+        for (size_t slot = 0; slot < sit->second.size(); ++slot) slot_w[slot] += top_k * sit->second[slot];
+      }
+      if (slot_w.empty()) continue;  // draft-only plane: excluded from target cold bytes
+
+      PlaneCurve pc;
+      pc.idx = i;
+      pc.topology_changed = target_only && changed_weights.count(plane.weight) != 0;
+      pc.base_formula = formula(was, cur, plane);
+      pc.clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
+      pc.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
+
+      std::vector<double> page_bytes(plane.hot.size(), 0.0);
+      for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+        const size_t p_start = pg * gran;
+        const size_t p_end_w = std::min(p_start + gran, slot_w.size() * plane.stride);
+        double b = 0.0;
+        for (size_t off = p_start; off < p_end_w;) {
+          const size_t s = off / plane.stride;
+          const size_t next = std::min(p_end_w, (s + 1) * plane.stride);
+          b += slot_w[s] * double(next - off);
+          off = next;
+        }
+        page_bytes[pg] = b;
+        if (plane.hot[pg]) {
+          ++pc.had;
+        } else {
+          pc.base_host += b;
         }
       }
-      const double top_k = double(std::max(1, p.top_k));
-      slot_w.resize(std::max(slot_w.size(), sit->second.size()), Buckets{});
-      for (size_t slot = 0; slot < sit->second.size(); ++slot)
-        slot_w[slot][size_t(bucket)] += top_k * sit->second[slot];
+      const auto& lent = pc.topology_changed ? no_lent : plane.lent_pages;
+      const auto grow_order =
+          order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/false);
+      const auto shrink_order =
+          order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/true);
+      pc.grow_save.assign(grow_order.size() + 1, 0.0);
+      for (size_t k = 0; k < grow_order.size(); ++k)
+        pc.grow_save[k + 1] = pc.grow_save[k] + page_bytes[grow_order[k].first];
+      pc.shrink_add.assign(shrink_order.size() + 1, 0.0);
+      for (size_t k = 0; k < shrink_order.size(); ++k)
+        pc.shrink_add[k + 1] = pc.shrink_add[k] + page_bytes[shrink_order[k].first];
+      curves.push_back(std::move(pc));
     }
-    if (slot_w.empty()) continue;  // draft-only plane: excluded from target cold bytes
-
-    PlaneCurve pc;
-    pc.idx = i;
-    pc.topology_changed = target_only && changed_weights.count(plane.weight) != 0;
-    pc.base_formula = formula(was, cur, plane);
-    pc.clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
-    pc.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
-
-    std::vector<Buckets> page_bytes(plane.hot.size(), Buckets{});
-    for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-      const size_t p_start = pg * gran;
-      const size_t p_end_w = std::min(p_start + gran, slot_w.size() * plane.stride);
-      Buckets b{};
-      for (size_t off = p_start; off < p_end_w;) {
-        const size_t s = off / plane.stride;
-        const size_t next = std::min(p_end_w, (s + 1) * plane.stride);
-        const double span = double(next - off);
-        for (size_t k = 0; k < 4; ++k) b[k] += slot_w[s][k] * span;
-        off = next;
+  } else {
+    plane_orders.reserve(planes_.size());
+    for (size_t i = 0; i < planes_.size(); ++i) {
+      const Plane& plane = planes_[i];
+      if (plane.hot.empty() || plane.stride == 0) continue;
+      bool has_target = false;
+      for (const auto& p : pairs_) {
+        if (!p.is_draft && holds(p.weights, plane.weight) && bank_slot_share.count(p.weights) != 0) {
+          has_target = true;
+          break;
+        }
       }
-      page_bytes[pg] = b;
-      if (plane.hot[pg]) {
-        ++pc.had;
-      } else {
-        for (size_t k = 0; k < 4; ++k) pc.base_host[k] += b[k];
+      if (!has_target) continue;
+      std::vector<uint64_t> scores;
+      for (const auto& [pair, h] : histograms_) {
+        if (!holds(pair, plane.weight)) continue;
+        scores.resize(std::max(scores.size(), h.order.id.size()), 0);
+        for (size_t slot = 0; slot < h.order.id.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
       }
+      PlaneOrder po;
+      po.idx = i;
+      po.topology_changed = target_only && changed_weights.count(plane.weight) != 0;
+      po.base_formula = formula(was, cur, plane);
+      po.clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
+      po.stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
+      for (uint8_t h : plane.hot)
+        if (h) ++po.had;
+      const auto& lent = po.topology_changed ? no_lent : plane.lent_pages;
+      const auto grow_order =
+          order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/false);
+      const auto shrink_order =
+          order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/true);
+      po.grow_pages.reserve(grow_order.size());
+      for (const auto& [pg, _] : grow_order) po.grow_pages.push_back(pg);
+      po.shrink_pages.reserve(shrink_order.size());
+      for (const auto& [pg, _] : shrink_order) po.shrink_pages.push_back(pg);
+      plane_orders.push_back(std::move(po));
     }
-    const auto& lent = pc.topology_changed ? no_lent : plane.lent_pages;
-    const auto grow_order =
-        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/false);
-    const auto shrink_order =
-        order_plane_pages(plane.hot, lent, plane.stride, plane.is_scale, scores, gran, /*shrink=*/true);
-    pc.grow_save.assign(grow_order.size() + 1, Buckets{});
-    for (size_t k = 0; k < grow_order.size(); ++k)
-      for (size_t b = 0; b < 4; ++b) pc.grow_save[k + 1][b] = pc.grow_save[k][b] + page_bytes[grow_order[k].first][b];
-    pc.shrink_add.assign(shrink_order.size() + 1, Buckets{});
-    for (size_t k = 0; k < shrink_order.size(); ++k)
-      for (size_t b = 0; b < 4; ++b)
-        pc.shrink_add[k + 1][b] = pc.shrink_add[k][b] + page_bytes[shrink_order[k].first][b];
-    curves.push_back(std::move(pc));
+
+    auto build_proj = [&](const ExpertMat& mat, const void* cpu_scales) -> ProjCheck {
+      const uint8_t* data = mat.packed() ? mat.blk.data : mat.q;
+      const auto* scales = mat.packed() ? reinterpret_cast<const uint8_t*>(mat.blk.scales) : mat.s;
+      bool payload = false, scale = cpu_scales && cpu_scales != static_cast<const void*>(scales);
+      ProjCheck chk;
+      for (size_t idx = 0; idx < planes_.size(); ++idx) {
+        const Plane& plane = planes_[idx];
+        if (plane.data != data && plane.data != scales) continue;
+        if (plane.data == scales && scale) continue;  // host copy of small scale plane
+        if (plane.hot.empty() || !plane.host_reads) return {};
+        chk.planes.push_back(idx);
+        (plane.data == scales ? scale : payload) = true;
+      }
+      chk.eligible = payload && scale && cpu_scales != nullptr;
+      return chk;
+    };
+
+    hybrid_pairs.reserve(pairs_.size());
+    for (const auto& p : pairs_) {
+      if (p.is_draft) continue;
+      const auto sit = bank_slot_share.find(p.weights);
+      if (sit == bank_slot_share.end()) continue;
+      HybridPairInfo hp;
+      hp.pair = &p;
+      hp.share = &sit->second;
+      hp.top_k = double(std::max(1, p.top_k));
+      hp.pairs_1 = std::min(std::max(1, p.top_k), p.gate.mat.n_experts);
+      const int share_1 = p.hybrid_share ? hybrid_->slot_share(p.hybrid_slot(1)) : 255;
+      hp.takes_any_1 = p.cpu_ok != nullptr && p.top_k <= kHybridPublishPairs &&
+                       hybrid_takes_any(p.hybrid_take_for(1), hp.pairs_1) && ((hp.pairs_1 * share_1 + 128) >> 8) > 0;
+      if (hp.takes_any_1) {
+        hp.gate_chk = build_proj(p.gate.mat, p.cpu_scales);
+        hp.up_chk = p.separate ? build_proj(p.up.mat, p.up_cpu_scales) : ProjCheck{true, {}};
+        if (p.hybrid_down && p.cpu_ok_down && hybrid_down_1)
+          hp.down_chk = build_proj(p.down.mat, p.down_cpu_scales);
+      }
+      for (size_t idx = 0; idx < planes_.size(); ++idx) {
+        const Plane& plane = planes_[idx];
+        if (plane.hot.empty() || plane.stride == 0 || !holds(p.weights, plane.weight)) continue;
+        if (plane.weight == p.weights.second)
+          hp.dn_planes.push_back(idx);
+        else
+          hp.gu_planes.push_back(idx);
+      }
+      hybrid_pairs.push_back(std::move(hp));
+    }
   }
+
+  std::vector<std::vector<uint8_t>> hot_at_cap;
+  std::vector<uint8_t> gu_ok;
+  if (hybrid_active_1) hot_at_cap.resize(planes_.size());
 
   for (int cap = 0; cap < n; ++cap) {
     const auto split = split_at(cap, target_only);
     Buckets sums{};
-    for (const auto& pc : curves) {
-      const Plane& plane = planes_[pc.idx];
-      const int64_t wanted = pc.topology_changed
-                                 ? int64_t(formula(split, cap, plane))
-                                 : (int64_t(formula(split, cap, plane)) - int64_t(pc.base_formula) + int64_t(pc.had) +
-                                    pc.clamped - pc.stopped);
-      const size_t target = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
-      if (target == pc.had) {
-        for (size_t b = 0; b < 4; ++b) sums[b] += pc.base_host[b];
-      } else if (target > pc.had) {
-        const size_t k = std::min(target - pc.had, pc.grow_save.size() - 1);
-        for (size_t b = 0; b < 4; ++b) sums[b] += std::max(0.0, pc.base_host[b] - pc.grow_save[k][b]);
-      } else {
-        const size_t k = std::min(pc.had - target, pc.shrink_add.size() - 1);
-        for (size_t b = 0; b < 4; ++b) sums[b] += pc.base_host[b] + pc.shrink_add[k][b];
+    if (!hybrid_active_1) {
+      for (const auto& pc : curves) {
+        const Plane& plane = planes_[pc.idx];
+        const int64_t wanted = pc.topology_changed
+                                   ? int64_t(formula(split, cap, plane))
+                                   : (int64_t(formula(split, cap, plane)) - int64_t(pc.base_formula) + int64_t(pc.had) +
+                                      pc.clamped - pc.stopped);
+        const size_t target = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
+        if (target == pc.had) {
+          sums[0] += pc.base_host;
+        } else if (target > pc.had) {
+          const size_t k = std::min(target - pc.had, pc.grow_save.size() - 1);
+          sums[0] += std::max(0.0, pc.base_host - pc.grow_save[k]);
+        } else {
+          const size_t k = std::min(pc.had - target, pc.shrink_add.size() - 1);
+          sums[0] += pc.base_host + pc.shrink_add[k];
+        }
+      }
+    } else {
+      for (const auto& po : plane_orders) {
+        const Plane& plane = planes_[po.idx];
+        auto& hot = hot_at_cap[po.idx];
+        hot = plane.hot;
+        const int64_t wanted = po.topology_changed
+                                   ? int64_t(formula(split, cap, plane))
+                                   : (int64_t(formula(split, cap, plane)) - int64_t(po.base_formula) + int64_t(po.had) +
+                                      po.clamped - po.stopped);
+        const size_t target = size_t(std::clamp<int64_t>(wanted, 0, int64_t(plane.hot.size())));
+        if (target > po.had) {
+          const size_t k = std::min(target - po.had, po.grow_pages.size());
+          for (size_t j = 0; j < k; ++j) hot[po.grow_pages[j]] = 1;
+        } else if (target < po.had) {
+          const size_t k = std::min(po.had - target, po.shrink_pages.size());
+          for (size_t j = 0; j < k; ++j) hot[po.shrink_pages[j]] = 0;
+        }
+      }
+      auto proj_readable = [&](const ProjCheck& chk, size_t slot) -> bool {
+        if (!chk.eligible) return false;
+        for (size_t idx : chk.planes) {
+          const Plane& pl = planes_[idx];
+          const auto& hot = hot_at_cap[idx];
+          const size_t first = slot * pl.stride / gran, last = ((slot + 1) * pl.stride - 1) / gran;
+          for (size_t pg = first; pg <= last; ++pg)
+            if (hot[pg]) return false;
+        }
+        return true;
+      };
+      auto slot_planes_host_bytes = [&](const std::vector<size_t>& pl_ids, size_t slot) -> double {
+        double bytes = 0.0;
+        for (size_t idx : pl_ids) {
+          const Plane& pl = planes_[idx];
+          const auto& hot = hot_at_cap[idx];
+          const size_t begin = slot * pl.stride, end = begin + pl.stride;
+          for (size_t pg = begin / gran; pg < hot.size() && pg * gran < end; ++pg)
+            if (!hot[pg]) bytes += double(std::min(end, (pg + 1) * gran) - std::max(begin, pg * gran));
+        }
+        return bytes;
+      };
+      for (const auto& hp : hybrid_pairs) {
+        const MappedExpertPair& p = *hp.pair;
+        const size_t e = hp.share->size();
+        gu_ok.assign(e, 0);
+        double cpu_host_share = 0.0;
+        if (hp.takes_any_1) {
+          for (size_t s = 0; s < e; ++s) {
+            if (proj_readable(hp.gate_chk, s) && (!p.separate || proj_readable(hp.up_chk, s))) {
+              gu_ok[s] = 1;
+              cpu_host_share += (*hp.share)[s];
+            }
+          }
+        }
+        const bool layer_pays =
+            !hp.takes_any_1
+                ? false
+                : ((p.hybrid_pays && p.hybrid_value[0].measured)
+                       ? (hybrid_visit_gain(p.hybrid_take[0], p.hybrid_value[0], hp.pairs_1, cpu_host_share) > 0.0)
+                       : p.hybrid_pays_for(1));
+        const bool layer_whole = layer_pays && hp.down_chk.eligible;
+        for (size_t s = 0; s < e; ++s) {
+          const double gu_b = slot_planes_host_bytes(hp.gu_planes, s);
+          const double dn_b = slot_planes_host_bytes(hp.dn_planes, s);
+          if (gu_b == 0.0 && dn_b == 0.0) continue;
+          const double w = hp.top_k * (*hp.share)[s];
+          if (!layer_pays || !gu_ok[s]) {
+            sums[0] += w * (gu_b + dn_b);
+          } else if (layer_whole) {
+            if (proj_readable(hp.down_chk, s))
+              sums[3] += w * (gu_b + dn_b);
+            else
+              sums[0] += w * (gu_b + dn_b);
+          } else {
+            sums[1] += w * gu_b;
+            sums[2] += w * dn_b;
+          }
+        }
       }
     }
     for (const auto& sb : synthetic_banks) {

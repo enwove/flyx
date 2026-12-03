@@ -243,6 +243,7 @@ class HybridPool {
   bool seed(int share);
   bool tuned() const { return share_ != nullptr; }
   int ceiling() const { return load_ceiling_; }
+  int slot_share(int slot) const { return (share_ && slot >= 0 && slot < kHybridSlots) ? int(share_[slot]) : 255; }
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
