@@ -4315,6 +4315,22 @@ void test_inkling2_moe() {
       expect("moe_nvfp4=2 down vs float64", down(y, size_t(R) * H), want_out, 3e-5);
       moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, L4);
       const Vec y37 = down(y, size_t(R) * H);
+      {  // option moe_w4a4_tma (the ring's tiles): the same against float64, and the cp.async tiles' bits
+        KernelOptions tma_opts = a4_opts;
+        tma_opts.moe_w4a4_tma = true;
+        Launch LT = L4;
+        LT.opt = &tma_opts;
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw, 2 * I, &m, LT);
+        expect("moe_nvfp4=2 moe_w4a4_tma gate|up raw vs float64", down(raw, size_t(R) * top_k * 2 * I), want_gu, 3e-5);
+        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_u, I, &m, LT);
+        const Vec tma_act = down(act_u, size_t(R) * top_k * I);
+        expect("moe_nvfp4=2 moe_w4a4_tma gate|up SiTU vs float64", tma_act, want_act, 1.5e-4);
+        expect_bits("moe_nvfp4=2 moe_w4a4_tma gate|up == the cp.async tiles", tma_act, got_act);
+        moe_down(d_want_in, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, LT);
+        expect("moe_nvfp4=2 moe_w4a4_tma down vs float64", down(y, size_t(R) * H), want_out, 3e-5);
+        moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &m, LT);
+        expect_bits("moe_nvfp4=2 moe_w4a4_tma down == the cp.async tiles", down(y, size_t(R) * H), y37);
+      }
       // Class K: the same rows' bits in other passes and calls.
       float* act_s = dev<float>(size_t(R) * top_k * I);
       float* y_s = dev<float>(size_t(R) * H);
@@ -4963,6 +4979,113 @@ void test_moe_prompt_fast() {
       }
     }
     std::printf("  ok   moe_w4a4_fast moe_quant_a4 == moe_quant_a4 (K 256..4096, rows 1/5/37, aligned or not)\n");
+
+    // Option moe_w4a4_tma: moe_w4a4's tiles from the producer warps' ring against its cp.async tiles, bit for bit: 150
+    // rows, 9 experts, top 3 (three hot experts: tasks of 64, 64 and 22 rows; the others a few rows, fewer than a
+    // slice); K of 7, 5 and 3 stages (the ring's three stages taken in turn more than once, and exactly once); down's
+    // columns ending inside a block (896 = 3 x 256 + 128: half its warps without columns), a paired gate|up's inside a
+    // warp (200 = 128 + 72); fused SiTU, raw columns, float32 and binary16 pairs.
+    {
+      const int R = 150, E = 9, top_k = 3;
+      seed("moe_w4a4_tma", R, E, top_k);
+      Vec logits = randv(size_t(R) * E, 1.0);
+      for (int r = 0; r < R; ++r)
+        for (int e = 0; e < 3; ++e) logits[size_t(r) * E + e] += 4.0;
+      std::vector<int> eidx(size_t(R) * top_k);
+      Vec ew(size_t(R) * top_k);
+      for (int r = 0; r < R; ++r)
+        ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, true, true, 1e-20, 1.0, &eidx[size_t(r) * top_k],
+                       &ew[size_t(r) * top_k]);
+      for (int r = 0; r < R; r += 7) eidx[size_t(r) * top_k + 2] = 3 + (r / 7) % (E - 3);  // the cold experts' rows
+      float* d_ew = up(ew);
+      int* d_eidx = dev<int>(eidx.size());
+      CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+      // Planes of any codes and of finite scales (e4m3 exponents 5 to 10), a scale an expert.
+      auto planes = [&](int N, int K) {
+        ExpertMat w{};
+        w.n_experts = E;
+        w.N = N;
+        const size_t nq = size_t(E) * N * (K / 2), ns = size_t(E) * N * (K / 16);
+        const Vec rq = randv(nq, 1.0), rsv = randv(ns, 1.0);
+        std::vector<uint8_t> q(nq), s(ns);
+        for (size_t i = 0; i < nq; ++i) q[i] = uint8_t(int64_t(std::fabs(rq[i]) * 1e7) & 255);
+        for (size_t i = 0; i < ns; ++i) s[i] = uint8_t(0x28 + (int64_t(std::fabs(rsv[i]) * 1e7) % 0x30));
+        uint8_t* dq = dev<uint8_t>(nq);
+        uint8_t* ds = dev<uint8_t>(ns);
+        CK(cudaMemcpy(dq, q.data(), nq, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(ds, s.data(), ns, cudaMemcpyHostToDevice));
+        Vec gains(static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) gains[size_t(e)] = 0.01 * (1.0 + e / 4.0);
+        w.q = dq, w.s = ds, w.rs = up(gains);
+        return w;
+      };
+      struct Shape {
+        int H, I;
+        bool with_down;
+      };
+      for (const Shape& sh : {Shape{896, 640, true}, Shape{384, 200, false}}) {
+        const int H = sh.H, I = sh.I;
+        const ExpertMat w_gu = planes(2 * I, H), w_dn = sh.with_down ? planes(H, I) : ExpertMat{};
+        float* d_x = up(randv(size_t(R) * H, 0.5));
+        MoeScratch sc{};
+        sc.pairs = dev<int>(size_t(R) * top_k);
+        sc.tasks = dev<MoeTask>(size_t(R) * top_k);
+        sc.n_tasks = dev<int>(1);
+        sc.down_buf = dev<float>(size_t(R) * top_k * H);
+        sc.chunk_rows = sc.group_rows = R;
+        sc.max_experts = E;
+        sc.max_top_k = top_k;
+        sc.a4_bytes = std::max(moe_a4_bytes(R, H), sh.with_down ? moe_a4_bytes(R * top_k, I) : size_t(0));
+        sc.a4 = dev<uint8_t>(sc.a4_bytes);
+        float* act = dev<float>(size_t(R) * top_k * I);
+        float* raw = dev<float>(size_t(R) * top_k * 2 * I);
+        float* y = dev<float>(size_t(R) * H);
+        auto run = [&](bool tma) {
+          KernelOptions o = opts(TL);
+          o.moe_nvfp4 = 2;
+          o.moe_w4a4_tma = tma;
+          Launch L = TL;
+          L.opt = &o;
+          L.pass_rows = R;
+          std::vector<Vec> got;
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act, I, &sc, L);
+          got.push_back(down(act, size_t(R) * top_k * I));
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, false, raw, 2 * I, &sc,
+                      L);
+          got.push_back(down(raw, size_t(R) * top_k * 2 * I));
+          if (sh.with_down) {
+            moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L);
+            got.push_back(down(y, size_t(R) * H));
+            KernelOptions o16 = o;
+            o16.moe_pairs_f16 = true;
+            Launch L16 = L;
+            L16.opt = &o16;
+            MoeScratch s16 = sc;
+            s16.down16 = reinterpret_cast<__half*>(sc.down_buf);
+            CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
+            moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L16);
+            got.push_back(down(y, size_t(R) * H));
+          }
+          CK(cudaGetLastError());
+          return got;
+        };
+        const std::vector<Vec> want = run(false), got = run(true);
+        const std::string tag = "moe_w4a4_tma H=" + std::to_string(H) + " I=" + std::to_string(I);
+        expect_bits(tag + " gate|up fused SiTU", got[0], want[0]);
+        expect_bits(tag + " gate|up raw columns", got[1], want[1]);
+        if (sh.with_down) {
+          expect_bits(tag + " down, float32 pairs", got[2], want[2]);
+          expect_bits(tag + " down, binary16 pairs", got[3], want[3]);
+        }
+        std::vector<const void*> frees = {d_x,  sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf, sc.a4,  act,
+                                          raw,  y,        w_gu.q,   w_gu.s,     w_gu.rs,     w_dn.q, w_dn.s,
+                                          w_dn.rs};
+        for (const void* p : frees)
+          if (p) cudaFree(const_cast<void*>(p));
+      }
+      cudaFree(d_ew);
+      cudaFree(d_eidx);
+    }
   } else {
     std::printf("  skip moe_w4a4_fast: this device or build has no sm_120a kernels\n");
   }

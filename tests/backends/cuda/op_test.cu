@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
   // on, or names moe_nvfp4=2, against these.
   static const KernelOptions generic = [] {
     KernelOptions o;
-    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = o.moe_w4a4_tma = false;
     o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
     o.attn_gqa_block = o.attn_full_tiles = o.attn_far_tiles = o.attn_prep_warp = o.q8_tma = false;
     o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
