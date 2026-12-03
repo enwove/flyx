@@ -5558,13 +5558,14 @@ void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const 
 
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }
 
+namespace {
+
 // shortconv_res_mix_norm's launch (seqs == nullptr: one sequence's rows, its parameters P) and
 // shortconv_res_mix_norm_seqs' (seqs: the device's table of the launch's rows; sc without a sequence's state).
-static void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float* x_src, float* x_dst,
-                            float* bank, int n_blocks, const float* queries, int n_queries, float* mix_out,
-                            SublayerNorm norm_mode, const float* norm_w, float norm_offset, float norm_eps,
-                            float* norm_y, int ldy, const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows,
-                            int H, const Launch& L) {
+void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank,
+                     int n_blocks, const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                     const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
+                     const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H, const Launch& L) {
   if (rows < 1 || rows > FLYX_MAX_ROWS || H <= 0 || H > 5120)
     throw std::invalid_argument("shortconv_res_mix_norm: expects 1..16 rows and H <= 5120");
   if (sc.conv < 2 || sc.conv > kMaxShortConv) throw std::invalid_argument("shortconv_res_mix_norm: conv out of range");
@@ -5623,6 +5624,8 @@ static void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, cons
   }
   throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
 }
+
+}  // namespace
 
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
