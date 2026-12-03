@@ -262,6 +262,7 @@ uint64_t Engine::workspace_at(int rows) const {
 
 bool Engine::set_pass_rows(int rows, std::string* err) {
   if (rows == prefill_chunk_) return true;
+  ++session_bill_epoch_;
   const int had = prefill_chunk_, base = dyn_.base_rows > 0 ? dyn_.base_rows : prefill_base();
   auto take = [&](flyx_plan* plan, int plan_rows) {
     api_->plan_free(plans_.prefill);
@@ -316,16 +317,13 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
     plan_update_session_room();
     if (mi.workspace >= least) workspace_at_[prefill_chunk_] = mi.workspace;
   }
-  if (prefill_chunk_ != had) {
-    plan::SessionPlan priced;
-    if (!session_plan(full_session_.layout, &priced, err)) return false;
-    full_session_.size = priced.size;
-    full_session_.prefill_rows = priced.prefill_rows;
-    budget_.session_bytes = priced.size.device;
-    budget_.session_host_bytes = priced.size.host;
-    budget_.session_host_mapped = priced.size.host_mapped;
-    dyn_.planned_room = uint64_t(dyn_.planned) * priced.size.device;
-  }
+  // A failed lower or a rollback can leave a different allocation at the same logical width.
+  plan::SessionPlan priced;
+  if (!session_plan(full_session_.layout, &priced, err)) return false;
+  full_session_ = priced;
+  budget_.session_bytes = priced.size.device;
+  budget_.session_host_bytes = priced.size.host;
+  budget_.session_host_mapped = priced.size.host_mapped;
   return changed;
 }
 
@@ -381,11 +379,11 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   const auto now = plan_weights_at(dyn_.experts), w = plan_weights_at(experts);
   if (!now || !w) return false;
   // What a ledger does not hold for others: its budget less their leases, the session's own counted free where it
-  // holds it (a ledger past its budget, a lease recording what the device holds, has none; one of no budget grants
-  // every lease, and the session keeps its own).
+  // holds it. An unmetered device is handled separately from the host, where zero means no available bytes.
   auto room_of = [](const ResourceLedger& l, uint64_t own) {
     const uint64_t used = l.used(), others = used - std::min(used, own);
-    return l.budget() > others ? l.budget() - others : l.budget() ? 0 : own;
+    const uint64_t budget = l.budget();
+    return budget > others ? budget - others : 0;
   };
   // The room the session would have: that, and what the split and the prefill passes' shared buffers give back or take.
   uint64_t room = ledger_.budget() ? room_of(ledger_, own_held ? session.size.device : 0) : UINT64_MAX / 2;
@@ -400,15 +398,6 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   } else {
     room += uint64_t(-grows);
   }
-  // The session itself takes no more than its share either: with more than one full-context session planned, the
-  // others keep theirs of the sessions' room at the split (a long turn's session placed at twice the load's positions
-  // at the same split left the second conversation waiting for its whole generation, or evicting it).
-  if (ledger_.budget() && dyn_.planned > 1) {
-    const int64_t share = int64_t(budget_.sessions_room) - grows -
-                          int64_t(dyn_.planned - 1) * int64_t(full_session_.size.device);
-    if (share <= 0) return false;
-    room = std::min(room, uint64_t(share));
-  }
   // The host memory: the K/V's budget not held for others, less what the split's offloaded weights take more.
   uint64_t host = room_of(host_ledger_, own_held ? session.size.host : 0);
   if (w->second > now->second) {
@@ -420,34 +409,37 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
       own_held && session.size.host > session.size.host_mapped ? session.size.host - session.size.host_mapped : 0;
   const uint64_t used_unmapped = host_unmapped_.load();
   const uint64_t other_unmapped = used_unmapped - std::min(used_unmapped, own_unmapped);
-  const uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
-                                              ? host_pageable_budget_ - other_unmapped
-                                              : 0);
+  uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
+                                       ? host_pageable_budget_ - other_unmapped
+                                       : 0);
+  // The ledgers already charge occupied slots at their own bills. Give each vacant slot the current full bill.
+  const int occupied = ledger_.reservations("session") + (own_held ? 0 : 1);
+  const int vacant = std::max(0, dyn_.planned - occupied);
+  const auto& full = full_session_.size;
+  const uint64_t full_pg = full.host - std::min(full.host, full.host_mapped);
+  auto keep_room = [&](uint64_t bill, uint64_t& left) {
+    if (vacant && bill > left / uint64_t(vacant)) return false;
+    left -= bill * uint64_t(vacant);
+    // A move that takes room also leaves the current slot able to grow to the load's full layout.
+    return grows < 0 || dyn_.planned == 0 || bill <= left;
+  };
+  if ((ledger_.budget() && !keep_room(full.device, room)) || !keep_room(full.host, host) ||
+      !keep_room(full_pg, host_pg)) return false;
   flyx_seq_layout l{};
   flyx_seq_size sz{};
   if (keep) {
     l = session.layout;
     sz = session.size;
     if (reallocate && api_->seq_size(bm_, &l, &sz) != 0) return false;
-    if (room < sz.device || host < sz.host ||
-        (reallocate && (sz.host_mapped > sz.host || host_pg < sz.host - sz.host_mapped)))
+    if (room < sz.device || host < sz.host || sz.host_mapped > sz.host || host_pg < sz.host - sz.host_mapped)
       return false;
   } else if (!plan::place_in_room(api_, bm_, dyn_.tiers, budget_, room, host, &l, &sz, session.layout.max_ctx,
                                   session.layout.strata_from, host_pg)) {
     return false;
   }
-  // A plan that takes room (more experts, wider passes) leaves the full-context sessions the load planned
-  // (dyn_.planned) their room at the load's placement, as the load's widening does (widen_prefill): a request admitted
-  // later sizes a new or grown session by that placement (full_session, plan_for_capacity), so a split that took the
-  // room left a conversation growing past its capacity waiting for memory nothing frees (a 128K-token one at 113
-  // experts a layer where the load had 112 queued until its 600 s limit).  The room further sessions have, not the
-  // planned ones', goes to the experts and the passes.  At the split and passes it is at it also holds a move whose
-  // pages took more than their estimate (plan_move then undoes it).
-  if (grows >= 0 && ledger_.budget() && int64_t(budget_.sessions_room) - grows < int64_t(dyn_.planned_room))
-    return false;
   placed->layout = l;
   placed->size = sz;
-  placed->prefill_rows = keep && !reallocate ? session.prefill_rows : prefill_chunk_;
+  placed->sizing_epoch = keep && !reallocate ? session.sizing_epoch : session_bill_epoch_;
   *point = plan_point(*placed, experts);
   point->rows = rows;
   *room_left = room > sz.device ? room - sz.device : 0;
@@ -1022,10 +1014,12 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // planner's tie): a residency that took more room than its estimate undoes the move, never leaves the session on
   // less than was chosen.
   if (rows_ok && residency_ok && !narrower) rows_ok = set_rows(target.rows);
-  if (rows_ok && residency_ok && prefill_chunk_ > rows_before && ledger_.budget() &&
-      budget_.sessions_room < dyn_.planned_room) {
-    rows_ok = false;
-    residency_note += "; the wider passes leave too little room for the planned sessions";
+  if (rows_ok && residency_ok && in_place && prefill_chunk_ > rows_before) {
+    plan::PlanPoint p;
+    plan::SessionPlan placed;
+    uint64_t room_left = 0;
+    rows_ok = plan_candidate(s.plan(), true, moved_to, prefill_chunk_, &p, &placed, &room_left, /*keep=*/true);
+    if (!rows_ok) residency_note += "; the wider passes leave too little room for the planned sessions";
   }
   Session::Relayout r;
   bool ok = in_place && residency_ok && rows_ok;

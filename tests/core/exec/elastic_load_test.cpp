@@ -146,6 +146,9 @@ bool g_warm_open = false;
 // refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
 uint64_t g_ws_per_row = 0, g_ws_fixed = 0, g_open_weights = 0;
 int g_ws_rows = 0;
+bool g_keep_prefill_buffers = false;
+int g_layer_major_base = 0;
+uint64_t g_wide_session_host_bytes = 0;
 std::function<void()> g_on_lower_prefill;
 uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
 flyx_plan* g_temp_plan = nullptr;
@@ -561,7 +564,7 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
       g_err = "prefill buffers: out of GPU memory (the test's device)";
       return FLYX_ERR_OOM;
     }
-    g_ws_rows = int(p->max_rows);
+    g_ws_rows = g_keep_prefill_buffers ? std::max(had, int(p->max_rows)) : int(p->max_rows);
   }
   if (g_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
     const uint64_t ws_need = g_ws_fixed + uint64_t(p->max_rows) * g_ws_per_row;
@@ -640,7 +643,7 @@ int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out)
       out->device = base + extra;
     }
   }
-  if (!rc) out->host += g_session_host_bytes;
+  if (!rc) out->host += g_session_host_bytes + (g_ws_rows > 512 ? g_wide_session_host_bytes : 0);
   if (!rc && g_seq_qsa_round_bytes) out->qsa_round_bytes = g_seq_qsa_round_bytes;
   if (!rc && g_seq_qsa_prompt_bytes) out->qsa_prompt_bytes = g_seq_qsa_prompt_bytes;
   if (!rc && g_auto_switch >= 0 && layout->method == FLYX_KV_AUTO) out->strata_from = g_auto_switch;
@@ -711,7 +714,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     out->total = g_total_vram;
     out->free = g_free_vram;
     out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra - g_partial_lent_bytes;
-    out->workspace = (g_split_ws_per_row ? uint64_t(g_ws_rows) * g_split_ws_per_row : 512ull << 20) + g_temp_live_bytes;
+    const int ws_rows = g_layer_major_base ? std::min(g_layer_major_base, g_ws_rows) : g_ws_rows;
+    out->workspace = (g_split_ws_per_row ? uint64_t(ws_rows) * g_split_ws_per_row : 512ull << 20) + g_temp_live_bytes;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
     return 0;
@@ -1039,6 +1043,9 @@ void reset_hooks() {
   g_est_session_more = 0;
   g_layer_bytes = 0;
   g_lower_oom_after_trim = 0;
+  g_keep_prefill_buffers = false;
+  g_layer_major_base = 0;
+  g_wide_session_host_bytes = 0;
   g_on_lower_prefill = {};
   g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
   g_temp_plan = nullptr;
@@ -3162,6 +3169,133 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
 }
 
 void set_profile_dir(const std::string& dir);
+
+void request_session_bills(const std::string& model, flyx_backend_api* delegated) {
+  auto setup = [](uint64_t room_mib = 700) {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = g_split_memory = g_pinned_only_offload = true;
+    g_model_experts = 5;
+    g_allocator_experts = 4;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_split_ws_per_row = 512ull << 10;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 8ull << 10;
+    g_seq_fixed_bytes = 43ull << 20;
+    g_seq_row_bytes = 100ull << 10;  // full bills of 100 MiB at 512 rows and 150 MiB at 1024
+    g_total_vram = 16ull << 30;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  4 * g_expert_bytes + (256ull << 20) + (room_mib << 20);
+    g_max_prefill_rows = 512;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.kv_method = "exact";
+    eo.kv_ram = 32ll << 30;
+    eo.speculative = false;
+    return eo;
+  };
+  auto move = [](Engine& e, Session& s, int experts, int rows, bool in_place, Engine::PlanChange* change) {
+    Engine::PlanQuery q;
+    q.prompt = 3000;
+    q.expected_length = 3032;
+    q.session_rows = s.seq_rows();
+    auto target = e.plan_estimate(q, s.plan());
+    target.rows = rows;
+    target.experts = experts;
+    target.device_positions = std::min(s.plan().layout.device_positions, s.plan().layout.max_ctx);
+    target.copies_host = std::min(s.plan().layout.copy_host, s.plan().size.copies);
+    target.request_ms = 1e300;
+    target.in_place = in_place;
+    return e.plan_move(s, target, {}, "test: session bills", change);
+  };
+  const ScopedFakeClock clock;
+  delegated->set_expert_residency = hook_set_residency;
+  std::string err;
+  {
+    const EngineOptions eo = setup();
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err) || !s.init(&err)) return check(false, "rollback bill setup: " + err);
+    const uint64_t original = s.plan().size.device;
+    g_max_prefill_rows = 0;
+    g_keep_prefill_buffers = true;
+    g_seq_failures = 1;
+    Engine::PlanChange change;
+    const bool tried = move(e, s, 4, 1024, false, &change);
+    check(tried && s.seq() && g_seq_failures == 0 && e.prefill_chunk() == 512 && g_ws_rows == 1024,
+          "rollback fixture restores the logical width with wider buffers retained");
+    check(s.plan().size.device > original && s.plan().size.device == e.full_session().size.device,
+          "the recreated session after width rollback is billed for the retained buffers");
+  }
+  for (const bool pageable_only : {false, true}) {
+    EngineOptions eo = setup();
+    g_session_host_bytes = 90ull << 20;
+    g_wide_session_host_bytes = 20ull << 20;
+    eo.kv_ram = pageable_only ? -1 : 200ll << 20;
+    eo.ram_reserve = 0;
+    const os::ScopedHostMemoryForTest host([&] {
+      os::HostMemory m;
+      m.total = m.host_total = 32ull << 30;
+      m.host_available = 24ull << 30;
+      m.available = m.cgroup_available = m.cgroup_non_file_available = pageable_only ? 200ull << 20 : 16ull << 30;
+      m.cgroup_v2 = true;
+      m.cgroup_limit = m.host_total;
+      m.cgroup_pinnable_available = 24ull << 30;
+      m.cgroup_kernel_reclaimable = m.cgroup_kernel = 16ull << 30;
+      return m;
+    });
+    Engine e;
+    Session s(&e);
+    if (!e.load(model, eo, &err, 2) || !s.init(&err)) return check(false, "wider host bill setup: " + err);
+    check(e.host_pageable_room() == (200ull << 20) &&
+              (pageable_only ? e.host_room() >= (220ull << 20) : e.host_room() == (200ull << 20)),
+          "host fixture caps the intended host pool");
+    g_max_prefill_rows = 0;
+    Engine::PlanChange change;
+    move(e, s, 4, 1024, false, &change);
+    check(s.seq() && e.prefill_chunk() == 512 && change.epoch == 0,
+          pageable_only ? "widening leaves both planned sessions room in pageable host memory"
+                        : "widening leaves both planned sessions room in total host memory");
+  }
+  {
+    const EngineOptions eo = setup(310);
+    Engine e;
+    Session idle(&e), active(&e);
+    if (!e.load(model, eo, &err, 3) || !idle.init(&err)) return check(false, "live session bill setup: " + err);
+    g_max_prefill_rows = 0;
+    Engine::PlanChange change;
+    move(e, idle, 2, 1024, false, &change);
+    if (e.prefill_chunk() != 1024) return check(false, "live session fixture widens: " + change.why);
+    const auto* wide_seq = idle.seq();
+    move(e, idle, 3, 512, true, &change);
+    if (e.prefill_chunk() != 512 || idle.seq() != wide_seq || !active.init(&err))
+      return check(false, "live session fixture narrows and admits a second session: " + err);
+    const uint64_t free = e.ledger().available();
+    const uint64_t full = e.full_session().size.device;
+    check(idle.plan().size.device > active.plan().size.device && free >= g_expert_bytes &&
+              free - g_expert_bytes < full && e.budget().sessions_room >= g_expert_bytes + 3 * full,
+          "the wider idle bill leaves enough room to grow the weights but too little for a vacant slot (idle " +
+              gb(idle.plan().size.device) + ", active " + gb(active.plan().size.device) + ", free " + gb(free) + ")");
+    check(!e.plan_fits(active.plan(), 4, 512), "a grow must keep room for an empty slot beside the actual wider bill");
+  }
+  {
+    const EngineOptions eo = setup();
+    delegated->prefill_rows_like = [](flyx_bmodel*, int32_t rows, int32_t) {
+      g_max_prefill_rows = 0;
+      g_layer_major_base = rows;
+      return 2 * rows;
+    };
+    Engine e;
+    const bool loaded = e.load(model, eo, &err, 2);
+    delegated->prefill_rows_like = nullptr;
+    if (!loaded) return check(false, "layer-major bill setup: " + err);
+    Session s(&e);
+    const bool admitted = s.init(&err);
+    check(e.prefill_chunk() == 1024 && admitted && s.plan().size.device == (150ull << 20) &&
+              e.full_session().size.device == s.plan().size.device && e.session_bytes() == s.plan().size.device,
+          "the full-context bill is measured after the layer-major lowering");
+  }
+}
 
 void request_loan_admission(const std::string& model, flyx_backend_api* delegated) {
   auto setup = [] {
@@ -5809,6 +5943,7 @@ int main(int argc, char** argv) {
     request_widths(model, &delegated);
     request_widths_long(model);
     request_admission(model, &delegated);
+    request_session_bills(model, &delegated);
     request_loan_admission(model, &delegated);
     return flyx::test::finish("elastic_load_test --plans");
   }

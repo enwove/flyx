@@ -4926,8 +4926,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
 
   if (opt_.verbose && has_vision()) log::info("flyx: vision encoder loaded");
+  if (!layer_major_passes(err)) return false;
   full_session_.layout = budget_.layout;
-  full_session_.prefill_rows = prefill_chunk_;
+  full_session_.sizing_epoch = ++session_bill_epoch_;
   if (api_->seq_size(bm_, &full_session_.layout, &full_session_.size) != 0) {
     *err = api_->last_error();
     return false;
@@ -4966,7 +4967,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
   }
-  if (!layer_major_passes(err)) return false;
   setup_request_plans(loaded_tiers, resident_experts, fit_experts, plan_switch, make_open_options(), opened_options,
                       session_limit);
   {
@@ -5142,11 +5142,13 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   // As many full-context sessions as the load plans (--sessions N, else kOffloadDefaultSessions, at most what the
   // sessions' room holds), each at the load's placement: admission sizes a new or grown session by it.
   dyn_.planned = session_limit > 0 ? session_limit : kOffloadDefaultSessions;
-  if (const uint64_t one = full_session_.size.device) {
-    const uint64_t kept = std::min<uint64_t>(uint64_t(dyn_.planned), budget_.sessions_room / one);
-    dyn_.planned = int(kept);
-    dyn_.planned_room = kept * one;
-  }
+  auto cap_sessions = [&](uint64_t bytes, uint64_t room) {
+    if (bytes) dyn_.planned = int(std::min<uint64_t>(uint64_t(dyn_.planned), room / bytes));
+  };
+  const auto& one = full_session_.size;
+  if (ledger_.budget()) cap_sessions(one.device, budget_.sessions_room);
+  cap_sessions(one.host, host_room());
+  cap_sessions(one.host - one.host_mapped, host_pageable_budget_);
   // Whether this load's residency moves at all, asked only (-1: nothing moves): a load that maps no expert (every
   // expert resident, the default where the model fits; residency changes off) refuses every move, each one after its
   // session's whole state went to host memory and back (plan_move).
@@ -5186,7 +5188,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
               "sessions %.2f GB",
               dyn_.experts, dyn_.shape.experts, dyn_.high, rate_gb_s,
               dyn_.link.bytes_per_ms > 0 ? "" : " fallback", dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
-              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned_room) / 1e9);
+              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned) * double(one.device) / 1e9);
   }
 }
 
@@ -5198,7 +5200,7 @@ bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out,
     return *err = "another K/V method, copy or AUTO switch than the loaded sessions'", false;
   *out = {};
   out->layout = layout;
-  out->prefill_rows = prefill_chunk_;
+  out->sizing_epoch = session_bill_epoch_;
   if (api_->seq_size(bm_, &layout, &out->size) != 0) {
     const char* detail = api_->last_error();
     return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;

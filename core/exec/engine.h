@@ -584,7 +584,6 @@ class Engine {
     // with the device room they take at the load's placement; widths: whether a request's plan may change them (no
     // --prefill-chunk).
     int base_rows = 0, planned = 2;
-    uint64_t planned_room = 0;
     // At load: the weights memory() reported, the weights' lease, the sessions' room and the K/V's host budget.  A
     // residency change sets the lease, the room and the host budget from these and the weights the device holds then
     // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
@@ -853,6 +852,7 @@ class Engine {
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
+  uint64_t session_bill_epoch_ = 0;
   ResourceLedger host_ledger_;
   uint64_t host_pageable_budget_ = 0;
   friend class Session;

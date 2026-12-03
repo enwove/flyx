@@ -228,6 +228,7 @@ class Session {
   void cut_checkpoints(int pos);
   // The state, its tokens and checkpoints gone: the session as new (a fresh prefill).
   void forget_state();
+  void release_leases(const flyx_seq_size& size);
   // Whether the state at `to`, a round tail from `from` (-1: none), serves a prompt of n tokens whose fresh prefill
   // starts its last pass at fresh_last (round_tail).
   static bool tail_serves(int from, int to, size_t n, int fresh_last);

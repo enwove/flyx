@@ -50,6 +50,7 @@ class ResourceLedger {
     return budget_;
   }
   uint64_t used() const;
+  int reservations(const std::string& category) const;
   uint64_t available() const;
   // A lease for `bytes` in `category` held by `owner`; on failure *why says
   // what is in use and what is missing.

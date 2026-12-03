@@ -40,6 +40,15 @@ uint64_t ResourceLedger::used() const {
   return used_locked();
 }
 
+int ResourceLedger::reservations(const std::string& category) const {
+  const std::string prefix = category + ": ";
+  std::lock_guard lock(mu_);
+  int count = 0;
+  for (auto it = held_.lower_bound(prefix); it != held_.end() && it->first.starts_with(prefix); ++it)
+    ++count;
+  return count;
+}
+
 uint64_t ResourceLedger::available() const {
   std::lock_guard<std::mutex> lock(mu_);
   const uint64_t u = used_locked();
