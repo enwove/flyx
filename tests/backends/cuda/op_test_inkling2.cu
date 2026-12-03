@@ -6469,6 +6469,18 @@ void test_inkling2_rel_seqs() {
     const bool attn = rel_attention_seqs(mixed, d_mixed, 2, buf, buf, buf, buf, 4, buf, 128, 4, 1, 32, 8, 16, 0, buf,
                                          128, buf, 64, TL);
     seqs_expect("rel_attn_prep_seqs and rel_attention_seqs refuse FP8 and binary16 caches together", !prep && !attn);
+    // What picks the kernels: the caches' kind, whichever sequences and rows hold it.
+    RelSeq a2 = a, b0 = b, c = a;
+    a2.first = 1, b0.first = 0;
+    c.kv.kq = c.kv.vq = reinterpret_cast<uint32_t*>(buf);  // a cache with a low-bit copy
+    c.kv.bits = 2, c.kv.words = 4;
+    const RelSeq two16[2] = {a, a2}, two8[2] = {b0, b}, one16[2] = {a, RelSeq{}}, copied[2] = {c, RelSeq{}};
+    const int k16 = rel_seqs_kernels(two16, 2, 32), k8 = rel_seqs_kernels(two8, 2, 32);
+    seqs_expect("rel_seqs_kernels: a kind for binary16 caches, another for FP8 ones, another with a low-bit copy, "
+                "none for FP8 and binary16 together; the same whichever rows are a sequence's",
+                k16 >= 0 && k8 >= 0 && k16 != k8 && rel_seqs_kernels(mixed, 2, 32) == -1 &&
+                    rel_seqs_kernels(one16, 2, 32) == k16 && rel_seqs_kernels(copied, 2, 32) >= 0 &&
+                    rel_seqs_kernels(copied, 2, 32) != k16);
     RelSeq torn[2] = {a, a};
     torn[1].first = 1;  // row 1 names a sequence of one row from row 1 with row 0's cache: but row 0 says rows [0, 1)
     torn[0].rows = 2;   // ... and row 0 a sequence of two rows whose second row disagrees

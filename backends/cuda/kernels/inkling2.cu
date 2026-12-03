@@ -5114,6 +5114,12 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
 }
 }  // namespace
 
+int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd) {
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_seqs_kernels");
+  if (kind.mixed_fp8 || kind.mixed_copy) return -1;
+  return int(kind.any) | int(kind.fp8) << 1 | int(kind.copy) << 2 | int(kind.compact) << 3;
+}
+
 bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
                         int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
                         const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,

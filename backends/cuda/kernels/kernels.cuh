@@ -2473,6 +2473,13 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
                         int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
                         int splits, const Launch& L, bool q8 = false);
 
+// What of a table (the host's copy, `rows` entries) picks the kernels and launch parameters of rel_attn_prep_seqs
+// and rel_attention_seqs: its sequences' caches' kind (FP8 or binary16, with a low-bit copy or without, the copy's
+// layout).  Tables of equal values launch the same kernels, to read their own entries: a caller that keeps a
+// launch for other tables (a graph of a round's rows) keeps it for those.  -1: sequences the two do not take
+// together (they return false).
+int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd);
+
 // shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as
 // rel_attn_prep_seqs' (an entry a row, the host's copy and the device's): row r of a sequence is row first + r of x,
 // dyn, out and res_src, convolved through the sequence's own window and replay (RelSeq::win, replay) by its next_sel
