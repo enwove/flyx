@@ -690,12 +690,13 @@ bool effective_ticket_handoff(const BackendOptions& o) {
   return o.expert_ticket && o.expert_mapped_output && o.expert_cpu_handoff && o.expert_cpu_driver;
 }
 
-// What the rates depend on: the GPU (its UUID), its PCI slot and driver (the link), the CPU, the threads and
-// instruction sets the two CPU kernels run, the CPU path's kernels, and execution-mode flags that change visit rate.
-std::string path_machine(const BackendOptions& o) {
+std::string path_machine_prefix(const BackendOptions& o) {
   int device = 0, driver = 0;
   cudaDeviceProp p{};
-  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) return "";
+  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) {
+    cudaGetLastError();
+    return "";
+  }
   cudaDriverGetVersion(&driver);
   std::string s = p.name;
   char part[128];
@@ -707,6 +708,26 @@ std::string path_machine(const BackendOptions& o) {
                 unsigned(p.pciDeviceID), driver);
   s += part;
   s += o.cpu_brand;
+  return s;
+}
+
+// Stable v3 identity format for plan calibrations (core/plan/chooser.h), unchanged by rates cache schema bumps.
+std::string path_machine_v3(const BackendOptions& o) {
+  std::string s = path_machine_prefix(o);
+  if (s.empty()) return s;
+  char part[128];
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
+                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
+  if (o.expert_cpu_planes) s += "|planes";
+  return s + part;
+}
+
+// What the v4 rates cache depends on: hardware/driver prefix, thread counts, ISA limits, and execution-mode flags
+// that change visit throughput.
+std::string path_rates_machine(const BackendOptions& o) {
+  std::string s = path_machine_prefix(o);
+  if (s.empty()) return s;
+  char part[128];
   // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)), int(o.expert_cpu_pool),
@@ -846,7 +867,14 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, PathRates>> kept;
-  const std::string machine = path_machine(o);
+  const std::string machine = path_rates_machine(o);
+  if (machine.empty()) {
+    bool complete = false;
+    PathRates r = measure_rates(o, &complete);
+    if (source) *source = "measured";
+    select_active_rates(o, &r);
+    return r;
+  }
   const uint64_t key = expert_path_key(machine);
   std::lock_guard lock(mu);
   for (const auto& [k, r] : kept)
@@ -867,7 +895,10 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   bool complete = cached;
   if (!cached) {
     r = measure_rates(o, &complete);
-    if (!file.empty() && complete) (void)interfaces::write_file_atomic(file, encode_path_rates(key, r));
+    if (!file.empty() && complete) {
+      const std::string encoded = encode_path_rates(key, r);
+      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
+    }
   }
   if (source) *source = cached ? "cached" : "measured";
   if (complete) kept.emplace_back(key, r);
@@ -875,7 +906,9 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   return r;
 }
 
-uint64_t expert_path_machine_key(const BackendOptions& o) { return expert_path_key(path_machine(o)); }
+uint64_t expert_path_machine_key(const BackendOptions& o) {
+  return expert_path_machine_id_from_string(path_machine_v3(o));
+}
 
 ExpertChoice expert_choice_of(const BackendOptions& o) {
   ExpertChoice c;

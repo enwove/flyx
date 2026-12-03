@@ -109,6 +109,15 @@ int main() {
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
                 "expert path rates: the v4 file round-trips; another key or a broken checksum is not read");
+    // M7: plan calibration machine ID stays pinned to v3 hash seed independent of rates cache version bumps, and
+    // returns 0 on empty identity strings.
+    {
+      const std::string id = "RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6";
+      const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
+      const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
+      test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v4 rates key) and maps empty to 0");
+    }
 
     // Round-shape pricing: visit-level CPU rate interpolates linearly in 1/R between R=1 and R=4, bounded by r.cpu.
     // On a PCIe 5.0 x16 Windows host with DDR5 headroom, R=1 picks hybrid while R=4 picks cpu; saturated DDR stays

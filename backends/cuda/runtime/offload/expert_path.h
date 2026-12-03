@@ -139,6 +139,9 @@ std::filesystem::path expert_path_folder(const std::string& option);
 // The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
 // The rest of this header is CUDA-free (tests run it on the CPU); the last two need the device (expert_path_rates.cpp).
 uint64_t expert_path_key(const std::string& machine);
+// Stable machine ID for plan calibrations (core/plan/chooser.h), decoupled from the rates cache version so bumping the
+// rates file schema does not invalidate existing calibrations; returns 0 on an empty identity string.
+uint64_t expert_path_machine_id_from_string(const std::string& machine);
 std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key);
 std::string encode_path_rates(uint64_t key, const PathRates& r);
 bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
@@ -146,7 +149,7 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 // This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
 // there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
-// The machine identity the rates' file is keyed by (needs the device): keys a plan chooser's calibration too.
+// Stable machine identity key for plan calibrations (needs the device; 0 if device properties cannot be queried).
 uint64_t expert_path_machine_key(const BackendOptions& o);
 
 // o's choice, and o set to c (expert_path, moe_nvfp4_rounds, expert_cpu_order, moe_situ): the same as the options

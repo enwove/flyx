@@ -211,6 +211,11 @@ uint64_t expert_path_key(const std::string& machine) {
   return fingerprint_bytes(kFingerprintSeed ^ kVersion, machine.data(), machine.size());
 }
 
+uint64_t expert_path_machine_id_from_string(const std::string& machine) {
+  constexpr unsigned kMachineKeyVersion = 3;
+  return machine.empty() ? 0 : fingerprint_bytes(kFingerprintSeed ^ kMachineKeyVersion, machine.data(), machine.size());
+}
+
 std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key) {
   char name[40];
   std::snprintf(name, sizeof(name), "v%u-%016llx.txt", kVersion, static_cast<unsigned long long>(key));
