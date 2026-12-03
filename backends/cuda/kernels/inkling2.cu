@@ -2243,10 +2243,12 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
 // A block takes 64 positions of HG query heads (HG = 1, or a key/value head's whole group with option attn_gqa_block),
 // four warps a head, warp w the head's 16 rows (w % 4); every warp's rows go through the same key tiles and the same
-// arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
-// kernels without it keep their registers.  far: the far kernel took each 16-row group's far key tiles
-// (rel_far_keys) and left the group's softmax state in `state`: a group that has such tiles starts from that state
-// at its first key past them.
+// arithmetic whatever HG is, so HG changes no bit.  A pair's logit and the online softmax round each operation on its
+// own (__fmaf_rn, __fsub_rn, __fmul_rn, __fadd_rn: no product is fused into a sum), the one sequence that
+// k_rel_flash_prefill_gqa3, k_rel_flash_prefill_wide and k_rel_flash_prefill_far compute too, whatever the compiler
+// and the architecture.  FT: option attn_full_tiles (below), its own instances so that the kernels without it keep
+// their registers.  far: the far kernel took each 16-row group's far key tiles (rel_far_keys) and left the group's
+// softmax state in `state`: a group that has such tiles starts from that state at its first key past them.
 template <int HD, bool FP8, int HG = 1, bool FT = false>
 __global__ void __launch_bounds__(128 * HG)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
@@ -2466,7 +2468,7 @@ __global__ void __launch_bounds__(128 * HG)
             const float4 b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
             const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else if ((tile_full_causal && !tile_has_rel) || full_plain) {
@@ -2475,7 +2477,7 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else {
@@ -2522,7 +2524,7 @@ __global__ void __launch_bounds__(128 * HG)
                   }
                 }
               }
-              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+              v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             } else {
               v = -INFINITY;
             }
@@ -2533,13 +2535,13 @@ __global__ void __launch_bounds__(128 * HG)
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
       if (tile_full_causal) {
@@ -2548,8 +2550,8 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       } else {
 #pragma unroll
@@ -2557,8 +2559,8 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       }
     }
@@ -2724,7 +2726,7 @@ __global__ void __launch_bounds__(192)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else {
@@ -2765,7 +2767,7 @@ __global__ void __launch_bounds__(192)
                   }
                 }
               }
-              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+              v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             } else {
               v = -INFINITY;
             }
@@ -2776,13 +2778,13 @@ __global__ void __launch_bounds__(192)
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
       if (tile_full_causal) {
@@ -2791,8 +2793,8 @@ __global__ void __launch_bounds__(192)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       } else {
 #pragma unroll
@@ -2800,8 +2802,8 @@ __global__ void __launch_bounds__(192)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       }
     }
