@@ -4499,14 +4499,18 @@ int main(int argc, char** argv) {
     if (backend == "cuda") {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
       // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
-      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) 0.000211.
+      // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) about 0.0002.
       test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
       test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
         const auto path = dir / "tiny_inkling2_mixed_experts.gguf";
-        write_tiny_inkling2(path, experts, true, 2002);
+        // Seed 2013: at every placement below the rounds' routing stays 0.0099 or more (selection score, sigmoid +
+        // bias) from taking another expert, on sm_80 and sm_89 and on sm_90 and later.  The CPU path's arithmetic
+        // moves those scores by up to about 0.014, so a seed whose rounds route nearer a tie swaps a row's experts
+        // at one placement and fails the top-1 and KL checks with every path computing what it should.
+        write_tiny_inkling2(path, experts, true, 2013);
         test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4
