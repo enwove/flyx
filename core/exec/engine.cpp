@@ -5095,39 +5095,62 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 cand_lay > resident_layers || (cand_exp > resident_experts && cold_path <= 1 && mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
-            // Choose the rate matching the active cold-expert path: CPU cold experts (path == 3, including bit-exact
-            // q8x where cpu_experts == 0) use the measured CPU dot rate (abstain if unmeasured); hybrid (path == 2)
-            // uses measured mapped/CPU rates without falling back to raw PCIe DMA; mapped (path <= 1) uses measured
-            // mapped reads with PCIe DMA fallback.
-            double exp_rate = 0.0;
-            if (cold_path == 3) {
-              exp_rate = cpu_dot_rate;
-            } else if (cold_path == 2) {
-              if (mapped_rate > 0.0 || cpu_dot_rate > 0.0) exp_rate = std::max(mapped_rate, cpu_dot_rate);
-            } else {
-              exp_rate = mapped_rate > 0.0 ? mapped_rate : dma_rate;
-            }
             const plan::JointShape shape =
                 joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg, opt_.kv == FLYX_KV_FP8);
-            auto moe_routed_bytes_per_token = [&]() -> double {
+            auto moe_routed_proj_bytes_per_token = [&]() -> std::pair<double, double> {
               const flyx_model_desc& td = target_m.desc();
-              double sum = 0.0;
+              double gu_sum = 0.0, dn_sum = 0.0;
               for (const flyx_node& n : target_m.round_program(0, -1, false)) {
                 if (n.kind != FLYX_NODE_RUN || n.block < 0 || n.block >= td.n_blocks) continue;
                 if (td.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
                 const flyx_moe_block& f = td.blocks[n.block].moe;
                 if (f.n_experts <= 0) continue;
-                double b = 0.0;
-                const int ws[3] = {f.separate_gate_up ? f.gate : f.gate_up, f.separate_gate_up ? f.up : -1, f.down};
-                for (int w : ws) {
-                  if (w < 0 || w >= td.n_weights || !td.weights) continue;
+                auto weight_bytes = [&](int w) -> double {
+                  if (w < 0 || w >= td.n_weights || !td.weights) return 0.0;
+                  double b = 0.0;
                   if (td.weights[w].t) b += double(td.weights[w].t->nbytes);
                   if (td.weights[w].scale) b += double(td.weights[w].scale->nbytes);
-                }
-                sum += double(std::max(1, f.top_k)) * (b / double(f.n_experts));
+                  return b;
+                };
+                const double gu =
+                    f.separate_gate_up ? (weight_bytes(f.gate) + weight_bytes(f.up)) : weight_bytes(f.gate_up);
+                const double dn = weight_bytes(f.down);
+                const double factor = double(std::max(1, f.top_k)) / double(f.n_experts);
+                gu_sum += factor * gu;
+                dn_sum += factor * dn;
               }
-              return sum;
+              return {gu_sum, dn_sum};
             };
+            const auto [routed_gu_bytes, routed_dn_bytes] = moe_routed_proj_bytes_per_token();
+            const double routed_total_bytes = routed_gu_bytes + routed_dn_bytes;
+            auto moe_routed_bytes_per_token = [&]() -> double { return routed_total_bytes; };
+            // Choose the rate matching the active cold-expert path: CPU cold experts (path == 3, including bit-exact
+            // q8x where cpu_experts == 0) use the measured CPU dot rate (abstain if unmeasured); hybrid (path == 2)
+            // uses the active 1-row hybrid mode, hybrid_dot[rounds], mapped_rate, and offloaded projection split
+            // (mode 1: mandatory mapped down + overlapped gate|up; mode 2: overlapped whole pairs), withholding when
+            // required inputs are missing; mapped (path <= 1) uses measured mapped reads with PCIe DMA fallback.
+            double exp_rate = 0.0;
+            if (cold_path == 3) {
+              exp_rate = cpu_dot_rate;
+            } else if (cold_path == 2) {
+              const int hmode = have_pf ? pf.hybrid_mode : 0;
+              const double hybrid_dot_rate =
+                  (have_pf && pf.rounds >= 0 && pf.rounds < 3 && pf.hybrid_dot[pf.rounds] > 0.0)
+                      ? pf.hybrid_dot[pf.rounds] / 1e3
+                      : 0.0;
+              if ((hmode == 1 || hmode == 2) && mapped_rate > 0.0 && hybrid_dot_rate > 0.0) {
+                const double gu_frac =
+                    routed_total_bytes > 0.0 ? std::clamp(routed_gu_bytes / routed_total_bytes, 0.0, 1.0) : (2.0 / 3.0);
+                const double g = hmode == 2 ? 1.0 : gu_frac;
+                const double a = 1.0 / mapped_rate;
+                const double b = 1.0 / hybrid_dot_rate;
+                const double s = g > 0.0 ? std::min(1.0, a / (g * (a + b))) : 0.0;
+                const double t = std::max(a * (1.0 - g * s), b * g * s);
+                if (t > 0.0) exp_rate = 1.0 / t;
+              }
+            } else {
+              exp_rate = mapped_rate > 0.0 ? mapped_rate : dma_rate;
+            }
             // When measure_reads() timed an all-device 1-row MoE visit, mapped_resident_ms_per_token gives a direct
             // shape-matched hardware lower bound on non-offload GPU work (fallback: moe_visits * resident_visit_ms for
             // backends reporting only per-visit time). Otherwise (streamed dense layers or backends without

@@ -3696,7 +3696,10 @@ __attribute__((noinline))
 void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::vector<int32_t>& plain_ref,
                                  flyx_backend_api* delegated) {
   static int s_path = 3;
+  static int s_hybrid_mode = 0;
+  static int s_rounds = 1;
   static double s_cpu_dot_bps = 0.0;
+  static double s_hybrid_dot_bps = 0.0;
   static bool s_use_routes = false;
   auto* orig_pf = delegated->plan_facts;
   auto* orig_routes = delegated->expert_cold_routes;
@@ -3706,8 +3709,11 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     if (!out) return -1;
     *out = {};
     out->path = s_path;
+    out->hybrid_mode = s_hybrid_mode;
+    out->rounds = s_rounds;
     out->cpu_gpu_order = 1;
     out->cpu_dot[1] = s_cpu_dot_bps;
+    if (s_rounds >= 0 && s_rounds < 3) out->hybrid_dot[s_rounds] = s_hybrid_dot_bps;
     return 0;
   };
   delegated->expert_cold_routes = [](flyx_bmodel*, int rows, double* out, int n) -> int {
@@ -3719,11 +3725,15 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     out[4] = 0.0;
     return 5;
   };
-  auto run_m3 = [&](int path, double cpu_dot_bps, double dma_bpms, bool use_routes, bool want_drop, const char* label) {
+  auto run_m3 = [&](int path, int hybrid_mode, int rounds, double cpu_dot_bps, double hybrid_dot_bps,
+                    double mapped_bpms, double dma_bpms, bool use_routes, bool want_drop, const char* label) {
     reset_hooks();
     delegated->set_expert_residency = nullptr;
     s_path = path;
+    s_hybrid_mode = hybrid_mode;
+    s_rounds = rounds;
     s_cpu_dot_bps = cpu_dot_bps;
+    s_hybrid_dot_bps = hybrid_dot_bps;
     s_use_routes = use_routes;
     g_total_vram = 16ull << 30;
     g_expert_caps = true;
@@ -3736,7 +3746,7 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     g_session_bytes = 256ull << 20;
     g_ws_per_row = 128ull << 10;
     g_est_runtime = true;
-    g_mapped_read_bytes_per_ms = 0.0;  // unmeasured mapped reads (e.g. CPU-only q8x cold path)
+    g_mapped_read_bytes_per_ms = mapped_bpms;
     g_link_rate_bytes_per_ms = dma_bpms;
     g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 4 * g_expert_bytes +
                   g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
@@ -3761,17 +3771,41 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
               "): " + err);
   };
   // (a) Fast PCIe DMA (20 GB/s) + slow CPU cold dots (1e6 B/s = 1e3 B/ms): prices CPU dots, drops 15 ms drafter.
-  run_m3(/*path=*/3, /*cpu_dot_bps=*/1e6, /*dma_bpms=*/20e6, /*use_routes=*/true, /*want_drop=*/true,
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/20e6, /*use_routes=*/true, /*want_drop=*/true,
          "cpu cold path slow cpu_dot vs fast dma");
   // (b) Slow PCIe DMA (1e3 B/ms) + fast CPU cold dots (1e15 B/s): prices CPU dots, keeps 15 ms drafter.
-  run_m3(/*path=*/3, /*cpu_dot_bps=*/1e15, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
          "cpu cold path fast cpu_dot vs slow dma");
   // (c) CPU cold path with unmeasured cpu_dot + slow DMA: abstains instead of substituting DMA, keeps drafter.
-  run_m3(/*path=*/3, /*cpu_dot_bps=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
+  run_m3(/*path=*/3, /*hybrid_mode=*/0, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/true, /*want_drop=*/false,
          "cpu cold path unmeasured cpu_dot abstains");
-  // (d) Hybrid path with unmeasured mapped_rate and cpu_dot + slow DMA: abstains, keeps drafter.
-  run_m3(/*path=*/2, /*cpu_dot_bps=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
+  // (d) Hybrid path with unmeasured mapped_rate and hybrid_dot + slow DMA: abstains, keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/0.0, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
          "hybrid path unmeasured rates abstains");
+  // (e) Hybrid mode 1 (gate|up only): arbitrarily fast hybrid_dot + cpu_dot cannot eliminate slow mapped down read.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "hybrid mode 1 fast cpu cannot eliminate slow mapped down");
+  // (f) Hybrid mode 2 (whole pairs): fast hybrid_dot overlaps down too, so reclaim saves ~0 ms and keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/2, /*rounds=*/2, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 2 fast hybrid_dot overlaps whole pairs");
+  // (g) Hybrid mode 1 uses hybrid_dot (slow) rather than cpu_dot (fast): drops 15 ms drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/2, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e6,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/true,
+         "hybrid mode 1 prices hybrid_dot not cpu_dot");
+  // (h) Hybrid mode 1 with unmeasured hybrid_dot + slow mapped_rate: withholds estimate instead of using mapped alone.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/0.0, /*hybrid_dot_bps=*/0.0,
+         /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 1 missing hybrid_dot withholds");
+  // (i) Hybrid mode 1 with both fast mapped_rate and fast hybrid_dot: tiny reclaim savings, keeps drafter.
+  run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e6, /*hybrid_dot_bps=*/1e15,
+         /*mapped_bpms=*/1e9, /*dma_bpms=*/1e3, /*use_routes=*/false, /*want_drop=*/false,
+         "hybrid mode 1 fast mapped and fast hybrid_dot keeps drafter");
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;
   delegated->link_rate = orig_link;
