@@ -29,6 +29,8 @@ void test_qsa_all() {
     test_sparse_index_wide(false, rotary);
     test_sparse_index_wide(true, rotary);
   }
+  test_sparse_index_wide(false, true, true);
+  test_sparse_index_wide(true, true, true);
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_sparse_index_rollback_and_prec();

@@ -362,6 +362,7 @@ struct TinySpec {
   bool packed_gate_nvfp4_down = false;
   bool iq_gate = false;  // gate|up in IQ2_XXS beside Q8_0 down (the hybrid cold experts' CPU type)
   bool gguf_experts = false;  // every layer's experts GGUF NVFP4 (even layers) or Q8_0 (odd): the CPU path's GPU order
+  bool nvfp4_gate_q8_down = false;  // every layer's gate|up GGUF NVFP4 (>50% bytes) and down GGUF Q8_0
   std::vector<bool> is_swa = {true, false, true, false, true, false};
 };
 
@@ -567,13 +568,14 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
       else if (dt == kGgmlIQ2_XXS) data = gen_iq2_xxs(rng, n);
       w.add_tensor(name, {uint64_t(E), uint64_t(N), uint64_t(K)}, dt, std::move(data));
     };
-    if (c.iq_gate) exp_dt = kGgmlQ8_0;
+    if (c.iq_gate || c.nvfp4_gate_q8_down) exp_dt = kGgmlQ8_0;
     const uint32_t gate_type = c.iq_gate                                         ? kGgmlIQ2_XXS
+                               : c.nvfp4_gate_q8_down                            ? kGgmlNVFP4
                                : c.packed_gate_nvfp4_down && exp_dt == kGgmlNVFP4 ? kGgmlQ8_0
                                                                                    : exp_dt;
     add_3d(b + "ffn_gate_up_exps.weight", c.n_experts, 2 * c.inter, c.H, gate_type);
     add_3d(b + "ffn_down_exps.weight", c.n_experts, c.H, c.inter, exp_dt);
-    if (exp_dt == kGgmlNVFP4) {
+    if (gate_type == kGgmlNVFP4 || exp_dt == kGgmlNVFP4) {
       // Distinct positive per-expert F32 tensor scales!
       std::vector<uint8_t> sc_gu(size_t(c.n_experts) * 4), sc_dn(size_t(c.n_experts) * 4);
       for (int e = 0; e < c.n_experts; ++e) {
@@ -583,8 +585,10 @@ void write_tiny_inkling2(const std::filesystem::path& path, const TinySpec& c, b
         std::memcpy(sc_gu.data() + e * 4, &s1, 4);
         std::memcpy(sc_dn.data() + e * 4, &s2, 4);
       }
-      w.add_tensor(b + "ffn_gate_up_exps.scale", {uint64_t(c.n_experts)}, kGgmlF32, std::move(sc_gu));
-      w.add_tensor(b + "ffn_down_exps.scale", {uint64_t(c.n_experts)}, kGgmlF32, std::move(sc_dn));
+      if (gate_type == kGgmlNVFP4)
+        w.add_tensor(b + "ffn_gate_up_exps.scale", {uint64_t(c.n_experts)}, kGgmlF32, std::move(sc_gu));
+      if (exp_dt == kGgmlNVFP4)
+        w.add_tensor(b + "ffn_down_exps.scale", {uint64_t(c.n_experts)}, kGgmlF32, std::move(sc_dn));
     }
     add_vec(b + "ffn_post_conv.weight", {uint64_t(c.H), uint64_t(c.conv)}, 0.f, 0.15f);
     add_vec(b + "ffn_res_query.weight", {uint64_t(c.H)}, 0.f, 0.2f);
@@ -2218,6 +2222,20 @@ void test_mapped_experts(const std::filesystem::path& dir, const TinySpec& base,
       check(same, "estimate_cold_routes at " + std::to_string(rows[r]) + " rows: the open CPU path's routes (" +
                       std::to_string(ne[r]) + " and " + std::to_string(no[r]) + " entries:" + text + ")");
     }
+    // With expert_prefill_min=0, neither estimate nor open keeps the expert archive (so no placement routes).
+    const std::string no_arch = cpu + ",expert_prefill_min=0";
+    flyx_open_options oo0{};
+    oo0.options = no_arch.c_str();
+    double est0[9] = {}, open0[9] = {};
+    const int ne0 = api->estimate_cold_routes ? api->estimate_cold_routes(&e->model().desc(), &oo0, 1, est0, 9) : 0;
+    int no0 = -1;
+    if (api->open(&e->model().desc(), &oo0, &m) == 0 && m) {
+      no0 = api->expert_cold_routes ? api->expert_cold_routes(m, 1, open0, 9) : 0;
+      api->close(m);
+    }
+    check(ne0 == 0 && no0 == 0,
+          "estimate_cold_routes agrees with open when expert_prefill_min=0 (est=" + std::to_string(ne0) +
+              " open=" + std::to_string(no0) + ")");
   }
   std::filesystem::remove_all(profile, ec);
 }
@@ -2895,6 +2913,7 @@ struct LoanMockState {
   uint64_t free_vram = 0;
   uint64_t base_weights = 2ull << 30;
   uint64_t expert_bytes = 512ull << 20;
+  uint64_t extra_growth = 0;
   uint64_t ws_fixed = 32ull << 20;
   uint64_t ws_per_row = 1ull << 20;
   uint64_t session_bytes = 64ull << 20;
@@ -2907,6 +2926,8 @@ struct LoanMockState {
   bool fail_after_temporary_lower = false;
   bool fail_after_probe_shrink = false;
   int opened_dense_layers = -1;
+  int session_switch = INT32_MAX;
+  int pcie_width = 16;
   uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
   int base_prefill_rows = 0;
@@ -2954,6 +2975,7 @@ struct LoanMockState {
     // (160 MiB < 256 MiB delta to 512-row workspace, so base prefill settles at 256 rows while 2 sessions fit).
     free_vram = reserve + base_weights + 2 * expert_bytes + ws_for(256) + 2 * session_bytes + (32ull << 20);
     current_experts = 2;
+    extra_growth = 0;
     max_prefill_rows = max_rows;
     seq_max_rows = 0;
     refuse_seq_rows = 0;
@@ -2961,6 +2983,8 @@ struct LoanMockState {
     fail_after_temporary_lower = false;
     fail_after_probe_shrink = false;
     opened_dense_layers = -1;
+    session_switch = INT32_MAX;
+    pcie_width = 16;
     granularity = 0;
     temporary_lower_ms = 0;
     base_prefill_rows = 0;
@@ -3019,6 +3043,8 @@ int loan_mock_device_stats(flyx_device_stats* out) {
   const uint64_t used = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes +
                         g_loan_mock.base_ws + g_loan_mock.loan_ws + g_loan_mock.live_session_bytes;
   out->mem_used = used;
+  out->pcie_gen = 5;
+  out->pcie_width = g_loan_mock.pcie_width;
   return 0;
 }
 
@@ -3080,6 +3106,7 @@ int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
   }
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
+  if (g_loan_mock.current_experts == 1) out->weights -= g_loan_mock.extra_growth;
   out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
   out->granularity = g_loan_mock.granularity;
   const uint64_t used = out->weights + out->workspace + g_loan_mock.live_session_bytes;
@@ -3093,7 +3120,7 @@ int loan_mock_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* ou
   out->device = g_loan_mock.seq_bytes_for(ctx);
   out->device_positions = ctx;
   out->host = 0;
-  out->strata_from = INT32_MAX;
+  out->strata_from = l && l->method == FLYX_KV_AUTO ? g_loan_mock.session_switch : INT32_MAX;
   return 0;
 }
 
@@ -3899,26 +3926,52 @@ void test_prefill_loans_exec(const std::string& model_path) {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     set_profile_dir(dir.string().c_str());
     const std::vector<int> base{256}, wide{256, 512};
-    auto load_probe = [&](int dense, bool scratch_fails, bool limits_fail, const std::vector<int>& widths,
-                          bool ran_wide, bool legacy_option = false) {
-      g_loan_mock.reset(512);
-      g_loan_mock.refuse_seq_rows = scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
-      g_loan_mock.refuse_seq_limits = limits_fail;
+    struct ProbeCase {
+      int dense = 0;
+      bool scratch_fails = false, limits_fail = false, legacy_option = false;
+      int switch_at = 969, cap = 512, oom_above = 0, pcie_width = 16;
+      std::optional<bool> seed_moved;
+      uint64_t more_room = 0;
+      std::vector<int> loan_rows;
+    };
+    auto load_probe = [&](const ProbeCase& c, const std::vector<int>& widths, bool ran_wide) {
+      g_loan_mock.reset(c.cap);
+      g_loan_mock.session_switch = c.switch_at;
+      g_loan_mock.oom_above_rows = c.oom_above;
+      g_loan_mock.free_vram += c.more_room;
+      g_loan_mock.pcie_width = c.pcie_width;
+      g_loan_mock.refuse_seq_rows = c.scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
+      g_loan_mock.refuse_seq_limits = c.limits_fail;
       auto opts = make_opts("auto");
-      if (legacy_option) opts.backend_options = "gpu_layers=" + std::to_string(dense);
-      else opts.gpu_layers = dense;
+      opts.kv_method = "auto";
+      if (c.legacy_option) opts.backend_options = "gpu_layers=" + std::to_string(c.dense);
+      else opts.gpu_layers = c.dense;
       Engine e;
       std::string err;
       check(e.load(model_path, opts, &err), "load for loan probe cache: " + err);
       const bool timed_wide = std::any_of(g_loan_mock.prefill_calls.begin(), g_loan_mock.prefill_calls.end(),
                                           [](const auto& call) { return call.is_loan; });
+      check(e.kv_layout().strata_from == c.switch_at, "the loan probe's test session holds the expected AUTO switch");
+      if (c.seed_moved)
+        check((!g_loan_mock.residency_history.empty()) == *c.seed_moved, "residency seed cache follows the link");
+      if (c.oom_above && ran_wide)
+        check(g_loan_mock.moves.find("x+") != std::string::npos, "the widest temporary workspace was refused");
+      if (!c.loan_rows.empty()) {
+        std::vector<int> timed;
+        for (const auto& call : g_loan_mock.prefill_calls)
+          if (call.is_loan) timed.push_back(call.rows);
+        check(timed == c.loan_rows, "a resumed loan probe times only the missing width");
+      }
       return e.loan_pass_times().widths() == widths && timed_wide == ran_wide &&
-             g_loan_mock.opened_dense_layers == dense;
+             g_loan_mock.opened_dense_layers == c.dense;
     };
-    check(load_probe(0, true, false, base, false) && load_probe(0, false, false, wide, true),
+    check(load_probe({.scratch_fails = true}, base, false) && load_probe({}, wide, true),
           "loan probe cache retries a scratch sequence fallback on the next load");
-    check(load_probe(0, false, false, wide, false), "loan probe cache reuses a complete probe at the same placement");
-    check(load_probe(0, false, false, wide, false, true), "loan probe cache uses the opened backend options");
+    check(load_probe({}, wide, false), "loan probe cache reuses a complete probe at the same placement");
+    check(load_probe({.legacy_option = true}, wide, false), "loan probe cache uses the opened backend options");
+    check(load_probe({.switch_at = 1053}, wide, false), "loan probe cache survives a changed session switch");
+    check(load_probe({.seed_moved = false}, wide, false), "the same link uses the saved seed without moving pages");
+    check(load_probe({.pcie_width = 8, .seed_moved = true}, wide, false), "a different link width probes the seed again");
     for (const auto& entry : fs::directory_iterator(dir)) {
       if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
       std::ifstream in(entry.path());
@@ -3929,9 +3982,71 @@ void test_prefill_loans_exec(const std::string& model_path) {
       check(first_pass.starts_with("pass "), "loan probe cache has a valid first pass to retain");
       std::ofstream(entry.path()) << key << '\n' << first_pass << '\n';
     }
-    check(load_probe(0, false, false, wide, true), "loan probe cache retries a record truncated after a valid pass");
-    check(load_probe(1, false, true, base, false), "loan probe cache misses for a different dense-layer split");
-    check(load_probe(1, false, false, wide, true), "loan probe cache retries a failed sequence limits query");
+    check(load_probe({}, wide, true), "loan probe cache retries a record truncated after a valid pass");
+    check(load_probe({.dense = 1, .limits_fail = true}, base, false), "loan probe cache misses for another dense split");
+    check(load_probe({.dense = 1}, wide, true), "loan probe cache retries a failed sequence limits query");
+    const ProbeCase narrow_prefix{.dense = 2, .cap = 1024, .oom_above = 512};
+    check(load_probe(narrow_prefix, wide, true),
+          "loan probe measures 512 rows before the 1024-row workspace is refused");
+    check(load_probe(narrow_prefix, wide, false),
+          "loan probe caches the measured prefix after wider workspace OOM");
+    const ProbeCase recovered{.dense = 2, .cap = 1024, .more_room = 64ull << 20, .loan_rows = {1024}};
+    check(load_probe(recovered, {256, 512, 1024}, true),
+          "a loan prefix extends when the same placement has more device room");
+    check(load_probe({.dense = 2, .cap = 1024, .more_room = 64ull << 20}, {256, 512, 1024}, false),
+          "the extended ladder is cached");
+
+    const auto another_model = dir / "second-model.gguf";
+    fs::copy_file(model_path, another_model, fs::copy_options::overwrite_existing);
+    size_t growth_before = 0, rates_before = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      growth_before += name.starts_with("residency-growth-");
+      rates_before += name.starts_with("residency-seed-");
+    }
+    {
+      g_loan_mock.reset(256);
+      g_loan_mock.extra_growth = 32ull << 20;
+      Engine e;
+      std::string err;
+      check(e.load(another_model.string(), make_opts("auto"), &err), "load a second model on the same link: " + err);
+      check(g_loan_mock.residency_history == std::vector<int>({1, 2}),
+            "a second model measures its own growth allowance on a warm link");
+    }
+    size_t growth_after = 0, rates_after = 0;
+    bool measured_growth = false;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      rates_after += name.starts_with("residency-seed-");
+      if (!name.starts_with("residency-growth-")) continue;
+      ++growth_after;
+      std::ifstream in(entry.path());
+      std::string key;
+      uint64_t bytes = 0;
+      std::getline(in, key);
+      measured_growth |= bool(in >> bytes) && bytes == (32ull << 20);
+    }
+    check(growth_after == growth_before + 1 && measured_growth && rates_after == rates_before,
+          "the second model saves its measured allowance beside the existing link rates");
+    {
+      g_loan_mock.reset(256);
+      Engine e;
+      std::string err;
+      check(e.load(another_model.string(), make_opts("auto"), &err) && g_loan_mock.residency_history.empty(),
+            "the second model can reuse its own saved growth allowance: " + err);
+    }
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
+      std::ifstream in(entry.path());
+      std::string line, record;
+      while (std::getline(in, line)) {
+        if (line.starts_with("ws 512 ")) line = "ws 512 18446744073709551615 1 1";
+        record += line + "\n";
+      }
+      in.close();
+      std::ofstream(entry.path()) << record;
+    }
+    check(load_probe({}, wide, true), "an impossible cached workspace forces a fresh loan probe");
     set_profile_dir(saved_dir.c_str());
   }
 
@@ -3987,7 +4102,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
       // Read at the probe's first temporary plan (512 rows, past the load's 256): below its points the line is an
       // extrapolation, which one lowering slowed by a busy host tilts.
       const double at_512 = ws.alloc.at(double(g_loan_mock.ws_for(512)));
-      check(ws.measured && at_512 >= 25 && at_512 < 120,
+      check(ws.measured && at_512 >= 25,
             "loan subtest H: the workspace's lowering timed on the probe's temporary plans (~30 ms each, " +
                 std::to_string(at_512) + " ms at 512 rows)");
       GenerateResult r{};
@@ -3996,7 +4111,9 @@ void test_prefill_loans_exec(const std::string& model_path) {
     }
     g_loan_mock.reset(2048);
     Engine plain_seed;
-    check(plain_seed.load(model_path, make_opts("auto"), &err), "loan subtest H load (no granularity): " + err);
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(plain_seed.load(model_path, opts, &err), "loan subtest H load (no granularity): " + err);
     check(!g_loan_mock.residency_history.empty() && g_loan_mock.residency_history[0] == 1,
           "loan subtest H: without a granularity the seed steps one expert");
   }
@@ -4364,7 +4481,8 @@ int main(int argc, char** argv) {
           const std::string cpu = "head_cert=0,expert_path=cpu,gpu_experts=2,";
           auto e = load_engine(path.string(), "cuda", {.backend_opts = cpu});
           for (const auto& [opts, want] : {std::pair{cpu, 0}, std::pair{cpu + "expert_split_strict=1", 1},
-                                           std::pair{cpu + before, 1}}) {
+                                           std::pair{cpu + before, 1}, std::pair{cpu + "expert_cpu_kernels=0", 1},
+                                           std::pair{cpu + "expert_prefill_min=0", 1}}) {
             flyx_open_options oo{};
             oo.options = opts.c_str();
             flyx_load_estimate est{};
@@ -4383,6 +4501,114 @@ int main(int argc, char** argv) {
             check(want.size() == 12 && fresh_gen(*plain, prompt, 12) == want,
                   "q8x Gate 4 across splits: DSpark at two resident experts gives plain decoding's tokens (" + place +
                       ")");
+          }
+          // Gate 4 under expert_path=auto with fixed split and >16-row prompt across CPU orders, no-archive,
+          // blocks=bf16, and exact activations (checking logits, greedy, and fixed-seed sampled tokens).
+          {
+            auto first_logits = [&](Engine& eng) {
+              Session s(&eng);
+              std::string err;
+              check(s.init(&err), "session init for logits: " + err);
+              const auto* api = eng.api();
+              const int vocab = eng.model().desc().vocab;
+              flyx_gen_params p{};
+              p.top_p = 1.f;
+              flyx_round_result rr{};
+              check(api->prefill(eng.prefill_plan(), s.seq(), prompt.data(), int(prompt.size()), &p) == 0 &&
+                        api->read(s.seq(), &rr) == 0 && api->launch(eng.round_plan(0), s.seq(), &p) == 0 &&
+                        api->read(s.seq(), &rr) == 0,
+                    "logits prefill + round");
+              std::vector<float> out(static_cast<size_t>(vocab), 0.f);
+              check(api->logits(s.seq(), 0, out.data()) == 0, "read first-token logits");
+              return out;
+            };
+            // blocks=bf16 and activations=exact must report cpu_experts != 0 on CPU placement for NVFP4+Q8_0.
+            {
+              flyx_open_options oo_bf{};
+              const std::string bf_opts = cpu + "blocks=bf16";
+              oo_bf.options = bf_opts.c_str();
+              flyx_load_estimate est_bf{};
+              check(e->api()->estimate_load(&e->model().desc(), &oo_bf, 8ull << 30, 16ull << 30, &est_bf) == 0 &&
+                        est_bf.cpu_experts == 1,
+                    "R2-B1: blocks=bf16 CPU estimate reports cpu_experts == 1 on NVFP4+Q8_0");
+              auto e_exact = load_engine(path.string(), "cuda", {.backend_opts = cpu, .activations = "exact"});
+              flyx_open_options oo_ex{};
+              oo_ex.options = cpu.c_str();
+              flyx_load_estimate est_ex{};
+              check(e_exact->api()->estimate_load(&e_exact->model().desc(), &oo_ex, 8ull << 30, 16ull << 30, &est_ex) ==
+                            0 &&
+                        est_ex.cpu_experts == 1,
+                    "R2-B1: activations=exact CPU estimate reports cpu_experts == 1 on NVFP4+Q8_0");
+            }
+            struct AutoCase {
+              std::string extra;
+              std::string activations;
+              std::string label;
+            };
+            for (const AutoCase& ac : {AutoCase{"expert_cpu_order=gpu", "", "expert_cpu_order=gpu"},
+                                       AutoCase{"expert_cpu_order=ggml", "", "expert_cpu_order=ggml"},
+                                       AutoCase{"expert_prefill_min=0", "", "expert_prefill_min=0"},
+                                       AutoCase{"blocks=bf16", "", "blocks=bf16"},
+                                       AutoCase{"expert_cpu_order=gpu", "exact", "activations=exact"}}) {
+              const std::string opts = "head_cert=0,expert_path=auto,gpu_experts=2," + ac.extra;
+              auto a_plain = load_engine(path.string(), "cuda", {.backend_opts = opts, .activations = ac.activations});
+              auto a_draft = load_engine(path.string(), "cuda",
+                                         {.speculative = true, .drafter = "dspark", .drafter_files = {draft.string()},
+                                          .backend_opts = opts, .activations = ac.activations});
+              const auto plog = first_logits(*a_plain);
+              const auto dlog = first_logits(*a_draft);
+              check(!plog.empty() && plog == dlog,
+                    "Gate 4 expert_path=auto (>16-row prompt): DSpark logits match plain (" + ac.label + ")");
+              const auto ptok = fresh_gen(*a_plain, prompt, 12, false);
+              const auto dtok = fresh_gen(*a_draft, prompt, 12, false);
+              check(ptok.size() == 12 && dtok == ptok,
+                    "Gate 4 expert_path=auto (>16-row prompt): DSpark greedy matches plain (" + ac.label + ")");
+              const auto psamp = fresh_gen(*a_plain, prompt, 12, true);
+              const auto dsamp = fresh_gen(*a_draft, prompt, 12, true);
+              check(psamp.size() == 12 && dsamp == psamp,
+                    "Gate 4 expert_path=auto (>16-row prompt): DSpark fixed-seed sampled matches plain (" + ac.label +
+                        ")");
+            }
+            // R2-B1: mappable NVFP4 gate|up (>50% bytes) + Q8_0 down model (2 MiB payload planes >= VMM granularity):
+            // under blocks=bf16 or activations=exact, auto must keep plain and DSpark on the same path and match
+            // first-token logits, greedy tokens, and fixed-seed sampled tokens.
+            {
+              TinySpec map_mix = spec;
+              map_mix.H = 256;
+              map_mix.inter = 512;
+              map_mix.n_experts = 16;
+              map_mix.nvfp4_gate_q8_down = true;
+              const auto mix_path = dir / "tiny_inkling2_nvfp4_gu_q8_dn.gguf";
+              const auto mix_draft = dir / "tiny_inkling2_nvfp4_gu_q8_dn_dspark.gguf";
+              write_tiny_inkling2(mix_path, map_mix, false, 2011);
+              write_tiny_dspark(mix_draft, map_mix, false, 3011);
+              for (const AutoCase& ac : {AutoCase{"", "", "q8x packed"},
+                                         AutoCase{",blocks=bf16", "", "blocks=bf16"},
+                                         AutoCase{"", "exact", "activations=exact"}}) {
+                const std::string opts = "head_cert=0,expert_path=auto,gpu_experts=4" + ac.extra;
+                auto mp = load_engine(mix_path.string(), "cuda", {.backend_opts = opts, .activations = ac.activations});
+                auto md = load_engine(mix_path.string(), "cuda",
+                                      {.speculative = true, .drafter = "dspark", .drafter_files = {mix_draft.string()},
+                                       .backend_opts = opts, .activations = ac.activations});
+                if (!ac.extra.empty() || !ac.activations.empty()) {
+                  flyx_plan_facts fp{}, fd{};
+                  check(mp->api()->plan_facts && mp->api()->plan_facts(mp->bmodel(), &fp) == 0 &&
+                            md->api()->plan_facts(md->bmodel(), &fd) == 0 && fp.path == fd.path,
+                        "R2-B1 mappable NVFP4+Q8_0: auto keeps plain and DSpark on same path (" + ac.label +
+                            ", plain=" + std::to_string(fp.path) + " draft=" + std::to_string(fd.path) + ")");
+                }
+                check(first_logits(*mp) == first_logits(*md),
+                      "R2-B1 mappable NVFP4+Q8_0: DSpark logits match plain (" + ac.label + ")");
+                const auto ptok = fresh_gen(*mp, prompt, 12, false);
+                const auto dtok = fresh_gen(*md, prompt, 12, false);
+                check(ptok.size() == 12 && dtok == ptok,
+                      "R2-B1 mappable NVFP4+Q8_0: DSpark greedy matches plain (" + ac.label + ")");
+                const auto psamp = fresh_gen(*mp, prompt, 12, true);
+                const auto dsamp = fresh_gen(*md, prompt, 12, true);
+                check(psamp.size() == 12 && dsamp == psamp,
+                      "R2-B1 mappable NVFP4+Q8_0: DSpark fixed-seed sampled matches plain (" + ac.label + ")");
+              }
+            }
           }
         }
       }

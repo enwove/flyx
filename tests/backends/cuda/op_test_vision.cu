@@ -390,6 +390,97 @@ void test_mrope() {
     expect(std::string("mrope rope_delta Q ") + (interleaved ? "interleaved" : "contiguous"), down(dq, want_qd.size()),
            want_qd, 1e-5);
 
+    // YaRN scaling: 3D MRoPE (binary16 + FP8 KV) and scalar rope_delta, comparing unregistered fallback vs rope_register.
+    {
+      flyx_rope_yarn yarn_abi{};
+      yarn_abi.factor = 4.0f;
+      yarn_abi.orig_ctx = 256;
+      yarn_abi.truncate = 1;
+      yarn_abi.beta_fast = 32.0f;
+      yarn_abi.beta_slow = 1.0f;
+      yarn_abi.ext_factor = 1.0f;
+      const double ytheta = 10000.0;
+      const RopeYaRN ry = RopeYaRN::from(yarn_abi);
+      Vec want_yq(size_t(rows) * nh * hd), want_yk(size_t(rows) * nkv * hd), want_yqd(size_t(rows) * nh * hd);
+      for (int r = 0; r < rows; ++r) {
+        const int pt = p3[size_t(r) * 3 + 0], ph = p3[size_t(r) * 3 + 1], pw = p3[size_t(r) * 3 + 2];
+        const int sp = ctx + r - 7;
+        for (int h = 0; h < nh; ++h) {
+          ops::prep_head_3d(&qkv[size_t(r) * ld + size_t(h) * hd], qn.data(), hd, eps, 1.0, pt, ph, pw, ytheta, rot,
+                            sec, interleaved != 0, &want_yq[(size_t(r) * nh + h) * hd], yarn_abi);
+          ops::prep_head(&qkv[size_t(r) * ld + size_t(h) * hd], qn.data(), hd, eps, 1.0, sp, ytheta, rot,
+                         &want_yqd[(size_t(r) * nh + h) * hd], yarn_abi);
+        }
+        for (int j = 0; j < nkv; ++j)
+          ops::prep_head_3d(&qkv[size_t(r) * ld + (nh + j) * hd], kn.data(), hd, eps, 1.0, pt, ph, pw, ytheta, rot,
+                            sec, interleaved != 0, &want_yk[(size_t(r) * nkv + j) * hd], yarn_abi);
+      }
+      MRoPE mr_yarn{{sec[0], sec[1], sec[2]}, interleaved, dp3, ry};
+      DevParams pzero{};
+      pzero.position = ctx;
+      CK(cudaMemcpy(dP, &pzero, sizeof(pzero), cudaMemcpyHostToDevice));
+      // First without rope_register (direct pow/ramp path), then with rope_register (device table path): must match.
+      attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
+                kPosPosition, false, dq, KvRef{Kc, Vc, nullptr, nullptr}, 0, 0, nullptr, 0, CanvasKeys{}, mr_yarn);
+      const Vec q_unreg = down(dq, want_yq.size());
+      const Vec k_unreg = down_f16(Kc + size_t(ctx) * nkv * hd, want_yk.size());
+      expect(std::string("mrope YaRN 3D Q unreg ") + (interleaved ? "interleaved" : "contiguous"), q_unreg, want_yq,
+             1e-5);
+      expect(std::string("mrope YaRN 3D K unreg ") + (interleaved ? "interleaved" : "contiguous"), k_unreg, want_yk,
+             2e-3);
+
+      rope_register(ytheta, rot, ry);
+      attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
+                kPosPosition, false, dq, KvRef{Kc, Vc, nullptr, nullptr}, 0, 0, nullptr, 0, CanvasKeys{}, mr_yarn);
+      expect(std::string("mrope YaRN 3D Q table ") + (interleaved ? "interleaved" : "contiguous"),
+             down(dq, want_yq.size()), want_yq, 1e-5);
+      expect(std::string("mrope YaRN 3D K table ") + (interleaved ? "interleaved" : "contiguous"),
+             down_f16(Kc + size_t(ctx) * nkv * hd, want_yk.size()), want_yk, 2e-3);
+
+      // FP8 KV with YaRN 3D MRoPE
+      uint8_t *K8 = dev<uint8_t>(size_t(ctx + rows) * nkv * hd), *V8 = dev<uint8_t>(size_t(ctx + rows) * nkv * hd);
+      float *Ks = dev<float>(size_t(ctx + rows) * nkv), *Vs = dev<float>(size_t(ctx + rows) * nkv);
+      float* dq8 = dev<float>(want_yq.size());
+      attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
+                kPosPosition, false, dq8, KvRef{K8, V8, Ks, Vs}, 0, 0, nullptr, 0, CanvasKeys{}, mr_yarn);
+      expect(std::string("mrope YaRN 3D fp8 Q ") + (interleaved ? "interleaved" : "contiguous"),
+             down(dq8, want_yq.size()), want_yq, 1e-5);
+      std::vector<uint8_t> hK8(size_t(rows) * nkv * hd);
+      std::vector<float> hKs(size_t(rows) * nkv);
+      CK(cudaMemcpy(hK8.data(), K8 + size_t(ctx) * nkv * hd, hK8.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hKs.data(), Ks + size_t(ctx) * nkv, hKs.size() * 4, cudaMemcpyDeviceToHost));
+      double worst = 0.0;
+      for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < nkv; ++j) {
+          const double* krow = &want_yk[(size_t(r) * nkv + j) * hd];
+          double ka = 0.0;
+          for (int d = 0; d < hd; ++d) ka = std::max(ka, std::fabs(krow[d]));
+          const double sc = double(hKs[size_t(r) * nkv + j]);
+          for (int d = 0; d < hd; ++d) {
+            const double got = ops::e4m3_to_double(hK8[(size_t(r) * nkv + j) * hd + d]) * sc;
+            worst = std::max(worst, std::fabs(got - krow[d]) / (std::fabs(krow[d]) / 16.0 + ka / 448.0 / 8.0 + 1e-30));
+          }
+        }
+      }
+      const bool ok_fp8 = worst <= 1.0;
+      std::printf("  %-4s mrope YaRN 3D fp8 K %-6s (error / half step %.3f, limit 1)\n", ok_fp8 ? "ok" : "FAIL",
+                  interleaved ? "interleaved" : "contiguous", worst);
+      if (!ok_fp8) ++g_fail;
+      cudaFree(K8);
+      cudaFree(V8);
+      cudaFree(Ks);
+      cudaFree(Vs);
+      cudaFree(dq8);
+
+      // Scalar 1D YaRN with rope_delta
+      CK(cudaMemcpy(dP, &phost, sizeof(phost), cudaMemcpyHostToDevice));
+      MRoPE mr_yscalar{{sec[0], sec[1], sec[2]}, interleaved, nullptr, ry};
+      attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.f, float(eps), ytheta, rot, nh, nkv, hd, rows, dP,
+                kPosPosition, false, dq, KvRef{Kc, Vc, nullptr, nullptr}, 0, 0, nullptr, 0, CanvasKeys{}, mr_yscalar);
+      expect(std::string("mrope YaRN scalar Q ") + (interleaved ? "interleaved" : "contiguous"),
+             down(dq, want_yqd.size()), want_yqd, 1e-5);
+    }
+
     cudaFree(dqkv);
     cudaFree(dqn);
     cudaFree(dkn);

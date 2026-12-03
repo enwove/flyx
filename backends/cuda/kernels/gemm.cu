@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -587,6 +588,8 @@ bool gemm_skinny_takes(const float* x, int ldx, const bf16* W, int K, const Laun
 
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L) {
+  if (K <= 0 || (K % 8) != 0)
+    throw std::logic_error("CUDA bf16 GEMM requires K to be a positive multiple of 8, got " + std::to_string(K));
   const bool row_path = opts(L).row_gemms, skinny = gemm_skinny_takes(x, ldx, W, K, L);
   if (rows > 16 && (L.round_rows || L.draft)) {
     // Every tile of 16 rows the 1..16-row kernel's arithmetic, the weights read once (a round's: a linear's bf16
@@ -606,7 +609,8 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
     }
   }
   if (rows <= 16 && skinny) gemm_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
-  else if (rows <= 16 || row_path || (ldx % 4) != 0) gemm_rows(x, ldx, W, N, K, y, ldy, rows, accumulate, L.st);
+  else if (rows <= 16 || row_path || (ldx % 4) != 0 || (reinterpret_cast<uintptr_t>(x) % 16) != 0)
+    gemm_rows(x, ldx, W, N, K, y, ldy, rows, accumulate, L.st);
   else if (tc_fits(x, ldx, K)) gemm_tc(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
   else gemm_mma(x, ldx, W, N, K, y, ldy, rows, accumulate, L.st);
 }

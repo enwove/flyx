@@ -411,7 +411,9 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
 
 // MTP: one layer from (target hidden, next token) pairs, see python/reference/flyx_ref/mtp.py.
 // Draft step i runs at position P->position - 1 + i.
-void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool fused, int start) {
+void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int start) {
+  auto* s = ps.s;
+  const auto& L = ps.v.L;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
@@ -436,6 +438,7 @@ void mtp_draft(flyx_seq* s, const MtpBlock& b, int width, const Launch& L, bool 
     mp.v = rows_of(s);
     mp.v.L = L;
     mp.res = &mres;
+    mp.split = ps.split;
     for (int i = start; i < width; ++i) {
       if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);
       mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,

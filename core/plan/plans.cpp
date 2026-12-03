@@ -249,4 +249,28 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
   return true;
 }
 
+int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive) {
+  if (!speculative || fixed_width == 0 || model.drafters() <= 0) return 1;
+  int rows = 1;
+  for (int d = 0; d < model.drafters(); ++d) {
+    const std::vector<int> widths = model.draft_widths(d);
+    if (widths.empty()) continue;
+    if (fixed_width > 0) {
+      const int draft = std::max(0, std::min(fixed_width, widths.back()));
+      // build() pins exclusively to the first tree-only drafter when fixed_width > 0, discarding other drafters.
+      if (model.drafts_trees(d)) return draft + 1;
+      rows = std::max(rows, draft + 1);
+    } else if (adaptive) {
+      const std::vector<int> cps = model.adaptive_checkpoints(d);
+      const int draft = std::max(0, (cps.size() >= 2 && cps.size() <= FLYX_MAX_STOP_BUCKETS)
+                                        ? cps[(cps.size() - 1) / 2]
+                                        : widths[(widths.size() - 1) / 2]);
+      rows = std::max(rows, draft + 1);
+    } else {
+      rows = std::max(rows, std::max(0, widths[(widths.size() - 1) / 2]) + 1);
+    }
+  }
+  return rows;
+}
+
 }  // namespace flyx::plan

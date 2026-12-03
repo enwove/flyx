@@ -116,6 +116,11 @@ class Tables {
     return it == views_.end() ? file_->tensor(name) : &it->second;
   }
   bool has(const std::string& name) const { return tensor(name) != nullptr; }
+  // Splits a llama.cpp merged matrix (`prefix + merged`, rows `[first | second]`) into two zero-copy row-range views
+  // (`prefix + first`, `prefix + second`) when present.  Throws if both merged and separate tensors exist, if a scale
+  // tensor sits beside the merged matrix, or if its row count does not equal first_rows + second_rows.
+  void split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
+                    const char* second, int64_t second_rows);
   // A weight of this shape (NVFP4: the logical [N, K], with its scales).
   // Asking for the same tensor twice gives the same index.  Throws when the
   // tensor is missing or has another shape.  Optional `ggml_scale_name` binds
@@ -154,6 +159,7 @@ class Tables {
  private:
   const ModelFile* file_;
   std::map<std::string, flyx_tensor_view> views_;  // model-owned names and slices of mapped directory tensors
+  std::set<std::string> split_;                     // merged matrices whose parts are views already
   std::map<std::string, int> index_;
   bool exact_ = false;
   bool nvfp4_inputs_ = true;  // NVFP4 weights take NVFP4 inputs in passes of more rows
