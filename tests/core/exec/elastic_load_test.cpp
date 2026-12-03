@@ -10505,7 +10505,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
       // Model realistic fast drafters while streaming layers so tiny CPU-ref drafter overhead does not trigger the
       // offload-slow drafter pruning policy during GPU-layer tie-break tests.
-      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 6000 : 200; };
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 200; };
       if (more) more();
       EngineOptions eo;
       eo.backend = "test-host-kv";
@@ -10605,7 +10605,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       g_free_vram = (380ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
       int df_lk_timed = 0;
       g_round_delay_us_fn = [&](int dk, int w, bool) {
-        if (dk == 0 && w == 0) return 6000;
+        if (dk == 0 && w == 0) return 20000;
         if (dk == 0) {
           if (g_opened_mtp) return w <= 3 ? 200 : 50000;  // caps lookup to {3} on MTP
           if (g_opened_dflash) {
