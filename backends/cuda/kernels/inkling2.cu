@@ -1890,6 +1890,8 @@ __device__ __forceinline__ void rel_attn_prep_block(
   }
 
   // Low-bit Strata copy (FWHT + uniform quantization + StrataLayout packing, matching attn_prep bit-for-bit).
+  // The rotated values' scaling and the range grid's steps and codes round each operation on its own:
+  // k_rel_attn_prep_warp writes the same copy from the same operations.
   if (kv.kq) {
     float* xk = sh;
     float* xv = xk + hd;
@@ -1928,7 +1930,7 @@ __device__ __forceinline__ void rel_attn_prep_block(
       }
     }
     const float inv_s = rsqrtf(float(hd));
-    const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
+    const float xrk = d < hd ? __fmul_rn(fk, inv_s) : 0.f, xrv = d < hd ? __fmul_rn(fv, inv_s) : 0.f;
     const int top = (1 << kv.bits) - 1;
     float lok, stepk, lov, stepv;
     if (kv.grid) {
@@ -1947,9 +1949,9 @@ __device__ __forceinline__ void rel_attn_prep_block(
                      d < hd ? -xrv : -INFINITY};
       block_max_n(mm);
       lok = -mm[1];
-      stepk = (mm[0] - lok) / float(top + 1);
+      stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
       lov = -mm[3];
-      stepv = (mm[2] - lov) / float(top + 1);
+      stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
     }
     const __half2 gridk = __floats2half2_rn(lok, stepk);
     const __half2 gridv = __floats2half2_rn(lov, stepv);
@@ -1960,8 +1962,8 @@ __device__ __forceinline__ void rel_attn_prep_block(
     uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
     uint8_t* codes_v = codes_k + hd;
     if (d < hd) {
-      codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-      codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
+      codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrk, lok), stepk))))) : 0);
+      codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrv, lov), stepv))))) : 0);
     }
     __syncthreads();
     if (d >= hd) return;
