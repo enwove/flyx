@@ -6882,7 +6882,8 @@ void mapped_cold_bytes_curve() {
             flyx_open_options o{};
             o.options = opt_s.c_str();
             o.gpu_experts_plus_one = flyx_encode_cap(26);
-            for (const uint16_t* pr : {static_cast<const uint16_t*>(nullptr), conc_prior.data()}) {
+            for (const uint16_t* pr :
+                 {static_cast<const uint16_t*>(nullptr), static_cast<const uint16_t*>(conc_prior.data())}) {
               mb_alias[1].moe.expert_prior = pr;
               mb_alias[10].moe.expert_prior = pr;
               flyx_load_estimate est{};
