@@ -547,8 +547,12 @@ void generic_expert_prior() {
   const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
   const std::vector<float> norm_w(H, 1.f);
   const std::vector<uint16_t> router_w(size_t(E) * H, 0);
-  const std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
-  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  std::vector<uint16_t> gu_w(size_t(E) * 2 * I * H, 0);
+  std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  for (int e = 0; e < E; ++e) {
+    gu_w[size_t(e) * 2 * I * H] = uint16_t(0x3f00 + e);
+    down_w[size_t(e) * H * I] = uint16_t(0x4000 + e);
+  }
   const std::vector<uint16_t> head_w(size_t(V) * H, 0);
   std::array<uint16_t, E> prior{};
   for (int e = 0; e < E; ++e) prior[size_t(e)] = e < E / 2 ? 1 : 1000;
@@ -620,6 +624,70 @@ void generic_expert_prior() {
                   "generic 32-expert prior places higher-scoring experts on device pages at load");
   check_residency("head_cert=0,blocks=bf16,expert_profile=0", false,
                   "expert_profile=0 ignores model-supplied expert_prior");
+#ifdef _WIN32
+  // The first layer is much hotter than the second. Warming the old load swaps backings across layers as well as
+  // reordering slots within the first layer. The new load must start at the same placement with no page remaps.
+  flyx_weight two_layer_weights[] = {
+      weights[0], weights[1], weights[2], weights[3], weights[4], weights[5], weights[3], weights[4]};
+  flyx_block two_layer_blocks[] = {blocks[0], blocks[1], blocks[1], blocks[2]};
+  std::array<uint16_t, E> low{};
+  low.fill(1);
+  two_layer_blocks[2].moe.gate_up = 6;
+  two_layer_blocks[2].moe.down = 7;
+  two_layer_blocks[2].moe.expert_prior = low.data();
+  prior.fill(1);
+  d.n_weights = 8;
+  d.weights = two_layer_weights;
+  d.n_blocks = 4;
+  d.blocks = two_layer_blocks;
+  uint64_t fingerprint = kFingerprintSeed;
+  for (int i : {1, 2}) {
+    const auto& b = two_layer_blocks[i].moe;
+    fingerprint = fingerprint_tensor(fingerprint, &tv_router, true);
+    fingerprint = fingerprint_tensor(fingerprint, nullptr, true);
+    fingerprint = fingerprint_tensor(fingerprint, two_layer_weights[b.gate_up].t, false);
+    fingerprint = fingerprint_tensor(fingerprint, two_layer_weights[b.down].t, false);
+    fingerprint = fingerprint_tensor(fingerprint, nullptr, false);
+  }
+  std::vector<ProfileLayer> saved{{{3, 4}, std::vector<uint64_t>(E)}, {{6, 7}, std::vector<uint64_t>(E)}};
+  for (int e = 0; e < E; ++e) saved[0].scores[size_t(e)] = uint64_t(1000 + e);
+  require(merge_expert_profile(expert_profile_file(tmp_dir, fingerprint), fingerprint, &saved),
+          "write the skewed profile read by both loader paths");
+  using Placement = std::tuple<std::array<int, E>, std::array<uint8_t, E>>;
+  auto load = [&](bool preorder) {
+    const std::string o = "head_cert=0,blocks=bf16,expert_path=mapped,expert_profile=" + tmp_dir.string() +
+                          ",expert_load_order=" + (preorder ? "1" : "0");
+    flyx_open_options opts{};
+    opts.options = o.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+    flyx_bmodel* raw = nullptr;
+    vmm_fault_for_test(INT_MAX - 1, 1, CUDA_ERROR_OUT_OF_MEMORY);  // count driver calls without a refusal
+    const int rc = api->open(&d, &opts, &raw);
+    const int calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(rc == 0 && raw, "open two layers with a skewed expert profile");
+    std::unique_ptr<flyx_bmodel, decltype(api->close)> m(raw, api->close);
+    std::array<Placement, 2> actual;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      const auto& f = std::get<MoeBlock>(m->blocks[i + 1]);
+      auto& [slots, resident] = actual[i];
+      CK(cudaMemcpy(slots.data(), f.route_slots, sizeof(slots), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(resident.data(), f.mapped->resident, sizeof(resident), cudaMemcpyDeviceToHost));
+      for (size_t e = 0; e < slots.size(); ++e) {
+        uint16_t gate = 0, down = 0;
+        CK(cudaMemcpy(&gate, f.gate_up.w + size_t(slots[e]) * 2 * I * H, sizeof(gate), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&down, f.down.w + size_t(slots[e]) * H * I, sizeof(down), cudaMemcpyDeviceToHost));
+        require(gate == gu_w[e * 2 * I * H] && down == down_w[e * H * I],
+                "the route slot reads the corresponding logical expert's bytes");
+      }
+    }
+    return std::pair{actual, calls};
+  };
+  const auto [legacy, legacy_calls] = load(false);
+  const auto [preordered, preordered_calls] = load(true);
+  require(legacy == preordered, "profile-first upload matches the legacy expert permutation and residency");
+  require(preordered_calls < legacy_calls, "profile-first upload eliminates startup page remaps");
+#endif
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
@@ -1178,6 +1246,34 @@ void page_move_faults() {
   const auto host = first.handles[1];
   relocate_expert_page(first, 1, true);
   require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
+#ifdef _WIN32
+  DevicePieces batch;
+  auto* base = static_cast<uint8_t*>(expert_pages(3 * gran, 0, &batch));
+  require(base, "allocate three host pages for batched relocation");
+  for (size_t i = 0; i < 3; ++i) fill(base + i * gran, int(0x40 + i));
+  const auto original = batch.handles;
+  const std::array<size_t, 3> order{2, 0, 1};
+  std::vector<size_t> committed;
+  size_t changing = SIZE_MAX;
+  auto move = [&](std::span<const size_t> pages) {
+    relocate_expert_pages(batch, pages, true, nullptr, changing,
+                          [&](size_t index) { committed.push_back(pages[index]); });
+  };
+  vmm_fault_for_test(3, 1, kRefusal);  // fail the second staging map, before any original VA is touched
+  require(refused([&] { move(order); }) && changing == SIZE_MAX && committed == std::vector<size_t>{2} &&
+              batch.handles[0] == original[0] && batch.handles[1] == original[1] && batch.handles[2] != original[2],
+          "a staging refusal still commits the copied prefix and leaves the other pages alone");
+  const auto rest = std::span<const size_t>(order).subspan(1);
+  vmm_fault_for_test(9, 1, kRefusal);  // four staging calls, three first-page calls, second-page unmap then map
+  require(refused([&] { move(rest); }) && changing == 1 && committed == std::vector<size_t>{2, 0} &&
+              batch.handles[0] != original[0] && batch.handles[1] == original[1],
+          "a commit refusal reports the page to repair and retains earlier commits");
+  require(remap_expert_page(batch, changing, original[changing]), "restore the refused page's original backing");
+  move(rest.subspan(1));
+  require(changing == SIZE_MAX && committed == std::vector<size_t>{2, 0, 1}, "the refused page can be retried");
+  for (size_t i = 0; i < 3; ++i)
+    require(batch.handles[i] != original[i] && reads(base + i * gran, int(0x40 + i)), "batched relocation keeps bytes");
+#endif
   DevicePieces view;
   auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
   require(v != nullptr, "a view of the pages");

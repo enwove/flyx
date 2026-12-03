@@ -828,6 +828,25 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
+void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const OffloadPlan& plan, MoeBlock* block) {
+  if (!plan.direct) return;
+  const int gate = b.separate_gate_up ? b.gate : b.gate_up;
+  const int up = b.separate_gate_up ? b.up : -1;
+  const int hot = plan.hot[gate];
+  if (hot >= b.n_experts) return;
+  auto& mapped = L.model()->offload->mapped_experts();
+  const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
+  const auto* up_view = up >= 0 ? L.t(up) : nullptr;
+  if (block) {
+    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior);
+    return;
+  }
+  for (int weight : {gate, up, b.down})
+    if (weight >= 0)
+      L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
+  mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
+}
+
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const OffloadPlan& plan) {
   MoeBlock f;
   f.hidden = b.hidden;
@@ -853,22 +872,13 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = L.expert_mat(b.gate, hot, plan.direct, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
     f.up = L.expert_mat(b.up, hot, plan.direct, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
     f.down = L.expert_mat(b.down, hot, plan.direct, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && hot < b.n_experts)
-      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate, b.down, hot,
-                                                  {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
-                                                   L.t(b.gate), L.t(b.down)},
-                                                  b.up, L.t(b.up), b.expert_prior);
   } else {
     f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], plan.direct, f.cold_gu, !plan.cold.bounce,
                              plan.layer_max_stride[size_t(b.gate_up)]);
     f.down = L.expert_mat(b.down, plan.hot[b.down], plan.direct, f.cold_down, !plan.cold.bounce,
                           plan.layer_max_stride[size_t(b.down)]);
-    if (plan.direct && plan.hot[b.gate_up] < b.n_experts)
-      L.model()->offload->mapped_experts().attach(L.model(), f, b.gate_up, b.down, plan.hot[b.gate_up],
-                                                  {L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr,
-                                                   L.t(b.gate_up), L.t(b.down)},
-                                                  -1, nullptr, b.expert_prior);
   }
+  bind_mapped_moe(L, b, plan, &f);
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
     f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
@@ -1954,6 +1964,16 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
+#ifdef _WIN32
+  if (offload.direct && m->opt.expert_load_order && m->opt.expert_adapt && m->opt.expert_profile != "0") {
+    // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
+    for (bool draft : {false, true})
+      for (int i = 0; i < d.n_blocks; ++i)
+        if (bool(is_draft[size_t(i)]) == draft && d.blocks[i].kind == FLYX_BLOCK_MOE)
+          bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr);
+    m->offload->mapped_experts().prepare_load();
+  }
+#endif
   std::unique_ptr<WeightLoader> streaming;
   if (!streamed.empty()) {
     m->offload->init_layers(size_t(d.n_blocks), offload.bounce_layers);

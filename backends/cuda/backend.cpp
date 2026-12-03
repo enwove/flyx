@@ -512,6 +512,8 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
       flag_opt("expert_cpu_driver", &BackendOptions::expert_cpu_driver),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
+      flag_opt("expert_load_order", &BackendOptions::expert_load_order),
+      flag_opt("expert_relocate_batch", &BackendOptions::expert_relocate_batch),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("dv_conditional", &BackendOptions::dv_conditional),

@@ -27,6 +27,7 @@
 #include <optional>
 #include <stdexcept>
 #include <set>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -220,6 +221,7 @@ struct BackendOptions {
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
   int gpu_layers = INT_MAX;  // dense layers retained before the streamed suffix
   bool expert_adapt = true, expert_integer = true;
+  bool expert_load_order = false, expert_relocate_batch = false;
   bool expert_gather = true;
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
   // Local decode route cache: auto, 0 (disabled), or a directory.
@@ -739,7 +741,7 @@ struct DevicePieces {
 // memory.
 void* device_pieces(size_t bytes, DevicePieces* out);
 void* device_alias(size_t bytes, DevicePieces* out);
-void* expert_pages(size_t total, size_t resident, DevicePieces* out);
+void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {});
 // `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
 // them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
 void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
@@ -773,6 +775,10 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
 // new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
+// Relocate a plane's pages in order. The callback publishes a committed page's residency and prompt aliases.
+// On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.
+void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
+                           size_t& changing, const std::function<void(size_t)>& committed);
 // The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
 // first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
 // refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
