@@ -9,6 +9,28 @@ pdl = true
 # 27B) plain decoding 66.5 -> 77.7 tok/s and DFlash2 229 -> 258 against the defaults (docs/perf/2026-11-20-modal-tables.md).
 architectures = ["12.0"]
 
+# Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
+# a block.  `cuda_bench tune rel_flash`, 2026-12-03, RTX 5090 32 GB, driver 595.112.07, a sliding-window pass of 4096
+# rows, the median of six samples of 20 launches, two runs: binary16 caches 0.569 ms a launch, against 0.589 with a KV
+# head's three query heads and 64 rows of each a block and 1.161 with 32 rows of them; FP8 caches 0.602, against 0.634
+# to 0.635 and 1.129.  Verified end to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF; `flyx bench MODEL --no-spec
+# --ctx max -n 128`, FP8 caches, the build with this entry and the build without it taking turns, two pairs, the same
+# answers in every run): prompt processing of four documents of 3.6K to 5.1K tokens 1,177.5 -> 1,070.0 ms, of 28K to
+# 47K tokens 11,224.5 -> 10,176.8 ms, of 113K to 167K tokens 61,745 -> 57,546 ms.
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+
+[[rel_flash]]
+fp8 = true
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240
