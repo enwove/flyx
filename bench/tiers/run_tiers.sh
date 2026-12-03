@@ -339,13 +339,13 @@ tok_s() { grep -o '= [0-9.]* tok/s' "$1" | tail -1 | tr -dc '0-9.'; }
 # drafter_flags gives it none, 2 for a --drafter=WORD or --drafter-file=PATH, which flyx run refuses
 flag_words() {
   local flags w i
-  kind="" has_file=0 nospec=0
+  kind="" has_file=0 nospec=0 drafter_file=""
   flags=$(drafter_flags "$1") || return 1
   read -r -a w <<< "$flags"
   for ((i = 0; i < ${#w[@]}; i++)); do
     case ${w[i]} in
       --drafter) kind=${w[i + 1]:-} ;;
-      --drafter-file) has_file=1 ;;
+      --drafter-file) has_file=1 drafter_file=${w[i + 1]:-} ;;
       --no-spec) nospec=1 ;;
       --drafter=* | --drafter-file=*)
         echo "$CONFIG: $1: ${w[i]}: flyx run takes ${w[i]%%=*} and its value as two words" >&2
@@ -357,7 +357,7 @@ flag_words() {
 # choosers: the configurations naming no drafter a packed file can record: one that chooses as it runs (auto, all,
 # --drafter auto|all) or names none (--drafter none); plain decoding (--no-spec) is the reference, not one of them
 choosers() {
-  local d kind has_file nospec
+  local d kind has_file nospec drafter_file
   for d in "${DRAFTERS[@]}"; do
     flag_words "$d" || continue
     case $kind in
@@ -368,13 +368,21 @@ choosers() {
 }
 # file_drafters: the configurations drafting with a block drafter (DFlash2's, DSpine's, ...: their --drafter word is
 # none of mtp, none, auto, all; a --drafter-file with no word is taken as one), of which a packed file holds one, flyx
-# taking one block drafter a model beside its MTP layer (an MTP GGUF of its own included); tiers_table.py --files
+# taking one block drafter a model beside its MTP layer (an MTP GGUF of its own included); tiers_table.py --files.
+# llama.cpp's DSpark GGUF (--drafter dspark with a .gguf file, a Hub GGUF's NAME:QUANT, or none: flyx finds the
+# sidecar) is none: a file holds it beside a block drafter (models/drafters/registry.cpp), DeepSpec's (a repository
+# of safetensors, a .flyx) is one.
 file_drafters() {
-  local d kind has_file nospec
+  local d kind has_file nospec drafter_file
   for d in "${DRAFTERS[@]}"; do
     flag_words "$d" || continue
     case $kind in
       mtp | none | auto | all) ;;
+      dspark)
+        case $drafter_file in
+          "" | *.gguf | *.GGUF | *:*) ;;
+          *) printf ' %s' "$d" ;;
+        esac ;;
       "") if ((has_file)); then printf ' %s' "$d"; fi ;;
       *) printf ' %s' "$d" ;;
     esac
@@ -481,7 +489,7 @@ pack() {
 # drafter_words: each configuration's --drafter word, NAME=WORD (plain decoding, --no-spec: none), as flyx-tiers.json
 # names a pick's drafter and flyx run takes it (a configuration with other flags has none)
 drafter_words() {
-  local d kind has_file nospec
+  local d kind has_file nospec drafter_file
   for d in "${DRAFTERS[@]}"; do
     flag_words "$d" || continue
     if [ -n "$kind" ]; then printf ' %s=%s' "$d" "$kind"; elif ((nospec)); then printf ' %s=none' "$d"; fi

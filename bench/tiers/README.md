@@ -214,13 +214,15 @@ order (`tiers_table.py --order`): the fastest drafter that matched plain decodin
 held less peak VRAM than every one before it, since only that can give a card more context. So one file drafts with
 DFlash2 on a 24 GB card and with MTP on a 16 GB one, and `fit`'s choice of a tier's drafter (the longest context, then
 the fastest) is the one the file makes. A file holds one block drafter (DFlash2, DSpine, ...: `run_tiers.sh
-file_drafters`, by the `--drafter` word, an MTP GGUF of its own not one; flyx takes one a model) beside MTP: `fit` gives
-each tier the one the fastest card that picks it drafts with (where no card picks one, the timing GPU's fastest),
-records it in `cards.json` (`"files"`), and picks every card's drafter among what the tier's file holds; `--order` keeps
-that one, whatever its speed and VRAM on the timing GPU, and refuses where it cannot (a `cards.json` it cannot read, a
-drafter not timed there); `--manifest` refuses a pick whose tier has no packed file in `$OUT/pack/`, or one drafted with
-a configuration the file does not hold (its own header's). Qwen3.8-27B UD-IQ4_XS: DSpine, the 32 GB card's, and MTP; the
-24 GB card then takes DSpine, 230 tok/s, not DFlash2's 235.
+file_drafters`, by the `--drafter` word, an MTP GGUF of its own not one, nor llama.cpp's DSpark GGUF, which a file holds
+beside one; flyx takes one a model) beside MTP: `fit` gives each tier the one the fastest card that picks it drafts with
+(where no card picks one, the timing GPU's fastest), records it in `cards.json` (`"files"`), and picks every card's
+drafter among what the tier's file holds (a card with a load not measured that could change that choice is incomplete);
+`--order` keeps that one, and every drafter a card's pick of the tier drafts with (MTP too), whatever its speed and VRAM
+on the timing GPU, and refuses where it cannot (a `cards.json` it cannot read, a drafter not timed there, a card's pick
+of another block drafter); `--manifest` refuses a pick whose tier has no packed file in `$OUT/pack/`, or one drafted
+with a configuration the file does not hold (its own header's). Qwen3.8-27B UD-IQ4_XS: DSpine, the 32 GB card's, and
+MTP; the 24 GB card then takes DSpine, 230 tok/s, not DFlash2's 235.
 
 It packs `$OUT/pack/unverified/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, every drafter
 of the list, and in its header the drafters with the measurements behind them, from `tiers_table.py --recommended`, each

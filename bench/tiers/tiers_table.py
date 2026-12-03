@@ -135,32 +135,55 @@ def order(out, tier, drafters, choosers=(), files=()):
     """The drafters a tier's packed file recommends, in order: of the named drafters (not DRAFTERS' first, plain
     decoding, nor a chooser) whose text matched plain decoding and that were timed, the fastest first, then each slower
     one only where it held less VRAM than every one before it: flyx tries the next where the one before cost context
-    (#114), and a slower drafter holding as much would not give it more.  Of --files (block drafters, one of which a
-    file holds), only the tier's in OUT/cards.json (--fit's choice: the cards' picks are among what the file holds,
-    so it is kept whatever its speed and VRAM here), else, with no cards.json, the fastest."""
+    (#114), and a slower drafter holding as much would not give it more.  Every drafter a card's pick of the tier
+    drafts with in OUT/cards.json (--fit's) is kept whatever its speed and VRAM here: flyx-tiers.json names it, and the
+    file must hold it.  Of --files (block drafters, one of which a file holds), only the tier's in cards.json (--fit's
+    choice: the cards' picks are among what the file holds), else, with no cards.json, the fastest."""
     bad = mismatches(out)
     timed = {d: config(out, tier, d) for d in drafters[1:] if d not in choosers and (tier, d) not in bad}
+    path = os.path.join(out, "cards.json")
+    try:
+        doc = json.load(open(path))
+    except FileNotFoundError:
+        doc = None
+    except (OSError, ValueError) as e:  # a cards.json there and unread would pack other drafters
+        sys.exit(f"{path}: {e}: run run_tiers.sh table again")
+    picked = set()  # the drafters the cards' picks of the tier draft with
+    if doc is not None:
+        try:
+            picked = {p["drafter"] for ps in doc["cards"].values() for p in ps
+                      if p["tier"] == tier and p["pick"] in ("quality", "long context", "both")
+                      and p["drafter"] != drafters[0]}
+        except (KeyError, TypeError, AttributeError) as e:
+            sys.exit(f"{path}: no card picks to read ({type(e).__name__}: {e}): run run_tiers.sh table again")
     chosen = None
     if files:
-        path = os.path.join(out, "cards.json")
         try:
-            given = json.load(open(path))["files"]
-            chosen = given[tier]  # null: no card picks a block drafter of the tier, and none is packed
-        except FileNotFoundError:
-            fast = [d for d in files if timed.get(d)]
-            chosen = max(fast, key=lambda d: timed[d]["tok_s"]) if fast else None
-        except (OSError, ValueError, KeyError, TypeError) as e:  # a cards.json there and unread would pack another
+            if doc is None:
+                fast = [d for d in files if timed.get(d)]
+                chosen = max(fast, key=lambda d: timed[d]["tok_s"]) if fast else None
+            else:
+                chosen = doc["files"][tier]  # null: no card picks a block drafter of the tier, and none is packed
+        except (KeyError, TypeError) as e:
             sys.exit(f"{path}: no \"files\" entry for {tier} ({type(e).__name__}: {e}): run run_tiers.sh table again")
         if chosen is not None and chosen not in files:
             sys.exit(f"{path}: {tier}'s file drafter {chosen} is no block drafter (--files: {' '.join(files)})")
         if chosen is not None and not timed.get(chosen):
             sys.exit(f"{tier}: cards.json gives the file {chosen}, which matched plain decoding and was timed on the "
                      "timing GPU nowhere here (--order lists those alone)")
+        stray = sorted(d for d in picked if d in files and d != chosen)
+        if stray:
+            sys.exit(f"{path}: a card's pick of {tier} drafts with {' '.join(stray)}, not the tier's file drafter "
+                     f"{chosen}: run run_tiers.sh table again")
         timed = {d: v for d, v in timed.items() if d not in files or d == chosen}
+    unpackable = sorted(d for d in picked if not timed.get(d))
+    if unpackable:
+        sys.exit(f"{tier}: a card's pick drafts with {' '.join(unpackable)}, which matched plain decoding and was "
+                 "timed on the timing GPU nowhere here (--order lists those alone)")
     kept, least = [], math.inf
     for d in sorted((d for d in timed if timed[d]), key=lambda d: -timed[d]["tok_s"]):
         vram = peak_vram(out, tier, d)
-        if not kept or d == chosen or (vram is not None and vram < least):
+        if not kept or d == chosen or d in picked or (vram is not None and vram < least):
             kept.append(d)
             least = min(least, vram if vram is not None else math.inf)
     return kept
@@ -349,12 +372,14 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     unmeasured = {key for key in loads if not measured(
         os.path.join(out, "fit", f"{key[0]}G.{key[1]}G", f"{key[2]}.{key[3]}.err"))}
 
-    def why_not(c, t, d):  # why a configuration that loads on card c is no candidate, or None
+    def why_not(c, t, d, allow=lambda t, d: True):
+        """Why a configuration that loads on card c is no candidate, or None; plain decoding is none where a drafter
+        allow(tier, drafter) lets in runs the tier (one a tier's file does not hold does not run it)."""
         if d in choosers:
             return "chooser"
         if c in card_speed and os.path.isdir(os.path.join(out, f"speed.{c}G", t)) and not card_speed[c][(t, d)]:
             return "failed on the card"  # the card timed the tier and this did not run: no timing GPU's speed for it
-        if d == drafters[0] and any(why_not(c, t, x) is None for x in drafters[1:]):
+        if d == drafters[0] and any(allow(t, x) and why_not(c, t, x, allow) is None for x in drafters[1:]):
             return "plain decoding"  # the reference (DRAFTERS' first): the pick only for a tier no drafter runs
         if (t, d) in mismatched[c]:
             return "mismatch"
@@ -383,7 +408,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         ranked without them; every pick's KL is at most its), or any candidate's where there is none. A drafted one
         slower than --min-tok-s on the card is none whatever it would load: no pick of its context."""
         return [f"{t} {d}" for t in tiers for d in drafters if allow(t, d) and (c, rank_ram, t, d) in unmeasured
-                and why_not(c, t, d) in (None, "plain decoding") and not (d != plain and slow(c, t, d))
+                and why_not(c, t, d, allow) in (None, "plain decoding") and not (d != plain and slow(c, t, d))
                 and (long_ is None or kl_key(t) <= kl_key(long_))]
 
     def fitted_on(c):
@@ -396,7 +421,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         best = {}
         for t in tiers:
             ds = [d for d in drafters if allow(t, d)
-                  and why_not(c, t, d) is None and ctx_of(c, rank_ram, t, d) >= min_ctx and not slow(c, t, d)]
+                  and why_not(c, t, d, allow) is None and ctx_of(c, rank_ram, t, d) >= min_ctx and not slow(c, t, d)]
             if ds:
                 d = max(ds, key=lambda d: (ctx_of(c, rank_ram, t, d), tok_s(c, t, d)[0]))
                 best[t] = (d, ctx_of(c, rank_ram, t, d))
@@ -405,16 +430,16 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         long_ = min(full, key=lambda t: (kl_key(t), -tok_s(c, t, best[t][0])[0])) if full else None
         # Plain decoding where it alone gets the model's own context, at a lower KL than the long-context tier: every
         # drafter of the tier that could run gets less (its speed aside: slow or not, a drafter that gets the model's
-        # own context did not cost it), and the tier's pick, if any, is not already plain decoding at full context.
-
-        def drafted_ctx(t):
-            return max((ctx_of(c, rank_ram, t, d) for d in drafters[1:] if allow(t, d) and why_not(c, t, d) is None),
-                       default=0)
+        # own context did not cost it, and none fit did not measure: one might get it), and the tier's pick, if any,
+        # is not already plain decoding at full context.
+        def drafting(t):
+            return [d for d in drafters[1:] if allow(t, d) and why_not(c, t, d, allow) is None]
         bare = [t for t in tiers if own and ctx_of(c, rank_ram, t, plain) >= own and speed[(t, plain)]
                 and kl[t] is not None and (max_kl is None or kl[t] <= max_kl)
-                and why_not(c, t, plain) in (None, "plain decoding")
+                and why_not(c, t, plain, allow) in (None, "plain decoding")
                 and (long_ is None or kl[t] < kl_key(long_)) and best.get(t, (None, 0))[1] < own
-                and drafted_ctx(t) < own]
+                and max((ctx_of(c, rank_ram, t, d) for d in drafting(t)), default=0) < own
+                and not any((c, rank_ram, t, d) in unmeasured for d in drafting(t))]
         no_drafter = min(bare, key=kl_key) if bare else None
         picks = [] if not best else [("both", quality, best[quality][0])] if long_ == quality else [
             ("quality", quality, best[quality][0])] + ([("long context", long_, best[long_][0])] if long_ else [])
@@ -427,15 +452,25 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     # the drafters; where no card's pick has one, the fastest on the timing GPU.  Every card then picks again among
     # what the tier's file holds.
     files = [d for d in files if d in drafters and d not in choosers]  # a chooser is no drafter a file records
-    block = {}
+    block, unvoted = {}, {}
     if files:
         fastest = {}  # tier -> (tok/s on the card, drafter) of the fastest pick drafting with one of --files
         for c in cards:
             chosen = choose(c, lambda t, d: True)
-            if fitted_on(c) and not missing_of(c, chosen[2], lambda t, d: True):
+            # A card with a load unmeasured that could change its picks of all drafters has no vote.
+            unvoted[c] = (chosen[2], missing_of(c, chosen[2], lambda t, d: True)) if fitted_on(c) else (None, [])
+            if fitted_on(c) and not unvoted[c][1]:
                 for _, t, d in chosen[4]:
                     if d in files and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]):
                         fastest[t] = (tok_s(c, t, d)[0], d)
+        # It is incomplete below, whatever its picks of what the files hold, where its vote could change a tier's
+        # file: a drafter of --files it could pick (a tier no higher in KL than its long-context pick's) faster on
+        # it than the tier's fastest vote.
+        for c, (long_, missing) in unvoted.items():
+            if missing and not any(
+                    why_not(c, t, d) is None and not slow(c, t, d) and (long_ is None or kl_key(t) <= kl_key(long_))
+                    and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]) for t in tiers for d in files):
+                unvoted[c] = (long_, [])
         bad = mismatches(out)
         for t in tiers:
             timed_files = [d for d in files if speed[(t, d)] and (t, d) not in bad]
@@ -466,7 +501,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     for c in cards:
         fitted = fitted_on(c)
         best, quality, long_, no_drafter, picks = choose(c, packable)
-        missing = missing_of(c, long_, packable)  # a drafter the tier's file does not hold changes nothing
+        # a drafter the tier's file does not hold changes nothing here, but may change which drafter the file holds
+        missing = list(dict.fromkeys(missing_of(c, long_, packable) + unvoted.get(c, (None, []))[1]))
         if fitted and missing:  # a pick ranked without them could be the wrong one
             incomplete.append(str(c))
             print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + " | - | "

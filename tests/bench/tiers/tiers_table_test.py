@@ -20,6 +20,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -320,6 +321,19 @@ with tempfile.TemporaryDirectory() as out:
     code, rows, _ = picks("--min-tok-s", "400")
     check([r[1:4] for r in rows.get(20, [])] == [["-", "-", "-"], ["no drafter", "A", "plain"]],
           "fit: a no-drafter row where no drafted tier passes --min-tok-s and A's drafters cost context", rows.get(20))
+    # A's MTP on the 20 GB card not measured: slower than the floor, no pick, but measured it might get the model's
+    # own context, and then plain decoding would not alone: no no-drafter row, the card complete
+    aside = os.path.join(out, "aside")
+    os.makedirs(aside)
+    for name in [n for n in os.listdir(os.path.join(out, "fit", "20G.32G")) if n.startswith("A.mtp.")]:
+        os.rename(os.path.join(out, "fit", "20G.32G", name), os.path.join(aside, name))
+    code, rows, _ = picks("--min-tok-s", "400")
+    unsure = json.load(open(os.path.join(out, "cards.json")))["incomplete"]
+    check(code == 0 and [r[1:4] for r in rows.get(20, [])] == [["-", "-", "-"]] and unsure == [],
+          "fit: no no-drafter row where a drafter of the tier (slow or not) was not measured", (rows.get(20), unsure))
+    for name in os.listdir(aside):
+        os.rename(os.path.join(aside, name), os.path.join(out, "fit", "20G.32G", name))
+    os.rmdir(aside)
     # a load that failed on the 12 GB card (not compared there) leaves B's MTP out on that card alone; a text that
     # differed on it, on every card
     write(os.path.join(out, "speed.12G", "mismatches.txt"), "B mtp code: not compared, no rep of it ran\n")
@@ -536,6 +550,27 @@ with tempfile.TemporaryDirectory() as out:
     check(code == 0 and drafted.get("24") == "ds" and incomplete == [],
           "fit --files: a load of a drafter the tier's file does not hold, not measured, leaves the card complete",
           (drafted, incomplete))
+    # ... unless the card, measured, could have voted for it: df on the 24 GB card at 500 tok/s, past the 32 GB
+    # card's ds (420), would make df T's file for every card
+    for w in WORKLOADS:
+        write(os.path.join(out, "speed.24G", "T", f"df.{w}.1.err"), report(500.0))
+    code, drafted, text = file_picks("--files", "df ds")
+    incomplete = json.load(open(os.path.join(out, "cards.json")))["incomplete"]
+    check(code == 0 and incomplete == ["24"] and "T df" in text,
+          "fit --files: a load not measured that could change a tier's file leaves the card incomplete",
+          (incomplete, text))
+    for w in WORKLOADS:
+        write(os.path.join(out, "speed.24G", "T", f"df.{w}.1.err"), report(240.0))
+    fit_load(out, 24, 32, "T", "df", 262144)
+    # plain decoding is the 16 GB card's pick of T where the drafters T's file holds do not run there (ds and MTP
+    # not compared on it), whatever df, which the file does not hold, would do
+    write(os.path.join(out, "speed.16G", "mismatches.txt"), "T ds code: not compared, no rep of it ran\n"
+          "T mtp code: not compared, no rep of it ran\n")
+    code, _, text = file_picks("--files", "df ds")
+    check(code == 0 and re.search(r"^\| 16 \| \w+ \| T \| plain \|", text, re.M) is not None,
+          "fit --files: plain decoding a card's pick where only a drafter the tier's file does not hold runs",
+          [x for x in text.splitlines() if x.startswith("| 16 |")])
+    os.remove(os.path.join(out, "speed.16G", "mismatches.txt"))
 
 with tempfile.TemporaryDirectory() as out:
     # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
@@ -550,12 +585,32 @@ with tempfile.TemporaryDirectory() as out:
                         "bad", "auto", "lean")
     check(text.split() == ["df", "eagle", "mtp", "lean"], "--order: fastest first, a slower one only on less VRAM; "
           "not plain decoding, a mismatched drafter or a chooser", text)
+    # every drafter a card's pick of the tier drafts with (cards.json), kept though slower and larger
+    def pick_of(d, pick="quality", tier="T"):
+        return {"pick": pick, "tier": tier, "drafter": d, "ctx": {}}
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {"16": [pick_of("dspine"), pick_of("plain", "both"),
+                                                                     pick_of("bad", "candidate"),
+                                                                     pick_of("df", "quality", "U")]},
+                                                       "files": {}}))
+    code, text, _ = run("--order", out, "T", "--choosers", "auto", "--", "plain", "df", "dspine", "mtp", "eagle",
+                        "bad", "auto", "lean")
+    check(text.split() == ["df", "dspine", "eagle", "mtp", "lean"],
+          "--order: a card's pick kept though slower and larger than one before it (not a candidate, plain decoding "
+          "or another tier's)", text)
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {"16": [pick_of("bad")]}, "files": {}}))
+    code, _, err = run("--order", out, "T", "--", "plain", "df", "bad")
+    check(code != 0 and "a card's pick drafts with bad" in err, "--order: a card's pick not timed here refused", err)
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {"16": [pick_of("df")]}, "files": {"T": "dspine"}}))
+    code, _, err = run("--order", out, "T", "--files", "df dspine", "--", "plain", "df", "dspine")
+    check(code != 0 and "drafts with df, not the tier's file drafter dspine" in err,
+          "--order --files: a card's pick of another block drafter than the file's refused", err)
+    os.remove(os.path.join(out, "cards.json"))
     # --files: a packed file holds one of them, the tier's in cards.json (--fit's choice), else the fastest
     order_args = ("--order", out, "T", "--choosers", "auto", "--files", "df dspine eagle", "--", "plain", "df",
                   "dspine", "mtp", "eagle", "bad", "auto", "lean")
     code, text, _ = run(*order_args)
     check(text.split() == ["df", "mtp", "lean"], "--order --files: the fastest of them alone, no cards.json", text)
-    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": "dspine"}}))
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {}, "files": {"T": "dspine"}}))
     code, text, _ = run(*order_args)
     check(text.split() == ["dspine", "mtp", "lean"], "--order --files: the one cards.json names for the tier", text)
     pruned_args = ("--order", out, "T", "--choosers", "auto", "--files", "dspine lean", "--", "plain", "df", "dspine",
@@ -563,15 +618,15 @@ with tempfile.TemporaryDirectory() as out:
     code, text, _ = run(*pruned_args)
     check(text.split() == ["df", "dspine", "eagle", "mtp"],
           "--order --files: the cards' choice kept though slower and larger than one before it", text)
-    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": "bad"}}))
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {}, "files": {"T": "bad"}}))
     code, _, err = run(*order_args[:6], "df dspine bad", *order_args[7:])
     check(code != 0 and "cards.json gives the file bad" in err,
           "--order --files: a choice not timed here (its text differed) refused, not another packed", err)
     for files, why in (({}, "no \"files\" entry for T"), ({"T": "mtp"}, "mtp is no block drafter")):
-        write(os.path.join(out, "cards.json"), json.dumps({"files": files}))
+        write(os.path.join(out, "cards.json"), json.dumps({"cards": {}, "files": files}))
         code, _, err = run(*order_args)
         check(code != 0 and why in err, f"--order --files: cards.json's files {files} refused, not taken as null", err)
-    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": None}}))
+    write(os.path.join(out, "cards.json"), json.dumps({"cards": {}, "files": {"T": None}}))
     code, text, _ = run(*order_args)
     check(code == 0 and text.split() == ["mtp", "lean"], "--order --files: null in cards.json packs no block drafter",
           text)
