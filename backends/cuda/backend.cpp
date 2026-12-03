@@ -922,6 +922,8 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
       // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
+      kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
+      kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).

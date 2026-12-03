@@ -6498,4 +6498,198 @@ void test_inkling2_rel_seqs() {
   }
 }
 
+namespace {
+// A case of test_inkling2_rel_round: the attention of a round's rows from `position` on over a cache whose every slot
+// holds a key, at Inkling-2-Mini's head shape, in the forms of its kernel.
+struct RelRoundCase {
+  const char* name;
+  int nkv, rel_extent, window, ring, ring_pad, splits;
+};
+
+void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false) {
+  constexpr int hd = 128, dr = 16;
+  const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;
+  const std::string what = std::string(c.name) + (fp8 ? " fp8, " : " f16, ") + std::to_string(rows) + " rows at " +
+                           std::to_string(position) + (sink_inf ? ", a sink of +inf" : "");
+  seed("inkling2_rel_round", c.window, c.ring, c.splits, int(fp8), position, rows);
+  const size_t cap = c.ring > 0 ? size_t(c.ring) : size_t(position + rows + 16), e = cap * kv_dim;
+  // the cache: every slot a key (e4m3: no NaN code)
+  std::vector<uint8_t> k8(e), v8(e);
+  std::vector<uint16_t> k16(e), v16(e);
+  std::vector<float> ks(cap * nkv), vs(cap * nkv);
+  {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> sc(0.001f, 0.01f);
+    for (size_t j = 0; j < e; ++j) {
+      k8[j] = uint8_t(byte(rng)), v8[j] = uint8_t(byte(rng));
+      if ((k8[j] & 0x7f) == 0x7f) k8[j] ^= 1;
+      if ((v8[j] & 0x7f) == 0x7f) v8[j] ^= 1;
+    }
+    for (size_t j = 0; j < ks.size(); ++j) ks[j] = sc(rng), vs[j] = sc(rng);
+    const Vec kx = randv(e, 0.5), vx = randv(e, 0.5);
+    for (size_t j = 0; j < e; ++j) k16[j] = to_f16(kx[j]), v16[j] = to_f16(vx[j]);
+  }
+  const size_t bytes = e * (fp8 ? 1 : 2);
+  void *d_k = dev<uint8_t>(bytes), *d_v = dev<uint8_t>(bytes);
+  CK(cudaMemcpy(d_k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(d_v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+  float *d_ks = nullptr, *d_vs = nullptr;
+  if (fp8) {
+    d_ks = dev<float>(ks.size()), d_vs = dev<float>(vs.size());
+    CK(cudaMemcpy(d_ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+  }
+  KvRef kv{d_k, d_v, d_ks, d_vs};
+  kv.ring = c.ring;
+  kv.ring_pad = c.ring_pad;
+
+  const Vec q = randv(size_t(rows) * q_dim, 1.0), r = randv(size_t(rows) * nh * dr, 1.0);
+  const Vec gate = randv(size_t(rows) * q_dim, 1.0), rel_bias = randv(size_t(c.rel_extent) * dr, 0.3);
+  Vec sink = randv(size_t(rows) * nh, 0.5);
+  if (sink_inf) sink[size_t(rows - 1) * nh + 1] = INFINITY;  // that head's logits are all -inf
+  float *d_q = up(q), *d_r = up(r), *d_gate = up(gate), *d_rb = up(rel_bias), *d_sink = up(sink);
+  float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 64));
+  float* out = dev<float>(size_t(rows) * q_dim);
+  DevParams* P = params(position);
+
+  // A form's outputs: float32 rows and the fused 8-bit rows, with the scratch's counters or the reducer kernel.
+  struct Got {
+    std::vector<uint8_t> f32;
+    Q8Rows q8;
+  };
+  auto run = [&](bool lean, int ctas, bool counters, int at, int n, const DevParams* Pn) {
+    KernelOptions o = opts(TL);
+    o.attn_round_lean = lean;
+    o.attn_round_ctas = ctas;
+    Launch L = TL;
+    L.opt = &o;
+    L.round_rows = true;
+    if (!counters) L.scratch = nullptr;
+    const size_t a = size_t(at);
+    auto attend = [&](float* dst, bool q8) {
+      rel_attention(d_q + a * q_dim, d_r + a * nh * dr, kv, d_rb, d_sink + a * nh, nh, d_gate + a * q_dim, q_dim, nh,
+                    nkv, hd, dr, c.rel_extent, c.window, n, Pn, dst, q_dim, part, c.splits, L, 0, {}, q8);
+    };
+    Got g;
+    CK(cudaMemset(out, 0xff, size_t(rows) * q_dim * 4));
+    attend(out, false);
+    g.f32 = device_bytes(out, size_t(n) * q_dim * 4);
+    if (counters) {
+      attend(nullptr, true);
+      g.q8 = q8_rows(n, q_dim);
+    }
+    CK(cudaGetLastError());
+    return g;
+  };
+  auto same = [](const Got& a, const Got& b) { return a.f32 == b.f32 && a.q8 == b.q8; };
+
+  // The kernel as it was before its forms: the loop with its tests, a block a split.
+  const Got want = run(false, 48, true, 0, rows, P);
+  bool lean = same(run(true, 48, true, 0, rows, P), want);
+  bool dealt = same(run(true, 0, true, 0, rows, P), want) && same(run(false, 0, true, 0, rows, P), want);
+  for (int ctas : {1, 2, 3, 5, 7, 16, 24, 31, 47})
+    for (bool l : {false, true}) dealt = same(run(l, ctas, true, 0, rows, P), want) && dealt;
+  seqs_expect(what + ": the lean key loop == the loop with its tests (float32 and 8-bit rows)", lean);
+  seqs_expect(what + ": the splits dealt over 1 to 47 blocks, and by the GPU, == a block a split, both loops", dealt);
+  const Got reducer = run(false, 48, false, 0, rows, P);
+  seqs_expect(what + ": with the reducer kernel, both loops, 48 blocks and 5",
+              reducer.f32 == want.f32 && run(true, 48, false, 0, rows, P).f32 == want.f32 &&
+                  run(true, 5, false, 0, rows, P).f32 == want.f32 && run(false, 5, false, 0, rows, P).f32 == want.f32);
+  // A row alone == the row in the round (the lean loop, the GPU's blocks).
+  bool alone = true;
+  for (int i = 0; i < rows; ++i) {
+    DevParams* Pi = params(position + i);
+    const Got one = run(true, 0, true, i, 1, Pi);
+    alone = alone && std::memcmp(one.f32.data(), want.f32.data() + size_t(i) * q_dim * 4, size_t(q_dim) * 4) == 0;
+    cudaFree(Pi);
+  }
+  seqs_expect(what + ": each row alone == the row in the round", alone);
+  const auto counts = down_i(TL.scratch->round_count, size_t(rows) * nkv);
+  seqs_expect(what + ": the split counters zero after the launches",
+              std::all_of(counts.begin(), counts.end(), [](int v) { return v == 0; }));
+
+  // Against the float64 attention on the same q, r and cache.
+  if (!sink_inf) {
+    const size_t total = size_t(position + rows);
+    Vec K(total * kv_dim, 0.0), V(total * kv_dim, 0.0);
+    const size_t lo = c.window > 0 ? size_t(std::max(0, position - c.window + 1)) : 0;
+    const size_t mod = c.ring > 0 ? size_t(c.ring - c.ring_pad) : 0;
+    for (size_t j = lo; j < total; ++j) {
+      const size_t slot = c.ring > 0 ? size_t(c.ring_pad) + j % mod : j;
+      for (int x = 0; x < kv_dim; ++x) {
+        const size_t src = slot * kv_dim + x, dst = j * kv_dim + x;
+        if (fp8) {
+          K[dst] = ops::e4m3_to_double(k8[src]) * double(ks[slot * nkv + x / hd]);
+          V[dst] = ops::e4m3_to_double(v8[src]) * double(vs[slot * nkv + x / hd]);
+        } else {
+          K[dst] = from_f16(k16[src]);
+          V[dst] = from_f16(v16[src]);
+        }
+      }
+    }
+    const Vec q32 = down(d_q, size_t(rows) * q_dim), r32 = down(d_r, size_t(rows) * nh * dr);
+    const Vec s32 = down(d_sink, size_t(rows) * nh), g32 = down(d_gate, size_t(rows) * q_dim);
+    const Vec rb32 = down(d_rb, size_t(c.rel_extent) * dr);
+    std::vector<float> got(size_t(rows) * q_dim);
+    std::memcpy(got.data(), want.f32.data(), got.size() * 4);
+    const double scale = 1.0 / std::sqrt(double(hd));
+    double worst = 0.0;
+    for (int i = 0; i < rows; ++i) {
+      Vec ref(static_cast<size_t>(q_dim));
+      const Vec have(got.begin() + ptrdiff_t(i) * q_dim, got.begin() + ptrdiff_t(i + 1) * q_dim);
+      for (int hh = 0; hh < nh; ++hh) {
+        ops::attend_rel(&q32[(size_t(i) * nh + hh) * hd], &r32[(size_t(i) * nh + hh) * dr], K.data(), V.data(),
+                        rb32.data(), s32[size_t(i) * nh + hh], position + i, c.window, nkv, hd, dr, c.rel_extent,
+                        hh / 3, scale, &ref[size_t(hh) * hd]);
+        for (int d = 0; d < hd; ++d) ref[size_t(hh) * hd + d] *= ops::sigmoid(g32[size_t(i) * q_dim + hh * hd + d]);
+      }
+      worst = std::max(worst, relative_error(have, ref));
+    }
+    const double tol = fp8 ? 5e-4 : 3e-5;
+    std::printf("  %-4s %s: outputs vs float64, worst row rel err %.2e (tol %.0e)\n", worst <= tol ? "ok" : "FAIL",
+                what.c_str(), worst, tol);
+    g_fail += !(worst <= tol);
+  }
+  for (void* ptr : std::initializer_list<void*>{d_k, d_v, d_ks, d_vs, d_q, d_r, d_gate, d_rb, d_sink, part, out, P})
+    cudaFree(ptr);
+}
+}  // namespace
+
+// k_rel_round_gqa in its forms (options attn_round_lean and attn_round_ctas) against the kernel without them (the
+// loop with a test and a division a key, a block a split), byte for byte: the float32 outputs and the fused 8-bit
+// rows, with the scratch's counters and with the reducer kernel; each row of a round against the row alone; the
+// counters left at zero; and the outputs against the float64 attention.  1 to 16 rows; global layers from one key to
+// thousands (rows that cross a tile's end, and the 48th tile's, where the splits wrap; long rows, whose blocks the
+// GPU's count deals otherwise); sliding windows before they fill, full, and wrapped round their rings: a ring whose
+// slots step from key to key, one with a pad slot, one too short for a step (the loop with its tests takes it);
+// fewer splits than 48; a head whose every logit is -inf.
+void test_inkling2_rel_round() {
+  std::printf("inkling2 k_rel_round_gqa: the lean key loop, the splits dealt over blocks\n");
+  const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
+  const RelRoundCase wide{"window 1024", 2, 1024, 1024, 1104, 0, 64};
+  const RelRoundCase padded{"window 1024, a pad slot", 2, 1024, 1024, 1105, 1, 64};
+  const RelRoundCase tight{"window 40 in a ring of 104", 2, 24, 40, 104, 0, 64};
+  const RelRoundCase few{"window 1024, 16 splits", 2, 1024, 1024, 1104, 0, 16};
+  const RelRoundCase three{"global, 3 splits", 2, 64, 0, 0, 0, 3};
+  for (bool fp8 : {false, true}) {
+    for (int position : {0, 5, 15, 760, 767, 2000, 5003})
+      for (int rows : {1, 2, 16}) rel_round_case(global, fp8, position, rows);
+    rel_round_case(global, fp8, 9000, 5);
+    rel_round_case(global8, fp8, 3000, 3);
+    // long rows (each split 8 tiles or more), where one row's blocks and two rows' are fewer than the splits
+    for (int rows : {1, 2, 3}) rel_round_case(global8, fp8, 6200, rows);
+    rel_round_case(three, fp8, 2000, 2);
+    for (int position : {0, 9, 300, 1016, 1030, 2057, 5000})
+      for (int rows : {1, 3, 16}) rel_round_case(wide, fp8, position, rows);
+    for (int position : {0, 1020, 4000}) rel_round_case(padded, fp8, position, 7);
+    for (int position : {0, 31, 47, 500})
+      for (int rows : {1, 16}) rel_round_case(tight, fp8, position, rows);
+    rel_round_case(few, fp8, 1500, 4);
+    rel_round_case(few, fp8, 200, 9);
+    rel_round_case(three, fp8, 700, 6);
+    rel_round_case(global, fp8, 2000, 4, true);
+    rel_round_case(wide, fp8, 3000, 2, true);
+  }
+}
+
 }  // namespace flyx::optest

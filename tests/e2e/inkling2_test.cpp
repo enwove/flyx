@@ -5342,9 +5342,10 @@ int main(int argc, char** argv) {
       }
       // Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16), whose rounds take
       // k_rel_round_gqa (the other tiny files take the grouped kernel of every other shape).  Every row of a round's
-      // fused logits against the generic layers'; a reply long enough to run the sliding-window rings round, plain
-      // and drafted by DSpark, greedy and sampled, token for token with the generic layers; rounds of several
-      // sequences (k_rel_round_gqa_seqs); and its start as cpu_ref decodes it.
+      // fused logits against the generic layers'; plain rounds' logits bit for bit in the kernel's forms (options
+      // attn_round_lean and attn_round_ctas); a reply long enough to run the sliding-window rings round, plain and
+      // drafted by DSpark, greedy and sampled, token for token in those forms and with the generic layers; rounds
+      // of several sequences (k_rel_round_gqa_seqs); and its start as cpu_ref decodes it.
       {
         TinySpec heads = spec;
         heads.nh = 6, heads.nkv = 2, heads.hd = 128, heads.d_rel = 16;
@@ -5354,22 +5355,37 @@ int main(int argc, char** argv) {
         write_tiny_dspark(heads_dspark, heads, false, 3003);
         const std::string what = "Mini's heads";
         test_fused_rounds(heads_gguf, what, prompt, 1e-6, kCpuKlBf16Trunk, "", false, false);
-        auto fused = load_engine(heads_gguf.string(), "cuda");
+        const std::string loop = "attn_round_lean=0,attn_round_ctas=48";
+        const auto as_is = round_logits(heads_gguf, "head_cert=0", prompt, 4);
+        for (const std::string form : {loop, std::string("attn_round_lean=0"), std::string("attn_round_ctas=48"),
+                                       std::string("attn_round_ctas=5")})
+          check(!as_is.empty() && as_is == round_logits(heads_gguf, "head_cert=0," + form, prompt, 4),
+                what + ": plain rounds' logits bit for bit with " + form);
+        auto lean = load_engine(heads_gguf.string(), "cuda");
+        auto tested = load_engine(heads_gguf.string(), "cuda", {.backend_opts = loop});
         auto generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = "fusion=0"});
         auto drafted = load_engine(heads_gguf.string(), "cuda",
                                    {.speculative = true, .drafter = "dspark", .drafter_files = {heads_dspark.string()}});
+        auto drafted_tested = load_engine(heads_gguf.string(), "cuda",
+                                          {.speculative = true,
+                                           .drafter = "dspark",
+                                           .drafter_files = {heads_dspark.string()},
+                                           .backend_opts = loop});
         for (bool sampled : {false, true}) {
-          const auto want = fresh_gen(*generic, prompt, 150, sampled);
+          const auto want = fresh_gen(*tested, prompt, 150, sampled);
           const std::string how = sampled ? " (sampled)" : " (greedy)";
-          check(want.size() == 150 && same_tokens(fresh_gen(*fused, prompt, 150, sampled), want),
-                what + ": 150 tokens through the rings' wrap, the fused layers == the generic layers" + how);
-          check(same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want),
-                what + ": DSpark's rounds == plain decoding" + how);
+          check(want.size() == 150 && same_tokens(fresh_gen(*lean, prompt, 150, sampled), want) &&
+                    same_tokens(fresh_gen(*generic, prompt, 150, sampled), want),
+                what + ": 150 tokens through the rings' wrap, the lean key loop == the loop with its tests == the "
+                       "generic layers" + how);
+          check(same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want) &&
+                    same_tokens(fresh_gen(*drafted_tested, prompt, 150, sampled), want),
+                what + ": DSpark's rounds == plain decoding, both loops" + how);
         }
         std::printf("Inkling-2 Mini's heads: rounds of several sequences\n");
         test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string());
         auto ref = load_engine(heads_gguf.string(), "cpu_ref");
-        check(same_tokens(fresh_gen(*fused, prompt, 24, false), fresh_gen(*ref, prompt, 24, false)),
+        check(same_tokens(fresh_gen(*lean, prompt, 24, false), fresh_gen(*ref, prompt, 24, false)),
               what + ": CUDA greedy == cpu_ref");
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4

@@ -193,6 +193,12 @@ struct KernelOptions {
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
+  bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
+                              // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'
+                              // logits summed abreast, the cache's slots stepped from key to key.  Same bits
+  int attn_round_ctas = 0;    // ... the blocks a row's splits of one KV head are dealt over, 1 to the splits (48); 0:
+                              // by the row's kind, the launch's rows and the blocks the GPU runs at once
+                              // (rel_round_ctas).  Same bits
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,

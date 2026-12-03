@@ -3936,10 +3936,19 @@ __global__ void k_rel_attention_combine_win(const float* __restrict__ part, cons
 }
 
 constexpr int kRelRoundTile = 16, kRelRoundWarps = 8, kRelRoundAhead = 4;
+// A row whose splits each hold this many key tiles or more is a long row of k_rel_round_gqa: its blocks' time is
+// the keys they read, not their latency (RelRoundCtas).
+constexpr int kRelRoundLongTiles = 8;
 
 __device__ __forceinline__ int rel_round_used(int first, int p, int splits) {
   return min(splits, p / kRelRoundTile - first / kRelRoundTile + 1);
 }
+
+// The blocks k_rel_round_gqa deals a row's splits of one KV head over: `brief` for a row of short splits, `stream`
+// for a long row (kRelRoundLongTiles); the grid's z is the larger (rel_round_ctas).
+struct RelRoundCtas {
+  int brief, stream;
+};
 
 // One warp finishes a head. Read the published partials through L2, including when a different CTA wrote them
 // earlier in this launch. The same lane owns splits {lane, lane + 32} irrespective of the finishing CTA or round size.
@@ -4084,6 +4093,56 @@ __device__ __forceinline__ void rel_round_acc_add(float (&a)[4], float& m, float
   }
 }
 
+// rel_round_acc_add in parts, for the lean key loop (option attn_round_lean), which sums the logits of several
+// (key, head) pairs at a time: each part the operations of rel_round_acc_add on the same values.
+//
+// warp_sum of each of x[0..N), the trees level by level and two trees to a register after their first level: a
+// tree's lanes i and i ^ 16 hold the same value then, so x[2i]'s goes on in lanes 0..15 and x[2i + 1]'s in lanes
+// 16..31 (the adds a lane does are those warp_sum does in that lane, and warp_sum leaves every lane the same sum);
+// a last shuffle hands each half the other's sum.
+template <int N>
+__device__ __forceinline__ void rel_round_sums(float (&x)[N], int lane) {
+  constexpr int P = (N + 1) / 2;
+  float y[N], z[P], t[P];
+#pragma unroll
+  for (int i = 0; i < N; ++i) y[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+#pragma unroll
+  for (int i = 0; i < N; ++i) x[i] = __fadd_rn(x[i], y[i]);
+#pragma unroll
+  for (int p = 0; p < P; ++p) z[p] = (2 * p + 1 < N && lane >= 16) ? x[2 * p + 1 < N ? 2 * p + 1 : 2 * p] : x[2 * p];
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+    for (int p = 0; p < P; ++p) t[p] = __shfl_xor_sync(0xffffffffu, z[p], o);
+#pragma unroll
+    for (int p = 0; p < P; ++p) z[p] = __fadd_rn(z[p], t[p]);
+  }
+#pragma unroll
+  for (int p = 0; p < P; ++p) {
+    if (2 * p + 1 < N) {
+      const float other = __shfl_xor_sync(0xffffffffu, z[p], 16);
+      x[2 * p] = lane < 16 ? z[p] : other;
+      x[2 * p + 1] = lane < 16 ? other : z[p];
+    } else {
+      x[2 * p] = z[p];
+    }
+  }
+}
+// The exponential of the update of a head at running maximum m by a key of logit s: of the smaller minus the larger,
+// which is the rounded difference with a minus sign either way (a rounded difference changes sign with its operands'
+// order, and a difference of zero has the exponential 1 with either sign).
+__device__ __forceinline__ float rel_round_factor(float m, float s) { return __expf(-fabsf(__fsub_rn(s, m))); }
+// The update of a head that has had a key (m is not -INFINITY) by a key of logit s and f = rel_round_factor(m, s):
+// the operations of rel_round_acc_add's two last branches, those of the branch that applies kept.
+__device__ __forceinline__ void rel_round_take(float (&a)[4], float& m, float& l, float s, float f,
+                                               const float (&v)[4]) {
+  const bool up = s > m;
+  l = up ? __fmaf_rn(l, f, 1.f) : __fadd_rn(l, f);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) a[e] = up ? __fmaf_rn(a[e], f, v[e]) : __fmaf_rn(v[e], f, a[e]);
+  m = up ? s : m;
+}
+
 // A lane holds four adjacent head dimensions and one component of the 16-dimensional relative query.
 struct RelRoundHead {
   float q[4], a[4], r, sink, m, l;
@@ -4091,29 +4150,73 @@ struct RelRoundHead {
   __device__ __forceinline__ void add(const float (&k)[4], const float (&v)[4], float bias, float scale) {
     rel_round_acc_add(a, m, l, q, r, sink, k, v, bias, scale);
   }
+  // The lane's term of a key's logit: what rel_round_acc_add sums over the warp.
+  __device__ __forceinline__ float term(const float (&k)[4], float bias, float scale) const {
+    float d = 0.f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) d = __fmaf_rn(q[e], k[e], d);
+    return __fmaf_rn(d, scale, __fmul_rn(r, bias));
+  }
 };
 
-// A CTA shares one load/dequantization of K and V between three query heads for a single row (121 regs/thread,
-// 2 CTAs/SM, zero spills, zero inner-loop SMEM reads). For multi-row rounds (DSpark R=2..8), grid.x = rows runs
-// identical independent per-row CTAs sharing KV through L2 while guaranteeing bit-identical math to R=1 (Gate 4).
+// The lean key loop's step for N keys in a row (1 or 2) of heads that have each had a key: the keys' N x 3 logits
+// summed abreast, then the keys in their order, a key's three exponentials abreast.  rel_round_acc_add's values.
+template <int N>
+__device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const float (&k)[N][4],
+                                               const float (&v)[N][4], const float (&bias)[N], float scale,
+                                               int lane) {
+  constexpr int heads = 3;
+  float s[N * heads];
+#pragma unroll
+  for (int u = 0; u < N; ++u) {
+#pragma unroll
+    for (int h = 0; h < heads; ++h) s[u * heads + h] = head[h].term(k[u], bias[u], scale);
+  }
+  rel_round_sums<N * heads>(s, lane);
+#pragma unroll
+  for (int u = 0; u < N; ++u) {
+    float f[heads];
+#pragma unroll
+    for (int h = 0; h < heads; ++h) {
+      s[u * heads + h] = __fsub_rn(s[u * heads + h], head[h].sink);
+      f[h] = rel_round_factor(head[h].m, s[u * heads + h]);
+    }
+#pragma unroll
+    for (int h = 0; h < heads; ++h) rel_round_take(head[h].a, head[h].m, head[h].l, s[u * heads + h], f[h], v[u]);
+  }
+}
+
+// A CTA shares one load/dequantization of K and V between three query heads for a single row (2 CTAs/SM, zero
+// spills, zero inner-loop SMEM reads). For multi-row rounds (DSpark R=2..8), grid.x = rows runs identical
+// independent per-row CTAs sharing KV through L2 while guaranteeing bit-identical math to R=1 (Gate 4).
 // A row owns absolute 16-key tiles starting with the tile containing its first visible key. Tile i goes to
 // slot i % splits (i relative to that first tile), and key j goes to warp j % 8.
-// A block's work for row `row`, KV head kvh and split sp: k_rel_round_gqa's, and k_rel_round_gqa_seqs' for its
-// sequence (the same code in both kernels).
-template <bool FP8>
+// A block's work for row `row` and KV head kvh: k_rel_round_gqa's, and k_rel_round_gqa_seqs' for its sequence (the
+// same code in both kernels).  The row's splits are dealt over blocks: of n blocks, block cta takes the splits cta,
+// cta + n, ... one after the other, each split's partial what a block of its own makes of it; n is the launch's
+// count for the row's kind, a long row's (kRelRoundLongTiles) or a short one's (RelRoundCtas: any count gives the
+// same partials), and the grid's blocks past n do nothing.
+// Lean (option attn_round_lean): the key loop without a test a key.  A split's keys in range are a run of the
+// warp's keys (only the row's first tile has keys before its first, only its last tile keys after its position), so
+// the loop takes that run: its first key by rel_round_acc_add as it is (a head's first key takes no exponential),
+// the others two at a time by rel_round_keys, their slots in the cache stepped from key to key instead of divided
+// out (caches whose slots step so: rel_round_steps).  The same operations on the same values in the same order as
+// the loop with its tests: the same bits.
+template <bool FP8, bool Lean>
 __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
                                                     const float* rel_bias, const float* sink, int ld_sink,
                                                     const float* gate, int ld_gate, int nh, int nkv, int rel_extent,
                                                     int window, float scale, const DevParams* P, int pos_add,
                                                     float* part, int splits, int* counts, const Out& out, int ld_out,
-                                                    int row, int kvh, int sp) {
+                                                    int row, int kvh, int cta, RelRoundCtas dealt) {
   pdl_trigger();
   constexpr int hd = 128, heads = 3;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int p = P->position + pos_add + row;
   const int first = window > 0 ? max(0, p - window + 1) : 0, first_tile = first / kRelRoundTile;
   const int used = rel_round_used(first, p, splits);
-  if (sp >= used) return;
+  const int ctas = p / kRelRoundTile - first_tile + 1 >= splits * kRelRoundLongTiles ? dealt.stream : dealt.brief;
+  if (cta >= min(used, ctas)) return;
 
   __shared__ float2 s_ml[heads][kRelRoundWarps];
   __shared__ alignas(16) float s_numer[heads][kRelRoundWarps][hd];
@@ -4126,78 +4229,189 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
     auto& z = head[h];
     z.r = lane < 16 ? r_q[at * 16 + lane] : 0.f;
     z.sink = sink[size_t(row) * ld_sink + hh];
-    z.m = -INFINITY;
-    z.l = 0.f;
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      z.q[e] = q[at * hd + lane * 4 + e];
-      z.a[e] = 0.f;
-    }
+    for (int e = 0; e < 4; ++e) z.q[e] = q[at * hd + lane * 4 + e];
   }
 
-  // The warp's keys n = 0, 1, ...: tile first_tile + sp + (n / 2) splits, offset (n % 2) 8, in the order of the
-  // tiles and their offsets. kRelRoundAhead keys' loads are in flight while a key's sums run.
+  // The warp's keys n = 0, 1, ... of split sp: tile first_tile + sp + (n / 2) splits, offset (n % 2) 8, in the order
+  // of the tiles and their offsets. kRelRoundAhead keys' loads are in flight while a key's sums run.
   static_assert(kRelRoundTile == 2 * kRelRoundWarps, "a tile is two keys a warp");
-  const int last_tile = p / kRelRoundTile, t0 = first_tile + sp;
-  const int n_keys = t0 <= last_tile ? 2 * ((last_tile - t0) / splits + 1) : 0;
-  auto key_of = [&](int n) { return (t0 + (n >> 1) * splits) * kRelRoundTile + (n & 1) * kRelRoundWarps + warp; };
+  const int last_tile = p / kRelRoundTile;
+  auto keys_of = [&](int sp) { return 2 * ((last_tile - first_tile - sp) / splits + 1); };  // sp < used
+  auto key_at = [&](int sp, int n) {
+    return (first_tile + sp + (n >> 1) * splits) * kRelRoundTile + (n & 1) * kRelRoundWarps + warp;
+  };
+  auto bias_of = [&](int j) {
+    const int dist = p - j;
+    return dist < rel_extent && lane < 16 ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.f;
+  };
   RelRoundRaw<FP8> ahead[kRelRoundAhead]{};
+  float bias_ahead[kRelRoundAhead] = {};
+
+  // The lean loop's run of a split: `count` keys in range from the warp's key n_lo on, and the next of them to
+  // load: its position jn, its slot sn, whether it is its tile's second key of the warp, and how many are left.
+  // From a tile's first key of the warp to its second is 8 positions, from there to the first of the split's next
+  // tile `far`; a ring's slot past its end is `ring_mod` slots too far (KvRef::slot_of; rel_round_steps: the
+  // caches whose slots step so).
+  const int far = splits * kRelRoundTile - kRelRoundWarps;
+  const int ring_mod = kv.ring - kv.ring_pad;
+  int n_lo = 0, count = 0, jn = 0, sn = 0, odd = 0, left = 0;
+  auto load_next = [&](RelRoundRaw<FP8>& w, float& bias) {
+    if (left <= 0) return;
+    rel_round_load<FP8>(kv, sn, kvh, nkv, lane, w);
+    bias = bias_of(jn);
+    const int step = odd ? far : kRelRoundWarps;
+    jn += step;
+    sn += step;
+    if (kv.ring > 0 && sn >= kv.ring) sn -= ring_mod;
+    odd ^= 1;
+    --left;
+  };
+  // A split's first loads.
+  auto begin = [&](int sp) {
+    const int n_keys = keys_of(sp);
+    if constexpr (Lean) {
+      int n_hi = n_keys - 1;
+      n_lo = key_at(sp, 0) >= first ? 0 : key_at(sp, 1) >= first ? 1 : 2;
+      if (key_at(sp, n_hi) > p) n_hi -= key_at(sp, n_hi - 1) > p ? 2 : 1;
+      count = max(0, n_hi - n_lo + 1);
+      left = count;
+      jn = key_at(sp, n_lo);
+      sn = kv.slot_of(jn);
+      odd = n_lo & 1;
 #pragma unroll
-  for (int d = 0; d < kRelRoundAhead; ++d) {
-    const int j = key_of(d);
-    if (d < n_keys && j >= first && j <= p) rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, ahead[d]);
-  }
-  for (int n0 = 0; n0 < n_keys; n0 += kRelRoundAhead) {
+      for (int d = 0; d < kRelRoundAhead; ++d) load_next(ahead[d], bias_ahead[d]);
+    } else {
 #pragma unroll
-    for (int d = 0; d < kRelRoundAhead; ++d) {
-      const int n = n0 + d, j = key_of(n), jn = key_of(n + kRelRoundAhead);
-      if (n >= n_keys) break;
-      const RelRoundRaw<FP8> w = ahead[d];
-      if (n + kRelRoundAhead < n_keys && jn >= first && jn <= p)
-        rel_round_load<FP8>(kv, kv.slot_of(jn), kvh, nkv, lane, ahead[d]);
-      if (j < first || j > p) continue;
-      float k[4], v[4];
-      rel_round_widen<FP8>(w, k, v);
-      const int dist = p - j;
-      const float bias = dist < rel_extent && lane < 16 ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.f;
-#pragma unroll
-      for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+      for (int d = 0; d < kRelRoundAhead; ++d) {
+        const int j = key_at(sp, d);
+        if (d < n_keys && j >= first && j <= p) rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, ahead[d]);
+      }
     }
-  }
+  };
+  // The lean loop's next two keys, or its last one, out of their places in the lookahead (which take the next keys
+  // to load).
+  auto pair = [&](RelRoundRaw<FP8>& a0, float& b0, RelRoundRaw<FP8>& a1, float& b1) {
+    float k[2][4], v[2][4];
+    rel_round_widen<FP8>(a0, k[0], v[0]);
+    rel_round_widen<FP8>(a1, k[1], v[1]);
+    const float bias[2] = {b0, b1};
+    load_next(a0, b0);
+    load_next(a1, b1);
+    rel_round_keys<2>(head, k, v, bias, scale, lane);
+  };
+  auto single = [&](const RelRoundRaw<FP8>& a0, float b0) {
+    float k[1][4], v[1][4];
+    rel_round_widen<FP8>(a0, k[0], v[0]);
+    const float bias[1] = {b0};
+    rel_round_keys<1>(head, k, v, bias, scale, lane);
+  };
+
+  begin(cta);
+  for (int sp = cta;;) {
+#pragma unroll
+    for (int h = 0; h < heads; ++h) {
+      head[h].m = -INFINITY;
+      head[h].l = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) head[h].a[e] = 0.f;
+    }
+    if constexpr (Lean) {
+      if (count > 0) {
+        {
+          const RelRoundRaw<FP8> w = ahead[0];
+          const float bias = bias_ahead[0];
+          load_next(ahead[0], bias_ahead[0]);
+          float k[4], v[4];
+          rel_round_widen<FP8>(w, k, v);
+#pragma unroll
+          for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+        }
+        if (head[0].m == -INFINITY || head[1].m == -INFINITY || head[2].m == -INFINITY) {
+          // A first logit of -INFINITY leaves its head without a key: the split's other keys by rel_round_acc_add.
+          for (int u = 1; u < count; ++u) {
+            const int j = key_at(sp, n_lo + u);
+            RelRoundRaw<FP8> w;
+            rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, w);
+            float k[4], v[4];
+            rel_round_widen<FP8>(w, k, v);
+            const float bias = bias_of(j);
+#pragma unroll
+            for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+          }
+        } else {
+          // Key u of the run waits in the lookahead's place u % 4.
+          int u = 1;
+          for (; u + 3 < count; u += 4) {
+            pair(ahead[1], bias_ahead[1], ahead[2], bias_ahead[2]);
+            pair(ahead[3], bias_ahead[3], ahead[0], bias_ahead[0]);
+          }
+          const int rest = count - u;
+          if (rest >= 2) pair(ahead[1], bias_ahead[1], ahead[2], bias_ahead[2]);
+          if (rest == 3) single(ahead[3], bias_ahead[3]);
+          else if (rest == 1) single(ahead[1], bias_ahead[1]);
+        }
+      }
+    } else {
+      const int n_keys = keys_of(sp);
+      for (int n0 = 0; n0 < n_keys; n0 += kRelRoundAhead) {
+#pragma unroll
+        for (int d = 0; d < kRelRoundAhead; ++d) {
+          const int n = n0 + d, j = key_at(sp, n), jn2 = key_at(sp, n + kRelRoundAhead);
+          if (n >= n_keys) break;
+          const RelRoundRaw<FP8> w = ahead[d];
+          if (n + kRelRoundAhead < n_keys && jn2 >= first && jn2 <= p)
+            rel_round_load<FP8>(kv, kv.slot_of(jn2), kvh, nkv, lane, ahead[d]);
+          if (j < first || j > p) continue;
+          float k[4], v[4];
+          rel_round_widen<FP8>(w, k, v);
+          const float bias = bias_of(j);
+#pragma unroll
+          for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+        }
+      }
+    }
+    // The block's next split: its first keys' loads in flight while this split's stripes are reduced.
+    const int next = sp + ctas;
+    if (next < used) begin(next);
 
 #pragma unroll
-  for (int h = 0; h < heads; ++h) {
-    const auto& z = head[h];
-    if (!lane) s_ml[h][warp] = make_float2(z.m, z.l);
-    reinterpret_cast<float4*>(s_numer[h][warp])[lane] = make_float4(z.a[0], z.a[1], z.a[2], z.a[3]);
-  }
-  __syncthreads();
+    for (int h = 0; h < heads; ++h) {
+      const auto& z = head[h];
+      if (!lane) s_ml[h][warp] = make_float2(z.m, z.l);
+      reinterpret_cast<float4*>(s_numer[h][warp])[lane] = make_float4(z.a[0], z.a[1], z.a[2], z.a[3]);
+    }
+    __syncthreads();
 
-  // One warp per query head publishes its partial. Transpose the eight key stripes back to consecutive columns.
-  if (warp < heads) {
-    const int h = warp, hh = kvh * heads + h;
-    const float2 stripe = s_ml[h][lane % kRelRoundWarps];
-    float M = stripe.x;
+    // One warp per query head publishes its partial. Transpose the eight key stripes back to consecutive columns.
+    if (warp < heads) {
+      const int h = warp, hh = kvh * heads + h;
+      const float2 stripe = s_ml[h][lane % kRelRoundWarps];
+      float M = stripe.x;
 #pragma unroll
-    for (int k = kRelRoundWarps / 2; k; k >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, k));
-    const float weight = M == -INFINITY ? 0.f : __expf(__fsub_rn(stripe.x, M));
-    float L = __fmul_rn(stripe.y, weight);
+      for (int k = kRelRoundWarps / 2; k; k >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, k));
+      const float weight = M == -INFINITY ? 0.f : __expf(__fsub_rn(stripe.x, M));
+      float L = __fmul_rn(stripe.y, weight);
 #pragma unroll
-    for (int k = kRelRoundWarps / 2; k; k >>= 1) L += __shfl_xor_sync(0xffffffffu, L, k);
-    float* pr = part + (size_t(row) * nh + hh) * splits * (hd + 2);
-    if (!lane) {
-      pr[sp] = M;
-      pr[splits + sp] = L;
+      for (int k = kRelRoundWarps / 2; k; k >>= 1) L += __shfl_xor_sync(0xffffffffu, L, k);
+      float* pr = part + (size_t(row) * nh + hh) * splits * (hd + 2);
+      if (!lane) {
+        pr[sp] = M;
+        pr[splits + sp] = L;
+      }
+      float acc[4] = {};
+#pragma unroll
+      for (int w = 0; w < kRelRoundWarps; ++w) {
+        const float f = __shfl_sync(0xffffffffu, weight, w);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(s_numer[h][w][g * 32 + lane], f, acc[g]);
+      }
+#pragma unroll
+      for (int g = 0; g < 4; ++g) pr[2 * splits + sp * hd + g * 32 + lane] = acc[g];
     }
-    float acc[4] = {};
-#pragma unroll
-    for (int w = 0; w < kRelRoundWarps; ++w) {
-      const float f = __shfl_sync(0xffffffffu, weight, w);
-#pragma unroll
-      for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(s_numer[h][w][g * 32 + lane], f, acc[g]);
-    }
-#pragma unroll
-    for (int g = 0; g < 4; ++g) pr[2 * splits + sp * hd + g * 32 + lane] = acc[g];
+    if (next >= used) break;
+    __syncthreads();  // the next split's stripes go where this one's were read
+    sp = next;
   }
   if (!counts) return;
 
@@ -4208,11 +4422,12 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
   __syncthreads();
   __shared__ int finish;
   if (tid == 0) {
-    int* count = counts + size_t(row) * nkv + kvh;
-    finish = atomicAdd(count, 1) == used - 1;
+    int* count_all = counts + size_t(row) * nkv + kvh;
+    const int took = (used - 1 - cta) / ctas + 1;  // the block's splits
+    finish = atomicAdd(count_all, took) + took == used;
     if (finish) {
       __threadfence();
-      *count = 0;  // zero between stream-ordered calls and graph replays
+      *count_all = 0;  // zero between stream-ordered calls and graph replays
     }
   }
   __syncthreads();
@@ -4220,31 +4435,35 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
     rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, out, ld_out);
 }
 
-template <bool FP8>
+// grid (rows, nkv, the larger of dealt's counts): a row's splits dealt over blocks (rel_round_gqa_block).
+template <bool FP8, bool Lean>
 __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
     k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                     const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
-                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out) {
-  rel_round_gqa_block<FP8>(q, r_q, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P,
-                           pos_add, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y, blockIdx.z);
+                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out,
+                    RelRoundCtas dealt) {
+  rel_round_gqa_block<FP8, Lean>(q, r_q, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
+                                 scale, P, pos_add, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
+                                 blockIdx.z, dealt);
 }
 
 // rel_attention_seqs' kernel at head dim 128, three query heads a KV head and relative dim 16: grid (the launch's
-// rows, nkv, splits); a row's blocks k_rel_round_gqa's of its sequence's own launch (the launch's row of q, r_q, sink,
-// gate, the partials, the counters and out; the sequence's position and cache).
-template <bool FP8>
+// rows, nkv, the larger of dealt's counts); a row's blocks k_rel_round_gqa's of its sequence's own launch (the
+// launch's row of q, r_q, sink, gate, the partials, the counters and out; the sequence's position and cache).
+template <bool FP8, bool Lean>
 __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
     k_rel_round_gqa_seqs(const RelSeq* seqs, const float* q, const float* r_q, const float* rel_bias,
                          const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
                          int rel_extent, int window, float scale, float* part, int splits, int* counts, Out out,
-                         int ld_out) {
+                         int ld_out, RelRoundCtas dealt) {
   const RelSeq s = seqs[blockIdx.x];
   if (s.rows <= 0) {
     pdl_trigger();
     return;
   }
-  rel_round_gqa_block<FP8>(q, r_q, s.kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale,
-                           s.P, -s.first, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y, blockIdx.z);
+  rel_round_gqa_block<FP8, Lean>(q, r_q, s.kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
+                                 scale, s.P, -s.first, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
+                                 blockIdx.z, dealt);
 }
 
 template <int HD, bool FP8>
@@ -4361,6 +4580,47 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
 // rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
 constexpr int kAttnRelMaxSplits = 48;
 
+// Whether the lean key loop takes a cache: its slots step from one key of a warp to its next (a slot a position; or
+// a ring without a sink that no step of a split laps).  Other caches take the loop with its tests.
+bool rel_round_steps(const KvRef& kv, int slots) {
+  return kv.ring <= 0 || (kv.sink == 0 && slots * kRelRoundTile - kRelRoundWarps < kv.ring - kv.ring_pad);
+}
+
+// The blocks k_rel_round_gqa deals a row's `slots` splits of one KV head over, by the row's kind (RelRoundCtas), in a
+// launch of `rows` rows.  A count changes where and when a split's sums run, never a partial; option attn_round_ctas
+// names one count for both kinds.  Otherwise, from the blocks of the kernel the GPU runs at once (its occupancy):
+// - a row of short splits (a sliding window, a short context): a block's time is its latency, not its keys, and the
+//   launch's time the waves of blocks it takes: no more blocks than kRelRoundWaves waves of them.  (Sixteen rows of
+//   Inkling-2-Mini over full windows on an RTX PRO 6000 Blackwell, us a visit: 52 with a block a split, 16 waves; 40
+//   with 8 blocks a row and KV head.)
+// - a long row (kRelRoundLongTiles): a block a split, as the blocks' work is what bounds a launch of several rows.
+//   But one or two rows (kRelRoundStreamRows) over a binary16 cache read their keys faster than memory delivers
+//   them, and the blocks that wait for a slot (a row's 384 where 376 run at once) would read alone at the end: there
+//   the largest number of blocks that divides the splits and runs at once (24 for one row, 16 a row for two: 150K
+//   keys in 420 us instead of 512, 96 percent of the memory's rate).  An FP8 cache's keys are half the bytes and
+//   more work: its rows keep a block a split.
+constexpr int kRelRoundWaves = 3, kRelRoundStreamRows = 2;
+RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int nkv, int slots) {
+  if (opts(L).attn_round_ctas > 0) {
+    const int n = std::min(slots, opts(L).attn_round_ctas);
+    return {n, n};
+  }
+  static const int resident[2][2] = {
+      {resident_blocks(k_rel_round_gqa<false, false>, 32 * kRelRoundWarps),
+       resident_blocks(k_rel_round_gqa<false, true>, 32 * kRelRoundWarps)},
+      {resident_blocks(k_rel_round_gqa<true, false>, 32 * kRelRoundWarps),
+       resident_blocks(k_rel_round_gqa<true, true>, 32 * kRelRoundWarps)}};
+  const long long at_once = resident[fp8][lean], per_cta = (long long)rows * nkv;
+  RelRoundCtas dealt{int(std::clamp<long long>(kRelRoundWaves * at_once / per_cta, 1, slots)), slots};
+  if (!fp8 && rows <= kRelRoundStreamRows && per_cta * slots > at_once)
+    for (int n = slots; n >= 1; --n)
+      if (slots % n == 0 && per_cta * n <= at_once) {
+        dealt.stream = n;
+        break;
+      }
+  return dealt;
+}
+
 template <int HD>
 void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink,
                             int ld_sink, const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -4392,16 +4652,21 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
       int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
                         ? L.scratch->round_count
                         : nullptr;
-      const dim3 grid(rows, nkv, slots);
+      const bool lean = opts(L).attn_round_lean && rel_round_steps(kv, slots);
+      const RelRoundCtas dealt = rel_round_ctas(L, kv.fp8(), lean, rows, nkv, slots);
+      const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
+#define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
+  k_rel_round_gqa<FP8_, LEAN_><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(                                                \
+      q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial,       \
+      slots, counts, dst, ld_out, dealt)
       if (kv.fp8()) {
-        k_rel_round_gqa<true><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate,
-                                                                      nh, nkv, rel_extent, window, scale, P, pos_add,
-                                                                      partial, slots, counts, dst, ld_out);
+        if (lean) FLYX_REL_ROUND(true, true);
+        else FLYX_REL_ROUND(true, false);
       } else {
-        k_rel_round_gqa<false><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate,
-                                                                       nh, nkv, rel_extent, window, scale, P, pos_add,
-                                                                       partial, slots, counts, dst, ld_out);
+        if (lean) FLYX_REL_ROUND(false, true);
+        else FLYX_REL_ROUND(false, false);
       }
+#undef FLYX_REL_ROUND
       if (!counts)
         k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, window, slots, P, pos_add,
                                                               dst, ld_out);
@@ -4463,12 +4728,13 @@ bool launch_rel_gqa_seqs(const RelSeq* seqs, bool fp8, const float* q, const flo
 }
 
 // dispatch_rel_attention's kernels for a round's rows (no prompt pass's, no key windows), each a launch for the
-// rows of every sequence: the table `seqs` (device memory) says whose a row is.
+// rows of every sequence: the table `seqs` (device memory) says whose a row is.  steps: every sequence's cache takes
+// the lean key loop (rel_round_steps).
 template <int HD>
 void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
                                  const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
                                  int d_rel, int rel_extent, int window, int rows, float scale, float* out, int ld_out,
-                                 float* partial, int splits, const Launch& L, bool q8) {
+                                 float* partial, int splits, const Launch& L, bool q8, bool steps) {
   const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
   Out dst{};
   if (out) dst.y = out;
@@ -4480,17 +4746,21 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
       int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
                         ? L.scratch->round_count
                         : nullptr;
-      const dim3 grid(rows, nkv, slots);
+      const bool lean = opts(L).attn_round_lean && steps;
+      const RelRoundCtas dealt = rel_round_ctas(L, fp8, lean, rows, nkv, slots);
+      const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
+#define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
+  k_rel_round_gqa_seqs<FP8_, LEAN_><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(                                           \
+      seqs, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, slots, counts,  \
+      dst, ld_out, dealt)
       if (fp8) {
-        k_rel_round_gqa_seqs<true><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(seqs, q, r, rel_bias, sink, ld_sink, gate,
-                                                                           ld_gate, nh, nkv, rel_extent, window, scale,
-                                                                           partial, slots, counts, dst, ld_out);
+        if (lean) FLYX_REL_ROUND_SEQS(true, true);
+        else FLYX_REL_ROUND_SEQS(true, false);
       } else {
-        k_rel_round_gqa_seqs<false><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(seqs, q, r, rel_bias, sink, ld_sink, gate,
-                                                                            ld_gate, nh, nkv, rel_extent, window,
-                                                                            scale, partial, slots, counts, dst,
-                                                                            ld_out);
+        if (lean) FLYX_REL_ROUND_SEQS(false, true);
+        else FLYX_REL_ROUND_SEQS(false, false);
       }
+#undef FLYX_REL_ROUND_SEQS
       if (!counts)
         k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, window, slots,
                                                                    dst, ld_out);
@@ -5176,22 +5446,25 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
+  const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
+  bool steps = true;
+  for (int i = 0; i < rows; ++i) steps = steps && (seqs[i].rows <= 0 || rel_round_steps(seqs[i].kv, slots));
   switch (hd) {
     case 32:
       dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
       break;
     case 64:
       dispatch_rel_attention_seqs<64>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
       break;
     case 128:
       dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
       break;
     default:
       dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
       break;
   }
   return true;

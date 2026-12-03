@@ -28,6 +28,7 @@ void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_rel_attn();
   test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
 }
 
 void test_sublayer_boundary() {
