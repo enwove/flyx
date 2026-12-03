@@ -1365,7 +1365,7 @@ int probe_refused_main() {
   vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
   opts.gpu_experts_plus_one = flyx_encode_cap(e);
   flyx_load_estimate resident{};
-  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 &&
+  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 && resident.cold_path == 0 &&
               vmm_fault_calls_for_test() == 0,
           "every expert on the device: no probe (its first host page would be the first driver call counted), the "
           "estimate as ever");
@@ -1392,7 +1392,8 @@ int probe_refused_main() {
           "gate and up apart, every expert on the device: no probe, the experts an axis");
   opts.gpu_experts_plus_one = flyx_encode_cap(1);
   flyx_load_estimate cold{};
-  require(estimate_load(&d, &opts, 0, 0, &cold) == 0, "cold experts, the probe refused: the estimate, no error");
+  require(estimate_load(&d, &opts, 0, 0, &cold) == 0 && cold.cold_path == int32_t(ExpertPath::cpu),
+          "a refused host-page probe reports the resolved CPU path");
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
@@ -3583,6 +3584,15 @@ void separate_gate_up_cpu_offload() {
   d_stacked.n_weights = 6;
   d_stacked.blocks = blocks_stacked;
 
+  for (int kept : {E, 4, 0}) {
+    flyx_open_options opts{};
+    opts.options = "expert_path=cpu,expert_cpu_kernels=0,expert_cpu_order=gpu,expert_profile=0";
+    opts.gpu_experts_plus_one = flyx_encode_cap(kept);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && bool(est.cpu_experts) == (kept < E),
+            "generic CPU dots report split-dependent arithmetic for every split with cold experts");
+  }
+
   std::string err;
   flyx_load_estimate est_copy{}, est_planes{};
   for (int planes : {0, 1}) {
@@ -3612,8 +3622,9 @@ void separate_gate_up_cpu_offload() {
     opts.gpu_experts_plus_one = flyx_encode_cap(4);
     flyx_load_estimate est{};
     require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load separate_gate_up NVFP4 CPU path");
-    require(est.experts_per_layer == E && est.cpu_experts == 0,
-            "NVFP4 separate_gate_up under q8x reports cpu_experts == 0 (GPU-identical)");
+    require(est.experts_per_layer == E && est.cpu_experts == 0 && est.cold_path == int32_t(ExpertPath::cpu) &&
+                est.offload_pinned_bytes == sep_plan.pinned_bytes && est.offload_pinned_bytes > 0,
+            "NVFP4 separate_gate_up q8x reports GPU-identical arithmetic and a pinned CPU archive");
     if (planes == 0)
       est_copy = est;
     else

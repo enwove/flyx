@@ -1818,9 +1818,26 @@ int main() {
         check(cc.pool_pinned == 0 && cc.non_pool == 9 * kGiB && !hr.fits(cc.pool_pinned, cc.non_pool),
               "classify_offload: CPU cold experts' pinned bytes are non_pool and rejected past 6 GiB pageable");
 
+        // q8x CPU experts use the GPU's arithmetic, but their pinned archive still needs ordinary host room.
+        flyx_load_estimate e_q8x = e_cpu;
+        e_q8x.cpu_experts = 0;
+        e_q8x.cold_path = plan::kCpuPath;
+        e_q8x.offload_pinned_bytes = 4 * kGiB;
+        Fitter f_q8x;
+        const auto res_q8x = f_q8x.fit_weights(
+            {8, 8}, {8, 8}, false,
+            [&](Fitter::Caps c) -> std::optional<flyx_load_estimate> {
+              if (c == Fitter::Caps{2, 8}) return e_q8x;
+              return std::nullopt;
+            },
+            [] { return Fitter::HostRoom{8 * kGiB, 2 * kGiB}; }, [] {});
+        check(!res_q8x && f_q8x.host_limited() && f_q8x.last_host_room() == 2 * kGiB,
+              "fit_weights: q8x CPU archives cannot reuse warm driver pool pages");
+
         flyx_load_estimate e_map{};
         e_map.experts_per_layer = 8;
         e_map.dense_layers = 8;
+        e_map.cold_path = plan::kMapped;
         e_map.offload_pinned_bytes = 9 * kGiB;  // mapped experts via cuMemCreate(HOST)
         const auto cm = Fitter::classify_offload(e_map, {2, 8}, {8, 8});
         check(cm.pool_pinned == 9 * kGiB && cm.non_pool == 0 && hr.fits(cm.pool_pinned, cm.non_pool),
@@ -1830,6 +1847,7 @@ int main() {
         flyx_load_estimate e_both{};
         e_both.experts_per_layer = 8;
         e_both.dense_layers = 8;
+        e_both.cold_path = plan::kHybrid;
         e_both.offload_pinned_bytes = 12 * kGiB;
         const auto cb_bad = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 5 * kGiB);   // 7 GiB streamed > 6 GiB
         const auto cb_ok = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 8 * kGiB);    // 4 GiB streamed <= 6 GiB

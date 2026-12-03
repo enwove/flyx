@@ -48,6 +48,7 @@ extern char** environ;
 using namespace flyx;
 
 extern "C" void flyx_test_delegate(const flyx_backend_api*);
+void set_profile_dir(const std::string& dir);
 
 namespace {
 
@@ -129,6 +130,7 @@ std::vector<flyx_seq_layout> g_seq_layouts;  // the layouts sessions were made o
 // Per-request plans: the model's experts a layer (the estimate's whole fit), memory() weights by the open's split
 // and the residency set since, set_expert_residency's calls and whether it refuses.
 int g_model_experts = 8;
+std::vector<int>* g_cost_fit_splits = nullptr;
 bool g_split_memory = false;
 int g_residency_calls = 0;
 bool g_residency_refuse = false;
@@ -321,6 +323,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   *out = {};
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  if (g_cost_fit_splits && opts->gpu_experts_plus_one)
+    g_cost_fit_splits->push_back(int(opts->gpu_experts_plus_one - 1));
   const int32_t dw = opts ? opts->draft_weights : FLYX_DRAFT_WEIGHTS_AUTO;
   uint64_t draft_b = 0, savings = 0;
   if (has_df) {
@@ -354,6 +358,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->offload_pageable_bytes = (total_exp - kept_exp) + (total_lay - kept_lay);
     if (g_mapped_experts) out->offload_pinned_bytes = total_exp - kept_exp;
     out->cpu_experts = g_cpu_experts && kept_e < g_model_experts;
+    if (kept_e < g_model_experts) out->cold_path = g_mapped_experts ? plan::kMapped : plan::kCpuPath;
   } else if (g_expert_caps || g_layer_caps) {
     const uint32_t requested = g_expert_caps ? opts->gpu_experts_plus_one : opts->gpu_layers_plus_one;
     int kept = requested ? std::min(int(requested - 1), g_model_experts) : g_model_experts;
@@ -381,6 +386,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
                          o.find("expert_path=exact") == o.npos;
     }
+    if (g_expert_caps && kept < g_model_experts)
+      out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
   out->window_kv_bytes_per_position = g_window_kv_row_bytes;
@@ -1828,6 +1835,62 @@ EngineOptions request_plans_options(const std::string& backend_options) {
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
 void request_plans_link_rate(const std::string& model, flyx_backend_api* delegated);
+
+void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
+  auto* facts_before = delegated->plan_facts;
+  static std::vector<int> splits;
+  delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+    *out = {};
+    out->path = 3;
+    g_cost_fit_splits = &splits;
+    return 0;
+  };
+  std::string err;
+  auto load = [&](const std::string& options) {
+    request_plans_setup();
+    g_mapped_experts = false;
+    g_model_experts = 512;
+    g_allocator_experts = 300;
+    g_expert_bytes = 1ull << 20;
+    g_free_vram = g_target_bytes + 300 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                  (32ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    EngineOptions eo = request_plans_options("cost_fit=on," + options);
+    eo.prefill_chunk = 0;
+    eo.ctx_given = true;
+    eo.plan_switch = "off";
+    splits.clear();
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    g_cost_fit_splits = nullptr;
+    return loaded;
+  };
+  check(load("cost_switch=off") && !splits.empty() && splits.front() >= 65 &&
+            std::find(splits.begin(), splits.end(), splits.front() - 65) != splits.end() &&
+            std::find(splits.begin(), splits.end(), 0) != splits.end(),
+        "cost fit visits splits 65 experts below the load and down to zero while K/V remains on the host: " + err);
+
+  const auto dir = std::filesystem::temp_directory_path() / "flyx-cost-fit-cache-test";
+  const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  set_profile_dir(dir.string());
+  auto records = [&] {
+    int count = 0;
+    for (const auto& f : std::filesystem::directory_iterator(dir))
+      if (f.path().filename().string().rfind("costfit-", 0) == 0) ++count;
+    return count;
+  };
+  check(load("cost_switch=on") && records() == 1 && load("cost_switch=on") && splits.empty(),
+        "cost fit persists and reuses a decision with the Strata cache on: " + err);
+  for (const std::string opt : {"off", "nocache"}) {
+    const std::string opts = "cost_switch=on,strata_profile=" + opt;
+    check(load(opts) && !splits.empty() && load(opts) && !splits.empty() && records() == 1,
+          "cost fit measures on each load without writing a record with strata_profile=" + opt + ": " + err);
+  }
+  set_profile_dir(saved_dir);
+  std::filesystem::remove_all(dir);
+  delegated->plan_facts = facts_before;
+}
 
 #if defined(_MSC_VER)
 __declspec(noinline)
@@ -5555,6 +5618,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (plans_only) {
+    cost_fit_splits(model, &delegated);
     request_plans(model, &delegated);
     request_widths(model, &delegated);
     request_widths_long(model);

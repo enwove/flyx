@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "core/plan/budget.h"
+#include "core/plan/chooser.h"
 
 namespace flyx::plan {
 
@@ -78,15 +79,16 @@ class ResidencyFitter {
     uint64_t pool_pinned = 0;
     uint64_t non_pool = 0;
   };
+  static bool maps_experts(const flyx_load_estimate& est) {
+    return est.cold_path == kMapped || est.cold_path == kHybrid;
+  }
   static OffloadHostBytes classify_offload(const flyx_load_estimate& est, Caps trial, Caps limits,
                                            uint64_t mapped_only_pinned = UINT64_MAX) {
     const uint64_t p = est.offload_pinned_bytes;
     const uint64_t q = est.offload_pageable_bytes;
-    const int n_exp = est.experts_per_layer > 0 ? est.experts_per_layer : limits[0];
     const int n_lay = est.dense_layers > 0 ? est.dense_layers : limits[1];
-    const bool has_mapped_experts = !est.cpu_experts && n_exp > 0 && trial[0] >= 0 && trial[0] < n_exp;
     const bool streams_layers = n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay;
-    if (!has_mapped_experts) return {0, p + q};
+    if (!maps_experts(est)) return {0, p + q};
     if (!streams_layers) return {p, q};
     const uint64_t mapped = mapped_only_pinned == UINT64_MAX ? 0 : std::min(p, mapped_only_pinned);
     return {mapped, (p - mapped) + q};
@@ -112,10 +114,9 @@ class ResidencyFitter {
         if (!estimate) return false;
         uint64_t mapped_only = UINT64_MAX;
         if constexpr (!std::is_same_v<std::decay_t<MappedPinned>, std::nullptr_t>) {
-          const int n_exp = estimate->experts_per_layer > 0 ? estimate->experts_per_layer : limits[0];
           const int n_lay = estimate->dense_layers > 0 ? estimate->dense_layers : limits[1];
-          if (available.pinned > available.pageable && !estimate->cpu_experts && n_exp > 0 && trial[0] >= 0 &&
-              trial[0] < n_exp && n_lay > 0 && trial[1] >= 0 && trial[1] < n_lay) {
+          if (available.pinned > available.pageable && maps_experts(*estimate) && n_lay > 0 && trial[1] >= 0 &&
+              trial[1] < n_lay) {
             mapped_only = mapped_pinned(trial[0]);
           }
         }

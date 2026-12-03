@@ -39,7 +39,7 @@ void expect(bool ok, const std::string& what) {
 // placement), unless expert_split_strict asks for the report before q8x.
 bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo) {
   const bool q8x = nvfp4_expert_file(d) && nvfp4_rounds_of(bo.kernels) == kNvfp4RoundsQ8 &&
-                   bo.kernels.moe_situ == kSituExact && bo.expert_cpu_gpu_order;
+                   bo.kernels.moe_situ == kSituExact && bo.cpu_uses_gpu_order();
   return bo.expert_split_strict || !q8x;
 }
 
@@ -2840,13 +2840,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
-  // ABI 72: the path these options take and, where auto chose it from the machine's rates (kept: no probe here), them.
-  out->cold_path = !bo.expert_direct ? int32_t(ExpertPath::cpu) : bo.expert_hybrid ? int32_t(ExpertPath::hybrid)
-                                                                                   : int32_t(ExpertPath::mapped);
+  // The resolved plan may fall back to CPU archives even when the options requested mapped pages.
+  if (offload.cold.pairs)
+    out->cold_path = int32_t(ExpertPath::cpu);
+  else if (offload.direct)
+    out->cold_path = int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped);
   if (bo.expert_path_chosen) {
     const PathRates r = expert_path_rates(bo);
     out->link_rate = r.link * 1e9;
-    out->cold_dot_rate = (bo.expert_cpu_gpu_order && bo.expert_cpu_kernels ? r.cpu_gpu : r.cpu_ggml) * 1e9;
+    out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
   // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
   out->comfort_margin_bytes =

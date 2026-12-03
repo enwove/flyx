@@ -30,7 +30,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->hybrid_mode_wide = out->path == 2 ? hybrid_mode_of(o->hybrid(), kHybridTakeWideRows) : 0;
     out->choice = 1;
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
-    out->cpu_gpu_order = m->opt.expert_cpu_gpu_order;
+    out->cpu_gpu_order = m->opt.cpu_uses_gpu_order();
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
     PathRates r{};
     uint64_t machine = 0;

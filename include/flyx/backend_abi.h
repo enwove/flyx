@@ -1254,8 +1254,8 @@ typedef struct {
    * to): a session whose rounds reach R rows (R >= 1) takes R * gather_row_bytes more.  Zero where no expert is
    * mapped. */
   uint64_t gather_row_bytes;
-  /* ABI 72: the cold-expert path these options take (1 mapped, 2 hybrid, 3 the CPU path; 0: none offloaded or not
-   * chosen by the machine's rates) and the rates auto chose it by, bytes/s (0: not measured): pinned host-to-device
+  /* ABI 72: the resolved cold-expert path, including placement fallbacks (1 mapped, 2 hybrid, 3 the CPU path;
+   * 0: no cold experts or unknown), and the rates auto chose it by, bytes/s (0: not measured): pinned host-to-device
    * copies, and the CPU's cold-expert dots in the options' order. */
   int32_t cold_path, cold_pad;
   double link_rate, cold_dot_rate;
