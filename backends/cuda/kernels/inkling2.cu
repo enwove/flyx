@@ -4059,23 +4059,62 @@ struct RelRoundCtas {
   int brief, stream;
 };
 
+// The far keys of a round's row (option attn_round_far): the key tiles of kRelRoundFarTile keys of a layer without
+// a sliding window that lie wholly beyond the bias extent of a row at position p, the tiles [0,
+// rel_round_far_tiles), none of whose pairs with the row takes a bias.  The row takes them on tensor cores
+// (k_rel_round_far) where they number `least` or more, and no key that way otherwise: by its own position alone,
+// so its keys divide the same way in a round of any rows, in a round of several sequences and in a round of its
+// own.  least 0: no row of the launch takes any.
+constexpr int kRelRoundFarTile = 32;
+__host__ __device__ inline int rel_round_far_tiles(int p, int rel_extent, int least) {
+  const int n = (p - rel_extent + 1) / kRelRoundFarTile;
+  return least > 0 && n >= least ? n : 0;
+}
+
+// A row's far tiles are dealt to kRelRoundFarSplits far splits, tile i to split i % kRelRoundFarSplits, each split's
+// tiles in their order one online softmax, whatever the GPU and the launch's rows.  RelRoundFar: where a launch's far
+// partials are (a row's kRelRoundFarSplits for each head: [maxima][sums][numerators: split x 128]; after the near
+// partials in the round's buffer) and its `least`; null and 0 in a launch without the far kernel.
+constexpr int kRelRoundFarSplits = 16;
+struct RelRoundFar {
+  float* part;
+  int least;
+};
+
+// A row's first near key (the key after its far tiles, or its window's first) and the far splits that hold its far
+// tiles.
+struct RelRoundSpan {
+  int first, far_used;
+};
+__device__ __forceinline__ RelRoundSpan rel_round_span(int p, int rel_extent, int window, int least) {
+  if (window > 0) return {max(0, p - window + 1), 0};
+  const int tiles = rel_round_far_tiles(p, rel_extent, least);
+  return {tiles * kRelRoundFarTile, min(tiles, kRelRoundFarSplits)};
+}
+
 // One warp finishes a head. Read the published partials through L2, including when a different CTA wrote them
-// earlier in this launch. The same lane owns splits {lane, lane + 32} irrespective of the finishing CTA or round size.
+// earlier in this launch. The same lane owns splits {lane, lane + 32} irrespective of the finishing CTA or round size;
+// the lanes 16..31, whose second split no launch has (kAttnRelMaxSplits), own the row's far split lane - 16 as
+// theirs (k_rel_round_far's partials, complete before a warp gets here): the near partials in their order, then
+// the far ones in theirs.
 __device__ __forceinline__ void rel_round_output(const float* part, const float* gate, int ld_gate, int nh, int row,
-                                                 int h, int splits, int used, Out out, int ld_out) {
+                                                 int h, int splits, int used, const float* far, int far_used, Out out,
+                                                 int ld_out) {
   constexpr int hd = 128;
   const int lane = threadIdx.x & 31;
   const float* pr = part + (size_t(row) * nh + h) * splits * (hd + 2);
+  const float* fr = far_used > 0 ? far + (size_t(row) * nh + h) * kRelRoundFarSplits * (hd + 2) : nullptr;
   const float ms0 = lane < used ? __ldcg(pr + lane) : -INFINITY;
   const float ls0 = lane < used ? __ldcg(pr + splits + lane) : 0.f;
-  const int lane1 = lane + 32;
-  const float ms1 = lane1 < used ? __ldcg(pr + lane1) : -INFINITY;
-  const float ls1 = lane1 < used ? __ldcg(pr + splits + lane1) : 0.f;
+  const int lane1 = lane + 32, far1 = lane - 16;
+  const bool has_far = far1 >= 0 && far1 < far_used;
+  const float ms1 = lane1 < used ? __ldcg(pr + lane1) : has_far ? __ldcg(fr + far1) : -INFINITY;
+  const float ls1 = lane1 < used ? __ldcg(pr + splits + lane1) : has_far ? __ldcg(fr + kRelRoundFarSplits + far1) : 0.f;
   float M = fmaxf(0.f, fmaxf(ms0, ms1));  // virtual zero-valued sink at logit 0
 #pragma unroll
   for (int k = 16; k; k >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, k));
   const float w0 = lane < used ? __expf(__fsub_rn(ms0, M)) : 0.f;
-  const float w1 = lane1 < used ? __expf(__fsub_rn(ms1, M)) : 0.f;
+  const float w1 = lane1 < used || has_far ? __expf(__fsub_rn(ms1, M)) : 0.f;
   const float L = __fadd_rn(warp_sum(__fadd_rn(__fmul_rn(ls0, w0), __fmul_rn(ls1, w1))), __expf(-M));
   float acc[4] = {};
   const int n0 = min(used, 32);
@@ -4093,6 +4132,13 @@ __device__ __forceinline__ void rel_round_output(const float* part, const float*
 #pragma unroll
     for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
   }
+#pragma unroll 4
+  for (int s = 0; s < far_used; ++s) {
+    const float f = __shfl_sync(0xffffffffu, w1, 16 + s);
+    const float* a = fr + 2 * kRelRoundFarSplits + s * hd + lane;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
+  }
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
     const int col = h * hd + g * 32 + lane;
@@ -4103,29 +4149,31 @@ __device__ __forceinline__ void rel_round_output(const float* part, const float*
   }
 }
 
-__global__ void k_rel_round_combine(const float* part, const float* gate, int ld_gate, int nh, int window, int splits,
-                                    const DevParams* P, int pos_add, Out out, int ld_out) {
+__global__ void k_rel_round_combine(const float* part, const float* gate, int ld_gate, int nh, int rel_extent,
+                                    int window, int splits, const DevParams* P, int pos_add, RelRoundFar far, Out out,
+                                    int ld_out) {
   pdl_trigger();
   const int row = blockIdx.y, warp = threadIdx.x >> 5;
   const int p = P->position + pos_add + row;
-  const int first = window > 0 ? max(0, p - window + 1) : 0;
-  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits, rel_round_used(first, p, splits),
-                   out, ld_out);
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, far.least);
+  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits,
+                   rel_round_used(span.first, p, splits), far.part, span.far_used, out, ld_out);
 }
 
 // rel_attention_seqs' reducer where the launch has no counters: grid (nkv, the launch's rows); a row's blocks
 // k_rel_round_combine's of its sequence's own launch (the launch's row of the partials, gate and out; the
 // sequence's position).
 __global__ void k_rel_round_combine_seqs(const RelSeq* seqs, const float* part, const float* gate, int ld_gate, int nh,
-                                         int window, int splits, Out out, int ld_out) {
+                                         int rel_extent, int window, int splits, RelRoundFar far, Out out,
+                                         int ld_out) {
   pdl_trigger();
   const int row = blockIdx.y, warp = threadIdx.x >> 5;
   const RelSeq s = seqs[row];
   if (s.rows <= 0) return;
   const int p = s.P->position + row - s.first;
-  const int first = window > 0 ? max(0, p - window + 1) : 0;
-  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits, rel_round_used(first, p, splits),
-                   out, ld_out);
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, far.least);
+  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits,
+                   rel_round_used(span.first, p, splits), far.part, span.far_used, out, ld_out);
 }
 
 // A lane's four values of a key's K and V as loaded; rel_round_widen makes of them what rel_load_kv<4, FP8> does.
@@ -4311,18 +4359,22 @@ __device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const fl
 // the others two at a time by rel_round_keys, their slots in the cache stepped from key to key instead of divided
 // out (caches whose slots step so: rel_round_steps).  The same operations on the same values in the same order as
 // the loop with its tests: the same bits.
+// far: in a launch with the far kernel (option attn_round_far) a row whose far tiles that kernel took starts at the
+// key after them (rel_round_span), and the warps that finish it merge its far partials after these (rel_round_output);
+// where the launch is a programmatic dependent of the far kernel's, they wait for that kernel first (pdl_wait).
 template <bool FP8, bool Lean>
 __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
                                                     const float* rel_bias, const float* sink, int ld_sink,
                                                     const float* gate, int ld_gate, int nh, int nkv, int rel_extent,
                                                     int window, float scale, const DevParams* P, int pos_add,
                                                     float* part, int splits, int* counts, const Out& out, int ld_out,
-                                                    int row, int kvh, int cta, RelRoundCtas dealt) {
+                                                    int row, int kvh, int cta, RelRoundCtas dealt, RelRoundFar far) {
   pdl_trigger();
   constexpr int hd = 128, heads = 3;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int p = P->position + pos_add + row;
-  const int first = window > 0 ? max(0, p - window + 1) : 0, first_tile = first / kRelRoundTile;
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, far.least);
+  const int first = span.first, first_tile = first / kRelRoundTile;
   const int used = rel_round_used(first, p, splits);
   const int ctas = p / kRelRoundTile - first_tile + 1 >= splits * kRelRoundLongTiles ? dealt.stream : dealt.brief;
   if (cta >= min(used, ctas)) return;
@@ -4360,16 +4412,16 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
   // The lean loop's run of a split: `count` keys in range from the warp's key n_lo on, and the next of them to
   // load: its position jn, its slot sn, whether it is its tile's second key of the warp, and how many are left.
   // From a tile's first key of the warp to its second is 8 positions, from there to the first of the split's next
-  // tile `far`; a ring's slot past its end is `ring_mod` slots too far (KvRef::slot_of; rel_round_steps: the
+  // tile `hop`; a ring's slot past its end is `ring_mod` slots too far (KvRef::slot_of; rel_round_steps: the
   // caches whose slots step so).
-  const int far = splits * kRelRoundTile - kRelRoundWarps;
+  const int hop = splits * kRelRoundTile - kRelRoundWarps;
   const int ring_mod = kv.ring - kv.ring_pad;
   int n_lo = 0, count = 0, jn = 0, sn = 0, odd = 0, left = 0;
   auto load_next = [&](RelRoundRaw<FP8>& w, float& bias) {
     if (left <= 0) return;
     rel_round_load<FP8>(kv, sn, kvh, nkv, lane, w);
     bias = bias_of(jn);
-    const int step = odd ? far : kRelRoundWarps;
+    const int step = odd ? hop : kRelRoundWarps;
     jn += step;
     sn += step;
     if (kv.ring > 0 && sn >= kv.ring) sn -= ring_mod;
@@ -4540,8 +4592,13 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
     }
   }
   __syncthreads();
-  if (finish && warp < heads)
-    rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, out, ld_out);
+  if (finish && warp < heads) {
+    // Launched abreast of the far kernel (dispatch_rel_attention), the row's far partials are complete once that
+    // kernel is: no other block of this one waits.
+    pdl_wait();
+    rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, far.part, span.far_used, out,
+                     ld_out);
+  }
 }
 
 // grid (rows, nkv, the larger of dealt's counts): a row's splits dealt over blocks (rel_round_gqa_block).
@@ -4550,10 +4607,10 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
     k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                     const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
                     const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out,
-                    RelRoundCtas dealt) {
+                    RelRoundCtas dealt, RelRoundFar far) {
   rel_round_gqa_block<FP8, Lean>(q, r_q, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
                                  scale, P, pos_add, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
-                                 blockIdx.z, dealt);
+                                 blockIdx.z, dealt, far);
 }
 
 // rel_attention_seqs' kernel at head dim 128, three query heads a KV head and relative dim 16: grid (the launch's
@@ -4564,7 +4621,7 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
     k_rel_round_gqa_seqs(const RelSeq* seqs, const float* q, const float* r_q, const float* rel_bias,
                          const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
                          int rel_extent, int window, float scale, float* part, int splits, int* counts, Out out,
-                         int ld_out, RelRoundCtas dealt) {
+                         int ld_out, RelRoundCtas dealt, RelRoundFar far) {
   const RelSeq s = seqs[blockIdx.x];
   if (s.rows <= 0) {
     pdl_trigger();
@@ -4572,7 +4629,302 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
   }
   rel_round_gqa_block<FP8, Lean>(q, r_q, s.kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
                                  scale, s.P, -s.first, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
-                                 blockIdx.z, dealt);
+                                 blockIdx.z, dealt, far);
+}
+
+// A block of the far kernel: a KV head's three query heads, a warp a head's rows, kRelRoundFarRows of them; over an
+// FP8 cache five warps more, which take the tiles' bytes to binary16 while the three compute (a tile's conversion is
+// as long as its tensor-core work: with the three warps doing both, 150K keys of Inkling-2-Mini take 573 us where
+// the float32 kernel takes 328 for one row).
+constexpr int kRelRoundFarRows = 16;
+__host__ __device__ constexpr int rel_round_far_threads(bool fp8) { return (fp8 ? 8 : 3) * 32; }
+
+// The far kernel's shared memory: two sets of a K and a V tile, and the queries' staging.
+constexpr size_t rel_round_far_smem() {
+  constexpr int HD = 128, LD = HD + 8;
+  return size_t(4 * kRelRoundFarTile + 3 * kRelRoundFarRows) * LD * sizeof(kv16);
+}
+
+// The far tiles of a round's rows (option attn_round_far; head dim 128, three query heads a KV head, no sliding
+// window, a cache of a slot a position): a block's work for the rows [row0, row0 + nrows) of one sequence (16 at
+// most), a KV head and one far split, k_rel_round_far's and k_rel_round_far_seqs' (the same code in both kernels).
+// A warp holds a query head's rows, rounded to binary16, in registers; the block takes the split's tiles split,
+// split + kRelRoundFarSplits, ... in their order, K and V of the next one arriving (cp.async; an FP8 tile's bytes
+// through the registers of the block's other warps, which convert them as the prompt passes' kernels do, the bytes
+// of the tile after it in flight meanwhile) while the three warps compute this one: QK^T
+// on mma.m16n8k16 (binary16 values, float32 sums), each logit fma(sum, scale, -sink), the row's running maximum, the
+// weights __expf(logit - maximum) summed in float32 and rounded to binary16 for PV on the tensor cores.  A row takes
+// the tiles its own position gives it (rel_round_far_tiles): in a tile another row of the group has and it has not,
+// its weights are zero and its maximum, sum and numerators stay as they were, so a row's partial is the same
+// whatever rows share its block (an MMA's sum for a row and a key reads that row and that key alone).  The block
+// leaves each of its rows that has a tile of the split one partial a head in `far` (maximum, sum, 128 numerators);
+// rel_round_output merges them after the near keys' partials.
+template <bool FP8>
+__device__ __forceinline__ void rel_round_far_block(unsigned char* sm_raw, const float* q, const KvRef& kv,
+                                                    const float* sink, int ld_sink, int nh, int nkv, int rel_extent,
+                                                    float scale, const DevParams* P, int pos_add, RelRoundFar far,
+                                                    int row0, int nrows, int kvh, int split) {
+  pdl_trigger();
+  constexpr int HD = 128, KT = kRelRoundFarTile, LD = HD + 8, NT = HD / 8, ST = KT / 8, F = kRelRoundFarSplits;
+  constexpr int RG = kRelRoundFarRows, TH = rel_round_far_threads(FP8);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const bool head = warp < 3;  // a warp with a query head's rows; the others only move K and V
+  const int h = kvh * 3 + warp;
+  const int p0 = P->position + pos_add + row0;
+  // The far tiles of this lane's two rows (g and g + 8 of the group), and the block's: the group's last row has the
+  // most.
+  int tiles[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = g + 8 * half;
+    tiles[half] = r < nrows ? rel_round_far_tiles(p0 + r, rel_extent, far.least) : 0;
+  }
+  const int most = rel_round_far_tiles(p0 + nrows - 1, rel_extent, far.least);
+  const int n = most > split ? (most - 1 - split) / F + 1 : 0;
+  if (n <= 0) return;
+
+  // Tile i of the block in set i & 1.
+  kv16(*Ks)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw);
+  kv16(*Vs)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw + size_t(2 * KT) * LD * sizeof(kv16));
+  kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(4 * KT) * LD * sizeof(kv16));
+
+  // An FP8 tile's bytes: 256 pieces of 16 dims of K and of V with their scales, in the registers of the warps
+  // without a head (PER pieces a thread at most).
+  constexpr int PIECES = KT * (HD / 16), MOVERS = TH > 96 ? TH - 96 : 1;
+  constexpr int PER = FP8 ? (PIECES + MOVERS - 1) / MOVERS : 1;
+  struct Piece {
+    uint4 k, v;
+    float ks, vs;
+  };
+  [[maybe_unused]] Piece next[PER];
+  [[maybe_unused]] auto fetch = [&](int i) {
+    const int ti = split + i * F;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+      const int x = tid - 96 + u * MOVERS;
+      if (x >= PIECES) break;
+      const int pos = ti * KT + (x >> 3);
+      const size_t at = (size_t(pos) * nkv + kvh) * HD + ((x & 7) << 4);
+      next[u].k = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + at);
+      next[u].v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) + at);
+      next[u].ks = kv.kscales(pos)[size_t(pos) * nkv + kvh];
+      next[u].vs = kv.vscales(pos)[size_t(pos) * nkv + kvh];
+    }
+  };
+  [[maybe_unused]] auto unpack = [&](int i) {
+    const int buf = i & 1;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+      const int x = tid - 96 + u * MOVERS;
+      if (x >= PIECES) break;
+      const int r = x >> 3, col = (x & 7) << 4;
+      const float ksc = next[u].ks, vsc = next[u].vs;
+      float kf[8], vf[8];
+      e4m3x4_to_float(next[u].k.x, kf);
+      e4m3x4_to_float(next[u].k.y, kf + 4);
+      e4m3x4_to_float(next[u].v.x, vf);
+      e4m3x4_to_float(next[u].v.y, vf + 4);
+      *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
+          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+      *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
+          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+      e4m3x4_to_float(next[u].k.z, kf);
+      e4m3x4_to_float(next[u].k.w, kf + 4);
+      e4m3x4_to_float(next[u].v.z, vf);
+      e4m3x4_to_float(next[u].v.w, vf + 4);
+      *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
+          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+      *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
+          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+    }
+  };
+  // A binary16 tile: 512 pieces of 8 values of K and of V, straight into its set.
+  [[maybe_unused]] auto issue = [&](int i) {
+    const kv16* Kc = static_cast<const kv16*>(kv.k);
+    const kv16* Vc = static_cast<const kv16*>(kv.v);
+    const int ti = split + i * F, buf = i & 1;
+    for (int x = tid; x < KT * (HD / 8); x += TH) {
+      const int r = x >> 4, c = (x & 15) << 3;
+      const size_t at = (size_t(ti * KT + r) * nkv + kvh) * HD + c;
+      cp_async16(&Ks[buf][r][c], Kc + at);
+      cp_async16(&Vs[buf][r][c], Vc + at);
+    }
+    cp_async_commit();
+  };
+  // The first tile's bytes on their way while the queries are staged.
+  if constexpr (FP8) {
+    if (!head) fetch(0);
+  } else {
+    issue(0);
+  }
+
+  // The block's queries in binary16, head after head, then each warp's rows into its registers.
+  for (int i = tid; i < 3 * RG * (HD / 2); i += TH) {
+    const int rr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = rr % RG, hh = kvh * 3 + rr / RG;
+    float2 v = make_float2(0.f, 0.f);
+    if (r < nrows) v = *reinterpret_cast<const float2*>(q + (size_t(row0 + r) * nh + hh) * HD + c);
+    *reinterpret_cast<__half2*>(&Qs[rr][c]) = __floats2half2_rn(v.x, v.y);
+  }
+  __syncthreads();
+  uint32_t q_reg[HD / 16][4];
+  if (head) {
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16)
+      ldmatrix_x4(q_reg[kk / 16], &Qs[warp * RG + (lane & 15)][kk + (lane >> 4) * 8]);
+  }
+
+  float o[NT][4];
+#pragma unroll
+  for (int nn = 0; nn < NT; ++nn) o[nn][0] = o[nn][1] = o[nn][2] = o[nn][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, sv[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = g + 8 * half;
+    sv[half] = head && r < nrows ? sink[size_t(row0 + r) * ld_sink + h] : 0.f;
+  }
+
+  // The block's tile i for this warp's rows: QK^T, the online softmax, PV.
+  auto run_tile = [&](int i) {
+    const int ti = split + i * F, buf = i & 1;
+    float s[ST][4];
+#pragma unroll
+    for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16) {
+#pragma unroll
+      for (int j = 0; j < ST; ++j) {
+        uint32_t b[2];
+        ldmatrix_x2(b, &Ks[buf][j * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+        mma_f16(s[j], q_reg[kk / 16], b);
+      }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const bool on = ti < tiles[half];
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = __fmaf_rn(v, scale, -sv[half]);
+          mx = fmaxf(mx, v);
+        }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float mnew = on ? fmaxf(m[half], mx) : m[half];
+      if (mnew > m[half]) {
+        const float alpha = __expf(__fsub_rn(m[half], mnew));
+        m[half] = mnew;
+        l[half] = __fmul_rn(l[half], alpha);
+#pragma unroll
+        for (int nn = 0; nn < NT; ++nn) {
+          o[nn][2 * half] = __fmul_rn(o[nn][2 * half], alpha);
+          o[nn][2 * half + 1] = __fmul_rn(o[nn][2 * half + 1], alpha);
+        }
+      }
+      // A row without the tile, or whose logits have all been -INFINITY so far: no weight.
+      const bool live = on && mnew > -INFINITY;
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = live ? __expf(__fsub_rn(v, mnew)) : 0.f;
+          l[half] = __fadd_rn(l[half], v);
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < KT; kk += 16) {
+      const int j = kk / 8;
+      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
+                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
+#pragma unroll
+      for (int nn = 0; nn < NT; ++nn) {
+        uint32_t b[2];
+        rel_ldmatrix_x2_trans(b, &Vs[buf][kk + (lane & 15)][nn * 8]);
+        mma_f16(o[nn], a, b);
+      }
+    }
+  };
+
+  if constexpr (FP8) {
+    // The warps without a head keep a tile ahead of the three: tile i + 1 into its set out of the registers, the
+    // bytes of tile i + 2 into the registers, while those compute tile i.
+    if (!head) {
+      unpack(0);
+      if (1 < n) fetch(1);
+    }
+    for (int i = 0; i < n; ++i) {
+      __syncthreads();  // tile i is in its set, and no warp reads the other set any more
+      if (head) {
+        run_tile(i);
+      } else if (i + 1 < n) {
+        unpack(i + 1);
+        if (i + 2 < n) fetch(i + 2);
+      }
+    }
+  } else {
+    for (int i = 0; i < n; ++i) {
+      cp_async_wait<0>();
+      __syncthreads();  // tile i is in its set, and no warp reads the other set any more
+      if (i + 1 < n) issue(i + 1);
+      run_tile(i);
+    }
+  }
+
+  if (!head) return;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
+    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+    if (tiles[half] <= split) continue;  // a row without a tile of this split: no partial
+    float* fr = far.part + (size_t(row0 + g + 8 * half) * nh + h) * F * (HD + 2);
+    if (t == 0) {
+      fr[split] = m[half];
+      fr[F + split] = sum;
+    }
+#pragma unroll
+    for (int nn = 0; nn < NT; ++nn)
+      *reinterpret_cast<float2*>(fr + 2 * F + split * HD + nn * 8 + 2 * t) =
+          make_float2(o[nn][2 * half], o[nn][2 * half + 1]);
+  }
+}
+
+// grid (the launch's groups of kRelRoundFarRows rows, nkv, kRelRoundFarSplits): rel_round_far_block.
+template <bool FP8>
+__global__ void __launch_bounds__(rel_round_far_threads(FP8))
+    k_rel_round_far(const float* q, KvRef kv, const float* sink, int ld_sink, int nh, int nkv, int rel_extent,
+                    float scale, const DevParams* P, int pos_add, RelRoundFar far, int rows) {
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  const int row0 = blockIdx.x * kRelRoundFarRows;
+  rel_round_far_block<FP8>(sm_raw, q, kv, sink, ld_sink, nh, nkv, rel_extent, scale, P, pos_add, far, row0,
+                           min(kRelRoundFarRows, rows - row0), blockIdx.y, blockIdx.z);
+}
+
+// rel_attention_seqs' far kernel: grid (the launch's rows, nkv, kRelRoundFarSplits); the blocks of a sequence's
+// rows first, first + kRelRoundFarRows, ... are k_rel_round_far's of the sequence's own launch for the group of rows
+// that starts there (the launch's rows of q, sink and the far partials; the sequence's position and cache), the
+// other rows' blocks do nothing.
+template <bool FP8>
+__global__ void __launch_bounds__(rel_round_far_threads(FP8))
+    k_rel_round_far_seqs(const RelSeq* seqs, const float* q, const float* sink, int ld_sink, int nh, int nkv,
+                         int rel_extent, float scale, RelRoundFar far) {
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  const int row = blockIdx.x;
+  const RelSeq s = seqs[row];
+  const int at = row - s.first;
+  if (s.rows <= 0 || at % kRelRoundFarRows != 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_round_far_block<FP8>(sm_raw, q, s.kv, sink, ld_sink, nh, nkv, rel_extent, scale, s.P, -s.first, far, row,
+                           min(kRelRoundFarRows, s.rows - at), blockIdx.y, blockIdx.z);
 }
 
 template <int HD, bool FP8>
@@ -4688,6 +5040,41 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
 // k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
 // rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
 constexpr int kAttnRelMaxSplits = 48;
+static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
+              "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
+
+// Option attn_round_far: the far rule's `least` for a round's launch over cache `kv` (0: the launch has no far
+// kernel): a layer without a sliding window over a cache of a slot a position, in a launch whose partial buffer
+// holds the far partials after `slots` near splits (a round's: kRoundSplits; a prompt pass's last rows have none).
+int rel_round_far_least(const Launch& L, bool slot_a_position, int rel_extent, int window, int splits, int slots) {
+  return window <= 0 && slot_a_position && rel_extent > 0 && splits >= slots + kRelRoundFarSplits
+             ? std::max(0, opts(L).attn_round_far)
+             : 0;
+}
+// The far kernel's launch before the near kernel's on the same stream, and what the near kernel takes of it.
+template <bool FP8>
+RelRoundFar launch_rel_round_far(const float* q, const KvRef& kv, const float* sink, int ld_sink, int nh, int nkv,
+                                 int rel_extent, int rows, float scale, const DevParams* P, int pos_add,
+                                 float* partial, int slots, int least, const Launch& L) {
+  static const bool ready = set_dynamic_smem(k_rel_round_far<FP8>, rel_round_far_smem());
+  if (least <= 0 || !ready) return {nullptr, 0};
+  const RelRoundFar far{partial + attention_partial_floats(rows, nh, 128, slots), least};
+  k_rel_round_far<FP8><<<dim3(ceil_div(rows, kRelRoundFarRows), nkv, kRelRoundFarSplits), rel_round_far_threads(FP8),
+                         rel_round_far_smem(), L.st>>>(q, kv, sink, ld_sink, nh, nkv, rel_extent, scale, P, pos_add,
+                                                       far, rows);
+  return far;
+}
+template <bool FP8>
+RelRoundFar launch_rel_round_far_seqs(const RelSeq* seqs, const float* q, const float* sink, int ld_sink, int nh,
+                                      int nkv, int rel_extent, int rows, float scale, float* partial, int slots,
+                                      int least, const Launch& L) {
+  static const bool ready = set_dynamic_smem(k_rel_round_far_seqs<FP8>, rel_round_far_smem());
+  if (least <= 0 || !ready) return {nullptr, 0};
+  const RelRoundFar far{partial + attention_partial_floats(rows, nh, 128, slots), least};
+  k_rel_round_far_seqs<FP8><<<dim3(rows, nkv, kRelRoundFarSplits), rel_round_far_threads(FP8), rel_round_far_smem(),
+                              L.st>>>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, scale, far);
+  return far;
+}
 
 // Whether the lean key loop takes a cache: its slots step from one key of a warp to its next (a slot a position; or
 // a ring without a sink that no step of a split laps).  Other caches take the loop with its tests.
@@ -4764,10 +5151,19 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
       const bool lean = opts(L).attn_round_lean && rel_round_steps(kv, slots);
       const RelRoundCtas dealt = rel_round_ctas(L, kv.fp8(), lean, rows, nkv, slots);
       const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
+      const int least = rel_round_far_least(L, kv.ring <= 0, rel_extent, window, splits, slots);
+      const RelRoundFar far = kv.fp8() ? launch_rel_round_far<true>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows,
+                                                                    scale, P, pos_add, partial, slots, least, L)
+                                       : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows,
+                                                                     scale, P, pos_add, partial, slots, least, L);
+      // Abreast of the far kernel (a programmatic dependent of it, sm_90 and later; not with option pdl=0): the
+      // blocks that merge a row wait for that kernel (rel_round_gqa_block).  With the reducer kernel the launches
+      // go one after the other.
+      const bool abreast = far.least > 0 && counts && opts(L).attn_round_far_abreast;
 #define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
-  k_rel_round_gqa<FP8_, LEAN_><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(                                                \
-      q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial,       \
-      slots, counts, dst, ld_out, dealt)
+  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, q, r, kv,       \
+                      rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial, \
+                      slots, counts, dst, ld_out, dealt, far)
       if (kv.fp8()) {
         if (lean) FLYX_REL_ROUND(true, true);
         else FLYX_REL_ROUND(true, false);
@@ -4777,8 +5173,8 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
       }
 #undef FLYX_REL_ROUND
       if (!counts)
-        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, window, slots, P, pos_add,
-                                                              dst, ld_out);
+        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, slots, P,
+                                                              pos_add, far, dst, ld_out);
       return;
     }
   }
@@ -4838,12 +5234,13 @@ bool launch_rel_gqa_seqs(const RelSeq* seqs, bool fp8, const float* q, const flo
 
 // dispatch_rel_attention's kernels for a round's rows (no prompt pass's, no key windows), each a launch for the
 // rows of every sequence: the table `seqs` (device memory) says whose a row is.  steps: every sequence's cache takes
-// the lean key loop (rel_round_steps).
+// the lean key loop (rel_round_steps); slot_a_position: none is a ring (rel_round_far_least).
 template <int HD>
 void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
                                  const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
                                  int d_rel, int rel_extent, int window, int rows, float scale, float* out, int ld_out,
-                                 float* partial, int splits, const Launch& L, bool q8, bool steps) {
+                                 float* partial, int splits, const Launch& L, bool q8, bool steps,
+                                 bool slot_a_position) {
   const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
   Out dst{};
   if (out) dst.y = out;
@@ -4858,10 +5255,16 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
       const bool lean = opts(L).attn_round_lean && steps;
       const RelRoundCtas dealt = rel_round_ctas(L, fp8, lean, rows, nkv, slots);
       const dim3 grid(rows, nkv, std::max(dealt.brief, dealt.stream));
+      const int least = rel_round_far_least(L, slot_a_position, rel_extent, window, splits, slots);
+      const RelRoundFar far = fp8 ? launch_rel_round_far_seqs<true>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows,
+                                                                    scale, partial, slots, least, L)
+                                  : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows,
+                                                                     scale, partial, slots, least, L);
+      const bool abreast = far.least > 0 && counts && opts(L).attn_round_far_abreast;  // as dispatch_rel_attention
 #define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
-  k_rel_round_gqa_seqs<FP8_, LEAN_><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(                                           \
-      seqs, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, slots, counts,  \
-      dst, ld_out, dealt)
+  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs, q,  \
+                      r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, slots,   \
+                      counts, dst, ld_out, dealt, far)
       if (fp8) {
         if (lean) FLYX_REL_ROUND_SEQS(true, true);
         else FLYX_REL_ROUND_SEQS(true, false);
@@ -4871,8 +5274,8 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
       }
 #undef FLYX_REL_ROUND_SEQS
       if (!counts)
-        k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, window, slots,
-                                                                   dst, ld_out);
+        k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, rel_extent,
+                                                                   window, slots, far, dst, ld_out);
       return;
     }
   }
@@ -5675,24 +6078,31 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
   const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
-  bool steps = true;
-  for (int i = 0; i < rows; ++i) steps = steps && (seqs[i].rows <= 0 || rel_round_steps(seqs[i].kv, slots));
+  bool steps = true, slot_a_position = true;
+  for (int i = 0; i < rows; ++i) {
+    steps = steps && (seqs[i].rows <= 0 || rel_round_steps(seqs[i].kv, slots));
+    slot_a_position = slot_a_position && (seqs[i].rows <= 0 || seqs[i].kv.ring <= 0);
+  }
   switch (hd) {
     case 32:
       dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                      slot_a_position);
       break;
     case 64:
       dispatch_rel_attention_seqs<64>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                      slot_a_position);
       break;
     case 128:
       dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                       slot_a_position);
       break;
     default:
       dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
-                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps);
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                       slot_a_position);
       break;
   }
   return true;

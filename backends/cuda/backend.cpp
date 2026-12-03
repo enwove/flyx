@@ -924,6 +924,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
+      kernel_whole_opt("attn_round_far", &KernelOptions::attn_round_far),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
@@ -1524,6 +1525,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
+    // pdl=0 given: no launch a programmatic dependent, the pair of a round's relative attention included.
+    resolved.kernels.attn_round_far_abreast = !resolved.pdl_given || resolved.kernels.pdl;
     if (const int n = gemm_tuning_guess_experts(resolved.kernels.tuning); n > 0 && !resolved.guess_k_given)
       resolved.kernels.guess_k = n;
     if (const int n = gemm_tuning_prefetch_experts(resolved.kernels.tuning); n > 0 && !resolved.prefetch_k_given)

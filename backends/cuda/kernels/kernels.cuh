@@ -199,6 +199,13 @@ struct KernelOptions {
   int attn_round_ctas = 0;    // ... the blocks a row's splits of one KV head are dealt over, 1 to the splits (48); 0:
                               // by the row's kind, the launch's rows and the blocks the GPU runs at once
                               // (rel_round_ctas).  Same bits
+  int attn_round_far = 128;   // ... a row of a layer without a sliding window takes its key tiles of 32 keys that lie
+                              // wholly beyond the bias extent on binary16 tensor cores (k_rel_round_far) where they
+                              // number this many or more (the row's own position decides), and the float32 kernel
+                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row
+  bool attn_round_far_abreast = true; // ... the float32 kernel a programmatic dependent of the far kernel (sm_90 and
+                              // later): it starts while the far kernel runs, and the blocks that merge a row wait
+                              // for it.  The backend: false with option pdl=0.  Same bits
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,

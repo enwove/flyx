@@ -1598,10 +1598,10 @@ constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
 // each placement's; exact: every placement's logits the resident ones bit for bit instead (the CPU path in the GPU's
 // order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).  all_on_cpu false: without the
 // placements that keep no expert on the GPU (a file whose logits the CPU path's own arithmetic moves past
-// cpu_kl_limit there).
+// cpu_kl_limit there).  chunk: the engines' prompt chunk (the prompt is one pass: no longer than it).
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
                        double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false,
-                       bool all_on_cpu = true) {
+                       bool all_on_cpu = true, int chunk = 32) {
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
@@ -1611,7 +1611,8 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
     if (!all_on_cpu && fusion.find("gpu_experts=0") != std::string::npos) continue;
     const std::string opts = "head_cert=0,blocks=packed," + extra + fusion;
-    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = opts});
+    auto e = load_engine(path.string(), "cuda",
+                         {.speculative = true, .lookup = true, .prefill_chunk = chunk, .backend_opts = opts});
     if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
       throw std::runtime_error("missing plain or three-draft test plan");
     const int vocab = e->model().desc().vocab;
@@ -4604,8 +4605,10 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
 // generic ones (fusion=0), with and without graphs.  The backend's report says each of those rounds ran its
 // sequences' rows together, in one launch for all of them where the layers are fused; a round with an adaptive plan
 // among its sequences', or of more than FLYX_MAX_ROWS rows, runs them one after the other.
-void test_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
-  std::printf("Inkling-2 rounds of several sequences (launch_batch)\n");
+// with: backend options every engine takes besides.
+void test_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
+                        const std::string& with = "") {
+  std::printf("Inkling-2 rounds of several sequences (launch_batch)%s\n", with.empty() ? "" : (", " + with).c_str());
   flyx_gen_params sampled = greedy_params();
   sampled.temperature = 0.8f;
   sampled.top_p = 0.9f;
@@ -4617,9 +4620,10 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
   seeded.temperature = 1.f;
   seeded.seed = 7;
   const flyx_gen_params greedy = greedy_params();
-  for (const std::string opts : {"", "fusion=0", "graphs=0"}) {
+  for (const std::string how : {"", "fusion=0", "graphs=0"}) {
+    const std::string opts = with.empty() || how.empty() ? with + how : with + "," + how;
     const std::string tag = opts.empty() ? "" : " (" + opts + ")";
-    const int rounds = opts.empty() ? 12 : 9;  // past the eighth, which captures the batch's graph
+    const int rounds = how.empty() ? 12 : 9;  // past the eighth, which captures the batch's graph
     {
       StderrCapture log(dir / "shared_rounds_plain.log");
       int together = 0;
@@ -4667,7 +4671,7 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
       const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
       check(ran == together, "plain decoding" + tag + ": every round of several sequences ran their rows together (" +
                                  std::to_string(ran) + " of " + std::to_string(together) + ")");
-      check(by_seq == (opts == "fusion=0" ? together : 0),
+      check(by_seq == (how == "fusion=0" ? together : 0),
             "plain decoding" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic " +
                 "ones' a launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
     }
@@ -4774,7 +4778,7 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
       const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
       check(ran == together, "DSpark" + tag + ": every round of several sequences with fixed widths ran their rows " +
                                  "together (" + std::to_string(ran) + " of " + std::to_string(together) + ")");
-      check(by_seq == (opts == "fusion=0" ? together : 0),
+      check(by_seq == (how == "fusion=0" ? together : 0),
             "DSpark" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a " +
                 "launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
     }
@@ -5387,6 +5391,47 @@ int main(int argc, char** argv) {
         auto ref = load_engine(heads_gguf.string(), "cpu_ref");
         check(same_tokens(fresh_gen(*lean, prompt, 24, false), fresh_gen(*ref, prompt, 24, false)),
               what + ": CUDA greedy == cpu_ref");
+        // The far key tiles of a global layer's rows on tensor cores (option attn_round_far; k_rel_round_far, and
+        // k_rel_round_far_seqs in rounds of several sequences), from the first tile on: this file's bias extent is
+        // 16, so a row from position 47 on has one.  After a prompt past that position: every row of a round's fused
+        // logits against the generic layers', a row of a round of four against the row of a round of its own after
+        // a rewind (test_fused_rounds); 150 tokens, plain and drafted by DSpark, greedy and sampled, token for token
+        // with the generic layers; rounds of several sequences against each sequence alone.
+        {
+          const std::string far = "attn_round_far=1";
+          const std::vector<int32_t> past = seeded_prompt(56, 11, 7);
+          test_fused_rounds(heads_gguf, what + ", far tiles", past, 1e-6, kCpuKlBf16Trunk, far + ",", false, false, 64);
+          auto far_plain = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far});
+          auto far_generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = far + ",fusion=0"});
+          auto far_drafted = load_engine(heads_gguf.string(), "cuda",
+                                         {.speculative = true,
+                                          .drafter = "dspark",
+                                          .drafter_files = {heads_dspark.string()},
+                                          .backend_opts = far});
+          for (bool sampled : {false, true}) {
+            const auto want = fresh_gen(*far_generic, prompt, 150, sampled);
+            const std::string how = sampled ? " (sampled)" : " (greedy)";
+            check(want.size() == 150 && same_tokens(fresh_gen(*far_plain, prompt, 150, sampled), want),
+                  what + ", far tiles: 150 tokens, the fused layers == the generic layers" + how);
+            check(same_tokens(fresh_gen(*far_drafted, prompt, 150, sampled), want),
+                  what + ", far tiles: DSpark's rounds == plain decoding" + how);
+          }
+          // An FP8 cache's far tiles (its keys and values rounded to binary16 a tile at a time).
+          auto far_fp8 = load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far});
+          auto far_fp8_generic =
+              load_engine(heads_gguf.string(), "cuda", {.kv = FLYX_KV_FP8, .backend_opts = far + ",fusion=0"});
+          auto far_fp8_drafted = load_engine(heads_gguf.string(), "cuda",
+                                             {.speculative = true,
+                                              .kv = FLYX_KV_FP8,
+                                              .drafter = "dspark",
+                                              .drafter_files = {heads_dspark.string()},
+                                              .backend_opts = far});
+          const auto want_fp8 = fresh_gen(*far_fp8_generic, prompt, 150, false);
+          check(want_fp8.size() == 150 && same_tokens(fresh_gen(*far_fp8, prompt, 150, false), want_fp8) &&
+                    same_tokens(fresh_gen(*far_fp8_drafted, prompt, 150, false), want_fp8),
+                what + ", far tiles, FP8 K/V: 150 tokens, the fused layers == the generic layers == DSpark's rounds");
+          test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string(), far);
+        }
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4
       // and Q8_0 layer, a placement's tokens and logits are the resident ones bit for bit, fused or not, the CPU's

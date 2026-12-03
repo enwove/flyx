@@ -6205,17 +6205,19 @@ void seqs_expect(const std::string& what, bool same) {
 // One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
 // counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
 void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters, const std::vector<RelSeqSpec>& specs,
-                   const std::string& sets) {
+                   const std::string& sets, int far = -1) {
   const int nh = c.nh, nkv = c.nkv, hd = c.hd, dr = c.d_rel, q_dim = nh * hd, kv_dim = nkv * hd;
   const int conv = 4, hist = conv - 1, ch_total = 2 * kv_dim + 64, splits = 64;
   const bool is_swa = c.window > 0;
   const float qk_clip = 6.f, rel_clip = 4.f, v_eps = 1e-6f, log_alpha = 0.25f;
   const int log_floor = 32;
   const std::string what = std::string(c.name) + (fp8 ? " fp8" : " f16") + (fused_sc ? "" : ", no fused ShortConv") +
-                           (counters ? "" : ", reducer kernel") + ", " + sets;
+                           (counters ? "" : ", reducer kernel") + ", " + sets +
+                           (far >= 0 ? ", far tiles from " + std::to_string(far) + " on" : "");
   seed("inkling2_rel_seqs", hd, c.window, int(fp8), int(fused_sc), int(specs.size()), specs[0].rows);
   KernelOptions o = opts(TL);
   if (c.per_head) o.attention = kAttnPerHead;
+  if (far >= 0) o.attn_round_far = far;  // -1: the option's default
   Launch LC = TL;
   LC.opt = &o;
   LC.round_rows = true;
@@ -6451,6 +6453,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     const Vec q_att = down(q2, q_floats), r_att = down(r2, r_floats), got = down(out2, q_floats);
     const double scale = 1.0 / std::sqrt(double(hd));
     double worst = 0.0;
+    bool far_rows = false;
     for (int i = 0; i < n; ++i) {
       const RelSeqSpec& q = specs[size_t(i)];
       const State& s = all[size_t(i)];
@@ -6491,9 +6494,13 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
           for (int d = 0; d < hd; ++d) want[size_t(hh) * hd + d] *= ops::sigmoid(gate[row * q_dim + hh * hd + d]);
         }
         worst = std::max(worst, relative_error(have, want));
+        // A row whose far key tiles the far kernel took (k_rel_round_far's rule): binary16 queries and weights.
+        const int tiles = (q.position + r - c.rel_extent + 1) / 32;
+        far_rows = far_rows || (c.hd == 128 && nh == 3 * nkv && dr == 16 && !c.per_head && c.window <= 0 && c.ring <= 0 &&
+                                o.attn_round_far > 0 && tiles >= o.attn_round_far);
       }
     }
-    const double tol = fp8 ? 5e-4 : 3e-5;
+    const double tol = far_rows ? (fp8 ? 3e-3 : 2e-3) : fp8 ? 5e-4 : 3e-5;
     std::printf("  %-4s %s: outputs vs float64, worst row rel err %.2e (tol %.0e)\n", worst <= tol ? "ok" : "FAIL",
                 what.c_str(), worst, tol);
     g_fail += !(worst <= tol);
@@ -6549,6 +6556,15 @@ void test_inkling2_rel_seqs() {
       rel_seqs_case(c, fp8, true, false, sets[1].second, sets[1].first);
       // a row over one key beside rows over thousands
       if (!c.ring) rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys");
+      // the far kernel of several sequences (k_rel_round_far_seqs): sequences with far tiles and without, a
+      // sequence's rows across a tile's end, rows of no sequence between them
+      if (c.hd == 128 && !c.ring) {
+        rel_seqs_case(c, fp8, true, true, sets[1].second, sets[1].first, 1);
+        rel_seqs_case(c, fp8, true, false, sets[1].second, sets[1].first, 1);
+        rel_seqs_case(c, fp8, true, true, sets[3].second, sets[3].first, 1);
+        rel_seqs_case(c, fp8, true, true, sets[4].second, sets[4].first, 2);
+        rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys", 30);
+      }
       // caches with a low-bit copy (2 bits: Inkling-2-Mini's; 3 bits) among caches without
       if (!c.ring && c.hd >= 64) {
         rel_seqs_case(c, fp8, true, true, {{3, 120, 0, false, false, 2}, {2, 497}, {4, 40, 1, false, false, 2}},
@@ -6614,11 +6630,14 @@ struct RelRoundCase {
   int nkv, rel_extent, window, ring, ring_pad, splits;
 };
 
-void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false) {
+// far: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
+// checks with that many far tiles the least a row takes on tensor cores.
+void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far = 0) {
   constexpr int hd = 128, dr = 16;
   const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;
   const std::string what = std::string(c.name) + (fp8 ? " fp8, " : " f16, ") + std::to_string(rows) + " rows at " +
-                           std::to_string(position) + (sink_inf ? ", a sink of +inf" : "");
+                           std::to_string(position) + (sink_inf ? ", a sink of +inf" : "") +
+                           (far ? ", far tiles from " + std::to_string(far) + " on" : "");
   seed("inkling2_rel_round", c.window, c.ring, c.splits, int(fp8), position, rows);
   const size_t cap = c.ring > 0 ? size_t(c.ring) : size_t(position + rows + 16), e = cap * kv_dim;
   // the cache: every slot a key (e4m3: no NaN code)
@@ -6665,10 +6684,14 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     std::vector<uint8_t> f32;
     Q8Rows q8;
   };
+  int least = 0;  // option attn_round_far of the runs
+  bool abreast = true;  // the float32 kernel a programmatic dependent of the far kernel (not with option pdl=0)
   auto run = [&](bool lean, int ctas, bool counters, int at, int n, const DevParams* Pn) {
     KernelOptions o = opts(TL);
     o.attn_round_lean = lean;
     o.attn_round_ctas = ctas;
+    o.attn_round_far = least;
+    o.attn_round_far_abreast = abreast;
     Launch L = TL;
     L.opt = &o;
     L.round_rows = true;
@@ -6716,6 +6739,46 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   seqs_expect(what + ": the split counters zero after the launches",
               std::all_of(counts.begin(), counts.end(), [](int v) { return v == 0; }));
 
+  // The far kernel beside the float32 kernel.  A row's far tiles by the kernels' rule, on the host: a launch has
+  // the far kernel on a layer without a window, over a cache of a slot a position, with room for the far partials.
+  auto far_tiles = [&](int p) {
+    const int tiles = (p - c.rel_extent + 1) / 32;
+    return c.window <= 0 && c.ring <= 0 && c.splits >= 64 && tiles >= far ? tiles : 0;
+  };
+  Got got_far;
+  int rows_far = 0;
+  if (far > 0) {
+    least = far;
+    got_far = run(true, 0, true, 0, rows, P);
+    bool forms = same(run(false, 48, true, 0, rows, P), got_far);
+    for (int ctas : {1, 5}) forms = same(run(true, ctas, true, 0, rows, P), got_far) && forms;
+    seqs_expect(what + ": the float32 kernel's forms beside the far kernel (float32 and 8-bit rows)", forms);
+    abreast = false;
+    const bool in_turn = same(run(true, 0, true, 0, rows, P), got_far) && same(run(false, 48, true, 0, rows, P), got_far);
+    abreast = true;
+    seqs_expect(what + ": the float32 kernel after the far kernel == abreast of it (float32 and 8-bit rows)", in_turn);
+    seqs_expect(what + ": with the reducer kernel, both loops",
+                run(true, 0, false, 0, rows, P).f32 == got_far.f32 && run(false, 48, false, 0, rows, P).f32 == got_far.f32);
+    bool row_alone = true, near = true;
+    for (int i = 0; i < rows; ++i) {
+      DevParams* Pi = params(position + i);
+      const Got one = run(true, 0, true, i, 1, Pi);
+      const size_t at = size_t(i) * q_dim * 4, n = size_t(q_dim) * 4;
+      row_alone = row_alone && std::memcmp(one.f32.data(), got_far.f32.data() + at, n) == 0;
+      cudaFree(Pi);
+      if (far_tiles(position + i) > 0) ++rows_far;
+      else near = near && std::memcmp(got_far.f32.data() + at, want.f32.data() + at, n) == 0;
+    }
+    seqs_expect(what + ": each row alone == the row in the round", row_alone);
+    seqs_expect(what + ": the " + std::to_string(rows - rows_far) + " rows without far tiles the bytes of the float32 " +
+                    "kernel alone, " + std::to_string(rows_far) + " rows with",
+                near);
+    const auto after = down_i(TL.scratch->round_count, size_t(rows) * nkv);
+    seqs_expect(what + ": the split counters zero after the launches",
+                std::all_of(after.begin(), after.end(), [](int v) { return v == 0; }));
+    least = 0;
+  }
+
   // Against the float64 attention on the same q, r and cache.
   if (!sink_inf) {
     const size_t total = size_t(position + rows);
@@ -6738,10 +6801,12 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     const Vec q32 = down(d_q, size_t(rows) * q_dim), r32 = down(d_r, size_t(rows) * nh * dr);
     const Vec s32 = down(d_sink, size_t(rows) * nh), g32 = down(d_gate, size_t(rows) * q_dim);
     const Vec rb32 = down(d_rb, size_t(c.rel_extent) * dr);
-    std::vector<float> got(size_t(rows) * q_dim);
+    std::vector<float> got(size_t(rows) * q_dim), got2(far > 0 ? got.size() : 0);
     std::memcpy(got.data(), want.f32.data(), got.size() * 4);
+    if (far > 0) std::memcpy(got2.data(), got_far.f32.data(), got2.size() * 4);
     const double scale = 1.0 / std::sqrt(double(hd));
-    double worst = 0.0;
+    // worst: the float32 kernel's rows; worst_far: the rows with far tiles in the launch with the far kernel
+    double worst = 0.0, worst_far = 0.0;
     for (int i = 0; i < rows; ++i) {
       Vec ref(static_cast<size_t>(q_dim));
       const Vec have(got.begin() + ptrdiff_t(i) * q_dim, got.begin() + ptrdiff_t(i + 1) * q_dim);
@@ -6752,11 +6817,22 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
         for (int d = 0; d < hd; ++d) ref[size_t(hh) * hd + d] *= ops::sigmoid(g32[size_t(i) * q_dim + hh * hd + d]);
       }
       worst = std::max(worst, relative_error(have, ref));
+      if (far > 0 && far_tiles(position + i) > 0)
+        worst_far = std::max(worst_far, relative_error(Vec(got2.begin() + ptrdiff_t(i) * q_dim,
+                                                           got2.begin() + ptrdiff_t(i + 1) * q_dim),
+                                                       ref));
     }
     const double tol = fp8 ? 5e-4 : 3e-5;
     std::printf("  %-4s %s: outputs vs float64, worst row rel err %.2e (tol %.0e)\n", worst <= tol ? "ok" : "FAIL",
                 what.c_str(), worst, tol);
     g_fail += !(worst <= tol);
+    if (rows_far > 0) {
+      // binary16 queries and weights on the far tiles: the prompt passes' tolerance
+      const double tol_far = fp8 ? 3e-3 : 2e-3;
+      std::printf("  %-4s %s: the rows with far tiles vs float64, worst row rel err %.2e (tol %.0e)\n",
+                  worst_far <= tol_far ? "ok" : "FAIL", what.c_str(), worst_far, tol_far);
+      g_fail += !(worst_far <= tol_far);
+    }
   }
   for (void* ptr : std::initializer_list<void*>{d_k, d_v, d_ks, d_vs, d_q, d_r, d_gate, d_rb, d_sink, part, out, P})
     cudaFree(ptr);
@@ -6797,6 +6873,36 @@ void test_inkling2_rel_round() {
     rel_round_case(three, fp8, 700, 6);
     rel_round_case(global, fp8, 2000, 4, true);
     rel_round_case(wide, fp8, 3000, 2, true);
+  }
+}
+
+// k_rel_round_far beside k_rel_round_gqa (option attn_round_far): a round's rows whose key tiles beyond the bias
+// extent the far kernel takes on tensor cores, the float32 kernel the keys after them.  Each row alone == the row in
+// its round, byte for byte (a row's far tiles are its own position's: rows before the first far tile, across it,
+// across a tile's end; 1 to 16 rows); the float32 kernel's forms and the reducer kernel beside it the same bytes,
+// and the float32 kernel launched after the far kernel instead of abreast of it;
+// the rows that take no far tile, and every row of a launch without the far kernel (a sliding window; partials
+// without room for the far ones), the bytes of the float32 kernel alone; the 8-bit rows with the float32 ones; the
+// counters left at zero; the rows with far tiles against the float64 attention within the prompt passes' tolerance
+// (binary16 queries and weights).  Fewer far tiles than far splits and thousands; the option's default; a head whose
+// every logit is -inf; binary16 and FP8 caches.
+void test_inkling2_rel_round_far() {
+  std::printf("inkling2 k_rel_round_far: a round's far key tiles on tensor cores\n");
+  const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
+  const RelRoundCase wide{"window 1024", 2, 1024, 1024, 1104, 0, 64};
+  const RelRoundCase three{"global, 3 splits", 2, 64, 0, 0, 0, 3};
+  for (bool fp8 : {false, true}) {
+    for (int position : {80, 95, 120, 300, 570, 2000, 5003})
+      for (int rows : {1, 2, 16}) rel_round_case(global, fp8, position, rows, false, 1);
+    rel_round_case(global, fp8, 9000, 5, false, 1);
+    rel_round_case(global, fp8, 3000, 7, false, 40);
+    // the option's default: rows across the first position that takes far tiles (64 + 128 * 32 - 1), and past it
+    for (int position : {4150, 4159, 5003}) rel_round_case(global, fp8, position, 16, false, 128);
+    for (int rows : {1, 3, 16}) rel_round_case(global8, fp8, 6200, rows, false, 128);
+    rel_round_case(global8, fp8, 6200, 9, false, 1);
+    rel_round_case(global, fp8, 2000, 4, true, 1);
+    rel_round_case(wide, fp8, 3000, 3, false, 1);
+    rel_round_case(three, fp8, 2000, 2, false, 1);
   }
 }
 

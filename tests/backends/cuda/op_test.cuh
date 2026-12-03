@@ -417,6 +417,7 @@ void test_inkling2_rel_prep_kv_sc();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_seqs();
 void test_inkling2_rel_round();
+void test_inkling2_rel_round_far();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
 void test_moe_prompt_fast();
