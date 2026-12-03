@@ -336,17 +336,17 @@ __device__ __forceinline__ void attn_res_mix_own(const AttnResRow& row, int M, i
   }
 }
 
-template <int NQ, int CL = 1, bool Lean = false>
+template <int NQ, bool Lean = false>
 __device__ __forceinline__ void attn_res_mix_row(const AttnResRow& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
   const int M = row.n_blocks + int(row.pushed != nullptr) + 1;
   __shared__ float alpha[NQ][kMaxResStates];
-  attn_res_weights<NQ, CL, Lean>(row, M, queries, H, vec4, alpha);
+  attn_res_weights<NQ, 1, Lean>(row, M, queries, H, vec4, alpha);
   if (vec4 && ((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0)
-    attn_res_mix_channels<CL, 4>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
-                                 reinterpret_cast<float4*>(out), row.stride / 4);
+    attn_res_mix_channels<1, 4>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
+                                reinterpret_cast<float4*>(out), row.stride / 4);
   else
-    attn_res_mix_channels<CL, 4>(row, M, H, alpha, out0, out, row.stride);
+    attn_res_mix_channels<1, 4>(row, M, H, alpha, out0, out, row.stride);
 }
 
 template <int NQ, bool Lean>
@@ -360,7 +360,7 @@ __device__ __forceinline__ void attn_res_mix_block(const float* __restrict__ ban
                                       reinterpret_cast<uintptr_t>(queries)) & 15u) == 0;
   const int query = q0 + int(blockIdx.y);
   float* dest = out + size_t(query) * stride + offset;
-  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+  attn_res_mix_row<NQ, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
 }
 
 template <int NQ>
