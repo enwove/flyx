@@ -2250,6 +2250,17 @@ struct BatchPass {
   // run_batch says so: a kernel on a sequence's own state ran a launch a sequence (the generic layers; caches one
   // launch does not take together) where the round's tables give one launch for every sequence's rows.
   mutable bool by_sequence = false;
+  // launch_batch sets rows_graph while it captures the rows' pass as a graph of the rows alone, which the rounds of
+  // other sequences launch too: nothing one sequence launches for itself may be in it.  What launches such a thing in
+  // run_batch calls own_launch first: in that capture it throws (the capture ends without a graph) and own_refused
+  // says so.
+  bool rows_graph = false;
+  mutable bool own_refused = false;
+  void own_launch() const {
+    if (!rows_graph) return;
+    own_refused = true;
+    throw std::logic_error("run_batch: a sequence's own launch in a graph of the round's rows");
+  }
 };
 // run_batch's parts: the whole round, or its three parts apart, for a round whose rows' pass launches nothing of a
 // sequence's own (a stack of relative-position attention with its tables: launch_batch keeps that pass as a graph
@@ -2258,6 +2269,9 @@ struct BatchPass {
 // context).
 enum BatchPart { kBatchRound, kBatchBefore, kBatchRows, kBatchAfter };
 void run_batch(const BatchPass& bp, BatchPart part = kBatchRound);
+// Whether a target's node is of the rows' pass (kBatchRows): a block on every row, a tap of the rows, the AttnRes
+// bank's and the loop's nodes.  The others are each sequence's own (its accept and commit, a drafter's context).
+bool rows_node(const flyx_node& n);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
 // sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
 // anything of the batch is queued.

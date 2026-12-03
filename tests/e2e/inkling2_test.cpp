@@ -4517,9 +4517,12 @@ long shared_rounds_by_sequence(const std::string& log) {
 // drafts (Engine::widths), plain decoding (0) among them.  fixed: instead, every round's sequences run these widths
 // (as many sequences as widths, so the rows are the same round after round), the sequence at the lowest address
 // always among them (the backend's lead: its buffers hold the rows), the others and the order still by the seed.
-// Returns the rounds launched together.
+// led (with fixed): the lead is a sequence like the others, in some rounds and out of others, and each sequence's
+// count of the rounds it led (the lowest address among the round's) is written there.  Returns the rounds launched
+// together.
 int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& widths,
-                 const std::string& what, int rounds, uint32_t seed, const std::vector<int>& fixed = {}) {
+                 const std::string& what, int rounds, uint32_t seed, const std::vector<int>& fixed = {},
+                 std::vector<int>* led = nullptr) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   auto must = [&](bool ok, const char* at) {
@@ -4568,6 +4571,7 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
     if (std::less<const flyx_seq*>()(together[i].s->seq(), together[lead].s->seq())) lead = i;
   std::mt19937 rng(seed);
   auto pick = [&](uint32_t below) { return uint32_t(rng() % below); };
+  if (led) led->assign(n, 0);
   int launched = 0, same = 0, total = 0;
   for (int r = 0; r < rounds; ++r) {
     // The round's sequences, in the order they are given: the first `shared` of a shuffle together, of the rest
@@ -4576,7 +4580,7 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
     for (size_t i = 0; i < n; ++i) order[i] = i;
     for (size_t i = n; i > 1; --i) std::swap(order[i - 1], order[pick(uint32_t(i))]);
     const size_t shared = fixed.empty() ? 2 + pick(uint32_t(n - 1)) : fixed.size();
-    if (!fixed.empty())  // the lead among the round's sequences, at a place of the seed's
+    if (!fixed.empty() && !led)  // the lead among the round's sequences, at a place of the seed's
       std::swap(*std::find(order.begin(), order.end(), lead), order[pick(uint32_t(shared))]);
     std::vector<size_t> who;       // the sequences that run this round
     std::vector<flyx_plan*> plan;  // each one's plan
@@ -4606,6 +4610,12 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
     for (size_t k = 0; k < shared; ++k) {
       seqs.push_back(together[who[k]].s->seq());
       gens.push_back(&together[who[k]].g);
+    }
+    if (led) {
+      size_t first = 0;
+      for (size_t k = 1; k < shared; ++k)
+        if (std::less<const flyx_seq*>()(seqs[k], seqs[first])) first = k;
+      ++(*led)[who[first]];
     }
     must(api->launch_batch(plan.data(), seqs.data(), gens.data(), int32_t(shared)) == 0, "launch_batch");
     ++launched;
@@ -4920,13 +4930,26 @@ std::pair<long, long> shared_rounds_graphs(const std::string& log) {
 // A shared round's rows are a graph of their own, kept by the lead sequence, the rows and the target, for whichever
 // sequences the rows are: five sequences, three of them a round (the lead and two others, in an order of the
 // seed's), the rounds' rows the same round after round.  One graph, launched for every round once it is made, for
-// plain decoding and for DSpark sequences whose widths change places; each sequence what it gets alone.
+// plain decoding and for DSpark sequences whose widths change places; each sequence what it gets alone.  Then the
+// lead comes and goes like the others (any three of five more sequences a round): a graph for each sequence that
+// leads kGraphWarmHits rounds, made in its eighth and launched for its every round after, the rounds others lead
+// between them from theirs.  A graph launched for other sequences than it was made with writes nothing of the
+// ones that left: every sequence, whichever rounds it sat out, ends in the state of its twin's rounds alone
+// (mixed_rounds' checkpoints).
 void test_shared_rows_graph(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  constexpr int kGraphWarmHits = 8;  // BatchRounds': the launch of a key that captures its graph
+  const std::vector<std::vector<int32_t>> prompts = {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11),
+                                                     seeded_prompt(9, 50, 13), seeded_prompt(14, 70, 17),
+                                                     seeded_prompt(18, 90, 19)};
   for (const bool drafted : {false, true}) {
     const std::string what = drafted ? "DSpark 1, 2 and 2 by turns, the rows one graph"
                                      : "plain sequences that come and go, the rows one graph";
+    const std::string turns = drafted ? "DSpark 1, 2 and 2 by turns, the lead coming and going"
+                                      : "plain sequences, the lead coming and going";
+    const std::vector<int> widths = drafted ? std::vector<int>{1, 2, 2} : std::vector<int>{0, 0, 0};
     StderrCapture log(dir / "shared_rows_graph.log");
-    int together = 0;
+    int stays = 0, goes = 0;
+    std::vector<int> led;
     {
       LoadOpts o{.prefill_chunk = 32, .verbose = 1};
       if (drafted) {
@@ -4936,17 +4959,24 @@ void test_shared_rows_graph(const std::filesystem::path& dir, const std::string&
         o.drafter_files = {dspark};
       }
       auto e = load_engine(model, "cuda", o);
-      together = mixed_rounds(e.get(),
-                              {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                               seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19)},
-                              {0}, what, 40, 20261206u,
-                              drafted ? std::vector<int>{1, 2, 2} : std::vector<int>{0, 0, 0});
+      stays = mixed_rounds(e.get(), prompts, {0}, what, 40, 20261206u, widths);
+      // (This seed's 64 rounds: whichever of the five sequences have the lowest addresses, the second to lead leads
+      // 14 rounds or more, so two graphs at least are made and launched again after rounds of another lead.)
+      goes = mixed_rounds(e.get(), prompts, {0}, turns, 64, 20261213u, widths, &led);
     }
     const std::string report = log.finish();
     const auto [graphed, captured] = shared_rounds_graphs(report);
-    check(shared_rounds_reported(report) == together && captured == 1 && graphed >= together - 8,
-          what + ": captured once, then launched for every round's sequences (" + std::to_string(graphed) + " of " +
-              std::to_string(together) + " rounds from " + std::to_string(captured) + " graph)");
+    long graphs = 0, from_graphs = 0;  // of the rounds whose lead comes and goes
+    for (const int rounds : led) {
+      graphs += rounds >= kGraphWarmHits;
+      from_graphs += std::max(0, rounds - (kGraphWarmHits - 1));
+    }
+    check(shared_rounds_reported(report) == stays + goes && captured == 1 + graphs &&
+              graphed == stays - (kGraphWarmHits - 1) + from_graphs,
+          what + ": captured once, then launched for every round's sequences; " + turns + ": a graph for each of " +
+              std::to_string(graphs) + " leads, launched whenever it leads again (" + std::to_string(graphed) +
+              " of " + std::to_string(stays + goes) + " rounds from " + std::to_string(captured) + " graphs)");
+    check(graphs >= 2, turns + ": two sequences and more led rounds enough for a graph of theirs");
   }
 }
 

@@ -2377,16 +2377,14 @@ bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx
 }
 
 // Whether a round's rows run apart from what each sequence launches itself (run_batch's parts): the plan's target is
-// the rows' nodes (blocks, taps, the AttnRes bank's and the loop's) up to the head, then the sequences' own nodes,
-// and its relative attention and MoE blocks run fused, their launches on a sequence's state through the round's
-// tables.
+// the rows' nodes (rows_node: blocks, taps, the AttnRes bank's and the loop's) up to the head, then the sequences'
+// own nodes, and its blocks between the embedding and the head are relative attention and MoE blocks that run
+// fused, their launches on a sequence's state through the round's tables.
 bool rows_apart(const flyx_plan* p) {
   bool head = false, own = false;
   for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
     const flyx_node& n = p->nodes[k];
-    const bool rows = n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_RES_RESET ||
-                      n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
-    if (!rows) {
+    if (!rows_node(n)) {
       own = true;
       continue;
     }
@@ -2394,7 +2392,10 @@ bool rows_apart(const flyx_plan* p) {
     const Block* b = p->block[k];
     if (n.kind != FLYX_NODE_RUN || !b) continue;
     if (std::holds_alternative<HeadBlock>(*b)) head = true;
-    else if (!std::holds_alternative<EmbedBlock>(*b) && generic_impl(p->impl[k])) return false;
+    else if (std::holds_alternative<EmbedBlock>(*b)) continue;
+    else if (generic_impl(p->impl[k]) ||
+             !(std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b)))
+      return false;
   }
   return head;
 }
@@ -2614,6 +2615,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
             if (q->dv.body && q->dv.skip_noop) q->dv.skip_noop = false, any = true;
           return any;
         };
+        bp.rows_graph = rows_only;  // (the capture of the rows alone refuses a sequence's own launch: own_launch)
         bool ok = capture_graph(B.st, record, &c.graph);
         GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         if ((!ok || size.bodies_unknown) && inline_canvas()) {
@@ -2622,9 +2624,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           ok = capture_graph(B.st, record, &c.graph);
           size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         }
-        // A graph of the rows that holds a sequence's own launch after all (a layer that is not fused, a kernel
-        // without a launch for all rows) is not kept, nor made again: the model's rounds keep their whole graphs.
-        const bool keeps = !(rows_only && bp.by_sequence);
+        bp.rows_graph = false;
+        // A pass of the rows that came to a sequence's own launch after all (a layer that is not fused, a kernel
+        // without a launch for all rows) made no graph, and is not captured again: the model's rounds keep their
+        // whole graphs.
+        const bool keeps = !(rows_only && bp.own_refused);
         if (!keeps) B.rows_graphs = false;
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes kGraphWarmHits times more before the next capture).

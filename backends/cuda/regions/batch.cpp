@@ -425,12 +425,6 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
   }
 }
 
-// A node of the rows' pass: a block on every row, a tap of the rows, the AttnRes bank's and the loop's nodes.
-bool rows_node(const flyx_node& n) {
-  return n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_RES_RESET ||
-         n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
-}
-
 }  // namespace
 
 bool batch_takes(const flyx_plan* p) {
@@ -445,6 +439,11 @@ bool batch_takes(const flyx_plan* p) {
     }
   }
   return true;
+}
+
+bool rows_node(const flyx_node& n) {
+  return n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_RES_RESET ||
+         n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
 }
 
 void run_batch(const BatchPass& bp, BatchPart part) {
