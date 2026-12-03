@@ -3,10 +3,132 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 
+#include "core/interfaces/options.h"
+#include "core/plan/budget.h"
 #include "core/plan/request_plan.h"
 
 namespace flyx::plan {
+
+namespace {
+
+// The host arena and checkpoint slabs align each allocation (CUDA's checkpoint_align).
+uint64_t host_aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
+
+JointShape::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn, bool fp8, std::string_view store) {
+  const uint64_t heads = kv.n_kv, dim = kv.head_dim;
+  const uint64_t exact_row = heads * dim * (fp8 ? 1 : sizeof(uint16_t));
+  const uint64_t scales = fp8 ? heads * sizeof(float) : 0;
+  const int keep = attn.token_budget / attn.group_size;
+  JointShape::QsaArena arena{(keep + 1) * attn.group_size, exact_row, exact_row, scales};
+  const bool auto_q4 = (store.empty() || store == "auto") && !fp8 &&
+                       dim >= 32 && dim <= 256 && (dim & (dim - 1)) == 0;
+  if (auto_q4 || store == "q4_0" || store == "k8v4") {
+    const uint64_t q4 = heads * (dim / flyx_block_values(FLYX_DT_GGML_Q4_0)) * flyx_block_bytes(FLYX_DT_GGML_Q4_0);
+    const uint64_t k8_block = std::min<uint64_t>(dim, 64);
+    arena.value_row = q4;
+    arena.key_row = store != "k8v4" ? q4 :
+                    fp8 ? exact_row : heads * (dim / k8_block) * (sizeof(uint16_t) + k8_block);
+    const uint64_t window = uint64_t(keep) * attn.group_size;
+    // Packed arenas checkpoint their trailing window in exact precision.
+    arena.checkpoints = 2 * FLYX_CHECKPOINTS *
+                        (host_aligned(window * exact_row) + host_aligned(window * scales));
+  }
+  return arena;
+}
+
+}  // namespace
+
+JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate& est, int method, int bits,
+                             bool kv_fp8, std::string_view options) {
+  JointShape s;
+  std::vector<bool> sparse(size_t(d.n_states), false);
+  const auto store = interfaces::backend_opt_get(options, "qsa_host_store");
+  s.kv_bytes = est.target_kv_bytes_per_position;
+  uint64_t qsa_index_fallback = 0, qsa_kv_sum = 0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
+    const flyx_attn_block& a = d.blocks[i].attn;
+    if (a.index_state >= 0 && a.index_state < d.n_states)
+      qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
+    if (a.kv < 0 || a.kv >= d.n_states) continue;
+    const flyx_state& st = d.states[a.kv];
+    sparse[size_t(a.kv)] = true;
+    const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
+    s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
+    if (a.group_size > 0 && a.token_budget >= a.group_size && a.n_kv > 0 && a.head_dim > 0) {
+      ++s.qsa_states;
+      ++s.qsa_layers;
+      s.qsa_group = a.group_size;
+      s.qsa_keep = std::max(s.qsa_keep, a.token_budget / a.group_size);
+      qsa_kv_sum += 2ull * st.n_kv * head;
+      s.qsa_group_bytes = 2.0 * a.group_size * st.n_kv * head;
+      s.qsa_arenas.push_back(qsa_arena(st, a, kv_fp8, store));
+    }
+  }
+  if (method != FLYX_KV_READ_ALL) {
+    // A low-bit copy exists only for an ordinary, single-layer cache that shares stagings with another row of
+    // the same size. Sparse caches stay out of these tiers even when QSA hosting is disabled.
+    std::vector<const flyx_state*> ordinary;
+    std::map<uint64_t, int> row_counts;
+    auto row = [](const flyx_state& st) { return uint64_t(st.n_kv) * st.head_dim; };
+    for (int i = 0; i < d.n_states; ++i) {
+      const auto& st = d.states[i];
+      if (st.kind != FLYX_STATE_KV || st.draft || st.window > 0 || st.layers != 1 || sparse[size_t(i)]) continue;
+      ordinary.push_back(&st);
+      ++row_counts[row(st)];
+    }
+    for (const auto* kv : ordinary) {
+      if (row_counts[row(*kv)] < 2) continue;
+      const uint64_t codes = uint64_t(kv->n_kv) * copy_words(kv->head_dim, bits ? bits : 2) * sizeof(uint32_t);
+      const uint64_t scales = uint64_t(kv->n_kv) * sizeof(uint32_t);
+      s.copy_rows.push_back({codes, scales});
+      s.copy_bytes += 2 * (codes + scales);
+    }
+    s.states = int(s.copy_rows.size());
+    if (s.states) s.copy_bytes /= uint64_t(s.states);
+  }
+  s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
+  s.qsa_tile_rows = est.qsa_tile_rows;
+  const auto host = interfaces::backend_opt_get(options, "qsa_host");
+  s.qsa_host = host == "1" ? JointShape::QsaHost::on
+                           : host == "0" ? JointShape::QsaHost::off : JointShape::QsaHost::automatic;
+  s.qsa_stage = interfaces::backend_opt_get(options, "qsa_stage") == "1";
+  if (s.qsa_states) {
+    s.qsa_kv_bytes = (est.qsa_host_bytes_per_position ? est.qsa_host_bytes_per_position : qsa_kv_sum) /
+                     uint64_t(s.qsa_states);
+    if (est.qsa_host_bytes_per_position)
+      s.qsa_group_bytes = double(s.qsa_group) * double(est.qsa_host_bytes_per_position) / double(s.qsa_layers);
+  }
+  return s;
+}
+
+JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate& est, int ctx,
+                             const JointCandidate& candidate) {
+  JointHostBill bill;
+  bill.ordinary = uint64_t(ctx - candidate.device_positions) *
+      (est.target_kv_bytes_per_position - std::min(est.target_kv_bytes_per_position, shape.qsa_bytes));
+  // The dry layout keeps room for speculative rows. The open may negotiate wider rounds in addition to this minimum.
+  const uint64_t capacity = uint64_t(ctx) + 2 * FLYX_MAX_ROWS;
+  if (est.qsa_host_bytes_per_position && shape.qsa_host != JointShape::QsaHost::off &&
+      (shape.qsa_host == JointShape::QsaHost::on || candidate.device_positions < ctx)) {
+    for (const auto& arena : shape.qsa_arenas) {
+      if (ctx <= arena.sink) continue;
+      bill.qsa += host_aligned(capacity * arena.key_row) + host_aligned(capacity * arena.value_row) +
+                  2 * host_aligned(capacity * arena.scale_row) + arena.checkpoints;
+    }
+  }
+  const int copies = int(shape.copy_rows.size());
+  const int hosted = std::min(candidate.copies_host, copies);
+  const uint64_t code_positions = (capacity + 31) / 32 * 32;  // whole Strata code tiles
+  for (int i = 0; i < copies; ++i) {
+    if ((i + 1) * hosted / copies == i * hosted / copies) continue;
+    const auto& row = shape.copy_rows[size_t(i)];
+    bill.copies += 2 * (host_aligned(code_positions * row.codes) + host_aligned(capacity * row.scales));
+  }
+  return bill;
+}
 
 void joint_lengths(int ctx, int lengths[3]) {
   const int c = std::max(1, ctx);

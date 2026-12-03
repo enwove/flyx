@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "backends/common/snapshot_format.h"
@@ -20,6 +21,7 @@
 #include "core/grammar/grammar.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
+#include "core/plan/joint_fit.h"
 #include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"
@@ -1462,14 +1464,76 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
 }
 
-// A QSA layer's K/V in host memory (qsa_host=1: qsa_cache.cu), its selected groups read through the device's cache:
-// the tokens and state of full residency, bit for bit.  qwen4_moe keeps 2 groups of 4 (12 positions below sink, 16
-// cache slots): from a 45-token prompt in passes of 32, 360 tokens fetch and evict groups every round, the ring's
-// window the smallest and the default, slots kept by recent use or not, greedy and sampled, its MTP layer drafting
-// (Gate 4), and given-draft chain and tree rounds with a snapshot, a restore and a rewind (check_rounds).  Then through
-// the backend's calls: 300 rounds the same tokens, the state after them byte for byte, a snapshot of each placement
-// loaded into the other going on as it would, and the prompt's checkpoint restored after them (the ring and the cache
-// read back from host memory) giving the same 300 tokens again.
+// Compare the pre-open layout charges with the allocator on the opened model.
+void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, bool mixed = false) {
+  const auto opt = [](const char* host, const char* store) {
+    return std::string("wide=0,pageable_kv=off,qsa_stage=0,qsa_host=") + host + ",qsa_host_store=" + store;
+  };
+  const auto open = [&](const std::string& options, flyx_load_estimate* est) {
+    flyx_open_options oo{};
+    oo.max_ctx = 128;
+    oo.options = options.c_str();
+    if (est) require(api->estimate_load(&desc, &oo, 0, 0, est) == 0, api->last_error());
+    flyx_bmodel* model = nullptr;
+    require(api->open(&desc, &oo, &model) == 0, api->last_error());
+    return std::unique_ptr<flyx_bmodel, decltype(api->close)>(model, api->close);
+  };
+  const auto size = [&](flyx_bmodel* model, const flyx_seq_layout& layout) {
+    flyx_seq_size s{};
+    require(api->seq_size(model, &layout, &s) == 0, api->last_error());
+    return s;
+  };
+  const auto resident = open(opt("0", "exact"), nullptr);
+  for (const char* host : {"0", "1", "auto"}) {
+    for (const char* store : {"exact", "q4_0"}) {
+      if (mixed && (std::string_view(host) != "0" || std::string_view(store) != "exact")) continue;
+      const auto options = opt(host, store);
+      flyx_load_estimate est{};
+      const auto model = open(options, &est);
+      for (int method : {FLYX_KV_READ_ALL, FLYX_KV_STRATA}) {
+        const int bits = method == FLYX_KV_STRATA ? 2 : 0;
+        const auto shape = plan::joint_cache_shape(desc, est, method, bits, false, options);
+        if (!mixed) require(shape.qsa_sink() == 12, "the host bill fixture has a 12-position QSA sink");
+        for (int ctx : {11, 12, 13, 128}) {
+          for (int device : {0, ctx}) {
+            if (mixed && (ctx != 128 || device != 0)) continue;
+            const flyx_seq_layout probe{ctx, device, method, bits, INT32_MAX};
+            const int copies = size(model.get(), probe).copies;
+            if (mixed && method == FLYX_KV_STRATA)
+              require(copies == 2, "only the two dense caches in the mixed fixture have Strata copies");
+            for (int cap : {0, 1}) {
+              plan::JointRequest req;
+              req.ctx = ctx;
+              req.room = UINT64_MAX;
+              req.max_positions = device;
+              req.max_device_copies = cap;
+              const auto candidate = plan::joint_candidate(shape, req, 0, {});
+              auto layout = probe;
+              layout.copy_host = std::max(0, copies - cap);
+              const auto actual = size(model.get(), layout);
+              const auto base = size(resident.get(), {ctx, device, FLYX_KV_READ_ALL});
+              const auto bill = plan::joint_host_bill(shape, est, ctx, candidate);
+              const std::string name = options + ", context " + std::to_string(ctx) + ", device " +
+                  std::to_string(device) + ", method " + std::to_string(method) + ", copy cap " + std::to_string(cap);
+              check(candidate.fits && candidate.copies_gpu + candidate.copies_host == copies &&
+                        candidate.copies_host == layout.copy_host,
+                    name + ": pre-open copy count agrees with CUDA");
+              // Remove mapped K/V and the fixed checkpoints and buffers. With every copy hosted, there is no
+              // optional host backing for a resident copy that overlaps the prefill slab or the staging pool.
+              if (!mixed || cap == 0) {
+                const auto extra = int64_t(actual.host - actual.host_mapped) - int64_t(base.host - base.host_mapped);
+                check(extra == int64_t(bill.qsa + bill.copies),
+                      name + ": host storage pre-open " + std::to_string(bill.qsa + bill.copies) +
+                          " bytes, CUDA " + std::to_string(extra));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   auto opt = base_opts("cuda", fused);
@@ -1480,6 +1544,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
+  test_joint_cache_bills(plain.api(), plain.model().desc());
   const auto small = plain.plan_for_capacity(5120);
   check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
         "shortening below the device split keeps the full plan's rounded QSA reads");
@@ -1667,6 +1732,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   mixed.n_states = int(states.size());
   mixed.blocks = mixed_blocks.data();
   mixed.n_blocks = int(mixed_blocks.size());
+  test_joint_cache_bills(api, mixed, true);
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;
@@ -1695,6 +1761,8 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
         "the packed QSA arena makes pageable_kv=auto spill ordinary K/V at the same pinned budget");
 }
 
+// A QSA layer's K/V in host memory through the device cache: the tokens, checkpoints and restores of full residency,
+// bit for bit, with greedy and sampled decoding, MTP, and given-draft chain and tree rounds.
 void test_qsa_host(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   std::vector<int32_t> prompt;

@@ -1975,12 +1975,15 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
   }
 
   for (const auto mode : {std::string_view("forced"), std::string_view("pool only"), std::string_view("auto"),
-                          std::string_view("forced copy")}) {
+                          std::string_view("sparse copy"), std::string_view("padded")}) {
+    const bool short_ctx = mode == "sparse copy" || mode == "padded";
     const os::ScopedHostMemoryForTest warm_host([mode] {
       os::HostMemory m;
       m.total = m.host_total = m.cgroup_limit = 32ull << 30;
-      m.available = m.cgroup_available = m.cgroup_non_file_available = (mode == "forced" ? 3ull : 1ull) << 30;
-      if (mode == "forced copy") m.available = m.cgroup_available = m.cgroup_non_file_available = 1ull << 20;
+      const uint64_t ordinary_room = (mode == "forced" ? 2ull << 30 : 0) + (4ull << 20);
+      m.available = m.cgroup_available = m.cgroup_non_file_available = ordinary_room;
+      if (mode == "sparse copy") m.available = m.cgroup_available = m.cgroup_non_file_available = 8ull << 10;
+      if (mode == "padded") m.available = m.cgroup_available = m.cgroup_non_file_available = 72ull << 10;
       m.host_available = m.cgroup_pinnable_available = 12ull << 30;
       m.cgroup_current = 29ull << 30;
       m.cgroup_kernel = m.cgroup_kernel_reclaimable = 9ull << 30;
@@ -1990,26 +1993,30 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
     request_plans_setup();
     g_allocator_experts = -1;
     g_expert_bytes = 2ull << 30;
-    g_pinned_only_offload = mode == "pool only" || mode == "forced copy";
+    g_pinned_only_offload = mode == "pool only" || short_ctx;
     g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
-    g_qsa_host_row = 128ull << 10;
+    g_qsa_host_row = 256;  // the exact store in the mock doubles the row
     g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
                   (mode == "auto" ? 10240 : 1024) * g_seq_per_ctx_bytes + (16ull << 20) +
                   plan::device_reserve(g_total_vram, os::gpu_memory_paged());
-    opt = request_plans_options(mode == "auto" ? "qsa_host=auto" : "qsa_host=1");
+    opt = request_plans_options(mode == "auto" ? "qsa_host=auto,qsa_host_store=exact" :
+                                               "qsa_host=1,qsa_host_store=exact");
+    opt.kv = FLYX_KV_16;
     static bool found_split;
     found_split = false;
-    if (mode == "forced copy") {
+    if (mode == "sparse copy") {
       opt.backend_options = "qsa_host=0";
       opt.kv_method = "strata:2";
       opt.kv_copy_gpu = 0;
+    }
+    if (short_ctx) {
       opt.verbose = true;
       log::set_sink([](log::Level, std::string_view msg) {
         found_split |= msg.starts_with("flyx: joint fit for the target:");
       });
     }
     opt.drafter = "none";
-    opt.max_ctx = 16384;
+    opt.max_ctx = short_ctx ? 128 : 16384;
     opt.ctx_given = true;
     opt.kv_ram = -1;
     opt.ram_reserve = 0;
@@ -2025,18 +2032,19 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free, uint64_t total,
                                   flyx_load_estimate* e) {
         const int rc = hook_estimate_load(d, o, free, total, e);
-        if (!rc && e->offload_pageable_bytes) e->offload_pageable_bytes = 512ull << 20;
+        if (!rc && e->offload_pageable_bytes) e->offload_pageable_bytes = 2ull << 20;
         return rc;
       };
     Engine e;
     const bool loaded = e.load(model, opt, &err);
-    if (mode == "forced copy") log::set_sink(nullptr);
+    if (short_ctx) log::set_sink(nullptr);
     delegated.open = hook_open;
     delegated.estimate_load = hook_estimate_load;
     const bool lowered = first_open > 0 && first_open < 5;
-    check(loaded && (mode == "auto" ? lowered : !lowered) && !found_split,
+    check(loaded && (mode == "auto" ? lowered : !lowered) && found_split == (mode == "sparse copy"),
           "warm driver pool: " + std::string(mode == "auto" ? "a fully resident candidate needs no auto QSA arena"
-                                            : mode == "forced copy" ? "forced copies must fit ordinary RAM"
+                                            : mode == "sparse copy" ? "a sparse cache has no copy to charge"
+                                            : mode == "padded" ? "the QSA arena needs room for the padded positions"
                                             : "the QSA arena must fit ordinary RAM beside the offload") +
               " (" + std::string(mode) + ", first cap " + std::to_string(first_open) + "): " + err);
   }

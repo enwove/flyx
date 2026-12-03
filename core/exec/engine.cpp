@@ -413,10 +413,9 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
 // priced FP8 K/V's QSA layers as binary16 (#140's cost_fit, before 00744d73).
 plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
                              bool kv_fp8, std::string_view options) {
-  plan::JointShape s;
   const flyx_model_desc& d = model.desc();
+  plan::JointShape s = plan::joint_cache_shape(d, est, method, bits, kv_fp8, options);
   double experts = 0;
-  uint64_t qsa_kv_sum = 0;
   for (const flyx_node& n : model.round_program(0, -1, false)) {
     if (n.block < 0 || n.block >= d.n_blocks) continue;
     if (d.blocks[n.block].kind == FLYX_BLOCK_MOE) {
@@ -429,55 +428,9 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
       s.topk = f.top_k;
       s.experts = std::max(s.experts, f.n_experts);
       experts += bytes / f.n_experts;
-    } else if (d.blocks[n.block].kind == FLYX_BLOCK_ATTN) {
-      const flyx_attn_block& a = d.blocks[n.block].attn;
-      if (!a.has_indexer || a.group_size <= 0 || a.token_budget <= 0 || a.n_kv <= 0 || a.head_dim <= 0) continue;
-      ++s.qsa_states;
-      s.qsa_group = a.group_size;
-      s.qsa_keep = a.token_budget / a.group_size;
-      const uint64_t row = uint64_t(a.n_kv) * uint64_t(a.head_dim) * (kv_fp8 ? 1u : 2u);
-      const uint64_t scales = kv_fp8 ? uint64_t(a.n_kv) * sizeof(float) : 0u;
-      qsa_kv_sum += 2 * (row + scales);
     }
   }
   if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
-  if (s.qsa_states) s.qsa_kv_bytes = qsa_kv_sum / uint64_t(s.qsa_states);
-  for (int i = 0; i < d.n_states; ++i) {
-    const flyx_state& st = d.states[i];
-    if (st.kind == FLYX_STATE_KV && !st.draft && st.window == 0) s.states += std::max(1, st.layers);
-  }
-  s.copy_bytes = method == FLYX_KV_READ_ALL ? 0 : plan::copy_position_bytes(d, bits ? bits : 2);
-  s.kv_bytes = est.target_kv_bytes_per_position;
-  uint64_t qsa_index_fallback = 0;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
-    const flyx_attn_block& a = d.blocks[i].attn;
-    if (a.kv >= 0 && a.kv < d.n_states) {
-      const flyx_state& st = d.states[a.kv];
-      const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
-      s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
-    }
-    if (a.index_state >= 0 && a.index_state < d.n_states)
-      qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
-    if (a.kv >= 0 && a.kv < d.n_states && a.group_size > 0) {  // the prior (joint_fit.h)
-      const flyx_state& st = d.states[a.kv];
-      ++s.qsa_layers;
-      s.qsa_group = a.group_size;
-      s.qsa_keep = std::max(s.qsa_keep, a.token_budget / a.group_size);
-      s.qsa_group_bytes = 2.0 * a.group_size * st.n_kv * (kv_fp8 ? st.head_dim + 4.0 : st.head_dim * 2.0);
-    }
-  }
-  s.qsa_bytes += est.qsa_index_bytes_per_position ? est.qsa_index_bytes_per_position : qsa_index_fallback;
-  s.qsa_tile_rows = est.qsa_tile_rows;
-  const auto host = interfaces::backend_opt_get(options, "qsa_host");
-  s.qsa_host = host == "1" ? plan::JointShape::QsaHost::on
-                           : host == "0" ? plan::JointShape::QsaHost::off : plan::JointShape::QsaHost::automatic;
-  s.qsa_stage = interfaces::backend_opt_get(options, "qsa_stage") == "1";
-  if (est.qsa_host_bytes_per_position > 0) {
-    if (s.qsa_states > 0) s.qsa_kv_bytes = est.qsa_host_bytes_per_position / uint64_t(s.qsa_states);
-    if (s.qsa_layers > 0 && s.qsa_group > 0)
-      s.qsa_group_bytes = double(s.qsa_group) * double(est.qsa_host_bytes_per_position) / double(s.qsa_layers);
-  }
   return s;
 }
 
@@ -1816,15 +1769,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const auto& [e, host_left] = *estimate;
           auto candidate = plan::joint_candidate(shape, req, n, {e.weights_bytes, e.min_runtime_bytes});
           if (!candidate.fits) return candidate;
-          const int ctx = std::max(1, req.ctx);
-          const uint64_t ordinary_kv = uint64_t(ctx - candidate.device_positions) *
-              (e.target_kv_bytes_per_position - std::min(e.target_kv_bytes_per_position, shape.qsa_bytes));
-          const uint64_t qsa = shape.hosts_qsa(candidate.device_positions, ctx)
-                                   ? uint64_t(ctx) * e.qsa_host_bytes_per_position : 0;
+          const auto bill = plan::joint_host_bill(shape, e, std::max(1, req.ctx), candidate);
           // The arena and hosted low-bit copies use ordinary RAM. Only mapped K/V can reuse the driver pool.
-          const uint64_t non_pool = qsa + uint64_t(ctx) * candidate.copies_host * shape.copy_bytes;
-          candidate.fits = host_left.fits(tiers.pageable_host ? 0 : ordinary_kv,
-                                         non_pool + (tiers.pageable_host ? ordinary_kv : 0));
+          candidate.fits = host_left.fits(tiers.pageable_host ? 0 : bill.ordinary,
+                                         bill.qsa + bill.copies + (tiers.pageable_host ? bill.ordinary : 0));
           return candidate;
         },
         all);
