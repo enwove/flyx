@@ -4944,14 +4944,8 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
                       const RelWindow& win, bool q8 = false) {
   if (d_rel > 64 || (q8 && (out || win.state || HD % 32 || !FP8))) return false;
-  const int k_lo = win.state ? win.k_lo : 0;
-  const int k_hi = win.state ? win.k_hi : INT_MAX;
-  const int first_win = win.state ? int(win.first) : 1;
-  const int last_win = win.state ? int(win.last) : 1;
-  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
-                                           : Out{nullptr, nullptr, nullptr};
   // Option attn_far_tiles: where the caller lends the pass a softmax state (RelWindow::far_state), the far kernel
-  // takes the key tiles beyond the bias extent first, and the kernel below goes on from the state it leaves.
+  // takes the key tiles beyond the bias extent first, and the pass's other kernel goes on from the state it leaves.
   float* state = win.state;
   int far = 0;
   if constexpr (HD == 128) {
@@ -4967,6 +4961,12 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
       }
     }
   }
+  const int k_lo = win.state ? win.k_lo : 0;
+  const int k_hi = win.state ? win.k_hi : INT_MAX;
+  const int first_win = win.state ? int(win.first) : 1;
+  const int last_win = win.state ? int(win.last) : 1;
+  const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
+                                           : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     // Option attn_gqa_block: a KV head's query group in one block, 32 rows of each head, unless this GPU's table gives
     // the shape another block ([[rel_flash]]: a head a block, or the group with 64 rows of each head, the wide
