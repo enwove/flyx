@@ -88,7 +88,7 @@ struct Carve {
 // >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
 // planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  size_t planes_at, size_t round_q8, Scratch* s) {
+                  size_t planes_at, const ScratchRoom& room, Scratch* s) {
   Carve c{base};
   const bool first = planes_at != kPlanesStaged;
   s->planes_rows = std::min(rows, 16);
@@ -116,8 +116,8 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
   // and <=16 rows.
   Carve cq{work};
-  // A round's rows: 16 of k_max, or a group launch's inputs where they take more (round_q8).
-  s->q8_round_cap = std::max(size_t(16) * k_max, (round_q8 + 31) / 32 * 32);
+  // A round's rows: 16 of k_max, or a group launch's inputs where they take more (ScratchRoom::round_q8).
+  s->q8_round_cap = std::max(size_t(16) * k_max, (room.round_q8 + 31) / 32 * 32);
   const size_t q8 = std::max(size_t(std::max(rows, 16)) * k_max, s->q8_round_cap);
   s->q8 = cq.take<int8_t>(q8, 256);
   s->q8_scale = cq.take<float>(q8 / 32, 16);  // 16-byte aligned: k_round_blocks_warps reads 4 groups' at once
@@ -178,16 +178,16 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 }  // namespace
 
 size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at,
-                     size_t round_q8) {
+                     const ScratchRoom& room) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, round_q8, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, room, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4, size_t planes_at, size_t round_q8) {
+                      bool need_q4, size_t planes_at, const ScratchRoom& room) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, round_q8, &s);
+  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, room, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);

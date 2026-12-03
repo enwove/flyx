@@ -363,7 +363,7 @@ void rmsnorm_q8_inputs(const NormRows* in, int inputs, int rows, int n, const La
   // The inputs' rows one after the other, laid out as a round's (split_out's q8 rows of each input).
   const Scratch& sc = scratch(L);
   check_fits(size_t(inputs) * rows * n, sc.q8_round_cap, "a group's inputs in 8 bits");
-  Out o{nullptr, nullptr, nullptr, nullptr};
+  Out o{};  // the 8-bit rows alone, each member by its name
   o.q8 = sc.q8;
   o.q8_d = sc.q8_scale;
   o.q8_sums = sc.q8_sums;

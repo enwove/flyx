@@ -337,15 +337,19 @@ struct Scratch {
 // room for the runs of K of prefill GEMMs in 8 bits side by side (else they
 // take them in turn).  planes_at: where the 1..16-row GEMMs' planes lie (a
 // session's round set's first, carved where its arena starts: build_seq).
-// round_q8: the values a round stages in 8 bits at most (Scratch::q8_round_cap), where that is more than 16 rows of
-// k_max (a group launch's inputs: gemm_blocks_round_group).
+// room: what the scratch holds beyond that, each by its name (ScratchRoom).
 // scratch_carve() does no device work; scratch_in() also sets the tiles'
 // counters to zero, which memory that starts zeroed already has.
+struct ScratchRoom {
+  // The values a round stages in 8 bits at most (Scratch::q8_round_cap), where that is more than 16 rows of k_max (a
+  // group launch's inputs: gemm_blocks_round_group).
+  size_t round_q8 = 0;
+};
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true, size_t planes_at = kPlanesStaged, size_t round_q8 = 0);
+                     bool need_q4 = true, size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                       bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged,
-                      size_t round_q8 = 0);
+                      const ScratchRoom& room = {});
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                    size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
