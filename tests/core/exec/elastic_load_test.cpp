@@ -93,6 +93,7 @@ bool g_cpu_experts = false;  // a split of fewer than every expert takes the CPU
 bool g_auto_cpu_path = false;
 int g_cpu_path_opens = 0;
 uint64_t g_dspark_bytes = 300ull << 20;
+uint64_t g_eagle4_bytes = 0;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
 int g_allocator_experts = -1;
@@ -329,6 +330,7 @@ uint8_t g_seen_round_adaptive_off = 0;
 uint8_t g_seen_device_reserve_set = 0;
 int32_t g_seen_n_round_drafters = 0;
 int32_t g_est_same_model_nolookup_drafters = -1;
+std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
 flyx_round_drafter_plan g_seen_round_drafters[4]{};
 // Offload drafter evaluation test hooks (ABI 76 mapped read metrics, deterministic per-round delay, adaptive tracking).
 double g_mapped_read_bytes_per_ms = 0.0;
@@ -403,6 +405,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   }
   if (has_mtp) draft_b += g_mtp_bytes;
   if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
+  if (has_block(desc, FLYX_BLOCK_EAGLE4)) draft_b += g_eagle4_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
     int kept_e =
@@ -503,6 +506,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       }
     }
     if (has_d) g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+  }
+  if (!g_est_quiet && opts && opts->n_round_drafters > 0) {
+    g_est_drafter_tree_counts.emplace_back(int(opts->round_drafters[0].block_kind),
+                                           int(opts->round_drafters[0].n_tree_widths));
   }
   const int32_t lk_plans = opts ? (opts->lookup_plans < 0 ? 0 : (opts->lookup_plans > 0 ? opts->lookup_plans : 3)) : 0;
   out->graph_room_bytes = g_est_graph_room + uint64_t(lk_plans) * g_est_lookup_graph_bytes;
@@ -1253,6 +1260,7 @@ void reset_hooks() {
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = false;
   g_cpu_path_opens = 0;
   g_dspark_bytes = 300ull << 20;
+  g_eagle4_bytes = 0;
   g_allocator_experts = -1;
   g_allocator_experts_plain = -1;
   g_refused_experts.clear();
@@ -1316,6 +1324,7 @@ void reset_hooks() {
   g_seen_device_reserve_set = 0;
   g_seen_n_round_drafters = 0;
   g_est_same_model_nolookup_drafters = -1;
+  g_est_drafter_tree_counts.clear();
   std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
   g_mapped_read_bytes_per_ms = 0.0;
   g_mapped_cold_host_share = -1.0;
@@ -6634,6 +6643,116 @@ void test_graph_room_and_open_options(const std::string& model) {
               rdt.tree_widths[0] == 9 && rdt.tree_widths[1] == 11 && rdt.tree_widths[2] == 15,
           "H2 draft_trees forwards DFlash2 tree_widths {9,11,15} via round_drafters (nt=" +
               std::to_string(rdt.n_tree_widths) + "): " + err);
+    // Implicit default draft_trees on initial fit (DeepSpec DSpark -> n_tree_widths=3) and across recommended
+    // candidate switches (tiny_gguf.gguf + tiny_draft_eagle4.flyx: EAGLE-4 [n_tree_widths=1] <-> MTP [0]).
+    {
+      const auto assets_dir = std::filesystem::path(model).parent_path();
+      const auto tiny_qwen3 = assets_dir / "tiny_qwen3.flyx";
+      const auto tiny_dspark_qwen3 = assets_dir / "tiny_dspark_qwen3.flyx";
+      check(std::filesystem::exists(tiny_qwen3) && std::filesystem::exists(tiny_dspark_qwen3),
+            "default draft_trees DeepSpec DSpark fixtures exist");
+      // (a) Direct first-fit check on DeepSpec DSpark (pure-attention Qwen3) with implicit default draft_trees.
+      {
+        setup(0);
+        g_free_vram += 1ull << 30;
+        EngineOptions eo_ds = opts();
+        eo_ds.speculative = true;
+        eo_ds.drafter = "dspark";
+        eo_ds.drafter_files = {tiny_dspark_qwen3.string()};
+        eo_ds.draft_trees = false;
+        eo_ds.draft_trees_given = false;
+        eo_ds.width = -1;
+        eo_ds.lookup = false;
+        Engine eds;
+        std::string derr;
+        const bool ok_ds = eds.load(tiny_qwen3.string(), eo_ds, &derr);
+        const bool first_has_3 = !g_est_drafter_tree_counts.empty() &&
+                                 (g_est_drafter_tree_counts.front().first == FLYX_BLOCK_DFLASH2 ||
+                                  g_est_drafter_tree_counts.front().first == FLYX_BLOCK_DSPARK) &&
+                                 g_est_drafter_tree_counts.front().second == 3;
+        check(ok_ds && first_has_3,
+              "default draft_trees: DeepSpec DSpark prices 3 tree widths on very first estimate_load (n=" +
+                  std::to_string(g_est_drafter_tree_counts.size()) + ", first_nt=" +
+                  std::to_string(g_est_drafter_tree_counts.empty() ? -1 : g_est_drafter_tree_counts.front().second) +
+                  "): " + derr);
+      }
+      // (b) Recommended candidate switches across differing draft_trees_by_default() values (EAGLE-4 <-> MTP).
+      const auto tiny_gguf = assets_dir / "tiny_gguf.gguf";
+      const auto eagle4_draft = assets_dir / "tiny_draft_eagle4.flyx";
+      check(std::filesystem::exists(tiny_gguf) && std::filesystem::exists(eagle4_draft),
+            "default draft_trees GGUF + EAGLE-4 fixtures exist");
+      const auto tmp = std::filesystem::temp_directory_path();
+      const std::string pid = std::to_string(os::process_id());
+      const std::string packed_e4_mtp = (tmp / ("flyx_m4_e4_mtp_" + pid + ".flyx")).string();
+      const std::string packed_mtp_e4 = (tmp / ("flyx_m4_mtp_e4_" + pid + ".flyx")).string();
+      struct TmpCleanup {
+        std::string a, b;
+        ~TmpCleanup() {
+          std::error_code ec;
+          std::filesystem::remove(a, ec);
+          std::filesystem::remove(b, ec);
+        }
+      } cleanup{packed_e4_mtp, packed_mtp_e4};
+      std::string werr;
+      ModelFile mf;
+      const bool ok_pack =
+          mf.open(tiny_gguf.string(), &werr) &&
+          mf.add(eagle4_draft.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+          modelfile::write_packed(mf, {{"recommended", {{"drafter", {"eagle4", "mtp"}}}}}, packed_e4_mtp, &werr) &&
+          modelfile::write_packed(mf, {{"recommended", {{"drafter", {"mtp", "eagle4"}}}}}, packed_mtp_e4, &werr);
+      check(ok_pack, "default draft_trees GGUF+EAGLE-4 fixture pack: " + werr);
+
+      auto verify_switch = [&](const std::string& file, uint64_t e4_bytes, uint64_t mtp_bytes,
+                               const char* expect_winner, const char* label) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_target_bytes = 2ull << 30;
+        g_eagle4_bytes = e4_bytes;
+        g_mtp_bytes = mtp_bytes;
+        g_est_runtime = true;
+        g_gpu_only_kv = true;
+        g_seq_fixed_bytes = 64ull << 20;
+        g_seq_per_ctx_bytes = 256ull << 10;  // 256 KiB/tok -> 4096 tok = 1 GiB
+        g_ws_fixed = 0;
+        g_ws_per_row = 128ull << 10;
+        g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                      std::min(e4_bytes, mtp_bytes) + g_seq_fixed_bytes + 4096ull * g_seq_per_ctx_bytes +
+                      256ull * g_ws_per_row + (128ull << 20);
+        EngineOptions eo_sw = opts();
+        eo_sw.speculative = true;
+        eo_sw.max_ctx = 4096;
+        eo_sw.drafter = "";
+        eo_sw.draft_trees = false;
+        eo_sw.draft_trees_given = false;
+        eo_sw.width = -1;
+        eo_sw.lookup = false;
+        Engine esw;
+        std::string serr;
+        const bool ok = esw.load(file, eo_sw, &serr);
+        int e4_seen = 0, mtp_seen = 0;
+        bool e4_all_trees = true, mtp_all_zero = true;
+        for (const auto& [kind, nt] : g_est_drafter_tree_counts) {
+          if (kind == FLYX_BLOCK_EAGLE4) {
+            ++e4_seen;
+            if (nt != 1) e4_all_trees = false;
+          } else if (kind == FLYX_BLOCK_MTP) {
+            ++mtp_seen;
+            if (nt != 0) mtp_all_zero = false;
+          }
+        }
+        check(ok && std::string_view(esw.drafter()) == expect_winner && e4_seen > 0 && mtp_seen > 0 &&
+                  e4_all_trees && mtp_all_zero,
+              std::string(label) + " (winner=" + esw.drafter() + ", e4_seen=" + std::to_string(e4_seen) +
+                  ", mtp_seen=" + std::to_string(mtp_seen) + ", e4_trees=" + std::to_string(e4_all_trees) +
+                  ", mtp_zero=" + std::to_string(mtp_all_zero) + "): " + serr);
+      };
+      // First candidate EAGLE-4 (implicit default tree on very first estimate_load) -> switches to MTP (no stale trees).
+      verify_switch(packed_e4_mtp, 900ull << 20, 256ull << 20, "mtp",
+                    "default draft_trees: [eagle4->mtp] prices EAGLE-4 tree on first fit and clears for MTP");
+      // First candidate MTP (no trees) -> switches to EAGLE-4 (resolves default tree on EAGLE-4's first fit).
+      verify_switch(packed_mtp_e4, 256ull << 20, 900ull << 20, "eagle4",
+                    "default draft_trees: [mtp->eagle4] resolves EAGLE-4 default tree on candidate refit");
+    }
     // H2: same-model lookup candidate evaluation on a drafted offloaded model retains n_round_drafters.
     setup(0);
     g_layer_caps = true;

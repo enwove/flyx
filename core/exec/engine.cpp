@@ -1748,6 +1748,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     return {narrow > 0 ? narrow : -1, uint8_t(std::min(wide, 3))};
   };
+  auto default_draft_trees = [&](const interfaces::Model* m) {
+    return requested_trees || (!opt_.draft_trees_given && opt_.speculative && m && m->draft_trees_by_default() &&
+                               tiers.method != FLYX_KV_STRATA);
+  };
   auto make_open_options = [&](const interfaces::Model* for_model = nullptr) {
     flyx_open_options oo{};
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
@@ -1779,6 +1783,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (plan_model && opt_.speculative) {
       const flyx_model_desc& dsc = plan_model->desc();
       const int nd = plan_model->drafters();
+      const bool plan_trees =
+          (bm_ && plan_model == model_.get()) ? opt_.draft_trees : default_draft_trees(plan_model);
       for (int d = 0; d < nd && oo.n_round_drafters < 4; ++d) {
         const std::vector<int> widths = plan_model->draft_widths(d);
         if (widths.empty()) continue;
@@ -1813,7 +1819,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           p.adaptive_checkpoints = uint8_t(std::min<size_t>(cps.size(), 255));
           p.adaptive_max_width = uint8_t(std::clamp(cps.back(), 0, 255));
         }
-        if (opt_.draft_trees && opt_.width < 0 && !plan_model->drafts_trees(d)) {
+        if (plan_trees && opt_.width < 0 && !plan_model->drafts_trees(d)) {
           for (int tw : plan::draft_tree_widths()) {
             if (plan_model->widest_trees(d) && tw != FLYX_MAX_ROWS - 1) continue;
             if (p.n_tree_widths < 3) p.tree_widths[p.n_tree_widths++] = uint8_t(std::clamp(tw, 0, 255));
@@ -2169,8 +2175,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (!opt_.speculative) return 1;
     int rows = 1;
     if (m.drafters() > 0 && opt_.width != 0) {
-      const bool trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
-                                             m.draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+      const bool trees = (bm_ && &m == model_.get()) ? opt_.draft_trees : default_draft_trees(&m);
       if (trees && opt_.width < 0) {
         rows = FLYX_MAX_ROWS;
       } else {
@@ -3802,6 +3807,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       log::info("flyx: cost switch: the target alone first, for the switch plain decoding's load takes");
     }
   }
+  opt_.draft_trees = default_draft_trees(model_.get());
   fit_before_open();
   t[4] = os::now_ms();
   int retry_wide_rows = 0;
@@ -3999,6 +4005,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                          load_adjustments_, cur_dw};
       on_drafter_changed();
     }
+    opt_.draft_trees = default_draft_trees(model_.get());
     fit_before_open();
   };
   auto advance = [&](std::string* why_out = nullptr) -> bool {
@@ -4031,8 +4038,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       *err = fast_fail_err;
       return false;
     }
-    opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
-                                           model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
+    opt_.draft_trees = default_draft_trees(model_.get());
     const bool trees_by_switch = opt_.draft_trees && !opt_.draft_trees_given && tiers.method == FLYX_KV_AUTO;
     opt_.max_ctx = initial_max_ctx;
     plan::KvTiers attempt_tiers = tiers;
