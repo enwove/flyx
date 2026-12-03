@@ -19,7 +19,7 @@
 namespace flyx::cuda::strata_profile {
 
 // The probe's, the record's and the rule's version: a record of another version is a miss.
-constexpr int kVersion = 3;
+constexpr int kVersion = 4;
 // The positions read exactly from 0 at least (advise_switch's floor), a measured switch's too.
 constexpr int kExactFloor = 4096;
 // The rule prefers exact attention by 10%: the switch moves earlier, to a depth where every primary round is this
@@ -142,6 +142,9 @@ struct Options {
   bool strata_mma = false, strata_cta2 = false;
   bool rows_attention = false, rows_attention_q8 = false;  // exact attention's own kernels (rows_attention*)
   int rows_attention_from = 0, rows_attention_parts = 0;
+  // a relative attention's exact round kernels (attn_round_*; pdl: the float32 kernel abreast of the far kernel)
+  bool attn_round_lean = false, pdl = false;
+  int attn_round_ctas = 0, attn_round_far = 0;
   int attention = 0, tuning = 0;
   bool stage_ahead = false, stage_dma = false, compact = false, fusion = false;
   int stage_blocks = 0, stage_window = 0, copy_slots = 0, copy_chunks = 0, pageable_kv = 0, pinned_host_mb = 0;

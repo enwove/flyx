@@ -1287,6 +1287,8 @@ strata_profile::Options strata_options(const flyx_bmodel* m) {
   o.strata_grid = ko.strata_grid, o.strata_mma = ko.strata_mma, o.strata_cta2 = ko.strata_cta2;
   o.rows_attention = ko.rows_mma, o.rows_attention_from = ko.rows_mma_from;
   o.rows_attention_parts = ko.rows_mma_parts, o.rows_attention_q8 = ko.rows_mma_q8;
+  o.attn_round_lean = ko.attn_round_lean, o.attn_round_ctas = ko.attn_round_ctas;
+  o.attn_round_far = ko.attn_round_far, o.pdl = ko.pdl;
   o.attention = ko.attention, o.tuning = ko.tuning, o.fusion = m->opt.fusion;
   o.stage_ahead = ko.stage_ahead, o.stage_dma = m->opt.stage_dma, o.stage_blocks = ko.stage_blocks;
   o.stage_window = ko.stage_window, o.copy_slots = m->opt.strata_copy_slots, o.copy_chunks = m->opt.strata_copy_chunks;
