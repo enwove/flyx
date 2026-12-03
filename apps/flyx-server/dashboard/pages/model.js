@@ -755,12 +755,18 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
 
   const entryOf = (name) => catalog && catalog.models.find((m) => m.name === name);
   // Whether a row (or a library entry) is the model served: its name as the load named it, or its file the one served
-  // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.
-  const isServed = (name, disk) => !!loadedWant &&
-    (name === loadedWant.model || (!!disk && typeof L.loaded_file === "string" && eqPath(disk, L.loaded_file)));
+  // (GET /v1/load's loaded_file), so "org/model" served is its "org/model:QUANT" row, "./m.gguf" its absolute one.  A
+  // Hub row (hub) is its file at the revision shown alone: not served when that is not cached, nor when the file served
+  // is another (an older commit's copy loaded by the same name); by its name only where the server names no file.
+  const isServed = (name, disk, hub = false) => {
+    if (!loadedWant || (hub && !disk)) return false;
+    const file = typeof L.loaded_file === "string" ? L.loaded_file : null;
+    if (disk && file) return eqPath(disk, file) || (!hub && name === loadedWant.model);
+    return name === loadedWant.model;
+  };
   // What a load of a row asks for: the load served, by the name it was loaded with, where the row is its file (a reload
   // of it as it was asked, its --prefer the load's); else the row's name.  The load button and the command line alike.
-  const loadNameOf = (name, disk) => isServed(name, disk) ? loadedWant.model : name;
+  const loadNameOf = (name, disk, hub = false) => isServed(name, disk, hub) ? loadedWant.model : name;
   async function removeCached(m) {
     const d = describe(m, winPaths);
     const ok = await confirmBox("Delete " + (d.quant || d.file || m.name) + "?",
@@ -830,9 +836,9 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const body = (name, overrides) => loadBody(name, settingsFor(name, overrides), Boolean(loadedWant));
 
   // Loads `name` with the settings; or `want`, a load the server remembers, as it was.
-  async function loadModel(name, want, overrides) {
+  // same: a reload of the model served (by default, its name the load's; a Hub row says whether its file is the one).
+  async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model) {
     if (!name) { setMsg("Choose a model first."); return; }
-    const same = !!loadedWant && name === loadedWant.model;
     const st = tm.state || {}, served = model.id;
     if (served) {
       const lines = [];
@@ -1218,12 +1224,12 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
         <span class="radio"></span>
         <div><div class="q">${r.title}</div>${r.sub ? html`<div class="fn">${r.sub}</div>` : ""}</div>
         <div class="tags">
-          ${isServed(r.name, r.disk) ? html`<span class="tag2 live">${t("serving")}</span>`
+          ${isServed(r.name, r.disk, r.hub) ? html`<span class="tag2 live">${t("serving")}</span>`
             : remembered && r.name === remembered ? html`<span class="tag2">${t("last loaded")}</span>` : ""}
           ${r.tags.map(([text, tone]) => html`<span class=${"tag2 " + (tone || "")}>${t(text)}</span>`)}
         </div>
         <div class="sz">${r.size ? sized(r.size) : "-"}</div>
-        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} serving=${isServed(r.name, r.disk)}/>`}</div>
+        <div class="fit">${r.off ? "" : html`<${FitTag} size=${r.size} serving=${isServed(r.name, r.disk, r.hub)}/>`}</div>
         ${r.del ? html`<button class="iconbtn del" title=${t("Delete from the Hugging Face cache")} aria-label=${t("Delete")}
                                onClick=${(e) => { e.stopPropagation(); removeCached(r.del); }}><${Icon} name="trash"/></button>` : html`<span></span>`}
       </div>`);
@@ -1333,8 +1339,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     // The row of the file served, by whatever name it was loaded ("org/model" served, its "org/model:QUANT" row): the
     // load as it was asked, so the action is a reload of it with its settings (LoRA, projector, drafter, API name).
     const row = rows.find((r) => r.name === target && !r.off);
-    const name = !row ? "" : loadNameOf(row.name, row.disk);
-    const same = !!loadedWant && name === loadedWant.model, m = entryOf(name) || (row && entryOf(row.name));
+    const same = !!row && isServed(row.name, row.disk, row.hub);
+    const name = !row ? "" : same ? loadedWant.model : row.name, m = entryOf(name) || (row && entryOf(row.name));
     const eff = settingsFor(name, overrides), effNow = shown(loadBody(name, eff, Boolean(loadedWant)));
     const effChanged = before ? diffShown(before, effNow) : [];
     let label = "Load model", disabled = !name || busy || !!note;
@@ -1364,7 +1370,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                  : html`<div class="ts" id="mf-chosen-s">${t(note || "Choose one of these to load.")}</div>`}
           ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
         </div>
-        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides)}>${t(label)}</button>
+        <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${() => loadModel(name, null, overrides, same)}>${t(label)}</button>
       </div>`;
   }
 
@@ -1791,14 +1797,15 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];
   // The file of a row shown (its disk, as the rows give it): a Hub row's at the revision shown, none when it is not
   // cached (a cached copy of the same name may be another commit's), else the catalog's or the folder's entry.
+  const hubRowOf = (name) => hubTab && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
   const diskOf = (name) => {
-    const g = hubTab && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
+    const g = hubRowOf(name);
     if (g) return g.disk || null;
     const m = entryOf(name) || (pickedModel && pickedModel.name === name ? pickedModel : null) ||
       (dir ? dir.models.find((x) => x.name === name) : null);
     return (m && m.path) || null;
   };
-  const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target))
+  const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target), !!hubRowOf(target))
                  : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
   // The Hub's adapters, asked for when the LoRA tab is shown, again for another model or another base.  A base typed
   // by hand is the model's then shown: another model's is its own again.

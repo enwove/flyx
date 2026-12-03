@@ -1423,6 +1423,29 @@ def check_fit(open_page, remembered):
     args = command(page)
     assert args[2] == REPO + ":Q4_K_M" and "--prefer" not in args, args
     page.close()
+    # Loaded by the row's own name, the file served an older commit's copy: main's row of that name is another file,
+    # uncached (disk null) or cached in main's snapshot alike, so not the one served; a switch to it, not "Loaded".
+    by_quant = telemetry(dict(served, model=REPO + ":Q4_K_M"))
+    by_quant["load"]["loaded_file"] = old
+    by_quant["memory"] = tm["memory"]
+    for uncached, catalog, fetch in (({"Q4_K_M"}, stale, "17.6 GB to download first"), ((), CATALOG, "on disk")):
+        page, server = open_page(by_quant, catalog=catalog)
+        server.uncached = uncached
+        view(page, "library")
+        page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+        row = page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]')
+        expect(row.locator(".tag2.live")).to_have_count(0)
+        row.click()
+        expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+        expect(page.locator("#mf-load")).to_be_enabled()
+        expect(page.locator("#mf-chosen-s")).not_to_contain_text("This is the model being served.")
+        expect(page.locator("#mf-chosen-s")).to_contain_text(fetch)
+        view(page, "current")
+        assert command(page)[2] == REPO + ":Q4_K_M", command(page)
+        view(page, "library")
+        confirm(page, "#mf-load", "Switch")
+        assert server.posted[-1]["model"] == REPO + ":Q4_K_M", server.posted[-1]
+        page.close()
 
 
 def check_vram_apps(open_page, want):
