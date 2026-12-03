@@ -4650,6 +4650,69 @@ int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, co
   return launched;
 }
 
+// Rounds of several sequences in flight together, as a scheduler keeps two rounds of a session in flight: the
+// sequences in groups of `group` (launch_batch a group), every group's round launched `depth` times over before an
+// entry is read, then each sequence's entries read in the order its rounds were launched.  Each sequence gets the
+// entries the same rounds give its twin, launched alone as many at a time, and ends in its twin's state (a
+// checkpoint's bytes).  The members run plain decoding or a drafter's width, by requests without drafts of their
+// own.  With more rounds in flight than the round's tables have copies in host memory (BatchRounds::kSeqSlots), a
+// launch waits for the copy it takes to have gone to the device.  Returns the rounds launched together.
+int rounds_in_flight(Engine* e, const std::vector<RoundMember>& members, size_t group, int depth,
+                     const std::string& what, int steps) {
+  const auto* api = e->api();
+  const size_t n = members.size();
+  auto must = [&](bool ok, const char* at) {
+    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
+  };
+  struct Seq {
+    std::unique_ptr<Session> s;
+    int position = 0;
+    int32_t next = 0;
+  };
+  std::vector<Seq> alone(n), together(n);
+  for (size_t i = 0; i < n; ++i)
+    for (Seq* q : {&alone[i], &together[i]})
+      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &q->next);
+  int launched = 0, same = 0, total = 0;
+  for (int step = 0; step < steps; ++step) {
+    for (size_t i = 0; i < n; ++i)
+      for (int d = 0; d < depth; ++d)
+        must(api->launch(members[i].plan, alone[i].s->seq(), &members[i].g) == 0, "a round alone");
+    for (int d = 0; d < depth; ++d)
+      for (size_t at = 0; at < n; at += group) {
+        std::vector<flyx_plan*> plans;
+        std::vector<flyx_seq*> seqs;
+        std::vector<const flyx_gen_params*> gens;
+        for (size_t i = at; i < std::min(n, at + group); ++i) {
+          plans.push_back(members[i].plan);
+          seqs.push_back(together[i].s->seq());
+          gens.push_back(&members[i].g);
+        }
+        must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) == 0, "launch_batch");
+        ++launched;
+      }
+    for (int d = 0; d < depth; ++d)
+      for (size_t i = 0; i < n; ++i, ++total) {
+        flyx_round_result x{}, y{};
+        must(api->read(alone[i].s->seq(), &x) == 0 && api->read(together[i].s->seq(), &y) == 0, "a round's entry");
+        same += same_entry(x, y);
+      }
+  }
+  int states = 0;
+  for (size_t i = 0; i < n; ++i) {
+    std::vector<uint8_t> x, y;
+    const int px = saved_state(api, alone[i].s->seq(), &x), py = saved_state(api, together[i].s->seq(), &y);
+    must(px >= 0 && py >= 0, "a checkpoint's bytes");
+    states += px == py && x == y;
+  }
+  check(total > 0 && same == total,
+        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
+            " ring entries, " + std::to_string(launched) + " rounds of several sequences)");
+  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
+                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
+  return launched;
+}
+
 // Sequences of an Inkling-2 target share rounds (regions/batch_rel.cpp): plain decoding, DSpark's rounds of every
 // width and lookup rounds together; requests that sample, with penalties, under a mask; past the sliding windows'
 // rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on; sequences whose
@@ -4971,6 +5034,60 @@ void test_shared_logits(const std::string& model) {
                        {seeded_prompt(16, 30, 11), plain, 0, seeded},
                        {seeded_prompt(9, 50, 13), plain, 0, greedy}},
                       "three plain sequences, every row scored (head_cert=0)", 11, -1, -1, -1, true);
+}
+
+// Shared rounds launched before the ones in flight are read (rounds_in_flight).  Plain decoding: ten sequences in
+// five pairs, five rounds of two in flight and then ten (more than the round's tables have copies in host memory),
+// and four sequences with two of their rounds in flight.  DSpark: sequences of three widths and a plain one, two of
+// their rounds in flight, all together and in pairs.  The backend's report: every one of those rounds ran its
+// sequences' rows together, in one launch for all of them.
+void test_shared_in_flight(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  const flyx_gen_params greedy = greedy_params();
+  flyx_gen_params seeded = greedy;
+  seeded.temperature = 1.f;
+  seeded.seed = 7;
+  for (const bool drafted : {false, true}) {
+    const std::string tag = drafted ? "DSpark" : "plain decoding";
+    StderrCapture log(dir / "shared_in_flight.log");
+    int together = 0;
+    {
+      LoadOpts o{.prefill_chunk = 32, .verbose = 1};
+      if (drafted) {
+        o.speculative = o.lookup = true;
+        o.width = kChosen;
+        o.drafter = "dspark";
+        o.drafter_files = {dspark};
+      }
+      auto e = load_engine(model, "cuda", o);
+      std::vector<RoundMember> members;
+      if (drafted) {
+        const int widths[6] = {1, 2, 0, 3, 1, 0};
+        for (int i = 0; i < 6; ++i)
+          members.push_back({seeded_prompt(8 + 3 * i, 20 + 9 * i, 5 + 2 * i), round_plan_of(*e, widths[i]), 0,
+                             i == 3 ? seeded : greedy});
+        const std::vector<RoundMember> four(members.begin(), members.begin() + 4);
+        together += rounds_in_flight(e.get(), four, 4, 2, "DSpark 1, 2, 3 and plain, two rounds in flight", 8);
+        together +=
+            rounds_in_flight(e.get(), members, 2, 2, "three pairs of DSpark and plain, six rounds in flight", 6);
+      } else {
+        for (int i = 0; i < 10; ++i)
+          members.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), e->round_plan(0), 0,
+                             i % 4 == 3 ? seeded : greedy});
+        const std::vector<RoundMember> four(members.begin(), members.begin() + 4);
+        together +=
+            rounds_in_flight(e.get(), members, 2, 1, "five pairs of plain sequences, five rounds in flight", 10);
+        together +=
+            rounds_in_flight(e.get(), members, 2, 2, "five pairs of plain sequences, ten rounds in flight", 6);
+        together += rounds_in_flight(e.get(), four, 4, 2, "four plain sequences, two rounds in flight", 8);
+      }
+    }
+    const std::string report = log.finish();
+    const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
+    check(ran == together && by_seq == 0,
+          tag + ": every round of several sequences in flight with others ran its rows together (" +
+              std::to_string(ran) + " of " + std::to_string(together) + "), one launch for every sequence's rows (" +
+              std::to_string(by_seq) + " a launch a sequence)");
+  }
 }
 
 // Sequences whose caches keep a low-bit copy for the rounds past a switch (kv_method auto, the switch at 48
@@ -5459,6 +5576,9 @@ int main(int argc, char** argv) {
         }
         std::printf("Inkling-2 Mini's heads: rounds of several sequences\n");
         test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string());
+        test_shared_copy(dir, heads_gguf.string(), heads_dspark.string());
+        test_shared_rows_graph(dir, heads_gguf.string(), heads_dspark.string());
+        test_shared_in_flight(dir, heads_gguf.string(), heads_dspark.string());
         auto ref = load_engine(heads_gguf.string(), "cpu_ref");
         check(same_tokens(fresh_gen(*lean, prompt, 24, false), fresh_gen(*ref, prompt, 24, false)),
               what + ": CUDA greedy == cpu_ref");
@@ -6307,6 +6427,7 @@ int main(int argc, char** argv) {
       test_shared_logits(bf16_gguf.string());
       test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
       test_shared_rows_graph(dir, bf16_gguf.string(), dspark_bf16.string());
+      test_shared_in_flight(dir, bf16_gguf.string(), dspark_bf16.string());
       test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());
 
       // ---- 4. Mixed quantization GGUF with BF16 and F32 sinks/taps, plus Q8 DSpark ----
@@ -6442,11 +6563,14 @@ int main(int argc, char** argv) {
               "Q8_0 projections Gate 4: Q8 DSpark greedy == cuda plain");
         check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, true), sampled),
               "Q8_0 projections Gate 4: Q8 DSpark sampled+penalties == cuda plain");
-        // Rounds of several sequences on this file.  Their attention inputs reach the group launch through the
-        // boundary's parts (each sequence's convolution, one mix, the inputs' norms staged in 8 bits), a sequence's
-        // own round through the boundary's kernel: every sequence the ring entries it gets alone.
+        // Rounds of several sequences on this file.  Their attention inputs reach the group launch as a sequence's
+        // own round's do, through the boundary's kernel on every sequence's rows (shortconv_res_mix_norm_seqs: the
+        // inputs' norm in 8 bits); with fusion=0 through the boundary's parts (each sequence's convolution, one mix,
+        // the inputs' norms staged in 8 bits).  Every sequence the ring entries it gets alone; the rows' graph kept
+        // for whichever sequences have the rows.
         std::printf("Inkling-2 Q8_0 projections: rounds of several sequences\n");
         test_shared_rounds(dir, path.string(), dspark_q8.string());
+        test_shared_rows_graph(dir, path.string(), dspark_q8.string());
         // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
         // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
         // rounds its input to 8 bits, where the mixed file's check (15 of 16) has a third of them: 14 of 16 here
