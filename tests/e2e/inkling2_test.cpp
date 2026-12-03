@@ -4300,7 +4300,7 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
     Seq q;
     start(q, members[i], g);
     reply[i].push_back(q.next);
-    const int each = members[i].oracle ? FLYX_MAX_ROWS : members[i].given + 1;  // a round's tokens at most
+    const int each = members[i].oracle ? 8 : members[i].given + 1;  // a round's tokens at most (a drafter's: 7 drafts)
     for (int t = 0; t < (rounds + 2) * each; ++t) {
       flyx_round_result r{};
       must(api->launch(e->round_plan(0), q.s->seq(), &g) == 0 && api->read(q.s->seq(), &r) == 0, "a plain round");
