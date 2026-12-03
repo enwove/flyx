@@ -2,8 +2,9 @@
 // Elastic VRAM loading (Engine::load, ABI 48): verifies the ordered degradation ladder on FLYX_ERR_OOM and
 // backend-reported pre-flight estimates (estimate_load / draft_weights), meaningful NVFP4 savings threshold,
 // strict non-degradation when elastic_load=false (bench mode), immediate failure on non-OOM errors (even if the
-// error message mentions VRAM), Gate 4 bit-identical greedy outputs across every degraded tier, and a packed file's
-// recommended drafters tried in order for the longest context.
+// error message mentions VRAM; a packed file's later recommended drafter passed over once another loaded), Gate 4
+// bit-identical greedy outputs across every degraded tier, and a packed file's recommended drafters tried in order for
+// the longest context, then the most target layers on the GPU.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -67,6 +68,12 @@ bool g_oom_any_dflash = false;
 bool g_oom_any_drafter = false;
 bool g_oom_always = false;
 bool g_oom_eagle4 = false;
+bool g_refuse_dflash = false;  // a model with DFlash2 refused (not for memory: a drafter the backend does not run)
+int g_oom_mtp_past = 0;        // past this many opens, a model with MTP refused for memory (0: never)
+int g_shrink_at_close = 0;     // at this close, free VRAM g_shrink_bytes less (another process took it; 0: never)
+uint64_t g_shrink_bytes = 0;
+int g_closes = 0;
+int g_exact_path_opens = 0;  // opens whose options name expert_path=exact
 int g_auto_switch = -1;
 bool g_non_vram_error = false;
 bool g_generic_rc_with_vram_text = false;
@@ -491,6 +498,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_cpu_path_opens += g_auto_cpu_path && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
                       g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
                       g_opaque_options.find("expert_path=exact") == std::string::npos;
+  g_exact_path_opens += g_opaque_options.find("expert_path=exact") != std::string::npos;
   g_vision_device = opts->vision_device;
   g_vision_quant = opts->vision_quant;
   if (g_non_vram_error) {
@@ -514,6 +522,14 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
   g_opened_dflash = has_df;
   g_opened_mtp = has_mtp;
+  if (g_refuse_dflash && has_df) {
+    g_err = "the backend does not run DFlash2 here";
+    return -1;
+  }
+  if (g_oom_mtp_past && has_mtp && g_open_calls > g_oom_mtp_past) {
+    g_err = "Not enough VRAM while loading weights: 5.00 / 16.00 GB used by other apps. Close other apps.";
+    return refused();
+  }
   if (g_oom_any_drafter && (has_df || has_mtp)) {
     g_err = "Not enough VRAM while loading weights: 4.00 / 16.00 GB used by other apps. Close other apps.";
     return refused();
@@ -577,6 +593,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
 
 void hook_close(flyx_bmodel* m) {
   if (m) --g_open_now;
+  if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
   g_backend->close(m);
 }
 
@@ -1118,6 +1135,9 @@ void reset_hooks() {
   g_oom_any_dflash = false;
   g_oom_any_drafter = false;
   g_oom_always = g_oom_eagle4 = false;
+  g_refuse_dflash = false;
+  g_oom_mtp_past = g_shrink_at_close = g_closes = g_exact_path_opens = 0;
+  g_shrink_bytes = 0;
   g_auto_switch = -1;
   g_non_vram_error = false;
   g_generic_rc_with_vram_text = false;
@@ -5392,6 +5412,27 @@ void test_host_keep_engine_path(const std::string& model) {
       }
     }
   }
+}
+
+void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated) {
+  reset_hooks();
+  const auto saved = delegated.prefill_rows_like;
+  delegated.prefill_rows_like = [](flyx_bmodel*, int32_t rows, int32_t) { return 2 * rows; };
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.prefill_chunk = 256;
+  eo.max_ctx = 1024;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  Engine e;
+  std::string err;
+  const bool loaded = e.load(model, eo, &err);
+  delegated.prefill_rows_like = saved;
+  check(loaded && e.prefill_chunk() == 512, "the layer-major pass widens from 256 to 512 rows: " + err);
+  g_pass_rows.clear();
+  if (loaded) tokens(e, 257);
+  check(g_pass_rows == std::vector<int>({256, 1}),
+        "a 257-token layer-major prompt keeps the one-row tail on the rounds' arithmetic");
 }
 
 #if defined(_MSC_VER)
@@ -9680,10 +9721,13 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       int ctx = 0, opens = 0;
       std::vector<LoadAdjustment> adjustments;
       std::vector<int32_t> tokens;
+      std::string options;  // the backend options the kept model opened with
     };
+    bool tiered = false;  // seq_size places the K/V past the layout's GPU part in host memory (g_strata)
     auto load = [&](uint64_t dflash, uint64_t mtp, const std::string& drafter = "", int64_t kv_ram = 0,
-                    const std::string& file = "", int kv_gpu = -1) {
+                    const std::string& file = "", int kv_gpu = -1, const std::string& backend_options = "") {
       reset_hooks();
+      g_strata = tiered;
       g_custom_memory = true;
       g_target_bytes = 0;
       g_mtp_bytes = g_dflash_bytes = g_dflash_savings = 0;
@@ -9701,6 +9745,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       eo.kv_ram = kv_ram;
       eo.kv_gpu = kv_gpu;
       eo.vram_reserve = 0;
+      eo.backend_options = backend_options;
+      eo.ctx_given = eo.ctx_max = tiered;  // --ctx max: the longest the two memories hold
       Loaded r;
       Engine e;
       std::string why;
@@ -9708,7 +9754,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
         check(false, "the recommending file loads: " + why);
         return r;
       }
-      r = {e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), tokens(e)};
+      r = {e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), {}, g_opaque_options};
+      r.tokens = tokens(e);
       return r;
     };
     const Loaded plain = load(0, 0, "none");
@@ -9753,6 +9800,32 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(capped.drafter == "mtp" && capped.ctx == 8192 && capped.opens == 2,
           "--kv-gpu with all the K/V on the GPU: the next drafter, the longest context (" + capped.drafter + ", " +
               std::to_string(capped.ctx) + ", " + std::to_string(capped.opens) + " opens)");
+    // --ctx max (the model's 4,096) with --kv-ram alone (128 MiB: 1,024 positions in host memory): host memory cuts
+    // DFlash2's context (1 GiB of the GPU, 1,024 positions left there), but MTP, leaving the GPU all of its 1,280 MiB,
+    // holds the context there: tried, the longest kept.  With --kv-gpu 1024 too, the K/V's two parts are the caller's:
+    // host memory cuts any drafter's alike (2,048), and the first is kept.
+    tiered = true;
+    const Loaded host_cut = load(1024ull << 20, 0, "", 128ll << 20);
+    check(host_cut.drafter == "mtp" && host_cut.ctx == 4096 && host_cut.opens == 2,
+          "--kv-ram alone cutting DFlash2's context: the next drafter, the longest context (" + host_cut.drafter +
+              ", " + std::to_string(host_cut.ctx) + ", " + std::to_string(host_cut.opens) + " opens)");
+    const Loaded both_parts = load(512ull << 20, 0, "", 128ll << 20, "", 1024);
+    const Loaded mtp_parts = load(512ull << 20, 0, "mtp", 128ll << 20, "", 1024);
+    tiered = false;
+    check(both_parts.drafter == "dflash2" && both_parts.ctx == 2048 && both_parts.opens == 1 && mtp_parts.ctx == 2048,
+          "--kv-gpu and --kv-ram cutting the context: the first, no other tried (" + both_parts.drafter + ", " +
+              std::to_string(both_parts.ctx) + ", " + std::to_string(both_parts.opens) + " opens; MTP named " +
+              std::to_string(mtp_parts.ctx) + ")");
+    // The cost switch (the target alone loaded first: plain decoding's switch, pinned for the drafter's load): the
+    // drafter kept opens with that switch too, as reported, not with the one AUTO would take for it.
+    const Loaded pinned = load(512ull << 20, 0, "", 1ll << 30, "", 1024, "cost_fit=on,cost_switch=on");
+    std::string pinned_switch = "none";
+    for (const LoadAdjustment& a : pinned.adjustments)
+      if (a.kind == "strata_from") pinned_switch = a.to;
+    check(pinned.drafter == "mtp" && pinned.ctx == 8192 &&
+              pinned.options.find("strata_from=" + pinned_switch) != std::string::npos,
+          "the cost switch beside the next drafter: plain decoding's switch " + pinned_switch +
+              " pinned on the drafter kept (" + pinned.drafter + ", options \"" + pinned.options + "\")");
     reset_hooks();
     g_oom_any_drafter = true;
     {
@@ -9792,6 +9865,214 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(passed.drafter == "mtp" && passed.ctx == 8192,
           "a recommended drafter the file does not open with: the next (" + passed.drafter + ")");
     std::filesystem::remove(unopened);
+    // Both getting the context asked (--ctx max, the K/V on the GPU), MTP, the first, only by streaming target layers
+    // from RAM (8 layers of 8 MiB): DFlash2, which keeps more of them on the GPU, though later in the list.
+    const std::string mtp_first = packed + ".mtp.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"mtp", "dflash2"}}}}}, mtp_first, &err),
+          "a packed file recommending MTP, then DFlash2: " + err);
+    // `more`: hooks set past the room's (a drafter's bytes, a refusal); `refusal`, where given: the load is to fail,
+    // and this is what the check says.
+    const auto streamed = [&](uint64_t room, const std::string& file, const std::function<void()>& more = nullptr,
+                              const std::string& refusal = "") {
+      reset_hooks();
+      g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 192ull << 20;
+      g_expert_bytes = 8ull << 20;
+      g_mtp_bytes = 48ull << 20;
+      g_dflash_bytes = g_dflash_savings = 0;
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 32ull << 10;  // 4096 positions: 128 MiB
+      g_total_vram = 16ull << 30;
+      g_free_vram = room + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      // Model realistic fast drafters while streaming layers so tiny CPU-ref drafter overhead does not trigger the
+      // offload-slow drafter pruning policy during GPU-layer tie-break tests.
+      g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 6000 : 200; };
+      if (more) more();
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = eo.ctx_max = true;
+      eo.kv_ram = int64_t(1ull << 30);
+      Loaded r;
+      Engine e;
+      std::string why;
+      const bool loaded = e.load(file, eo, &why);
+      if (!refusal.empty()) {
+        check(!loaded, refusal + ": " + why);
+        return r;
+      }
+      if (!loaded) {
+        check(false, "the recommending file loads with layers streamed: " + why);
+        return r;
+      }
+      r = {e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), {}, g_opaque_options};
+      return r;
+    };
+    const auto adjusted = [](const Loaded& l, const std::string& kind) {
+      std::string all;
+      for (const LoadAdjustment& a : l.adjustments)
+        if (a.kind == kind) all += a.to + ": " + a.detail + "; ";
+      return all;
+    };
+    const auto on_gpu = [](const Loaded& l) {  // the target layers on the GPU (8: all of them)
+      for (const LoadAdjustment& a : l.adjustments)
+        if (a.kind == "gpu_layers") return std::atoi(a.to.c_str());
+      return 8;
+    };
+    for (const auto& [room, dflash_layers] : {std::pair{420ull << 20, 8}, std::pair{380ull << 20, 7}}) {
+      const Loaded l = streamed(room, mtp_first);
+      const std::string why = adjusted(l, "drafter");
+      const std::string mtp_layers =
+          room == 420ull << 20 ? "mtp 4096 (6 layers on the GPU)" : "mtp 4096 (1 layer on the GPU)";
+      const std::string own = dflash_layers == 8 ? "(4096 tokens; " : "(4096 tokens (7 layers on the GPU); ";
+      check(l.drafter == "dflash2" && l.ctx == 4096 && l.opens == 2 && on_gpu(l) == dflash_layers &&
+                why.find("with the most target layers on the GPU " + own + mtp_layers + ")") != std::string::npos,
+            "MTP streaming layers for the context, DFlash2 " + std::to_string(dflash_layers) +
+                " of 8 on the GPU: DFlash2, reported (" + l.drafter + ", " + std::to_string(l.ctx) + ", " +
+                std::to_string(l.opens) + " opens, " + std::to_string(on_gpu(l)) + " layers): " + why);
+    }
+    // Past DFlash2, still streaming one layer, a drafter of the list the file does not open: not a load to set DFlash2
+    // aside for (two opens, not a third to load DFlash2 again).
+    const std::string tail = packed + ".tail.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"mtp", "dflash2", "eagle4"}}}}}, tail, &err),
+          "a packed file recommending MTP, DFlash2, then EAGLE-4 it has not: " + err);
+    const Loaded kept = streamed(380ull << 20, tail);
+    check(kept.drafter == "dflash2" && kept.ctx == 4096 && kept.opens == 2 && on_gpu(kept) == 7,
+          "a drafter after the best that the file does not open: the best kept as loaded (" + kept.drafter + ", " +
+              std::to_string(kept.opens) + " opens)");
+    std::filesystem::remove(tail);
+    // MTP streaming layers, DFlash2 then refused by the backend (not for memory: a drafter it does not run, with the
+    // options MTP loaded with): passed over, MTP loaded again, its layers as before.  The first refused so, before any
+    // loaded, is the load's error, as for a file of one drafter: the options may be what the backend refuses.
+    const Loaded refused = streamed(420ull << 20, mtp_first, [] { g_refuse_dflash = true; });
+    check(refused.drafter == "mtp" && refused.ctx == 4096 && refused.opens == 3 && on_gpu(refused) == 6,
+          "the next drafter refused by the backend: passed over, the one before loaded again (" + refused.drafter +
+              ", " + std::to_string(refused.opens) + " opens, " + std::to_string(on_gpu(refused)) + " layers)");
+    streamed(420ull << 20, packed, [] { g_refuse_dflash = true; },
+             "the first drafter refused by the backend, none loaded before: the load's error");
+    // MTP the best (DFlash2 48 MiB, MTP none), loaded again after DFlash2, with 16 MiB of the GPU gone meanwhile (at
+    // DFlash2's close): reported as it loaded again, two layers fewer.  First in the list a drafter the file has not,
+    // so that MTP's is a drafter the load chose (the adjustment).
+    const std::string later = packed + ".later.flyx";
+    check(modelfile::write_packed(two, {{"recommended", {{"drafter", {"eagle4", "mtp", "dflash2"}}}}}, later, &err),
+          "a packed file recommending EAGLE-4 it has not, MTP, then DFlash2: " + err);
+    const auto mtp_best = [] {
+      g_mtp_bytes = 0;
+      g_dflash_bytes = 48ull << 20;
+    };
+    const Loaded moved = streamed(380ull << 20, later, [&] {
+      mtp_best();
+      g_shrink_at_close = 2;
+      g_shrink_bytes = 16ull << 20;
+    });
+    const std::string moved_why = adjusted(moved, "drafter");
+    check(moved.drafter == "mtp" && moved.ctx == 4096 && moved.opens == 3 && on_gpu(moved) == 5 &&
+              moved_why.find("(4096 tokens (5 layers on the GPU); dflash2 4096 (1 layer on the GPU))") !=
+                  std::string::npos,
+          "the best loaded again with less of the GPU: reported as loaded (" + moved.drafter + ", " +
+              std::to_string(moved.opens) + " opens, " + std::to_string(on_gpu(moved)) + " layers): " + moved_why);
+    // Combined #148 + #128 state machine: equal-context GPU-layer tie-break restores candidate-specific lookup state
+    // (MTP keeps 7 GPU layers and caps lookup to max 3; DFlash2 keeps 1 GPU layer and disables lookup -> restoring MTP
+    // keeps 7 GPU layers, restores max 3 lookup, and reports by_layers).
+    {
+      reset_hooks();
+      g_layer_caps = g_est_runtime = g_gpu_only_kv = true;
+      g_target_bytes = 192ull << 20;
+      g_expert_bytes = 8ull << 20;
+      mtp_best();
+      g_seq_fixed_bytes = 4ull << 20;
+      g_seq_per_ctx_bytes = 32ull << 10;
+      g_total_vram = 16ull << 30;
+      g_free_vram = (380ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+      int df_lk_timed = 0;
+      g_round_delay_us_fn = [&](int dk, int w, bool) {
+        if (dk == 0 && w == 0) return 6000;
+        if (dk == 0) {
+          if (g_opened_mtp) return w <= 3 ? 200 : 50000;  // caps lookup to {3} on MTP
+          if (g_opened_dflash) {
+            ++df_lk_timed;
+            return 50000;  // disables lookup on DFlash2
+          }
+        }
+        return 200;
+      };
+      EngineOptions eo;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 4096;
+      eo.ctx_given = eo.ctx_max = true;
+      eo.kv_ram = int64_t(1ull << 30);
+      eo.lookup = true;
+      eo.lookup_given = false;
+      Engine e;
+      std::string why;
+      const bool loaded = e.load(later, eo, &why);
+      const Loaded lr = loaded ? Loaded{e.drafter(), e.options().max_ctx, g_open_calls, e.load_adjustments(), {}, {}}
+                               : Loaded{};
+      const std::string dwhy = adjusted(lr, "drafter");
+      const std::string lwhy = adjusted(lr, "lookup");
+      const std::vector<int> expect_w = {3};
+      check(loaded && df_lk_timed > 0 && lr.drafter == "mtp" && lr.ctx == 4096 && on_gpu(lr) == 7 &&
+                e.lookup_widths() == expect_w && lwhy.find("max 3") != std::string::npos &&
+                dwhy.find("with the most target layers on the GPU") != std::string::npos,
+            "combined equal-context GPU-layer tie-break restores MTP layers and lookup max 3 (drafter=" + lr.drafter +
+                ", layers=" + std::to_string(on_gpu(lr)) + ", n_lw=" + std::to_string(e.lookup_widths().size()) +
+                ", dwhy=" + dwhy + ", lwhy=" + lwhy + "): " + why);
+    }
+    // Combined #148 + #128: MTP slow while offloading (skipped into offload_slow_drafters), next drafter DFlash2
+    // refused by backend -> falls back cleanly to plain decoding ("none") rather than failing with DFlash2's error.
+    {
+      const Loaded slow_refused = streamed(420ull << 20, mtp_first, [] {
+        g_refuse_dflash = true;
+        g_round_delay_us_fn = [](int dk, int w, bool) {
+          if (dk == 0 && w == 0) return 200;
+          return 50000;  // MTP slower than plain while streaming layers
+        };
+      });
+      check(slow_refused.drafter == "none" && slow_refused.ctx == 4096,
+            "offload-slow first drafter followed by backend-refused second falls back to none (" +
+                slow_refused.drafter + ", ctx=" + std::to_string(slow_refused.ctx) + ")");
+    }
+    std::filesystem::remove(later);
+    // ... and MTP then refused for memory: back to the next best, DFlash2, not the load's error.
+    const Loaded fallen = streamed(380ull << 20, mtp_first, [&] {
+      mtp_best();
+      g_oom_mtp_past = 2;
+    });
+    const std::string fallen_why = adjusted(fallen, "drafter");
+    check(fallen.drafter == "dflash2" && fallen.ctx == 4096 && on_gpu(fallen) == 1 &&
+              fallen_why.find("mtp 4096 (7 layers on the GPU), not loading again") != std::string::npos,
+          "the best not loading again: the next best (" + fallen.drafter + ", " + std::to_string(on_gpu(fallen)) +
+              " layers): " + fallen_why);
+    // DFlash2 taking the mapped path for its cold experts (auto's CPU path would keep plain decoding's split, which
+    // does not fit beside it) and still not loading; MTP, small enough for that split beside it: auto's path again,
+    // not DFlash2's, and reported so.
+    {
+      reset_hooks();
+      g_expert_caps = g_auto_cpu_path = true;
+      g_oom_any_dflash = true;
+      g_total_vram = 12ull << 30;
+      g_dflash_savings = 0;
+      g_dflash_bytes = 300ull << 20;
+      g_mtp_bytes = 0;
+      g_free_vram = g_target_bytes + (512ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged()) +
+                    8 * (64ull << 20);
+      EngineOptions eo;
+      eo.prefill_chunk = 128;
+      eo.backend = "test-host-kv";
+      eo.max_ctx = 128;
+      Engine e;
+      std::string why;
+      const bool loaded = e.load(packed, eo, &why);
+      std::string path = "auto";
+      for (const LoadAdjustment& a : e.load_adjustments())
+        if (a.kind == "expert_path") path = a.to;
+      check(loaded && std::string(e.drafter()) == "mtp" && g_exact_path_opens > 0 && path == "auto" &&
+                g_opaque_options.find("expert_path") == std::string::npos,
+            "the next drafter after one on the mapped path: its own path (" + path + ", options \"" +
+                g_opaque_options + "\", " + std::to_string(g_exact_path_opens) + " opens on the mapped path, " +
+                std::string(loaded ? e.drafter() : "-") + "): " + why);
+    }
+    std::filesystem::remove(mtp_first);
     std::filesystem::remove(packed);
   }
 
