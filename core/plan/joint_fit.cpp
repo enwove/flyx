@@ -22,18 +22,20 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
   if (held > req.room) return c;
   c.room_left = req.room - held;
   const int ctx = std::max(1, req.ctx);
+  const int cap = req.max_positions < 0 ? ctx : std::min(ctx, req.max_positions);
+  const int floor = std::clamp(req.min_positions, 0, cap);
   const uint64_t copy_state = shape.copy_bytes * uint64_t(ctx);  // one state's copy at the context
   const int states = shape.copy_bytes ? shape.states : 0;
   const uint64_t kv = std::max<uint64_t>(1, shape.kv_bytes);
-  const uint64_t least = uint64_t(std::max(0, std::min(req.min_positions, ctx))) * kv;
+  const uint64_t least = uint64_t(floor) * kv;
   // account(): every copy on the GPU and the most exact positions beside them; where not even the least positions fit
   // beside every copy, the fewest copies in host memory that leave them room.
   int hosted = 0;
   while (hosted < states && uint64_t(states - hosted) * copy_state + least > c.room_left) ++hosted;
   if (uint64_t(states - hosted) * copy_state + least > c.room_left) return c;
   const uint64_t beside = c.room_left - uint64_t(states - hosted) * copy_state;
-  c.device_positions = int(std::min<uint64_t>(uint64_t(ctx), beside / kv / 1024 * 1024));
-  c.device_positions = std::max(c.device_positions, std::min(req.min_positions, ctx));
+  const uint64_t positions = beside / kv;
+  c.device_positions = positions >= uint64_t(cap) ? cap : std::max(floor, int(positions / 1024 * 1024));
   c.copies_gpu = states - hosted;
   c.copies_host = hosted;
   c.fits = true;
@@ -44,9 +46,11 @@ JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req,
 }
 
 double qsa_prior_row_bytes(const JointShape& shape, int device_positions, int ctx) {
-  if (shape.qsa_layers <= 0 || shape.qsa_group <= 0 || device_positions >= ctx) return 0;
+  if (shape.qsa_layers <= 0 || !shape.hosts_qsa(device_positions, ctx)) return 0;
   const double groups = std::max(1.0, double(ctx) / shape.qsa_group);
-  const double cached = std::max(0.0, double(device_positions) / shape.qsa_group - (shape.qsa_keep + 1));
+  // Forced hosting with full ordinary K/V uses the minimum cache.
+  const double cached = device_positions >= ctx ? 0.0 :
+      std::max(0.0, double(device_positions) / shape.qsa_group - (shape.qsa_keep + 1));
   return shape.qsa_layers * shape.qsa_keep * std::max(0.0, 1.0 - cached / groups) * shape.qsa_group_bytes;
 }
 
@@ -61,16 +65,15 @@ double joint_bytes(const JointShape& shape, const JointRequest& req, int experts
   return sum / 3;
 }
 
-std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequest& req, int low, int high,
-                                        const std::function<std::optional<JointWeights>(int)>& weights_at,
-                                        std::vector<JointCandidate>* all) {
+std::optional<JointCandidate> joint_fit(int low, int high,
+                                       const std::function<std::optional<JointCandidate>(int)>& candidate_at,
+                                       std::vector<JointCandidate>* all) {
   std::vector<JointCandidate> fit;  // the candidates that fit, the most experts first
   for (int n = high; n >= std::max(0, low); --n) {
-    const auto w = weights_at(n);
-    if (!w) continue;
-    const JointCandidate c = joint_candidate(shape, req, n, *w);
-    if (all) all->push_back(c);
-    if (c.fits) fit.push_back(c);
+    const auto c = candidate_at(n);
+    if (!c) continue;
+    if (all) all->push_back(*c);
+    if (c->fits) fit.push_back(*c);
   }
   if (fit.empty()) return std::nullopt;
   double least = fit.front().mean_bytes;
@@ -79,6 +82,16 @@ std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequ
   for (const JointCandidate& c : fit)  // the most experts within the tie of the least
     if (c.mean_bytes <= least * (1.0 + kJointTie)) return c;
   return fit.front();
+}
+
+std::optional<JointCandidate> joint_fit(const JointShape& shape, const JointRequest& req, int low, int high,
+                                        const std::function<std::optional<JointWeights>(int)>& weights_at,
+                                        std::vector<JointCandidate>* all) {
+  return joint_fit(low, high, [&](int n) -> std::optional<JointCandidate> {
+    const auto w = weights_at(n);
+    if (!w) return std::nullopt;
+    return joint_candidate(shape, req, n, *w);
+  }, all);
 }
 
 }  // namespace flyx::plan

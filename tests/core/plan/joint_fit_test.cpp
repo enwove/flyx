@@ -60,6 +60,20 @@ int main() {
   const plan::JointShape shape = nvfp4();
   const int fit = most_fit();  // the elastic fit's split: 108 here
 
+  {
+    plan::JointShape qsa;
+    qsa.qsa_layers = 1;
+    qsa.qsa_keep = 8;
+    qsa.qsa_group = 128;
+    qsa.qsa_group_bytes = 32768;
+    qsa.qsa_host = plan::JointShape::QsaHost::on;
+    check(plan::qsa_prior_row_bytes(qsa, 8192, 8192) > 0,
+          "forced QSA hosting still fetches selected groups with full device positions");
+    qsa.qsa_host = plan::JointShape::QsaHost::off;
+    check(plan::qsa_prior_row_bytes(qsa, 1024, 8192) == 0,
+          "disabled QSA hosting fetches no groups at a partial ordinary K/V split");
+  }
+
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the
   // joint fit keeps the most experts (no regression).
   for (int ctx : {4096, 32768}) {

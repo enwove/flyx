@@ -1519,6 +1519,30 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     require(api->snapshot_save(from.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
     check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
           "an exact hosted QSA sequence refuses a snapshot from an emulated rounded store");
+
+    Session same(&emulated);
+    require(same.init(&err) && api->snapshot_load(same.seq(), &pieces, bytes, 0) == at,
+            "the sym4 snapshot loads with the same exact window");
+    auto desc = emulated.model().desc();
+    std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
+    for (auto& b : blocks) {
+      if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
+        require(b.attn.group_size == 4 && b.attn.token_budget == 8, "an 8-position QSA exact window");
+        b.attn.token_budget = 24;  // both windows produced the same legacy hash tag
+      }
+    }
+    desc.blocks = blocks.data();
+    flyx_open_options oo{};
+    oo.max_ctx = from.capacity();
+    oo.options = "qsa_host=1,qsa_host_store=sym4";
+    flyx_bmodel* wide_window = nullptr;
+    require(api->open(&desc, &oo, &wide_window) == 0, api->last_error());
+    const std::unique_ptr<flyx_bmodel, decltype(api->close)> owner(wide_window, api->close);
+    flyx_seq* seq = nullptr;
+    require(api->seq_new_in(wide_window, &from.plan().layout, &seq) == 0, api->last_error());
+    const std::unique_ptr<flyx_seq, decltype(api->seq_free)> destination(seq, api->seq_free);
+    check(api->snapshot_load(seq, &pieces, bytes, 0) < 0,
+          "sym4 snapshots with exact windows of 8 and 24 are incompatible");
   }
 
   // Give the existing model an index group larger than GDN's alignment. Group size changes no weight shapes.

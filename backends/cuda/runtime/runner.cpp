@@ -2645,8 +2645,11 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
     const KvBuf& b = s->kv[i];
     if (k.window) mix(uint64_t(k.window) << 32 | 79);
     if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
-    if (b.qsa_host() && b.qsa.host_store)
-      mix((uint64_t(b.qsa.host_store) << 32) | (uint64_t(b.qsa.exact_window) << 8) | 0x515350ull);
+    if (b.qsa_host() && b.qsa.host_store) {
+      mix(0x515350ull);
+      mix(uint64_t(b.qsa.host_store));
+      mix(uint64_t(b.qsa.exact_window));
+    }
     if (b.kq) {  // the strata copy, saved with the cache: its format too
       mix(uint64_t(b.bits));
       mix(uint64_t(strata_words(k.hd, b.bits)));

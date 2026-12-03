@@ -1895,62 +1895,116 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
               err);
   }
 
-  request_plans_setup();
-  g_expert_bytes = 1ull << 30;
-  g_free_vram += 3ull << 30;
-  g_qsa_host_row = 144;
-  delegated.set_expert_residency = hook_set_residency;
-  opt = request_plans_options("");
-  opt.kv = FLYX_KV_16;
-  opt.drafter = "none";
   {
+    static bool wide_round = false;
+    delegated.open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
+      wide_round = false;
+      return hook_open(d, o, m);
+    };
+    delegated.lower = [](flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
+      // Plain loads also attempt given-tree plans. Charge the gather workspace only to lookup's chain plans.
+      for (int i = 0; i < p->n_nodes; ++i)
+        if (p->nodes[i].kind == FLYX_NODE_GIVEN && p->nodes[i].arg1 != FLYX_GIVEN_TREE) wide_round = true;
+      return hook_lower(m, p, out);
+    };
+    g_extra_fn = [](int, bool, bool) -> uint64_t { return wide_round ? 300ull << 20 : 0; };
+    opt.drafter = "none";
+    opt.speculative = opt.lookup = opt.lookup_given = true;
+    Engine lookup;
+    const bool ok = lookup.load(model, opt, &err);
+    delegated.open = hook_open;
+    delegated.lower = hook_lower;
+    check(ok && !lookup.lookup_widths().empty() && lookup.kv_layout().device_positions < opt.max_ctx &&
+              interfaces::backend_opt_get(g_opaque_options, "qsa_host_store") == "exact",
+          "QSA: lookup-only gather buffers can move the K/V boundary while preserving plain decoding's exact bits (" +
+              std::to_string(lookup.lookup_widths().size()) + " lookup widths, " +
+              std::to_string(lookup.kv_layout().device_positions) + " device positions, backend options '" +
+              g_opaque_options + "'): " + err);
+  }
+
+  for (const bool miss_first : {false, true}) {
+    request_plans_setup();
+    g_expert_bytes = 1ull << 30;
+    g_free_vram += 3ull << 30;
+    g_qsa_host_row = 144;
+    delegated.set_expert_residency = hook_set_residency;
+    opt = request_plans_options("");
+    opt.kv = FLYX_KV_16;
+    opt.drafter = "none";
+    static bool miss;
+    miss = miss_first;
+    delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free, uint64_t total,
+                                flyx_load_estimate* e) {
+      if (std::exchange(miss, false)) return -1;
+      return hook_estimate_load(d, o, free, total, e);
+    };
     Engine e;
     const bool loaded = e.load(model, opt, &err);
     delegated.set_expert_residency = nullptr;
+    delegated.estimate_load = hook_estimate_load;
     check(loaded && e.plan_dynamic() && e.kv_layout().device_positions < opt.max_ctx,
           "QSA: start the request planner with a partially hosted layout: " + err);
     if (loaded && e.plan_dynamic())
       check(!e.plan_fits(e.full_session(), 0, e.prefill_chunk()),
-            "QSA: request placement cannot exchange hosted rounded K/V for fully resident exact K/V");
+            std::string("QSA: request placement preserves rounded K/V") + (miss_first ? " after the first estimate fails" : ""));
+    if (loaded && miss_first) {
+      const int device = e.kv_layout().device_positions;
+      check(device > 1024 && e.plan_for_capacity(1024).layout.max_ctx == opt.max_ctx,
+            "QSA: shortening keeps the rounded host store after the first estimate fails");
+    }
   }
 
-  const os::ScopedHostMemoryForTest warm_host([] {
-    os::HostMemory m;
-    m.total = m.host_total = m.cgroup_limit = 32ull << 30;
-    m.available = m.cgroup_available = m.cgroup_non_file_available = 3ull << 30;
-    m.host_available = m.cgroup_pinnable_available = 12ull << 30;
-    m.cgroup_current = 29ull << 30;
-    m.cgroup_kernel = m.cgroup_kernel_reclaimable = 9ull << 30;
-    m.cgroup_v2 = true;
-    return m;
-  });
-  request_plans_setup();
-  g_allocator_experts = -1;
-  g_expert_bytes = 2ull << 30;
-  g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
-  g_qsa_host_row = 128ull << 10;
-  g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
-                1024 * g_seq_per_ctx_bytes + (16ull << 20) + plan::device_reserve(g_total_vram, os::gpu_memory_paged());
-  opt = request_plans_options("qsa_host=1");
-  opt.drafter = "none";
-  opt.max_ctx = 16384;
-  opt.ctx_given = true;
-  opt.kv_ram = -1;
-  opt.ram_reserve = 0;
-  opt.joint_fit = "on";
-  opt.plan_switch = "off";
-  static uint32_t first_open;
-  first_open = UINT32_MAX;
-  delegated.open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
-    if (!g_open_calls) first_open = o->gpu_experts_plus_one;
-    return hook_open(d, o, m);
-  };
-  Engine e;
-  const bool loaded = e.load(model, opt, &err);
-  delegated.open = hook_open;
-  check(loaded && (first_open == 0 || first_open == 5),
-        "warm driver pool: a 2 GiB QSA arena leaves too little ordinary RAM for the pre-open offload (first cap " +
-            std::to_string(first_open) + "): " + err);
+  for (const auto mode : {std::string_view("forced"), std::string_view("pool only"), std::string_view("auto")}) {
+    const os::ScopedHostMemoryForTest warm_host([mode] {
+      os::HostMemory m;
+      m.total = m.host_total = m.cgroup_limit = 32ull << 30;
+      m.available = m.cgroup_available = m.cgroup_non_file_available = (mode == "forced" ? 3ull : 1ull) << 30;
+      m.host_available = m.cgroup_pinnable_available = 12ull << 30;
+      m.cgroup_current = 29ull << 30;
+      m.cgroup_kernel = m.cgroup_kernel_reclaimable = 9ull << 30;
+      m.cgroup_v2 = true;
+      return m;
+    });
+    request_plans_setup();
+    g_allocator_experts = -1;
+    g_expert_bytes = 2ull << 30;
+    g_pinned_only_offload = mode == "pool only";
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+    g_qsa_host_row = 128ull << 10;
+    g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                  (mode == "auto" ? 10240 : 1024) * g_seq_per_ctx_bytes + (16ull << 20) +
+                  plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    opt = request_plans_options(mode == "auto" ? "qsa_host=auto" : "qsa_host=1");
+    opt.drafter = "none";
+    opt.max_ctx = 16384;
+    opt.ctx_given = true;
+    opt.kv_ram = -1;
+    opt.ram_reserve = 0;
+    opt.joint_fit = "on";
+    opt.plan_switch = "off";
+    static uint32_t first_open;
+    first_open = UINT32_MAX;
+    delegated.open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
+      if (!g_open_calls) first_open = o->gpu_experts_plus_one;
+      return hook_open(d, o, m);
+    };
+    if (mode == "auto")
+      delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free, uint64_t total,
+                                  flyx_load_estimate* e) {
+        const int rc = hook_estimate_load(d, o, free, total, e);
+        if (!rc && e->offload_pageable_bytes) e->offload_pageable_bytes = 512ull << 20;
+        return rc;
+      };
+    Engine e;
+    const bool loaded = e.load(model, opt, &err);
+    delegated.open = hook_open;
+    delegated.estimate_load = hook_estimate_load;
+    const bool lowered = first_open > 0 && first_open < 5;
+    check(loaded && (mode == "auto" ? lowered : !lowered),
+          "warm driver pool: " + std::string(mode == "auto" ? "a fully resident candidate needs no auto QSA arena"
+                                                             : "the QSA arena must fit ordinary RAM beside the offload") +
+              " (" + std::string(mode) + ", first cap " + std::to_string(first_open) + "): " + err);
+  }
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);

@@ -85,7 +85,8 @@ double reference_cost(const JointShape& shape, const PlanPoint& p, int ctx, int 
 double pass_width_cost(const JointShape& shape, const PassWidth& w, int ctx, const LinkModel& link,
                        const PassCompute* compute) {
   const int all = std::max(2, ctx);
-  double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all}, ctx, w.rows, 0, link, compute);
+  const double qsa_round = w.qsa_hosted ? qsa_prior_row_bytes(shape, w.qsa_device_positions, all) : 0.0;
+  double total = reference_cost(shape, PlanPoint{w.experts, all, 0, all, 0, qsa_round}, ctx, w.rows, 0, link, compute);
   if (w.qsa_hosted && shape.qsa_states > 0 && shape.qsa_keep > 0 && shape.qsa_group > 0 && shape.qsa_kv_bytes > 0) {
     // Unstaged, a wide pass fetches each scoring tile's selected groups from host memory (the backend's tile:
     // shape.qsa_tile_rows rows) at the rate the backend measured for that fetch (link.qsa_fetch_bytes_per_ms: its

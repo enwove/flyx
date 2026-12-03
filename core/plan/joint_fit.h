@@ -73,6 +73,7 @@ struct JointRequest {
   uint64_t room = 0;      // the device's free memory less its reserve
   int min_positions = 0;  // the least device positions a session keeps
   int exact_floor = 0;    // positions AUTO reads exactly however few the device holds (kExactFloor)
+  int max_positions = -1; // an explicit cap on device positions
 };
 
 // One split: its weights and the minimum runtime beside them (the backend's estimate at that split).
@@ -110,6 +111,11 @@ double joint_bytes(const JointShape& shape, const JointRequest& req, int experts
 
 // Where one session would sit beside `w` (account()'s rule, from the shape's bytes a position) and what its rounds move.
 JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req, int experts, const JointWeights& w);
+
+// Select from already placed candidates, so the caller can check host room against each placement.
+std::optional<JointCandidate> joint_fit(int low, int high,
+                                       const std::function<std::optional<JointCandidate>(int)>& candidate_at,
+                                       std::vector<JointCandidate>* all = nullptr);
 
 // The split, from `low` to `high` resident experts a layer, whose rounds move the least (kJointGain, kJointTie): the
 // candidates in *all when given (high first); nullopt where none fits.  `weights_at(n)` gives a split's estimate, nullopt where it has none.
