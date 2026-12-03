@@ -351,6 +351,7 @@ bool g_est_row_crossover_cpu_hybrid = false;
 const flyx_block* g_active_open_blocks = nullptr;
 int32_t g_active_open_n_blocks = 0;
 int32_t g_active_open_round_rows = 0;
+int32_t g_max_drafted_open_round_rows = 0;
 bool g_active_open_has_drafter = false;
 bool g_active_open_lookup_on = false;
 std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
@@ -712,6 +713,8 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
         g_active_open_has_drafter = true;
       }
     }
+    if (g_active_open_has_drafter)
+      g_max_drafted_open_round_rows = std::max(g_max_drafted_open_round_rows, g_active_open_round_rows);
   }
   return rc;
 }
@@ -1406,6 +1409,7 @@ void reset_hooks() {
   g_active_open_blocks = nullptr;
   g_active_open_n_blocks = 0;
   g_active_open_round_rows = 0;
+  g_max_drafted_open_round_rows = 0;
   g_active_open_has_drafter = false;
   g_active_open_lookup_on = false;
   g_est_drafter_tree_counts.clear();
@@ -5051,11 +5055,13 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     const bool loaded = e.load(packed_moe_df, eo, &err);
     const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
     const bool dropped = std::string_view(e.drafter()) == "none";
-    check(loaded && dropped == want_drop && kept == want_kept && g_active_open_round_rows >= 4 &&
+    check(loaded && dropped == want_drop && kept == want_kept && g_max_drafted_open_round_rows >= 4 &&
+              (want_drop ? g_active_open_round_rows == 1 : g_active_open_round_rows >= 4) &&
               g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
               g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match && tokens(e) == plain_ref,
           std::string("m1-crossover ") + label + " (drafter=" + std::string(e.drafter()) +
-              ", kept=" + std::to_string(kept) + ", open_rr=" + std::to_string(g_active_open_round_rows) +
+              ", kept=" + std::to_string(kept) + ", draft_rr=" + std::to_string(g_max_drafted_open_round_rows) +
+              ", open_rr=" + std::to_string(g_active_open_round_rows) +
               ", plain_calls=" + std::to_string(g_est_plain_reclaim_calls) +
               ", plain_rr=" + std::to_string(g_est_plain_reclaim_round_rows) + "): " + err);
   };
