@@ -985,7 +985,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
   // A temporary plan (a prefill loan's) runs its passes as one: its row buffers hold none of the layer-major banks.
-  const bool layered = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && m->opt.prefill_layer_major != 0 &&
+  const bool layered = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_sub_rows(m) > 0 &&
                        layer_major_takes(m, nullptr);
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
