@@ -1385,6 +1385,24 @@ def check_fit(open_page, remembered):
             body["prefer"]) == (REPO, 4096, served["lora"], "tiny-api", served["mmproj"], "mtp", served["drafters"],
                                 "quality"), body
     page.close()
+    # The file served an older commit's (the cache's copy of it, loaded_file), the Hub's row of the same name another
+    # commit's file: that row is another file, so a switch to it, with the server's --prefer, not a reload of the load.
+    old = CACHE + "\\oldrev\\Tiny-27B-Q4_K_M.gguf"
+    stale = copy.deepcopy(CATALOG)
+    next(m for m in stale["models"] if m["name"] == REPO + ":Q4_K_M")["path"] = old
+    tm["load"]["loaded_file"] = old
+    page, server = open_page(tm, catalog=stale)
+    view(page, "library")
+    page.locator('#hf-list .prow[data-repo="%s"]' % REPO).click()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    view(page, "current")
+    args = command(page)
+    assert args[2] == REPO + ":Q4_K_M" and "--prefer" not in args, args
+    view(page, "library")
+    confirm(page, "#mf-load", "Switch")
+    assert (server.posted[-1]["model"], server.posted[-1]["prefer"]) == (REPO + ":Q4_K_M", None), server.posted[-1]
+    page.close()
 
 
 def check_vram_apps(open_page, want):

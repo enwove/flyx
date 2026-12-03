@@ -1420,7 +1420,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       const m = entryOf(g.name) || (g.disk && catalog && catalog.models.find((c) => c.source === "hub" && c.path && eqPath(c.path, g.disk)));
       // A .flyx tier's file under its quantization when another carries the same one, or when it has none.
       const twin = g.packed && (!g.quant || (j.flyx || []).filter((f) => f.quant === g.quant).length > 1);
-      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: (m && m.path) || g.disk || null,
+      // Its file: the Hub's at the revision shown, else the cached copy's (a copy of another commit is another file).
+      return { name: g.name, title: g.quant || g.file, sub: twin && g.quant ? g.file : "", tags, size: g.size, off: !whole(g), disk: g.disk || (m && m.path) || null,
                del: m && m.source === "hub" ? m : null };
     }) : [];
     const rawComps = j && Array.isArray(j.companions) ? j.companions : [
@@ -1784,12 +1785,14 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                   : pickedModel ? [pickedModel.name]
                   : atCache ? modelsOf(cacheDir).filter(standalone).map((m) => m.name)
                   : dir ? dir.models.filter(standalone).map((m) => m.name) : [];
-  // The file of a row shown (its disk, as the rows give it): the catalog's or the folder's entry, else the Hub's file.
+  // The file of a row shown (its disk, as the rows give it): a Hub row's at the revision shown (a cached copy of the
+  // same name may be another commit's), else the catalog's or the folder's entry.
   const diskOf = (name) => {
+    const g = hubTab && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
+    if (g && g.disk) return g.disk;
     const m = entryOf(name) || (pickedModel && pickedModel.name === name ? pickedModel : null) ||
       (dir ? dir.models.find((x) => x.name === name) : null);
-    const g = !m && hubDetailMatch ? repoModels(hubDetailMatch).find((x) => x.name === name) : null;
-    return (m && m.path) || (g && g.disk) || null;
+    return (m && m.path) || null;
   };
   const cmdModel = shownRows.includes(target) ? loadNameOf(target, diskOf(target))
                  : loadedWant ? loadedWant.model : L.remembered ? L.remembered.model : "";
