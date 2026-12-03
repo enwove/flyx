@@ -2284,8 +2284,12 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // (gemm_split_columns) as the open does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
-                 std::optional<uint64_t> free_after_weights = std::nullopt);
+// `room`: the device memory free past the model's weights, 0 where none is known (the open's figure from the device;
+// the estimate's free_vram, or the device's free memory, less its weights_bytes): settle_rows reads none itself.
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room);
+// The device's free memory as gpu_memory reads it, 0 where it reads none (the query's error cleared): settle_rows'
+// room at the open, and in a load estimate given no free memory.
+uint64_t device_free_memory();
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);

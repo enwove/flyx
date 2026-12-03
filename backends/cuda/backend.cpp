@@ -65,6 +65,7 @@ cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_device_pointer(void** out, void* p);
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device);
 cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st);
+bool test_gpu_memory(size_t* free, size_t* total);
 #endif
 
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags) {
@@ -140,6 +141,18 @@ cudaError_t round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
 #else
   return cudaGraphLaunch(exec, st);
 #endif
+}
+
+uint64_t device_free_memory() {
+  size_t free = 0, total = 0;
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  const bool known = test_gpu_memory(&free, &total);
+#else
+  const bool known = gpu_memory(&free, &total);
+#endif
+  if (known) return free;
+  cudaGetLastError();
+  return 0;
 }
 
 void device_room(size_t bytes, size_t floor) {
@@ -1289,7 +1302,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);
   for (int i = 0; i < desc->n_weights; ++i) m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8;
@@ -1300,13 +1313,11 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   // Wide rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits: wide lookup rounds, and rounds of
   // several sessions as wide, launch_batch): wide=1, or wide=auto where every projection of the stack is NVFP4 or
   // bf16 (17..64-row GEMMs that read the weights once; GGML blocks take 16-row strips, and a hyper-connected model's
-  // bf16 GEMMs on three parts 16 rows at a time, parts3_model) and 24 GB of the GPU stay free for the sequences'
-  // wider round buffers (what they give Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000: docs/server.md's `wide`).
+  // bf16 GEMMs on three parts 16 rows at a time, parts3_model) and 24 GB of the GPU stay free past the weights (`room`)
+  // for the sequences' wider round buffers (what they give Qwen3.8-27B BF16 with EAGLE-4 on an RTX PRO 6000:
+  // docs/server.md's `wide`).
   if (m->opt.wide != 1) {
-    size_t free_b = 0, total_b = 0;
-    const bool have_free =
-        free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
-    const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
+    const bool roomy = room >= uint64_t(24) * 1000000000;
     if (m->opt.wide == 2 || (m->need.once && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::once
   }
   // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
@@ -1503,7 +1514,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (!supported(m.get(), b, &why)) return fail(why);
     make_draft_weights(m.get());
     t[3] = load_clock();
-    settle_rows(m.get(), *desc);
+    settle_rows(m.get(), *desc, device_free_memory());
     init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.

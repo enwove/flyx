@@ -1848,11 +1848,11 @@ struct RuntimeShape {
 // buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows, where every block is shaped
 // for them and a context is given (sessions); and the weights of the batch rounds' buffers, a wide batch's head
 // (batch_logits_bytes) and the grouped DFlash rows (batch_dflash_bytes), which the open makes beside any block it
-// binds, with or without options and a context.  nullopt: a model the open refuses.
+// binds, with or without options and a context; its rows those settle_rows gives `room`.  nullopt: a model the open
+// refuses.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
-                                          const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
+                                          const std::vector<char>& is_mtp_blk, uint64_t room) try {
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
@@ -1867,7 +1867,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   m.blocks.resize(size_t(d.n_blocks));
   bool sessions = true;
   if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk, &sessions)) return std::nullopt;
-  settle_rows(&m, d, free_after_weights);
+  settle_rows(&m, d, room);
   init_qsa_stage_shape(&m);
   RuntimeShape r;
   r.batch_logits = batch_logits_bytes(&m);
@@ -3096,21 +3096,14 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
           size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
-  std::optional<uint64_t> free_after_weights;
-  if (free_vram > 0) {
-    free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
-  } else {
-    // 0 means unknown VRAM (ABI 48): mirror open_model()'s post-weight live query so wide_rows matches open() (a
-    // context's sessions, and with or without options and a context a wide batch's head, batch_logits).
-    size_t live_free = 0, live_total = 0;
-    if (gpu_memory(&live_free, &live_total)) {
-      free_after_weights = live_free - std::min<uint64_t>(live_free, out->weights_bytes);
-    } else {
-      cudaGetLastError();
-    }
-  }
+  // The rows' room (settle_rows), as the open has it once the weights are bound: the memory free past them, free_vram
+  // less them, or where free_vram is 0 (unknown, ABI 48) the device's free memory less them; none where the device
+  // tells none.  It sizes a context's sessions, and with or without options and a context a wide batch's head
+  // (batch_logits).
+  const uint64_t free_memory = free_vram > 0 ? free_vram : device_free_memory();
+  const uint64_t room = free_memory - std::min(free_memory, out->weights_bytes);
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
+                                   is_mtp_blk, room)) {
     if (r->sessions) {
       out->session_bytes = r->session;
       out->session_row_bytes = r->session_row;

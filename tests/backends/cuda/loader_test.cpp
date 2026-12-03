@@ -79,6 +79,9 @@ int registered_at_host_forced = -1;
 int mem_info_refusals = 0;
 cudaStream_t round_graph_fail_on = nullptr;  // the stream whose next round graph launch is refused, nothing launched
 constexpr cudaError_t kRoundGraphError = cudaErrorMemoryAllocation;  // as a graph's first launch can meet
+int memory_calls = 0;        // the device's free memory asked (device_free_memory)
+int memory_fail_at = 0;      // 1-indexed ask to fail (0 = none)
+uint64_t memory_figure = 0;  // the free memory the device tells (0: its own)
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -3023,6 +3026,16 @@ void estimate_load_wide_rows() {
   require(estimate_load(&desc, &opts, 0, 0, &unknown) == 0 &&
               unknown.session_bytes == (live_roomy ? wide.session_bytes : narrow.session_bytes),
           "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
+  // free_vram 0 and the device's free memory unread: no room past the weights (16 rows), the device asked once.
+  memory_calls = 0;
+  memory_fail_at = 1;
+  flyx_load_estimate unread{};
+  const int rc = estimate_load(&desc, &opts, 0, 0, &unread);
+  const int asked = memory_calls;
+  memory_fail_at = 0;
+  require(rc == 0 && asked == 1 && unread.session_bytes == narrow.session_bytes,
+          ("free_vram == 0 and the device's free memory unread: no room past the weights, the device asked once (" +
+           std::to_string(asked) + " times)").c_str());
 }
 
 // A wide batch's head (batch_logits_bytes: wide_rows x vocab floats, alloc_batch's at open) in the estimate's weights,
@@ -3165,6 +3178,21 @@ void batch_head_estimates() {
   const bool held = m->batch && m->batch->logits && batch_logits_bytes(m) == wide_head;
   api->close(m);
   require(held, "the open of the model with an adapter holds the batch's head of 64 rows");
+  // The open with the device's free memory unread: no room past the weights, no wide rows nor a batch's head, the
+  // device asked once.
+  opts.options = "";
+  memory_calls = 0;
+  memory_fail_at = 1;
+  m = nullptr;
+  const int opened = api->open(&plain, &opts, &m);
+  const int asked = memory_calls;
+  memory_fail_at = 0;
+  require(opened == 0 && m, "open the model, the device's free memory unread");
+  const bool narrow = m->wide_rows == FLYX_MAX_ROWS && !(m->batch && m->batch->logits);
+  api->close(m);
+  require(narrow && asked == 1,
+          ("the open with the device's free memory unread: 16 rows and no batch head, the device asked once (" +
+           std::to_string(asked) + " times)").c_str());
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -7927,6 +7955,14 @@ cudaError_t test_round_graph_launch(cudaGraphExec_t exec, cudaStream_t st) {
     return kRoundGraphError;
   }
   return cudaGraphLaunch(exec, st);
+}
+
+bool test_gpu_memory(size_t* free, size_t* total) {
+  ++memory_calls;
+  if (memory_fail_at > 0 && memory_calls == memory_fail_at) return false;
+  if (!gpu_memory(free, total)) return false;
+  if (memory_figure) *free = size_t(memory_figure);
+  return true;
 }
 }  // namespace flyx::cuda
 
