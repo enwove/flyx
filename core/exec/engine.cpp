@@ -5231,6 +5231,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             auto base_oo = make_open_options(target_m);
             base_oo.lookup_plans = cand_lookup.first;
             base_oo.lookup_wide_plans = cand_lookup.second;
+            if (off_exp && resident_experts >= 0 && base_oo.gpu_experts_plus_one == 0)
+              base_oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
+            if (off_lay && resident_layers >= 0 && base_oo.gpu_layers_plus_one == 0)
+              base_oo.gpu_layers_plus_one = flyx_encode_cap(resident_layers);
             flyx_load_estimate base_cur{};
             if (api_->estimate_load(&target_m.desc(), &base_oo, eval_free, eval_total, &base_cur) != 0) {
               if (out_exp) *out_exp = cand_exp;
@@ -5297,6 +5301,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             flyx_plan_facts pf{};
             const bool have_pf = api_->plan_facts && api_->plan_facts(bm_, &pf) == 0 && pf.path > 0;
             const int cold_path = have_pf ? pf.path : cur_est.cold_path;
+            const bool cand_has_cold_experts =
+                cur_est.experts_per_layer > 0 && cand_exp >= 0 && cand_exp < cur_est.experts_per_layer;
+            const int cand_cold_path = best_e.cold_path;
+            // Withhold expert reclaim credit across an unmeasured cold-path crossover while the candidate still has
+            // cold experts (e.g., CPU at drafted multi-row width vs hybrid on a 1-row plain reopen): active cold
+            // curves and rates belong to `cold_path`, not `cand_cold_path`.
+            const bool path_crossover =
+                cand_has_cold_experts && cold_path > 0 && cand_cold_path > 0 && cand_cold_path != cold_path;
             const double cpu_dot_rate = [&]() -> double {
               if (have_pf) {
                 const double r = pf.cpu_dot[pf.cpu_gpu_order ? 1 : 0];
@@ -5306,7 +5318,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }();
             const bool need_dma =
                 cand_lay > resident_layers ||
-                ((cand_exp > resident_experts || may_deconcentrate) && cold_path <= 1 && mapped_rate <= 0.0);
+                (!path_crossover && (cand_exp > resident_experts || may_deconcentrate) && cold_path <= 1 &&
+                 mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             const plan::JointShape shape = joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg,
@@ -5383,7 +5396,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if ((cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) && exp_rate > 0.0) {
+            if (!path_crossover && (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) &&
+                exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {

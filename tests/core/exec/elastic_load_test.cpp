@@ -347,6 +347,7 @@ int g_est_plain_reclaim_calls = 0;
 int32_t g_est_plain_reclaim_round_rows = -1;
 int32_t g_est_plain_reclaim_drafters = -1;
 bool g_est_plain_reclaim_all_match = true;
+bool g_est_row_crossover_cpu_hybrid = false;
 const flyx_block* g_active_open_blocks = nullptr;
 int32_t g_active_open_n_blocks = 0;
 int32_t g_active_open_round_rows = 0;
@@ -491,8 +492,12 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       out->cpu_experts = kept < 8 && o.find("expert_path=mapped") == o.npos && o.find("expert_path=hybrid") == o.npos &&
                          o.find("expert_path=exact") == o.npos;
     }
-    if (g_expert_caps && kept < g_model_experts)
-      out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
+    if (g_expert_caps && kept < g_model_experts) {
+      if (g_est_row_crossover_cpu_hybrid)
+        out->cold_path = (opts && opts->round_rows >= 4) ? plan::kCpuPath : plan::kHybrid;
+      else
+        out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
+    }
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
   if (g_qsa_host_row && interfaces::backend_opt_get(opts->options, "qsa_host") != "0") {
@@ -1397,6 +1402,7 @@ void reset_hooks() {
   g_est_plain_reclaim_round_rows = -1;
   g_est_plain_reclaim_drafters = -1;
   g_est_plain_reclaim_all_match = true;
+  g_est_row_crossover_cpu_hybrid = false;
   g_active_open_blocks = nullptr;
   g_active_open_n_blocks = 0;
   g_active_open_round_rows = 0;
@@ -4996,6 +5002,72 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_m3(/*path=*/2, /*hybrid_mode=*/1, /*rounds=*/1, /*cpu_dot_bps=*/1e15, /*hybrid_dot_bps=*/1e15,
          /*mapped_bpms=*/1e3, /*dma_bpms=*/20e6, /*use_routes=*/false, /*want_drop=*/false,
          "M5 unpopulated hybrid breakdown withholds credit and keeps drafter");
+  // (r) Round-8 Medium 1: automatic-width CPU-drafted (>=4 rows) -> hybrid-plain (1 row) cold-path crossover.
+  //     When dropping the drafter reclaims 2->3 of 4 experts (leaving cold experts on the plain reopen) and the
+  //     1-row plain estimate resolves to hybrid (path 2) while the active drafted open runs CPU (path 3), core
+  //     must withhold the CPU-path expert credit and keep the drafter. Positive controls:
+  //     (r2) same-path CPU->CPU at 2->3 credits CPU route savings and drops the drafter;
+  //     (r3) full residency 2->4 under the crossover config leaves no cold experts and drops the drafter.
+  delegated->expert_cold_bytes = nullptr;
+  auto run_crossover = [&](bool crossover_to_hybrid, uint64_t draft_bytes, uint64_t exp_budget_slots, bool want_drop,
+                           int want_kept, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = plan::kCpuPath;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 1e6;  // slow CPU cold dots -> strong CPU reclaim credit when not withheld
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = true;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = crossover_to_hybrid;
+    g_est_row_crossover_cpu_hybrid = crossover_to_hybrid;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = draft_bytes;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 0.0;
+    g_link_rate_bytes_per_ms = 20e6;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  exp_budget_slots * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.width = -1;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    check(loaded && dropped == want_drop && kept == want_kept && g_active_open_round_rows >= 4 &&
+              g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+              g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match && tokens(e) == plain_ref,
+          std::string("m1-crossover ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + ", open_rr=" + std::to_string(g_active_open_round_rows) +
+              ", plain_calls=" + std::to_string(g_est_plain_reclaim_calls) +
+              ", plain_rr=" + std::to_string(g_est_plain_reclaim_round_rows) + "): " + err);
+  };
+  run_crossover(/*crossover_to_hybrid=*/true, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+                /*want_drop=*/false, /*want_kept=*/2,
+                "CPU drafted -> hybrid plain with cold experts withholds credit and keeps drafter");
+  run_crossover(/*crossover_to_hybrid=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+                /*want_drop=*/true, /*want_kept=*/3,
+                "same-path CPU drafted -> CPU plain with cold experts credits CPU savings and drops drafter");
+  run_crossover(/*crossover_to_hybrid=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
+                /*want_drop=*/true, /*want_kept=*/4,
+                "CPU drafted -> all-resident plain leaves no cold experts and drops drafter");
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;
