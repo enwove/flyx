@@ -2447,7 +2447,8 @@ struct RelWindow {
 // Whether a prompt pass of `rows` rows from `position` gains from the far kernel: its rows times the keys its last
 // row has beyond the bias extent are kRelFarPairs or more.  The second launch costs what about a third of that many
 // pairs gain (RTX PRO 6000 Blackwell: 12 us; a pass of 64 rows 2048 positions in is 8% slower with it, one of 838
-// rows at 4096 30% faster), and a group of 16 rows without far keys takes no part in it.
+// rows at 4096 30% faster; RTX 5090, behind the group's block and a head's: 7 and 20% slower, 31 and 17% faster),
+// and a group of 16 rows without far keys takes no part in it.
 constexpr long long kRelFarPairs = 1ll << 20;
 bool rel_far_pass(int position, int rows, int rel_extent, int window);
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,

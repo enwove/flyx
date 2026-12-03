@@ -2976,12 +2976,13 @@ constexpr size_t rel_flash_far_smem(bool fp8) {
 // (each rounding written out, so that no product is fused into a sum), so the softmax state this kernel leaves in
 // `state` (rel_flash_state's layout) is to the bit what that kernel holds after them, and the pass's other kernel
 // goes on from it (its `far`).
-// Without the bias a thread keeps to 170 registers, so a block has 12 warps (the queries in registers) where the
-// kernels that carry the bias fit 6 to 8 warps an SM: a warp scheduler's tensor cores take one MMA every 16 cycles
-// (cuda_bench relflash probe), and a warp's 64 MMAs a tile leave them idle most of the tile unless other warps of
-// its scheduler have theirs ready.  One barrier every TS tiles (rel_far_tiles): K and V of the next TS tiles arrive
-// (cp.async; an FP8 tile's bytes through registers, converted as the other kernels convert them) while the warps
-// compute these.
+// Without the bias a thread keeps within the 170 registers a block of 12 warps leaves it (the queries in
+// registers), on every architecture, where a kernel that carries the bias has the warps its registers allow (on
+// sm_100 and sm_120 6 to 8 an SM; on sm_80 to sm_90 the group kernel 6, the per-head kernel over binary16 caches
+// up to 12): a warp scheduler's tensor cores take one MMA every 16 cycles (cuda_bench relflash probe), and a warp's
+// 64 MMAs a tile leave them idle most of the tile unless other warps of its scheduler have theirs ready.  One
+// barrier every TS tiles (rel_far_tiles): K and V of the next TS tiles arrive (cp.async; an FP8 tile's bytes
+// through registers, converted as the other kernels convert them) while the warps compute these.
 template <bool FP8>
 __global__ void __launch_bounds__(kRelFarThreads)
     k_rel_flash_prefill_far(const float* __restrict__ q, KvRef kv, const float* __restrict__ sink, int ld_sink,
@@ -3185,11 +3186,11 @@ constexpr size_t rel_flash_wide_smem(bool rel) {
 // Relative-position attention's prompt passes on blocks of 12 warps (head dim 128, three query heads a KV head, d_rel
 // 16): the far kernel's block, a KV head's three query heads times 64 rows, for every key tile of a pass, with
 // k_rel_flash_prefill's tiles, masks, windows, state and outputs and its operations on every pair, so its bits.
-// What fits 12 warps an SM where that kernel fits 8 and the group kernel 6: the queries in registers, and the bias a
-// float4 step at a time over a row's eight pairs a lane (r_q and the staged bias rows read from shared memory as the
-// chains need them), so 170 registers a thread hold it.  One barrier a tile: the next tile's K and V (cp.async; an
-// FP8 tile's bytes through registers) and its bias rows (cp.async, the other of two sets) arrive while the warps
-// compute this one, so no warp waits for a load it has just issued.
+// What fits 12 warps an SM (on sm_120 that kernel fits 8 and the group kernel 6): the queries in registers, and the
+// bias a float4 step at a time over a row's eight pairs a lane (r_q and the staged bias rows read from shared memory
+// as the chains need them), so a thread holds it in 168 registers and a few values on its stack.  One barrier a tile:
+// the next tile's K and V (cp.async; an FP8 tile's bytes through registers) and its bias rows (cp.async, the other of
+// two sets) arrive while the warps compute this one, so no warp waits for a load it has just issued.
 // A warp's tile takes one of three paths: no pair biased and none masked (the far kernel's tile); every pair in
 // range and biased (eight interleaved chains a lane and row, no mask); or every pair with its own mask and bias.
 // far: as k_rel_flash_prefill's.

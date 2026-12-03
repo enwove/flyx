@@ -35,8 +35,9 @@ for FP8 attention by the exact head shape, row count and staged key-window lengt
 Its optional [[rel_flash]] entries say what a block of the relative-position
 attention's prompt-pass kernel takes at a head shape (nh, nkv, hd) over binary16
 caches (fp8 = false) or FP8 ones: heads = 1 (a head, 64 rows), or a KV head's
-whole group with rows = 32 or 64 of each head; a shape no entry of the GPU's own
-table names takes the group with 32 rows.  Every one gives the same bits.
+whole group with rows = 32 or 64 of each head; a shape no entry of the GPU's
+table names (its own table, or its architecture's where it has none: an entry
+is not inherited) takes the group with 32 rows.  Every one gives the same bits.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 

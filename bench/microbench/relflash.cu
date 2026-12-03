@@ -8,9 +8,8 @@
 //   written as a pass of key windows carries it),
 // each over binary16 and FP8 caches and under each block shape (a KV head's query group a block with 32 rows of each
 // head or 64, a head a block, and what this GPU's tuning table takes), the global visit also with the far key tiles on
-// their own kernel (option
-// attn_far_tiles, the softmax state lent): ms a launch and TFLOPS of the QK^T and PV products, to hold against the
-// card's tensor-core peak (cuda_bench mma).
+// their own kernel (option attn_far_tiles, the softmax state lent): ms a launch and TFLOPS of the QK^T and PV
+// products, to hold against the card's tensor-core peak (cuda_bench mma).
 // With `probe`: the f16 tensor-core instruction's rate by the warps a block and the independent sums a warp has in
 // flight: what a kernel's warps an SM and dependency chains can reach of that peak.
 #include <algorithm>
