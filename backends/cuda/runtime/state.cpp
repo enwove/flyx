@@ -2,6 +2,7 @@
 // Sequence state and row buffers, sized from the blocks and the state table.
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/strata_probe.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
@@ -2565,7 +2566,13 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const RowNeeds& n = m->need;
   // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
-  const int prefill_rows = std::max(m->prefill_rows > 0 ? m->prefill_rows : 256, FLYX_MAX_ROWS);
+  int plan_rows, sub_rows;
+  {
+    std::lock_guard lock(m->prefill_mu);
+    plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
+    sub_rows = m->layer_major.sub_rows;
+  }
+  const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;
   const DvBlock* dv = m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
@@ -2579,8 +2586,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
-  s->rows_cap = m->layer_major.sub_rows ? std::min(prefill_rows, std::max(m->layer_major.sub_rows, FLYX_MAX_ROWS))
-                                       : prefill_rows;
+  s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {

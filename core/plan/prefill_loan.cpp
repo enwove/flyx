@@ -302,7 +302,7 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
   const double tie_cap = best_ms * (1.0 + kJointTie);
   const LoanCandidate* winner = nullptr;
   for (const auto& c : feasible) {
-    if (c.total_ms > tie_cap) continue;
+    if (c.total_ms >= threshold || c.total_ms > tie_cap) continue;
     if (!winner || c.experts > winner->experts ||
         (c.experts == winner->experts && c.ws_bytes < winner->ws_bytes) ||
         (c.experts == winner->experts && c.ws_bytes == winner->ws_bytes && c.rows < winner->rows) ||
