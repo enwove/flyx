@@ -6794,6 +6794,45 @@ void mapped_cold_bytes_curve() {
                     c1[size_t(slots_per_gu_page)].hybrid_whole == 0.0,
                 "M6 take-bound: cap with only 1 distinct eligible slot under 25% share (take[1]=0) falls back to mapped_only");
       }
+
+      // M3 feasible lower bound: top_k=2 with non-monotone measured table take[1]=1, take[2]=0, share=255, pays=true.
+      // At cap=0 (A == E, every slot eligible), every 1-row visit sees c=2 where take[2]=0 (c=1 is unattainable), so
+      // all cold bytes must stay in mapped_only; at cap=cap_partial (1 <= A < E), c=1 IS attainable -> hybrid_gu.
+      {
+        flyx_open_options opts{};
+        opts.options =
+            "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_threads=1,"
+            "expert_hybrid_mode=fixed";
+        opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+        flyx_bmodel* m_lb = nullptr;
+        require(api->open(&d, &opts, &m_lb) == 0 && m_lb != nullptr,
+                "M3 take lower-bound: open Q8_0 fixture with share=100");
+        auto* mp = const_cast<MappedExpertPair*>(std::get<MoeBlock>(m_lb->blocks[1]).mapped);
+        require(mp != nullptr, "M3 take lower-bound: layer 1 has mapped pair");
+        const HybridTake saved_take = mp->hybrid_take[0];
+        const std::atomic<bool>* saved_pays = mp->hybrid_pays;
+        std::atomic<bool> on[2] = {true, true};
+        HybridTake non_mono{};
+        non_mono.k[1] = 1;
+        non_mono.k[2] = 0;
+        mp->hybrid_take[0] = non_mono;
+        mp->hybrid_pays = on;
+        std::vector<flyx_cold_bytes_point> c_lb(size_t(E) + 1);
+        require(api->expert_cold_bytes(m_lb, 0, c_lb.data(), E + 1) == E + 1,
+                "M3 take lower-bound: expert_cold_bytes query");
+        mp->hybrid_take[0] = saved_take;
+        mp->hybrid_pays = saved_pays;
+        api->close(m_lb);
+        require(c_lb[0].total > 0.0 && std::abs(c_lb[0].mapped_only - c_lb[0].total) <= 1e-6 &&
+                    c_lb[0].hybrid_gu == 0.0 && c_lb[0].hybrid_gu_down == 0.0 && c_lb[0].hybrid_whole == 0.0,
+                "M3 take lower-bound: cap=0 (all-eligible, c=2 only, take[2]=0) classifies all bytes as mapped_only");
+        require(c_lb[size_t(cap_partial)].hybrid_gu > 0.0 &&
+                    std::abs(c_lb[size_t(cap_partial)].mapped_only - exp_gu_p[0]) <= 1.0 &&
+                    std::abs(c_lb[size_t(cap_partial)].hybrid_gu - exp_gu_p[1]) <= 1.0 &&
+                    std::abs(c_lb[size_t(cap_partial)].hybrid_gu_down - exp_gu_p[2]) <= 1.0 &&
+                    std::abs(c_lb[size_t(cap_partial)].hybrid_whole - exp_gu_p[3]) <= 1.0,
+                "M3 take lower-bound: cap_partial (mixed eligibility, c=1 attainable, take[1]=1) buckets into hybrid_gu");
+      }
     }
   }
 }

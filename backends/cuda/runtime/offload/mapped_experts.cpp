@@ -1623,13 +1623,14 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
             }
           }
         }
-        // Bound the one-row candidate count by the distinct executable slots at this cap and require a feasible
-        // positive table take and snapped online share (matching hybrid.cu:47-63 and layers.cpp:2425).
+        // Bound the one-row candidate count by the feasible range [max(1, K-(E-A)), min(K, A)] of distinct executable
+        // slots at this cap and require a positive table take and snapped online share (hybrid.cu:47-63).
+        const int min_n = std::max(1, hp.pairs_1 - (int(e) - eligible_slots));
         const int max_n = std::min(hp.pairs_1, eligible_slots);
         bool cap_takes_any = false;
-        if (hp.base_eligible_1 && max_n > 0) {
+        if (hp.base_eligible_1 && min_n <= max_n) {
           const HybridTake table = p.hybrid_take_for(1);
-          for (int c = 1; c <= max_n; ++c) {
+          for (int c = min_n; c <= max_n; ++c) {
             if (hybrid_take(c, table) > 0 && ((c * hp.share_1 + 128) >> 8) > 0) {
               cap_takes_any = true;
               break;
