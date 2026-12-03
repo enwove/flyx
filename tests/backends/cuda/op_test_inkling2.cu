@@ -5671,6 +5671,7 @@ void test_inkling2_sublayer_fusion() {
     else if (tc.norm == Norm::AttnQ8)
       rmsnorm_split(d_mix_ref, H, d_nw, noff, neps, R, H, TL, true);
     const bool q8_rows = tc.norm == Norm::AttnQ8Split || tc.norm == Norm::AttnQ8;  // a round's 8-bit rows, with sums
+    const bool vec4_rows = H % 4 == 0 && !tc.shift_xsrc;  // the launcher's float4 rows: every buffer 16-byte aligned
 
     // Every prefix has the same causal ShortConv inputs. Only the strides between bank states and
     // between query outputs change. The separately launched operations at R give one oracle for all prefixes, and
@@ -5682,10 +5683,19 @@ void test_inkling2_sublayer_fusion() {
                               " H=" + std::to_string(H) + " M=" + std::to_string(tc.M) + " nq=" + std::to_string(nq) +
                               " norm=" + std::to_string(int(tc.norm)) + (tc.shift_xsrc ? " shifted x_src" : "");
       bool ok = true;
+      std::string ran;  // the blocks a row ran over at each requested size
       for (const int cluster : {8, 4, 1}) {
         KernelOptions cluster_opts = opts(TL);
         cluster_opts.sc_cluster = cluster;
         fused_launch.opt = &cluster_opts;
+        // A float4 row runs over the cluster the device gives this kernel (sm_90 and later: the size asked for), any
+        // other row over one block.
+        const int blocks = vec4_rows ? sublayer_cluster(tc.norm, nq, H, cluster, false) : 1;
+        ran += (ran.empty() ? "" : ", ") + std::to_string(blocks);
+        if (vec4_rows && sm90_or_newer() && blocks != cluster) {
+          std::printf("  FAIL %s cluster=%d: the row ran over %d\n", tag.c_str(), cluster, blocks);
+          ok = false;
+        }
         if (nb)
           CK(cudaMemcpy2D(d_bank_got, bytes, d_bank_ref, elems * sizeof(float), bytes, nb, cudaMemcpyDeviceToDevice));
         if (tc.push) CK(cudaMemset(d_bank_got + nb * count, 0x55, bytes));
@@ -5750,7 +5760,7 @@ void test_inkling2_sublayer_fusion() {
             check("BF16 part " + std::to_string(i), scratch.plane(i, rows, H, "the test"),
                   TL.scratch->plane(i, rows, H, "the test"), count);
       }
-      if (ok) std::printf("  ok   %-48s bit-identical (clusters of 8, 4, 1)\n", tag.c_str());
+      if (ok) std::printf("  ok   %-48s bit-identical (a row over %s blocks)\n", tag.c_str(), ran.c_str());
       g_fail += !ok;
     }
     cudaFree(P);
@@ -5980,8 +5990,14 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   // sc without a sequence's state: the table gives each row's
   const SublayerPostConv spc_all{d_raw,   d_cw,     nullptr,  w_stride, kSlotCur, -1,   kSkipNever,
                                  nullptr, r_stride, kSlotCur, ch_off,   ch_total, conv, c.push};
-  bool own = true, generic = true, untouched = true;
+  bool own = true, generic = true, untouched = true, clustered = true;
+  std::string ran;  // the blocks a row ran over at each requested size
   for (const int cluster : {8, 4, 1}) {
+    // A float4 row runs over the cluster the device gives this kernel (sm_90 and later: the size asked for), any other
+    // row over one block.
+    const int blocks = H % 4 == 0 ? sublayer_cluster(c.norm, nq, H, cluster, true) : 1;
+    ran += (ran.empty() ? "" : ", ") + std::to_string(blocks);
+    clustered = clustered && (H % 4 != 0 || !sm90_or_newer() || blocks == cluster);
     KernelOptions o = opts(TL);
     o.sc_cluster = cluster;
     Launch LA = TL;
@@ -6014,9 +6030,13 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     }
   }
   std::printf("  %-4s %s: each sequence's rows, window slots and replay rows the bytes of its own launch "
-              "(clusters of 8, 4, 1)\n", own ? "ok" : "FAIL", what.c_str());
+              "(a row over %s blocks)\n", own ? "ok" : "FAIL", what.c_str(), ran.c_str());
   std::printf("  %-4s %s: and of the generic kernels\n", generic ? "ok" : "FAIL", what.c_str());
   g_fail += !own + !generic;
+  if (!clustered) {
+    std::printf("  FAIL %s: a float4 row ran over %s blocks where 8, 4, 1 were asked for\n", what.c_str(), ran.c_str());
+    ++g_fail;
+  }
   if (!untouched) {
     std::printf("  FAIL %s: wrote a row of no sequence\n", what.c_str());
     ++g_fail;

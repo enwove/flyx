@@ -2411,6 +2411,11 @@ void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows
                                  int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
                                  float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
                                  bool moe_mins, int H, const Launch& L);
+// The blocks a float4 row of shortconv_res_mix_norm (seqs: of shortconv_res_mix_norm_seqs) runs over on this device
+// under option sc_cluster = requested, for the kernel of this norm mode, query count and H: the cluster's size, or 1
+// where the row takes one block (an image or a device before sm_90, a size other than 4 and 8, a kernel the device
+// does not run over that many blocks).  A row that is not float4s takes one block whatever the option.
+int sublayer_cluster(SublayerNorm norm_mode, int n_queries, int H, int requested, bool seqs);
 
 // Relative-position-bias attention prep & attention (ops/attention/ref.h: l2_clip, log_pos_scale, attend_rel).
 // prep: clips Q (with q_clip_w) and R (with r_clip_w), applies global log_pos_scale tau to Q & R, clips K,

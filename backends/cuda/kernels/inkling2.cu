@@ -1683,6 +1683,14 @@ const SublayerVariants& sublayer_variants(int requested) {
   return one;
 }
 
+// The kernels of a norm mode and query count on rows of H values for a requested cluster size (null: none).
+const SublayerVariant* sublayer_variant_of(SublayerNorm norm_mode, int n_queries, int H, int requested) {
+  const int unroll = norm_mode == SublayerNorm::None ? 1 : H <= 2560 ? 5 : 10;
+  for (const auto& v : sublayer_variants(requested))
+    if (v.norm == norm_mode && v.queries == n_queries && v.unroll == unroll) return &v;
+  return nullptr;
+}
+
 __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,
                                  int in_sel, int out_sel, int replay_sel, int channels, int conv, const DevParams* P,
                                  int rows, const int* rows_dev, int skip_if_noop) {
@@ -5558,6 +5566,11 @@ void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const 
 
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }
 
+int sublayer_cluster(SublayerNorm norm_mode, int n_queries, int H, int requested, bool seqs) {
+  const SublayerVariant* v = sublayer_variant_of(norm_mode, n_queries, H, requested);
+  return !v ? 1 : seqs ? v->seqs_cluster : v->cluster;
+}
+
 namespace {
 
 // shortconv_res_mix_norm's launch (seqs == nullptr: one sequence's rows, its parameters P) and
@@ -5598,31 +5611,27 @@ void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float
   const bool vec4 = (H & 3) == 0 && ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(x_src) |
                                       reinterpret_cast<uintptr_t>(x_dst) | reinterpret_cast<uintptr_t>(queries) |
                                       reinterpret_cast<uintptr_t>(mix_out)) & 15u) == 0;
-  const int unroll = norm_mode == SublayerNorm::None ? 1 : H <= 2560 ? 5 : 10;
-  for (const auto& v : sublayer_variants(opts(L).sc_cluster)) {
-    if (v.norm != norm_mode || v.queries != n_queries || v.unroll != unroll) continue;
-    const int cl = vec4 ? (seqs ? v.seqs_cluster : v.cluster) : 1;
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
-    cfg.blockDim = dim3(512 / cl);
-    cfg.dynamicSmemBytes = cl == 1 ? size_t(H) * sizeof(float) : 0;  // the one-block row's shared row
-    cfg.stream = L.st;
-    cudaLaunchAttribute at{};
-    if (cl > 1) {
-      at.id = cudaLaunchAttributeClusterDimension;
-      at.val.clusterDim = {unsigned(cl), 1, 1};
-      cfg.attrs = &at;
-      cfg.numAttrs = 1;
-    }
-    const auto err =
-        seqs ? cudaLaunchKernelEx(&cfg, cl == 1 ? v.seqs : v.seqs_clustered, seqs, sc, x_src, x_dst, bank, n_blocks,
-                                  queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, rows, H)
-             : cudaLaunchKernelEx(&cfg, cl == 1 ? v.single : v.clustered, sc, x_src, x_dst, bank, n_blocks, queries,
-                                  mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
-    if (err != cudaSuccess) throw std::runtime_error(std::string("shortconv_res_mix_norm: ") + cudaGetErrorString(err));
-    return;
+  const SublayerVariant* v = sublayer_variant_of(norm_mode, n_queries, H, opts(L).sc_cluster);
+  if (!v) throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
+  const int cl = vec4 ? (seqs ? v->seqs_cluster : v->cluster) : 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
+  cfg.blockDim = dim3(512 / cl);
+  cfg.dynamicSmemBytes = cl == 1 ? size_t(H) * sizeof(float) : 0;  // the one-block row's shared row
+  cfg.stream = L.st;
+  cudaLaunchAttribute at{};
+  if (cl > 1) {
+    at.id = cudaLaunchAttributeClusterDimension;
+    at.val.clusterDim = {unsigned(cl), 1, 1};
+    cfg.attrs = &at;
+    cfg.numAttrs = 1;
   }
-  throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
+  const auto err =
+      seqs ? cudaLaunchKernelEx(&cfg, cl == 1 ? v->seqs : v->seqs_clustered, seqs, sc, x_src, x_dst, bank, n_blocks,
+                                queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, rows, H)
+           : cudaLaunchKernelEx(&cfg, cl == 1 ? v->single : v->clustered, sc, x_src, x_dst, bank, n_blocks, queries,
+                                mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
+  if (err != cudaSuccess) throw std::runtime_error(std::string("shortconv_res_mix_norm: ") + cudaGetErrorString(err));
 }
 
 }  // namespace
