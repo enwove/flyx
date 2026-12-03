@@ -8,6 +8,7 @@
 #include "core/interfaces/options.h"
 #include "core/plan/budget.h"
 #include "core/plan/request_plan.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 
@@ -18,10 +19,10 @@ uint64_t host_aligned(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 
 JointShape::QsaArena qsa_arena(const flyx_state& kv, const flyx_attn_block& attn, bool fp8, std::string_view store) {
   const uint64_t heads = kv.n_kv, dim = kv.head_dim;
-  const uint64_t exact_row = heads * dim * (fp8 ? 1 : sizeof(uint16_t));
+  const uint64_t exact_row = kv_storage::row_bytes(kv.n_kv, kv.head_dim, fp8);
   const uint64_t scales = fp8 ? heads * sizeof(float) : 0;
   const int keep = attn.token_budget / attn.group_size;
-  JointShape::QsaArena arena{(keep + 1) * attn.group_size, exact_row, exact_row, scales};
+  JointShape::QsaArena arena{kv_storage::qsa_sink(attn.group_size, keep), exact_row, exact_row, scales};
   const bool auto_q4 = (store.empty() || store == "auto") && !fp8 &&
                        dim >= 32 && dim <= 256 && (dim & (dim - 1)) == 0;
   if (auto_q4 || store == "q4_0" || store == "k8v4") {
@@ -72,19 +73,24 @@ JointShape joint_cache_shape(const flyx_model_desc& d, const flyx_load_estimate&
     // the same size. Sparse caches stay out of these tiers even when QSA hosting is disabled.
     std::vector<const flyx_state*> ordinary;
     std::map<uint64_t, int> row_counts;
-    auto row = [](const flyx_state& st) { return uint64_t(st.n_kv) * st.head_dim; };
+    auto row = [kv_fp8](const flyx_state& st) { return kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8); };
     for (int i = 0; i < d.n_states; ++i) {
       const auto& st = d.states[i];
-      if (st.kind != FLYX_STATE_KV || st.draft || st.window > 0 || st.layers != 1 || sparse[size_t(i)]) continue;
+      if (st.kind != FLYX_STATE_KV ||
+          !kv_storage::tier_candidate(st.layers, st.draft, st.window, sparse[size_t(i)])) continue;
       ordinary.push_back(&st);
       ++row_counts[row(st)];
     }
+    const int copy_bits = bits ? bits : 2;
+    const bool compact = interfaces::backend_opt_get(options, "strata_compact") == "1" &&
+                         interfaces::backend_opt_get(options, "strata_scan") != "cores";
     for (const auto* kv : ordinary) {
       if (row_counts[row(*kv)] < 2) continue;
-      const uint64_t codes = uint64_t(kv->n_kv) * copy_words(kv->head_dim, bits ? bits : 2) * sizeof(uint32_t);
-      const uint64_t scales = uint64_t(kv->n_kv) * sizeof(uint32_t);
-      s.copy_rows.push_back({codes, scales});
-      s.copy_bytes += 2 * (codes + scales);
+      const uint64_t word = uint64_t(kv->n_kv) * sizeof(uint32_t);
+      const int words = copy_words(kv->head_dim, copy_bits);
+      const int hosted_words = kv_storage::hosted_copy_words(words, kv->head_dim, copy_bits, compact);
+      s.copy_rows.push_back({word * hosted_words, word});
+      s.copy_bytes += 2 * word * (words + 1);
     }
     s.states = int(s.copy_rows.size());
     if (s.states) s.copy_bytes /= uint64_t(s.states);
@@ -123,7 +129,7 @@ JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate&
   const int hosted = std::min(candidate.copies_host, copies);
   const uint64_t code_positions = (capacity + 31) / 32 * 32;  // whole Strata code tiles
   for (int i = 0; i < copies; ++i) {
-    if ((i + 1) * hosted / copies == i * hosted / copies) continue;
+    if (!kv_storage::hosted_copy_at(i, copies, hosted)) continue;
     const auto& row = shape.copy_rows[size_t(i)];
     bill.copies += 2 * (host_aligned(code_positions * row.codes) + host_aligned(capacity * row.scales));
   }

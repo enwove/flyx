@@ -4946,6 +4946,27 @@ void test_host_keep_engine_path(const std::string& model) {
   }
 }
 
+void test_layer_major_tail(const std::string& model, flyx_backend_api& delegated) {
+  reset_hooks();
+  const auto saved = delegated.prefill_rows_like;
+  delegated.prefill_rows_like = [](flyx_bmodel*, int32_t rows, int32_t) { return 2 * rows; };
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.prefill_chunk = 256;
+  eo.max_ctx = 1024;
+  eo.ctx_given = true;
+  eo.speculative = false;
+  Engine e;
+  std::string err;
+  const bool loaded = e.load(model, eo, &err);
+  delegated.prefill_rows_like = saved;
+  check(loaded && e.prefill_chunk() == 512, "the layer-major pass widens from 256 to 512 rows: " + err);
+  g_pass_rows.clear();
+  if (loaded) tokens(e, 257);
+  check(g_pass_rows == std::vector<int>({256, 1}),
+        "a 257-token layer-major prompt keeps the one-row tail on the rounds' arithmetic");
+}
+
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__)
@@ -8957,6 +8978,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_qsa_fit(model, delegated);
     test_reclaim_invariants(model, delegated);
     test_host_keep_engine_path(model);
+    test_layer_major_tail(model, delegated);
     test_pr129_review_fixes(model, delegated);
   }
 

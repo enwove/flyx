@@ -179,6 +179,9 @@ int copy_words(int head_dim, int bits);
 // 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
+// Compatibility AUTO switch at open, using the room the target alone leaves beside its weights and runtime.
+int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room);
+
 // Where account() would place budget.layout's session had the sessions `room` device bytes (the load's joint fit: a
 // split with fewer resident experts; the plan chooser's candidates), with the same method and tiers, AUTO's switch
 // the backend's advice for that placement; false where it does not fit there or in the host budget.

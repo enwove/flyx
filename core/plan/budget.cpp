@@ -763,6 +763,12 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
+int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room) {
+  for (uint64_t held : {target.weights_bytes, target.min_runtime_bytes}) device_room -= std::min(device_room, held);
+  const uint64_t row = target.target_kv_bytes_per_position + target.window_kv_bytes_per_position;
+  return row ? int(std::min<uint64_t>(INT32_MAX, device_room / row)) : INT32_MAX;
+}
+
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx,
                    int32_t strata_from, uint64_t host_pageable_budget) {

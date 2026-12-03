@@ -39,7 +39,7 @@ Generation::~Generation() {
 void Generation::shadow_begin(int reused) {
   PlanShadow* sh = e_->plan_shadow();
   if (!sh || req_.prefill_only) return;
-  shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0);
+  shadow_ = sh->begin(api_, e_->bmodel(), reused, n_ - reused, req_.ignore_eos ? max_new_ : 0, &s_->plan());
   shadowed_ = shadow_.ok;
   // A live plan only while this request has the model to itself (no other generation's rounds in flight, and none
   // begins on another thread while the plan is applied).
