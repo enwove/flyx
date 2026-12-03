@@ -257,6 +257,16 @@ bool from_cache(const std::string& repo, const std::string& revision, Repo* out,
   out->commit = commit;
   out->files = snapshot_files(snap, allow_path, ops, /*bounded=*/false);
   out->architectures = architectures_of(snap, allow_path, ops);
+  out->aliased.clear();
+  const fs::path aliased = dir / "flyx-aliased" / to_path(commit);  // write_aliased's, from the Hub's listing
+  ec.clear();
+  if ((!allow_path || allow_path(from_path(aliased))) && !ops.is_symlink(aliased, ec) && !ec)
+    if (const std::string text = ops.read_text(aliased); !text.empty()) {
+      const auto j = nlohmann::json::parse(text, nullptr, /*allow_exceptions=*/false);
+      if (j.is_array())
+        for (const auto& p : j)
+          if (p.is_string() && safe_path(p.get<std::string>())) out->aliased.push_back(p.get<std::string>());
+    }
   out->from_cache = true;
   return true;
 }
@@ -269,6 +279,27 @@ void write_ref(const Repo& r) {
   std::error_code ec;
   fs::create_directories(refs, ec);
   std::ofstream(refs / to_path(r.revision), std::ios::binary | std::ios::trunc) << r.commit;
+}
+
+void write_aliased(const Repo& r, const PathAllowFn& allow_path) {
+  if (r.aliased.empty() || !valid_repo(r.id) || !is_commit(r.commit)) return;
+  const fs::path dir = repo_dir(r.id);
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec) || ec) return;  // nothing of it cached for a snapshot to stand for these
+  const fs::path keep = dir / "flyx-aliased", file = keep / to_path(r.commit);
+  const fs::path part = to_path(from_path(file) + ".part-" + std::to_string(os::process_id()));
+  if (allow_path && !(allow_path(from_path(dir)) && allow_path(from_path(keep)) && allow_path(from_path(file)) &&
+                      allow_path(from_path(part))))
+    return;
+  fs::create_directories(keep, ec);
+  if (ec) return;
+  {
+    std::ofstream out(part, std::ios::binary | std::ios::trunc);
+    out << nlohmann::json(r.aliased).dump();
+    if (!out.flush()) return void(fs::remove(part, ec));
+  }
+  fs::rename(part, file, ec);  // whole or not at all
+  if (ec) fs::remove(part, ec);
 }
 
 // Places a fetched blob at its snapshot path: a link to it as huggingface_hub makes, else (Windows without the right

@@ -12,6 +12,11 @@
 namespace flyx::hub::detail {
 
 std::string lower(std::string s);
+// A path as a case-insensitive file system (Windows', macOS's) names it: lowercase, each part's trailing spaces and
+// dots gone (Win32's): paths of one key are one file there.
+std::string fs_key(const std::string& path);
+// The paths of `files` whose fs_key another's is.
+std::vector<std::string> aliased_paths(const std::vector<RepoFile>& files);
 bool valid_repo(const std::string& r);
 bool valid_word(const std::string& w);
 // A repository's file path that stays inside a snapshot: '/' separated, no "..", nothing absolute.
@@ -32,6 +37,9 @@ bool has_size(const std::filesystem::path& path, uint64_t size);
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path = {},
                 const CacheFs* fs_ops = nullptr);
 void write_ref(const Repo& r);
+// r.aliased (from the Hub's listing) kept beside the repository's snapshots, for from_cache to read back offline:
+// where the repository is in the cache already and allow_path takes the paths, and none when r has none.
+void write_aliased(const Repo& r, const PathAllowFn& allow_path);
 bool place(const std::filesystem::path& blob, const std::filesystem::path& dst, std::string* err);
 
 }  // namespace flyx::hub::detail

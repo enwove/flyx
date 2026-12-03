@@ -775,8 +775,7 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
       if (tiers.empty()) {  // its one .flyx file, which no name loads (in a directory, say): by path alone
         listing = "No name loads its .flyx file, " + ignored[0].path + ": download it and run it by its path";
       } else {
-        listing = "Name a tier (" + r.id + ":QUANT" + rev + "); it has:";
-        for (const hub::FlyxTier& t : tiers) listing += "\n  " + r.id + ":" + t.selector + rev;
+        listing = "Name a tier (" + r.id + ":QUANT" + rev + "); it has:" + hub::flyx_listing(r, rev);
       }
     }
     return *err = r.id + ": " + why + ". " + listing, false;
@@ -806,13 +805,14 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   if (!pick_tier(text, names, machine, choice.prefer_quality, &pick, &why)) return refuse(why);
   for (const hub::FlyxTier& t : tiers)
     if (t.file.path == pick.file) files->push_back(t.file);
-  // Not a tier: not in the cache, not in the repository, or beside a file whose name differs from it in case alone
+  // Not a tier: not in the cache, not in the repository, or beside a path a case-insensitive file system names as it
   // (hub::select serves neither of those)
   const bool held =
-      std::any_of(r.files.begin(), r.files.end(), [&](const hub::RepoFile& f) { return f.path == pick.file; });
+      std::any_of(r.files.begin(), r.files.end(), [&](const hub::RepoFile& f) { return f.path == pick.file; }) ||
+      std::find(r.aliased.begin(), r.aliased.end(), pick.file) != r.aliased.end();
   if (files->empty())
     return refuse(std::string(kTiersFile) + " picks " + pick.file + " for this machine (" + pick.reason + "), which " +
-                  (held             ? "another file's name differs from in case alone: neither is served"
+                  (held             ? "another of its paths names on a case-insensitive file system: neither is served"
                    : r.from_cache ? "is not in the cache, and the Hub is not reached"
                                     : "the repository does not hold at its top"));
   *note = pick.reason;

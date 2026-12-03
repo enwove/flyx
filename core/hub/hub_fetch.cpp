@@ -508,6 +508,9 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
           *err = repo + ": the Hub named no commit";
           return set_outcome(outcome, HubError::kBadAnswer);
         }
+        // Paths one file stands for on a case-insensitive file system: kept for offline, where the cache shows one.
+        r.aliased = detail::aliased_paths(r.files);
+        detail::write_aliased(r, allow_path);
         *out = std::move(r);
         return true;
       }
@@ -781,6 +784,12 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
   std::vector<Missing> missing;
   for (const RepoFile& f : files) {
     if (!detail::safe_path(f.path)) return paths->clear(), *err = r.id + ": unsafe file path: " + f.path, false;
+    // One snapshot entry for both on a case-insensitive file system: either's bytes could be the other's.
+    if (std::find(r.aliased.begin(), r.aliased.end(), f.path) != r.aliased.end())
+      return paths->clear(),
+             *err = r.id + ": " + f.path + " is the same name as another of its files on a case-insensitive file "
+                                           "system (case, trailing spaces or dots): neither is served",
+             false;
     const fs::path dst = snap / to_path(f.path);
     for (fs::path p = dst; !p.empty() && p != snap; p = p.parent_path())
       if (!check_allow(p)) return false;

@@ -513,7 +513,10 @@ def manifest(out, mib, others, smaller, files, words):
                 continue
             if p["tier"] not in files:
                 sys.exit(f"{p['tier']}: no .flyx file named for it")
-            entry[key] = {"file": files[p["tier"]], "drafter": words.get(p["drafter"], p["drafter"]),
+            # plain decoding (run_tiers.sh's DRAFTERS start with it) is --drafter none; a name --words gives none
+            # of is its --drafter word as it is
+            word = words.get(p["drafter"], "none" if p["drafter"] == "plain" else p["drafter"])
+            entry[key] = {"file": files[p["tier"]], "drafter": word,
                           "tok_s": p["tok_s"], "tok_s_card": p["tok_s_card"],
                           "ctx": {str(r): p["ctx"].get(str(r), 0) for r in rams}}
         if "quality" in entry or "long_context" in entry:

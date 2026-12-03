@@ -51,6 +51,10 @@ struct Repo {
   std::vector<std::string> architectures;  // its config.json's (a transformers checkpoint, a block drafter)
   RepoInfo info;
   bool from_cache = false;               // the Hub was not asked (offline) or not reached
+  // The Hub's paths that another of its paths names too on a case-insensitive file system (Windows', macOS's: case,
+  // and Win32's trailing spaces and dots): from its listing, and read back from the cache offline, where a snapshot
+  // holds at most one of them.
+  std::vector<std::string> aliased;
 };
 
 // Structured failure category from a Hub API query so callers map HTTP statuses without matching prose.
@@ -183,9 +187,10 @@ std::string drafter_kind(const Repo& r);
 // config.json and safetensors, else the repository's only .flyx file.
 bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::string* err);
 // A repository's .flyx tiers: with no GGUF model in it and no config.json with safetensors, the .flyx files at its top
-// (flyx pack's, a quantization each) whose names a name can take, in the repository's order. `selector` is what
-// select() takes after the colon for that file: its quantization when no other tier carries the same one, else its
-// file name.
+// (flyx pack's, a quantization each) whose names a name can take and no other path of it names on a case-insensitive
+// file system (Repo::aliased), in the repository's order. `selector` is what select() takes after the colon for that
+// file: its quantization when no other tier carries the same one and no file at the top is named so, else its file
+// name.
 struct FlyxTier {
   RepoFile file;
   std::string quant;     // quant_in_name of the file, "" when its name carries none
@@ -195,6 +200,9 @@ std::vector<FlyxTier> flyx_tiers(const Repo& r);
 // Whether a path is a .flyx tier's as a repository holds one: at its top, ".flyx" in any case, and a name can take
 // it (no space or '@', at most 100 bytes).  select() and flyx_tiers() list by it; a flyx-tiers.json's file is one.
 bool flyx_tier_path(const std::string& path);
+// Every .flyx file of a repository, a line each ("\n  "): a tier by the name that loads it (r.id:SELECTOR, then rev),
+// any other by its path and why no name loads it.
+std::string flyx_listing(const Repo& r, const std::string& rev);
 // The MTP layer in a GGUF of its own beside the models (unsloth: MTP/mtp-*.gguf), or nullptr.
 const RepoFile* mtp_file(const Repo& r);
 // The multimodal vision projector in a GGUF beside the models (e.g. mmproj-BF16.gguf), or nullptr.

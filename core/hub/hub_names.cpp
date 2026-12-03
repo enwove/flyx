@@ -21,6 +21,29 @@ std::string lower(std::string s) {
   return s;
 }
 
+std::string fs_key(const std::string& path) {
+  std::string key;
+  size_t start = 0;
+  while (true) {
+    const size_t end = std::min(path.find('/', start), path.size());
+    size_t keep = end;
+    while (keep > start && (path[keep - 1] == ' ' || path[keep - 1] == '.')) --keep;
+    key += lower(path.substr(start, keep - start));
+    if (end == path.size()) return key;
+    key += '/';
+    start = end + 1;
+  }
+}
+
+std::vector<std::string> aliased_paths(const std::vector<RepoFile>& files) {
+  std::map<std::string, int> count;
+  for (const RepoFile& f : files) ++count[fs_key(f.path)];
+  std::vector<std::string> out;
+  for (const RepoFile& f : files)
+    if (count[fs_key(f.path)] > 1) out.push_back(f.path);
+  return out;
+}
+
 namespace {
 bool name_char(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.'; }
 }  // namespace
@@ -426,16 +449,71 @@ std::vector<CompanionFile> companion_files(const Repo& r) {
 
 namespace {
 
+// A repository's paths by the name a case-insensitive file system gives them (detail::fs_key): its files', and the
+// ones the Hub listed beside another of the same name (Repo::aliased, read from the cache offline, where a snapshot
+// holds one of them at most).  Built once a repository, every file looked up in it.
+using Names = std::map<std::string, std::vector<std::string>>;
+Names names_of(const Repo& r) {
+  Names n;
+  for (const RepoFile& f : r.files) n[detail::fs_key(f.path)].push_back(f.path);
+  for (const std::string& p : r.aliased) {
+    std::vector<std::string>& same = n[detail::fs_key(p)];
+    if (std::find(same.begin(), same.end(), p) == same.end()) same.push_back(p);
+  }
+  return n;
+}
+
 // Why a .flyx file is no tier (empty: it is one): in a directory, named as no name can be (flyx_tier_path), or beside
-// a file whose name differs in case alone, which a case-insensitive file system (Windows', macOS's) keeps one of in
-// the cache, so neither is served.
-std::string no_tier_why(const Repo& r, const std::string& path) {
+// a path a case-insensitive file system names as it, which the cache would keep one of for both, so neither is served.
+std::string no_tier_why(const Names& names, const std::string& path) {
   if (path.find('/') != std::string::npos) return "in a directory";
   if (!flyx_tier_path(path)) return "a name no name can take";
-  const std::string low = detail::lower(path);
-  for (const RepoFile& f : r.files)
-    if (f.path != path && detail::lower(f.path) == low) return "beside " + f.path + ", which differs in case alone";
+  if (const auto same = names.find(detail::fs_key(path)); same != names.end())
+    for (const std::string& other : same->second)
+      if (other != path) return "beside " + other + ", the same name on a case-insensitive file system";
   return "";
+}
+
+// The tiers of r (flyx_tiers' order), given its names.
+std::vector<FlyxTier> tiers_of(const Repo& r, const Names& names) {
+  std::vector<FlyxTier> out;
+  if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
+  bool config = false, safetensors = false;  // nor these beside a drafter's or a transformers checkpoint's files
+  for (const RepoFile& f : r.files) {
+    config = config || f.path == "config.json";
+    safetensors = safetensors || (f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors"));
+  }
+  if (config && safetensors) return out;
+  std::map<std::string, int> carried;
+  for (const RepoFile& f : r.files)
+    if (detail::lower(f.path).ends_with(".flyx") && no_tier_why(names, f.path).empty())
+      out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
+  // By its quantization when no other tier carries it and a name can take it as one: not a GGUF's file name, nor the
+  // name of a file at the top (select() reads a name as a file's before a quantization, and refuses one no name
+  // loads); else by its file name.
+  for (FlyxTier& t : out) {
+    const std::string q = detail::lower(t.quant);
+    const auto same = names.find(detail::fs_key(t.quant));
+    t.selector = !q.empty() && carried[q] == 1 && detail::valid_word(t.quant) && !q.ends_with(".gguf") &&
+                         same == names.end()
+                     ? t.quant
+                     : t.file.path;
+  }
+  return out;
+}
+
+// Every .flyx file of r, a line each: a tier by its selector, any other by its path and why no name loads it.
+std::string listing_of(const Repo& r, const std::string& rev, const Names& names, const std::vector<FlyxTier>& tiers) {
+  std::map<std::string, std::string> selector;
+  for (const FlyxTier& t : tiers) selector[t.file.path] = t.selector;
+  std::string s;
+  for (const RepoFile& f : r.files) {
+    if (!detail::lower(f.path).ends_with(".flyx")) continue;
+    const auto t = selector.find(f.path);
+    s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f.path) + "  (" + detail::format_gb(f.size) +
+         (t != selector.end() ? ")" : "; no name loads it: " + no_tier_why(names, f.path) + ")");
+  }
+  return s;
 }
 
 }  // namespace
@@ -537,25 +615,29 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   // names carry, as GGUFs are, one file at each step or the name is ambiguous. Files in directories, names no name
   // can take and names that differ in case alone are no tiers (no_tier_why): a repository with none serves its one
   // .flyx file to a name without a quantization, and nothing else.
+  const Names names = names_of(r);
   std::vector<const RepoFile*> tiers;
   for (const RepoFile* f : flyx)
-    if (no_tier_why(r, f->path).empty()) tiers.push_back(f);
+    if (no_tier_why(names, f->path).empty()) tiers.push_back(f);
   const std::vector<const RepoFile*>& unnamed = tiers.empty() ? flyx : tiers;  // what a name without one picks from
-  std::map<std::string, std::string> selector;  // a tier's: its file name where two share a quantization
-  for (const FlyxTier& t : flyx_tiers(r)) selector[t.file.path] = t.selector;
-  // Each file by the name that loads it; one no name loads by its path, and why.
-  auto flyx_listing = [&](const std::vector<const RepoFile*>& listed) {
-    std::string s;
-    for (const RepoFile* f : listed) {
-      const auto t = selector.find(f->path);
-      s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f->path) + "  (" +
-           detail::format_gb(f->size) +
-           (t != selector.end() ? ")" : "; no name loads it: " + no_tier_why(r, f->path) + ")");
-    }
-    return s;
-  };
+  const std::string flyx_files = listing_of(r, rev, names, tiers_of(r, names));  // every .flyx file, how it loads
   if (!name.quant.empty() && !flyx.empty()) {
     const std::string want = detail::lower(name.quant);
+    // A file at the top named so that no name loads (beside one of the same name on a case-insensitive file system,
+    // say): refused as that, not read as another's quantization.
+    if (const auto same = names.find(detail::fs_key(name.quant)); same != names.end()) {
+      const auto top_flyx = [](const std::string& p) {
+        return p.find('/') == std::string::npos && detail::lower(p).ends_with(".flyx");
+      };
+      auto at = std::find(same->second.begin(), same->second.end(), name.quant);  // the name as asked, else any
+      if (at == same->second.end() || !top_flyx(*at))
+        at = std::find_if(same->second.begin(), same->second.end(), top_flyx);
+      if (at != same->second.end())
+        if (const std::string why = no_tier_why(names, *at); !why.empty())
+          return *err = r.id + ":" + name.quant + " is " + *at + ", which no name loads: " + why + "; it has:" +
+                        flyx_files,
+                 false;
+    }
     // The files a step matches: its file name, else its quantization, else a tag its quantization ends with
     // ("IQ3_XXS" for a lone UD-IQ3_XXS).
     auto matching = [&](auto matches) {
@@ -573,7 +655,7 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
       });
     if (pick.empty())
       return *err = r.id + " has no .flyx file for \"" + name.quant + "\"" +
-                    (tiers.empty() ? std::string(" a name loads") : std::string()) + "; it has:" + flyx_listing(flyx),
+                    (tiers.empty() ? std::string(" a name loads") : std::string()) + "; it has:" + flyx_files,
              false;
     if (pick.size() > 1) {
       std::string which;
@@ -588,9 +670,9 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     return true;
   }
   if (unnamed.size() > 1)
-    return *err = tiers.empty() ? r.id + " holds several .flyx files, and no name loads one:" + flyx_listing(unnamed)
+    return *err = tiers.empty() ? r.id + " holds several .flyx files, and no name loads one:" + flyx_files
                                 : r.id + " holds several .flyx files: name one (" + r.id + ":QUANT" + rev +
-                                      "):" + flyx_listing(unnamed),
+                                      "):" + flyx_files,
            false;
   return *err = r.id + ": no model flyx reads there (a GGUF file, a drafter's config.json and safetensors, a .flyx file)",
          false;
@@ -600,32 +682,11 @@ bool flyx_tier_path(const std::string& path) {
   return path.find('/') == std::string::npos && detail::lower(path).ends_with(".flyx") && detail::valid_word(path);
 }
 
-std::vector<FlyxTier> flyx_tiers(const Repo& r) {
-  std::vector<FlyxTier> out;
-  if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
-  bool config = false, safetensors = false;  // nor these beside a drafter's or a transformers checkpoint's files
-  for (const RepoFile& f : r.files) {
-    config = config || f.path == "config.json";
-    safetensors = safetensors || (f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors"));
-  }
-  if (config && safetensors) return out;
-  std::map<std::string, int> carried;
-  std::set<std::string> paths;  // the tiers' file names, lowercase: select() reads a name as one before a quantization
-  for (const RepoFile& f : r.files)
-    if (detail::lower(f.path).ends_with(".flyx") && no_tier_why(r, f.path).empty()) {
-      out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
-      paths.insert(detail::lower(f.path));
-    }
-  // By its quantization when no other tier carries it and a name can take it as one (not a GGUF's file name, nor a
-  // tier's, which select() reads as one), else by its file name.
-  for (FlyxTier& t : out) {
-    const std::string q = detail::lower(t.quant);
-    t.selector = !q.empty() && carried[q] == 1 && detail::valid_word(t.quant) && !q.ends_with(".gguf") &&
-                         !paths.count(q)
-                     ? t.quant
-                     : t.file.path;
-  }
-  return out;
+std::vector<FlyxTier> flyx_tiers(const Repo& r) { return tiers_of(r, names_of(r)); }
+
+std::string flyx_listing(const Repo& r, const std::string& rev) {
+  const Names names = names_of(r);
+  return listing_of(r, rev, names, tiers_of(r, names));
 }
 
 bool is_drafter(const Repo& r) { return !drafter_kind(r).empty(); }

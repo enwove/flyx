@@ -264,6 +264,12 @@ with tempfile.TemporaryDirectory() as out:
     drafters = [p["drafter"] for c in json.loads(text)["cards"] for p in (c.get("quality"), c.get("long_context"))
                 if p] if code == 0 else []
     check("none" in drafters and "plain" not in drafters, "--manifest: a plain pick written as none", (text, err))
+    code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--",
+                          "A=M-A.flyx", "B=M-B.flyx")
+    drafters = [p["drafter"] for c in json.loads(text)["cards"] for p in (c.get("quality"), c.get("long_context"))
+                if p] if code == 0 else []
+    check("none" in drafters and "plain" not in drafters, "--manifest: a plain pick written as none with no --words",
+          (text, err))
     picks()
     code, _, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--", "A=M-A.flyx")
     check(code != 0 and "B: no .flyx file named" in err, "--manifest: a pick with no file named refused", err)
