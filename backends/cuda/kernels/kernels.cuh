@@ -2379,6 +2379,21 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
                             const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
                             const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
                             const Launch& L);
+// shortconv_res_mix_norm of a round's rows for several sequences in one launch, the table as rel_attn_prep_seqs' (an
+// entry a row: the RelSeq of the row's sequence, rows 0: none, the row left alone; the host's copy and the device's,
+// written before the launch runs).  Row r of a sequence is row first + r of the launch's `rows` rows: of post_raw,
+// x_src, x_dst, each bank block (blocks `rows` rows apart), each query's rows of mix_out (queries `rows` rows apart)
+// and the norm's outputs (norm_y, the MoE scratch's 8-bit rows, the launch's split_out rows), convolved through its
+// sequence's window and replay (RelSeq::win, replay) by its next_sel and skip with its parameters; sc gives post_raw,
+// the weights, the strides, in_sel, replay_sel, the channels, conv and res_push (its win, replay, next_sel and skip
+// are not read).  Each row, replay row and window the bits shortconv_res_mix_norm gives in a launch of the sequence's
+// own rows.
+struct RelSeq;
+void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const SublayerPostConv& sc,
+                                 const float* x_src, float* x_dst, float* bank, int n_blocks, const float* queries,
+                                 int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                                 float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
+                                 bool moe_mins, int H, const Launch& L);
 
 // Relative-position-bias attention prep & attention (ops/attention/ref.h: l2_clip, log_pos_scale, attend_rel).
 // prep: clips Q (with q_clip_w) and R (with r_clip_w), applies global log_pos_scale tau to Q & R, clips K,

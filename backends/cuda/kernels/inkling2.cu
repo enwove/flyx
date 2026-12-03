@@ -1242,14 +1242,22 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
 // CL > 1: the row over a cluster of CL blocks (RowSpan), each thread the one-block row's thread tid, the residual
 // read back from x_dst and the mixed row from the block of the thread that mixed it; the host picks it for float4
 // rows only, so every sum is the one-block row's.
+// The row's work, the code of k_shortconv_res_mix_norm and of k_shortconv_res_mix_norm_seqs for its sequence (the
+// same in both kernels).  Row r of the launch's `all` rows is row r - first of its sequence's seq_rows: the launch's
+// row and row count address the row buffers (post_raw, x_src, x_dst, mix_out, the norm's outputs), the bank's blocks
+// and mix_out's queries (all rows apart); the row within the sequence and the sequence's row count its ShortConv
+// (the history before its first row from the window, the replay row, the next window after its last row), with the
+// sequence's parameters P and the window, replay, next_sel and skip sc holds.
 template <SublayerNorm NORM, int NQ, int U, int CL = 1>
 __device__ __forceinline__ void
     shortconv_res_mix_norm_row(SublayerPostConv sc, const float* __restrict__ x_src, float* __restrict__ x_dst,
                              float* __restrict__ bank, int n_blocks, const float* __restrict__ queries,
                              float* __restrict__ mix_out, const float* __restrict__ norm_w, float norm_offset,
-                             float norm_eps, Out norm_o, int ldy, const DevParams* P, int rows, int H) {
+                             float norm_eps, Out norm_o, int ldy, const DevParams* P, int r, int first, int seq_rows,
+                             int all, int H) {
   pdl_trigger();
-  const int r = RowSpan<CL>::row(), tid = RowSpan<CL>::tid();
+  const int tid = RowSpan<CL>::tid();
+  const int j = r - first;
   const int warp = tid >> 5;
   extern __shared__ float4 sublayer_row[];
   float* shared_row = reinterpret_cast<float*>(sublayer_row);
@@ -1259,13 +1267,14 @@ __device__ __forceinline__ void
   const float* __restrict__ post_raw = sc.post_raw;
   const float* __restrict__ conv_w = sc.conv_w;
   const float* __restrict__ win_in = sc.win + size_t(slot_of(P, sc.in_sel)) * sc.win_stride;
-  float* __restrict__ win_out = (!skip_sc && sc.next_sel >= 0 && r == 0)
+  float* __restrict__ win_out = (!skip_sc && sc.next_sel >= 0 && j == 0)
                                     ? (sc.win + size_t(slot_of(P, sc.next_sel)) * sc.win_stride)
                                     : nullptr;
   float* __restrict__ rep_base =
       (!skip_sc && sc.replay) ? (sc.replay + size_t(replay_slot_of(P, sc.replay_sel)) * sc.replay_stride) : nullptr;
   const int ch_off = sc.ch_off, ch_total = sc.ch_total, conv = sc.conv;
   const bool push = sc.res_push;
+  const float* __restrict__ seq_raw = post_raw + size_t(first) * H;  // the sequence's rows of post_raw
 
   // conv 4 (Inkling-2's): a thread's channels' loads all go out before any of their sums, one memory latency for
   // all of them where the loop below waits for each channel's in turn; the same products in the same order.
@@ -1283,8 +1292,8 @@ __device__ __forceinline__ void
         for (int k = 0; k < 4; ++k) wv[u][k] = __ldg(conv_w + size_t(c) * 4 + k);
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-          const int t = r - 3 + k;
-          hv[u][k] = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+          const int t = j - 3 + k;
+          hv[u][k] = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         }
       }
     }
@@ -1298,16 +1307,16 @@ __device__ __forceinline__ void
         acc = __fmaf_rn(xr[u], wv[u][3], acc);
         const float y = shortconv_output(xr[u], acc, inv_scale);
         const float xnew = push ? y : (xs[u] + y);
-        if (push) bank[(size_t(n_blocks) * rows + r) * H + c] = xs[u];
+        if (push) bank[(size_t(n_blocks) * all + r) * H + c] = xs[u];
         x_dst[size_t(r) * H + c] = xnew;
         if constexpr (CL == 1) shared_row[c] = xnew;
-        if (rep_base) rep_base[size_t(r) * ch_total + ch_off + c] = xr[u];
+        if (rep_base) rep_base[size_t(j) * ch_total + ch_off + c] = xr[u];
         if (win_out) {
 #pragma unroll
           for (int k = 0; k < 3; ++k) {
-            const int src_r = rows - 3 + k;
+            const int src_r = seq_rows - 3 + k;
             win_out[size_t(k) * ch_total + ch_off + c] =
-                src_r < 0 ? win_in[size_t(3 + src_r) * ch_total + ch_off + c] : post_raw[size_t(src_r) * H + c];
+                src_r < 0 ? win_in[size_t(3 + src_r) * ch_total + ch_off + c] : seq_raw[size_t(src_r) * H + c];
           }
         }
       }
@@ -1320,15 +1329,15 @@ __device__ __forceinline__ void
     if (conv == 4) {
 #pragma unroll
       for (int k = 0; k < 3; ++k) {
-        const int t = r - 3 + k;
-        const float hv = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+        const int t = j - 3 + k;
+        const float hv = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
       }
       acc = __fmaf_rn(xr, __ldg(wrow + 3), acc);
     } else {
       for (int k = 0; k < hist; ++k) {
-        const int t = r - hist + k;
-        const float hv = t < 0 ? win_in[size_t(hist + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+        const int t = j - hist + k;
+        const float hv = t < 0 ? win_in[size_t(hist + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
       }
       acc = __fmaf_rn(xr, __ldg(wrow + hist), acc);
@@ -1336,22 +1345,22 @@ __device__ __forceinline__ void
     const float y = shortconv_output(xr, acc, inv_scale);
     const float xs = x_src[size_t(r) * H + c];
     const float xnew = push ? y : (xs + y);
-    if (push) bank[(size_t(n_blocks) * rows + r) * H + c] = xs;
+    if (push) bank[(size_t(n_blocks) * all + r) * H + c] = xs;
     x_dst[size_t(r) * H + c] = xnew;
     if constexpr (CL == 1) shared_row[c] = xnew;
-    if (rep_base) rep_base[size_t(r) * ch_total + ch_off + c] = xr;
+    if (rep_base) rep_base[size_t(j) * ch_total + ch_off + c] = xr;
     if (win_out) {
       for (int k = 0; k < hist; ++k) {
-        const int src_r = rows - hist + k;
+        const int src_r = seq_rows - hist + k;
         win_out[size_t(k) * ch_total + ch_off + c] =
-            src_r < 0 ? win_in[size_t(hist + src_r) * ch_total + ch_off + c] : post_raw[size_t(src_r) * H + c];
+            src_r < 0 ? win_in[size_t(hist + src_r) * ch_total + ch_off + c] : seq_raw[size_t(src_r) * H + c];
       }
     }
   }
   RowSpan<CL>::sync();  // the state warp reads channels produced by other warps
 
   const size_t offset = size_t(r) * H;
-  const AttnResRow row{n_blocks ? bank + offset : nullptr, size_t(rows) * H, n_blocks,
+  const AttnResRow row{n_blocks ? bank + offset : nullptr, size_t(all) * H, n_blocks,
                        push ? x_src + offset : nullptr, CL == 1 ? shared_row : x_dst + offset};
   const bool vec4 = (H & 3) == 0 && ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(x_src) |
                                       reinterpret_cast<uintptr_t>(queries)) &
@@ -1418,33 +1427,87 @@ __global__ void __launch_bounds__(512 / CL)
 #endif
   {
     shortconv_res_mix_norm_row<NORM, NQ, U, CL>(sc, x_src, x_dst, bank, n_blocks, queries, mix_out, norm_w,
-                                                norm_offset, norm_eps, norm_o, ldy, P, rows, H);
+                                                norm_offset, norm_eps, norm_o, ldy, P, RowSpan<CL>::row(), 0, rows,
+                                                rows, H);
   }
 }
 
+// shortconv_res_mix_norm_seqs: k_shortconv_res_mix_norm's grid over the launch's rows.  A row's blocks read its
+// sequence in the table (entry r: the RelSeq of row r's sequence) and do k_shortconv_res_mix_norm's work for that row
+// in a launch of the sequence's own: its window, replay, next_sel, skip and parameters, the row's index among the
+// sequence's rows.  The blocks of a row of no sequence do nothing.
+template <SublayerNorm NORM, int NQ, int U, int CL = 1>
+__global__ void __launch_bounds__(512 / CL)
+    k_shortconv_res_mix_norm_seqs(const RelSeq* seqs, SublayerPostConv sc, const float* __restrict__ x_src,
+                                  float* __restrict__ x_dst, float* __restrict__ bank, int n_blocks,
+                                  const float* __restrict__ queries, float* __restrict__ mix_out,
+                                  const float* __restrict__ norm_w, float norm_offset, float norm_eps, Out norm_o,
+                                  int ldy, int rows, int H) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+  if constexpr (CL > 1) {
+    __trap();  // The host selects only CL=1 for this image.
+  } else
+#endif
+  {
+    const int r = RowSpan<CL>::row();
+    const RelSeq* e = seqs + r;
+    const int seq_rows = e->rows;
+    if (seq_rows <= 0) {
+      pdl_trigger();
+      return;
+    }
+    sc.win = e->win;
+    sc.replay = e->replay;
+    sc.next_sel = e->next_sel;
+    sc.skip = e->skip;
+    shortconv_res_mix_norm_row<NORM, NQ, U, CL>(sc, x_src, x_dst, bank, n_blocks, queries, mix_out, norm_w,
+                                                norm_offset, norm_eps, norm_o, ldy, e->P, r, e->first, seq_rows, rows,
+                                                H);
+  }
+}
+
+// A norm mode, query count and unroll's kernels: for one sequence and for the rows of several (seqs), each a block a
+// row and, where the device takes this cluster size for it, a cluster a row.
 struct SublayerVariant {
   using Kernel = decltype(&k_shortconv_res_mix_norm<SublayerNorm::None, 1, 1, 1>);
+  using SeqsKernel = decltype(&k_shortconv_res_mix_norm_seqs<SublayerNorm::None, 1, 1, 1>);
   SublayerNorm norm;
   int queries, unroll, cluster;
   Kernel single, clustered;
+  int seqs_cluster;
+  SeqsKernel seqs, seqs_clustered;
 };
 
-template <SublayerNorm N, int Q, int U>
-SublayerVariant sublayer_variant(int requested) {
-  SublayerVariant v{N, Q, U, 1, k_shortconv_res_mix_norm<N, Q, U, 1>, nullptr};
-  if (requested != 4 && requested != 8) return v;
-  auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
+// Whether the device runs `kernel` over a cluster of `requested` blocks with the largest shared row its unroll takes
+// (all smaller rows fit the same cluster).
+template <class Kernel>
+bool sublayer_cluster_fits(Kernel kernel, int requested, int unroll) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(requested);
   cfg.blockDim = dim3(512 / requested);
-  // Test the largest shared row this specialization takes. All smaller rows fit the same cluster.
-  cfg.dynamicSmemBytes = (U == 5 ? 2560 : 5120) * sizeof(float);
+  cfg.dynamicSmemBytes = (unroll == 5 ? 2560 : 5120) * sizeof(float);
   int limit = 0;
   if (cudaOccupancyMaxPotentialClusterSize(&limit, kernel, &cfg) != cudaSuccess) {
     cudaGetLastError();
-  } else if (limit >= requested) {
+    return false;
+  }
+  return limit >= requested;
+}
+
+template <SublayerNorm N, int Q, int U>
+SublayerVariant sublayer_variant(int requested) {
+  SublayerVariant v{N, Q, U, 1, k_shortconv_res_mix_norm<N, Q, U, 1>, nullptr,
+                    1, k_shortconv_res_mix_norm_seqs<N, Q, U, 1>, nullptr};
+  if (requested != 4 && requested != 8) return v;
+  auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
+  if (sublayer_cluster_fits(kernel, requested, U)) {
     v.cluster = requested;
     v.clustered = kernel;
+  }
+  auto seqs = requested == 4 ? k_shortconv_res_mix_norm_seqs<N, Q, U, 4> : k_shortconv_res_mix_norm_seqs<N, Q, U, 8>;
+  if (sublayer_cluster_fits(seqs, requested, U)) {
+    v.seqs_cluster = requested;
+    v.seqs_clustered = seqs;
   }
   return v;
 }
@@ -4653,11 +4716,13 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
 
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }
 
-void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
-                            const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
-                            const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
-                            const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
-                            const Launch& L) {
+// shortconv_res_mix_norm's launch (seqs == nullptr: one sequence's rows, its parameters P) and
+// shortconv_res_mix_norm_seqs' (seqs: the device's table of the launch's rows; sc without a sequence's state).
+static void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                            float* bank, int n_blocks, const float* queries, int n_queries, float* mix_out,
+                            SublayerNorm norm_mode, const float* norm_w, float norm_offset, float norm_eps,
+                            float* norm_y, int ldy, const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows,
+                            int H, const Launch& L) {
   if (rows < 1 || rows > FLYX_MAX_ROWS || H <= 0 || H > 5120)
     throw std::invalid_argument("shortconv_res_mix_norm: expects 1..16 rows and H <= 5120");
   if (sc.conv < 2 || sc.conv > kMaxShortConv) throw std::invalid_argument("shortconv_res_mix_norm: conv out of range");
@@ -4692,7 +4757,7 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
   const int unroll = norm_mode == SublayerNorm::None ? 1 : H <= 2560 ? 5 : 10;
   for (const auto& v : sublayer_variants(opts(L).sc_cluster)) {
     if (v.norm != norm_mode || v.queries != n_queries || v.unroll != unroll) continue;
-    const int cl = vec4 ? v.cluster : 1;
+    const int cl = vec4 ? (seqs ? v.seqs_cluster : v.cluster) : 1;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
     cfg.blockDim = dim3(512 / cl);
@@ -4705,12 +4770,57 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
       cfg.attrs = &at;
       cfg.numAttrs = 1;
     }
-    const auto err = cudaLaunchKernelEx(&cfg, cl == 1 ? v.single : v.clustered, sc, x_src, x_dst, bank, n_blocks,
-                                        queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
+    const auto err =
+        seqs ? cudaLaunchKernelEx(&cfg, cl == 1 ? v.seqs : v.seqs_clustered, seqs, sc, x_src, x_dst, bank, n_blocks,
+                                  queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, rows, H)
+             : cudaLaunchKernelEx(&cfg, cl == 1 ? v.single : v.clustered, sc, x_src, x_dst, bank, n_blocks, queries,
+                                  mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
     if (err != cudaSuccess) throw std::runtime_error(std::string("shortconv_res_mix_norm: ") + cudaGetErrorString(err));
     return;
   }
   throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
+}
+
+void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
+                            const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                            const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
+                            const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
+                            const Launch& L) {
+  launch_sublayer(nullptr, sc, x_src, x_dst, bank, n_blocks, queries, n_queries, mix_out, norm_mode, norm_w,
+                  norm_offset, norm_eps, norm_y, ldy, msc, moe_mins, P, rows, H, L);
+}
+
+void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const SublayerPostConv& sc,
+                                 const float* x_src, float* x_dst, float* bank, int n_blocks, const float* queries,
+                                 int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                                 float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
+                                 bool moe_mins, int H, const Launch& L) {
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_ROWS)
+    throw std::invalid_argument("shortconv_res_mix_norm_seqs: a round's rows, with their table");
+  // Every row of a sequence names it; it has its parameters and a window, and reads another window than it writes.
+  for (int r = 0; r < rows; ++r) {
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows;
+    for (int i = 0; whole && i < e.rows; ++i) {
+      const RelSeq& o = seqs[e.first + i];
+      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.win == e.win && o.replay == e.replay &&
+              o.next_sel == e.next_sel && o.skip == e.skip;
+    }
+    if (!whole)
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: the table's entries are not whole sequences' rows");
+    if (!e.P || !e.win)
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: a sequence without its parameters or its window");
+    if (e.next_sel >= 0 && e.next_sel == sc.in_sel)
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: next_sel must not alias in_sel");
+  }
+  SublayerPostConv rows_sc = sc;  // each row's block takes its sequence's from the table
+  rows_sc.win = nullptr;
+  rows_sc.replay = nullptr;
+  rows_sc.next_sel = -1;
+  rows_sc.skip = kSkipNever;
+  launch_sublayer(dev, rows_sc, x_src, x_dst, bank, n_blocks, queries, n_queries, mix_out, norm_mode, norm_w,
+                  norm_offset, norm_eps, norm_y, ldy, msc, moe_mins, nullptr, rows, H, L);
 }
 
 namespace {

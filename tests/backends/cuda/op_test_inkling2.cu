@@ -5373,6 +5373,441 @@ void test_inkling2_sublayer_fusion() {
   cudaFree(scratch_mem);
 }
 
+namespace {
+// A sequence of a shortconv_res_mix_norm_seqs launch: its rows, the rows of no sequence before it in the launch,
+// whether its round writes its next window itself (a plain round's: next_sel kSlotNext, skip kSkipIfStopped) and
+// whether it has stopped.
+struct SublayerSeqSpec {
+  int rows, gap = 0;
+  bool direct = false, stopped = false;
+};
+struct SublayerSeqsCase {
+  int H, blocks, queries;  // the bank's blocks before the launch
+  SublayerNorm norm;
+  bool push, moe_mins;
+  int conv = 4;
+};
+
+// Where a round's 8-bit row holds value 16 half + i of group `unit` (device.cuh's round_q8_at).
+int sublayer_q8_at(int unit, int units, int half) {
+  const int span = unit >> 5, in_span = std::min(32, units - (span << 5));
+  return (span << 10) + half * 16 * in_span + 16 * (unit & 31);
+}
+std::vector<uint8_t> sublayer_bytes(const void* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint8_t> b(n);
+  if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  return b;
+}
+bool all_bytes(const std::vector<uint8_t>& b, uint8_t v) {
+  return std::all_of(b.begin(), b.end(), [v](uint8_t x) { return x == v; });
+}
+
+// One launch of shortconv_res_mix_norm_seqs for the sequences of `specs` against (a) shortconv_res_mix_norm launched
+// for each sequence on its own rows, (b) the generic kernels (a shortconv_pass a sequence, the bank's push,
+// attn_res_mix and the norm on every row), byte for byte, and (c) the float64 ops on the launch's inputs.
+void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeqSpec>& specs, const std::string& sets) {
+  using Norm = SublayerNorm;
+  const int H = c.H, nb = c.blocks, nq = c.queries, conv = c.conv, hist = conv - 1, depth = nb + int(c.push);
+  const int ch_off = 256, ch_total = ch_off + H, n = int(specs.size());
+  const float noff = 0.f, neps = 1e-6f;
+  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(FLYX_MAX_ROWS) * ch_total;
+  const std::string what = "sublayer seqs H=" + std::to_string(H) + " M=" + std::to_string(depth + 1) + " nq=" +
+                           std::to_string(nq) + " norm=" + std::to_string(int(c.norm)) + (c.push ? " push" : "") +
+                           (c.moe_mins ? " mins" : "") + (conv != 4 ? " conv=" + std::to_string(conv) : "") + ", " +
+                           sets;
+  seed("inkling2_sublayer_seqs", H, nb, nq, int(c.norm), int(c.push), int(c.moe_mins), conv, n, specs[0].rows);
+  std::vector<int> first(specs.size());
+  int R = 0;
+  for (int i = 0; i < n; ++i) {
+    R += specs[size_t(i)].gap;
+    first[size_t(i)] = R;
+    R += specs[size_t(i)].rows;
+  }
+  const size_t elems = size_t(R) * H, bytes = elems * sizeof(float);
+  const Vec raw = randv(elems, 1.0), cw = randv(size_t(H) * conv, 0.3), xsrc = randv(elems, 0.9);
+  const Vec queries = randv(size_t(nq) * H, 0.5), nw = randv(size_t(H), 0.5);
+  const Vec bank = randv(size_t(std::max(nb, 1)) * elems, 0.8);
+  float *d_raw = up(raw), *d_cw = up(cw), *d_xsrc = up(xsrc), *d_q = up(queries), *d_nw = up(nw), *d_bank = up(bank);
+
+  // Each sequence's parameters, window and replay rows three times over: for its own launch, for the launch of all
+  // and for the generic kernels.  The sequences start from different window slots and write different replay slots.
+  struct State {
+    DevParams* P;
+    float *win, *replay;
+  };
+  std::vector<State> one(specs.size()), all(specs.size()), gen(specs.size());
+  std::vector<std::vector<float>> win0(specs.size());
+  for (int i = 0; i < n; ++i) {
+    win0[size_t(i)] = as_f32(randv(FLYX_ROUND_SLOTS * w_stride, 0.5));
+    DevParams p{};
+    p.round = i;
+    p.stopped = specs[size_t(i)].stopped;
+    for (State* s : {&one[size_t(i)], &all[size_t(i)], &gen[size_t(i)]}) {
+      s->P = dev<DevParams>(1);
+      CK(cudaMemcpy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      s->win = dev<float>(FLYX_ROUND_SLOTS * w_stride);
+      s->replay = dev<float>(kGdnReplaySlots * r_stride);
+    }
+  }
+  auto reset_state = [&](std::vector<State>& v) {
+    for (int i = 0; i < n; ++i) {
+      CK(cudaMemcpy(v[size_t(i)].win, win0[size_t(i)].data(), FLYX_ROUND_SLOTS * w_stride * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemset(v[size_t(i)].replay, 0x55, kGdnReplaySlots * r_stride * 4));
+    }
+  };
+  auto next_sel = [&](int i) { return specs[size_t(i)].direct ? int(kSlotNext) : -1; };
+  auto skip = [&](int i) { return specs[size_t(i)].direct ? int(kSkipIfStopped) : int(kSkipNever); };
+  auto state_bytes = [&](const State& s) {
+    auto b = sublayer_bytes(s.win, FLYX_ROUND_SLOTS * w_stride * 4);
+    const auto r = sublayer_bytes(s.replay, kGdnReplaySlots * r_stride * 4);
+    b.insert(b.end(), r.begin(), r.end());
+    return b;
+  };
+
+  // The norm's 8-bit rows and bf16 parts go to a scratch: one for each of the three ways.
+  const size_t scratch_size = scratch_bytes(16, 5120, false);
+  uint8_t *mem_one = dev<uint8_t>(scratch_size), *mem_all = dev<uint8_t>(scratch_size);
+  const Scratch s_one = scratch_carve(mem_one, scratch_size, 16, 5120, false);
+  const Scratch s_all = scratch_carve(mem_all, scratch_size, 16, 5120, false);
+  const Scratch& s_gen = *TL.scratch;
+  auto moe_scratch = [](const Scratch& s) {
+    MoeScratch moe{};
+    moe.q8_a = s.q8;
+    moe.q8_d = s.q8_scale;
+    moe.q8_s = s.q8_sums;
+    return moe;
+  };
+  const MoeScratch msc_one = moe_scratch(s_one), msc_all = moe_scratch(s_all), msc_gen = moe_scratch(s_gen);
+  const bool moe_q8 = c.norm == Norm::MoeQ8, round_q8 = c.norm == Norm::AttnQ8Split || c.norm == Norm::AttnQ8;
+  const bool q8 = moe_q8 || round_q8, sums = round_q8 || c.moe_mins, parts = c.norm == Norm::AttnQ8Split;
+  const bool y_rows = c.norm == Norm::F32 || moe_q8, mix_rows = c.norm == Norm::None || nq > 1;
+  const int q_lo = c.norm == Norm::None ? 0 : 1;  // a norm takes the first query's mix without writing it
+  // What a launch wrote for rows [at, at + rows) of a launch of `total` rows: the residual, the pushed bank block,
+  // the mixes, the norm's float32 rows, its 8-bit rows (integers, scales, sums) and its bf16 parts.
+  auto rows_bytes = [&](const float* x, const float* bank_rows, const float* mix, const float* ny, const Scratch& sc,
+                        int at, int rows, int total) {
+    const size_t off = size_t(at) * H, len = size_t(rows) * H;
+    auto b = sublayer_bytes(x + off, len * 4);
+    auto add = [&b](const std::vector<uint8_t>& v) { b.insert(b.end(), v.begin(), v.end()); };
+    if (c.push) add(sublayer_bytes(bank_rows + (size_t(nb) * total + size_t(at)) * H, len * 4));
+    if (mix_rows)
+      for (int q = q_lo; q < nq; ++q) add(sublayer_bytes(mix + (size_t(q) * total + size_t(at)) * H, len * 4));
+    if (y_rows) add(sublayer_bytes(ny + off, len * 4));
+    if (q8) {
+      add(sublayer_bytes(sc.q8 + off, len));
+      add(sublayer_bytes(sc.q8_scale + off / 32, len / 32 * 4));
+      if (sums) add(sublayer_bytes(sc.q8_sums + off / 16, len / 16 * 4));
+    }
+    if (parts)
+      for (int pl = 0; pl < 3; ++pl) add(sublayer_bytes(sc.plane(pl, total, H, "the test") + off, len * 2));
+    return b;
+  };
+
+  float *x_all = dev<float>(elems), *bank_all = dev<float>(size_t(depth + 1) * elems);
+  float *mix_all = dev<float>(size_t(nq) * elems), *ny_all = dev<float>(elems);
+  float *x_gen = dev<float>(elems), *bank_gen = dev<float>(size_t(depth + 1) * elems);
+  float *mix_gen = dev<float>(size_t(nq) * elems), *ny_gen = dev<float>(elems);
+  auto fill_bank = [&](float* b) {
+    if (nb) CK(cudaMemcpy(b, d_bank, size_t(nb) * bytes, cudaMemcpyDeviceToDevice));
+    CK(cudaMemset(b + size_t(nb) * elems, 0x55, bytes));
+  };
+
+  // (a) A launch a sequence: its rows of post_raw and x_src, a bank of its rows alone, its own outputs.
+  reset_state(one);
+  std::vector<std::vector<uint8_t>> want_rows(specs.size()), want_state(specs.size());
+  for (int i = 0; i < n; ++i) {
+    const int rows = specs[size_t(i)].rows;
+    const size_t at = size_t(first[size_t(i)]) * H, count = size_t(rows) * H;
+    float *x1 = dev<float>(count), *bank1 = dev<float>(size_t(depth + 1) * count);
+    float *mix1 = dev<float>(size_t(nq) * count), *ny1 = dev<float>(count);
+    for (int m = 0; m < nb; ++m)
+      CK(cudaMemcpy(bank1 + size_t(m) * count, d_bank + size_t(m) * elems + at, count * 4, cudaMemcpyDeviceToDevice));
+    CK(cudaMemset(mem_one, 0x55, scratch_size));
+    Launch L1 = TL;
+    L1.scratch = &s_one;
+    const State& s = one[size_t(i)];
+    const SublayerPostConv spc{d_raw + at, d_cw,      s.win,    w_stride, kSlotCur, next_sel(i), skip(i),
+                               s.replay,   r_stride,  kSlotCur, ch_off,   ch_total, conv,        c.push};
+    shortconv_res_mix_norm(spc, d_xsrc + at, x1, bank1, nb, d_q, nq, mix_rows ? mix1 : nullptr, c.norm, d_nw, noff,
+                           neps, ny1, H, moe_q8 ? &msc_one : nullptr, c.moe_mins, s.P, rows, H, L1);
+    want_rows[size_t(i)] = rows_bytes(x1, bank1, mix1, ny1, s_one, 0, rows, rows);
+    want_state[size_t(i)] = state_bytes(s);
+    for (float* p : {x1, bank1, mix1, ny1}) cudaFree(p);
+  }
+
+  // (b) The generic kernels: the bank's push and the mix on every row, a shortconv_pass a sequence, the norm.
+  reset_state(gen);
+  fill_bank(bank_gen);
+  CK(cudaMemset(x_gen, 0x55, bytes));
+  if (c.push) CK(cudaMemcpy(bank_gen + size_t(nb) * elems, d_xsrc, bytes, cudaMemcpyDeviceToDevice));
+  for (int i = 0; i < n; ++i) {
+    const size_t at = size_t(first[size_t(i)]) * H;
+    const State& s = gen[size_t(i)];
+    shortconv_pass(d_raw + at, H, d_cw, nullptr, s.win, w_stride, kSlotCur, next_sel(i), skip(i), s.replay, r_stride,
+                   kSlotCur, ch_off, ch_total, H, conv, 0, s.P, specs[size_t(i)].rows, x_gen + at, H, 0, !c.push,
+                   c.push ? nullptr : d_xsrc + at);
+  }
+  attn_res_mix(bank_gen, depth, x_gen, d_q, nq, R, H, mix_gen, 0);
+  if (c.norm == Norm::F32) rmsnorm(mix_gen, H, d_nw, noff, neps, ny_gen, H, R, H, 0);
+  else if (moe_q8) rmsnorm_moe_q8(mix_gen, H, d_nw, noff, neps, ny_gen, H, R, H, msc_gen, c.moe_mins, 0);
+  else if (c.norm == Norm::AttnQ8Split) rmsnorm_q8_split(mix_gen, H, d_nw, noff, neps, R, H, TL);
+  else if (c.norm == Norm::AttnQ8) rmsnorm_split(mix_gen, H, d_nw, noff, neps, R, H, TL, true);
+  std::vector<std::vector<uint8_t>> gen_rows(specs.size()), gen_state(specs.size());
+  for (int i = 0; i < n; ++i) {
+    gen_rows[size_t(i)] =
+        rows_bytes(x_gen, bank_gen, mix_gen, ny_gen, s_gen, first[size_t(i)], specs[size_t(i)].rows, R);
+    gen_state[size_t(i)] = state_bytes(gen[size_t(i)]);
+  }
+
+  // One launch for all of them: the table an entry a row, on the host and on the device.
+  std::vector<RelSeq> table(static_cast<size_t>(R));
+  for (int i = 0; i < n; ++i) {
+    RelSeq e;
+    e.P = all[size_t(i)].P;
+    e.win = all[size_t(i)].win;
+    e.replay = all[size_t(i)].replay;
+    e.first = first[size_t(i)];
+    e.rows = specs[size_t(i)].rows;
+    e.next_sel = next_sel(i);
+    e.skip = skip(i);
+    for (int r = 0; r < e.rows; ++r) table[size_t(e.first + r)] = e;
+  }
+  RelSeq* d_table = dev<RelSeq>(table.size());
+  CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+  // sc without a sequence's state: the table gives each row's
+  const SublayerPostConv spc_all{d_raw,   d_cw,     nullptr,  w_stride, kSlotCur, -1,   kSkipNever,
+                                 nullptr, r_stride, kSlotCur, ch_off,   ch_total, conv, c.push};
+  bool own = true, generic = true, untouched = true;
+  for (const int cluster : {8, 4, 1}) {
+    KernelOptions o = opts(TL);
+    o.sc_cluster = cluster;
+    Launch LA = TL;
+    LA.opt = &o;
+    LA.scratch = &s_all;
+    reset_state(all);
+    fill_bank(bank_all);
+    CK(cudaMemset(x_all, 0x55, bytes));
+    CK(cudaMemset(mix_all, 0x55, size_t(nq) * bytes));
+    CK(cudaMemset(ny_all, 0x55, bytes));
+    CK(cudaMemset(mem_all, 0x55, scratch_size));
+    shortconv_res_mix_norm_seqs(table.data(), d_table, R, spc_all, d_xsrc, x_all, bank_all, nb, d_q, nq,
+                                mix_rows ? mix_all : nullptr, c.norm, d_nw, noff, neps, ny_all, H,
+                                moe_q8 ? &msc_all : nullptr, c.moe_mins, H, LA);
+    CK(cudaGetLastError());
+    for (int i = 0; i < n; ++i) {
+      const auto got = rows_bytes(x_all, bank_all, mix_all, ny_all, s_all, first[size_t(i)], specs[size_t(i)].rows, R);
+      const auto state = state_bytes(all[size_t(i)]);
+      own = own && got == want_rows[size_t(i)] && state == want_state[size_t(i)];
+      generic = generic && got == gen_rows[size_t(i)] && state == gen_state[size_t(i)];
+    }
+    // The rows of no sequence: nothing of them written.
+    int r = 0;
+    for (int i = 0; i <= n; ++i) {
+      const int end = i < n ? first[size_t(i)] : R;
+      if (end > r)
+        untouched = untouched &&
+                    all_bytes(rows_bytes(x_all, bank_all, mix_all, ny_all, s_all, r, end - r, R), 0x55);
+      if (i < n) r = end + specs[size_t(i)].rows;
+    }
+  }
+  std::printf("  %-4s %s: each sequence's rows, window slots and replay rows the bytes of its own launch "
+              "(clusters of 8, 4, 1)\n", own ? "ok" : "FAIL", what.c_str());
+  std::printf("  %-4s %s: and of the generic kernels\n", generic ? "ok" : "FAIL", what.c_str());
+  g_fail += !own + !generic;
+  if (!untouched) {
+    std::printf("  FAIL %s: wrote a row of no sequence\n", what.c_str());
+    ++g_fail;
+  }
+
+  // (c) The float64 ops on the launch's inputs (as float32 holds them): each sequence's rows convolved from its
+  // window, the residual, the mix over the bank at its rows (from the residual the kernel wrote), the first mix's norm.
+  {
+    auto f32 = [](Vec v) {
+      for (double& x : v) x = double(float(x));
+      return v;
+    };
+    const Vec raw32 = f32(raw), cw32 = f32(cw), xsrc32 = f32(xsrc), q32 = f32(queries), nw32 = f32(nw);
+    const Vec bank32 = f32(bank);
+    const Vec x_got = down(x_all, elems), mix_got = down(mix_all, size_t(nq) * elems), ny_got = down(ny_all, elems);
+    const auto q8_bytes = sublayer_bytes(s_all.q8, elems);
+    std::vector<float> q8_d(elems / 32), q8_s(elems / 16);
+    if (q8) CK(cudaMemcpy(q8_d.data(), s_all.q8_scale, q8_d.size() * 4, cudaMemcpyDeviceToHost));
+    if (sums) CK(cudaMemcpy(q8_s.data(), s_all.q8_sums, q8_s.size() * 4, cudaMemcpyDeviceToHost));
+    Vec part[3];
+    if (parts)
+      for (int pl = 0; pl < 3; ++pl) part[pl] = down_bf16(s_all.plane(pl, R, H, "the test"), elems);
+    double worst_x = 0, worst_mix = 0, worst_norm = 0;
+    bool state_ok = true, q8_ok = true;
+    for (int i = 0; i < n; ++i) {
+      const SublayerSeqSpec& q = specs[size_t(i)];
+      const size_t at = size_t(first[size_t(i)]) * H, count = size_t(q.rows) * H;
+      const float* win_in = win0[size_t(i)].data() + size_t(flyx_round_slot(i)) * w_stride;
+      Vec st(size_t(hist) * H), y(count);
+      for (int k = 0; k < hist; ++k)
+        for (int ch = 0; ch < H; ++ch) st[size_t(k) * H + ch] = double(win_in[size_t(k) * ch_total + ch_off + ch]);
+      ops::shortconv(raw32.data() + at, cw32.data(), nullptr, st.data(), q.rows, H, conv, 0, y.data());
+      Vec want_x(count);
+      for (size_t e = 0; e < count; ++e) want_x[e] = c.push ? y[e] : xsrc32[at + e] + y[e];
+      const Vec have_x(x_got.begin() + ptrdiff_t(at), x_got.begin() + ptrdiff_t(at + count));
+      worst_x = std::max(worst_x, relative_error(have_x, want_x));
+      // The next window a plain round wrote: the last rows of the sequence (a stopped one: the window as it was).
+      if (q.direct) {
+        const Vec got_win = down(all[size_t(i)].win + size_t(flyx_round_slot(i + 1)) * w_stride, w_stride);
+        for (int k = 0; k < hist; ++k)
+          for (int ch = 0; ch < H; ++ch) {
+            const double have = got_win[size_t(k) * ch_total + ch_off + ch];
+            const double want = q.stopped ? double(win0[size_t(i)][size_t(flyx_round_slot(i + 1)) * w_stride +
+                                                                    size_t(k) * ch_total + ch_off + ch])
+                                          : st[size_t(k) * H + ch];
+            state_ok = state_ok && have == want;
+          }
+      }
+      for (int r = 0; r < q.rows; ++r) {
+        const size_t row = size_t(first[size_t(i)] + r) * H;
+        std::vector<const double*> blocks;
+        for (int m = 0; m < nb; ++m) blocks.push_back(bank32.data() + size_t(m) * elems + row);
+        if (c.push) blocks.push_back(xsrc32.data() + row);
+        Vec want_mix(size_t(nq) * H), want_norm(static_cast<size_t>(H));
+        ops::attn_res_mix(blocks.data(), depth, x_got.data() + row, q32.data(), nq, H, want_mix.data());
+        if (mix_rows)
+          for (int qi = q_lo; qi < nq; ++qi) {
+            const auto got = mix_got.begin() + ptrdiff_t(size_t(qi) * elems + row);
+            const auto want = want_mix.begin() + ptrdiff_t(qi) * H;
+            worst_mix = std::max(worst_mix, relative_error(Vec(got, got + H), Vec(want, want + H)));
+          }
+        if (c.norm == Norm::None) continue;
+        ops::rmsnorm(want_mix.data(), nw32.data(), H, neps, noff, want_norm.data());
+        Vec have(static_cast<size_t>(H));
+        if (y_rows) {
+          std::copy_n(ny_got.begin() + ptrdiff_t(row), H, have.begin());
+        } else if (parts) {
+          for (int ch = 0; ch < H; ++ch) have[size_t(ch)] = part[0][row + ch] + part[1][row + ch] + part[2][row + ch];
+        } else {  // the 8-bit row alone: each value within half a step of its group's scale
+          for (int g = 0; g < H / 32; ++g)
+            for (int half = 0; half < 2; ++half)
+              for (int e = 0; e < 16; ++e) {
+                const int ch = 32 * g + 16 * half + e;
+                const double d = q8_d[row / 32 + g];
+                const double v = d * double(int8_t(q8_bytes[row + sublayer_q8_at(g, H / 32, half) + e]));
+                q8_ok = q8_ok && std::fabs(v - want_norm[size_t(ch)]) <= 0.5 * d + 1e-5;
+                have[size_t(ch)] = want_norm[size_t(ch)];
+              }
+        }
+        worst_norm = std::max(worst_norm, relative_error(have, want_norm));
+        if (q8 && (y_rows || parts)) {  // the 8-bit row: the float32 norm the kernel wrote, rounded (ops::round_q8)
+          std::vector<float> h32 = as_f32(have);
+          std::vector<int8_t> p(static_cast<size_t>(H));
+          std::vector<float> d(static_cast<size_t>(H / 32));
+          ops::round_q8(h32.data(), H, p.data(), d.data());
+          for (int g = 0; g < H / 32; ++g) {
+            q8_ok = q8_ok && std::memcmp(&d[size_t(g)], &q8_d[row / 32 + g], 4) == 0;
+            int half_sum[2] = {0, 0};
+            for (int e = 0; e < 32; ++e) {
+              const size_t where = moe_q8 ? row + 32 * g + e : row + sublayer_q8_at(g, H / 32, e >> 4) + (e & 15);
+              q8_ok = q8_ok && p[size_t(32 * g + e)] == int8_t(q8_bytes[where]);
+              half_sum[e >> 4] += p[size_t(32 * g + e)];
+            }
+            for (int half = 0; sums && half < 2; ++half) {  // the scale times the sum of each 16 integers
+              const float want_sum = d[size_t(g)] * float(half_sum[half]);
+              q8_ok = q8_ok && std::memcmp(&want_sum, &q8_s[row / 16 + 2 * g + half], 4) == 0;
+            }
+          }
+        }
+      }
+    }
+    const double tol = 1e-5;
+    const bool ok = worst_x <= tol && worst_mix <= tol && worst_norm <= tol && state_ok && q8_ok;
+    std::printf("  %-4s %s: vs float64, worst rel err residual %.2e, mix %.2e, norm %.2e (tol %.0e)%s%s\n",
+                ok ? "ok" : "FAIL", what.c_str(), worst_x, worst_mix, worst_norm, tol,
+                state_ok ? "" : "; NEXT WINDOW", q8_ok ? "" : "; 8-BIT ROWS");
+    g_fail += !ok;
+  }
+
+  for (std::vector<State>* v : {&one, &all, &gen})
+    for (const State& s : *v)
+      for (void* p : std::initializer_list<void*>{s.P, s.win, s.replay}) cudaFree(p);
+  for (void* p : std::initializer_list<void*>{d_raw, d_cw, d_xsrc, d_q, d_nw, d_bank, x_all, bank_all, mix_all, ny_all,
+                                              x_gen, bank_gen, mix_gen, ny_gen, d_table, mem_one, mem_all})
+    cudaFree(p);
+}
+}  // namespace
+
+// shortconv_res_mix_norm_seqs: a round's rows of several sequences in one launch against shortconv_res_mix_norm
+// launched for each sequence on its own rows and against the generic kernels, byte for byte (the residual, the pushed
+// bank block, the mixes, the norm's float32 rows, 8-bit rows and bf16 parts at the rows' offsets, every sequence's
+// window slots and replay rows), and against the float64 ops.  1 to 16 rows in all, sequences of 1 to 16 rows from
+// different window and replay slots, plain rounds (a stopped one among them) beside rounds with drafts, rows of no
+// sequence between them; every norm mode, 1 to 4 queries, with and without the bank's push, a row over clusters of
+// 8 and 4 blocks and over one.
+void test_inkling2_sublayer_seqs() {
+  std::printf("inkling2 shortconv_res_mix_norm_seqs\n");
+  using Norm = SublayerNorm;
+  const SublayerSeqsCase cases[] = {
+      {2304, 3, 1, Norm::None, false, false},
+      {2304, 6, 3, Norm::None, true, false},
+      {2308, 4, 2, Norm::None, true, false},     // a partial warp of float4s
+      {2305, 5, 4, Norm::None, false, false},    // scalar loads: one block a row
+      {2560, 0, 1, Norm::None, true, false, 6},  // the convolution's general path
+      {160, 62, 4, Norm::None, true, false, 3},  // every state a mix reads
+      {2560, 5, 1, Norm::F32, true, false},
+      {3072, 2, 1, Norm::F32, false, false},
+      {2304, 6, 1, Norm::MoeQ8, false, false},
+      {2560, 4, 1, Norm::MoeQ8, true, true},
+      {5120, 1, 1, Norm::MoeQ8, false, true},
+      {2304, 6, 1, Norm::AttnQ8Split, false, false},
+      {2304, 5, 3, Norm::AttnQ8Split, true, false},
+      {5120, 2, 3, Norm::AttnQ8Split, false, false},
+      {2304, 6, 1, Norm::AttnQ8, false, false},
+      {2592, 3, 1, Norm::AttnQ8, true, false},
+      {5120, 0, 1, Norm::AttnQ8, false, false},
+  };
+  std::vector<SublayerSeqSpec> ones;
+  for (int i = 0; i < 16; ++i) ones.push_back({1, 0, true, i % 5 == 4});
+  const std::vector<std::pair<const char*, std::vector<SublayerSeqSpec>>> sets = {
+      {"one row", {{1, 0, true}}},
+      {"3 + 8 + 1 + 4 rows", {{3}, {8}, {1, 0, true}, {4, 0, true}}},
+      {"16 sequences of a row", ones},
+      {"16 rows of one sequence", {{16}}},
+      {"2 + 5 + 1 rows and 3 of none", {{2, 1}, {5, 2}, {1, 0, true, true}}},
+  };
+  for (const SublayerSeqsCase& c : cases)
+    for (const auto& s : sets) sublayer_seqs_case(c, s.second, s.first);
+  {  // a table whose entries are not whole sequences' rows, a sequence without a window, a next window that is the
+     // one read: errors
+    DevParams* P = params(0);
+    float* buf = dev<float>(8192);
+    RelSeq a;
+    a.P = P;
+    a.win = buf;
+    a.first = 0, a.rows = 2;
+    RelSeq torn[2] = {a, a};
+    torn[1].first = 1, torn[1].rows = 1;
+    RelSeq bare[2] = {a, a};
+    bare[0].win = bare[1].win = nullptr;
+    RelSeq alias[2] = {a, a};
+    alias[0].next_sel = alias[1].next_sel = kSlotCur;
+    RelSeq* d_table = dev<RelSeq>(2);
+    const SublayerPostConv spc{buf, buf, nullptr, 96, kSlotCur, -1, kSkipNever, nullptr, 0, kSlotCur, 0, 32, 4, false};
+    int threw = 0;
+    for (const RelSeq* t : {torn, bare, alias}) {
+      try {
+        shortconv_res_mix_norm_seqs(t, d_table, 2, spc, buf, buf + 4096, nullptr, 0, buf, 1, buf + 2048, Norm::None,
+                                    nullptr, 0.f, 1e-6f, nullptr, 32, nullptr, false, 32, TL);
+      } catch (const std::invalid_argument&) {
+        ++threw;
+      }
+    }
+    std::printf("  %-4s shortconv_res_mix_norm_seqs rejects a torn table, a sequence without a window and a next "
+                "window that is the one read\n", threw == 3 ? "ok" : "FAIL");
+    g_fail += threw != 3;
+    CK(cudaDeviceSynchronize());
+    cudaFree(P);
+    cudaFree(buf);
+    cudaFree(d_table);
+  }
+}
+
 void test_inkling2_rel_prep_kv_sc() {
   std::printf("inkling2 rel_attn_prep fused KvShortConv\n");
   for (bool is_swa : {true, false}) {

@@ -25,6 +25,11 @@ void test_rel_attention() {
   test_inkling2_rel_seqs();
 }
 
+void test_sublayer_boundary() {
+  test_inkling2_sublayer_fusion();
+  test_inkling2_sublayer_seqs();
+}
+
 void test_qsa_all() {
   test_sparse_index();
   for (bool rotary : {false, true}) {
@@ -55,7 +60,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
-    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
+    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
@@ -288,6 +293,7 @@ int main(int argc, char** argv) {
   test_linear_f32_pass();
   test_inkling2_shortconv();
   test_inkling2_sublayer_fusion();
+  test_inkling2_sublayer_seqs();
   test_rel_attention();
   test_inkling2_rel_strata();
   test_inkling2_moe();
