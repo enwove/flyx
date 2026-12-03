@@ -1465,7 +1465,8 @@ void fetching(const fs::path& tmp) {
     flyx::hub::Repo r;
     std::vector<std::string> placed;
     check(flyx::hub::describe("acme/tiny-GGUF", "main", &r, &err), "listed: " + err);
-    const auto cfg = std::find_if(r.files.begin(), r.files.end(), [](const auto& f) { return f.path == "config.json"; });
+    const auto cfg =
+        std::find_if(r.files.begin(), r.files.end(), [](const auto& f) { return f.path == "config.json"; });
     check(cfg != r.files.end() && cfg->sha256.empty() && flyx::hub::fetch(r, {*cfg}, &placed, {}, nullptr, &err) &&
               placed.size() == 1 && read_all(to_path(placed[0])) == "{}",
           "config.json, no SHA-256: fetched (" + err + ")");
