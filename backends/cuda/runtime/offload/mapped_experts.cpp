@@ -3040,6 +3040,9 @@ void ExpertAddressSpace::note_resident_layer(flyx_bmodel* model, const MoeBlock&
       rb.experts = spec->experts;
       rb.layer_max_stride = spec->layer_max_stride;
       rb.planes = spec->planes;
+      if (model && !rb.planes.empty()) {
+        model->host_bytes = size_add(model->host_bytes, size_mul(rb.planes.size(), sizeof(std::pair<int, size_t>)));
+      }
       const bool keep_prior = model ? (model->opt.expert_adapt && model->opt.expert_profile != "0") : profiles_enabled_;
       if (keep_prior && spec->expert_prior &&
           std::any_of(spec->expert_prior, spec->expert_prior + spec->experts, [](uint16_t v) { return v != 0; })) {

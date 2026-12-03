@@ -6511,9 +6511,11 @@ void mapped_cold_bytes_curve() {
         api->close(mmm_perm);
         std::filesystem::remove_all(tmp_dir, ec);
 
-        // (4) L9: retained resident-bank prior storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or
-        //     expert_adapt=0, and charged once per distinct resident target bank (not doubled for aliased target
-        //     blocks) in both estimate_load().offload_pageable_bytes and memory().host_bytes when enabled.
+        // (4) L9/L2: retained resident-bank plane-list entries (2 * sizeof(std::pair<int, size_t>) for BF16 gate|up +
+        //     down) are charged once per distinct resident target bank regardless of profile settings, while prior
+        //     storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or expert_adapt=0 and charged once per
+        //     distinct resident bank (not doubled for aliased target blocks) when enabled, in both
+        //     estimate_load().offload_pageable_bytes and model->host_bytes.
         {
           flyx_block mb_alias[11]{};
           for (int i = 0; i < 10; ++i) mb_alias[i] = mb[i];
@@ -6522,6 +6524,17 @@ void mapped_cold_bytes_curve() {
           flyx_model_desc d_alias = mmd;
           d_alias.blocks = mb_alias;
           d_alias.n_blocks = 11;
+
+          const size_t gran_b = vmm_granularity();
+          auto cold_plane_pageable = [&](size_t bytes) -> uint64_t {
+            if (bytes < gran_b) return 0;
+            return uint64_t((bytes + gran_b - 1) / gran_b) * (sizeof(uint8_t) + sizeof(unsigned long long));
+          };
+          const uint64_t expected_cold_pageable =
+              cold_plane_pageable(tv_gub.nbytes) + cold_plane_pageable(tv_dnb.nbytes) +
+              cold_plane_pageable(tv_gud.nbytes) + cold_plane_pageable(tv_dnd.nbytes) +
+              2ull * uint64_t(E) * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t));
+          const uint64_t expected_plane_list_bytes = 2ull * sizeof(std::pair<int, size_t>);
 
           auto measure_prior_delta = [&](const std::string& opt_s) -> std::pair<uint64_t, uint64_t> {
             flyx_open_options o{};
@@ -6532,26 +6545,35 @@ void mapped_cold_bytes_curve() {
             mb_alias[10].moe.expert_prior = nullptr;
             flyx_load_estimate est_no{};
             require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_no) == 0,
-                    "L9 resident prior: estimate_load without prior");
+                    "L9/L2 resident bank: estimate_load without prior");
             flyx_bmodel* m_no = nullptr;
             require(api->open(&d_alias, &o, &m_no) == 0 && m_no != nullptr,
-                    "L9 resident prior: open without prior");
+                    "L9/L2 resident bank: open without prior");
             const uint64_t host_no = m_no->host_bytes;
+            const uint64_t pinned_no = m_no->pinned_bytes;
             api->close(m_no);
+
+            require(est_no.offload_pageable_bytes == expected_cold_pageable + expected_plane_list_bytes,
+                    "L2 resident bank: estimate_load charges plane-list elements once per distinct resident bank");
+            require(host_no >= pinned_no && host_no - pinned_no == est_no.offload_pageable_bytes,
+                    "L2 resident bank: model pageable host_bytes matches estimate_load (including plane-list elements)");
 
             mb_alias[1].moe.expert_prior = conc_prior.data();
             mb_alias[10].moe.expert_prior = conc_prior.data();
             flyx_load_estimate est_with{};
             require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_with) == 0,
-                    "L9 resident prior: estimate_load with prior");
+                    "L9/L2 resident bank: estimate_load with prior");
             flyx_bmodel* m_with = nullptr;
             require(api->open(&d_alias, &o, &m_with) == 0 && m_with != nullptr,
-                    "L9 resident prior: open with prior");
+                    "L9/L2 resident bank: open with prior");
             const uint64_t host_with = m_with->host_bytes;
+            const uint64_t pinned_with = m_with->pinned_bytes;
             api->close(m_with);
 
+            require(host_with >= pinned_with && host_with - pinned_with == est_with.offload_pageable_bytes,
+                    "L9/L2 resident bank: model pageable host_bytes matches estimate_load with prior");
             require(est_with.offload_pageable_bytes >= est_no.offload_pageable_bytes && host_with >= host_no,
-                    "L9 resident prior: prior bytes must not decrease reported host bytes");
+                    "L9/L2 resident bank: prior bytes must not decrease reported host bytes");
             return {est_with.offload_pageable_bytes - est_no.offload_pageable_bytes, host_with - host_no};
           };
 
