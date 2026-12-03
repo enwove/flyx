@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// cuda_bench relround [CTX [FLUSH_MB [REPS]]]: a round's relative-position attention core (rel_attn_prep, then
-// rel_attention) at Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128, d_rel 16, bias extent
-// 1024), as a round's graph replays it: the pair's launches of a round's visits one after the other, each visit its
-// own cache and K/V ShortConv state, on a session at position CTX (300):
+// cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV]]]]]]: a round's relative-position attention core
+// (rel_attn_prep, then rel_attention) at Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128,
+// d_rel 16, bias extent 1024), as a round's graph replays it: the pair's launches of a round's visits one after the
+// other, each visit its own cache and K/V ShortConv state, on a session at position CTX (300):
 //   40 sliding-window visits (window 1024 over a ring of 5120 slots, the K/V ShortConv fused into the prep),
 //   8 global visits (every position before the row, dynamic K/V taps),
 // over binary16 and FP8 caches, for rounds of 1, 2, 4, 8 and 16 rows, the output projection's 8-bit rows written by
@@ -10,6 +10,10 @@
 // the GB/s of one row's K/V over the attention's time.
 // FLUSH_MB (0): megabytes a kernel reads between two visits, as a round's GEMMs between two attention blocks read
 // their weights and push the caches out of L2; its own time, measured apart, is taken off.
+// FORMS: other forms of the attention's kernel, a column each, as L<lean>C<blocks> separated by commas: option
+// attn_round_lean (0, 1) and option attn_round_ctas (the blocks a row's splits of a KV head are dealt over; 0: the
+// GPU's), e.g. L0C48,L0C0,L1C48,L1C24.  A form's float32 outputs are held to those of the options as they are ('='
+// after its time: the same bytes; '!': not).  KIND: swa, global or all (the default); KV: f16, fp8 or all.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -76,6 +80,7 @@ struct Bench {
   cudaStream_t st = nullptr;
   DevParams* P = nullptr;
   float *q_in, *kv_in, *r_in, *qcw, *rcw, *k_w, *v_w, *k_dyn, *v_dyn, *rel_bias, *sink, *gate, *qbuf, *rel_q, *part;
+  float* out_f = nullptr;
   uint4* flush = nullptr;
   uint32_t* flush_out = nullptr;
   size_t flush_words = 0, flush_at = 0;
@@ -102,6 +107,7 @@ struct Bench {
     qbuf = take<float>(owned, size_t(kMaxRows) * kQDim);
     rel_q = take<float>(owned, size_t(kMaxRows) * kNh * kDr);
     part = take<float>(owned, attention_partial_floats(kMaxRows, kNh, kHd, kSplits));
+    out_f = take<float>(owned, size_t(kMaxRows) * kQDim);
     if (flush_mb > 0) {
       flush = take<uint4>(owned, kFlushPool / sizeof(uint4));
       flush_out = take<uint32_t>(owned, 1);
@@ -158,6 +164,16 @@ struct Bench {
                   nullptr, kQDim, part, kSplits, BL(st), 0, {}, true);
   }
 
+  // The float32 outputs of a visit's attention (its prep run before).
+  std::vector<float> outputs(const Visit& v, int window, int rows) {
+    rel_attention(qbuf, rel_q, v.kv, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv, kHd, kDr, kExtent, window, rows, P,
+                  out_f, kQDim, part, kSplits, BL(st));
+    CK(cudaStreamSynchronize(st));
+    std::vector<float> h(size_t(rows) * kQDim);
+    CK(cudaMemcpy(h.data(), out_f, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  }
+
   // us a replay of the graph `body` captures: three replays first, then the mean of `reps` in a row.
   template <class F>
   double graph_us(F&& body, int reps) {
@@ -186,6 +202,25 @@ void bench_relround(int argc, char** argv) {
   const int ctx = argc > 2 ? std::atoi(argv[2]) : 300;
   const int flush_mb = argc > 3 ? std::atoi(argv[3]) : 0;
   const int reps = argc > 4 ? std::atoi(argv[4]) : 200;
+  struct Form {
+    std::string name;
+    int lean, ctas;
+  };
+  std::vector<Form> forms;
+  for (const char* c = argc > 5 ? argv[5] : ""; *c;) {
+    Form f{};
+    const char* end = c;
+    while (*end && *end != ',') ++end;
+    f.name.assign(c, end);
+    if (std::sscanf(f.name.c_str(), "L%dC%d", &f.lean, &f.ctas) != 2 || f.lean < 0 || f.lean > 1 || f.ctas < 0) {
+      std::printf("relround: a form is L<0|1>C<blocks>, not %s\n", f.name.c_str());
+      return;
+    }
+    forms.push_back(f);
+    c = *end ? end + 1 : end;
+  }
+  const std::string kinds = argc > 6 ? argv[6] : "all", kvs = argc > 7 ? argv[7] : "all";
+  const KernelOptions as_set = g_bench_opts;
   std::printf("a round's relative-position attention core, %d query heads over %d KV heads of %d, position %d; "
               "%d MB read between two visits; us a visit (the mean of %d replays of a graph of the visits)\n",
               kNh, kNkv, kHd, ctx, flush_mb, reps);
@@ -194,7 +229,9 @@ void bench_relround(int argc, char** argv) {
     int window, visits;
   };
   for (const Kind& kind : {Kind{"sliding window", kWindow, 40}, Kind{"global", 0, 8}}) {
+    if (kinds != "all" && kinds != (kind.window > 0 ? "swa" : "global")) continue;
     for (bool fp8 : {false, true}) {
+      if (kvs != "all" && kvs != (fp8 ? "fp8" : "f16")) continue;
       Bench b(ctx, flush_mb);
       std::vector<Visit> visits;
       const int slots = kind.window > 0 ? kRing : ctx + 64;
@@ -202,8 +239,10 @@ void bench_relround(int argc, char** argv) {
         visits.push_back(b.visit(slots, kind.window > 0 ? kRing : 0, fp8, 1000u + 10u * uint32_t(i)));
       CK(cudaDeviceSynchronize());
       const int keys = kind.window > 0 ? std::min(ctx + 1, kind.window) : ctx + 1;
-      std::printf("\n%s visits, %s K/V, %d keys a row\n%5s %10s %10s %10s %12s\n", kind.name,
+      std::printf("\n%s visits, %s K/V, %d keys a row\n%5s %10s %10s %10s %12s", kind.name,
                   fp8 ? "FP8" : "binary16", keys, "rows", "prep", "attention", "the pair", "GB/s a row");
+      for (const Form& f : forms) std::printf(" %10s", f.name.c_str());
+      std::printf("\n");
       for (int rows : {1, 2, 4, 8, 16}) {
         const int n = kind.window > 0 || ctx < 8192 ? reps : std::max(8, reps / 16);
         const double base = flush_mb ? b.graph_us([&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n)
@@ -222,7 +261,22 @@ void bench_relround(int argc, char** argv) {
         }, n));
         // the bytes one row's attention reads of its keys' K and V
         const double gb = double(keys) * kKvDim * 2 * (fp8 ? 1 : 2) / 1e9;
-        std::printf("%5d %10.2f %10.2f %10.2f %12.0f\n", rows, prep, attn, pair, gb / (attn * 1e-6));
+        std::printf("%5d %10.2f %10.2f %10.2f %12.0f", rows, prep, attn, pair, gb / (attn * 1e-6));
+        if (!forms.empty()) {
+          for (const Visit& v : visits) b.prep(v, kind.window, rows);
+          const std::vector<float> want = b.outputs(visits[0], kind.window, rows);
+          for (const Form& f : forms) {
+            g_bench_opts.attn_round_lean = f.lean != 0;
+            g_bench_opts.attn_round_ctas = f.ctas;
+            const double us = per_visit(b.graph_us([&] {
+              for (const Visit& v : visits) b.flush_bytes(), b.attend(v, kind.window, rows);
+            }, n));
+            std::printf(" %9.2f%c", us, b.outputs(visits[0], kind.window, rows) == want ? '=' : '!');
+            g_bench_opts = as_set;
+          }
+        }
+        std::printf("\n");
+        std::fflush(stdout);
       }
     }
   }

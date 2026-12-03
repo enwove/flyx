@@ -12,8 +12,9 @@
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench relflash [ROWS [CTX [probe]]]  Inkling-2-Mini's relative-position attention in a prompt pass: a
 //                          sliding-window visit, a global one and its far key tiles, per block shape (relflash.cu)
-//   cuda_bench relround [CTX [FLUSH_MB [REPS]]]  Inkling-2-Mini's relative-position attention core in a round: the
-//                          prep, the attention and the pair, us a visit by rows (relround.cu)
+//   cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV]]]]]]  Inkling-2-Mini's relative-position attention
+//                          core in a round: the prep, the attention and the pair, us a visit by rows, and the
+//                          attention's kernel in other forms (relround.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
