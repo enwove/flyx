@@ -6218,6 +6218,35 @@ void mapped_cold_bytes_curve() {
       flyx_open_options opts{};
       opts.options = opt_str.c_str();
       opts.gpu_experts_plus_one = flyx_encode_cap(16);
+
+      // 5a) Round-9 M1: VMM-capable BF16 mapped model with expert_path=hybrid requested.
+      //     Because BF16 gate|up fails hybrid_layer_eligibility(), a real open discards the empty hybrid pool and
+      //     reports plan_facts().path == 1 (mapped). estimate_load().cold_path must apply the same executable
+      //     eligibility predicate and report resolved 1 (mapped), matching live plan_facts().
+      {
+        const std::string hyb_opt_str =
+            "head_cert=0,blocks=bf16,expert_path=hybrid,expert_profile=" + tmp_dir.string();
+        flyx_open_options hyb_opts{};
+        hyb_opts.options = hyb_opt_str.c_str();
+        hyb_opts.gpu_experts_plus_one = flyx_encode_cap(16);
+        flyx_load_estimate hyb_est{};
+        require(api->estimate_load(&pd, &hyb_opts, 8ull << 30, 8ull << 30, &hyb_est) == 0,
+                "R9 M1 BF16 expert_path=hybrid: estimate_load succeeds");
+        flyx_bmodel* hyb_m = nullptr;
+        require(api->open(&pd, &hyb_opts, &hyb_m) == 0 && hyb_m != nullptr,
+                "R9 M1 BF16 expert_path=hybrid: open plain BF16 model at cap=16");
+        flyx_plan_facts hyb_pf{};
+        require(api->plan_facts(hyb_m, &hyb_pf) == 0, "R9 M1 BF16 expert_path=hybrid: plan_facts()");
+        api->close(hyb_m);
+        std::filesystem::remove_all(tmp_dir, ec);
+        require(hyb_pf.path == 1 && hyb_est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&
+                    hyb_est.cold_path == hyb_pf.path,
+                "R9 M1 BF16 expert_path=hybrid: estimate_load().cold_path (1=mapped) matches live plan_facts().path");
+      }
+
+      // 5b) Mounted draft bank ({A, D} -> {A}): under the general executable-state equivalence rule, removing a
+      //     mounted draft bank changes the mounted bank set and fingerprint, so target_only=1 marks partial caps
+      //     0..E-1 unavailable (< 0.0) and marks all-resident cap E as 0.0.
       flyx_bmodel* mm = nullptr;
       require(api->open(&md, &opts, &mm) == 0 && mm != nullptr, "M2 MTP split: open drafted model at cap=16");
       std::vector<flyx_cold_bytes_point> c_draft(size_t(E) + 1), c_target(size_t(E) + 1);
@@ -6226,7 +6255,6 @@ void mapped_cold_bytes_curve() {
               "M2 MTP split: expert_cold_bytes returns E+1 for target_only=0 and target_only=1");
       api->close(mm);
 
-      // Open the plain target descriptor at cap=28 and compare against c_target[28].
       opts.gpu_experts_plus_one = flyx_encode_cap(28);
       flyx_bmodel* pm = nullptr;
       require(api->open(&pd, &opts, &pm) == 0 && pm != nullptr, "M2 MTP split: open plain target model at cap=28");
@@ -6235,16 +6263,19 @@ void mapped_cold_bytes_curve() {
       api->close(pm);
       std::filesystem::remove_all(tmp_dir, ec);
 
-      // Drafted split at cap=28 concentrates 8 cold experts on target ({8,0}); target-only split gives 4 ({4}).
-      require(c_draft[28].total > c_target[28].total * 1.5,
-              "M2 MTP split: target_only=0 concentrates 8 cold slots on target while target_only=1 de-concentrates to 4");
-      require(std::abs(c_target[28].total - pmi.mapped_cold_bytes_per_token) <= 1.0,
-              "M2 MTP split: target_only=1 curve[28] matches fresh plain-target reopen at cap=28");
+      require(c_draft[28].total > pmi.mapped_cold_bytes_per_token * 1.5,
+              "M2 MTP split: target_only=0 concentrates 8 cold slots on target vs fresh plain open's 4");
+      for (int cap = 0; cap < E; ++cap) {
+        require(c_target[size_t(cap)].total < 0.0,
+                "M2 MTP split: target_only=1 marks partial caps unavailable (<0) when a draft bank is mounted");
+      }
+      require(c_target[size_t(E)].total == 0.0,
+              "M2 MTP split: target_only=1 marks all-resident cap E as 0.0");
 
-      // M2(b): Larger draft MoE bank (2*I) + same-shape target MoE bank (I, prior-free) opened at cap=28:
-      // offload_plan sorts the larger draft bank first and puts all 8 cold slots on it, leaving the target bank
-      // 100% resident with no mapped planes. Removing the draft bank makes 4 target slots cold on a plain reopen, so
-      // target_only=1 must price the newly cold target bank across 0..E to match a fresh plain target open.
+      // M2(b): Larger draft MoE bank (2*I) + same-shape target MoE bank (I) opened at cap=28:
+      // offload_plan puts all 8 cold slots on draft, leaving target resident. Removing draft mounts target and
+      // changes the mounted bank set ({D} -> {A}), so target_only=1 marks partial caps 0..E-1 unavailable (< 0.0)
+      // and cap E as 0.0 (covering prior-free, nonuniform 1..28 prior, and mixed-format flat prior).
       {
         const int I_draft = 2 * I;
         const std::vector<uint16_t> big_mgu(size_t(E) * 2 * I_draft * H, 0);
@@ -6295,17 +6326,11 @@ void mapped_cold_bytes_curve() {
         api->close(pm2);
         std::filesystem::remove_all(tmp_dir, ec);
 
-        require(bc_draft[28].total == 0.0 && bc_target[28].total > 0.0 && pmi2.mapped_cold_bytes_per_token < 0.0,
-                "M2(b) resident target bank: drafted target_only=0 is 0 while target_only=1 prices newly cold target");
-        for (int cap = 0; cap <= E; ++cap) {
-          require(std::abs(bc_target[size_t(cap)].total - p_curve[size_t(cap)].total) <= 1.0 &&
-                      std::abs(bc_target[size_t(cap)].mapped_only - p_curve[size_t(cap)].mapped_only) <= 1.0,
-                  "M2(b) resident target bank: target_only=1 curve matches fresh plain target across all caps 0..E");
-        }
+        require(bc_draft[28].total == 0.0 && bc_target[28].total < 0.0 && bc_target[size_t(E)].total == 0.0 &&
+                    p_curve[28].total > 0.0 && pmi2.mapped_cold_bytes_per_token < 0.0,
+                "M2(b) resident target bank: drafted target_only=0 is 0, target_only=1[28] is unavailable (<0), cap E is 0");
 
         // Single-bank nonuniform prior counterexample: logical IDs 1..28 weight 1 and 0, 29..31 weight 0.
-        // Sorting the prior predicts 0 host bytes at cap=28, whereas a fresh plain open leaves ID 28 on host under
-        // ExpertOrder::update + thresholded promote(Load). target_only=1 must return unavailable (0), not false zero.
         std::array<uint16_t, E> shifted_prior{};
         for (int e = 1; e <= 28; ++e) shifted_prior[size_t(e)] = 1;
         flyx_block sh_big_blocks[9];
@@ -6328,8 +6353,9 @@ void mapped_cold_bytes_curve() {
                     std::get<MoeBlock>(bmm_sh->blocks[4]).mapped != nullptr,
                 "M2(b) nonuniform 1..28 prior: target bank stays resident while larger draft bank takes cold slots");
         std::vector<flyx_cold_bytes_point> bc_sh(size_t(E) + 1);
-        require(api->expert_cold_bytes(bmm_sh, 1, bc_sh.data(), E + 1) == 0,
-                "M2(b) nonuniform 1..28 prior: target_only=1 returns unavailable (0) instead of false-zero sorted prior");
+        require(api->expert_cold_bytes(bmm_sh, 1, bc_sh.data(), E + 1) == E + 1 &&
+                    bc_sh[28].total < 0.0 && bc_sh[size_t(E)].total == 0.0,
+                "M2(b) nonuniform 1..28 prior: target_only=1[28] is unavailable (<0) and cap E is 0");
         api->close(bmm_sh);
 
         flyx_bmodel* pm_sh = nullptr;
@@ -6341,17 +6367,21 @@ void mapped_cold_bytes_curve() {
         api->close(pm_sh);
         std::filesystem::remove_all(tmp_dir, ec);
 
-        // Round-8 Medium 2 mixed-format flat-prior counterexample:
-        // E=40, top_k=4, cap=36, H=128, I=32*(gran/65536), stacked BF16 gate|up (G/4 per expert -> 10 pages, 9 device
-        // + 1 full G host page), packed GGML Q8_0 down (G/16 payload per expert -> 3 device pages with last page G/2;
-        // scales < G permanently resident), flat positive target prior, and a larger draft bank in the same (40, 4)
-        // group. A fresh plain open runs promote(Placement::Load) and swaps the full host gate|up page (G) with the
-        // half-filled device down page (G/2), yielding G/20 bytes/tok instead of naive G/10 -> target_only=1 must
-        // return unavailable (0).
+        // Round-8 M2 + Round-9 M2 mixed-format flat-prior counterexamples:
+        // E=40, top_k=4, cap=36, H=128, I=32*(gran/65536), stacked BF16 gate|up (G/4 per expert -> 10 pages),
+        // packed GGML Q8_0 down (G/16 payload per expert -> 3 pages with last page G/2; scales < G resident),
+        // flat positive target prior. A fresh plain open at cap=36 runs promote(Placement::Load) and swaps the full
+        // host gate|up page (G) over the half-full device down page (G/2), yielding G/20 vs naive G/10.
+        // Test BOTH bank-size orientations:
+        //  (i)  larger BF16 draft bank (2*I): target stays resident on drafted open;
+        //  (ii) Round-9 M2 smaller BF16 draft bank (I/2): target is ALREADY mounted at 32 hot (8/2 pages) while
+        //       draft stays resident, and plain reopen changes target's planned split/layout from 32 (8/2) to 36
+        //       (9/3 -> promote(Load) -> 10/2). Both must mark cap=36 unavailable (<0) and cap=40 as 0.0.
         if (gran >= 65536 && gran % 65536 == 0) {
           constexpr int H_mf = 128, E_mf = 40, top_k_mf = 4, cap_mf = 36, W_mf = S * H_mf;
           const int I_mf = 32 * int(gran / 65536);
           const int I_draft_mf = 2 * I_mf;
+          const int I_small_mf = I_mf / 2;
           const std::vector<uint16_t> embed_mf(size_t(V) * H_mf, 0);
           const std::vector<float> norm_mf(H_mf, 1.f);
           const std::vector<uint16_t> router_mf(size_t(E_mf) * H_mf, 0);
@@ -6360,6 +6390,8 @@ void mapped_cold_bytes_curve() {
           const std::vector<uint16_t> head_mf(size_t(V) * H_mf, 0);
           const std::vector<uint16_t> dgu_mf(size_t(E_mf) * 2 * I_draft_mf * H_mf, 0);
           const std::vector<uint16_t> ddn_mf(size_t(E_mf) * H_mf * I_draft_mf, 0);
+          const std::vector<uint16_t> sgu_mf(size_t(E_mf) * 2 * I_small_mf * H_mf, 0);
+          const std::vector<uint16_t> sdn_mf(size_t(E_mf) * H_mf * I_small_mf, 0);
           const std::vector<uint16_t> mfc_mf(size_t(H_mf) * 2 * H_mf, 0);
           const std::vector<uint16_t> mq_mf(size_t(H_mf) * H_mf, 0);
           const std::vector<float> hcn_mf(W_mf, 1.f);
@@ -6379,6 +6411,10 @@ void mapped_cold_bytes_curve() {
                                      dgu_mf.size() * 2};
           flyx_tensor_view tv_ddn_mf{"ddn_mf", FLYX_DT_BF16, 3, {E_mf, H_mf, I_draft_mf}, ddn_mf.data(),
                                      ddn_mf.size() * 2};
+          flyx_tensor_view tv_sgu_mf{"sgu_mf", FLYX_DT_BF16, 3, {E_mf, 2 * I_small_mf, H_mf}, sgu_mf.data(),
+                                     sgu_mf.size() * 2};
+          flyx_tensor_view tv_sdn_mf{"sdn_mf", FLYX_DT_BF16, 3, {E_mf, H_mf, I_small_mf}, sdn_mf.data(),
+                                     sdn_mf.size() * 2};
           flyx_tensor_view tv_mfc_mf{"mfc", FLYX_DT_BF16, 2, {H_mf, 2 * H_mf}, mfc_mf.data(), mfc_mf.size() * 2};
           flyx_tensor_view tv_mq_mf{"mq", FLYX_DT_BF16, 2, {H_mf, H_mf}, mq_mf.data(), mq_mf.size() * 2};
           flyx_tensor_view tv_hcn_mf{"hcn", FLYX_DT_F32, 1, {W_mf}, hcn_mf.data(), hcn_mf.size() * 4};
@@ -6467,6 +6503,7 @@ void mapped_cold_bytes_curve() {
           oo_mf.options = opt_mf_str.c_str();
           oo_mf.gpu_experts_plus_one = flyx_encode_cap(cap_mf);
 
+          // (i) Larger BF16 draft bank: target stays resident on drafted open.
           std::filesystem::remove_all(tmp_dir, ec);
           flyx_bmodel* bmm_mf = nullptr;
           require(api->open(&d_mf, &oo_mf, &bmm_mf) == 0 && bmm_mf != nullptr,
@@ -6475,9 +6512,37 @@ void mapped_cold_bytes_curve() {
                       std::get<MoeBlock>(bmm_mf->blocks[4]).mapped != nullptr,
                   "M2(b) mixed-format flat prior: target bank stays resident while larger draft bank takes cold slots");
           std::vector<flyx_cold_bytes_point> bc_mf(size_t(E_mf) + 1);
-          require(api->expert_cold_bytes(bmm_mf, 1, bc_mf.data(), E_mf + 1) == 0,
-                  "M2(b) mixed-format flat prior: target_only=1 returns unavailable (0) instead of naive G/10");
+          require(api->expert_cold_bytes(bmm_mf, 1, bc_mf.data(), E_mf + 1) == E_mf + 1 &&
+                      bc_mf[cap_mf].total < 0.0 && bc_mf[size_t(E_mf)].total == 0.0,
+                  "M2(b) mixed-format flat prior: target_only=1[36] is unavailable (<0) and cap 40 is 0.0");
           api->close(bmm_mf);
+
+          // (ii) Round-9 M2 size-swapped (smaller BF16 draft bank): target is already mounted at 32 hot (8/2 pages)
+          //      while smaller draft stays resident, and plain reopen changes target's planned split/layout to 36 hot
+          //      (9/3 -> promote(Load) -> 10/2).
+          flyx_weight w_mf_sm[14];
+          std::copy(std::begin(w_mf), std::end(w_mf), w_mf_sm);
+          w_mf_sm[6] = {&tv_sgu_mf};
+          w_mf_sm[7] = {&tv_sdn_mf};
+          flyx_block b_mf_sm[9];
+          std::copy(std::begin(b_mf), std::end(b_mf), b_mf_sm);
+          b_mf_sm[4].moe.inter = I_small_mf;
+          flyx_model_desc d_mf_sm = d_mf;
+          d_mf_sm.weights = w_mf_sm;
+          d_mf_sm.blocks = b_mf_sm;
+
+          std::filesystem::remove_all(tmp_dir, ec);
+          flyx_bmodel* bmm_mf_sm = nullptr;
+          require(api->open(&d_mf_sm, &oo_mf, &bmm_mf_sm) == 0 && bmm_mf_sm != nullptr,
+                  "R9 M2 size-swapped mixed-format: open drafted model with smaller draft bank at cap=36");
+          require(std::get<MoeBlock>(bmm_mf_sm->blocks[1]).mapped != nullptr &&
+                      std::get<MoeBlock>(bmm_mf_sm->blocks[4]).mapped == nullptr,
+                  "R9 M2 size-swapped mixed-format: target bank mounts at 32 hot while smaller draft stays resident");
+          std::vector<flyx_cold_bytes_point> bc_mf_sm0(size_t(E_mf) + 1), bc_mf_sm1(size_t(E_mf) + 1);
+          require(api->expert_cold_bytes(bmm_mf_sm, 0, bc_mf_sm0.data(), E_mf + 1) == E_mf + 1 &&
+                      api->expert_cold_bytes(bmm_mf_sm, 1, bc_mf_sm1.data(), E_mf + 1) == E_mf + 1,
+                  "R9 M2 size-swapped mixed-format: expert_cold_bytes returns E+1");
+          api->close(bmm_mf_sm);
 
           std::filesystem::remove_all(tmp_dir, ec);
           flyx_bmodel* pm_mf = nullptr;
@@ -6490,20 +6555,17 @@ void mapped_cold_bytes_curve() {
 
           const double expect_promoted = double(gran) / 20.0;
           const double naive_unpromoted = double(gran) / 10.0;
+          require(bc_mf_sm0[cap_mf].total > naive_unpromoted && bc_mf_sm1[cap_mf].total < 0.0 &&
+                      bc_mf_sm1[size_t(E_mf)].total == 0.0,
+                  "R9 M2 size-swapped mixed-format: target_only=1[36] is unavailable (<0) instead of naive G/10, cap 40 is 0.0");
           require(std::abs(pmi_mf.mapped_cold_bytes_per_token - expect_promoted) <= 1.0 &&
                       pmi_mf.mapped_cold_bytes_per_token < naive_unpromoted * 0.75,
-                  "M2(b) mixed-format flat prior: fresh plain open promotes full gate|up over half-full Q8_0 down (G/20 vs G/10)");
+                  "M2(b)/R9 M2 mixed-format flat prior: fresh plain open promotes full gate|up over half-full Q8_0 down (G/20 vs G/10)");
         }
       }
 
-      // M2(c): Plain-open demand rules for newly cold target banks:
-      //  (1) Mixed prior: target bank A (size I, concentrated prior on 0..3) stays resident on drafted open at cap=26
-      //      while target bank B (size 2*I, NO prior) and draft bank (size 3*I) take cold slots ({9, 9, 0}).
-      //      On a fresh plain open at cap=24 ({8, 8}), B's missing prior disables file priors for the whole model so
-      //      A falls back to uniform shares; target_only=1 must match the fresh plain curve (not sort A's prior to 0).
-      //  (2) Readable external plain profile file in tmp_dir: target_only=1 returns 0 (unavailable).
-      //  (3) Two cold target banks both with priors: target_only=1 returns 0 (unavailable, since rank_experts() would
-      //      redistribute device pages globally across banks on a fresh plain open).
+      // M2(c): Multi-bank general-rule checks (MTP mounted/split changes, Round-9 M3 (9,9,0)->(12,0), and same-state
+      //        positive control against real fresh plain opens).
       {
         const int I_b = 2 * I, I_d = 3 * I;
         const std::vector<uint16_t> gu_b(size_t(E) * 2 * I_b * H, 0);
@@ -6516,7 +6578,6 @@ void mapped_cold_bytes_curve() {
         flyx_tensor_view tv_dnb{"dnb", FLYX_DT_BF16, 3, {E, H, I_b}, dn_b.data(), dn_b.size() * 2};
         flyx_tensor_view tv_gud{"gud", FLYX_DT_BF16, 3, {E, 2 * I_d, H}, gu_d.data(), gu_d.size() * 2};
         flyx_tensor_view tv_dnd{"dnd", FLYX_DT_BF16, 3, {E, H, I_d}, dn_d.data(), dn_d.size() * 2};
-        // Weights: 0..5 base (embed, norm, router, gu_a, dn_a, head), 6..7 gu_b/dn_b, 8..9 gu_d/dn_d, 10..15 mfc/mq/hc
         flyx_weight mw[16] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu},  {&tv_dn},  {&tv_head},
                               {&tv_gub},   {&tv_dnb},  {&tv_gud},    {&tv_dnd}, {&tv_mfc}, {&tv_mq},
                               {&tv_hcn},   {&tv_hcd},  {&tv_hcu},    {&tv_hci}};
@@ -6571,6 +6632,7 @@ void mapped_cold_bytes_curve() {
         mpd.blocks = mb;
         mpd.n_blocks = 4;
 
+        // (1) Mounted draft bank ({B, D} -> {A, B}): partial caps 0..E-1 unavailable (<0), cap E is 0.0.
         std::filesystem::remove_all(tmp_dir, ec);
         opts.gpu_experts_plus_one = flyx_encode_cap(26);
         flyx_bmodel* mmm = nullptr;
@@ -6581,101 +6643,13 @@ void mapped_cold_bytes_curve() {
                     std::get<MoeBlock>(mmm->blocks[5]).mapped != nullptr,
                 "M2(c) mixed-prior: target bank A stays resident while B and draft take cold slots");
         std::vector<flyx_cold_bytes_point> mc_target(size_t(E) + 1);
-        require(api->expert_cold_bytes(mmm, 1, mc_target.data(), E + 1) == E + 1,
-                "M2(c) mixed-prior: target_only=1 returns full curve when B has no prior");
-        // (2) Readable external plain profile file forces conservative unavailability (return 0).
-        std::filesystem::create_directories(tmp_dir, ec);
-        {
-          std::ofstream ext(tmp_dir / "v1-0000000000000001.bin", std::ios::binary);
-          ext << "placeholder";
-        }
-        std::vector<flyx_cold_bytes_point> mc_ext(size_t(E) + 1);
-        require(api->expert_cold_bytes(mmm, 1, mc_ext.data(), E + 1) == 0,
-                "M2(c) readable external plain profile: target_only=1 returns unavailable (0)");
+        require(api->expert_cold_bytes(mmm, 1, mc_target.data(), E + 1) == E + 1 &&
+                    mc_target[24].total < 0.0 && mc_target[26].total < 0.0 && mc_target[size_t(E)].total == 0.0,
+                "M2(c) mixed-prior: target_only=1 marks partial caps unavailable (<0) and cap E as 0.0");
         api->close(mmm);
         std::filesystem::remove_all(tmp_dir, ec);
 
-        // Fresh plain target open at cap=24 (both A and B cold): verify exact match at cap=24 and 0..24.
-        opts.gpu_experts_plus_one = flyx_encode_cap(24);
-        flyx_bmodel* mpm = nullptr;
-        require(api->open(&mpd, &opts, &mpm) == 0 && mpm != nullptr,
-                "M2(c) mixed-prior: open fresh plain target model at cap=24");
-        std::vector<flyx_cold_bytes_point> mp_curve(size_t(E) + 1);
-        flyx_memory_info mpmi{};
-        require(api->expert_cold_bytes(mpm, 0, mp_curve.data(), E + 1) == E + 1 && api->memory(mpm, &mpmi) == 0,
-                "M2(c) mixed-prior: fresh plain target curve and memory()");
-        api->close(mpm);
-        std::filesystem::remove_all(tmp_dir, ec);
-
-        require(mpmi.mapped_cold_bytes_per_token < 0.0 && mc_target[24].total > 0.0 &&
-                    std::abs(mc_target[24].total - mp_curve[24].total) <= 1.0,
-                "M2(c) mixed-prior: target_only=1[24] matches fresh plain uniform fallback (not sorted A prior)");
-        for (int cap = 0; cap <= 24; ++cap) {
-          require(std::abs(mc_target[size_t(cap)].total - mp_curve[size_t(cap)].total) <= 1.0,
-                  "M2(c) mixed-prior: target_only=1 matches fresh plain target across caps 0..24");
-        }
-
-        // (3) When both target banks A and B have priors, turning A cold alongside B would trigger global
-        //     rank_experts() redistribution on a fresh plain open -> target_only=1 returns unavailable (0).
-        mb[2].moe.expert_prior = flat_prior.data();
-        opts.gpu_experts_plus_one = flyx_encode_cap(26);
-        flyx_bmodel* mmm2 = nullptr;
-        require(api->open(&mmd, &opts, &mmm2) == 0 && mmm2 != nullptr,
-                "M2(c) two-prior banks: open drafted model at cap=26");
-        std::vector<flyx_cold_bytes_point> mc_both(size_t(E) + 1);
-        require(api->expert_cold_bytes(mmm2, 1, mc_both.data(), E + 1) == 0,
-                "M2(c) two-prior banks: target_only=1 returns unavailable (0) when 2+ cold target banks share priors");
-        api->close(mmm2);
-        std::filesystem::remove_all(tmp_dir, ec);
-
-        // (3b) Reversed mixed-prior: newly cold target bank A has NO prior while already-attached target bank B has a
-        //      concentrated prior on 0..3. Drafted open admits B's prior (has_prior_==true), whereas a fresh plain open
-        //      disables file priors for both A and B (plain_has_prior==false), so target_only=1 must return 0.
-        mb[1].moe.expert_prior = nullptr;
-        mb[2].moe.expert_prior = conc_prior.data();
-        opts.gpu_experts_plus_one = flyx_encode_cap(26);
-        flyx_bmodel* mmm_rev = nullptr;
-        require(api->open(&mmd, &opts, &mmm_rev) == 0 && mmm_rev != nullptr,
-                "M2(c) reversed mixed-prior: open drafted model at cap=26");
-        require(std::get<MoeBlock>(mmm_rev->blocks[1]).mapped == nullptr &&
-                    std::get<MoeBlock>(mmm_rev->blocks[2]).mapped != nullptr &&
-                    std::get<MoeBlock>(mmm_rev->blocks[5]).mapped != nullptr,
-                "M2(c) reversed mixed-prior: bank A stays resident while prior-bearing bank B and draft are mapped");
-        std::vector<flyx_cold_bytes_point> mc_rev(size_t(E) + 1);
-        require(api->expert_cold_bytes(mmm_rev, 1, mc_rev.data(), E + 1) == 0,
-                "M2(c) reversed mixed-prior: target_only=1 returns unavailable (0) when plain open drops B's prior");
-        api->close(mmm_rev);
-        std::filesystem::remove_all(tmp_dir, ec);
-
-        // (3c) Unreadable profile directory fails closed when the OS enforces directory read permissions.
-        mb[1].moe.expert_prior = conc_prior.data();
-        mb[2].moe.expert_prior = nullptr;
-        opts.gpu_experts_plus_one = flyx_encode_cap(26);
-        flyx_bmodel* mmm_perm = nullptr;
-        require(api->open(&mmd, &opts, &mmm_perm) == 0 && mmm_perm != nullptr,
-                "M2(c) unreadable profile dir: open drafted model at cap=26");
-        std::filesystem::create_directories(tmp_dir, ec);
-        std::filesystem::permissions(tmp_dir, std::filesystem::perms::none, std::filesystem::perm_options::replace, ec);
-        std::error_code probe_ec;
-        std::filesystem::directory_iterator probe_it(tmp_dir, probe_ec);
-        (void)probe_it;
-        if (probe_ec) {
-          std::vector<flyx_cold_bytes_point> mc_perm(size_t(E) + 1);
-          require(api->expert_cold_bytes(mmm_perm, 1, mc_perm.data(), E + 1) == 0,
-                  "M2(c) unreadable profile dir: directory_iterator error fails closed (returns 0)");
-        }
-        std::filesystem::permissions(tmp_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace,
-                                     ec);
-        api->close(mmm_perm);
-        std::filesystem::remove_all(tmp_dir, ec);
-
-        // (3d) Round-8 Medium 3 drafted-only local profile:
-        //      Target A (E=32, top_k=4, size I, no prior) stays resident at cap=28 while larger draft D (E=32,
-        //      top_k=4, size 2*I, no prior) takes all 8 cold slots of the (32,4) group; independent target B (E=32,
-        //      top_k=2, size I, no prior) sits in its own (32,2) group and is mapped in both opens. When tmp_dir holds
-        //      ONLY the valid drafted B/D profile with concentrated heat on B's IDs 0..1 (resident pages at cap=28),
-        //      target_only=0 observes 0.0 cold bytes at cap=28 while target_only=1 must return unavailable (0) instead
-        //      of carrying B's drafted-only heat (G/8) into a fresh plain A/B open that falls back to uniform (3*G/16).
+        // (2) Round-8 Medium 3 drafted-only local profile ({B, D} -> {A, B}): partial cap 28 unavailable (<0).
         {
           const std::vector<uint16_t> gu_b_m3(size_t(E) * 2 * I * H, 0);
           const std::vector<uint16_t> dn_b_m3(size_t(E) * H * I, 0);
@@ -6740,12 +6714,11 @@ void mapped_cold_bytes_curve() {
           std::vector<flyx_cold_bytes_point> c0_m3(size_t(E) + 1), c1_m3(size_t(E) + 1);
           require(api->expert_cold_bytes(mm_m3, 0, c0_m3.data(), E + 1) == E + 1 && c0_m3[28].total == 0.0,
                   "M2(c) drafted-only profile: target_only=0 reflects loaded B heat on resident IDs 0..1 (0 bytes/tok)");
-          require(api->expert_cold_bytes(mm_m3, 1, c1_m3.data(), E + 1) == 0,
-                  "M2(c) drafted-only profile: target_only=1 returns unavailable (0) when drafted-only heat diverges");
+          require(api->expert_cold_bytes(mm_m3, 1, c1_m3.data(), E + 1) == E + 1 &&
+                      c1_m3[28].total < 0.0 && c1_m3[size_t(E)].total == 0.0,
+                  "M2(c) drafted-only profile: target_only=1[28] is unavailable (<0) and cap E is 0.0");
           api->close(mm_m3);
 
-          // Open fresh plain A+B against the exact same tmp_dir (which contains only the drafted B/D profile):
-          // A contributes G/8 and B falls back to uniform G/16 -> 3*G/16 total (strictly > naive G/8).
           flyx_bmodel* pm_m3 = nullptr;
           require(api->open(&p_m3, &oo_m3, &pm_m3) == 0 && pm_m3 != nullptr,
                   "M2(c) drafted-only profile: open fresh plain A+B model at cap=28");
@@ -6760,11 +6733,131 @@ void mapped_cold_bytes_curve() {
                   "M2(c) drafted-only profile: fresh plain A+B curve[28] equals uniform 3*G/16 (not naive G/8)");
         }
 
-        // (4) L9/L2: retained resident-bank plane-list entries (2 * sizeof(std::pair<int, size_t>) for BF16 gate|up +
-        //     down) are charged once per distinct resident target bank regardless of profile settings, while prior
-        //     storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or expert_adapt=0 and charged once per
-        //     distinct resident bank (not doubled for aliased target blocks) when enabled, in both
-        //     estimate_load().offload_pageable_bytes and model->host_bytes.
+        // (3) Round-9 M3 three-bank (9, 9, 0) -> (12, 0) case + same-state positive control:
+        //     Distinct equal-size BF16 banks A, B, D (A, B targets, D MTP draft, E=32, top_k=4, cap=26, hybrid=0,
+        //     no embedded priors) with ONLY a drafted A/B local profile on disk (concentrated heat on A IDs 0..3,
+        //     zero on B). Drafted split is (9, 9, 0) so A and B attach while D stays resident; plain split at cap=26
+        //     is (12, 0) so B becomes fully resident and only A attaches. The fresh plain A-only open mismatches the
+        //     A/B fingerprint and falls back to uniform demand (5*G/8), whereas reusing A's drafted heat would report
+        //     0 -> target_only=1[26] must return unavailable (<0).
+        //     Positive control: plain A+B opened at cap=16 with the same A/B profile preserves M_plain(20) == M_cur
+        //     == {A, B} at cap=20 (matching a real fresh plain open at cap=20), marks cap=26 unavailable (<0, since B
+        //     becomes resident), and marks cap=32 as 0.0.
+        {
+          std::vector<uint16_t> gu_b_eq(size_t(E) * 2 * I * H, 1);
+          std::vector<uint16_t> dn_b_eq(size_t(E) * H * I, 2);
+          std::vector<uint16_t> gu_d_eq(size_t(E) * 2 * I * H, 3);
+          std::vector<uint16_t> dn_d_eq(size_t(E) * H * I, 4);
+          flyx_tensor_view tv_gub_eq{"gub_eq", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_b_eq.data(), gu_b_eq.size() * 2};
+          flyx_tensor_view tv_dnb_eq{"dnb_eq", FLYX_DT_BF16, 3, {E, H, I}, dn_b_eq.data(), dn_b_eq.size() * 2};
+          flyx_tensor_view tv_gud_eq{"gud_eq", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_d_eq.data(), gu_d_eq.size() * 2};
+          flyx_tensor_view tv_dnd_eq{"dnd_eq", FLYX_DT_BF16, 3, {E, H, I}, dn_d_eq.data(), dn_d_eq.size() * 2};
+          flyx_weight mw_eq[16];
+          std::copy(std::begin(mw), std::end(mw), mw_eq);
+          mw_eq[6] = {&tv_gub_eq};
+          mw_eq[7] = {&tv_dnb_eq};
+          mw_eq[8] = {&tv_gud_eq};
+          mw_eq[9] = {&tv_dnd_eq};
+          flyx_block mb_eq[10];
+          std::copy(std::begin(mb), std::end(mb), mb_eq);
+          mb_eq[1].moe.expert_prior = nullptr;  // target A (size I)
+          mb_eq[2].moe.inter = I;               // target B (size I)
+          mb_eq[2].moe.top_k = top_k;
+          mb_eq[2].moe.expert_prior = nullptr;
+          mb_eq[5].moe.inter = I;               // draft D (size I)
+          mb_eq[5].moe.top_k = top_k;
+          mb_eq[5].moe.expert_prior = nullptr;
+
+          flyx_model_desc d_eq = mmd;
+          d_eq.weights = mw_eq;
+          d_eq.blocks = mb_eq;
+          flyx_model_desc p_eq = mpd;
+          p_eq.weights = mw_eq;
+          p_eq.blocks = mb_eq;
+
+          uint64_t ab_print = kFingerprintSeed;
+          for (int bi : {1, 2}) {
+            const auto& f = d_eq.blocks[bi].moe;
+            const flyx_tensor_view* vs[4] = {d_eq.weights[f.router].t, nullptr, d_eq.weights[f.gate_up].t,
+                                             d_eq.weights[f.down].t};
+            for (int v = 0; v < 4; ++v) ab_print = fingerprint_tensor(ab_print, vs[v], v < 2);
+            ab_print = fingerprint_tensor(ab_print, nullptr, false);
+          }
+
+          std::filesystem::remove_all(tmp_dir, ec);
+          std::filesystem::create_directories(tmp_dir, ec);
+          std::vector<uint64_t> heat_a(E, 0);
+          for (int e = 0; e < 4; ++e) heat_a[size_t(e)] = 1000;
+          std::vector<ProfileLayer> ab_layers = {
+              {{3, 4}, heat_a},
+              {{6, 7}, std::vector<uint64_t>(E, 0)},
+          };
+          require(merge_expert_profile(expert_profile_file(tmp_dir, ab_print), ab_print, &ab_layers),
+                  "R9 M3 (9,9,0)->(12,0): write drafted A/B profile");
+
+          const std::string opt_eq_str =
+              "head_cert=0,blocks=bf16,expert_hybrid=0,expert_profile=" + tmp_dir.string();
+          flyx_open_options oo_eq{};
+          oo_eq.options = opt_eq_str.c_str();
+          oo_eq.gpu_experts_plus_one = flyx_encode_cap(26);
+
+          flyx_bmodel* mm_eq = nullptr;
+          require(api->open(&d_eq, &oo_eq, &mm_eq) == 0 && mm_eq != nullptr,
+                  "R9 M3 (9,9,0)->(12,0): open drafted model at cap=26");
+          require(std::get<MoeBlock>(mm_eq->blocks[1]).mapped != nullptr &&
+                      std::get<MoeBlock>(mm_eq->blocks[2]).mapped != nullptr &&
+                      std::get<MoeBlock>(mm_eq->blocks[5]).mapped == nullptr,
+                  "R9 M3 (9,9,0)->(12,0): drafted split mounts A and B while D stays resident");
+          std::vector<flyx_cold_bytes_point> c1_eq(size_t(E) + 1);
+          require(api->expert_cold_bytes(mm_eq, 1, c1_eq.data(), E + 1) == E + 1 &&
+                      c1_eq[26].total < 0.0 && c1_eq[size_t(E)].total == 0.0,
+                  "R9 M3 (9,9,0)->(12,0): target_only=1[26] is unavailable (<0) when B becomes resident, cap E is 0.0");
+          api->close(mm_eq);
+
+          // Real fresh plain open at cap=26 against the same tmp_dir (containing only the A/B profile):
+          // only A attaches (12 cold -> 20 hot -> 3 gu + 2 dn host pages -> uniform 5*G/8, strictly > 0).
+          flyx_bmodel* pm_eq26 = nullptr;
+          require(api->open(&p_eq, &oo_eq, &pm_eq26) == 0 && pm_eq26 != nullptr,
+                  "R9 M3 (9,9,0)->(12,0): open fresh plain A-only model at cap=26");
+          require(std::get<MoeBlock>(pm_eq26->blocks[1]).mapped != nullptr &&
+                      std::get<MoeBlock>(pm_eq26->blocks[2]).mapped == nullptr,
+                  "R9 M3 (9,9,0)->(12,0): fresh plain split (12,0) mounts only A while B is fully resident");
+          std::vector<flyx_cold_bytes_point> p_eq26_curve(size_t(E) + 1);
+          require(api->expert_cold_bytes(pm_eq26, 0, p_eq26_curve.data(), E + 1) == E + 1 &&
+                      p_eq26_curve[26].total >= 0.5 * double(gran),
+                  "R9 M3 (9,9,0)->(12,0): fresh plain A-only open mismatches A/B fingerprint and falls back to uniform (>= G/2)");
+          api->close(pm_eq26);
+
+          // Same-state positive control: plain A+B opened at cap=16 with the same A/B profile preserves
+          // M_plain(20) == M_cur == {A, B} at cap=20 (matching real fresh plain open at cap=20), marks cap=26
+          // unavailable (<0, since B becomes resident), and marks cap=32 as 0.0.
+          oo_eq.gpu_experts_plus_one = flyx_encode_cap(16);
+          flyx_bmodel* pm_eq16 = nullptr;
+          require(api->open(&p_eq, &oo_eq, &pm_eq16) == 0 && pm_eq16 != nullptr,
+                  "R9 positive control: open plain A+B at cap=16");
+          std::vector<flyx_cold_bytes_point> c1_pos(size_t(E) + 1);
+          require(api->expert_cold_bytes(pm_eq16, 1, c1_pos.data(), E + 1) == E + 1,
+                  "R9 positive control: target_only=1 returns E+1");
+          api->close(pm_eq16);
+
+          oo_eq.gpu_experts_plus_one = flyx_encode_cap(20);
+          flyx_bmodel* pm_eq20 = nullptr;
+          require(api->open(&p_eq, &oo_eq, &pm_eq20) == 0 && pm_eq20 != nullptr,
+                  "R9 positive control: open fresh plain A+B at cap=20");
+          std::vector<flyx_cold_bytes_point> p_eq20_curve(size_t(E) + 1);
+          require(api->expert_cold_bytes(pm_eq20, 0, p_eq20_curve.data(), E + 1) == E + 1,
+                  "R9 positive control: fresh plain A+B curve at cap=20");
+          api->close(pm_eq20);
+          std::filesystem::remove_all(tmp_dir, ec);
+
+          require(c1_pos[20].total >= 0.0 && std::abs(c1_pos[20].total - p_eq20_curve[20].total) <= 1.0 &&
+                      c1_pos[26].total < 0.0 && c1_pos[size_t(E)].total == 0.0,
+                  "R9 positive control: same-state cap=20 matches fresh plain open, bank-dropping cap=26 is <0, cap=32 is 0.0");
+        }
+
+        // (4) Resident target banks retain only key + expert count (no plane-list or prior copies), so both
+        //     estimate_load().offload_pageable_bytes and model->host_bytes charge zero extra pageable bytes for
+        //     resident target banks regardless of prior or profile settings.
         {
           flyx_block mb_alias[11]{};
           for (int i = 0; i < 10; ++i) mb_alias[i] = mb[i];
@@ -6783,64 +6876,29 @@ void mapped_cold_bytes_curve() {
               cold_plane_pageable(tv_gub.nbytes) + cold_plane_pageable(tv_dnb.nbytes) +
               cold_plane_pageable(tv_gud.nbytes) + cold_plane_pageable(tv_dnd.nbytes) +
               2ull * uint64_t(E) * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t));
-          const uint64_t expected_plane_list_bytes = 2ull * sizeof(std::pair<int, size_t>);
 
-          auto measure_prior_delta = [&](const std::string& opt_s) -> std::pair<uint64_t, uint64_t> {
+          for (const std::string& opt_s : {std::string("head_cert=0,blocks=bf16,expert_profile=0"),
+                                           "head_cert=0,blocks=bf16,expert_adapt=1,expert_profile=" + tmp_dir.string()}) {
             flyx_open_options o{};
             o.options = opt_s.c_str();
-            o.gpu_experts_plus_one = flyx_encode_cap(26);  // bank A resident, bank B + draft cold
-
-            mb_alias[1].moe.expert_prior = nullptr;
-            mb_alias[10].moe.expert_prior = nullptr;
-            flyx_load_estimate est_no{};
-            require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_no) == 0,
-                    "L9/L2 resident bank: estimate_load without prior");
-            flyx_bmodel* m_no = nullptr;
-            require(api->open(&d_alias, &o, &m_no) == 0 && m_no != nullptr,
-                    "L9/L2 resident bank: open without prior");
-            const uint64_t host_no = m_no->host_bytes;
-            const uint64_t pinned_no = m_no->pinned_bytes;
-            api->close(m_no);
-
-            require(est_no.offload_pageable_bytes == expected_cold_pageable + expected_plane_list_bytes,
-                    "L2 resident bank: estimate_load charges plane-list elements once per distinct resident bank");
-            require(host_no >= pinned_no && host_no - pinned_no == est_no.offload_pageable_bytes,
-                    "L2 resident bank: model pageable host_bytes matches estimate_load (including plane-list elements)");
-
-            mb_alias[1].moe.expert_prior = conc_prior.data();
-            mb_alias[10].moe.expert_prior = conc_prior.data();
-            flyx_load_estimate est_with{};
-            require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est_with) == 0,
-                    "L9/L2 resident bank: estimate_load with prior");
-            flyx_bmodel* m_with = nullptr;
-            require(api->open(&d_alias, &o, &m_with) == 0 && m_with != nullptr,
-                    "L9/L2 resident bank: open with prior");
-            const uint64_t host_with = m_with->host_bytes;
-            const uint64_t pinned_with = m_with->pinned_bytes;
-            api->close(m_with);
-
-            require(host_with >= pinned_with && host_with - pinned_with == est_with.offload_pageable_bytes,
-                    "L9/L2 resident bank: model pageable host_bytes matches estimate_load with prior");
-            require(est_with.offload_pageable_bytes >= est_no.offload_pageable_bytes && host_with >= host_no,
-                    "L9/L2 resident bank: prior bytes must not decrease reported host bytes");
-            return {est_with.offload_pageable_bytes - est_no.offload_pageable_bytes, host_with - host_no};
-          };
-
-          const auto [est_p0, mem_p0] = measure_prior_delta("head_cert=0,blocks=bf16,expert_profile=0");
-          require(est_p0 == 0 && mem_p0 == 0,
-                  "L9 resident prior: expert_profile=0 skips retaining and charging resident-bank priors");
-
-          const auto [est_a0, mem_a0] =
-              measure_prior_delta("head_cert=0,blocks=bf16,expert_adapt=0,expert_profile=" + tmp_dir.string());
-          require(est_a0 == 0 && mem_a0 == 0,
-                  "L9 resident prior: expert_adapt=0 skips retaining and charging resident-bank priors");
-
-          const auto [est_on, mem_on] =
-              measure_prior_delta("head_cert=0,blocks=bf16,expert_adapt=1,expert_profile=" + tmp_dir.string());
-          const uint64_t expected_prior_bytes = uint64_t(E) * sizeof(uint16_t);
-          require(est_on == expected_prior_bytes && mem_on == expected_prior_bytes,
-                  "L9 resident prior: enabled profile charges E*2 bytes once per distinct resident bank in both "
-                  "estimate_load and model->host_bytes");
+            o.gpu_experts_plus_one = flyx_encode_cap(26);
+            for (const uint16_t* pr : {static_cast<const uint16_t*>(nullptr), conc_prior.data()}) {
+              mb_alias[1].moe.expert_prior = pr;
+              mb_alias[10].moe.expert_prior = pr;
+              flyx_load_estimate est{};
+              require(api->estimate_load(&d_alias, &o, 8ull << 30, 8ull << 30, &est) == 0,
+                      "resident bank host accounting: estimate_load");
+              flyx_bmodel* m_chk = nullptr;
+              require(api->open(&d_alias, &o, &m_chk) == 0 && m_chk != nullptr,
+                      "resident bank host accounting: open");
+              const uint64_t host_b = m_chk->host_bytes;
+              const uint64_t pinned_b = m_chk->pinned_bytes;
+              api->close(m_chk);
+              require(est.offload_pageable_bytes == expected_cold_pageable &&
+                          host_b >= pinned_b && host_b - pinned_b == est.offload_pageable_bytes,
+                      "resident bank host accounting: resident banks add zero pageable host bytes in estimate_load and model->host_bytes");
+            }
+          }
           std::filesystem::remove_all(tmp_dir, ec);
         }
       }

@@ -818,15 +818,6 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
-std::vector<size_t> WeightLoader::expert_plane_bytes(int w) const {
-  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
-  std::vector<size_t> out;
-  if (layout.payload_bytes() > 0) out.push_back(layout.payload_bytes());
-  if (layout.scale_bytes() > 0) out.push_back(layout.scale_bytes());
-  if (layout.expert_scales > 0) out.push_back(size_mul(layout.expert_scales, sizeof(float)));
-  return out;
-}
-
 ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
                                    size_t layer_max_stride) {
   if (auto it = experts_.find(w); it != experts_.end()) {

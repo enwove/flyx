@@ -5300,15 +5300,19 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             flyx_plan_facts pf{};
             const bool have_pf = api_->plan_facts && api_->plan_facts(bm_, &pf) == 0 && pf.path > 0;
-            const int cold_path = have_pf ? pf.path : cur_est.cold_path;
+            const bool cur_est_path_resolved =
+                cur_est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED && cur_est.cold_path > 0;
+            const int cold_path = have_pf ? pf.path : (cur_est_path_resolved ? cur_est.cold_path : 0);
             const bool cand_has_cold_experts =
                 cur_est.experts_per_layer > 0 && cand_exp >= 0 && cand_exp < cur_est.experts_per_layer;
-            const int cand_cold_path = best_e.cold_path;
-            // Withhold expert reclaim credit across an unmeasured cold-path crossover while the candidate still has
-            // cold experts (e.g., CPU at drafted multi-row width vs hybrid on a 1-row plain reopen): active cold
-            // curves and rates belong to `cold_path`, not `cand_cold_path`.
-            const bool path_crossover =
-                cand_has_cold_experts && cold_path > 0 && cand_cold_path > 0 && cand_cold_path != cold_path;
+            const bool cand_path_resolved =
+                best_e.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED && best_e.cold_path > 0;
+            const int cand_cold_path = cand_path_resolved ? best_e.cold_path : 0;
+            // Withhold expert reclaim credit whenever the active cold path is unknown (cold_path == 0), or while the
+            // candidate still has cold experts and its resolved executable cold_path is unknown/unresolved or differs
+            // from the active cold_path (e.g., CPU at drafted multi-row width vs hybrid on a 1-row plain reopen).
+            const bool path_mismatch =
+                cold_path <= 0 || (cand_has_cold_experts && (!cand_path_resolved || cand_cold_path != cold_path));
             const double cpu_dot_rate = [&]() -> double {
               if (have_pf) {
                 const double r = pf.cpu_dot[pf.cpu_gpu_order ? 1 : 0];
@@ -5318,7 +5322,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }();
             const bool need_dma =
                 cand_lay > resident_layers ||
-                (!path_crossover && (cand_exp > resident_experts || may_deconcentrate) && cold_path <= 1 &&
+                (!path_mismatch && (cand_exp > resident_experts || may_deconcentrate) && cold_path == 1 &&
                  mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
@@ -5355,7 +5359,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             // q8x where cpu_experts == 0) use the measured CPU dot rate (abstain if unmeasured); hybrid (path == 2)
             // uses the active 1-row hybrid mode, hybrid_dot[rounds], mapped_rate, and offloaded projection split
             // (mode 1: mandatory mapped down + overlapped gate|up; mode 2: overlapped whole pairs), withholding when
-            // required inputs are missing; mapped (path <= 1) uses measured mapped reads with PCIe DMA fallback.
+            // required inputs are missing; mapped (path == 1) uses measured mapped reads with PCIe DMA fallback;
+            // unknown path (0) withholds.
             double exp_rate = 0.0;
             const double hybrid_dot_rate =
                 (have_pf && pf.rounds >= 0 && pf.rounds < 3 && pf.hybrid_dot[pf.rounds] > 0.0)
@@ -5376,7 +5381,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 const double t = hmode == 2 ? par : (a * (1.0 - gu_frac) + par * gu_frac);
                 if (t > 0.0) exp_rate = 1.0 / t;
               }
-            } else {
+            } else if (cold_path == 1) {
               exp_rate = mapped_rate > 0.0 ? mapped_rate : dma_rate;
             }
             // When measure_reads() timed an all-device 1-row MoE visit, mapped_resident_ms_per_token gives a direct
@@ -5396,7 +5401,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if (!path_crossover && (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) &&
+            if (!path_mismatch && (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) &&
                 exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
@@ -5416,7 +5421,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     exp_saved_ms = (saved_r * double(shape.expert_bytes)) / exp_rate;
                     used_cold_curve = true;
                   }
-                } else if (cold_path != 3) {
+                } else if (cold_path == 1 || cold_path == 2) {
                   if (api_->expert_cold_bytes && cand_exp <= shape.experts && resident_experts >= 0) {
                     std::vector<flyx_cold_bytes_point> cur_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
                     const int nb_cur = api_->expert_cold_bytes(bm_, /*target_only=*/0, cur_curve.data(),
@@ -5437,8 +5442,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                       cand_pt = cur_curve[size_t(cand_exp)];
                       have_both = true;
                     }
-                    if (have_both) {
-                      const double cur_b = std::max(0.0, cur_pt.total);
+                    if (have_both && cur_pt.total >= 0.0 && cand_pt.total >= 0.0) {
+                      const double cur_b = cur_pt.total;
                       if (cold_path == 2) {
                         const auto bucket_sum = [](const flyx_cold_bytes_point& p) {
                           return std::max(0.0, p.mapped_only) + std::max(0.0, p.hybrid_gu) +
@@ -5464,7 +5469,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                           used_cold_curve = true;
                         }
                       } else {
-                        const double cand_b = std::max(0.0, cand_pt.total);
+                        const double cand_b = cand_pt.total;
                         const double saved_b = std::max(0.0, cur_b - cand_b);
                         exp_cold_frac = cur_b > 0.0 ? std::clamp(saved_b / cur_b, 0.0, 1.0) : 0.0;
                         const double effective_cur_b =
@@ -5476,8 +5481,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   }
                   if (!used_cold_curve) {
                     // Mapped/hybrid path without a usable cold-byte curve (null optional expert_cold_bytes callback,
-                    // missing endpoint, or missing per-bucket hybrid breakdown): withhold mapped/hybrid credit instead
-                    // of falling back to ideal per-expert stepping across page plateaus.
+                    // missing or negative-sentinel endpoint, or missing per-bucket hybrid breakdown): withhold
+                    // mapped/hybrid credit instead of falling back to ideal per-expert stepping across page plateaus.
                     exp_cold_frac = 0.0;
                     exp_saved_ms = 0.0;
                     withheld_mapped = true;

@@ -97,16 +97,12 @@ public:
               bool is_draft = false);
   struct ResidentBankSpec {
     int gate = -1;
-    int up = -1;
     int down = -1;
     size_t experts = 0;
-    size_t layer_max_stride = 0;
-    const uint16_t* expert_prior = nullptr;
-    std::vector<std::pair<int, size_t>> planes;  // {weight, bytes} for every plane a direct open would map
   };
   // Record an unattached fully resident target MoE layer in a mapped-expert model so cold_host_share() includes its
   // zero-cold routed slots, resident_ms_per_token() counts matching-shape resident visits, and target_only=1
-  // cold_bytes() can price it if removing a draft MoE bank makes it cold on a plain reopen.
+  // cold_bytes() detects if a fresh plain reopen would mount it.
   void note_resident_layer(flyx_bmodel* model, const MoeBlock& block, const ResidentBankSpec* spec = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
@@ -232,9 +228,8 @@ private:
   bool holds(std::pair<int, int> layer, int weight) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
-  // When target_only is true, draft-only banks in split_ are removed and mapped_cold_split runs fresh on target layers.
-  std::map<int, std::pair<int, int>> split_at(int experts, bool target_only = false,
-                                              std::set<int>* topology_changed_weights = nullptr) const;
+  // When target_only is true, runs fresh mapped_cold_split over all target layers (excluding draft-only banks).
+  std::map<int, std::pair<int, int>> split_at(int experts, bool target_only = false) const;
   std::vector<ExpertGroup> split_;
   // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
   // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the
@@ -349,8 +344,8 @@ private:
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
   std::atomic<bool> prefill_barrier_{false};
-  bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, has_local_profile_ = false,
-       warm_start_ = false, user_started_ = false;
+  bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
+       user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
@@ -403,13 +398,8 @@ private:
   static MoeShapeKey shape_of(const MappedExpertPair& p);
   struct ResidentBank {
     int gate = -1;
-    int up = -1;
     int down = -1;
     size_t experts = 0;
-    uint64_t target_top_k_sum = 0;
-    size_t layer_max_stride = 0;
-    std::vector<uint16_t> prior;
-    std::vector<std::pair<int, size_t>> planes;
   };
   std::map<std::pair<int, int>, ResidentBank> resident_banks_;
   uint64_t resident_routed_slots_ = 0;

@@ -867,15 +867,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                                                    L.t(b.gate), L.t(b.down)},
                                                   b.up, L.t(b.up), b.expert_prior, is_draft);
     } else if (plan.direct && !is_draft) {
-      ExpertAddressSpace::ResidentBankSpec spec{};
-      spec.gate = b.gate;
-      spec.up = b.up;
-      spec.down = b.down;
-      spec.experts = size_t(b.n_experts);
-      spec.layer_max_stride = plan.layer_max_stride[size_t(b.gate)];
-      spec.expert_prior = b.expert_prior;
-      for (int w : {b.gate, b.up, b.down})
-        for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
+      ExpertAddressSpace::ResidentBankSpec spec{b.gate, b.down, size_t(b.n_experts)};
       L.model()->offload->mapped_experts().note_resident_layer(L.model(), f, &spec);
     }
   } else {
@@ -889,14 +881,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                                                    L.t(b.gate_up), L.t(b.down)},
                                                   -1, nullptr, b.expert_prior, is_draft);
     } else if (plan.direct && !is_draft) {
-      ExpertAddressSpace::ResidentBankSpec spec{};
-      spec.gate = b.gate_up;
-      spec.down = b.down;
-      spec.experts = size_t(b.n_experts);
-      spec.layer_max_stride = plan.layer_max_stride[size_t(b.gate_up)];
-      spec.expert_prior = b.expert_prior;
-      for (int w : {b.gate_up, b.down})
-        for (size_t bytes : L.expert_plane_bytes(w)) spec.planes.emplace_back(w, bytes);
+      ExpertAddressSpace::ResidentBankSpec spec{b.gate_up, b.down, size_t(b.n_experts)};
       L.model()->offload->mapped_experts().note_resident_layer(L.model(), f, &spec);
     }
   }
@@ -2497,6 +2482,71 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   return 0;
 }
 
+namespace {
+
+struct HybridLayerAnalysis {
+  bool any_cpu = false;
+  bool any_down = false;
+};
+
+// Match ExpertAddressSpace::start_hybrid()'s executable cold-layer eligibility predicate from pre-open descriptor,
+// options, and proposed cold placement so both graph-room multiplicity and estimate_load().cold_path match live
+// plan_facts().
+HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
+                                          const OffloadPlan* offload) {
+  if (!mapped_experts || !bo.expert_direct || bo.expert_hybrid <= 0 || !desc.blocks || !desc.weights) return {};
+  const int rounds = nvfp4_rounds_of(bo.kernels);
+  const bool nvfp4_vec = rounds == kNvfp4RoundsVec;
+  const bool nvfp4_q8 = rounds == kNvfp4RoundsQ8;
+  const bool situ_exact = bo.kernels.moe_situ == kSituExact;
+  const size_t gran = offload ? vmm_granularity() : 0;
+  auto payload_readable = [&](int w) -> bool {
+    if (!offload) return true;
+    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t || size_t(w) >= offload->hot.size()) return false;
+    const size_t hot = size_t(std::max(0, offload->hot[size_t(w)]));
+    const size_t payload_bytes = expert_layout(desc.weights[w], bo.packed_blocks).payload_bytes();
+    if (!payload_bytes) return false;
+    if (gran > 0 && payload_bytes < gran && hot > 0) return false;
+    return true;
+  };
+  auto mat_desc = [&](int w) -> HybridMatDesc {
+    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
+    const flyx_weight& wt = desc.weights[w];
+    const flyx_tensor_view& t = *wt.t;
+    if (t.ndim != 3) return {};
+    const int N = int(t.shape[1]), K = int(t.shape[2]);
+    if (t.dtype == FLYX_DT_GGML_NVFP4 && K % 64 == 0) return {false, false, true, t.dtype, N};
+    if (t.dtype == FLYX_DT_NVFP4 && wt.scale != nullptr && wt.scale2 != nullptr && K % 16 == 0)
+      return {false, false, true, t.dtype, N};
+    if (bo.packed_blocks && blocks_supported(t.dtype, K))
+      return {true, wt.activations == FLYX_ACT_Q8, false, t.dtype, N};
+    return {};
+  };
+  HybridLayerAnalysis out;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const flyx_block& b = desc.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = b.moe;
+    const bool sep = f.separate_gate_up != 0;
+    const int first_w = sep ? f.gate : f.gate_up;
+    if (offload && (first_w < 0 || size_t(first_w) >= offload->hot.size() || offload->hot[size_t(first_w)] >= f.n_experts))
+      continue;
+    if (!payload_readable(first_w) || (sep && !payload_readable(f.up))) continue;
+    const HybridMatDesc g = mat_desc(first_w);
+    const HybridMatDesc u = sep ? mat_desc(f.up) : g;
+    const HybridMatDesc d = mat_desc(f.down);
+    const HybridLayerEligibility elig =
+        hybrid_layer_eligibility(sep, f.hidden, g, u, d, nvfp4_vec, nvfp4_q8, bo.expert_hybrid, situ_exact);
+    if (elig.gate_up) {
+      out.any_cpu = true;
+      if (elig.down && payload_readable(f.down)) out.any_down = true;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out) try {
   if (!desc || !out) return -1;
@@ -2957,11 +3007,14 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
                                                 opts ? opts->lookup_wide_plans : 0, settled_wide_rows, split_rounds,
                                                 split_spans, &offload);
   }
-  // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
-  // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
+  // ABI 72: the executable path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu
+  // including any mapped -> CPU fallback in plan_offload and hybrid -> mapped fallback when no cold layer is eligible
+  // for CPU gate|up) and, where auto chose from the machine's rates (kept: no probe here), them.
+  const bool hybrid_live =
+      offload.direct && bo.expert_hybrid > 0 && analyze_hybrid_layers(*desc, bo, offload.direct, &offload).any_cpu;
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
-                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                   : offload.direct   ? int32_t(hybrid_live ? ExpertPath::hybrid : ExpertPath::mapped)
                                       : 0;
   if (bo.expert_path_chosen) {
     const bool drafter_free = cpu_path_bit_identical(*desc, bo);
@@ -2987,59 +3040,12 @@ namespace {
 // ExpertAddressSpace::start_hybrid().
 size_t estimate_hybrid_graph_mult(const flyx_model_desc& desc, const BackendOptions& bo, bool mapped_experts,
                                   int ddr_available, const OffloadPlan* offload) {
-  if (!mapped_experts || !bo.expert_direct || bo.expert_hybrid <= 0 || !desc.blocks || !desc.weights) return 1;
-  const int rounds = nvfp4_rounds_of(bo.kernels);
-  const bool nvfp4_vec = rounds == kNvfp4RoundsVec;
-  const bool nvfp4_q8 = rounds == kNvfp4RoundsQ8;
-  const bool situ_exact = bo.kernels.moe_situ == kSituExact;
-  const size_t gran = offload ? vmm_granularity() : 0;
-  auto payload_readable = [&](int w) -> bool {
-    if (!offload) return true;
-    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t || size_t(w) >= offload->hot.size()) return false;
-    const size_t hot = size_t(std::max(0, offload->hot[size_t(w)]));
-    const size_t payload_bytes = expert_layout(desc.weights[w], bo.packed_blocks).payload_bytes();
-    if (!payload_bytes) return false;
-    if (gran > 0 && payload_bytes < gran && hot > 0) return false;
-    return true;
-  };
-  auto mat_desc = [&](int w) -> HybridMatDesc {
-    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
-    const flyx_weight& wt = desc.weights[w];
-    const flyx_tensor_view& t = *wt.t;
-    if (t.ndim != 3) return {};
-    const int N = int(t.shape[1]), K = int(t.shape[2]);
-    if (t.dtype == FLYX_DT_GGML_NVFP4 && K % 64 == 0) return {false, false, true, t.dtype, N};
-    if (t.dtype == FLYX_DT_NVFP4 && wt.scale != nullptr) return {false, false, true, t.dtype, N};
-    if (bo.packed_blocks && blocks_supported(t.dtype, K))
-      return {true, wt.activations == FLYX_ACT_Q8, false, t.dtype, N};
-    return {};
-  };
-  bool any_cpu = false;
-  bool any_down = false;
-  for (int i = 0; i < desc.n_blocks; ++i) {
-    const flyx_block& b = desc.blocks[i];
-    if (b.kind != FLYX_BLOCK_MOE) continue;
-    const flyx_moe_block& f = b.moe;
-    const bool sep = f.separate_gate_up != 0;
-    const int first_w = sep ? f.gate : f.gate_up;
-    if (offload && (first_w < 0 || size_t(first_w) >= offload->hot.size() || offload->hot[size_t(first_w)] >= f.n_experts))
-      continue;
-    if (!payload_readable(first_w) || (sep && !payload_readable(f.up))) continue;
-    const HybridMatDesc g = mat_desc(first_w);
-    const HybridMatDesc u = sep ? mat_desc(f.up) : g;
-    const HybridMatDesc d = mat_desc(f.down);
-    const HybridLayerEligibility elig =
-        hybrid_layer_eligibility(sep, f.hidden, g, u, d, nvfp4_vec, nvfp4_q8, bo.expert_hybrid, situ_exact);
-    if (elig.gate_up) {
-      any_cpu = true;
-      if (elig.down && payload_readable(f.down)) any_down = true;
-    }
-  }
-  if (!any_cpu) return 1;
+  const HybridLayerAnalysis a = analyze_hybrid_layers(desc, bo, mapped_experts, offload);
+  if (!a.any_cpu) return 1;
   const bool hybrid_timed =
       bo.expert_hybrid_share == -3 &&
       (ddr_available >= 0 ? (ddr_available != 0) : (cached_ddr_envelope_available(bo) != 0));
-  return 1 + size_t(hybrid_timed) + size_t(any_down);
+  return 1 + size_t(hybrid_timed) + size_t(a.any_down);
 }
 
 }  // namespace

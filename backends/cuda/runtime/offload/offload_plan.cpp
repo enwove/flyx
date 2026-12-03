@@ -539,8 +539,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
       plan.post_bind_workspace_bytes = size_add(plan.post_bind_workspace_bytes, bytes);
     }
     std::set<std::pair<int, int>> pairs;
-    std::set<std::pair<int, int>> resident_banks;
-    const bool keep_priors = o.expert_adapt && o.expert_profile != "0";
     if (o.expert_adapt) plan.workspace_bytes = size_add(plan.workspace_bytes, vmm_granularity());
     for (int i = 0; i < d.n_blocks; ++i) {
       if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
@@ -550,30 +548,6 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
         plan.workspace_bytes = size_add(plan.workspace_bytes, n * (2 * sizeof(uint32_t) + sizeof(int) + sizeof(uint8_t)));
         plan.pageable_bytes =
             size_add(plan.pageable_bytes, n * (3 * sizeof(uint32_t) + 2 * sizeof(int) + 3 * sizeof(uint64_t)));
-      } else if (!draft_moe_block[size_t(i)] && plan.hot[first(f)] >= f.n_experts && f.n_experts > 0 &&
-                 resident_banks.emplace(first(f), f.down).second) {
-        size_t n_planes = 0;
-        auto count_planes = [&](int w) {
-          if (w < 0) return;
-          const auto layout = expert_layout(weight(w), o.packed_blocks);
-          n_planes += size_t(layout.payload_bytes() > 0) + size_t(layout.scale_bytes() > 0) +
-                      size_t(layout.expert_scales > 0);
-        };
-        if (f.separate_gate_up) {
-          count_planes(f.gate);
-          count_planes(f.up);
-          count_planes(f.down);
-        } else {
-          count_planes(f.gate_up);
-          count_planes(f.down);
-        }
-        if (n_planes > 0) {
-          plan.pageable_bytes = size_add(plan.pageable_bytes, size_mul(n_planes, sizeof(std::pair<int, size_t>)));
-        }
-        if (keep_priors && f.expert_prior &&
-            std::any_of(f.expert_prior, f.expert_prior + f.n_experts, [](uint16_t v) { return v != 0; })) {
-          plan.pageable_bytes = size_add(plan.pageable_bytes, size_mul(size_t(f.n_experts), sizeof(uint16_t)));
-        }
       }
     }
   }

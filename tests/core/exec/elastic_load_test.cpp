@@ -348,6 +348,9 @@ int32_t g_est_plain_reclaim_round_rows = -1;
 int32_t g_est_plain_reclaim_drafters = -1;
 bool g_est_plain_reclaim_all_match = true;
 bool g_est_row_crossover_cpu_hybrid = false;
+int g_est_plain_cold_path_override = -1;
+bool g_est_plain_cold_pad_unresolved = false;
+bool g_est_all_cold_pad_unresolved = false;
 const flyx_block* g_active_open_blocks = nullptr;
 int32_t g_active_open_n_blocks = 0;
 int32_t g_active_open_round_rows = 0;
@@ -494,10 +497,14 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
                          o.find("expert_path=exact") == o.npos;
     }
     if (g_expert_caps && kept < g_model_experts) {
-      if (g_est_row_crossover_cpu_hybrid)
+      const bool plain_desc = !has_df && !has_mtp && !has_ds && !has_block(desc, FLYX_BLOCK_EAGLE4);
+      if (plain_desc && g_est_plain_cold_path_override >= 0)
+        out->cold_path = g_est_plain_cold_path_override;
+      else if (g_est_row_crossover_cpu_hybrid)
         out->cold_path = (opts && opts->round_rows >= 4) ? plan::kCpuPath : plan::kHybrid;
       else
         out->cold_path = out->cpu_experts || !g_mapped_experts ? plan::kCpuPath : plan::kMapped;
+      if (g_est_all_cold_pad_unresolved || (plain_desc && g_est_plain_cold_pad_unresolved)) out->cold_pad = 0;
     }
   }
   out->target_kv_bytes_per_position = g_kv_row_bytes;
@@ -1406,6 +1413,9 @@ void reset_hooks() {
   g_est_plain_reclaim_drafters = -1;
   g_est_plain_reclaim_all_match = true;
   g_est_row_crossover_cpu_hybrid = false;
+  g_est_plain_cold_path_override = -1;
+  g_est_plain_cold_pad_unresolved = false;
+  g_est_all_cold_pad_unresolved = false;
   g_active_open_blocks = nullptr;
   g_active_open_n_blocks = 0;
   g_active_open_round_rows = 0;
@@ -5074,6 +5084,104 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
   run_crossover(/*crossover_to_hybrid=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
                 /*want_drop=*/true, /*want_kept=*/4,
                 "CPU drafted -> all-resident plain leaves no cold experts and drops drafter");
+  // (s) Round-9 M1 + consistent cold_path==0 / unresolved cold_pad / per-cap negative sentinel checks:
+  //     Automatic-width (width=-1) mapped open at 2/4 experts with expert_path=hybrid requested (ineligible BF16):
+  //     active plan_facts reports mapped (1) and mapped cold curve drops 40000 -> 20000 -> 0 B across caps 2 -> 3 -> 4
+  //     at slow 1e3 B/ms (20 ms saving at 2->3 > 5 ms drafter gain).
+  static bool s_neg_cap3 = false;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[3] = (target_only != 0 && s_neg_cap3) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
+                                              : flyx_cold_bytes_point{20000.0, 20000.0, 0.0, 0.0, 0.0};
+    out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    return 5;
+  };
+  auto run_r9_path = [&](int active_pf_path, int plain_cold_override, bool plain_unresolved, bool all_unresolved,
+                         bool neg_cap3, uint64_t draft_bytes, uint64_t exp_budget_slots, bool want_drop,
+                         int want_kept, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = active_pf_path;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 0.0;
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = false;
+    s_neg_cap3 = neg_cap3;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_est_plain_cold_path_override = plain_cold_override;
+    g_est_plain_cold_pad_unresolved = plain_unresolved;
+    g_est_all_cold_pad_unresolved = all_unresolved;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = draft_bytes;
+    g_dflash_savings = 0;
+    g_session_bytes = 256ull << 20;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;
+    g_link_rate_bytes_per_ms = 20e6;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  exp_budget_slots * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (64ull << 20);
+    g_round_delay_us_fn = [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 20000 : 15000; };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.backend_options = "expert_path=hybrid";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.width = -1;
+    eo.lookup = false;
+    eo.plan_switch = "off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool dropped = std::string_view(e.drafter()) == "none";
+    check(loaded && dropped == want_drop && kept == want_kept && g_max_drafted_open_round_rows >= 4 &&
+              (want_drop ? g_active_open_round_rows == 1 : g_active_open_round_rows >= 4) &&
+              g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+              g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match && tokens(e) == plain_ref,
+          std::string("r9-path ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", kept=" + std::to_string(kept) + ", draft_rr=" + std::to_string(g_max_drafted_open_round_rows) +
+              ", open_rr=" + std::to_string(g_active_open_round_rows) + "): " + err);
+  };
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/true, /*want_kept=*/3,
+              "same-path mapped->mapped under expert_path=hybrid credits mapped savings and drops drafter");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kHybrid, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "mismatched mapped->hybrid candidate with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/0, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unknown candidate cold_path==0 with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/true,
+              /*all_unresolved=*/false, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unresolved candidate cold_pad==0 with cold experts withholds credit");
+  run_r9_path(/*active_pf_path=*/0, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/true, /*neg_cap3=*/false, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "unknown active cold_path==0 withholds credit instead of pricing as mapped");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/true, /*draft_bytes=*/128ull << 20, /*exp_budget_slots=*/3,
+              /*want_drop=*/false, /*want_kept=*/2,
+              "per-cap negative sentinel at cap=3 withholds mapped credit and keeps drafter");
+  run_r9_path(/*active_pf_path=*/plan::kMapped, /*plain_cold_override=*/plan::kMapped, /*plain_unresolved=*/false,
+              /*all_unresolved=*/false, /*neg_cap3=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
+              /*want_drop=*/true, /*want_kept=*/4,
+              "all-resident cap=4 (0.0) still drops drafter when partial cap=3 carries negative sentinel");
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;
