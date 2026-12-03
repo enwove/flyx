@@ -1320,17 +1320,17 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[3] = load_clock();
     const bool allows_graphs = !m->offload || m->offload->allows_graphs();
+    const bool split_rounds = !allows_graphs;
+    const size_t split_spans = (split_rounds && m->offload) ? m->offload->split_spans() : 0;
     const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
     const bool hybrid_timed =
         m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
     const size_t hybrid_mult = 1 + size_t(hybrid_timed) + size_t(hybrid_down);
-    const uint64_t graph_room =
-        allows_graphs ? estimate_graph_room(*desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(),
-                                            m->batch != nullptr, opts ? opts->lookup_plans : 0,
-                                            opts ? opts->round_fixed_width : 0, opts && opts->round_adaptive_off != 0,
-                                            hybrid_mult, opts ? opts->round_drafters : nullptr,
-                                            opts ? opts->n_round_drafters : 0)
-                      : 0;
+    const uint64_t graph_room = estimate_graph_room(
+        *desc, m->opt, dev_cc, m->offload && m->offload->maps_experts(), m->batch != nullptr,
+        opts ? opts->lookup_plans : 0, opts ? opts->round_fixed_width : 0, opts && opts->round_adaptive_off != 0,
+        hybrid_mult, opts ? opts->round_drafters : nullptr, opts ? opts->n_round_drafters : 0, -1,
+        opts ? opts->lookup_wide_plans : 0, m->wide_rows, split_rounds, split_spans, nullptr);
     make_draft_weights(m.get(), opts, graph_room);
     t[4] = load_clock();
     make_head_fp8(m.get());

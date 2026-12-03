@@ -1194,7 +1194,7 @@ typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
 } flyx_ple_placement;
 
-/* Planned drafter widths and adaptive checkpoints for pre-open graph_room_bytes (ABI 76). */
+/* Planned drafter widths, drafted tree widths, and adaptive checkpoints for pre-open graph_room_bytes (ABI 76). */
 typedef struct {
   uint8_t block_kind;           /* FLYX_BLOCK_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPARK,
                                    FLYX_BLOCK_EAGLE4, or FLYX_BLOCK_DV */
@@ -1202,6 +1202,8 @@ typedef struct {
   uint8_t widths[8];            /* ascending draft widths lowered in auto mode */
   uint8_t adaptive_checkpoints; /* adaptive checkpoint count (0 or 1 = none; >1 = Model::adaptive_checkpoints(d).size()) */
   uint8_t adaptive_max_width;   /* widest adaptive checkpoint (0 = none; Model::adaptive_checkpoints(d).back()) */
+  uint8_t n_tree_widths;        /* 0..3: drafted tree widths lowered alongside chains when draft_trees is enabled */
+  uint8_t tree_widths[3];       /* ascending drafted tree widths (e.g. 7, 15) */
 } flyx_round_drafter_plan;
 
 typedef struct {
@@ -1243,22 +1245,23 @@ typedef struct {
   uint64_t device_reserve;
   int32_t prefill_rows;
   /* ABI 76: prompt-lookup round plans lowered for this load (for pre-open graph_room_bytes):
-   * 0 = default (3 narrow lookup plans when no neural drafter is active), < 0 = lookup off (0 lookup plans),
-   * > 0 = that many narrow lookup plans. */
+   * 0 = default (3 narrow lookup plans, plus wide 31/47/63 when wide_rows allows, when no neural drafter is active),
+   * < 0 = lookup off (0 lookup plans), > 0 = that many narrow lookup plans (paired with lookup_wide_plans). */
   int32_t lookup_plans;
   /* ABI 76: round-plan intent for pre-open graph_room_bytes (0 = default/auto):
-   * round_fixed_width: 0 = automatic widths (plain + drafter fixed + adaptive when enabled),
+   * round_fixed_width: 0 = automatic widths (plain + drafter fixed + drafted trees + adaptive when enabled),
    *                    > 0 = fixed draft width (--width W: one fixed round per chain drafter, no plain/adaptive),
    *                    < 0 = plain decoding only (--width 0: one plain round, no drafter/adaptive).
    * round_adaptive_off: nonzero when adaptive conditional round plans are disabled (--no-adaptive).
    * device_reserve_set: nonzero when device_reserve was explicitly populated by the caller (allows 0).
-   * n_round_drafters / round_drafters: planned per-drafter width ladders and adaptive checkpoints from
-   * Model::draft_widths() and Model::adaptive_checkpoints() (0 = infer defaults from the model descriptor). */
+   * n_round_drafters / round_drafters: planned per-drafter width ladders, drafted trees, and adaptive checkpoints from
+   * Model::draft_widths() and Model::adaptive_checkpoints() (0 = infer defaults from the model descriptor).
+   * lookup_wide_plans: 0..3 wide prompt-lookup widths (31, 47, 63) requested when lookup_plans > 0 (capped by wide_rows). */
   int32_t round_fixed_width;
   uint8_t round_adaptive_off;
   uint8_t device_reserve_set;
   uint8_t n_round_drafters;
-  uint8_t open_flags_pad;
+  uint8_t lookup_wide_plans;
   flyx_round_drafter_plan round_drafters[4];
 } flyx_open_options;
 

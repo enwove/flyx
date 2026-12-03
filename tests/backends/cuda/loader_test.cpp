@@ -2356,6 +2356,142 @@ void graph_room_estimate_and_keep() {
       require(e_zero.graph_room_bytes == e_one.graph_room_bytes && e_zero.graph_room_bytes > e_all.graph_room_bytes,
               "M5: 0 hot experts uses offload.direct mapping predicate and matches 1-hot mapped graph room");
     }
+
+    // H2: wide lookup plans (31/47/63 capped by wide_rows), drafted trees (no batch inflation, target-support guard),
+    // split-round graph room (positive with span scaling, no batch/adaptive share, 0 with DV), and mixed hybrid
+    // eligibility (only cold attached layers with readable payload planes enable 2x/3x multiplicity).
+    {
+      // (a) Wide lookup plans scale with lookup_wide_plans and wide_rows.
+      const uint64_t lk_narrow = estimate_graph_room(desc, bo, 120, false, true, 3, -1, false, 0, nullptr, 0, -1, 0, 64);
+      const uint64_t lk_w32 = estimate_graph_room(desc, bo, 120, false, true, 3, -1, false, 0, nullptr, 0, -1, 3, 32);
+      const uint64_t lk_w48 = estimate_graph_room(desc, bo, 120, false, true, 3, -1, false, 0, nullptr, 0, -1, 3, 48);
+      const uint64_t lk_w64 = estimate_graph_room(desc, bo, 120, false, true, 3, -1, false, 0, nullptr, 0, -1, 3, 64);
+      const uint64_t lk_w16 = estimate_graph_room(desc, bo, 120, false, true, 3, -1, false, 0, nullptr, 0, -1, 3, 16);
+      require(lk_w16 == lk_narrow && lk_w32 > lk_narrow && lk_w48 > lk_w32 && lk_w64 > lk_w48,
+              "H2: wide lookup plans (31/47/63) add graph room according to wide_rows");
+
+      // (b) Drafted trees on DFlash2 (sel_topk > 1) add room without inflating batch share; RelAttn target blocks them.
+      flyx_block df_tree_blks[4]{};
+      df_tree_blks[0].kind = FLYX_BLOCK_ATTN;
+      df_tree_blks[1].kind = FLYX_BLOCK_MLP;
+      df_tree_blks[2].kind = FLYX_BLOCK_DFLASH2;
+      df_tree_blks[2].dflash2.layers = 2;
+      df_tree_blks[2].dflash2.block = 8;
+      df_tree_blks[2].dflash2.draft_from = 1;
+      df_tree_blks[2].dflash2.sel_topk = 16;
+      df_tree_blks[3].kind = FLYX_BLOCK_DFLASH2_LAYER;
+      flyx_model_desc df_tree_desc{};
+      df_tree_desc.blocks = df_tree_blks;
+      df_tree_desc.n_blocks = 4;
+      df_tree_desc.states = states;
+      df_tree_desc.n_states = 1;
+      flyx_round_drafter_plan rd_no_tree{};
+      rd_no_tree.block_kind = FLYX_BLOCK_DFLASH2;
+      rd_no_tree.n_widths = 2;
+      rd_no_tree.widths[0] = 3;
+      rd_no_tree.widths[1] = 7;
+      flyx_round_drafter_plan rd_tree = rd_no_tree;
+      rd_tree.n_tree_widths = 2;
+      rd_tree.tree_widths[0] = 7;
+      rd_tree.tree_widths[1] = 15;
+      const uint64_t df_no_tree_b =
+          estimate_graph_room(df_tree_desc, bo, 120, false, true, -1, 0, true, 0, &rd_no_tree, 1);
+      const uint64_t df_no_tree_nb =
+          estimate_graph_room(df_tree_desc, bo, 120, false, false, -1, 0, true, 0, &rd_no_tree, 1);
+      const uint64_t df_tree_b = estimate_graph_room(df_tree_desc, bo, 120, false, true, -1, 0, true, 0, &rd_tree, 1);
+      const uint64_t df_tree_nb = estimate_graph_room(df_tree_desc, bo, 120, false, false, -1, 0, true, 0, &rd_tree, 1);
+      require(df_tree_nb > df_no_tree_nb && (df_tree_b - df_tree_nb) == (df_no_tree_b - df_no_tree_nb),
+              "H2: DFlash2 drafted trees increase graph room without inflating batch share");
+      df_tree_blks[0].kind = FLYX_BLOCK_REL_ATTN;
+      const uint64_t rel_no_tree =
+          estimate_graph_room(df_tree_desc, bo, 120, false, false, -1, 0, true, 0, &rd_no_tree, 1);
+      const uint64_t rel_tree = estimate_graph_room(df_tree_desc, bo, 120, false, false, -1, 0, true, 0, &rd_tree, 1);
+      require(rel_tree == rel_no_tree, "H2: target with relative attention skips drafted tree graph room");
+
+      // (c) Split-round graphs: nonzero, scales with split_spans, omits batch & adaptive, returns 0 with DV.
+      const uint64_t sp0 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false, 0, nullptr, 0, -1, 0,
+                                               FLYX_MAX_ROWS, true, 0);
+      const uint64_t sp4 = estimate_graph_room(mtp_desc, bo, 120, false, true, -1, 0, false, 0, nullptr, 0, -1, 0,
+                                               FLYX_MAX_ROWS, true, 4);
+      const uint64_t sp4_noadapt = estimate_graph_room(mtp_desc, bo, 120, false, false, -1, 0, true, 0, nullptr, 0, -1,
+                                                       0, FLYX_MAX_ROWS, true, 4);
+      require(sp0 > 0 && sp4 > sp0 && sp4 == sp4_noadapt,
+              "H2: split-round graph room is nonzero, scales with split_spans, and omits batch/adaptive shares");
+      flyx_block dv_blks[3]{};
+      dv_blks[0].kind = FLYX_BLOCK_ATTN;
+      dv_blks[1].kind = FLYX_BLOCK_MLP;
+      dv_blks[2].kind = FLYX_BLOCK_DV;
+      dv_blks[2].dv.layers = 1;
+      flyx_model_desc dv_desc{};
+      dv_desc.blocks = dv_blks;
+      dv_desc.n_blocks = 3;
+      dv_desc.states = states;
+      dv_desc.n_states = 1;
+      require(estimate_graph_room(dv_desc, bo, 120, false, false, -1, 0, false, 0, nullptr, 0, -1, 0, FLYX_MAX_ROWS,
+                                  true, 2) == 0,
+              "H2: split-round graph room is 0 when DV is present");
+
+      // (d) Mixed hybrid eligibility: resident eligible layer + cold ineligible layer must stay 1x.
+      constexpr int mH = 512, mI = 1024, mE2 = 16;
+      const std::vector<uint8_t> m_fp4_gu(size_t(mE2) * mI * (mH / 64) * 36, 0);
+      const std::vector<uint8_t> m_fp4_dn(size_t(mE2) * mH * (mI / 64) * 36, 0);
+      const std::vector<uint16_t> m_bf_gu(size_t(mE2) * mI * mH, 0);
+      const std::vector<uint16_t> m_bf_dn(size_t(mE2) * mH * mI, 0);
+      const std::vector<uint16_t> m_rt(size_t(mE2) * mH, 0);
+      flyx_tensor_view tw_fp4_gu{"fp4_gu", FLYX_DT_GGML_NVFP4, 3, {mE2, mI, mH}, m_fp4_gu.data(), m_fp4_gu.size()};
+      flyx_tensor_view tw_fp4_dn{"fp4_dn", FLYX_DT_GGML_NVFP4, 3, {mE2, mH, mI}, m_fp4_dn.data(), m_fp4_dn.size()};
+      flyx_tensor_view tw_bf_gu{"bf_gu", FLYX_DT_BF16, 3, {mE2, mI, mH}, m_bf_gu.data(), m_bf_gu.size() * 2};
+      flyx_tensor_view tw_bf_dn{"bf_dn", FLYX_DT_BF16, 3, {mE2, mH, mI}, m_bf_dn.data(), m_bf_dn.size() * 2};
+      flyx_tensor_view tw_rt{"rt", FLYX_DT_BF16, 2, {mE2, mH}, m_rt.data(), m_rt.size() * 2};
+      flyx_weight mix_w[7]{};
+      mix_w[0].t = &tw_fp4_gu;  // layer 0 gate
+      mix_w[1].t = &tw_fp4_gu;  // layer 0 up
+      mix_w[2].t = &tw_fp4_dn;  // layer 0 down
+      mix_w[3].t = &tw_bf_gu;   // layer 1 gate (BF16: ineligible for hybrid)
+      mix_w[4].t = &tw_bf_gu;   // layer 1 up
+      mix_w[5].t = &tw_bf_dn;   // layer 1 down
+      mix_w[6].t = &tw_rt;      // router
+      flyx_block mix_blks[2]{};
+      mix_blks[0].kind = FLYX_BLOCK_MOE;
+      mix_blks[0].moe.hidden = mH;
+      mix_blks[0].moe.inter = mI;
+      mix_blks[0].moe.n_experts = mE2;
+      mix_blks[0].moe.top_k = 2;
+      mix_blks[0].moe.separate_gate_up = 1;
+      mix_blks[0].moe.gate = 0;
+      mix_blks[0].moe.up = 1;
+      mix_blks[0].moe.down = 2;
+      mix_blks[0].moe.router = 6;
+      mix_blks[1] = mix_blks[0];
+      mix_blks[1].moe.gate = 3;
+      mix_blks[1].moe.up = 4;
+      mix_blks[1].moe.down = 5;
+      flyx_model_desc mix_desc{};
+      mix_desc.hidden = mH;
+      mix_desc.blocks = mix_blks;
+      mix_desc.n_blocks = 2;
+      mix_desc.weights = mix_w;
+      mix_desc.n_weights = 7;
+      BackendOptions bo_mix = bo;
+      bo_mix.expert_direct = true;
+      bo_mix.expert_hybrid = 2;
+      bo_mix.expert_hybrid_share = -3;
+      bo_mix.kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+      bo_mix.kernels.moe_situ = kSituExact;
+      OffloadPlan mix_plan{};
+      mix_plan.direct = true;
+      mix_plan.hot = {mE2, mE2, mE2, 4, 4, 4, 0};  // layer 0 resident, layer 1 cold (BF16)
+      const uint64_t mix_1x = estimate_graph_room(mix_desc, bo, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
+      const uint64_t mix_cold_bf16 = estimate_graph_room(mix_desc, bo_mix, 120, true, false, -1, -1, false, 0, nullptr,
+                                                         0, 1, 0, FLYX_MAX_ROWS, false, 0, &mix_plan);
+      require(mix_cold_bf16 == mix_1x,
+              "H2: fully resident hybrid-eligible layer does not inflate graph room when only ineligible layer is cold");
+      mix_plan.hot = {4, 4, 4, mE2, mE2, mE2, 0};  // layer 0 cold (eligible), layer 1 resident
+      const uint64_t mix_cold_fp4 = estimate_graph_room(mix_desc, bo_mix, 120, true, false, -1, -1, false, 0, nullptr,
+                                                        0, 1, 0, FLYX_MAX_ROWS, false, 0, &mix_plan);
+      require(mix_cold_fp4 == 3 * mix_1x,
+              "H2: cold hybrid-eligible layer with readable host payload activates 3x hybrid multiplicity");
+    }
   }
 
   // M6: explicit zero device_reserve (device_reserve_set=1) vs unset default on a zero-floor backend.
@@ -2850,6 +2986,161 @@ void graph_room_live_plan_parity() {
             "M5 live separate_gate_up: live graph_room reflects hybrid_timed + hybrid_down");
     require(est_exact > est_fast && (mult_fast > 1 ? est_fast > est_map : est_fast == est_map),
             "M5 live separate_gate_up: pre-open graph_room_bytes matches live separate_gate_up hybrid multiplicity");
+  }
+
+  // (4) H2 live split-capable streamed dense load + wide lookup plans (31/47/63): pre-open estimate_load().graph_room_bytes
+  // must be nonzero (not suppressed by !allows_graphs), scale with wide lookup plans, track live graph_room(*seq, true),
+  // and protect optional-head room under tight VRAM via draft_copy_fits().
+  {
+    const std::vector<uint16_t> qkv_w(size_t(3 * H) * H, 0);
+    const std::vector<uint16_t> o_w(size_t(H) * H, 0);
+    const std::vector<uint16_t> gu_w(size_t(2 * I) * H, 0);
+    const std::vector<uint16_t> dn_w(size_t(H) * I, 0);
+    flyx_tensor_view t_emb{"emb", FLYX_DT_BF16, 2, {V, H}, emb_w.data(), emb_w.size() * 2};
+    flyx_tensor_view t_norm{"norm", FLYX_DT_F32, 1, {H}, norm_w.data(), norm_w.size() * 4};
+    flyx_tensor_view t_q{"q", FLYX_DT_BF16, 2, {H, H}, sq_w.data(), sq_w.size() * 2};
+    flyx_tensor_view t_k{"k", FLYX_DT_BF16, 2, {H, H}, sq_w.data(), sq_w.size() * 2};
+    flyx_tensor_view t_v{"v", FLYX_DT_BF16, 2, {H, H}, sq_w.data(), sq_w.size() * 2};
+    flyx_tensor_view t_o{"o", FLYX_DT_BF16, 2, {H, H}, o_w.data(), o_w.size() * 2};
+    flyx_tensor_view t_g{"g", FLYX_DT_BF16, 2, {I, H}, gu_w.data(), size_t(I) * H * 2};
+    flyx_tensor_view t_u{"u", FLYX_DT_BF16, 2, {I, H}, gu_w.data(), size_t(I) * H * 2};
+    flyx_tensor_view t_d{"d", FLYX_DT_BF16, 2, {H, I}, dn_w.data(), dn_w.size() * 2};
+    flyx_weight w[9]{};
+    w[0].t = &t_emb;
+    w[1].t = &t_norm;
+    w[2].t = &t_q;
+    w[3].t = &t_k;
+    w[4].t = &t_v;
+    w[5].t = &t_o;
+    w[6].t = &t_g;
+    w[7].t = &t_u;
+    w[8].t = &t_d;
+    flyx_state st[1]{};
+    st[0].kind = FLYX_STATE_KV;
+    st[0].layers = 2;
+    st[0].n_kv = nkv;
+    st[0].head_dim = hd;
+    flyx_block blks[6]{};
+    blks[0].kind = FLYX_BLOCK_EMBED;
+    blks[0].embed.hidden = H;
+    blks[0].embed.vocab = V;
+    blks[0].embed.table = 0;
+    auto fill_attn = [&](flyx_block& b, int layer) {
+      b.kind = FLYX_BLOCK_ATTN;
+      b.attn.hidden = H;
+      b.attn.n_heads = nh;
+      b.attn.n_kv = nkv;
+      b.attn.head_dim = hd;
+      b.attn.rope_dim = hd;
+      b.attn.rope_theta = 10000.f;
+      b.attn.norm = {1, 0.f, 1e-5f};
+      b.attn.q = 2;
+      b.attn.k = 3;
+      b.attn.v = 4;
+      b.attn.o = 5;
+      b.attn.kv = 0;
+      b.attn.kv_layer = layer;
+      b.attn.q_norm = {-1, 0.f, 0.f};
+      b.attn.k_norm = {-1, 0.f, 0.f};
+    };
+    auto fill_mlp = [&](flyx_block& b) {
+      b.kind = FLYX_BLOCK_MLP;
+      b.mlp.hidden = H;
+      b.mlp.inter = I;
+      b.mlp.norm = {1, 0.f, 1e-5f};
+      b.mlp.gate = 6;
+      b.mlp.up = 7;
+      b.mlp.down = 8;
+    };
+    fill_attn(blks[1], 0);
+    fill_mlp(blks[2]);
+    fill_attn(blks[3], 1);
+    fill_mlp(blks[4]);
+    blks[5].kind = FLYX_BLOCK_HEAD;
+    blks[5].head.hidden = H;
+    blks[5].head.vocab = V;
+    blks[5].head.norm = {1, 0.f, 1e-5f};
+    blks[5].head.w = 0;
+    flyx_model_desc sp_desc{};
+    sp_desc.hidden = H;
+    sp_desc.vocab = V;
+    sp_desc.weights = w;
+    sp_desc.n_weights = 9;
+    sp_desc.blocks = blks;
+    sp_desc.n_blocks = 6;
+    sp_desc.states = st;
+    sp_desc.n_states = 1;
+
+    auto run_split_case = [&](int32_t lk_narrow, uint8_t lk_wide, uint64_t* est_out, size_t* live_out) {
+      flyx_open_options oo{};
+      oo.max_ctx = 128;
+      oo.options = "graphs=1,head_cert=0";
+      oo.gpu_layers_plus_one = 2;  // 1 resident dense layer + 1 streamed dense layer -> split rounds
+      oo.lookup_plans = lk_narrow;
+      oo.lookup_wide_plans = lk_wide;
+      oo.round_fixed_width = 0;
+      flyx_load_estimate est{};
+      require(api->estimate_load(&sp_desc, &oo, 8ull << 30, 8ull << 30, &est) == 0,
+              "H2 live split: estimate_load");
+      *est_out = est.graph_room_bytes;
+
+      flyx_bmodel* bm = nullptr;
+      require(api->open(&sp_desc, &oo, &bm) == 0 && bm != nullptr, "H2 live split: open");
+      require(!bm->allows_graphs() && bm->offload && bm->offload->split_spans() > 0,
+              "H2 live split: streamed dense layer disables monolithic graphs and records split_spans");
+      std::vector<flyx_plan*> plans;
+      auto lower_rd = [&](int width, bool given) {
+        std::vector<flyx_node> nodes;
+        if (given) nodes.push_back({FLYX_NODE_GIVEN, -1, width, 0});
+        nodes.push_back({FLYX_NODE_RUN, 0, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 1, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 2, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 3, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 4, 0, 0});
+        nodes.push_back({FLYX_NODE_RUN, 5, 0, 0});
+        nodes.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
+        nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+        const flyx_program prog{FLYX_PHASE_ROUND, width, width + 1, int32_t(nodes.size()), nodes.data(), 0, nullptr, 0};
+        flyx_plan* p = nullptr;
+        if (api->lower(bm, &prog, &p) == 0 && p != nullptr) plans.push_back(p);
+      };
+      lower_rd(0, false);
+      if (lk_narrow > 0) {
+        const int nw[] = {3, 7, 15};
+        for (int i = 0; i < std::min<int>(lk_narrow, 3); ++i) lower_rd(nw[i], true);
+      }
+      if (lk_narrow > 0 && lk_wide > 0) {
+        const int ww[] = {31, 47, 63};
+        for (int i = 0; i < std::min<int>(lk_wide, 3); ++i) lower_rd(ww[i], true);
+      }
+      flyx_seq* seq = nullptr;
+      require(api->seq_new(bm, 128, &seq) == 0 && seq != nullptr, "H2 live split: seq_new");
+      *live_out = graph_room(*seq, true);
+      api->seq_free(seq);
+      for (auto* p : plans) api->plan_free(p);
+      api->close(bm);
+    };
+
+    uint64_t est_plain = 0, est_narrow = 0, est_wide = 0;
+    size_t live_plain = 0, live_narrow = 0, live_wide = 0;
+    run_split_case(-1, 0, &est_plain, &live_plain);
+    run_split_case(3, 0, &est_narrow, &live_narrow);
+    run_split_case(3, 3, &est_wide, &live_wide);
+    require(est_plain > 0 && live_plain > 0 && est_narrow > est_plain && live_narrow > live_plain &&
+                est_wide > est_narrow && live_wide > live_narrow,
+            "H2 live split: pre-open and live split-round graph room are nonzero and grow with narrow+wide lookup plans");
+    // Pre-open estimate should track live split-round total closely (within 2x in either direction).
+    require(est_wide * 2 >= live_wide && live_wide * 2 >= est_wide,
+            "H2 live split: pre-open graph_room_bytes tracks live split-round graph_room within 2x");
+    // Tight optional-head room check: reserving split-round graph_room rejects an optional copy that fits with room=0.
+    flyx_open_options oo_tight{};
+    oo_tight.device_reserve = 0;
+    oo_tight.device_reserve_set = 1;
+    const uint64_t copy_need = 32ull << 20;
+    const size_t tight_free = size_t(copy_need + est_wide / 2);
+    require(draft_copy_fits(tight_free, 16ull << 30, 0, &oo_tight, 0, 0, copy_need) &&
+                !draft_copy_fits(tight_free, 16ull << 30, 0, &oo_tight, 0, est_wide, copy_need),
+            "H2 live split: reserving split-round graph_room prevents optional head copy from crowding tight VRAM");
   }
 }
 

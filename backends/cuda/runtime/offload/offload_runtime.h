@@ -71,6 +71,8 @@ class OffloadRuntime {
   LayerRing* layers() const { return layers_.get(); }
   ColdWorkspace* experts() const { return cold_.get(); }
   void init_experts(flyx_bmodel* m, const struct OffloadPlan& plan);
+  size_t split_spans() const { return split_spans_; }
+  void set_split_spans(size_t n) { split_spans_ = n; }
 
  private:
   static void maintain_locked(flyx_bmodel* m, ColdWorkspace& ws);
@@ -79,6 +81,7 @@ class OffloadRuntime {
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;
   std::unique_ptr<ColdWorkspace> cold_;
+  size_t split_spans_ = 0;
 };
 
 }  // namespace flyx::cuda
