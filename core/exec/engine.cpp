@@ -434,15 +434,11 @@ plan::JointShape joint_shape(const interfaces::Model& model, const flyx_load_est
   }
   s.copy_bytes = method == FLYX_KV_READ_ALL ? 0 : plan::copy_position_bytes(d, bits ? bits : 2);
   s.kv_bytes = est.target_kv_bytes_per_position;
+  s.qsa_bytes = plan::indexed_kv_position_bytes(d, kv_fp8);
   uint64_t qsa_index_fallback = 0;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_ATTN || !d.blocks[i].attn.has_indexer) continue;
     const flyx_attn_block& a = d.blocks[i].attn;
-    if (a.kv >= 0 && a.kv < d.n_states) {
-      const flyx_state& st = d.states[a.kv];
-      const uint64_t head = kv_fp8 ? st.head_dim + sizeof(float) : st.head_dim * sizeof(uint16_t);
-      s.qsa_bytes += 2ull * uint64_t(std::max(1, st.layers)) * uint64_t(st.n_kv) * head;
-    }
     if (a.index_state >= 0 && a.index_state < d.n_states)
       qsa_index_fallback += uint64_t(d.states[a.index_state].head_dim + 3) * sizeof(float);
     if (a.kv >= 0 && a.kv < d.n_states && a.group_size > 0) {  // the prior (joint_fit.h)
@@ -5034,14 +5030,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     ps.model = model_.get();
     ps.tiers = tiers;
     ps.budget = &budget_;
-    ps.free_vram = device_.mem_free;
-    ps.total_vram = device_.mem_total;
-    ps.device_reserve = device_reserve(device_.mem_total);
     ps.prefill_chunk = prefill_chunk_;
     ps.prefill_align = prefill_align_;
     ps.max_ctx = opt_.max_ctx;
     ps.resident_experts = resident_experts;
     ps.has_drafter = model_->drafters() > 0 && opt_.speculative;
+    ps.kv_fp8 = opt_.kv == FLYX_KV_FP8;
     ps.cpu_split_refused = cold_path_mapped;
     ps.live = opt_.plan_live;
     ps.calibration_file = opt_.plan_calibration;

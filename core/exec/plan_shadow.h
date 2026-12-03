@@ -49,7 +49,7 @@ struct PlanRecord {
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).
   struct PromptPlan {
     int path = 0, rows = 0;
-    std::string order;  // "passes", "lent", "layer_major"
+    std::string order;  // "passes", "hypothetical_lent", "layer_major"
     double prompt_ms = 0, memory_bytes = 0;
     bool fits = false;
   };
@@ -73,9 +73,9 @@ class PlanShadow {
     const interfaces::Model* model = nullptr;
     plan::KvTiers tiers;
     const plan::Budget* budget = nullptr;
-    uint64_t free_vram = 0, total_vram = 0, device_reserve = 0;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
     bool has_drafter = false, prefill_pinned = false;
+    bool kv_fp8 = false;
     bool live = false;  // FLYX_PLAN=live: apply what the loaded representation takes between requests
     bool cpu_split_refused = false;  // the load gave the CPU path up beside the drafter (plain decoding's split)
     Estimate estimate;

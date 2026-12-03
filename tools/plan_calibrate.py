@@ -180,6 +180,8 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
         if length < l["strata_from"] else 0.0
     p = {"gpu": gpu_ms, "cold": 0.0, "scan": 0.0, "exact": 0.0, "fixed": 0.0}
     p["exact"] = exact_bytes / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
+    if rt["link"] > 0:
+        p["exact"] += l.get("qsa_round_bytes", 0) * R / rt["link"] * 1e3
     scan_ms = scan_bytes / scan_rate * 1e3 if scan_rate > 0 else 0.0
     pair_bytes = cold_pairs * sh["expert_bytes"]
     if path == CPU:
@@ -264,6 +266,11 @@ def forecast_one(inp, c_given, o, req, cand, layout, ran_layout):
     out = {"round_ms": rm, "ms_per_token": rm / tpr, "parts": parts}
     out["decode_ms"] = out["ms_per_token"] * max(0, req["outputs"])
     out["prefill_ms"] = prompt_ms(c, o, cand["prefill"], cand["pass_rows"], req["prompt_start"], req["prompt_rows"])
+    rate = inp["rates"]["link"]
+    if rate > 0:
+        delta = layout.get("qsa_prompt_bytes", 0) - ran_layout.get("qsa_prompt_bytes", 0)
+        out["prefill_ms"] = max(0, out["prefill_ms"] + delta * max(0, req["prompt_rows"]) / rate * 1e3)
+    out["hypothetical"] = cand.get("lent_scratch", False)
     sw = c["switch_ms"]
     lp = inp["loaded"]["path"]
     out["switch_ms"] = (sw[lp][cand["prefill"]] if cand["prefill"] != lp else 0) + \
@@ -279,7 +286,7 @@ def choose(fs, incumbent, slack=0.05, min_gain=0.02):
     inc = fs[incumbent] if 0 <= incumbent < len(fs) else None
     best = -1
     for i, f in enumerate(fs):
-        if f is None:
+        if f is None or f.get("hypothetical"):
             continue
         if inc is not None and i != incumbent:
             if f["prefill_ms"] + f["switch_ms"] > (1 + slack) * inc["prefill_ms"] + 1e-9 or                     f["round_ms"] > (1 + slack) * inc["round_ms"] + 1e-9:

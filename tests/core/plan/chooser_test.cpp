@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "core/exec/plan_shadow.h"
 #include "core/plan/chooser.h"
 #include "tests/common/check.h"
 
@@ -20,6 +21,132 @@ using flyx::test::check;
 namespace {
 
 bool near(double a, double b, double tol = 1e-6) { return std::fabs(a - b) <= tol * std::max(1.0, std::fabs(b)); }
+
+class ShadowModel : public interfaces::Model {
+ public:
+  ShadowModel() {
+    desc_.states = states;
+    desc_.n_states = 2;
+    states[0].kind = states[1].kind = FLYX_STATE_KV;
+    states[0].layers = 1;
+    states[0].n_kv = 4;
+    states[0].head_dim = 128;
+    states[1].layers = 5;
+    states[1].window = 256;
+    desc_.blocks = &attention;
+    attention.kind = FLYX_BLOCK_ATTN;
+    attention.attn.kv = 0;
+    attention.attn.group_size = 64;
+    attention.attn.token_budget = 512;
+  }
+  const flyx_model_desc& desc() const override { return desc_; }
+  int drafters() const override { return 0; }
+  const char* drafter_name(int) const override { return "none"; }
+  const char* drafter() const override { return "none"; }
+  std::vector<int> draft_widths(int) const override { return {}; }
+  int block_drafts(int) const override { return 0; }
+  int trained_ctx() const override { return 8192; }
+  bool kv_fp8_by_default() const override { return false; }
+  std::vector<flyx_node> prefill_program() const override { return {}; }
+  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+
+  flyx_state states[2]{};
+  flyx_block attention{};
+  flyx_model_desc desc_{};
+};
+
+void shadow_kv_pricing() {
+  constexpr int ctx = 8192;
+  constexpr uint64_t exact = 2048;
+  constexpr uint64_t index = 8;
+  constexpr double link = 1e6;  // one millisecond per thousand bytes
+  ShadowModel model;
+  flyx_backend_api api{};
+  api.plan_facts = [](flyx_bmodel*, flyx_plan_facts* f) {
+    f->choice = 1;
+    f->path = plan::kMapped;
+    f->link = link;
+    return 0;
+  };
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* sz) {
+    sz->device_positions = std::min(l->device_positions, l->max_ctx);
+    sz->strata_from = l->method == FLYX_KV_READ_ALL ? l->max_ctx : 4096;
+    sz->copies = l->method == FLYX_KV_READ_ALL ? 0 : 1;
+    return 0;
+  };
+  plan::Budget budget;
+  budget.sessions_room = 1ull << 30;
+  PlanShadow::LoadState load;
+  load.api = &api;
+  load.bm = reinterpret_cast<flyx_bmodel*>(&model);
+  load.budget = &budget;
+  load.model = &model;
+  load.max_ctx = ctx;
+  load.tiers.gpu = 2048;
+  load.tiers.copy_gpu = 0;
+  load.estimate = [](const std::string&, bool, flyx_load_estimate* e) {
+    e->target_kv_bytes_per_position = exact;
+    return true;
+  };
+  auto measure = [&](int depth) {
+    PlanShadow shadow;
+    if (!shadow.init(load)) {
+      check(false, "shadow pricing mock fits");
+      return plan::Forecast{};
+    }
+    const auto begin = shadow.begin(&api, load.bm, depth - 2, 1, 2);
+    const auto r = shadow.end(&api, load.bm, begin, depth - 2, 1, 1, 200, 1, 2, 1, 10000);
+    return r.matched.empty() ? plan::Forecast{} : r.matched.front();
+  };
+  budget.layout = {ctx, 2048, FLYX_KV_READ_ALL};
+  check(near(measure(3072).exact_ms, 1024 * exact / 1000.0),
+        "the exact host scan uses all global bytes and no window bytes");
+  for (const int bits : {3, 4}) {
+    budget.layout = {ctx, 2048, FLYX_KV_AUTO, bits, 1, 4096};
+    const double row = double(plan::copy_position_bytes(model.desc(), bits));
+    check(near(measure(6144).scan_ms, 6144 * row / 1000.0),
+          "hosted copies use the layout's " + std::to_string(bits) + "-bit row size");
+  }
+  budget.layout = {ctx, ctx, FLYX_KV_READ_ALL};
+  load.tiers.gpu = ctx;
+  model.attention.attn.has_indexer = 1;
+  model.desc_.n_blocks = 1;
+  load.estimate = [](const std::string&, bool, flyx_load_estimate* e) {
+    e->target_kv_bytes_per_position = exact + index;
+    e->qsa_index_bytes_per_position = index;
+    e->qsa_host_bytes_per_position = 512;
+    return true;
+  };
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* sz) {
+    sz->device_positions = std::min(l->device_positions, l->max_ctx);
+    sz->strata_from = l->max_ctx;
+    sz->qsa_round_bytes = 40000;  // hosting may be forced even with a full ordinary placement
+    sz->qsa_prompt_bytes = 6000;
+    return 0;
+  };
+  check(near(measure(6144).exact_ms, 40), "forced hosted QSA charges the reported selected groups");
+  budget.layout.device_positions = 2048;
+  load.tiers.gpu = 2048;
+  check(near(measure(6144).exact_ms, 40), "hosted QSA does not also pay a linear scan of older positions");
+  api.seq_size = [](flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* sz) {
+    sz->device_positions = l->max_ctx;
+    sz->strata_from = l->max_ctx;
+    return 0;
+  };
+  load.tiers.gpu = ctx;
+  budget.layout.device_positions = ctx;
+  check(near(measure(6144).exact_ms, 0), "resident QSA has no host-fetch bill");
+}
+
+void hypothetical_lending() {
+  std::vector<plan::Forecast> forecasts(2);
+  forecasts[0].feasible = forecasts[1].feasible = true;
+  forecasts[0].whole_ms = 100;
+  forecasts[1].whole_ms = 50;
+  forecasts[1].plan.lent_scratch = true;
+  check(plan::choose(&forecasts, 0) == 0 && forecasts[1].feasible,
+        "unwritten KV capacity still has a forecast, but cannot win the recommendation as a prefill loan");
+}
 
 plan::ChooserInputs inkling_like() {
   plan::ChooserInputs in;
@@ -87,6 +214,29 @@ void self_prediction() {
   // A hosted copy past the switch: 576 B a position a round over the link.
   const double one_copy_ms = 576.0 * req.prompt_start / 45.7e9 * 1e3;
   check(near(g[0].scan_ms, 3 * one_copy_ms), "three hosted copies scan 3 x 576 B x L a round");
+}
+
+void qsa_layout_delta() {
+  const auto in = inkling_like();
+  plan::Observed o;
+  o.path = plan::kMapped;
+  o.rows = 4;
+  o.round_ms = 10;
+  o.prompt_ms = 100;
+  o.prompt_rows = 256;
+  o.length = 8192;
+  const plan::RequestShape request{7936, 256, 0, 4, 1};
+  auto hosted = layout(0, 8192, 8192, 8192);
+  hosted.qsa_round_bytes = 45700000;
+  hosted.qsa_prompt_bytes = 457000;
+  const auto resident = layout(0, 8192, 8192, 8192);
+  auto alternative = plan::loaded_candidate(in);
+  alternative.rounds = 1;
+  const auto costs = plan::forecast(in, o, request, {plan::loaded_candidate(in), alternative}, {hosted, resident});
+  check(near(costs[0].round_ms, 10) && near(costs[1].round_ms, 6),
+        "the hosted layout charges QSA reads for each decode row, while the resident layout removes them");
+  check(near(costs[0].prefill_ms, 100) && near(costs[1].prefill_ms, 100 - 256 * 0.01),
+        "a move to resident QSA removes only the selected-group prefill traffic from the observed cost");
 }
 
 // x16 at 1M: the mapped load hosts 3 copies, the CPU path's 1; with every scan exposed the CPU path decodes faster
@@ -320,7 +470,10 @@ void calibration_text() {
 }  // namespace
 
 int main() {
+  shadow_kv_pricing();
+  hypothetical_lending();
   self_prediction();
+  qsa_layout_delta();
   layout_decides();
   drafter_footprint();
   hysteresis();

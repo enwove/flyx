@@ -763,6 +763,26 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
+uint64_t indexed_kv_position_bytes(const flyx_model_desc& model, bool kv_fp8) {
+  std::vector<bool> seen(size_t(model.n_states), false);
+  uint64_t bytes = 0;
+  for (int i = 0; i < model.n_blocks; ++i) {
+    const flyx_block& block = model.blocks[i];
+    if (block.kind != FLYX_BLOCK_ATTN) continue;
+    const flyx_attn_block& a = block.attn;
+    if (!a.has_indexer || a.group_size <= 0 || a.token_budget <= 0 || a.kv < 0 || a.kv >= model.n_states ||
+        seen[size_t(a.kv)])
+      continue;
+    seen[size_t(a.kv)] = true;
+    const flyx_state& st = model.states[a.kv];
+    if (st.kind != FLYX_STATE_KV || st.draft || st.window > 0) continue;
+    const uint64_t head = uint64_t(st.head_dim);
+    const uint64_t head_bytes = kv_fp8 && st.layers == 1 ? head + sizeof(float) : head * sizeof(uint16_t);
+    bytes += 2 * uint64_t(st.layers) * uint64_t(st.n_kv) * head_bytes;
+  }
+  return bytes;
+}
+
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx,
                    int32_t strata_from, uint64_t host_pageable_budget) {

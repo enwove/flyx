@@ -55,11 +55,12 @@ struct Layout {
   int64_t room_delta = 0;  // its sessions' device room less the loaded plan's (bytes)
   // The load's own rule refuses it: beside a drafter the CPU path keeps plain decoding's split, which did not fit here.
   bool refused = false;
+  uint64_t qsa_round_bytes = 0, qsa_prompt_bytes = 0;  // ABI 74's selected-group traffic per row
 };
 
 // The model and its offload: MoE layer visits a token, experts a visit routes, the mean bytes of one expert (gate, up
 // and down), the cold experts' bytes over every visit; a low-bit copy's and an exact position's bytes per position
-// and full-attention state, and how many states read them a round.
+// and full-attention state (indexed states contribute zero to the exact scan), and the number of full-attention states.
 struct Shape {
   int moe_visits = 0, topk = 0, states = 0;
   double expert_bytes = 0, cold_set_bytes = 0;

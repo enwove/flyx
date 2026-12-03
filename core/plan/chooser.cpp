@@ -239,8 +239,8 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
   const double mapped_rate = (in.rates.mapped > 0 ? in.rates.mapped : in.rates.link) * c.mapped_eff;
   const double scan_rate = in.rates.link * c.scan_eff;
   const int R = std::max(1, rows);
-  // A hosted copy past the switch: 576 B a position and state, a round (its rows share one scan).  Before the switch
-  // every row reads every position exactly, those past the device's part over the bus.
+  // A hosted copy past the switch shares one scan across a round's rows. Before the switch the ordinary attention
+  // reads the host suffix exactly. QSA's selected groups are billed separately from the ordinary suffix.
   const double scan_bytes =
       length >= layout.strata_from ? double(layout.hosted) * sh.copy_bytes * double(length) : 0.0;
   const double exact_bytes = length < layout.strata_from
@@ -249,6 +249,8 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
   Forecast parts;
   parts.gpu_ms = gpu_ms;
   parts.exact_ms = mapped_rate > 0 ? exact_bytes / mapped_rate * 1e3 : 0;
+  if (in.rates.link > 0)
+    parts.exact_ms += double(layout.qsa_round_bytes) * R / in.rates.link * 1e3;
   const double scan_ms = scan_rate > 0 ? scan_bytes / scan_rate * 1e3 : 0;
   const double pair_bytes = cold_pairs * sh.expert_bytes;
   if (path == kCpuPath) {
@@ -376,6 +378,11 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     f.ms_per_token = f.round_ms / tpr;
     f.decode_ms = f.ms_per_token * std::max(0, req.outputs);
     f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows);
+    if (in.rates.link > 0) {
+      // The measured prompt already includes its selected-group reads. Price only the layout's change in traffic.
+      const double qsa_delta = double(l.qsa_prompt_bytes) - double(ran->qsa_prompt_bytes);
+      f.prefill_ms = std::max(0.0, f.prefill_ms + qsa_delta * std::max(0, req.prompt_rows) / in.rates.link * 1e3);
+    }
     const auto& sw = in.calib.switch_ms;
     f.switch_ms = (c.prefill_path != in.loaded_path ? sw[std::clamp(in.loaded_path, 0, 3)][c.prefill_path] : 0) +
                   (c.decode_path != c.prefill_path ? sw[c.prefill_path][c.decode_path] : 0);
@@ -403,6 +410,10 @@ int choose(std::vector<Forecast>* forecasts, int incumbent, double slack, double
   for (size_t i = 0; i < fs.size(); ++i) {
     Forecast& f = fs[i];
     if (!f.feasible) continue;
+    if (f.plan.lent_scratch) {
+      f.why = "hypothetical reuse of unwritten KV capacity";
+      continue;
+    }
     if (!finite_forecast(f)) {
       f.feasible = false;
       f.why = "non-finite forecast";
