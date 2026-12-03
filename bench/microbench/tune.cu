@@ -11,8 +11,8 @@
 // in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
 // window), rel_flash (relative-position attention's prompt passes at Inkling-2-Mini's head shape: a KV head's query
-// group a block, or a head a block), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a
-// configuration by block type and rows).
+// group a block, of 32 rows of each head or 64, or a head a block), and moe_gate_up (MoE layers' fused gate|up GEMMs
+// on dp4a: a moe_dp4a configuration by block type and rows).
 // FILE: GGUF files, a model's or a drafter's own (the matrices of its block and heads); the
 // block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
 // and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
@@ -888,8 +888,8 @@ void tune_flash_gqa() {
 
 // ---- relative-position attention's prompt passes: the query heads a block (rel_flash) ------------------------------
 // Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128, d_rel 16, bias extent and window 1024): a
-// sliding-window pass of 4096 rows over a ring cache, a KV head's query group a block against a head a block (the
-// same bits), over binary16 caches and FP8 ones.
+// sliding-window pass of 4096 rows over a ring cache, with a KV head's query group a block (32 rows of each head, or
+// 64: the wide kernel) and with a head a block (the same bits), over binary16 caches and FP8 ones.
 void tune_rel_flash_cache(bool fp8) {
   constexpr int nh = 24, nkv = 8, hd = 128, d_rel = 16, extent = 1024, window = 1024, rows = 4096;
   constexpr int ring = window + rows, position = 65536;
@@ -925,30 +925,33 @@ void tune_rel_flash_cache(bool fp8) {
     k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
     k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
   }
-  // The group block as a GPU without a rule takes it (no table), and a head a block (option attn_gqa_block=0).
-  KernelOptions group = g_bench_opts, head = g_bench_opts;
-  group.tuning = -1;
-  group.attn_gqa_block = true;
-  head.attn_gqa_block = false;
-  Launch launches[2] = {BL(0), BL(0)};
-  launches[0].opt = &group;
-  launches[1].opt = &head;
-  constexpr int heads[2] = {3, 1};
-  std::array<std::array<double, 6>, 2> samples{};
+  // The blocks, each forced by option attn_gqa_block (the group's 32 rows as a GPU without a rule takes them).
+  constexpr int kBlocks = 3;
+  constexpr int heads[kBlocks] = {3, 1, 3}, block_rows[kBlocks] = {32, 64, 64}, option[kBlocks] = {1, 0, 2};
+  KernelOptions opt[kBlocks];
+  Launch launches[kBlocks];
+  for (int c = 0; c < kBlocks; ++c) {
+    opt[c] = g_bench_opts;
+    opt[c].tuning = -1;
+    opt[c].attn_gqa_block = option[c];
+    launches[c] = BL(0);
+    launches[c].opt = &opt[c];
+  }
+  std::array<std::array<double, 6>, kBlocks> samples{};
   for (int pass = 0; pass < 6; ++pass)
-    for (int i = 0; i < 2; ++i) {
-      const int c = (pass + i) & 1;  // the two in turn, each first in half the passes
+    for (int i = 0; i < kBlocks; ++i) {
+      const int c = (pass + i) % kBlocks;  // in turn, each first in a third of the passes
       samples[c][pass] = time_ms([&] {
         rel_attention(q, r, kv, bias, sink, nh, nullptr, 0, nh, nkv, hd, d_rel, extent, window, rows, params, out,
                       nh * hd, nullptr, 8, launches[c]);
       }, 20);
     }
   int best = 0;
-  std::array<double, 2> median{};
+  std::array<double, kBlocks> median{};
   std::printf("\n# Relative-position attention, %s caches, a sliding-window pass of %d rows (window %d): six samples "
               "of 20 launches (ms).\n", fp8 ? "FP8" : "binary16", rows, window);
-  for (int c = 0; c < 2; ++c) {
-    std::printf("# %d head%s a block", heads[c], heads[c] > 1 ? "s" : "");
+  for (int c = 0; c < kBlocks; ++c) {
+    std::printf("# %d head%s a block, %d rows of each:", heads[c], heads[c] > 1 ? "s" : "", block_rows[c]);
     for (double ms : samples[c]) std::printf(" %.4f", ms);
     std::sort(samples[c].begin(), samples[c].end());
     median[c] = (samples[c][2] + samples[c][3]) / 2;
@@ -957,6 +960,7 @@ void tune_rel_flash_cache(bool fp8) {
   }
   std::printf("[[rel_flash]]\nfp8 = %s\nnh = %d\nnkv = %d\nhd = %d\nheads = %d\n", fp8 ? "true" : "false", nh, nkv, hd,
               heads[best]);
+  if (heads[best] == 3 && block_rows[best] == 64) std::printf("rows = 64\n");
   for (void* p : {(void*)q, (void*)out, (void*)r, (void*)sink, (void*)bias, K, V, (void*)params, (void*)scales})
     CK(cudaFree(p));
 }

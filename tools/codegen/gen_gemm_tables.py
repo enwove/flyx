@@ -32,11 +32,11 @@ those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
 A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
-Its optional [[rel_flash]] entries say how many query heads a block of the
-relative-position attention's prompt-pass kernel takes at a head shape (nh, nkv,
-hd) over binary16 caches (fp8 = false) or FP8 ones: heads = 1, or a KV head's
-whole group; a shape no entry of the GPU's own table names takes the group.
-Both give the same bits.
+Its optional [[rel_flash]] entries say what a block of the relative-position
+attention's prompt-pass kernel takes at a head shape (nh, nkv, hd) over binary16
+caches (fp8 = false) or FP8 ones: heads = 1 (a head, 64 rows), or a KV head's
+whole group with rows = 32 or 64 of each head; a shape no entry of the GPU's own
+table names takes the group with 32 rows.  Every one gives the same bits.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -656,25 +656,30 @@ def flash_gqa_rules(path, table, sid):
     return rules
 
 
+REL_FLASH_BLOCKS = ((1, 64), (3, 32), (3, 64))  # (query heads, rows of each) a block: the kernels compiled
+
+
 def rel_flash_rules(path, table, sid):
-    """The query heads a block of the relative-position attention's prompt-pass kernel takes at a head shape and
-    cache type: 1, or the KV head's whole group (the kernels compiled: head dim 128, three query heads a KV head).
-    (sku, fp8, nh, nkv, hd, heads)."""
+    """What a block of the relative-position attention's prompt-pass kernel takes at a head shape and cache type: a
+    head (64 rows), or the KV head's whole group with 32 rows of each head (rows left out) or 64 (the kernels
+    compiled: head dim 128, three query heads a KV head).  (sku, fp8, nh, nkv, hd, heads, rows)."""
     rules = []
     fields = ("nh", "nkv", "hd", "heads")
     for rule in table.get("rel_flash", []):
-        if (set(rule) != {"fp8", *fields} or type(rule["fp8"]) is not bool
-                or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields)):
+        ints = fields + (("rows",) if "rows" in rule else ())
+        if (set(rule) - {"rows"} != {"fp8", *fields} or type(rule["fp8"]) is not bool
+                or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in ints)):
             raise SystemExit(f"{path}: rel_flash takes fp8 = true or false and positive integers for "
-                             f"{', '.join(fields)}")
+                             f"{', '.join(fields)} and maybe rows")
         nh, nkv, hd, heads = (rule[f] for f in fields)
-        if hd != 128 or nh != 3 * nkv or heads not in (1, 3):
+        rows = rule.get("rows", 64 if heads == 1 else 32)
+        if hd != 128 or nh != 3 * nkv or (heads, rows) not in REL_FLASH_BLOCKS:
             raise SystemExit(f"{path}: rel_flash configuration is not compiled (head dim 128, three query heads a KV "
-                             "head, heads 1 or 3)")
+                             "head; heads 1 with 64 rows, or heads 3 with 32 or 64)")
         shape = (sid, int(rule["fp8"]), nh, nkv, hd)
-        if any(r[:-1] == shape for r in rules):
+        if any(r[:5] == shape for r in rules):
             raise SystemExit(f"{path}: duplicate rel_flash rule for {shape[1:]}")
-        rules.append((*shape, heads))
+        rules.append((*shape, heads, rows))
     return rules
 
 
@@ -935,13 +940,13 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     if not flash_gqa:
         out.append("    {-1, 0, 0, 0, 0, 0, 0},")
     out.append("};")
-    out.append("// Relative-position attention's prompt passes: the query heads a block takes at a head shape, over")
-    out.append("// binary16 caches (fp8 0) or FP8 ones")
-    out.append("struct RelFlashRule { int sku, fp8, nh, nkv, hd, heads; };")
+    out.append("// Relative-position attention's prompt passes: the query heads a block takes at a head shape and the")
+    out.append("// rows of each, over binary16 caches (fp8 0) or FP8 ones")
+    out.append("struct RelFlashRule { int sku, fp8, nh, nkv, hd, heads, rows; };")
     out.append("inline constexpr RelFlashRule kRelFlash[] = {")
     out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in rel_flash]
     if not rel_flash:
-        out.append("    {-1, 0, 0, 0, 0, 0},")
+        out.append("    {-1, 0, 0, 0, 0, 0, 0},")
     out.append("};")
     out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
     out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")

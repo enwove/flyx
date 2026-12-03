@@ -122,10 +122,13 @@ heads = 1
 """
 REL_FLASH_FP8 = REL_FLASH.replace("fp8 = false", "fp8 = true").replace("heads = 1", "heads = 3")
 text, err = generate({"a": OWN + REL_FLASH + REL_FLASH_FP8, "b": INHERITS})
-check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1}", "{0, 1, 24, 8, 128, 3}"],
+check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1, 64}", "{0, 1, 24, 8, 128, 3, 32}"],
       "a relative-position attention rule names one SKU, one cache type and one head shape", err)
+text, err = generate({"a": OWN + REL_FLASH.replace("heads = 1", "heads = 3\nrows = 64")})
+check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 3, 64}"],
+      "a relative-position attention rule may give the group 64 rows of each head", err)
 text, err = generate({"a": OWN, "b": INHERITS})
-check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
+check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -612,6 +615,8 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "a relative-position attention block shape that is not compiled": (REL_FLASH.replace("heads = 1", "heads = 2"),
                                                                        "rel_flash configuration is not compiled"),
+    "a relative-position attention block of a head with 32 rows": (REL_FLASH + "rows = 32\n",
+                                                                   "rel_flash configuration is not compiled"),
     "a relative-position attention rule for a head shape without its kernels": (
         REL_FLASH.replace("nkv = 8", "nkv = 6"), "rel_flash configuration is not compiled"),
     "two relative-position attention rules for one shape and cache type": (

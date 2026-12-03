@@ -19,9 +19,12 @@
 
 namespace flyx::cuda {
 
-int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd) {
+int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows) {
   for (const tables::RelFlashRule& r : tables::kRelFlash)
-    if (r.sku == tuning && r.fp8 == int(fp8) && r.nh == nh && r.nkv == nkv && r.hd == hd) return r.heads;
+    if (r.sku == tuning && r.fp8 == int(fp8) && r.nh == nh && r.nkv == nkv && r.hd == hd) {
+      if (rows) *rows = r.rows;
+      return r.heads;
+    }
   return 0;
 }
 
@@ -2908,6 +2911,383 @@ __global__ void __launch_bounds__(kRelFarThreads)
   if (wn > 0) rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
 }
 
+// The wide kernel's shared memory: the queries' staging over the two sets of a K and a V tile (as the far kernel),
+// and with a bias the block's r_q rows and two sets of the bias rows of the distances a tile's pairs span, every
+// such row padded to kRelRbLd floats (a warp's eight rows of r_q, like its bias rows, in distinct banks).
+constexpr size_t rel_flash_wide_smem(bool rel) {
+  constexpr int HD = 128, KT = 32, LD = HD + 8;
+  return size_t(3 * kRelFarRows) * LD * sizeof(kv16) +
+         (rel ? size_t(3 * kRelFarRows + 2 * (kRelFarRows + KT - 1)) * kRelRbLd * sizeof(float) : 0);
+}
+
+// Relative-position attention's prompt passes on blocks of 12 warps (head dim 128, three query heads a KV head, d_rel
+// 16): the far kernel's block, a KV head's three query heads times 64 rows, for every key tile of a pass, with
+// k_rel_flash_prefill's tiles, masks, windows, state and outputs and its operations on every pair, so its bits.
+// What fits 12 warps an SM where that kernel fits 8 and the group kernel 6: the queries in registers, and the bias a
+// float4 step at a time over a row's eight pairs a lane (r_q and the staged bias rows read from shared memory as the
+// chains need them), so 170 registers a thread hold it.  One barrier a tile: the next tile's K and V (cp.async; an
+// FP8 tile's bytes through registers) and its bias rows (cp.async, the other of two sets) arrive while the warps
+// compute this one, so no warp waits for a load it has just issued.
+// A warp's tile takes one of three paths: no pair biased and none masked (the far kernel's tile); every pair in
+// range and biased (eight interleaved chains a lane and row, no mask); or every pair with its own mask and bias.
+// far: as k_rel_flash_prefill's.
+template <bool FP8>
+__global__ void __launch_bounds__(kRelFarThreads)
+    k_rel_flash_prefill_wide(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
+                             const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
+                             const float* __restrict__ gate, int ld_gate, int nh, int nkv, int rel_extent, int window,
+                             int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
+                             int first_win, int last_win, float* __restrict__ state, Out out, int ld_out, int far) {
+  pdl_trigger();
+  constexpr int HD = 128, KT = 32, LD = HD + 8, NT = HD / 8, ST = KT / 8;
+  constexpr int kRows = kRelFarRows, kThreads = kRelFarThreads, kDists = kRows + KT - 1;
+  constexpr float kLog2e = 1.4426950408889634f;
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  kv16(*Qs_tmp)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);
+  kv16(*Ks)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw);
+  kv16(*Vs)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw + size_t(2 * KT) * LD * sizeof(kv16));
+  float* Rs = reinterpret_cast<float*>(sm_raw + size_t(3 * kRows) * LD * sizeof(kv16));  // [3 kRows][kRelRbLd]
+  float* RBs = Rs + 3 * kRows * kRelRbLd;                                                 // [2][kDists][kRelRbLd]
+
+  const int kvh = blockIdx.x, r0 = blockIdx.y * kRows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = kvh * 3 + (warp >> 2), wrow0 = r0 + (warp & 3) * 16;
+  const int g = lane >> 2, t = lane & 3;
+  const int base = P->position + pos_add;
+  const bool use_rel = rel_extent > 0 && rel_bias != nullptr;
+
+  // The block's queries in binary16 and its r_q rows, head after head (four values a piece, a thread's pieces four
+  // at a time: their loads go out together); then each warp's 16 query rows into its registers.
+  constexpr int kQPieces = 3 * kRows * (HD / 4) / kThreads;  // a thread's pieces: 16
+  static_assert(kQPieces * kThreads == 3 * kRows * (HD / 4) && kQPieces % 4 == 0, "whole groups of pieces a thread");
+#pragma unroll
+  for (int u = 0; u < kQPieces; u += 4) {
+    float4 v[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = tid + (u + k) * kThreads, rr = i / (HD / 4), c = 4 * (i % (HD / 4));
+      const int r = rr % kRows, hh = kvh * 3 + rr / kRows;
+      v[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (r0 + r < rows) v[k] = *reinterpret_cast<const float4*>(q + (size_t(r0 + r) * nh + hh) * HD + c);
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int i = tid + (u + k) * kThreads, rr = i / (HD / 4), c = 4 * (i % (HD / 4));
+      *reinterpret_cast<__half2*>(&Qs_tmp[rr][c]) = __floats2half2_rn(v[k].x, v[k].y);
+      *reinterpret_cast<__half2*>(&Qs_tmp[rr][c + 2]) = __floats2half2_rn(v[k].z, v[k].w);
+    }
+  }
+  if (use_rel) {
+    for (int i = tid; i < 3 * kRows * 4; i += kThreads) {
+      const int rr = i >> 2, c4 = i & 3, r = rr % kRows, hh = kvh * 3 + rr / kRows;
+      float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (r0 + r < rows) v = *reinterpret_cast<const float4*>(r_q + (size_t(r0 + r) * nh + hh) * 16 + 4 * c4);
+      *reinterpret_cast<float4*>(Rs + rr * kRelRbLd + 4 * c4) = v;
+    }
+  }
+  __syncthreads();
+  uint32_t q_reg[HD / 16][4];
+#pragma unroll
+  for (int kk = 0; kk < HD; kk += 16)
+    ldmatrix_x4(q_reg[kk / 16], &Qs_tmp[warp * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+  __syncthreads();
+
+  const int last_row = min(rows, r0 + kRows) - 1;
+  const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
+  // This warp's first key after its far key tiles; the block's first tile is its first group's.
+  const int far_k = far ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
+  const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far ? rel_far_keys(base, r0, rel_extent, KT) : 0);
+  const int kwin = min(base + last_row + 1, k_hi);
+  const int n_tiles = kstart < kwin ? (kwin - kstart + KT - 1) / KT : 0;
+
+  float o[NT][4];
+#pragma unroll
+  for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
+  // Virtual 0 sink, as k_rel_flash_prefill starts a row.
+  float m[2] = {0.f, 0.f};
+  float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
+  if (state && (far ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  float sv_half[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int row = wrow0 + g + 8 * half;
+    sv_half[half] = row < rows ? sink[size_t(row) * ld_sink + h] : 0.f;
+  }
+
+  // The bias rows of the distances the pairs of the tile at k0 span, from d_lo = (the block's first row) - (the
+  // tile's last key) on, into set `set`: zeros where a distance is outside the bias extent.
+  auto stage_bias = [&](int k0, int set) {
+    if (!use_rel) return;
+    const int d_lo = base + r0 - (k0 + KT - 1);
+    float* rows_at = RBs + set * kDists * kRelRbLd;
+    for (int i = tid; i < kDists * 4; i += kThreads) {
+      const int dd = i >> 2, c4 = i & 3, dist = d_lo + dd;
+      const bool ok = dist >= 0 && dist < rel_extent;
+      cp_async16(rows_at + dd * kRelRbLd + 4 * c4, rel_bias + size_t(ok ? dist : 0) * 16 + 4 * c4, ok);
+    }
+  };
+
+  auto run_tile = [&](int k0, int set) {
+    if (wrow0 >= rows || k0 < far_k || base + wrow0 + 15 < k0 ||
+        (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1))
+      return;
+    float s[ST][4];
+#pragma unroll
+    for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16) {
+#pragma unroll
+      for (int j = 0; j < ST; ++j) {
+        uint32_t b[2];
+        ldmatrix_x2(b, &Ks[set][j * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+        mma_f16(s[j], q_reg[kk / 16], b);
+      }
+    }
+
+    const int q_lo = base + wrow0, q_hi = q_lo + 15;
+    // has_rel: some pair of the tile may take a bias; full: every pair is a row's key (rows, causal, window);
+    // full_bias: and every pair takes its bias.
+    const bool has_rel = use_rel && q_lo < k0 + KT - 1 + rel_extent && q_hi >= k0;
+    const bool full = wrow0 + 15 < rows && k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0) &&
+                      k0 + KT - 1 <= q_lo && k0 + KT <= kwin;
+    const bool full_bias = full && has_rel && q_hi - k0 < rel_extent;
+    const int d_lo = base + r0 - (k0 + KT - 1);
+    const float* bias_rows = RBs + set * kDists * kRelRbLd;
+
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = wrow0 + g + 8 * half, qpos = base + row;
+      const int row_first = window > 0 ? max(0, qpos - window + 1) : 0;
+      const float sv = sv_half[half];
+      float mx = -INFINITY;
+      if (full && !has_rel) {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& v = s[j][2 * half + e];
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
+            mx = fmaxf(mx, v);
+          }
+      } else {
+        // The row's bias for its eight pairs of this lane (pair p: key k0 + 8 (p / 2) + 2 t + p % 2), r_q dotted
+        // with the bias row of the pair's distance in rel_bias_dot16's order, four values of the eight chains at a
+        // time.  The staged row of distance qpos - key is row qpos - key - d_lo of the set.
+        float rb[2 * ST];
+        if (has_rel) {
+          const float* rq_at = Rs + (warp * 16 + g + 8 * half) * kRelRbLd;
+          const float* row_at = bias_rows + (qpos - d_lo - k0 - 2 * t) * kRelRbLd;
+#pragma unroll
+          for (int q4 = 0; q4 < 4; ++q4) {
+            const float4 rq = *reinterpret_cast<const float4*>(rq_at + 4 * q4);
+#pragma unroll
+            for (int p = 0; p < 2 * ST; ++p) {
+              const float4 b =
+                  *reinterpret_cast<const float4*>(row_at - ((p >> 1) * 8 + (p & 1)) * kRelRbLd + 4 * q4);
+              const float w = q4 == 0 ? __fmul_rn(rq.w, b.w) : __fmaf_rn(rq.w, b.w, rb[p]);
+              rb[p] = __fmaf_rn(rq.x, b.x, __fmaf_rn(rq.y, b.y, __fmaf_rn(rq.z, b.z, w)));
+            }
+          }
+        } else {
+#pragma unroll
+          for (int p = 0; p < 2 * ST; ++p) rb[p] = 0.f;
+        }
+        if (full_bias) {
+#pragma unroll
+          for (int p = 0; p < 2 * ST; ++p) {
+            float& v = s[p >> 1][2 * half + (p & 1)];
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb[p]), sv), kLog2e);
+            mx = fmaxf(mx, v);
+          }
+        } else {
+#pragma unroll
+          for (int p = 0; p < 2 * ST; ++p) {
+            const int key = k0 + (p >> 1) * 8 + 2 * t + (p & 1), dist = qpos - key;
+            float& v = s[p >> 1][2 * half + (p & 1)];
+            const float bias = has_rel && dist >= 0 && dist < rel_extent ? rb[p] : 0.f;
+            const bool pair = full || (row < rows && key >= row_first && key <= qpos && key < kwin);
+            v = pair ? __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, bias), sv), kLog2e) : -INFINITY;
+            mx = fmaxf(mx, v);
+          }
+        }
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float mnew = fmaxf(m[half], mx);
+      if (mnew > m[half]) {
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
+        m[half] = mnew;
+        l[half] = __fmul_rn(l[half], alpha);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
+        }
+      }
+      if (full) {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& v = s[j][2 * half + e];
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
+          }
+      } else {
+#pragma unroll
+        for (int j = 0; j < ST; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& v = s[j][2 * half + e];
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
+          }
+      }
+    }
+
+#pragma unroll
+    for (int kk = 0; kk < KT; kk += 16) {
+      const int j = kk / 8;
+      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
+                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
+#pragma unroll
+      for (int n = 0; n < NT; ++n) {
+        uint32_t b[2];
+        rel_ldmatrix_x2_trans(b, &Vs[set][kk + (lane & 15)][n * 8]);
+        mma_f16(o[n], a, b);
+      }
+    }
+  };
+
+  if (n_tiles > 0) {
+    if constexpr (FP8) {
+      // A tile's bytes: 256 pieces of 16 dims of K and of V, a piece a thread; zeros where a key is out of range.
+      struct Fp8Piece {
+        uint4 k, v;
+        float ks, vs;
+        bool ok;
+      };
+      auto fetch = [&](int ti, Fp8Piece& c) {
+        c.ok = false;
+        if (tid >= KT * (HD / 16)) return;
+        const int pos = kstart + ti * KT + (tid >> 3);
+        c.ok = pos >= w_first && pos < kwin;
+        if (!c.ok) return;
+        const int cell = kv.slot_of(pos);
+        const size_t at = (size_t(cell) * nkv + kvh) * HD + ((tid & 7) << 4);
+        c.k = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + at);
+        c.v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) + at);
+        c.ks = kv.kscales(cell)[size_t(cell) * nkv + kvh];
+        c.vs = kv.vscales(cell)[size_t(cell) * nkv + kvh];
+      };
+      auto unpack = [&](int ti, const Fp8Piece& c) {
+        if (tid >= KT * (HD / 16)) return;
+        const int set = ti & 1, r = tid >> 3, col = (tid & 7) << 4;
+        uint4 kb0 = make_uint4(0, 0, 0, 0), kb1 = kb0, vb0 = kb0, vb1 = kb0;
+        if (c.ok) {
+          const float ksc = c.ks, vsc = c.vs;
+          float kf[8], vf[8];
+          e4m3x4_to_float(c.k.x, kf);
+          e4m3x4_to_float(c.k.y, kf + 4);
+          e4m3x4_to_float(c.v.x, vf);
+          e4m3x4_to_float(c.v.y, vf + 4);
+          kb0 = make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                           pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+          vb0 = make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                           pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+          e4m3x4_to_float(c.k.z, kf);
+          e4m3x4_to_float(c.k.w, kf + 4);
+          e4m3x4_to_float(c.v.z, vf);
+          e4m3x4_to_float(c.v.w, vf + 4);
+          kb1 = make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                           pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+          vb1 = make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                           pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+        }
+        *reinterpret_cast<uint4*>(&Ks[set][r][col]) = kb0;
+        *reinterpret_cast<uint4*>(&Ks[set][r][col + 8]) = kb1;
+        *reinterpret_cast<uint4*>(&Vs[set][r][col]) = vb0;
+        *reinterpret_cast<uint4*>(&Vs[set][r][col + 8]) = vb1;
+      };
+      Fp8Piece next;
+      fetch(0, next);
+      unpack(0, next);
+      stage_bias(kstart, 0);
+      cp_async_commit();
+      for (int ti = 0; ti < n_tiles; ++ti) {
+        cp_async_wait<0>();
+        __syncthreads();  // tile ti and its bias rows are in their set, and no warp reads the other set any more
+        if (ti + 1 < n_tiles) {
+          fetch(ti + 1, next);
+          stage_bias(kstart + (ti + 1) * KT, (ti + 1) & 1);
+          cp_async_commit();
+        }
+        run_tile(kstart + ti * KT, ti & 1);
+        if (ti + 1 < n_tiles) unpack(ti + 1, next);
+      }
+    } else {
+      const kv16* Kc = static_cast<const kv16*>(kv.k);
+      const kv16* Vc = static_cast<const kv16*>(kv.v);
+      auto issue = [&](int ti) {
+        const int k0 = kstart + ti * KT, set = ti & 1;
+        for (int i = tid; i < KT * (HD / 8); i += kThreads) {
+          const int r = i >> 4, c = (i & 15) << 3, pos = k0 + r;
+          const bool ok = pos >= w_first && pos < kwin;
+          const int cell = ok ? kv.slot_of(pos) : 0;
+          const size_t at = (size_t(cell) * nkv + kvh) * HD + c;
+          cp_async16(&Ks[set][r][c], Kc + at, ok);
+          cp_async16(&Vs[set][r][c], Vc + at, ok);
+        }
+        stage_bias(k0, set);
+        cp_async_commit();
+      };
+      issue(0);
+      for (int ti = 0; ti < n_tiles; ++ti) {
+        cp_async_wait<0>();
+        __syncthreads();  // tile ti and its bias rows are in their set, and no warp reads the other set any more
+        if (ti + 1 < n_tiles) issue(ti + 1);
+        run_tile(kstart + ti * KT, ti & 1);
+      }
+    }
+  }
+
+  if (state && !last_win) {
+    rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+    return;
+  }
+  if constexpr (FP8) {
+    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
+      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
+      return;
+    }
+  }
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    const int row = wrow0 + g + 8 * half;
+    if (row >= rows) continue;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+    // The row's gate values first (their loads go out together), then its outputs.
+    float2 gv[NT];
+    if (gate) {
+#pragma unroll
+      for (int n = 0; n < NT; ++n)
+        gv[n] = *reinterpret_cast<const float2*>(gate + size_t(row) * ld_gate + h * HD + n * 8 + 2 * t);
+    }
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int d = n * 8 + 2 * t + e;
+        float v = o[n][2 * half + e] * inv;
+        if (gate) v *= sigm(e ? gv[n].y : gv[n].x);
+        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
+      }
+  }
+}
+
 template <int DPL, bool FP8>
 __device__ __forceinline__ void rel_load_kv(const KvRef& kv, int cell, int kvh, int nkv, int HD, int lane,
                                             float (&kf)[DPL], float (&vf)[DPL]) {
@@ -3624,10 +4004,30 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
     }
   }
   if constexpr (HD == 128) {
-    // Option attn_gqa_block: a KV head's query group in one block, unless this GPU's table gives the shape a head a
-    // block ([[rel_flash]]).
-    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv &&
-        rel_flash_heads(opts(L).tuning, FP8, nh, nkv, HD) != 1) {
+    // Option attn_gqa_block: a KV head's query group in one block, 32 rows of each head, unless this GPU's table gives
+    // the shape another block ([[rel_flash]]: a head a block, or the group with 64 rows of each head, the wide
+    // kernel); 2: the wide kernel.  It runs where it can read its rows four values at a time (16-byte aligned
+    // queries; with a bias d_rel 16 and aligned r_q and bias rows; a gate's rows by aligned pairs).
+    int table_rows = 0;
+    const int table_heads = nkv > 0 && nh == 3 * nkv && opts(L).attn_gqa_block == 1
+                                ? rel_flash_heads(opts(L).tuning, FP8, nh, nkv, HD, &table_rows)
+                                : 0;
+    const bool rel = rel_bias && d_rel > 0 && rel_extent > 0;
+    auto aligned = [](const void* p, uintptr_t bytes) { return (reinterpret_cast<uintptr_t>(p) & (bytes - 1)) == 0; };
+    const bool wide_fits = aligned(q, 16) && (!rel || (d_rel == 16 && aligned(rel_bias, 16) && aligned(r, 16))) &&
+                           (!gate || (aligned(gate, 8) && ld_gate % 2 == 0));
+    if (nkv > 0 && nh == 3 * nkv && (opts(L).attn_gqa_block == 2 || (table_heads == 3 && table_rows == kRelFarRows)) &&
+        wide_fits) {
+      static const bool ready_wide = set_dynamic_smem(k_rel_flash_prefill_wide<FP8>, rel_flash_wide_smem(true));
+      if (ready_wide) {
+        k_rel_flash_prefill_wide<FP8><<<dim3(nkv, ceil_div(rows, kRelFarRows)), kRelFarThreads,
+                                        rel_flash_wide_smem(rel), L.st>>>(
+            q, r, kv, rel ? rel_bias : nullptr, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows, scale,
+            P, pos_add, k_lo, k_hi, first_win, last_win, state, dst, ld_out, far);
+        return true;
+      }
+    }
+    if (opts(L).attn_gqa_block != 0 && nkv > 0 && nh == 3 * nkv && table_heads != 1) {
       const size_t smem = rel_flash_gqa3_smem(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8>, rel_flash_gqa3_smem(64));
       (void)ready_gqa3;

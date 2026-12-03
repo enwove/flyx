@@ -947,7 +947,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
-      kernel_flag_opt("attn_gqa_block", &KernelOptions::attn_gqa_block),
+      kernel_int_choice_opt("attn_gqa_block", &KernelOptions::attn_gqa_block, {"0", "1", "2"}),
       kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
       kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),

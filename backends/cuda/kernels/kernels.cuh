@@ -248,7 +248,9 @@ struct KernelOptions {
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
-  bool attn_gqa_block = true;      // ... a block takes a key/value head's whole query group (each key tile read once)
+  int attn_gqa_block = 1;          // ... a block takes a key/value head's whole query group (each key tile read once):
+                                   // 1 with 32 rows of each head, or as the GPU's table says for the shape
+                                   // ([[rel_flash]]); 2 with 64 rows of each head (the wide kernel); 0 a head a block
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
@@ -2392,9 +2394,9 @@ void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, 
                     cudaStream_t st);
 // The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
 // ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
-// group); 0: it does not, and the kernel takes the group where option attn_gqa_block is on.  Every choice gives the
-// same bits.
-int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd);
+// group, 3), and in *rows the rows of each head a block (64 a head alone; the group 32, or 64: the wide kernel); 0:
+// it names none, and the kernel takes what option attn_gqa_block says.  Every choice gives the same bits.
+int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd, int* rows = nullptr);
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;

@@ -1341,6 +1341,30 @@ void test_inkling2_rel_attn() {
                     down(d_os, size_t(c.rows) * q_dim), got_o);
       }
       staged.tuning = opts(TL).tuning;
+      // attn_gqa_block=2 (head dim 128, three query heads a KV head): the wide kernel, 64 rows of each of the three
+      // heads a block, which stages its bias rows and K/V a tile ahead whatever the other options say: a whole pass
+      // and a pass cut in two (Class K).
+      if (c.hd == 128 && c.nh == 3 * c.nkv) {
+        staged = opts(TL);
+        staged.attn_gqa_block = 2;
+        rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                      c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+        expect_bits(std::string("rel_attn attn_gqa_block=2 (wide) == generic ") + c.name,
+                    down(d_os, size_t(c.rows) * q_dim), got_o);
+        constexpr int wide_cut = FLYX_MAX_ROWS + 1;
+        if (c.rows >= 2 * wide_cut) {
+          CK(cudaMemset(d_os, 0xFF, size_t(c.rows) * q_dim * sizeof(float)));
+          for (int start : {0, wide_cut}) {
+            const int count = start == 0 ? wide_cut : c.rows - wide_cut;
+            rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
+                          c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window,
+                          count, P, d_os + start * q_dim, q_dim, d_part, splits, Ls, start);
+          }
+          expect_bits(std::string("rel_attn attn_gqa_block=2 (wide) cut vs whole ") + c.name,
+                      down(d_os, got_o.size()), got_o);
+        }
+        staged = opts(TL);
+      }
       // attn_far_tiles (head dim 128, three query heads a KV head, no window): each group of 16 rows' key tiles beyond
       // the bias extent on the far kernel, the rest from the softmax state it leaves, lent by the caller
       // (RelWindow::far_state, poisoned first): alone, with the group block, and with every option, on one-head
@@ -1372,6 +1396,8 @@ void test_inkling2_rel_attn() {
         with_far("attn_far_tiles + gqa_block + rb_stage + kv_prefetch + full_tiles");
         staged.attn_gqa_block = false;
         with_far("attn_far_tiles + rb_stage + kv_prefetch + full_tiles");
+        staged.attn_gqa_block = 2;
+        with_far("attn_far_tiles + attn_gqa_block=2 (wide)");
         // Class K with the far kernel: a pass cut in two has other groups of 16 rows, so other far tiles a row.
         constexpr int far_cut = FLYX_MAX_ROWS + 1;
         if (c.rows >= 2 * far_cut) {
@@ -1413,13 +1439,19 @@ void test_inkling2_rel_attn() {
         float* d_fs = dev<float>(size_t(c.rows) * c.nh * kFlashStateFloats(c.hd));
         RelWindow far;  // the far kernel too, where the case has its tiles
         far.far_state = d_fs;
+        KernelOptions wide = staged;  // the wide kernel (three query heads a KV head: else the group's options)
+        wide.attn_gqa_block = 2;
+        Launch Lw = TL;
+        Lw.opt = &wide;
         const struct {
           const Launch* L;
           const RelWindow* win;
           const char* what;
         } q8_runs[] = {{&TL, nullptr, "no options"},
                        {&Ls, nullptr, "every attention option"},
-                       {&Ls, &far, "every attention option, far state lent"}};
+                       {&Ls, &far, "every attention option, far state lent"},
+                       {&Lw, nullptr, "attn_gqa_block=2"},
+                       {&Lw, &far, "attn_gqa_block=2, far state lent"}};
         for (const auto& run : q8_runs) {
           CK(cudaMemset(TL.scratch->q8, 0x55, n));
           CK(cudaMemset(TL.scratch->q8_scale, 0xFF, n / 32 * 4));
@@ -1549,6 +1581,21 @@ void test_inkling2_rel_attn() {
       expect(std::string("rel_attn windowed(3) vs ref ") + c.name, got_w, want_o,
              is_flash ? (c.fp8 ? 3e-3 : 2e-3) : (c.fp8 ? 5e-4 : 3e-5));
       expect(std::string("rel_attn windowed(3) vs single ") + c.name, got_w, got_o, is_flash ? 5e-4 : 2e-5);
+      if (is_flash && c.hd == 128 && c.nh == 3 * c.nkv) {
+        // The wide kernel carries the same state across the same windows: the generic kernel's bits window by window.
+        KernelOptions wide = opts(TL);
+        wide.attn_gqa_block = 2;
+        Launch Lw = TL;
+        Lw.opt = &wide;
+        CK(cudaMemset(d_wout, 0xFF, size_t(c.rows) * q_dim * sizeof(float)));
+        for (int wi = 0; wi < 3; ++wi) {
+          RelWindow rw{bounds[wi], bounds[wi + 1], d_wstate, wi == 0, wi == 2};
+          rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel,
+                        c.rel_extent, c.window, c.rows, P, d_wout, q_dim, d_part, splits, Lw, 0, rw);
+        }
+        expect_bits(std::string("rel_attn attn_gqa_block=2 (wide) windowed(3) == generic windowed(3) ") + c.name,
+                    down(d_wout, size_t(c.rows) * q_dim), got_w);
+      }
       cudaFree(d_wstate);
       cudaFree(d_wout);
     }

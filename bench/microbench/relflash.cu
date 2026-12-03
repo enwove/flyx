@@ -6,8 +6,9 @@
 //   a global visit (every position before the row),
 //   the global visit's far key tiles alone (keys at least the bias extent before every row, their softmax state
 //   written as a pass of key windows carries it),
-// each over binary16 and FP8 caches and under each block shape (a KV head's query group a block, a head a block,
-// and what this GPU's tuning table takes), the global visit also with the far key tiles on their own kernel (option
+// each over binary16 and FP8 caches and under each block shape (a KV head's query group a block with 32 rows of each
+// head or 64, a head a block, and what this GPU's tuning table takes), the global visit also with the far key tiles on
+// their own kernel (option
 // attn_far_tiles, the softmax state lent): ms a launch and TFLOPS of the QK^T and PV products, to hold against the
 // card's tensor-core peak (cuda_bench mma).
 // With `probe`: the f16 tensor-core instruction's rate by the warps a block and the independent sums a warp has in
@@ -162,17 +163,23 @@ void bench_relflash(int argc, char** argv) {
   CK(cudaMemcpy(P, &host, sizeof(host), cudaMemcpyHostToDevice));
   CK(cudaDeviceSynchronize());
 
-  // The block shapes: the group as a GPU without a rule takes it, a head a block, and this GPU's table's.
-  KernelOptions group = g_bench_opts, head = g_bench_opts;
+  // The block shapes: the group as a GPU without a rule takes it, a head a block, the group with 64 rows of each head
+  // (the wide kernel), and this GPU's table's.
+  KernelOptions group = g_bench_opts, head = g_bench_opts, wide = g_bench_opts;
   group.tuning = -1;
-  group.attn_gqa_block = true;
-  head.attn_gqa_block = false;
+  group.attn_gqa_block = 1;
+  head.attn_gqa_block = 0;
+  wide.attn_gqa_block = 2;
   struct Shape {
     const char* name;
     Launch L;
-  } shapes[] = {{"a KV head's group a block", BL(0)}, {"a head a block", BL(0)}, {"this GPU's table", BL(0)}};
+  } shapes[] = {{"a KV head's group, 32 rows", BL(0)},
+                {"a head a block", BL(0)},
+                {"a KV head's group, 64 rows", BL(0)},
+                {"this GPU's table", BL(0)}};
   shapes[0].L.opt = &group;
   shapes[1].L.opt = &head;
+  shapes[2].L.opt = &wide;
 
   const int far_keys = std::max(0, (ctx - extent + 1) & ~(kt - 1));  // every row's far key tiles
   for (bool fp8 : {false, true}) {
