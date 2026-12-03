@@ -6233,6 +6233,139 @@ void mapped_cold_bytes_curve() {
                   "M2(b) resident target bank: target_only=1 curve matches fresh plain target across all caps 0..E");
         }
       }
+
+      // M2(c): Plain-open demand rules for newly cold target banks:
+      //  (1) Mixed prior: target bank A (size I, concentrated prior on 0..3) stays resident on drafted open at cap=26
+      //      while target bank B (size 2*I, NO prior) and draft bank (size 3*I) take cold slots ({9, 9, 0}).
+      //      On a fresh plain open at cap=24 ({8, 8}), B's missing prior disables file priors for the whole model so
+      //      A falls back to uniform shares; target_only=1 must match the fresh plain curve (not sort A's prior to 0).
+      //  (2) Readable external plain profile file in tmp_dir: target_only=1 returns 0 (unavailable).
+      //  (3) Two cold target banks both with priors: target_only=1 returns 0 (unavailable, since rank_experts() would
+      //      redistribute device pages globally across banks on a fresh plain open).
+      {
+        const int I_b = 2 * I, I_d = 3 * I;
+        const std::vector<uint16_t> gu_b(size_t(E) * 2 * I_b * H, 0);
+        const std::vector<uint16_t> dn_b(size_t(E) * H * I_b, 0);
+        const std::vector<uint16_t> gu_d(size_t(E) * 2 * I_d * H, 0);
+        const std::vector<uint16_t> dn_d(size_t(E) * H * I_d, 0);
+        std::array<uint16_t, E> conc_prior{};
+        for (int e = 0; e < 4; ++e) conc_prior[size_t(e)] = 1000;
+        flyx_tensor_view tv_gub{"gub", FLYX_DT_BF16, 3, {E, 2 * I_b, H}, gu_b.data(), gu_b.size() * 2};
+        flyx_tensor_view tv_dnb{"dnb", FLYX_DT_BF16, 3, {E, H, I_b}, dn_b.data(), dn_b.size() * 2};
+        flyx_tensor_view tv_gud{"gud", FLYX_DT_BF16, 3, {E, 2 * I_d, H}, gu_d.data(), gu_d.size() * 2};
+        flyx_tensor_view tv_dnd{"dnd", FLYX_DT_BF16, 3, {E, H, I_d}, dn_d.data(), dn_d.size() * 2};
+        // Weights: 0..5 base (embed, norm, router, gu_a, dn_a, head), 6..7 gu_b/dn_b, 8..9 gu_d/dn_d, 10..15 mfc/mq/hc
+        flyx_weight mw[16] = {{&tv_embed}, {&tv_norm}, {&tv_router}, {&tv_gu},  {&tv_dn},  {&tv_head},
+                              {&tv_gub},   {&tv_dnb},  {&tv_gud},    {&tv_dnd}, {&tv_mfc}, {&tv_mq},
+                              {&tv_hcn},   {&tv_hcd},  {&tv_hcu},    {&tv_hci}};
+        flyx_block mb[10]{};
+        mb[0] = blocks[0];  // embed
+        mb[1] = make_m(3, 4, false);  // target bank A (size I, concentrated prior)
+        mb[1].moe.expert_prior = conc_prior.data();
+        mb[2] = make_m(6, 7, false);  // target bank B (size 2*I, NO prior)
+        mb[2].moe.inter = I_b;
+        mb[2].moe.expert_prior = nullptr;
+        mb[3] = blocks[2];  // head (w=5)
+        mb[4] = blocks[3];  // draft attn (q/k/v/o = 11)
+        mb[4].attn.q = mb[4].attn.k = mb[4].attn.v = mb[4].attn.o = 11;
+        mb[5] = make_m(8, 9, true);  // draft MoE (size 3*I)
+        mb[5].moe.inter = I_d;
+        mb[5].moe.expert_prior = nullptr;
+        auto make_hc2 = [&](int phase) {
+          flyx_block b = make_hc(phase);
+          b.hc.norm.w = 12;
+          b.hc.down = 13;
+          b.hc.up = 14;
+          b.hc.inject = phase == FLYX_HC_MIX ? 15 : -1;
+          return b;
+        };
+        mb[6] = make_hc2(FLYX_HC_MIX);
+        mb[7] = make_hc2(FLYX_HC_MIX);
+        mb[8] = make_hc2(FLYX_HC_COLLAPSE);
+        mb[9] = blocks[8];  // MTP block
+        mb[9].mtp.head = 3;
+        mb[9].mtp.attn = 4;
+        mb[9].mtp.mlp = 5;
+        mb[9].mtp.fc = 10;
+        mb[9].mtp.hc_attn = 6;
+        mb[9].mtp.hc_ffn = 7;
+        mb[9].mtp.hc_head = 8;
+
+        flyx_model_desc mmd{};
+        mmd.hidden = H;
+        mmd.vocab = V;
+        mmd.weights = mw;
+        mmd.n_weights = 16;
+        mmd.blocks = mb;
+        mmd.n_blocks = 10;
+        mmd.states = states;
+        mmd.n_states = 2;
+
+        flyx_model_desc mpd{};
+        mpd.hidden = H;
+        mpd.vocab = V;
+        mpd.weights = mw;
+        mpd.n_weights = 8;
+        mpd.blocks = mb;
+        mpd.n_blocks = 4;
+
+        std::filesystem::remove_all(tmp_dir, ec);
+        opts.gpu_experts_plus_one = flyx_encode_cap(26);
+        flyx_bmodel* mmm = nullptr;
+        require(api->open(&mmd, &opts, &mmm) == 0 && mmm != nullptr,
+                "M2(c) mixed-prior: open drafted model at cap=26");
+        require(std::get<MoeBlock>(mmm->blocks[1]).mapped == nullptr &&
+                    std::get<MoeBlock>(mmm->blocks[2]).mapped != nullptr &&
+                    std::get<MoeBlock>(mmm->blocks[5]).mapped != nullptr,
+                "M2(c) mixed-prior: target bank A stays resident while B and draft take cold slots");
+        std::vector<flyx_cold_bytes_point> mc_target(size_t(E) + 1);
+        require(api->expert_cold_bytes(mmm, 1, mc_target.data(), E + 1) == E + 1,
+                "M2(c) mixed-prior: target_only=1 returns full curve when B has no prior");
+        // (2) Readable external plain profile file forces conservative unavailability (return 0).
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+          std::ofstream ext(tmp_dir / "v1-0000000000000001.bin", std::ios::binary);
+          ext << "placeholder";
+        }
+        std::vector<flyx_cold_bytes_point> mc_ext(size_t(E) + 1);
+        require(api->expert_cold_bytes(mmm, 1, mc_ext.data(), E + 1) == 0,
+                "M2(c) readable external plain profile: target_only=1 returns unavailable (0)");
+        api->close(mmm);
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        // Fresh plain target open at cap=24 (both A and B cold): verify exact match at cap=24 and 0..24.
+        opts.gpu_experts_plus_one = flyx_encode_cap(24);
+        flyx_bmodel* mpm = nullptr;
+        require(api->open(&mpd, &opts, &mpm) == 0 && mpm != nullptr,
+                "M2(c) mixed-prior: open fresh plain target model at cap=24");
+        std::vector<flyx_cold_bytes_point> mp_curve(size_t(E) + 1);
+        flyx_memory_info mpmi{};
+        require(api->expert_cold_bytes(mpm, 0, mp_curve.data(), E + 1) == E + 1 && api->memory(mpm, &mpmi) == 0,
+                "M2(c) mixed-prior: fresh plain target curve and memory()");
+        api->close(mpm);
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        require(mpmi.mapped_cold_bytes_per_token < 0.0 && mc_target[24].total > 0.0 &&
+                    std::abs(mc_target[24].total - mp_curve[24].total) <= 1.0,
+                "M2(c) mixed-prior: target_only=1[24] matches fresh plain uniform fallback (not sorted A prior)");
+        for (int cap = 0; cap <= 24; ++cap) {
+          require(std::abs(mc_target[size_t(cap)].total - mp_curve[size_t(cap)].total) <= 1.0,
+                  "M2(c) mixed-prior: target_only=1 matches fresh plain target across caps 0..24");
+        }
+
+        // (3) When both target banks A and B have priors, turning A cold alongside B would trigger global
+        //     rank_experts() redistribution on a fresh plain open -> target_only=1 returns unavailable (0).
+        mb[2].moe.expert_prior = flat_prior.data();
+        opts.gpu_experts_plus_one = flyx_encode_cap(26);
+        flyx_bmodel* mmm2 = nullptr;
+        require(api->open(&mmd, &opts, &mmm2) == 0 && mmm2 != nullptr,
+                "M2(c) two-prior banks: open drafted model at cap=26");
+        std::vector<flyx_cold_bytes_point> mc_both(size_t(E) + 1);
+        require(api->expert_cold_bytes(mmm2, 1, mc_both.data(), E + 1) == 0,
+                "M2(c) two-prior banks: target_only=1 returns unavailable (0) when 2+ cold target banks share priors");
+        api->close(mmm2);
+        std::filesystem::remove_all(tmp_dir, ec);
+      }
     }
   }
 

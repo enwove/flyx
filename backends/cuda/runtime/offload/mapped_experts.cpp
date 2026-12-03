@@ -1264,26 +1264,47 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   // (target_only=true) once a larger draft MoE bank is removed from split_.
   struct SyntheticBank {
     const ResidentBank* rb = nullptr;
-    std::vector<double> slot_share;
+    std::vector<double> uniform_share;
+    std::vector<double> prior_share;
   };
   std::vector<SyntheticBank> synthetic_banks;
+  bool has_other_profile = false;
   if (target_only) {
     synthetic_banks.reserve(resident_banks_.size());
     for (const auto& [pair, rb] : resident_banks_) {
       if (histograms_.count(pair) != 0 || rb.experts == 0 || rb.target_top_k_sum == 0) continue;
       SyntheticBank sb;
       sb.rb = &rb;
-      sb.slot_share.assign(rb.experts, 1.0 / double(rb.experts));
+      sb.uniform_share.assign(rb.experts, 1.0 / double(rb.experts));
       if (profiles_enabled_ && !rb.prior.empty()) {
         std::vector<uint64_t> sc(rb.prior.begin(), rb.prior.end());
         std::sort(sc.begin(), sc.end(), std::greater<>());
         double total = 0.0;
         for (uint64_t v : sc) total += double(v);
         if (total > 0.0) {
-          for (size_t s = 0; s < rb.experts; ++s) sb.slot_share[s] = double(sc[s]) / total;
+          sb.prior_share.resize(rb.experts, 0.0);
+          for (size_t s = 0; s < rb.experts; ++s) sb.prior_share[s] = double(sc[s]) / total;
         }
       }
       synthetic_banks.push_back(std::move(sb));
+    }
+    if (!synthetic_banks.empty() && profiles_enabled_ && !profile_.empty()) {
+      std::error_code ec;
+      if (std::filesystem::is_directory(profile_, ec)) {
+        const auto own = expert_profile_file(profile_, fingerprint_);
+        for (const auto& entry : std::filesystem::directory_iterator(profile_, ec)) {
+          if (ec) {
+            has_other_profile = true;
+            break;
+          }
+          if (!entry.is_regular_file(ec)) continue;
+          const std::string name = entry.path().filename().string();
+          if (name.size() > 5 && name[0] == 'v' && name.ends_with(".bin") && entry.path() != own) {
+            has_other_profile = true;
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -1600,36 +1621,68 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
         }
       }
     }
+    bool any_synthetic_cold = false;
     for (const auto& sb : synthetic_banks) {
-      const ResidentBank& rb = *sb.rb;
-      const auto git = split.find(rb.gate);
-      if (git == split.end()) continue;
-      const auto [gate_hot, gate_all] = git->second;
-      if (gate_hot >= gate_all) continue;
+      const auto git = split.find(sb.rb->gate);
+      if (git != split.end() && git->second.first < git->second.second) {
+        any_synthetic_cold = true;
+        break;
+      }
+    }
+    if (any_synthetic_cold) {
       // Under hybrid execution a newly cold formerly-resident bank has no calibrated hybrid metadata/eligibility;
-      // return 0 so core conservatively withholds hybrid credit rather than mispricing hybrid vs mapped.
-      if (hybrid_ != nullptr) return 0;
-      const double top_k = double(rb.target_top_k_sum);
-      for (const auto& [w, bytes] : rb.planes) {
-        if (bytes == 0) continue;
-        const auto wit = split.find(w);
-        const auto [hot, all] = wit != split.end() ? wit->second : std::pair<int, int>{gate_hot, gate_all};
-        if (hot >= all) continue;
-        if (bytes < gran && hot > 0) continue;  // permanently device-resident small plane (allocate() rule)
-        const size_t stride = bytes / rb.experts;
-        if (stride == 0) continue;
-        const size_t lms = rb.layer_max_stride ? rb.layer_max_stride : stride;
-        const size_t n_pages = (bytes + gran - 1) / gran;
-        const size_t slots = mapped_layer_resident_slots(lms, rb.experts, size_t(std::max(hot, 0)), gran);
-        const size_t dev_pages = (bytes < gran) ? 0 : mapped_plane_device_pages(n_pages, stride, rb.experts, slots, gran);
-        for (size_t pg = dev_pages; pg < n_pages; ++pg) {
-          const size_t p_start = pg * gran;
-          const size_t p_end = std::min(p_start + gran, rb.experts * stride);
-          for (size_t off = p_start; off < p_end;) {
-            const size_t s = off / stride;
-            const size_t next = std::min(p_end, (s + 1) * stride);
-            sums[0] += top_k * sb.slot_share[s] * double(next - off);
-            off = next;
+      // under a readable external plain profile, local profile heat and placement cannot be reconstructed.
+      if (hybrid_ != nullptr || has_other_profile) return 0;
+      // Match load_profile()'s plain-open rule: file priors are admitted only when every cold target bank at this cap
+      // has a nonzero prior. When 2+ cold target banks all have priors, load_profile()/rank_experts() redistributes
+      // device pages globally across banks by score/bytes density, which per-bank static formulas cannot reconstruct.
+      size_t cold_target_banks = 0;
+      bool all_cold_have_prior = profiles_enabled_;
+      for (const auto& [pair, h] : histograms_) {
+        if (h.target_top_ks.empty()) continue;
+        const auto git = split.find(pair.first);
+        if (git != split.end() && git->second.first < git->second.second) {
+          ++cold_target_banks;
+          if (h.prior.empty()) all_cold_have_prior = false;
+        }
+      }
+      for (const auto& sb : synthetic_banks) {
+        const auto git = split.find(sb.rb->gate);
+        if (git != split.end() && git->second.first < git->second.second) {
+          ++cold_target_banks;
+          if (sb.prior_share.empty()) all_cold_have_prior = false;
+        }
+      }
+      if (all_cold_have_prior && cold_target_banks > 1) return 0;
+      for (const auto& sb : synthetic_banks) {
+        const ResidentBank& rb = *sb.rb;
+        const auto git = split.find(rb.gate);
+        if (git == split.end()) continue;
+        const auto [gate_hot, gate_all] = git->second;
+        if (gate_hot >= gate_all) continue;
+        const auto& slot_share = all_cold_have_prior ? sb.prior_share : sb.uniform_share;
+        const double top_k = double(rb.target_top_k_sum);
+        for (const auto& [w, bytes] : rb.planes) {
+          if (bytes == 0) continue;
+          const auto wit = split.find(w);
+          const auto [hot, all] = wit != split.end() ? wit->second : std::pair<int, int>{gate_hot, gate_all};
+          if (hot >= all) continue;
+          if (bytes < gran && hot > 0) continue;  // permanently device-resident small plane (allocate() rule)
+          const size_t stride = bytes / rb.experts;
+          if (stride == 0) continue;
+          const size_t lms = rb.layer_max_stride ? rb.layer_max_stride : stride;
+          const size_t n_pages = (bytes + gran - 1) / gran;
+          const size_t slots = mapped_layer_resident_slots(lms, rb.experts, size_t(std::max(hot, 0)), gran);
+          const size_t dev_pages = (bytes < gran) ? 0 : mapped_plane_device_pages(n_pages, stride, rb.experts, slots, gran);
+          for (size_t pg = dev_pages; pg < n_pages; ++pg) {
+            const size_t p_start = pg * gran;
+            const size_t p_end = std::min(p_start + gran, rb.experts * stride);
+            for (size_t off = p_start; off < p_end;) {
+              const size_t s = off / stride;
+              const size_t next = std::min(p_end, (s + 1) * stride);
+              sums[0] += top_k * slot_share[s] * double(next - off);
+              off = next;
+            }
           }
         }
       }
