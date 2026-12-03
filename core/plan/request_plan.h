@@ -54,14 +54,31 @@ struct RequestSpan {
   double tokens_per_round = 1;
 };
 
+// Which way a residency change moves expert pages: the device gives them to host memory (shrink: fewer experts
+// resident, a prefill loan's lend) or takes them back (grow: more, a loan's return).  The two are timed apart: the
+// device's allocation and remap work differs by direction (on Windows, WDDM places a grown piece by its size).
+enum class PageWay { shrink, grow };
+inline PageWay page_way(int from_experts, int to_experts) {
+  return to_experts > from_experts ? PageWay::grow : PageWay::shrink;
+}
+
+// One way's measured price of a residency change's pages: the backend's own time for them (flyx_residency_cost::ms)
+// against the bytes, and the call's time beyond that (remaps, publication).  0: unmeasured (the link's rate, no fixed).
+struct PageRate {
+  double bytes_per_ms = 0;
+  double fixed_ms = 0;
+};
+
 // The link's rates; 0 where the backend provides no measurement (kDefaultLinkBytesPerMs is the fallback).
 struct LinkModel {
-  double bytes_per_ms = 0;         // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
+  double bytes_per_ms = 0;  // measured host-to-device pinned staging rate (flyx_backend_api::link_rate)
+  // A residency change's pages each way: the load's seed (a step down and back past one device piece in every expert
+  // plane: Engine::setup_request_plans) times each leg apart.  Request plans' moves and prefill loans price by them.
+  PageRate shrink, grow;
+  const PageRate& pages(PageWay way) const { return way == PageWay::grow ? grow : shrink; }
   // A prompt pass's unstaged QSA fetch from host memory, as the backend measured it (flyx_backend_api::qsa_fetch_rate;
   // 0: not measured, priced at bytes_per_ms).
   double qsa_fetch_bytes_per_ms = 0;
-  double switch_bytes_per_ms = 0;  // a switch's pages moved: one expert a layer down and back at load (the seed)
-  double switch_fixed_ms = 0;      // a switch's time beyond its pages' copies (remaps): likewise
   // What residency changes took against that price (the backend's own time for one over the price of the pages it
   // planned), the recent ones' lower median: 1 until changes took longer.  Only changes that planned pages count: a
   // move of the session's placement alone has none to price, its time is relayout_ms's.
@@ -148,18 +165,17 @@ struct SwitchVerdict {
   double request_ms = 0;  // this request's predicted link time on the current plan
   std::string why;
 };
-// Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies, `later_ms` what
-// each of the requests after it is expected to gain (expected_gain), `reverses` whether it undoes a switch made within
-// the policy's dwell.
+// Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies (the way from
+// now's experts to next's), `later_ms` what each of the requests after it is expected to gain (expected_gain),
+// `reverses` whether it undoes a switch made within the policy's dwell.
 SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const PlanPoint& next,
                            const RequestSpan& span, uint64_t switch_bytes, double later_ms, const LinkModel& link,
                            const SwitchPolicy& policy, bool reverses, uint64_t state_bytes = 0);
 
-// The switch's predicted time from its bytes.
-// A residency change's price: `bytes` of pages at the switch's rate and fixed time (unscaled).
-double pages_ms(uint64_t bytes, const LinkModel& link);
-// A switch's predicted time: its pages' price scaled by the most a residency change took against it (switch_scale),
-// the session's `state_bytes` out and back at the state's own rate, and the rest of a move (relayout_ms).
-double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes = 0);
+// A residency change's price: `bytes` of pages moved `way` at that way's rate and fixed time (unscaled).
+double pages_ms(uint64_t bytes, const LinkModel& link, PageWay way);
+// A switch's predicted time: its pages' price scaled by what residency changes took against it (switch_scale), the
+// session's `state_bytes` out and back at the state's own rate, and the rest of a move (relayout_ms).
+double switch_ms(uint64_t bytes, const LinkModel& link, PageWay way, uint64_t state_bytes = 0);
 
 }  // namespace flyx::plan

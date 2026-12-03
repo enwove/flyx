@@ -827,6 +827,8 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     for (auto& [pair, h] : histograms_) publish_residency(pair, h);
     CK(cudaStreamSynchronize(nullptr));
   }
+  if (exchanged || swapped)
+    for (auto& plane : planes_) plane.lent_pages.clear();
   // Neither a cached slot frequency nor a startup calibration round describes verification of
   // a user reply. Keep the loader's verification gather choice until the warm placement has served real rows;
   // single-row gather flags still track the updated residency.
@@ -1105,7 +1107,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
   // Never with residency changes off (no scratch page: expert_adapt=0) or after pages failed; only at quiescence: an
   // open request's rounds read the pages (request_boundary counts them).
   if (failed_ || !scratch_) return 2;
-  if (requests_ != 0) return 1;
+  if (requests_ != 0 && !(requests_ == 1 && prefill_barrier_.load(std::memory_order_acquire))) return 1;
   if (experts < 0) return 0;  // asked only (set_expert_residency's -1): a change would run now
   CK(cudaDeviceSynchronize());  // what idle sessions still have queued drains before a backing moves
   struct Quiet {  // the CPU's workers leave the pages alone meanwhile (as promote's)
@@ -1171,42 +1173,65 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
             scores.resize(h.order.id.size());
             for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
           }
-        std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
         const bool shrink = target < have;
-        for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
-          if (bool(plane.hot[pg]) != shrink) continue;
-          const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
-          double demand = 0;
-          if (plane.is_scale) {
-            double peak = 0;
-            for (size_t offset = start; offset < end;) {
-              const size_t e = offset / plane.stride;
-              peak = std::max(peak, double(scores[e]));
-              offset = std::min(end, (e + 1) * plane.stride);
-            }
-            demand = peak * double(granule_);
-          } else {
-            for (size_t offset = start; offset < end;) {
-              const size_t e = offset / plane.stride;
-              const size_t next = std::min(end, (e + 1) * plane.stride);
-              demand += double(scores[e]) * double(next - offset);
-              offset = next;
+        const size_t n = shrink ? have - target : target - have;
+        std::vector<std::pair<size_t, bool>> chosen;  // (page, came from plane.lent_pages LIFO)
+        chosen.reserve(n);
+        std::vector<uint8_t> queued(plane.hot.size(), 0);
+        if (!shrink && !plane.lent_pages.empty()) {
+          // Drop any stale entries already resident while preserving LIFO eviction order.
+          plane.lent_pages.erase(std::remove_if(plane.lent_pages.begin(), plane.lent_pages.end(),
+                                                [&](size_t pg) { return pg >= plane.hot.size() || plane.hot[pg] != 0; }),
+                                 plane.lent_pages.end());
+          for (auto it = plane.lent_pages.rbegin(); it != plane.lent_pages.rend() && chosen.size() < n; ++it) {
+            if (!queued[*it]) {
+              queued[*it] = 1;
+              chosen.emplace_back(*it, true);
             }
           }
-          pages_by.emplace_back(demand, pg);
         }
-        // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
-        // grow: the hottest host pages come (ties from the front).
-        std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
-          if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
-          return shrink ? a.second > b.second : a.second < b.second;
-        });
-        const size_t n = shrink ? have - target : target - have;
-        for (size_t k = 0; k < n && k < pages_by.size(); ++k) {
-          const size_t pg = pages_by[k].second;
+        if (chosen.size() < n) {
+          std::vector<std::pair<double, size_t>> pages_by;  // (demand, page) of the side that moves
+          for (size_t pg = 0; pg < plane.hot.size(); ++pg) {
+            if (bool(plane.hot[pg]) != shrink || queued[pg]) continue;
+            const size_t start = pg * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
+            double demand = 0;
+            if (plane.is_scale) {
+              double peak = 0;
+              for (size_t offset = start; offset < end;) {
+                const size_t e = offset / plane.stride;
+                peak = std::max(peak, double(scores[e]));
+                offset = std::min(end, (e + 1) * plane.stride);
+              }
+              demand = peak * double(granule_);
+            } else {
+              for (size_t offset = start; offset < end;) {
+                const size_t e = offset / plane.stride;
+                const size_t next = std::min(end, (e + 1) * plane.stride);
+                demand += double(scores[e]) * double(next - offset);
+                offset = next;
+              }
+            }
+            pages_by.emplace_back(demand, pg);
+          }
+          // Shrink: the coldest device pages leave (ties from the tail so cold-start planes stay prefix-aligned);
+          // grow: the hottest remaining host pages come (ties from the front).
+          std::sort(pages_by.begin(), pages_by.end(), [shrink](const auto& a, const auto& b) {
+            if (a.first != b.first) return shrink ? a.first < b.first : a.first > b.first;
+            return shrink ? a.second > b.second : a.second < b.second;
+          });
+          for (size_t k = 0; k < pages_by.size() && chosen.size() < n; ++k)
+            chosen.emplace_back(pages_by[k].second, false);
+        }
+        for (const auto& [pg, from_lent] : chosen) {
           moving = {&plane, pg};
-          relocate_expert_page(plane.memory, pg, !shrink);
+          relocate_expert_page(plane.memory, pg, !shrink, &model->lent_pages);
           plane.hot[pg] = shrink ? 0 : 1;
+          if (shrink) {
+            plane.lent_pages.push_back(pg);
+          } else if (from_lent && !plane.lent_pages.empty() && plane.lent_pages.back() == pg) {
+            plane.lent_pages.pop_back();
+          }
           ++moved;
           if (shrink) {
             model->bytes -= std::min(model->bytes, granule_);
@@ -1277,6 +1302,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
 std::shared_lock<std::shared_mutex> ExpertAddressSpace::reading() {
   std::shared_lock lock(pages_mu_);
   if (failed_) throw std::runtime_error("mapped expert placement failed");
+  prefill_barrier_.store(false, std::memory_order_release);
   return lock;
 }
 
@@ -1454,19 +1480,30 @@ void ExpertAddressSpace::close(const flyx_seq* seq) noexcept {
   }
 }
 
-void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
-  if (!scratch_) return;
-  if (begin) {
+bool ExpertAddressSpace::request_boundary(int begin, cudaStream_t stream) {
+  if (!scratch_) return begin != 2;
+  if (begin == 2) {
+    // Prefill quiescence barrier: when this is the sole open request and no rounds are in flight, permit
+    // set_expert_residency to return temporarily lent experts while preserving user_started_ and move_due_.  Not set
+    // (false) with another request open: its rounds read the pages.
+    std::lock_guard lock(mutex_);
+    if (failed_) throw std::runtime_error("mapped expert placement failed");
+    if (requests_ != 1) return false;
+    prefill_barrier_.store(true, std::memory_order_release);
+    return true;
+  }
+  if (begin != 0) {
     // A request's start only counts it (mutex_): no page moves, so the sessions' submissions in flight, which hold
     // pages_mu_ shared, need not drain first, nor new ones wait behind a writer.
     std::lock_guard lock(mutex_);
     if (failed_) throw std::runtime_error("mapped expert placement failed");
+    prefill_barrier_.store(false, std::memory_order_release);
     user_started_ = true;
     // Idle sessions do not contribute routes. Overlapping requests share the histogram.
     mix_due_ = false;  // a fit is for the request whose prompt end ranked (and the decode counts would mix two)
     move_due_.store(false, std::memory_order_relaxed);  // moves are for a sole request's own rounds
     ++requests_;
-    return;
+    return true;
   }
   // Whether this boundary recorded counts for the profile file, merged once both locks are released: its I/O and
   // another engine's lock on it must never hold up the sessions' submissions.
@@ -1474,14 +1511,15 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
-    if (--requests_ || failed_) return;
+    prefill_barrier_.store(false, std::memory_order_release);
+    if (--requests_ || failed_) return true;
     move_due_.store(false, std::memory_order_relaxed);  // the request ended before a round: nothing to repay
     const auto started = std::chrono::steady_clock::now();
     try {
       // A request can leave speculative work queued. Raw backend callers can also enqueue from another thread.
       // Hold the submission lock through the fence, the exchanges, and publication of the resident mask.
       if (sessions_ == 1 || !warm_start_) {
-        if (profile_.empty() && !mix_due_) return;
+        if (profile_.empty() && !mix_due_) return true;
         // On a cache miss, also retain the base's frozen multi-session placement for this load.
         // Other idle sessions can still have speculative work queued on their own streams.
         if (sessions_ == 1) CK(cudaStreamSynchronize(stream));
@@ -1523,6 +1561,7 @@ void ExpertAddressSpace::request_boundary(bool begin, cudaStream_t stream) {
   }
   if (save) save_profile();
   if (learned_cache_) save_learned();
+  return true;
 }
 
 std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {

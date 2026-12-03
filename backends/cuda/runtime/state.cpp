@@ -902,6 +902,88 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   return 0;
 }
 
+// A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's wider passes), leaving the shared
+// prefill buffers and the sessions' mappings of them untouched.  Freed on plan_free() so the device memory returns
+// before lent expert pages are restored.  In device pieces where the driver maps them, as the shared buffers are
+// (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces kPiecesFloor, so one allocation
+// took 512 MiB more than the loan had made room for, and every width a loan tried failed (Inkling-2-Mini NVFP4, a
+// 37K-token prompt, RTX 5070 Ti: 2048, 1536 and 1024 rows after lending 9, 8 and 5 experts a layer).  While the lent
+// pages are kept (keep_lent_pages), over them first, what they do not cover in new pages of the granularity, and what
+// of them the buffers leave freed: no device memory a lend freed is taken again (LentPages).
+int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  void* base = nullptr;
+  size_t total = 0, held = 0;
+  auto pieces = std::make_unique<DevicePieces>();
+  bool keeping = false;
+  {
+    std::lock_guard<std::mutex> kept(m->lent_pages.mu);
+    keeping = m->lent_pages.on;
+  }
+  try {
+    auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+    total = prefill_set_bytes(m, rows, 0);  // laid out as one pass: a temporary plan runs no layer-major passes
+    base = keeping ? lent_pages_range(total, pieces.get(), &m->lent_pages) : device_pieces(total, pieces.get());
+    if (keeping) m->lent_pages.free_kept();  // what the buffers leave: the loan's lent bytes less its workspace
+    held = pieces->bytes;
+    if (!base) {
+      pieces.reset();
+      base = device_malloc(total);
+      held = total;
+    }
+    CK(cudaMemset(base, 0, total));
+    size_t off = 0;
+    alloc_rows(m, rows, true, &p->loan_bufs, [&](size_t bytes) {
+      void* q = bytes ? static_cast<unsigned char*>(base) + off : nullptr;
+      off += align256(bytes);
+      return q;
+    });
+    CK(cudaDeviceSynchronize());
+  } catch (const std::exception& e) {
+    if (pieces)
+      pieces.reset();  // (its release unmaps what it mapped)
+    else if (base)
+      cudaFree(base);
+    p->loan_alloc = nullptr;
+    p->loan_bytes = 0;
+    p->loan_bufs = {};
+    const bool oom = dynamic_cast<const OutOfDeviceMemory*>(&e) != nullptr;
+    return (oom ? fail_oom : fail)(std::string("loan prefill buffers: ") + e.what());
+  }
+  p->loan_alloc = base;
+  p->loan_bytes = held;
+  p->loan_pieces = std::move(pieces);
+  m->loan_prefill_bytes.fetch_add(held, std::memory_order_relaxed);
+  return 0;
+}
+
+void free_loan_prefill(flyx_bmodel* m, flyx_plan* p) {
+  if (!p || !p->loan_alloc) return;
+  if (m) {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
+    if (p->loan_pieces)
+      p->loan_pieces.reset();
+    else
+      cudaFree(p->loan_alloc);
+    m->loan_prefill_bytes.fetch_sub(p->loan_bytes, std::memory_order_relaxed);
+  } else if (p->loan_pieces) {
+    p->loan_pieces->lent = nullptr;  // no model: its pages freed
+    p->loan_pieces.reset();
+  } else {
+    cudaFree(p->loan_alloc);
+  }
+  p->loan_alloc = nullptr;
+  p->loan_bytes = 0;
+  p->loan_bufs = {};
+}
+
+int keep_lent_pages(flyx_bmodel* m, int32_t on) {
+  if (!m) return fail("keep_lent_pages: no model");
+  m->lent_pages.set(on != 0);
+  return 0;
+}
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);
 
 namespace {
@@ -1535,7 +1617,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->weights = m->bytes;
   {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
-    out->workspace = m->prefill_bytes + m->qsa_stage_held.load(std::memory_order_acquire) +
+    out->workspace = m->prefill_bytes + m->loan_prefill_bytes.load(std::memory_order_relaxed) +
+                     m->qsa_stage_held.load(std::memory_order_acquire) +
                      m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
                      m->prefill_pos3d_cap * sizeof(int32_t);
@@ -1895,6 +1978,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }
   int copy_i = 0, copy_streamed = 0;
+  s->max_pass_rows = kMaxPrefillRows;
+  s->ring_snap_cap = kMaxPrefillRows;
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
@@ -1930,6 +2015,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (ring > 0) {
         b.ring = positions = ring;
         s->dring.init(ring, dflash->window);
+        s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
     } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && m->opt.kernels.mtp_window > 0 &&
                (long long)s->cap > 8ll * m->opt.kernels.mtp_window) {
@@ -1946,6 +2032,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.ring = positions = ring;
         }
       }
+    }
+    if (b.swa_ring) {
+      const int win = b.window > 0 ? b.window : k.window;
+      s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
     }
     // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
     // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:
@@ -1970,6 +2060,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const int rows = std::max({s->rows_cap, FLYX_ROUND_SLOTS * m->wide_rows, m->wide_rows, FLYX_MAX_ROWS,
                                  m->eagle4_block >= 0 ? kEagleSlots : 0});
       c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;
+      // A pass of more rows than rows_cap would write past the ring's tail: a temporary plan's passes (a prefill
+      // loan's) run as one only up to it here.
+      s->max_pass_rows = std::min(s->max_pass_rows, s->rows_cap);
       c.wide_rows = std::max(m->wide_rows, FLYX_MAX_ROWS);
       c.window = m->opt.qsa_window;
       const long long given = s->device_positions >= 0 && s->device_positions < s->max_ctx
@@ -1993,6 +2086,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const int scale_floats = k.fp8 ? k.nkv : 0;  // the scales go where the positions go
       const int layer_i = copy_i;
       const bool use_pageable = strata && nh_most > 0 && is_pageable(layer_i);
+      if (use_pageable)
+        s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, page_ring_tail - 64));
       const flyx_seq::Tiered tk =
           s->tiered_alloc(s->cap, b.row, 0, parity, scale_floats, use_pageable, page_ring_tail, page_eligible);
       const flyx_seq::Tiered tv =
@@ -2576,7 +2671,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
   }
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
-  if (m->wide_rows > FLYX_MAX_ROWS || m->need.index_group) s->P_shift = s->alloc<DevParams>(1);
+  s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
   const int logit_cols = std::max(V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0) ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;

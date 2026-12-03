@@ -93,7 +93,9 @@ public:
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
               const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
   void load_profile();
-  void request_boundary(bool begin, cudaStream_t stream);
+  // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
+  // where it is not set (another request open, or no residency changes: set_resident refuses either way).
+  bool request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
@@ -177,6 +179,10 @@ private:
     bool is_scale = false;
     uint8_t* data = nullptr;
     std::vector<uint8_t> hot;
+    // Pages evicted by set_resident() since the last promote(), in eviction order (LIFO). Returning a temporary
+    // prefill loan before promote() runs restores these exact pages so gate/up/down stay aligned across 2 MiB VMM
+    // pages and pending ColdPrompt expert exchanges (start_rounds) pack hot experts cleanly.
+    std::vector<size_t> lent_pages;
     bool host_reads = false;  // its host pages readable by the CPU (start_hybrid, promote)
     std::vector<MappedExpertPair::PromptPlane*> views;
   };
@@ -293,6 +299,7 @@ private:
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
+  std::atomic<bool> prefill_barrier_{false};
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
   std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication

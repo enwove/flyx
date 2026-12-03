@@ -698,7 +698,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
     }
     const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
-    const int cap = ps.round ? m->wide_rows : m->prefill_rows;
+    const int cap = ps.round ? m->wide_rows : ps.p->max_rows;
     const int chunk = std::max(1, cap / C);
     for (int r0 = 0; r0 < R; r0 += chunk) {
       const int cnt = std::min(chunk, R - r0);
@@ -754,9 +754,25 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       hc_rows(FLYX_HC_COLLAPSE, rv.b.mx, nullptr, rv.b.hc_wide, nullptr, rv.b.proj, R, C, H, st);
       gemm(rv.b.mx, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
     }
-    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr,
-              0, CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+    auto mtp_attn_prep = [&]() {
+      const int ring_span = kv.ring > 0 ? std::max(1, kv.ring - kv.sink) : R;
+      if (!ps.round && kv.ring > 0 && R > ring_span) {
+        for (int r0 = 0; r0 < R; r0 += ring_span) {
+          const int cnt = std::min(ring_span, R - r0);
+          shift_params(s->P, s->P_shift, r0, st);
+          const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
+          attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd,
+                    a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt,
+                    s->P_shift, sel, ps.round, rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0,
+                    CanvasKeys{}, a.mrope(mpos));
+        }
+      } else {
+        attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w,
+                  a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf,
+                  kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+      }
+    };
+    mtp_attn_prep();
     return;
   }
   if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
@@ -781,9 +797,21 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   hring_put(s->P, sel, ps.round, rv.b.mhn, H, R, s->ring, H, st);
   gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.mx, H, R, false, L);
   norm_project(rv.b.mx, rv.b.h, rv.b.proj, rv.ld_proj, R, a.norm, a.w_in, a.n_in(), H, L, fused);
-  attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-            a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
-            CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+  const int ring_span = kv.ring > 0 ? std::max(1, kv.ring - kv.sink) : R;
+  if (!ps.round && kv.ring > 0 && R > ring_span) {
+    for (int r0 = 0; r0 < R; r0 += ring_span) {
+      const int cnt = std::min(ring_span, R - r0);
+      shift_params(s->P, s->P_shift, r0, st);
+      const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
+      attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w,
+                a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, s->P_shift, sel, ps.round,
+                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope(mpos));
+    }
+  } else {
+    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
+              CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+  }
 }
 
 // fused: the producers write the next GEMM's input already rounded (split for 1..16 rows,
@@ -1916,43 +1944,70 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       kv.vqs = kb.vqs + goff;
     }
   }
-  const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                          rep_stride, kSlotCur, sc.channels, a.conv};
-  rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
-                rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
-                a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
-                rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr,
-                ko.attn_prep_warp && !ps.round);
-  if (use_stage) {
-    const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
-    CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
-    CK(cudaMemcpyAsync(kb.vq + woff, stg_vq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
-    if (stage_grids) {
-      CK(cudaMemcpyAsync(kb.kqs + goff, stg_kqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
-      CK(cudaMemcpyAsync(kb.vqs + goff, stg_vqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
-    }
-  }
-
-  const bool split = fused && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
   const bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 && !ps.reads_copy(kb);
-  // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows).
+  const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
+                          rep_stride, kSlotCur, sc.channels, a.conv};
+  const int swa_span = kb.swa_ring ? std::max(1, kb.ring - a.window) : R;
+  const bool chunk_swa = !ps.round && kb.swa_ring && R > swa_span && !fuse_kv_sc && !use_stage && !kb.vk &&
+                         !ps.reads_copy(kb) && !q8_out;
+  const bool split = !chunk_swa && fused && !a.w_o.q8_inputs() && q_dim % 64 == 0;
+  // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
+  // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
   bool q8_flash = false;
-  if (ps.reads_cache(kb)) {
-    if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
-      rel_attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, q_dim);
-    } else {
-      const bool direct_kv = s->reads_direct(kb, R, ps.round);
-      q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
-                 a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) && ko.attention != kAttnSplit &&
-                 ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
-      if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
-      rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink, nh,
-                    rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,
-                    split || q8_out || q8_flash ? nullptr : rv.b.act, q_dim, rv.b.part,
-                    ps.round ? kRoundSplits : kPrefillSplits, L, 0, {}, q8_out || q8_flash);
-      if (kb.vk && !direct_kv) s->stage_after(kb, st);
+  if (chunk_swa) {
+    // Sub-chunk prep + attention within the SWA ring's headroom so parallel writes never overwrite live window keys;
+    // keep every sub-chunk > FLYX_MAX_ROWS when R > FLYX_MAX_ROWS so launch_rel_flash stays bit-identical (Class K).
+    for (int r0 = 0; r0 < R;) {
+      int cnt = std::min(swa_span, R - r0);
+      if (R > FLYX_MAX_ROWS && swa_span >= 2 * (FLYX_MAX_ROWS + 1) && R - (r0 + cnt) > 0 &&
+          R - (r0 + cnt) <= FLYX_MAX_ROWS) {
+        cnt = R - r0 - (FLYX_MAX_ROWS + 1);
+      }
+      rel_attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, rv.b.kv_conv + size_t(r0) * kv_dim, kv_dim,
+                    rv.b.kv_conv + size_t(R + r0) * kv_dim, kv_dim, rv.b.proj + size_t(r0) * rv.ld_proj + 2 * q_dim,
+                    rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps, a.log_scale_floor,
+                    a.log_scale_alpha, nh, nkv, hd, dr, cnt, s->P, kPosPosition, is_swa,
+                    rv.b.qbuf + size_t(r0) * q_dim, rv.b.rel_q + size_t(r0) * nh * dr, kv, st, r0, 0, nullptr,
+                    ko.attn_prep_warp);
+      rel_attention(rv.b.qbuf + size_t(r0) * q_dim, rv.b.rel_q + size_t(r0) * nh * dr, kv, a.rel_bias,
+                    rv.b.sink + size_t(r0) * nh, nh, rv.b.proj + size_t(r0) * rv.ld_proj + q_dim, rv.ld_proj, nh, nkv,
+                    hd, dr, a.rel_extent, a.window, cnt, s->P, rv.b.act + size_t(r0) * q_dim, q_dim, rv.b.part,
+                    kPrefillSplits, L, r0, {}, false);
+      r0 += cnt;
+    }
+  } else {
+    rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
+                  rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
+                  a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
+                  rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr,
+                  ko.attn_prep_warp && !ps.round);
+    if (use_stage) {
+      const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
+      CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+      CK(cudaMemcpyAsync(kb.vq + woff, stg_vq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+      if (stage_grids) {
+        CK(cudaMemcpyAsync(kb.kqs + goff, stg_kqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
+        CK(cudaMemcpyAsync(kb.vqs + goff, stg_vqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
+      }
+    }
+
+    if (ps.reads_cache(kb)) {
+      if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
+        rel_attn_windows(ps, a, kb, windows, split ? nullptr : rv.b.act, q_dim);
+      } else {
+        const bool direct_kv = s->reads_direct(kb, R, ps.round);
+        q8_flash = ko.attn_out_q8 && fused && !ps.round && !L.round_rows && R > FLYX_MAX_ROWS && !split &&
+                   a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) &&
+                   ko.attention != kAttnSplit && ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
+        if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
+        rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink,
+                      nh, rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,
+                      split || q8_out || q8_flash ? nullptr : rv.b.act, q_dim, rv.b.part,
+                      ps.round ? kRoundSplits : kPrefillSplits, L, 0, {}, q8_out || q8_flash);
+        if (kb.vk && !direct_kv) s->stage_after(kb, st);
+      }
     }
   }
   if (ps.reads_copy(kb)) {
@@ -3010,8 +3065,17 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
       gemm(rv.b.cx, H, l.w_k_ctx, nkv * hd, H, rv.b.ckv, rv.ld_ckv, R, false, L);
       gemm(rv.b.cx, H, l.w_v_ctx, nkv * hd, H, rv.b.ckv + nkv * hd, rv.ld_ckv, R, false, L);
     }
-    draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
-                 kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+    if (!ps.round && kv.ring > 0 && R > kv.ring) {
+      for (int r0 = 0; r0 < R; r0 += kv.ring) {
+        const int cnt = std::min(kv.ring, R - r0);
+        shift_params(s->P, s->P_shift, r0, st);
+        draft_ctx_kv(rv.b.ckv + size_t(r0) * rv.ld_ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv,
+                     hd, cnt, s->P_shift, sel, ps.round, kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+      }
+    } else {
+      draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
+                   kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+    }
   }
 }
 
@@ -3149,8 +3213,18 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   const Launch& L = rv.L;
   gemm(rv.b.feats + b.feats_offset, rv.ld_feats, b.fc, H, F, rv.b.cx, H, R, false, L);
   norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, R, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
-  draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, R, s->P,
-               ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+  if (!ps.round && kv.ring > 0 && R > kv.ring) {
+    for (int r0 = 0; r0 < R; r0 += kv.ring) {
+      const int cnt = std::min(kv.ring, R - r0);
+      shift_params(s->P, s->P_shift, r0, st);
+      draft_ctx_kv(rv.b.ckv + size_t(r0) * rv.ld_ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(),
+                   b.nkv, b.hd, cnt, s->P_shift, kPosPosition, false, kv.k16(), kv.v16(), kv.layer_stride, st,
+                   kv.ring);
+    }
+  } else {
+    draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, R, s->P,
+                 ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+  }
 }
 
 // The selector's table over the slots the tree reaches (slots - 1 at most: the last slot never has candidates after

@@ -31,7 +31,9 @@ class OffloadRuntime {
   void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream` (ExpertAddressSpace::start_rounds).
   void start_rounds(cudaStream_t stream);
-  void request_boundary(bool begin, cudaStream_t stream);
+  // A request's begin (1) or end (0), or the sole open request's prefill quiescence barrier (2): false where the
+  // barrier was not set (another request open, or no mapped residency to move), true otherwise.
+  bool request_boundary(int begin, cudaStream_t stream);
   // set_expert_residency (ABI 62): 1 refused (a request open), 2 never for this load (no mapped experts), 0 moved
   // (experts -1: would move, nothing moved).
   int set_expert_residency(flyx_bmodel* m, int experts, flyx_residency_cost* out);

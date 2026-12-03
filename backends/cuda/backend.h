@@ -315,7 +315,7 @@ struct BackendOptions {
   // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
   // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
   uint64_t host_room = 0;
-  // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 75; 1: plain decoding,
+  // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 76; 1: plain decoding,
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
@@ -699,6 +699,28 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
 // Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
 void prefill_vmm_reclaim(flyx_bmodel* m);
 
+// keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
+// its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
+// loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
+// and cudaMemGetInfo's alike, unchanged 5 s later), and placed the 8 MiB pieces of a workspace taken again past it in
+// host memory: Inkling-2-Mini NVFP4, a 32K-token prompt, 2048-row loan passes, RTX 5070 Ti 16 GB, driver 610.88: 17 and
+// 18 of the workspace's 39 chunks of 32 MiB written at 40 to 150 GB/s, not some 800, its first pass 41.7 s, not 0.2.
+// Each a granule's handle, unmapped; off frees them.  Its lock is taken last.
+struct LentPages {
+  std::mutex mu;
+  bool on = false;
+  std::vector<unsigned long long> handles;
+  LentPages() = default;
+  LentPages(const LentPages&) = delete;
+  LentPages& operator=(const LentPages&) = delete;
+  ~LentPages() { set(false); }
+  void set(bool keep);                // off: the kept pages freed
+  bool take(unsigned long long* h);   // a kept page, if any
+  bool keep(unsigned long long h);    // kept (while on); false: the caller frees it
+  size_t kept();                      // the pages kept
+  void free_kept();                   // the pages kept freed, keeping on (runtime/tiers.cpp, as the above)
+};
+
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
 // mapped at every offset, for a sequence that is only captured, never run (graphs.cpp count_round_graphs).
@@ -708,6 +730,7 @@ struct DevicePieces {
   size_t mapped = 0;  // of it mapped so far (what release unmaps)
   std::vector<unsigned long long> handles;
   bool granule_mappings = false;
+  LentPages* lent = nullptr;  // release() gives the handles to it while it keeps pages (lent_pages_range)
   DevicePieces() = default;
   DevicePieces(const DevicePieces&) = delete;
   DevicePieces& operator=(const DevicePieces&) = delete;
@@ -721,6 +744,9 @@ struct DevicePieces {
 void* device_pieces(size_t bytes, DevicePieces* out);
 void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
+// `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
+// them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
+void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
 // Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
@@ -748,8 +774,9 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
 // location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
-// at quiescence (no round reads the page).
-void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
+// new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
 // The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
 // first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
 // refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
@@ -914,6 +941,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
+  std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
+  flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
+  int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
+  size_t prefill_tok_host_cap = 0;
   // Shared prefill staging for QSA layers' host K/V ([sink, base) in 1 or 2 slots, double-buffered across QSA layers):
   // allocated with prefill buffers (and priced in prefill_rows_bytes), released when decode rounds run, re-acquired on
   // wide prefill passes under prefill_mu.
@@ -977,6 +1008,7 @@ struct flyx_bmodel : ModelAllocations {
   ~flyx_bmodel() {
     batch.reset();  // its graphs and stream before the memory they use
     if (prefill_ev) cudaEventDestroy(prefill_ev);
+    if (prefill_tok_host) cudaFreeHost(prefill_tok_host);
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
@@ -1099,6 +1131,12 @@ struct flyx_plan {
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
   bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
   bool adaptive() const { return checkpoints.size() > 1; }
+  // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
+  // touching the shared ones: in device pieces where the driver maps them (loan_pieces), else one allocation.
+  void* loan_alloc = nullptr;
+  size_t loan_bytes = 0;
+  std::unique_ptr<flyx::cuda::DevicePieces> loan_pieces;
+  flyx::cuda::RowBufs loan_bufs{};
 };
 
 namespace flyx::cuda {
@@ -1177,8 +1215,14 @@ struct flyx_seq {
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
-  // window rings; pass_cap: the rows of a prefill pass at most.
+  // window rings; pass_cap: the rows of a prefill pass of the model's shared buffers at most (a temporary plan's, a
+  // prefill loan's, runs as one up to max_pass_rows).
   int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
+  // The most rows one pass run as one takes on this session (a pageable K/V layer's ring of slots holds that many,
+  // beside its recent window), and the most rows a pass may run past its intra-pass snapshot before a window ring wraps
+  // over the window there: what seq_limits reports, each at least rows_cap.
+  int max_pass_rows = flyx::cuda::kMaxPrefillRows;
+  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -1996,6 +2040,11 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int f
 int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
 // The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
 int layer_major_sub_rows(const flyx_bmodel* m);
+// The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
+// temporary plan (a prefill loan's own row buffers hold no layer-major banks: its passes run as one).
+inline int layer_major_rows_of(const flyx_plan* p) { return p->loan_alloc ? 0 : p->m->layer_major.sub_rows; }
+int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
+void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
@@ -2108,6 +2157,8 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n);
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
+int seq_limits(flyx_seq* s, flyx_seq_limits* out);
+int keep_lent_pages(flyx_bmodel* m, int32_t on);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);

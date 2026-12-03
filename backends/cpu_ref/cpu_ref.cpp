@@ -3237,6 +3237,8 @@ const flyx_backend_api kApi = {
     nullptr,  // estimate_cold_routes: no CPU path
     nullptr,  // measure_attention: no copy to measure
     nullptr,  // qsa_fetch_rate: no host store
+    nullptr,  // seq_limits: a pass is bounded by its plan's rows only
+    nullptr,  // keep_lent_pages: it moves no pages
 };
 
 }  // namespace

@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -33,6 +35,7 @@ namespace flyx::cuda {
 namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
+size_t room_calls = 0;    // device_room's checks: device memory asked of the driver
 cudaError_t allocation_error = cudaSuccess;
 int stream_calls = 0;
 int stream_fail_at = 0;  // 1-indexed call to fail (0 = none)
@@ -184,6 +187,46 @@ void oom_paths() {
   refuse_room = true;
   require(lower(&m, &prefill, &plan) == FLYX_ERR_OOM && !plan, "prefill slab OOM through lower");
   refuse_room = false;
+
+  // A temporary plan's own buffers (flyx_program::temporary, a prefill loan's) in device pieces where the driver maps
+  // them, as the shared ones are: on Windows one allocation keeps kPagedFloor free and pieces kPiecesFloor, so one
+  // allocation failed where the room a loan made held the pieces.  Here one allocation is refused, pieces are not.
+  if (vmm_supported()) {
+    flyx_program wide = prefill;
+    wide.max_rows = 256;
+    wide.temporary = 1;
+    flyx_plan* tmp = nullptr;
+    allocation_error = cudaErrorMemoryAllocation;
+    const int rc = lower(&m, &wide, &tmp);
+    allocation_error = cudaSuccess;
+    const size_t held = m.loan_prefill_bytes.load();
+    require(rc == 0 && tmp && tmp->loan_pieces && tmp->loan_bytes == held && held % vmm_granularity() == 0 &&
+                m.prefill_rows <= 32,
+            "a temporary plan's buffers in device pieces, one allocation refused");
+    if (tmp) plan_free(tmp);
+    require(m.loan_prefill_bytes.load() == 0, "a temporary plan's pieces freed with it");
+  }
+
+  // The pass cap, 16,384 rows (kMaxPrefillRows): a prefill loan's widest pass on real checkpoints was 13,312 rows.  A
+  // temporary plan of the cap lowers; one row more is refused, shared or temporary.
+  {
+    flyx_program at_cap = prefill;
+    at_cap.max_rows = 16384;
+    at_cap.temporary = 1;
+    flyx_plan* p = nullptr;
+    require(lower(&m, &at_cap, &p) == 0 && p, "a temporary plan of 16,384 rows lowers");
+    plan_free(p);
+    flyx_program over = prefill;
+    over.max_rows = 16385;
+    for (const int temporary : {0, 1}) {
+      over.temporary = temporary;
+      p = nullptr;
+      const int rc = lower(&m, &over, &p);
+      if (p) plan_free(p);
+      require(rc != 0 && !p && g_error.find("take 16384 at most") != std::string::npos,
+              "a prefill pass of 16,385 rows refused at lowering, naming the cap (#124's message)");
+    }
+  }
 
   // A session's device arena, in pieces where the driver maps memory (device_pieces) or else one allocation, and the
   // counting sequence's single piece (device_alias): each asks device_room first.
@@ -738,6 +781,65 @@ void mapped_plane_alignment() {
     require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0 && m->bytes == initial_bytes,
             "shrink residency 6 -> 3 restores exact initial bytes");
     check_prefix(expect_r3, "set_resident(3) restores slots 0..2 resident across every plane");
+    api->close(m);
+  }
+
+  {  // keep_lent_pages (ABI 75), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
+     // temporary plan's buffers map them and ask the device for no room, the rest is freed; its plan_free keeps them
+     // again and the return's grow takes them back, asking room only for the pages the buffers did not hold.  Without
+     // it the lend frees its pages and the buffers take new memory, which Windows placed partly in host memory
+     // (LentPages: the loan's passes some 190 times slower).
+    flyx_open_options opts{};
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    opts.gpu_experts_plus_one = flyx_encode_cap(6);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts for lent pages");
+    require(api->keep_lent_pages != nullptr, "the CUDA backend keeps a loan's lent pages (keep_lent_pages)");
+    const flyx_node nodes[] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 1, 0}};
+    flyx_program wide{FLYX_PHASE_PREFILL, 0, 16, 3, nodes, 0, nullptr, 0};
+    wide.temporary = 1;
+    const size_t bytes_at_6 = m->bytes;
+
+    require(api->keep_lent_pages(m, 1) == 0, "keep_lent_pages on");
+    flyx_residency_cost cost{};
+    require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 0, "lend: residency 6 -> 3");
+    const size_t lent = m->lent_pages.kept();
+    require(lent == cost.pages, "the lend keeps every device page it frees");
+    std::set<unsigned long long> lent_handles;
+    {
+      std::lock_guard<std::mutex> lock(m->lent_pages.mu);
+      lent_handles.insert(m->lent_pages.handles.begin(), m->lent_pages.handles.end());
+    }
+    size_t rooms = room_calls;
+    flyx_plan* tmp = nullptr;
+    require(api->lower(m, &wide, &tmp) == 0 && tmp && tmp->loan_pieces, "a loan's temporary plan lowers");
+    const auto& ws = tmp->loan_pieces->handles;
+    require(!ws.empty() && ws.size() <= lent, "the fixture's workspace fits in the lent pages");
+    require(std::all_of(ws.begin(), ws.end(), [&](unsigned long long h) { return lent_handles.count(h) != 0; }),
+            "the workspace maps the lent device pages");
+    require(room_calls == rooms, "the workspace asks the device for no room (no memory taken again)");
+    require(m->lent_pages.kept() == 0, "the lent pages the workspace leaves are freed once it is made");
+    require(api->keep_lent_pages(m, 0) == 0 && api->keep_lent_pages(m, 1) == 0, "keep off, and on for the return");
+
+    const std::set<unsigned long long> ws_handles(ws.begin(), ws.end());
+    api->plan_free(tmp);
+    require(m->lent_pages.kept() == ws_handles.size(), "the freed workspace's pages kept for the return");
+    rooms = room_calls;
+    require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages == lent && m->bytes == bytes_at_6,
+            "return: residency 3 -> 6");
+    require(room_calls - rooms == lent - ws_handles.size(),
+            "the return asks room only for the pages the workspace did not hold");
+    require(m->lent_pages.kept() == 0, "the return takes every kept page back");
+    require(api->keep_lent_pages(m, 0) == 0, "keep_lent_pages off");
+
+    // Off: the lend frees its pages and the workspace takes new memory, as before the ABI.
+    require(api->set_expert_residency(m, 3, &cost) == 0 && m->lent_pages.kept() == 0, "a lend unkept frees its pages");
+    rooms = room_calls;
+    tmp = nullptr;
+    require(api->lower(m, &wide, &tmp) == 0 && tmp && room_calls > rooms, "an unkept workspace asks for room");
+    api->plan_free(tmp);
+    require(m->lent_pages.kept() == 0 && api->set_expert_residency(m, 6, &cost) == 0 && m->bytes == bytes_at_6,
+            "an unkept workspace's pages freed, the return made");
     api->close(m);
   }
 
@@ -4583,6 +4685,7 @@ void ddr_handoff_bounded_cancel() {
 }  // namespace
 
 void test_device_room(size_t) {
+  ++room_calls;
   if (refuse_room) throw OutOfDeviceMemory("injected device reservation refusal");
   if (room_error) throw std::runtime_error("injected device reservation error");
 }

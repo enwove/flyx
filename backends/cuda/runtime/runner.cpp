@@ -499,47 +499,80 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   const int32_t n = in->n;
   const int sample_last = sample != nullptr;
   if (p->phase != FLYX_PHASE_PREFILL) return fail("not a prefill plan");
-  if (n <= 0 || n > p->max_rows || n > s->pass_cap) return fail("prefill chunk size out of range");
+  // A pass of the shared buffers takes the session's pass_cap at most; a temporary plan's (a prefill loan's) runs as one
+  // up to what its rings hold (seq_limits' max_rows).
+  if (n <= 0 || n > p->max_rows || n > (p->loan_alloc ? s->max_pass_rows : s->pass_cap))
+    return fail("prefill chunk size out of range");
+  // A snapshot prefill_snapshot asked for further back than the session's rings keep its window (seq_limits'
+  // max_snap_lag): refused, never dropped (its checkpoint would hold the pass end's state).
+  const int align = s->m->prefill_align;
+  if (align > 1 && s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0 &&
+      s->position + n - s->want_snap > s->ring_snap_cap) {
+    const int lag = s->position + n - s->want_snap;
+    s->want_snap = -1;
+    return fail("prefill: the snapshot asked for at " + std::to_string(s->position + n - lag) + " lies " +
+                std::to_string(lag) + " rows before the pass end, past the session's " +
+                std::to_string(s->ring_snap_cap) + " (seq_limits)");
+  }
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   return guarded([&] {
     check_idle(s);  // also guarantees the staging buffer is free
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
-    // Borrow the model's prefill buffers for this pass: after any previous prefill or strata session using the slab.
+    // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> lock(m->prefill_mu);
-    save_prefill_owner(m);
-    m->prefill_owner = nullptr;
+    RowBufs* bufs = p->loan_alloc ? &p->loan_bufs : &m->prefill_bufs;
+    if (!p->loan_alloc) {
+      save_prefill_owner(m);
+      m->prefill_owner = nullptr;
+    }
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
-    if (m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    if (!p->loan_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }
-    std::memcpy(s->tok_host, in->tokens, sizeof(int) * size_t(n));
-    CK(cudaMemcpyAsync(m->prefill_bufs.tokens, s->tok_host, sizeof(int) * size_t(n), cudaMemcpyHostToDevice, s->st));
+    int* tok_stage = s->tok_host;  // pass_cap rows
+    if (n > s->pass_cap) {
+      if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
+      if (size_t(n) > m->prefill_tok_host_cap) {
+        if (m->prefill_tok_host) {
+          CK(cudaFreeHost(m->prefill_tok_host));
+          m->prefill_tok_host = nullptr;
+          m->prefill_tok_host_cap = 0;
+        }
+        CK(cudaHostAlloc(&m->prefill_tok_host, size_t(n) * sizeof(int), cudaHostAllocDefault));
+        m->prefill_tok_host_cap = size_t(n);
+      }
+      tok_stage = m->prefill_tok_host;
+    }
+    std::memcpy(tok_stage, in->tokens, sizeof(int) * size_t(n));
+    CK(cudaMemcpyAsync(bufs->tokens, tok_stage, sizeof(int) * size_t(n), cudaMemcpyHostToDevice, s->st));
     s->meta[flyx_round_slot(s->round)].valid = false;
     // A multiple of prefill_align inside the pass (the pass then ends past it): the last one, or prefill_snapshot's;
     // its GDN state and window go to the round slot after the current one, for checkpoint() (the bits a pass ending
     // there gives: numerics.md, K).  That slot held the oldest round's start; it is no longer a rollback source.
-    const int align = m->prefill_align;
     const bool suppress = s->want_snap == FLYX_PREFILL_SNAP_NONE;
     const bool wanted = s->want_snap >= s->position && s->want_snap < s->position + n && s->want_snap % align == 0;
     const int boundary = suppress ? -1 : wanted ? s->want_snap : (s->position + n) / align * align;
     s->want_snap = -1;
     s->snap_pos = -1;
-    s->pass_snap = align > 1 && boundary >= s->position && boundary < s->position + n ? boundary : -1;
+    s->pass_snap = align > 1 && boundary >= s->position && boundary < s->position + n &&
+                           (s->position + n - boundary) <= s->ring_snap_cap
+                       ? boundary
+                       : -1;
     if (s->pass_snap >= 0) {
       s->snap_slot = flyx_round_slot(s->round + 1);
       s->meta[s->snap_slot].valid = false;
       s->snap_rope_delta = in->has_snap_rope_delta ? in->snap_rope_delta : s->rope_delta;
     }
     Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
-    ps.v = rows_of(s, &m->prefill_bufs);  // the prefill buffers it borrows
+    ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
-    const int sub_rows = m->layer_major.sub_rows;
+    const int sub_rows = layer_major_rows_of(p);  // 0: the pass runs as one (a temporary plan's always)
     const int subs = sub_rows > 0 && n > sub_rows ? layer_major_subs(n, sub_rows) : 0;
     std::vector<int> embed_lo;
     std::vector<int32_t> sub_rows_of;  // kept alive until the copy below is done (sync_stream at the end)
@@ -641,7 +674,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       s->params_host->rope_delta = s->rope_delta;
       CK(cudaMemcpyAsync(&s->P->rope_delta, &s->params_host->rope_delta, sizeof(int), cudaMemcpyHostToDevice, s->st));
     }
-    prefill_done(s->P, n, m->prefill_bufs.choice, sample_last, s->ring_dev, s->G, s->reply, s->st);
+    prefill_done(s->P, n, bufs->choice, sample_last, s->ring_dev, s->G, s->reply, s->st);
     CK(cudaEventRecord(m->prefill_ev, s->st));
     s->position += n;
     if (s->head_captured) s->head_pos = s->position;
@@ -685,7 +718,11 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 }
 
 int request_boundary(flyx_seq* s, int32_t begin) {
-  if (!s) return 0;
+  if (!s) return begin == 2 ? 1 : 0;
+  if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
+    if (!s->m->offload) return 1;  // no barrier: nothing here moves residency
+    return guarded([&] { return s->m->offload->request_boundary(2, s->st) ? 0 : 1; });
+  }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
   return guarded([&] {
     if (begin && s->m->opt.bus_bill) {
@@ -699,7 +736,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       if (!begin) s->bus_bill->end_decode();
       s->bus_bill->mark(s);
     }
-    if (s->m->offload) s->m->offload->request_boundary(begin != 0, s->st);
+    if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
     if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     if (!begin && s->bus_bill) {
       s->bus_bill->publish(s->m->verbose);
@@ -2531,6 +2568,14 @@ int checkpoint(flyx_seq* s, int32_t c) {
 int prefill_snapshot(flyx_seq* s, int32_t pos) {
   if (!s) return no_sequence("prefill_snapshot");
   s->want_snap = pos;
+  return 0;
+}
+
+int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
+  if (!s) return no_sequence("seq_limits");
+  if (!out) return fail("seq_limits: null output");
+  out->max_rows = s->max_pass_rows;
+  out->max_snap_lag = s->ring_snap_cap;
   return 0;
 }
 
