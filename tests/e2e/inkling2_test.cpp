@@ -1695,6 +1695,79 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
   }
 }
 
+// Numerics class R on a wide lookup round (backend option wide=1: 17 to FLYX_MAX_WIDE_ROWS rows of one sequence):
+// after the prompt, a lookup round of 31, 47 or 63 given drafts (plain decoding's own continuation, so every row is
+// accepted) gives plain decoding's tokens, and the two plain rounds after it the logits plain decoding has at those
+// positions, bit for bit: what the round's rows left in the caches is what the plain rounds of those rows leave
+// (the head's logits of a wide round's own rows are not kept a row each).  opts: both engines'.
+void test_wide_round_rows(const std::filesystem::path& path, const std::string& what,
+                          const std::vector<int32_t>& prompt, const std::string& opts) {
+  auto plain = load_engine(path.string(), "cuda", {.prefill_chunk = 64, .backend_opts = "head_cert=0," + opts});
+  auto wide = load_engine(path.string(), "cuda",
+                          {.speculative = true,
+                           .lookup = true,
+                           .prefill_chunk = 64,
+                           .backend_opts = "head_cert=0,wide=1," + opts});
+  const int vocab = plain->model().desc().vocab, prefix = int(prompt.size());
+  constexpr int kAfter = 2;  // plain rounds after the wide one
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  flyx_round_result r{};
+  auto start = [&](Engine& e, Session& s) {
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+    if (e.api()->prefill(e.prefill_plan(), s.seq(), prompt.data(), prefix, &g) || e.api()->read(s.seq(), &r))
+      throw std::runtime_error(e.api()->last_error());
+  };
+  // A plain round of the engine's session: its token, and its logits after `to`.
+  auto plain_round = [&](Engine& e, Session& s, std::vector<float>* to) {
+    if (e.api()->launch(e.round_plan(0), s.seq(), &g) || e.api()->read(s.seq(), &r))
+      throw std::runtime_error(e.api()->last_error());
+    to->resize(to->size() + size_t(vocab));
+    if (e.api()->logits(s.seq(), 0, to->data() + to->size() - vocab)) throw std::runtime_error(e.api()->last_error());
+    return r.n_tokens == 1 ? r.tokens[0] : -1;
+  };
+  // Plain decoding: the prompt's token, then a round a row; round i's logits at alone[i * vocab].
+  std::vector<int32_t> tokens;
+  std::vector<float> alone;
+  {
+    Session s(plain.get());
+    start(*plain, s);
+    tokens.assign(r.tokens, r.tokens + r.n_tokens);
+    for (int i = 0; i < FLYX_MAX_WIDE_ROWS + kAfter; ++i) tokens.push_back(plain_round(*plain, s, &alone));
+  }
+  int wide_rounds = 0;
+  for (size_t k = 0; k < wide->lookup_widths().size(); ++k) {
+    const int width = wide->lookup_widths()[k];
+    if (width < FLYX_MAX_ROWS) continue;
+    ++wide_rounds;
+    Session s(wide.get());
+    start(*wide, s);
+    bool same = r.n_tokens == 1 && r.tokens[0] == tokens[0];
+    flyx_gen_params given = g;
+    given.drafts = tokens.data() + 1;
+    given.n_drafts = width;
+    given.drafts_at = prefix + 1;
+    if (wide->api()->launch(wide->lookup_plan(k), s.seq(), &given) || wide->api()->read(s.seq(), &r))
+      throw std::runtime_error(wide->api()->last_error());
+    same = same && r.n_accepted == width && r.n_tokens == width + 1 &&
+           std::equal(r.tokens, r.tokens + r.n_tokens, tokens.begin() + 1);
+    // The rounds after it: plain decoding's rounds width + 1 and width + 2.
+    std::vector<float> after;
+    bool tokens_after = true;
+    for (int i = 0; i < kAfter; ++i)
+      tokens_after = plain_round(*wide, s, &after) == tokens[size_t(width + 2 + i)] && tokens_after;
+    const bool logits_after =
+        std::memcmp(after.data(), alone.data() + size_t(width + 1) * vocab, after.size() * sizeof(float)) == 0;
+    check(same && tokens_after && logits_after,
+          what + ": a wide round of " + std::to_string(width + 1) +
+              " rows gives plain decoding's tokens, and the plain rounds after it its logits bit for bit" +
+              (same ? "" : " (NOT the round's tokens: " + std::to_string(r.n_accepted) + " drafts accepted)") +
+              (logits_after ? "" : " (NOT the logits after it)"));
+  }
+  check(wide_rounds == 3, what + ": lookup rounds of 31, 47 and 63 drafts lowered");
+}
+
 // Numerics class K with experts on the CPU: a prompt pass of more than 16 rows stages its cold experts to the GPU's
 // prompt kernels whatever expert_prefill_min says, so the prompt's last row has the same logits after one pass of 56
 // rows as after passes of 32 and 24 rows (with the threshold at 32, the 24-row pass once kept them on the CPU).
@@ -5754,6 +5827,10 @@ int main(int argc, char** argv) {
           check(want_untabled.size() == 150 &&
                     same_tokens(fresh_gen(*untabled_drafted, prompt, 150, false), want_untabled),
                 what + ", far tiles, no GPU table: DSpark's rounds == the generic layers' plain decoding");
+          // A wide lookup round's rows (17 to 64 of one sequence, which the far kernel takes 16 at a time), with far
+          // tiles from the first and without the far kernel.
+          test_wide_round_rows(heads_gguf, what + ", far tiles", past, far);
+          test_wide_round_rows(heads_gguf, what + ", no far tiles", past, "attn_round_far=0");
         }
         // Its prompt passes (the kernels of this head shape through the layers), on this file and on one with its
         // heads whose every dense projection is Q8_0 beside NVFP4 and Q8_0 experts: over FP8 caches that file's

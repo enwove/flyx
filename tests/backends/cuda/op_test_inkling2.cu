@@ -6457,11 +6457,12 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
 
   const int n = int(specs.size());
   std::vector<int> first(specs.size());
-  int R = 0;
+  int R = 0, most = FLYX_MAX_ROWS;  // the launch's rows; the most rows of a sequence, a round's at least
   for (int i = 0; i < n; ++i) {
     R += specs[size_t(i)].gap;
     first[size_t(i)] = R;
     R += specs[size_t(i)].rows;
+    most = std::max(most, specs[size_t(i)].rows);
   }
   auto ring_of = [&](int i) { return specs[size_t(i)].ring >= 0 ? specs[size_t(i)].ring : c.ring; };
   float* d_qin = up(randv(size_t(R) * q_dim, 1.0));
@@ -6486,7 +6487,7 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
     __half2 *kqs = nullptr, *vqs = nullptr;
     KvRef kv() const { return KvRef{k, v, ks, vs}; }
   };
-  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(FLYX_MAX_ROWS) * ch_total;
+  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(most) * ch_total;
   std::vector<State> one(specs.size()), all(specs.size());
   std::vector<size_t> slots(specs.size());
   for (int i = 0; i < n; ++i) {
@@ -6557,13 +6558,14 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
   for (float* p : {q1, q2, out1, out2}) CK(cudaMemset(p, 0xff, q_floats * 4));  // NaN: rows of no sequence stay so
   CK(cudaMemset(r1, 0xff, r_floats * 4));
   CK(cudaMemset(r2, 0xff, r_floats * 4));
-  float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+  float *part1 = dev<float>(attention_partial_floats(most, nh, hd, splits)),
         *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
 
   // A launch a sequence: its rows of the launch's row buffers, its own cache, parameters, window and replay.
   std::vector<Q8Rows> q8_one(specs.size());
   std::vector<std::vector<uint8_t>> planes_one(specs.size());
-  const bool staged = counters && hd % 32 == 0;  // the fused outputs: the scratch's 8-bit rows and bf16 planes
+  // the fused outputs (a round's 16 rows at most): the scratch's 8-bit rows and bf16 planes
+  const bool staged = counters && hd % 32 == 0 && R <= FLYX_MAX_ROWS;
   for (int i = 0; i < n; ++i) {
     const RelSeqSpec& q = specs[size_t(i)];
     const State& s = one[size_t(i)];
@@ -6762,7 +6764,10 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
 // that wrap their rings), rows of no sequence between them; Inkling-2-Mini's head shape (k_rel_round_gqa, with its
 // counters and with its reducer kernel), the grouped kernel's and the per-head kernel's.  On the global shapes of
 // head dim 64 and more also sequences whose caches have a low-bit copy beside sequences whose caches have none (a
-// server's first session and its others): the copies' words and grids, byte for byte.
+// server's first session and its others): the copies' words and grids, byte for byte.  With the far kernel
+// (option attn_round_far) also a sequence of more rows than that kernel groups, the float32 kernel after the far
+// kernel instead of abreast of it, and a ring cache beside caches of a slot a position: one launch without the far
+// kernel, refused where a sequence's own launch has it.
 void test_inkling2_rel_seqs() {
   std::printf("inkling2 rel_attn_prep_seqs + rel_attention_seqs\n");
   const RelSeqsShape shapes[] = {
@@ -6799,6 +6804,11 @@ void test_inkling2_rel_seqs() {
         rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys", 30);
         // without dependent launches: the float32 kernel after the far kernel
         rel_seqs_case(c, fp8, true, true, sets[1].second, sets[1].first, 1, false);
+        // a sequence of more rows than the far kernel groups (20: its rows 16..19 a group of their own) among
+        // others, with the counters and with the reducer kernel
+        const std::vector<RelSeqSpec> long_seq = {{20, 5000}, {3, 2000, 1}, {9, 5100}};
+        rel_seqs_case(c, fp8, false, true, long_seq, "20 + 3 + 9 rows and one of none", 1);
+        rel_seqs_case(c, fp8, false, false, long_seq, "20 + 3 + 9 rows and one of none", 1);
         // a ring cache beside caches of a slot a position, without far tiles: one launch (with them: refused, below)
         rel_seqs_case(c, fp8, true, true, {{3, 5000}, {2, 300, 0, false, false, 0, 8192}, {4, 5200}},
                       "3 + 2 + 4 rows, the second sequence's cache a ring", 0);
@@ -6903,7 +6913,8 @@ struct RelRoundCase {
 };
 
 // far: 0, the float32 kernel's forms with every key its own (option attn_round_far=0); more, test_inkling2_rel_round_far's
-// checks with that many far tiles the least a row takes on tensor cores.
+// checks with that many far tiles the least a row takes on tensor cores.  rows: a round's 1 to 16, or a wide round's
+// up to FLYX_MAX_WIDE_ROWS (float32 rows only: the fused 8-bit rows are a round's of 16 rows or fewer).
 void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, bool sink_inf = false, int far = 0) {
   constexpr int hd = 128, dr = 16;
   const int nkv = c.nkv, nh = 3 * nkv, q_dim = nh * hd, kv_dim = nkv * hd;
@@ -6947,7 +6958,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   Vec sink = randv(size_t(rows) * nh, 0.5);
   if (sink_inf) sink[size_t(rows - 1) * nh + 1] = INFINITY;  // that head's logits are all -inf
   float *d_q = up(q), *d_r = up(r), *d_gate = up(gate), *d_rb = up(rel_bias), *d_sink = up(sink);
-  float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 64));
+  float* part = dev<float>(attention_partial_floats(std::max(rows, FLYX_MAX_ROWS), nh, hd, 64));
   float* out = dev<float>(size_t(rows) * q_dim);
   DevParams* P = params(position);
 
@@ -6977,7 +6988,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
     CK(cudaMemset(out, 0xff, size_t(rows) * q_dim * 4));
     attend(out, false);
     g.f32 = device_bytes(out, size_t(n) * q_dim * 4);
-    if (counters) {
+    if (counters && n <= FLYX_MAX_ROWS) {
       attend(nullptr, true);
       g.q8 = q8_rows(n, q_dim);
     }
@@ -6986,7 +6997,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
   };
   auto same = [](const Got& a, const Got& b) { return a.f32 == b.f32 && a.q8 == b.q8; };
 
-  // The kernel as it was before its forms: the loop with its tests, a block a split.
+  // The kernel without its forms (attn_round_lean=0, attn_round_ctas=48): the loop with its tests, a block a split.
   const Got want = run(false, 48, true, 0, rows, P);
   bool lean = same(run(true, 48, true, 0, rows, P), want);
   bool dealt = same(run(true, 0, true, 0, rows, P), want) && same(run(false, 0, true, 0, rows, P), want);
@@ -7119,7 +7130,7 @@ void rel_round_case(const RelRoundCase& c, bool fp8, int position, int rows, boo
 // thousands (rows that cross a tile's end, and the 48th tile's, where the splits wrap; long rows, whose blocks the
 // GPU's count deals otherwise); sliding windows before they fill, full, and wrapped round their rings: a ring whose
 // slots step from key to key, one with a pad slot, one too short for a step (the loop with its tests takes it);
-// fewer splits than 48; a head whose every logit is -inf.
+// fewer splits than 48; a head whose every logit is -inf; a wide round's 40 and 64 rows.
 void test_inkling2_rel_round() {
   std::printf("inkling2 k_rel_round_gqa: the lean key loop, the splits dealt over blocks\n");
   const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
@@ -7146,6 +7157,9 @@ void test_inkling2_rel_round() {
     rel_round_case(three, fp8, 700, 6);
     rel_round_case(global, fp8, 2000, 4, true);
     rel_round_case(wide, fp8, 3000, 2, true);
+    // a wide round's rows (17 to FLYX_MAX_WIDE_ROWS of one sequence)
+    rel_round_case(global, fp8, 2000, 40);
+    rel_round_case(wide, fp8, 2057, 64);
   }
 }
 
@@ -7158,7 +7172,7 @@ void test_inkling2_rel_round() {
 // without room for the far ones), the bytes of the float32 kernel alone; the 8-bit rows with the float32 ones; the
 // counters left at zero; the rows with far tiles against the float64 attention within the prompt passes' tolerance
 // (binary16 queries and weights).  Fewer far tiles than far splits and thousands; the option's default; a head whose
-// every logit is -inf; binary16 and FP8 caches.
+// every logit is -inf; binary16 and FP8 caches; and a wide round's 17 to 64 rows, a row alone == the row in it.
 void test_inkling2_rel_round_far() {
   std::printf("inkling2 k_rel_round_far: a round's far key tiles on tensor cores\n");
   const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
@@ -7176,6 +7190,11 @@ void test_inkling2_rel_round_far() {
     rel_round_case(global, fp8, 2000, 4, true, 1);
     rel_round_case(wide, fp8, 3000, 3, false, 1);
     rel_round_case(three, fp8, 2000, 2, false, 1);
+    // a wide round's rows (17 to FLYX_MAX_WIDE_ROWS of one sequence), which the far kernel takes 16 at a time from
+    // the first: a last group of one row, of 16, rows across the first position that takes far tiles
+    for (int rows : {17, 33, 64}) rel_round_case(global, fp8, 5003, rows, false, 1);
+    rel_round_case(global, fp8, 4150, 33, false, 128);
+    rel_round_case(global8, fp8, 6200, 17, false, 128);
   }
 }
 
