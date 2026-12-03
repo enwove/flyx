@@ -1051,12 +1051,8 @@ int resident_switch(const flyx_bmodel* m, const flyx_seq_layout*) {
 // device part shorter than kAutoExactFloor still keeps the first kAutoExactFloor positions exact (the context, if
 // shorter): a short conversation reads them over the bus for as long as it is short (136 MB a round at 4,096 on the
 // 27B, ~5 ms) and keeps exact attention's output.  The device holding every position: no bound.
-constexpr int kAutoExactFloor = strata_profile::kExactFloor;
 int host_switch(const flyx_seq_layout* l) {
-  const int ctx = std::max(0, l->max_ctx);
-  const int dev = std::clamp(l->device_positions, 0, ctx);  // INT32_MAX: every position on the device
-  if (dev >= ctx) return ctx;
-  return dev >= kAutoExactFloor ? dev : std::min(ctx, kAutoExactFloor);
+  return kv_storage::strata_host_switch(std::max(0, l->max_ctx), l->device_positions);
 }
 
 // Without measurements, the two bounds; with them (prepare_strata_advice), for the placement they were measured on,
@@ -2056,7 +2052,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
       if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
-      c.exact_window = c.host_store ? qs.keep * qs.group : 0;
+      c.exact_window = kv_storage::qsa_exact_window(qs.group, qs.keep, c.host_store != 0);
       const int rows = std::max({s->rows_cap, FLYX_ROUND_SLOTS * m->wide_rows, m->wide_rows, FLYX_MAX_ROWS,
                                  m->eagle4_block >= 0 ? kEagleSlots : 0});
       c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;

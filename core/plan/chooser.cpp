@@ -38,6 +38,11 @@ double hybrid_ratio(const Rates& r, int rounds) {
 
 int passes_of(int rows, int pass_rows) { return pass_rows > 0 && rows > 0 ? (rows + pass_rows - 1) / pass_rows : 0; }
 
+int qsa_rows(const Layout& layout, int start, int rows) {
+  const int from = std::max(layout.qsa_sink, layout.qsa_fetch_from);
+  return int(std::clamp(int64_t(start) + rows - from, int64_t(0), int64_t(rows)));
+}
+
 // The calibration's model of a prompt on `path`: its passes' path-independent cost plus each pass's path extra.
 double modelled_prompt_ms(const Calibration& c, int path, int pass_rows, int start, int rows) {
   if (pass_rows <= 0 || rows <= 0) return 0;
@@ -253,8 +258,7 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
   parts.gpu_ms = gpu_ms;
   parts.exact_ms = mapped_rate > 0 ? exact_bytes / mapped_rate * 1e3 : 0;
   if (in.rates.link > 0)
-    parts.exact_ms += double(layout.qsa_round_bytes) * std::clamp(length - layout.qsa_sink, 0, R) /
-                      in.rates.link * 1e3;
+    parts.exact_ms += double(layout.qsa_round_bytes) * qsa_rows(layout, length - R, R) / in.rates.link * 1e3;
   const double scan_ms = scan_rate > 0 ? scan_bytes / scan_rate * 1e3 : 0;
   const double pair_bytes = cold_pairs * sh.expert_bytes;
   if (path == kCpuPath) {
@@ -308,23 +312,28 @@ double gpu_ms_of(const ChooserInputs& in, const Observed& o, const Layout& layou
 }
 
 double prompt_ms(const ChooserInputs& in, const Observed& o, int path, int pass_rows, int start, int rows,
-                 double observed_qsa_ms) {
+                 double observed_qsa_ms, double predicted_qsa_ms) {
   if (rows <= 0) return 0;
   const Calibration& c = in.calib;
   const bool model = c.pass_fixed_ms > 0 || c.pass_row_ms > 0 || c.pass_attn_ms > 0;
+  const int prefill_path = path == kHybrid ? kMapped : path;
   if (o.prompt_ms > 0 && o.prompt_rows > 0) {
+    const int observed_path = o.path == kHybrid ? kMapped : o.path;
+    if (prefill_path == observed_path && pass_rows == in.loaded_pass_rows && start == o.prompt_start &&
+        rows == o.prompt_rows)
+      return std::max(0.0, o.prompt_ms + (predicted_qsa_ms - observed_qsa_ms));
     // What this process measured, carried to this prompt by the model's shape, then each pass's path extra.
     const int o_pass = o.passes > 0 ? (o.prompt_rows + o.passes - 1) / o.passes : pass_rows;
     const double o_base = model ? modelled_prompt_ms(c, kNoPath, o_pass, o.prompt_start, o.prompt_rows) : 0;
     const double base = model ? modelled_prompt_ms(c, kNoPath, pass_rows, start, rows) : 0;
     const double own = o.prompt_ms - observed_qsa_ms -
-                       passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(o.path, 0, 3)] -
-                       double(o.prompt_rows) * c.pass_row_extra_ms[std::clamp(o.path, 0, 3)];
+                       passes_of(o.prompt_rows, o_pass) * c.pass_ms[std::clamp(observed_path, 0, 3)] -
+                       double(o.prompt_rows) * c.pass_row_extra_ms[std::clamp(observed_path, 0, 3)];
     const double scaled = model && o_base > 0 ? own * base / o_base : own * double(rows) / o.prompt_rows;
-    return std::max(0.0, scaled) + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(path, 0, 3)] +
-           double(rows) * c.pass_row_extra_ms[std::clamp(path, 0, 3)];
+    return std::max(0.0, scaled + passes_of(rows, pass_rows) * c.pass_ms[std::clamp(prefill_path, 0, 3)] +
+                             double(rows) * c.pass_row_extra_ms[std::clamp(prefill_path, 0, 3)] + predicted_qsa_ms);
   }
-  return model ? modelled_prompt_ms(c, path, pass_rows, start, rows) : 0;
+  return (model ? modelled_prompt_ms(c, prefill_path, pass_rows, start, rows) : 0) + predicted_qsa_ms;
 }
 
 std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o, const RequestShape& req,
@@ -348,8 +357,8 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
   const double g_observed = have_round ? gpu_ms_of(in, o, *ran) : 0;
   const double g_observed_layout = have_round ? gpu_at(in.calib, *ran, o.length, o.rows) : 0;
   auto qsa_prompt = [&](const Layout& l, int start, int rows) {
-    const int after_sink = std::max(0, rows - std::max(0, l.qsa_sink - start));
-    return in.rates.link > 0 ? double(l.qsa_prompt_bytes) * after_sink / in.rates.link * 1e3 : 0.0;
+    return rows > 0 && in.rates.link > 0 ? double(l.qsa_prompt_bytes) * qsa_rows(l, start, rows) / in.rates.link * 1e3
+                                         : 0.0;
   };
   const double observed_qsa = have_round ? qsa_prompt(*ran, o.prompt_start, o.prompt_rows) : 0;
   const int length = req.prompt_start + req.prompt_rows + std::max(0, req.outputs) / 2;
@@ -390,8 +399,8 @@ std::vector<Forecast> forecast(const ChooserInputs& in_given, const Observed& o,
     f.round_ms = round_ms(in, c.decode_path, c.rounds, c.gpu_order, l, length, R, pairs, g, &f);
     f.ms_per_token = f.round_ms / tpr;
     f.decode_ms = f.ms_per_token * std::max(0, req.outputs);
-    f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows, observed_qsa) +
-                   qsa_prompt(l, req.prompt_start, req.prompt_rows);
+    f.prefill_ms = prompt_ms(in, o, c.prefill_path, c.pass_rows, req.prompt_start, req.prompt_rows, observed_qsa,
+                             qsa_prompt(l, req.prompt_start, req.prompt_rows));
     const auto& sw = in.calib.switch_ms;
     f.switch_ms = (c.prefill_path != in.loaded_path ? sw[std::clamp(in.loaded_path, 0, 3)][c.prefill_path] : 0) +
                   (c.decode_path != c.prefill_path ? sw[c.prefill_path][c.decode_path] : 0);
