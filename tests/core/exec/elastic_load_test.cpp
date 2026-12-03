@@ -1847,6 +1847,7 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     return 0;
   };
   std::string err;
+  std::string input = model;
   auto load = [&](const std::string& options, bool placement_sensitive = false) {
     request_plans_setup();
     g_mapped_experts = false;
@@ -1862,7 +1863,7 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     eo.plan_switch = "off";
     splits.clear();
     Engine e;
-    const bool loaded = e.load(model, eo, &err);
+    const bool loaded = e.load(input, eo, &err);
     g_cost_fit_splits = nullptr;
     return loaded;
   };
@@ -1904,8 +1905,23 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     check(load(opts) && !splits.empty() && load(opts) && !splits.empty() && records() == before,
           "cost fit measures on each load without writing a record with strata_profile=" + opt + ": " + err);
   }
+  auto long_root = dir;
+#if defined(_WIN32)
+  long_root = std::filesystem::path(L"\\\\?\\" + long_root.make_preferred().native());
+#endif
+  auto long_path = long_root;
+  while (os::from_path(long_path).size() < 560) long_path /= std::string(64, 'a');
+  std::filesystem::create_directories(long_path);
+  const int before_long = records();
+  for (const char* name : {"first.gguf", "second.gguf"}) {
+    const auto file = long_path / name;
+    std::filesystem::copy_file(os::to_path(model), file);
+    input = os::from_path(file);
+    check(load("cost_switch=on") && !splits.empty(), std::string("cost fit measures a distinct long path: ") + name);
+  }
+  check(records() == before_long + 2, "long paths sharing 512 bytes keep distinct cost-fit records");
   set_profile_dir(saved_dir);
-  std::filesystem::remove_all(dir);
+  std::filesystem::remove_all(long_root);
   delegated->plan_facts = facts_before;
 }
 

@@ -3523,15 +3523,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::error_code ec;
     const auto size = std::filesystem::file_size(os::to_path(path), ec);
     const auto time = ec ? 0 : int64_t(std::filesystem::last_write_time(os::to_path(path), ec).time_since_epoch().count());
-    char head[512];
-    std::snprintf(head, sizeof(head),
-                  "flyx cost fit 3|cost_fit_long=%a|%s|%llu|%lld|%s|%llu|ctx %d%s|kv %d/%d gpu %d ram %lld copy %d|"
-                  "vram %lld ram %lld|auto_from %d|", cost_long, path.c_str(), static_cast<unsigned long long>(ec ? 0 : size),
-                  static_cast<long long>(time), device_.name, static_cast<unsigned long long>(device_.mem_total),
-                  initial_max_ctx, opt_.ctx_max ? " max" : "", tiers.method, tiers.method_arg, opt_.kv_gpu,
-                  static_cast<long long>(opt_.kv_ram), opt_.kv_copy_gpu, static_cast<long long>(opt_.vram_reserve),
-                  static_cast<long long>(opt_.ram_reserve), auto_from);
-    cost_key = head + clean_backend_opts;
+    std::ostringstream key;
+    key << "flyx cost fit 4|cost_fit_long=" << std::hexfloat << cost_long << std::defaultfloat << '|' << path << '|'
+        << (ec ? 0 : size) << '|' << time << '|' << device_.name << '|' << device_.mem_total << "|ctx "
+        << initial_max_ctx << (opt_.ctx_max ? " max" : "") << "|kv " << tiers.method << '/' << tiers.method_arg
+        << " gpu " << opt_.kv_gpu << " ram " << opt_.kv_ram << " copy " << opt_.kv_copy_gpu << "|vram "
+        << opt_.vram_reserve << " ram " << opt_.ram_reserve << "|auto_from " << auto_from << '|' << clean_backend_opts;
+    cost_key = key.str();
   }
   const bool plain_only = model_->drafters() == 0 && !(opt_.lookup && opt_.speculative);
   if (!cost_key.empty() && !plain_only)
