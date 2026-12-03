@@ -109,24 +109,33 @@ struct ResidentCache {
   }
 };
 
+// A launch as a programmatic dependent of the kernel before it on the stream where `dependent` (and sm_90+), an
+// ordinary one otherwise: for a pair of kernels that run abreast by their own design, whatever KernelOptions::pdl
+// says of the other launches (the far kernel of a round's relative attention and the float32 kernel after it).
+template <class... KArgs, class... Args>
+void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
+                         Args... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = st;
+  cudaLaunchAttribute at{};
+  at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &at;
+  cfg.numAttrs = dependent && sm90_or_newer() ? 1 : 0;
+  const auto err = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
+  if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+}
+
 // A launch as a programmatic dependent of the kernel before it (KernelOptions::pdl, sm_90+): it may start while
 // that one finishes and waits (pdl_wait) before reading what it wrote. On by GPU: the RTX 5090's
 // table turns it on (Qwen3.8-27B: plain +0.9%, MTP +2.3%); elsewhere off (Qwen3.5-4B NVFP4 in 2026-11: +0.7% plain
 // decode, 16-row rounds 4% slower).
 template <class... KArgs, class... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, const Launch& L, Args... args) {
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = grid;
-  cfg.blockDim = block;
-  cfg.dynamicSmemBytes = smem;
-  cfg.stream = L.st;
-  cudaLaunchAttribute at{};
-  at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at.val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = &at;
-  cfg.numAttrs = opts(L).pdl && sm90_or_newer() ? 1 : 0;
-  const auto err = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
-  if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+  launch_dependent_if(opts(L).pdl, kernel, grid, block, smem, L.st, args...);
 }
 
 template <class... KArgs, class... Args>
