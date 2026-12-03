@@ -1675,10 +1675,10 @@ void close_model(flyx_bmodel* m) {
   const auto& batch = m->batch;
   if (batch && m->verbose && batch->launched)
     std::fprintf(stderr,
-                 "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld graphs "
-                 "captured\n",
+                 "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
+                 "the %ld graphs captured\n",
                  batch->launched, double(batch->sequences) / batch->launched, double(batch->rows) / batch->launched,
-                 batch->captured);
+                 batch->graphed, batch->captured);
   if (m->offload) m->offload->report(stderr);
   if (m->opt.bus_bill) forget_bus_bill(m);
   delete m;

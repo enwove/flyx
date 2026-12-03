@@ -2529,6 +2529,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     } else {
       record();
     }
+    if (it != B.graphs.end()) ++B.graphed;
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);

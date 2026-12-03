@@ -736,7 +736,8 @@ struct BatchRounds {
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
-  long launched = 0, captured = 0, rows = 0, sequences = 0;  // batches of two sequences and more (verbose report)
+  // batches of two sequences and more (verbose report); graphed: those launched from a graph
+  long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0;
   std::mutex mu;
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
