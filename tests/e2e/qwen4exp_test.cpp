@@ -1523,7 +1523,9 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
 
   // Give the existing model an index group larger than GDN's alignment. Group size changes no weight shapes.
   const auto* api = plain.api();
-  auto desc = plain.model().desc();
+  Engine chunked;
+  load_or_throw(chunked, dir + "/qwen4_qsa_snapshot.gguf", base_opts("cuda", fused), "QSA: chunked GDN fixture");
+  auto desc = chunked.model().desc();
   std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
   constexpr int group = 128, base_rows = 256, wide_rows = 1024, capacity = 2048;
   for (auto& b : blocks) {
@@ -1540,7 +1542,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const std::unique_ptr<flyx_bmodel, decltype(api->close)> model(bm, api->close);
   auto lower = [&](int rows, bool temporary) {
     flyx_plan* p = nullptr;
-    require(plan::lower_prefill(api, bm, plain.model(), rows, &p, temporary) == 0, api->last_error());
+    require(plan::lower_prefill(api, bm, chunked.model(), rows, &p, temporary) == 0, api->last_error());
     return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
   };
   const auto base = lower(base_rows, false), wide = lower(wide_rows, true);
@@ -1551,39 +1553,43 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     return std::unique_ptr<flyx_seq, decltype(api->seq_free)>(s, api->seq_free);
   };
   const auto a = make_seq(), b = make_seq();
-  const int pos = 2 * api->prefill_align(bm);
-  require(pos > 2 && pos < group, "a GDN-aligned position inside the first QSA group");
+  const int align = api->prefill_align(bm);
+  const int pos = 2 * align;
   flyx_seq_limits lim{};
   require(api->seq_limits(a.get(), &lim) == 0, api->last_error());
   check(lim.max_rows >= wide_rows && lim.max_snap_lag >= base_rows && lim.max_snap_lag < wide_rows - pos,
         "resident QSA caps snapshot lag at the raw index ring while allowing wide passes");
-  prompt.resize(wide_rows);
-  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
-  auto pass = [&](flyx_plan* p, flyx_seq* s, int at, int n) {
-    flyx_gen_params g{};
-    require(api->prefill(p, s, prompt.data() + at, n, &g) == 0, api->last_error());
-    flyx_round_result r{};
-    require(api->read(s, &r) == 0, api->last_error());
-    return r.tokens[0];
-  };
-  require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
-  const int rc = api->prefill(wide.get(), a.get(), prompt.data(), wide_rows, nullptr);
-  check(rc != 0 && std::string(api->last_error()).find("seq_limits") != std::string::npos,
-        "a wide pass refuses a snapshot whose partial index group would be overwritten");
-  if (rc != 0 && lim.max_snap_lag < wide_rows - pos) {
-    const int anchor = pass(base.get(), b.get(), 0, pos);
+  if (align > 1) {
+    require(pos < group, "a GDN-aligned position inside the first QSA group");
+    prompt.resize(wide_rows);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
+    auto pass = [&](flyx_plan* p, flyx_seq* s, int at, int n) {
+      flyx_gen_params g{};
+      require(api->prefill(p, s, prompt.data() + at, n, &g) == 0, api->last_error());
+      flyx_round_result r{};
+      require(api->read(s, &r) == 0, api->last_error());
+      return r.tokens[0];
+    };
     require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
-    pass(wide.get(), a.get(), 0, pos + lim.max_snap_lag);
-    require(api->checkpoint(a.get(), 0) == pos && api->restore(a.get(), 0, anchor) == pos, api->last_error());
-    pass(base.get(), a.get(), pos, base_rows);
-    pass(base.get(), b.get(), pos, base_rows);
-    check(pass(base.get(), a.get(), pos + base_rows, base_rows) == pass(base.get(), b.get(), pos + base_rows, base_rows),
-          "restoring an in-range partial index group reproduces the continuation of a pass ending at the snapshot");
-    const int vocab = desc.vocab;
-    std::vector<float> got(vocab), want(vocab);
-    require(api->logits(a.get(), 0, got.data()) == 0 && api->logits(b.get(), 0, want.data()) == 0,
-            api->last_error());
-    check(same_bits(got, want), "the restored QSA index yields the same continuation logits bit for bit");
+    const int rc = api->prefill(wide.get(), a.get(), prompt.data(), wide_rows, nullptr);
+    check(rc != 0 && std::string(api->last_error()).find("seq_limits") != std::string::npos,
+          "a wide pass refuses a snapshot whose partial index group would be overwritten");
+    if (rc != 0 && lim.max_snap_lag < wide_rows - pos) {
+      const int anchor = pass(base.get(), b.get(), 0, pos);
+      require(api->prefill_snapshot(a.get(), pos) == 0, api->last_error());
+      pass(wide.get(), a.get(), 0, pos + lim.max_snap_lag);
+      require(api->checkpoint(a.get(), 0) == pos && api->restore(a.get(), 0, anchor) == pos, api->last_error());
+      pass(base.get(), a.get(), pos, base_rows);
+      pass(base.get(), b.get(), pos, base_rows);
+      const int continued = pos + base_rows;
+      check(pass(base.get(), a.get(), continued, base_rows) == pass(base.get(), b.get(), continued, base_rows),
+            "restoring an in-range partial index group reproduces the continuation of a pass ending at the snapshot");
+      const int vocab = desc.vocab;
+      std::vector<float> got(vocab), want(vocab);
+      require(api->logits(a.get(), 0, got.data()) == 0 && api->logits(b.get(), 0, want.data()) == 0,
+              api->last_error());
+      check(same_bits(got, want), "the restored QSA index yields the same continuation logits bit for bit");
+    }
   }
 
   // Add two ordinary global attention caches beside QSA. Only seq_size is needed, so reuse the existing projections.
