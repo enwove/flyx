@@ -1957,7 +1957,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
 
   auto offload = plan_offload(d, m->opt);
   m->layer_major_model_refusal = offload.layer_major_refusal;
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
+  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
+  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -2856,6 +2857,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
+  out->kv_mapping_granularity = uint32_t(vmm_granularity());
   // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
   // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;

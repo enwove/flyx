@@ -34,6 +34,11 @@ class ResidencyFitter {
       const uint64_t p = pinned == UINT64_MAX ? UINT64_MAX : pinned - std::min(pinned, bytes);
       return {p, std::min(pageable, p)};
     }
+    HostRoom capped(int64_t session_cap) const {
+      if (session_cap < 0) return *this;
+      const auto cap = uint64_t(session_cap);
+      return {std::min(pinned, cap), std::min(pageable, cap)};
+    }
     uint64_t limiting(uint64_t offload_pinned, uint64_t offload_pageable) const {
       if (offload_pinned <= pinned && offload_pageable <= pinned - offload_pinned && offload_pageable > pageable)
         return pageable;
@@ -86,9 +91,7 @@ class ResidencyFitter {
     room.pinned = add(add(room.pinned, from.pool_pinned), from.non_pool);
     room.pageable = add(room.pageable, from.non_pool - from.unknown_pinned);
     if (!room.fits(to.pool_pinned, to.non_pool)) return std::nullopt;
-    room = room.minus(to.non_pool).minus_mapped(to.pool_pinned);
-    const uint64_t limit = kv_ram < 0 ? UINT64_MAX : uint64_t(kv_ram);
-    return HostRoom{std::min(room.pinned, limit), std::min(room.pageable, limit)};
+    return room.minus(to.non_pool).minus_mapped(to.pool_pinned).capped(kv_ram);
   }
   static bool maps_experts(const flyx_load_estimate& est) {
     return est.cold_pad == FLYX_ESTIMATE_COLD_PATH_RESOLVED &&

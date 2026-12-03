@@ -1140,7 +1140,12 @@ typedef struct {
   uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
 } flyx_cold_plan;
 
-/* What runs (plan_apply's report). */
+/* What runs (plan_apply's report). The expert arithmetic field occupies former zeroed ABI 75 padding. */
+enum {
+  FLYX_EXPERT_ARITHMETIC_UNKNOWN = 0,
+  FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT = 1,
+  FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT = 2,
+};
 typedef struct {
   uint64_t epoch;               /* the last plan applied (0: none) */
   int32_t path;                 /* flyx_plan_facts::path */
@@ -1150,7 +1155,8 @@ typedef struct {
   uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
   int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid), narrow rounds */
   int32_t hybrid_modes;                /* the modes this load can take, bit m for mode m */
-  int32_t hybrid_mode_wide, pad0;      /* ... wide rounds' */
+  int32_t hybrid_mode_wide;           /* ... wide rounds' */
+  int32_t expert_arithmetic;         /* FLYX_EXPERT_ARITHMETIC_* of the bound target's cold experts */
   uint64_t hybrid_mode_trials, hybrid_mode_moves;  /* the online take's mode trials and the moves they made */
 } flyx_cold_state;
 
@@ -1291,7 +1297,9 @@ typedef struct {
   uint64_t qsa_index_bytes_per_position;
   /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
    * 0 where no QSA layer is hosted). */
-  int32_t qsa_tile_rows, qsa_tile_pad;
+  int32_t qsa_tile_rows;
+  /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
+  uint32_t kv_mapping_granularity;
 } flyx_load_estimate;
 
 /* ABI 62: what a residency change moved (set_expert_residency): the bytes copied between device and host memory, the
