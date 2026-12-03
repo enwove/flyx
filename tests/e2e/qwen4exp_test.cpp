@@ -1471,14 +1471,14 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
 void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   auto opt = base_opts("cuda", fused);
-  opt.max_ctx = 512;
+  opt.max_ctx = 8192;
   opt.kv = FLYX_KV_16;
-  opt.kv_gpu = 256;
+  opt.kv_gpu = 6144;
   opt.speculative = false;
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
-  const auto small = plain.plan_for_capacity(128);
+  const auto small = plain.plan_for_capacity(5120);
   check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
         "shortening below the device split keeps the full plan's rounded QSA reads");
   std::vector<int32_t> prompt(80);
