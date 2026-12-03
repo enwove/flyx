@@ -5059,9 +5059,9 @@ void test_moe_prompt_fast() {
     // one of some 28: tasks of three and of two slices; the others a few rows, fewer than a slice: the ring's stage
     // loop of every slice count); K of 7, 5 and 3 stages (the ring's three stages taken in turn more than once, and
     // exactly once) with the weights' scales by cp.async, and of 6 and 4 with them in TMA boxes (K a multiple of 256:
-    // a slot of boxes filled a second time); down's columns ending inside a block (896 = 3 x 256 + 128: half its
-    // warps without columns), a paired gate|up's inside a warp (200 = 128 + 72); fused SiTU, raw columns, float32
-    // and binary16 pairs.
+    // a slot of boxes filled a second time); with either, down's columns ending inside a block (896 = 3 x 256 + 128
+    // and 640 = 2 x 256 + 128: half its warps without columns) and a paired gate|up's inside a warp (200 = 128 + 72),
+    // where the last expert's boxes reach past the planes' end; fused SiTU, raw columns, float32 and binary16 pairs.
     {
       const int R = 150, E = 9, top_k = 3;
       seed("moe_w4a4_tma", R, E, top_k);
@@ -5116,7 +5116,8 @@ void test_moe_prompt_fast() {
         int H, I;
         bool with_down;
       };
-      for (const Shape& sh : {Shape{896, 640, true}, Shape{384, 200, false}, Shape{768, 512, true}}) {
+      for (const Shape& sh : {Shape{896, 640, true}, Shape{384, 200, false}, Shape{768, 512, true},
+                              Shape{512, 200, false}, Shape{640, 512, true}}) {
         const int H = sh.H, I = sh.I;
         const ExpertMat w_gu = planes(2 * I, H), w_dn = sh.with_down ? planes(H, I) : ExpertMat{};
         float* d_x = up(randv(size_t(R) * H, 0.5));
