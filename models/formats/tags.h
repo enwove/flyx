@@ -19,6 +19,7 @@ struct TagSyntax {
   bool thinking = true;        // <think> blocks exist
   CallReader calls = nullptr;  // null: no tool calls, <tool_call> is text
   const CallSyntax* written = nullptr;  // how calls are written (grammars); with `calls`
+  bool compact_think = false;  // <think>...</think>content with no separator newlines (Qwen4)
 };
 
 // The structural tag (XGrammar JSON) a reply in this syntax must match; see

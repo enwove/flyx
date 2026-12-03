@@ -194,6 +194,9 @@ class Chat {
   // one with a thinking effort and no enable_thinking is given the effort of thinking switched off.  The request's
   // own variables (ChatOptions::kwargs) come before these.
   virtual ojson option_variables(const ChatOptions& opt) const { return ojson::object(); }
+  // Called once at load with the generation prompt rendered when enable_thinking is false (where the template
+  // renders it), so a format can tell compact thinking tags (<think></think>) from newline-separated ones.
+  virtual void observe_no_think_prompt(std::string_view generation_prompt) {}
 
   // A renderer written for exactly this template (selected by its full
   // text): the bytes and literal spans the Jinja engine gives, hundreds of

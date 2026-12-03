@@ -408,11 +408,13 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   const std::string pre = meta.value("tokenizer.ggml.pre", "");
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
-  out->header["tokenizer"] = {{"pretokenizer", pre},
-                              {"normalizer", meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o)) ? "nfc" : "none"},
-                              {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2)},
-                              {"n_tokens", n},
-                              {"n_merges", n_merges}};
+  const bool is_qwen4 = pre == "qwen4";
+  out->header["tokenizer"] = {
+      {"pretokenizer", pre},
+      {"normalizer", meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4)) ? "nfc" : "none"},
+      {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4)},
+      {"n_tokens", n},
+      {"n_merges", n_merges}};
   add_blob(out, "tokenizer.added", added.dump());
 
   // Where generation ends: the ids the file names, and ChatML's turn end and
