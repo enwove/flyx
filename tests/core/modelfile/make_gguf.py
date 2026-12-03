@@ -140,7 +140,7 @@ def _retype(path, names, code):
 
 
 def export(source: Path, tokenizer_dir: Path, target: Path, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-           encode=None, part=None, shards=1, keys=()):
+           encode=None, part=None, shards=1, keys=(), merge=False):
     """The model of a .flyx file as GGUF.  quant: per tensor name, blocks to
     store instead of its values (they are in GGUF's layout already).  encode:
     per tensor name, the block type to quantize its values to (None: as storage says), BF16, F8_E4M3, or a pair of
@@ -149,10 +149,11 @@ def export(source: Path, tokenizer_dir: Path, target: Path, *, storage="f32", pr
     part: "target" the model without its MTP layer, "mtp" a file of the MTP layer
     alone (with the embedding, head and final norm), as unsloth ships Qwen3.8-27B's.
     shards: when > 1, writes <target_stem>-00001-of-NNNNN.gguf .. NNNNN shards.
+    merge: when True, merge llama.cpp pairs (attn_qkv+attn_gate, ssm_beta+ssm_alpha, ffn_gate+ffn_up).
     """
     with Reader(str(source)) as r:
         _export_from_reader(r, tokenizer_dir, target, storage=storage, pre=pre, nfc=nfc, quant=quant,
-                            encode=encode, part=part, shards=shards, keys=keys)
+                            encode=encode, part=part, shards=shards, keys=keys, merge=merge)
 
 
 def _block_values(spec):
@@ -167,7 +168,7 @@ def _bf16_bits(a):
 
 
 def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35", nfc=True, quant=None,
-                        encode=None, part=None, shards=1, keys=()):
+                        encode=None, part=None, shards=1, keys=(), merge=False):
     h, c = r.header, r.header["config"]
     arch = h["arch"]
     mtp = h.get("mtp") is not None and part != "target"
@@ -301,6 +302,36 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
         writer.close()
         if fp8:
             _retype(path, fp8, F8_E4M3)
+
+    if merge:
+        pairs = (("attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight"),
+                 ("ssm_beta.weight", "ssm_alpha.weight", "ssm_beta_alpha.weight"),
+                 ("ffn_gate.weight", "ffn_up.weight", "ffn_gate_up.weight"))
+        by_name = {dest: (data, raw_dtype) for dest, data, raw_dtype in built}
+        skip = set()
+        for dest, _, _ in built:
+            for first, second, _ in pairs:
+                if dest.endswith("." + first):
+                    prefix = dest[:-len(first)]
+                    if prefix + second in by_name:
+                        skip.add(prefix + second)
+        merged_items = []
+        for dest, data, raw_dtype in built:
+            if dest in skip:
+                continue
+            matched = False
+            for first, second, combined in pairs:
+                if dest.endswith("." + first):
+                    prefix = dest[:-len(first)]
+                    if prefix + second in by_name:
+                        data2, raw2 = by_name[prefix + second]
+                        assert raw_dtype == raw2, (dest, raw_dtype, raw2)
+                        merged_items.append((prefix + combined, np.concatenate([data, data2], axis=0), raw_dtype))
+                        matched = True
+                        break
+            if not matched:
+                merged_items.append((dest, data, raw_dtype))
+        built = merged_items
 
     if shards == 1:
         finish_writer(w, built, first_path)
@@ -684,6 +715,7 @@ def dflash2_ggufs(out: Path):
 def main(out):
     out = Path(out)
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_gguf.gguf")
+    export(out / "tiny.flyx", out / "hf_target", out / "tiny_qwen35_merged.gguf", merge=True)
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_split.gguf", shards=3)
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_bf16.gguf", storage="bf16")
     export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_gguf.gguf", pre="qwen35")

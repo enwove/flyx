@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -406,6 +408,8 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
 
 void gemm_mma(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
               cudaStream_t st) {
+  if (K <= 0 || (K % 8) != 0)
+    throw std::logic_error("CUDA gemm_mma requires K to be a positive multiple of 8, got " + std::to_string(K));
   dim3 grid(ceil_div(N, 64), ceil_div(rows, 64));
   k_gemm_mma<<<grid, 128, 0, st>>>(x, ldx, W, N, K, y, ldy, rows, accumulate);
 }

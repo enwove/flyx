@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -1102,13 +1103,40 @@ struct CanvasKeys {
   int s0 = -1;
 };
 
+// YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
+struct RopeYaRN {
+  double factor = 0.0;
+  int orig_ctx = 0;
+  int truncate = 1;
+  double beta_fast = 32.0;
+  double beta_slow = 1.0;
+  double attn_factor = 1.0;
+  double ext_factor = 1.0;
+  __host__ __device__ bool active() const { return factor > 1.0; }
+  __host__ __device__ float mscale() const { return active() ? float(attn_factor) : 1.f; }
+  bool operator==(const RopeYaRN& o) const {
+    if (!active() && !o.active()) return true;
+    return factor == o.factor && orig_ctx == o.orig_ctx && truncate == o.truncate &&
+           beta_fast == o.beta_fast && beta_slow == o.beta_slow &&
+           attn_factor == o.attn_factor && ext_factor == o.ext_factor;
+  }
+  static RopeYaRN from(const flyx_rope_yarn& y) {
+    if (y.factor <= 1.0) return {};
+    const double af = y.attn_factor > 0.0 ? y.attn_factor : (0.1 * std::log(y.factor) + 1.0);
+    return {y.factor, y.orig_ctx, y.truncate, y.beta_fast > 0.0 ? y.beta_fast : 32.0,
+            y.beta_slow > 0.0 ? y.beta_slow : 1.0, af, y.ext_factor};
+  }
+};
+
 // 3D Multimodal RoPE (Qwen3.5/3.8 interleaved or contiguous sections): active when any sec[i] > 0.
 // During multimodal prefill, pos_3d holds [rows, 3] device ints (t, h, w); during decode or pure-text
 // passes, pos_3d is null and every axis uses scalar pos + P->rope_delta.
+// Optional YaRN scaling rides alongside and applies to both 1D and 3D rotary passes when yarn.active().
 struct MRoPE {
   int sec[3] = {0, 0, 0};
   int interleaved = 0;
   const int32_t* pos_3d = nullptr;
+  RopeYaRN yarn{};
   __host__ __device__ bool active() const { return sec[0] > 0 || sec[1] > 0 || sec[2] > 0; }
 };
 
@@ -1383,11 +1411,11 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
                CanvasKeys canvas = {});
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
-// The rotary factors theta^(-2 i / rot_dim), i < rot_dim / 2, of a (theta, rot_dim) pair in device memory, made once
-// (rope_register, at load: it waits for the device) by the kernels' own pow, so attn_prep and draft_ctx_kv take them
-// instead of a float64 pow a launch, with the same bits; rope_table: the pair's table, nullptr if never registered.
-void rope_register(double theta, int rot_dim);
-const double* rope_table(double theta, int rot_dim);
+// The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
+// with the kernels' own rope_inv. attn_prep and draft_ctx_kv can read the same bits without recomputing
+// them at launch. rope_table returns nullptr for an unregistered configuration.
+void rope_register(double theta, int rot_dim, RopeYaRN yarn = {});
+const double* rope_table(double theta, int rot_dim, RopeYaRN yarn = {});
 // The two implementations attention() chooses from: float32 split-K over the
 // keys (any shape; decode, verification, drafting), and tensor cores for
 // causal prefill of more than 16 rows (head dims 32/64/128/256; q and the
