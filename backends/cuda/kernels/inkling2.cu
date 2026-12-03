@@ -1503,16 +1503,19 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
 // grid (nh + nkv, rows); block size = round_up_32(max(hd, d_rel)).
 // When HasKvSc is true (rounds), KV blocks run exact K & V ShortConv (static + optional dynamic taps)
 // on k_in/v_in, update replay/win_out, and immediately perform K L2 clip, V RMSNorm, and KV cache write.
-template <bool Compact = false, bool HasKvSc = false>
-__global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
-                                const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
-                                const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
-                                float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
-                                int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                                float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base, KvShortConv kv_sc) {
+// A block's work for head hidx (the q heads, then the k heads) of row r of nrows: k_rel_attn_prep's, and
+// k_rel_attn_prep_seqs' for its sequence (the same code in both kernels).
+template <bool Compact, bool HasKvSc>
+__device__ __forceinline__ void rel_attn_prep_block(
+    const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in,
+    int ldv, const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
+    const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor, float log_alpha,
+    int nh, int nkv, int hd, int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+    float* __restrict__ r_out, const KvRef& kv, int pos_add, int strata_base, const KvShortConv& kv_sc, int hidx, int r,
+    int nrows) {
   pdl_trigger();
   extern __shared__ float sh[];
-  const int hidx = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+  const int d = threadIdx.x;
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
   const int pos = base + r;
 
@@ -1641,7 +1644,6 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
       // launcher rejects next_sel == in_sel when nrows > 1).
       if (!skip_sc && kv_sc.next_sel >= 0 && r == 0) {
         float* win_out = kv_sc.win + size_t(slot_of(P, kv_sc.next_sel)) * kv_sc.win_stride;
-        const int nrows = int(gridDim.y);
         for (int k = 0; k < hist; ++k) {
           const int src_r = nrows - hist + k;
           win_out[size_t(k) * kv_sc.ch_total + c] =
@@ -1832,6 +1834,48 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
     }
   }
   if (kv.host_writes) host_writes_done();  // as k_attn_prep
+}
+
+template <bool Compact = false, bool HasKvSc = false>
+__global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
+                                const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
+                                const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
+                                float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
+                                int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+                                float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base, KvShortConv kv_sc) {
+  rel_attn_prep_block<Compact, HasKvSc>(q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip,
+                                        rel_clip, v_eps, log_floor, log_alpha, nh, nkv, hd, d_rel, P, pos_sel, is_swa,
+                                        q_out, r_out, kv, pos_add, strata_base, kv_sc, blockIdx.x, blockIdx.y,
+                                        int(gridDim.y));
+}
+
+// rel_attn_prep_seqs: grid (nh + nkv, the launch's rows); a row's blocks k_rel_attn_prep's of its sequence's own
+// launch: its sequence's rows of the row buffers from the sequence's first, the row's index among them, the
+// sequence's position, cache, K/V ShortConv window and replay (a round's rows: positions from P->position).
+template <bool Compact, bool HasKvSc>
+__global__ void k_rel_attn_prep_seqs(const RelSeq* seqs, const float* __restrict__ q_in, int ldq,
+                                     const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in, int ldv,
+                                     const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
+                                     const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps,
+                                     int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel, int is_swa,
+                                     float* __restrict__ q_out, float* __restrict__ r_out, KvShortConv kv_sc) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  const size_t first = size_t(s.first);
+  kv_sc.win = s.win;
+  kv_sc.replay = s.replay;
+  kv_sc.next_sel = s.next_sel;
+  kv_sc.skip = s.skip;
+  if (kv_sc.k_dyn) kv_sc.k_dyn += first * nkv * kv_sc.conv;
+  if (kv_sc.v_dyn) kv_sc.v_dyn += first * nkv * kv_sc.conv;
+  rel_attn_prep_block<Compact, HasKvSc>(q_in + first * ldq, ldq, k_in + first * ldk, ldk, v_in + first * ldv, ldv,
+                                        r_in + first * ldr, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps,
+                                        log_floor, log_alpha, nh, nkv, hd, d_rel, s.P, kPosPosition, is_swa,
+                                        q_out + first * nh * hd, r_out + first * nh * d_rel, s.kv, 0, 0, kv_sc,
+                                        blockIdx.x, int(blockIdx.y) - s.first, s.rows);
 }
 
 // ---- rel_bias_table -----------------------------------------------------------------------
@@ -3366,15 +3410,16 @@ __device__ __forceinline__ void rel_load_kv(const KvRef& kv, int cell, int kvh, 
 
 // GQA-grouped exact float32 decode/verify kernel: 1 row x G query heads per block (100% row-count independent).
 // Reads K, V, and rel_bias once per KV head and shares them across all G query heads.
+// A block's work for row r, KV head kvh and split sp: k_rel_attention_gqa's, and k_rel_attention_gqa_seqs' for its
+// sequence (the same code in both kernels).
 template <int HD, int G, bool FP8>
-__global__ void __launch_bounds__(128)
-    k_rel_attention_gqa(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
-                        const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
-                        int nkv, int d_rel, int rel_extent, int window, float scale, const DevParams* P,
-                        float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi) {
+__device__ __forceinline__ void rel_attention_gqa_block(
+    const float* __restrict__ q, const float* __restrict__ r_q, const KvRef& kv, const float* __restrict__ rel_bias,
+    const float* __restrict__ sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window, float scale,
+    const DevParams* P, float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi, int r, int kvh,
+    int sp) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
-  const int r = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
   const int p = P->position + pos_add + r;
   const int w_first = window > 0 ? max(0, p - window + 1) : 0;
   const int first = max(w_first, k_lo);
@@ -3482,18 +3527,46 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+template <int HD, int G, bool FP8>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_gqa(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
+                        const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                        int nkv, int d_rel, int rel_extent, int window, float scale, const DevParams* P,
+                        float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi) {
+  rel_attention_gqa_block<HD, G, FP8>(q, r_q, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, scale,
+                                      P, part, pos_add, splits, k_lo, k_hi, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+// rel_attention_seqs' grouped kernel: grid (the launch's rows, nkv, splits); a row's blocks k_rel_attention_gqa's of
+// its sequence's own launch (the launch's row of q, r_q, sink and the partials; the sequence's position and cache).
+template <int HD, int G, bool FP8>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_gqa_seqs(const RelSeq* seqs, const float* __restrict__ q, const float* __restrict__ r_q,
+                             const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                             int nkv, int d_rel, int rel_extent, int window, float scale, float* __restrict__ part,
+                             int splits) {
+  const RelSeq s = seqs[blockIdx.x];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_gqa_block<HD, G, FP8>(q, r_q, s.kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window,
+                                      scale, s.P, part, -s.first, splits, 0, INT_MAX, blockIdx.x, blockIdx.y,
+                                      blockIdx.z);
+}
+
+// A block's work for head h, split sp and the rows from r0: k_rel_attention_split's, and k_rel_attention_split_seqs'
+// for its sequence (the same code in both kernels).
 template <int HD, int RT>
-__global__ void __launch_bounds__(128) k_rel_attention_split(const float* __restrict__ q, const float* __restrict__ r_q,
-                                                             KvRef kv, const float* __restrict__ rel_bias,
-                                                             const float* __restrict__ sink, int ld_sink, int nh,
-                                                             int nkv, int d_rel, int rel_extent, int window, int rows,
-                                                             float scale, const DevParams* P, float* __restrict__ part,
-                                                             int pos_add, int splits, int k_lo, int k_hi) {
+__device__ __forceinline__ void rel_attention_split_block(
+    const float* __restrict__ q, const float* __restrict__ r_q, const KvRef& kv, const float* __restrict__ rel_bias,
+    const float* __restrict__ sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window, int rows,
+    float scale, const DevParams* P, float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi, int h,
+    int sp, int r0) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
   __shared__ float s_m[4][RT], s_l[4][RT];
   __shared__ float s_acc[4][RT][HD];
-  const int h = blockIdx.x, sp = blockIdx.y, r0 = blockIdx.z * RT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
@@ -3628,12 +3701,46 @@ __global__ void __launch_bounds__(128) k_rel_attention_split(const float* __rest
   }
 }
 
+template <int HD, int RT>
+__global__ void __launch_bounds__(128) k_rel_attention_split(const float* __restrict__ q, const float* __restrict__ r_q,
+                                                             KvRef kv, const float* __restrict__ rel_bias,
+                                                             const float* __restrict__ sink, int ld_sink, int nh,
+                                                             int nkv, int d_rel, int rel_extent, int window, int rows,
+                                                             float scale, const DevParams* P, float* __restrict__ part,
+                                                             int pos_add, int splits, int k_lo, int k_hi) {
+  rel_attention_split_block<HD, RT>(q, r_q, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows,
+                                    scale, P, part, pos_add, splits, k_lo, k_hi, blockIdx.x, blockIdx.y,
+                                    blockIdx.z * RT);
+}
+
+// rel_attention_seqs' per-head kernel: grid (nh, splits, the launch's rows); a row's blocks k_rel_attention_split's
+// with one row a block (which gives a row the bits its sequence's own launch does, four rows a block there), the
+// launch's row of q, r_q, sink and the partials, the sequence's position and cache.
+template <int HD>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_split_seqs(const RelSeq* seqs, const float* __restrict__ q, const float* __restrict__ r_q,
+                               const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                               int nkv, int d_rel, int rel_extent, int window, int rows, float scale,
+                               float* __restrict__ part, int splits) {
+  const RelSeq s = seqs[blockIdx.z];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_split_block<HD, 1>(q, r_q, s.kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows,
+                                   scale, s.P, part, -s.first, splits, 0, INT_MAX, blockIdx.x, blockIdx.y,
+                                   blockIdx.z);
+}
+
+// A block's work for head h of row r: k_rel_attention_combine's, and k_rel_attention_combine_seqs' for its sequence
+// (the same code in both kernels).
 template <bool Q8>
-__global__ void k_rel_attention_combine(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
-                                        int nh, int hd, int window, int splits, const DevParams* P, int pos_add,
-                                        Out out, int ld_out) {
+__device__ __forceinline__ void rel_attention_combine_block(const float* __restrict__ part,
+                                                            const float* __restrict__ gate, int ld_gate, int nh,
+                                                            int hd, int window, int splits, const DevParams* P,
+                                                            int pos_add, const Out& out, int ld_out, int h, int r) {
   pdl_trigger();
-  const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+  const int d = threadIdx.x;
   const int p = P->position + pos_add + r;
   const int first = window > 0 ? max(0, p - window + 1) : 0;
   const int used = rel_splits_used(max(0, p + 1 - first), splits);
@@ -3659,6 +3766,29 @@ __global__ void k_rel_attention_combine(const float* __restrict__ part, const fl
   } else {
     put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
   }
+}
+
+template <bool Q8>
+__global__ void k_rel_attention_combine(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
+                                        int nh, int hd, int window, int splits, const DevParams* P, int pos_add,
+                                        Out out, int ld_out) {
+  rel_attention_combine_block<Q8>(part, gate, ld_gate, nh, hd, window, splits, P, pos_add, out, ld_out, blockIdx.x,
+                                  blockIdx.y);
+}
+
+// rel_attention_seqs' combine: grid (nh, the launch's rows); a row's blocks k_rel_attention_combine's of its
+// sequence's own launch (the launch's row of the partials, gate and out; the sequence's position).
+template <bool Q8>
+__global__ void k_rel_attention_combine_seqs(const RelSeq* seqs, const float* __restrict__ part,
+                                             const float* __restrict__ gate, int ld_gate, int nh, int hd, int window,
+                                             int splits, Out out, int ld_out) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_combine_block<Q8>(part, gate, ld_gate, nh, hd, window, splits, s.P, -s.first, out, ld_out,
+                                  blockIdx.x, blockIdx.y);
 }
 
 __global__ void k_rel_attention_combine_win(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
@@ -3768,6 +3898,21 @@ __global__ void k_rel_round_combine(const float* part, const float* gate, int ld
                    out, ld_out);
 }
 
+// rel_attention_seqs' reducer where the launch has no counters: grid (nkv, the launch's rows); a row's blocks
+// k_rel_round_combine's of its sequence's own launch (the launch's row of the partials, gate and out; the
+// sequence's position).
+__global__ void k_rel_round_combine_seqs(const RelSeq* seqs, const float* part, const float* gate, int ld_gate, int nh,
+                                         int window, int splits, Out out, int ld_out) {
+  pdl_trigger();
+  const int row = blockIdx.y, warp = threadIdx.x >> 5;
+  const RelSeq s = seqs[row];
+  if (s.rows <= 0) return;
+  const int p = s.P->position + row - s.first;
+  const int first = window > 0 ? max(0, p - window + 1) : 0;
+  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits, rel_round_used(first, p, splits),
+                   out, ld_out);
+}
+
 // A lane's four values of a key's K and V as loaded; rel_round_widen makes of them what rel_load_kv<4, FP8> does.
 template <bool FP8>
 struct RelRoundRaw {
@@ -3856,14 +4001,17 @@ struct RelRoundHead {
 // identical independent per-row CTAs sharing KV through L2 while guaranteeing bit-identical math to R=1 (Gate 4).
 // A row owns absolute 16-key tiles starting with the tile containing its first visible key. Tile i goes to
 // slot i % splits (i relative to that first tile), and key j goes to warp j % 8.
+// A block's work for row `row`, KV head kvh and split sp: k_rel_round_gqa's, and k_rel_round_gqa_seqs' for its
+// sequence (the same code in both kernels).
 template <bool FP8>
-__global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
-    k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
-                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
-                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out) {
+__device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
+                                                    const float* rel_bias, const float* sink, int ld_sink,
+                                                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent,
+                                                    int window, float scale, const DevParams* P, int pos_add,
+                                                    float* part, int splits, int* counts, const Out& out, int ld_out,
+                                                    int row, int kvh, int sp) {
   pdl_trigger();
   constexpr int hd = 128, heads = 3;
-  const int row = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int p = P->position + pos_add + row;
   const int first = window > 0 ? max(0, p - window + 1) : 0, first_tile = first / kRelRoundTile;
@@ -3973,6 +4121,33 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
   __syncthreads();
   if (finish && warp < heads)
     rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, out, ld_out);
+}
+
+template <bool FP8>
+__global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
+    k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
+                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
+                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out) {
+  rel_round_gqa_block<FP8>(q, r_q, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P,
+                           pos_add, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+// rel_attention_seqs' kernel at head dim 128, three query heads a KV head and relative dim 16: grid (the launch's
+// rows, nkv, splits); a row's blocks k_rel_round_gqa's of its sequence's own launch (the launch's row of q, r_q, sink,
+// gate, the partials, the counters and out; the sequence's position and cache).
+template <bool FP8>
+__global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
+    k_rel_round_gqa_seqs(const RelSeq* seqs, const float* q, const float* r_q, const float* rel_bias,
+                         const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
+                         int rel_extent, int window, float scale, float* part, int splits, int* counts, Out out,
+                         int ld_out) {
+  const RelSeq s = seqs[blockIdx.x];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_round_gqa_block<FP8>(q, r_q, s.kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale,
+                           s.P, -s.first, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
 template <int HD, bool FP8>
@@ -4085,6 +4260,10 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
   return false;
 }
 
+// k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
+// rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
+constexpr int kAttnRelMaxSplits = 48;
+
 template <int HD>
 void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink,
                             int ld_sink, const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -4109,9 +4288,6 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     if (!win.state && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
-      // Fixed GPU- and row-count-independent split cap (up to 2 splits/lane in rel_round_output).
-      // Identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
-      constexpr int kAttnRelMaxSplits = 48;
       const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
       const bool on_side = L.side && L.st == L.side->st;
       // Split GEMMs and attention use these zero-between-launch counters on the same stream. Some scratch
@@ -4159,6 +4335,83 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   } else {
     k_rel_attention_combine<false><<<dim3(nh, rows), HD, 0, L.st>>>(partial, gate, ld_gate, nh, HD, window, eff_splits,
                                                                     P, pos_add, dst, ld_out);
+  }
+}
+
+template <int HD>
+bool launch_rel_gqa_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
+                         const float* sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window,
+                         int rows, float scale, float* partial, int eff_splits, cudaStream_t st) {
+  if (nkv <= 0 || nh % nkv != 0) return false;
+  const int G = nh / nkv;
+  const dim3 grid(rows, nkv, eff_splits);
+#define FLYX_REL_GQA_SEQS(G_)                                                                                         \
+  if (G == (G_)) {                                                                                                    \
+    if (fp8)                                                                                                          \
+      k_rel_attention_gqa_seqs<HD, G_, true><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,      \
+                                                                   d_rel, rel_extent, window, scale, partial,         \
+                                                                   eff_splits);                                       \
+    else                                                                                                              \
+      k_rel_attention_gqa_seqs<HD, G_, false><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,     \
+                                                                    d_rel, rel_extent, window, scale, partial,        \
+                                                                    eff_splits);                                      \
+    return true;                                                                                                      \
+  }
+  FLYX_REL_GQA_SEQS(1) FLYX_REL_GQA_SEQS(2) FLYX_REL_GQA_SEQS(3) FLYX_REL_GQA_SEQS(4)
+  if constexpr (HD <= 128) {
+    FLYX_REL_GQA_SEQS(6) FLYX_REL_GQA_SEQS(8)
+  }
+#undef FLYX_REL_GQA_SEQS
+  return false;
+}
+
+// dispatch_rel_attention's kernels for a round's rows (no prompt pass's, no key windows), each a launch for the
+// rows of every sequence: the table `seqs` (device memory) says whose a row is.
+template <int HD>
+void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
+                                 const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
+                                 int d_rel, int rel_extent, int window, int rows, float scale, float* out, int ld_out,
+                                 float* partial, int splits, const Launch& L, bool q8) {
+  const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
+  Out dst{};
+  if (out) dst.y = out;
+  else dst = split_out(L, rows, nh * HD, q8);
+  if constexpr (HD == 128) {
+    if (nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
+      const int slots = std::min(std::max(1, splits), kAttnRelMaxSplits);
+      const bool on_side = L.side && L.st == L.side->st;
+      int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
+                        ? L.scratch->round_count
+                        : nullptr;
+      const dim3 grid(rows, nkv, slots);
+      if (fp8) {
+        k_rel_round_gqa_seqs<true><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(seqs, q, r, rel_bias, sink, ld_sink, gate,
+                                                                           ld_gate, nh, nkv, rel_extent, window, scale,
+                                                                           partial, slots, counts, dst, ld_out);
+      } else {
+        k_rel_round_gqa_seqs<false><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(seqs, q, r, rel_bias, sink, ld_sink, gate,
+                                                                            ld_gate, nh, nkv, rel_extent, window,
+                                                                            scale, partial, slots, counts, dst,
+                                                                            ld_out);
+      }
+      if (!counts)
+        k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, window, slots,
+                                                                   dst, ld_out);
+      return;
+    }
+  }
+  const bool gqa_ok = opts(L).attention != kAttnPerHead &&
+                      launch_rel_gqa_seqs<HD>(seqs, fp8, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent,
+                                              window, rows, scale, partial, eff_splits, L.st);
+  if (!gqa_ok)
+    k_rel_attention_split_seqs<HD><<<dim3(nh, eff_splits, rows), 128, 0, L.st>>>(
+        seqs, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows, scale, partial, eff_splits);
+  if (q8) {
+    k_rel_attention_combine_seqs<true><<<dim3(nh, rows), HD, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, HD, window,
+                                                                        eff_splits, dst, ld_out);
+  } else {
+    k_rel_attention_combine_seqs<false><<<dim3(nh, rows), HD, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, HD, window,
+                                                                         eff_splits, dst, ld_out);
   }
 }
 
@@ -4659,6 +4912,114 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
       return;
     default: throw std::runtime_error("rel_attention: unsupported head dim " + std::to_string(hd));
   }
+}
+
+namespace {
+// What the host's copy of a launch's table says of its sequences (entry r the sequence of row r; RelSeq::rows 0:
+// none): whether there is one, their caches' kind, and whether they differ in what picks a kernel (FP8 or binary16;
+// the low-bit copies' layout).  Throws where the entries are not whole sequences' rows.
+struct RelSeqsKind {
+  bool any = false, fp8 = false, copy = false, compact = false, mixed_fp8 = false, mixed_copy = false;
+};
+RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what) {
+  if (!seqs || rows < 1) throw std::invalid_argument(std::string(what) + ": no rows");
+  RelSeqsKind k;
+  for (int r = 0; r < rows; ++r) {
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows && e.P;
+    for (int i = 0; whole && i < e.rows; ++i) {  // every row of the sequence names it
+      const RelSeq& o = seqs[e.first + i];
+      whole = o.first == e.first && o.rows == e.rows && o.P == e.P && o.kv.k == e.kv.k && o.kv.v == e.kv.v;
+    }
+    if (!whole) throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
+    const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
+    const bool compact = copy && hd == 256 && e.kv.bits == 3 && e.kv.words == 24;
+    if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;
+    if (copy && k.copy && compact != k.compact) k.mixed_copy = true;
+    k.any = true;
+    k.fp8 = fp8;
+    if (copy) k.copy = true, k.compact = compact;
+  }
+  return k;
+}
+}  // namespace
+
+bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
+                        int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
+                        const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,
+                        float log_alpha, int nh, int nkv, int hd, int d_rel, bool is_swa, float* q_out, float* r_out,
+                        cudaStream_t st, const KvShortConv* kv_sc) {
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_attn_prep_seqs");
+  if (kind.mixed_fp8 || kind.mixed_copy) return false;
+  if (!kind.any) return true;
+  const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
+  const size_t smem = kind.copy ? size_t(2) * size_t(hd) * sizeof(float) : 0;
+  const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
+  KvShortConv sc{};
+  if (has_sc) {
+    sc = *kv_sc;
+    if (sc.conv < 2 || sc.conv > kMaxShortConv)
+      throw std::invalid_argument("rel_attn_prep_seqs: kv_sc conv out of range");
+    for (int r = 0; r < rows; ++r) {
+      const RelSeq& e = seqs[r];
+      if (e.rows <= 0) continue;
+      if (!e.win) throw std::invalid_argument("rel_attn_prep_seqs: a sequence without a K/V ShortConv window");
+      if (e.next_sel >= 0 && e.next_sel == sc.in_sel && e.rows > 1)
+        throw std::invalid_argument("rel_attn_prep_seqs: next_sel aliases in_sel for a sequence of several rows");
+    }
+  }
+  const dim3 grid(nh + nkv, rows);
+  if (has_sc) {
+    if (kind.compact)
+      k_rel_attn_prep_seqs<true, true><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+    else
+      k_rel_attn_prep_seqs<false, true><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+  } else {
+    if (kind.compact)
+      k_rel_attn_prep_seqs<true, false><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+    else
+      k_rel_attn_prep_seqs<false, false><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+  }
+  return true;
+}
+
+bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
+                        const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                        int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
+                        int splits, const Launch& L, bool q8) {
+  if (q8 && out) throw std::invalid_argument("rel_attention_seqs: Q8 output needs null out");
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs");
+  if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
+  if (!kind.any) return true;
+  const float scale = 1.f / std::sqrt(float(hd));
+  switch (hd) {
+    case 32:
+      dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+      break;
+    case 64:
+      dispatch_rel_attention_seqs<64>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+      break;
+    case 128:
+      dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+      break;
+    default:
+      dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8);
+      break;
+  }
+  return true;
 }
 
 }  // namespace flyx::cuda

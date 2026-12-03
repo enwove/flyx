@@ -5508,4 +5508,381 @@ void test_inkling2_rel_prep_kv_sc() {
   }
 }
 
+namespace {
+struct RelSeqsShape {
+  const char* name;
+  int nh, nkv, hd, d_rel, rel_extent, window, ring;
+  bool per_head;
+};
+// A sequence of a launch: its rows, its position before them, the rows of no sequence before it in the launch, and
+// whether it is a round that writes its next window itself (a plain round's: next_sel kSlotNext, skip kSkipIfStopped).
+struct RelSeqSpec {
+  int rows, position, gap = 0;
+  bool direct = false, stopped = false;
+};
+
+std::vector<uint8_t> device_bytes(const void* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint8_t> b(n);
+  if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  return b;
+}
+
+void seqs_expect(const std::string& what, bool same) {
+  std::printf("  %-4s %s\n", same ? "ok" : "FAIL", what.c_str());
+  g_fail += !same;
+}
+
+// One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
+// counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
+void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters, const std::vector<RelSeqSpec>& specs,
+                   const std::string& sets) {
+  const int nh = c.nh, nkv = c.nkv, hd = c.hd, dr = c.d_rel, q_dim = nh * hd, kv_dim = nkv * hd;
+  const int conv = 4, hist = conv - 1, ch_total = 2 * kv_dim + 64, splits = 64;
+  const bool is_swa = c.window > 0;
+  const float qk_clip = 6.f, rel_clip = 4.f, v_eps = 1e-6f, log_alpha = 0.25f;
+  const int log_floor = 32;
+  const std::string what = std::string(c.name) + (fp8 ? " fp8" : " f16") + (fused_sc ? "" : ", no fused ShortConv") +
+                           (counters ? "" : ", reducer kernel") + ", " + sets;
+  seed("inkling2_rel_seqs", hd, c.window, int(fp8), int(fused_sc), int(specs.size()), specs[0].rows);
+  KernelOptions o = opts(TL);
+  if (c.per_head) o.attention = kAttnPerHead;
+  Launch LC = TL;
+  LC.opt = &o;
+  LC.round_rows = true;
+  if (!counters) LC.scratch = nullptr;
+
+  const int n = int(specs.size());
+  std::vector<int> first(specs.size());
+  int R = 0;
+  for (int i = 0; i < n; ++i) {
+    R += specs[size_t(i)].gap;
+    first[size_t(i)] = R;
+    R += specs[size_t(i)].rows;
+  }
+  float* d_qin = up(randv(size_t(R) * q_dim, 1.0));
+  float* d_kin = up(randv(size_t(R) * kv_dim, 1.0));
+  float* d_vin = up(randv(size_t(R) * kv_dim, 1.0));
+  float* d_rin = up(randv(size_t(R) * nh * dr, 1.0));
+  const Vec gate = randv(size_t(R) * q_dim, 1.0), sink = randv(size_t(R) * nh, 0.5);
+  const Vec rel_bias = randv(size_t(c.rel_extent) * dr, 0.3);
+  float *d_gate = up(gate), *d_sink = up(sink), *d_rb = up(rel_bias);
+  float *d_qcw = up(randv(size_t(q_dim), 0.5)), *d_rcw = up(randv(size_t(nh) * dr, 0.5));
+  float *d_kw = up(randv(size_t(kv_dim) * conv, 0.3)), *d_vw = up(randv(size_t(kv_dim) * conv, 0.3));
+  // dynamic taps where the layer has them: a global block's
+  float* d_kdyn = (fused_sc && !is_swa) ? up(randv(size_t(R) * nkv * conv, 0.2)) : nullptr;
+  float* d_vdyn = (fused_sc && !is_swa) ? up(randv(size_t(R) * nkv * conv, 0.2)) : nullptr;
+
+  struct State {
+    void *k, *v;
+    float *ks, *vs;
+    DevParams* P;
+    float *win, *replay;
+    KvRef kv() const { return KvRef{k, v, ks, vs}; }
+  };
+  const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(FLYX_MAX_ROWS) * ch_total;
+  std::vector<State> one(specs.size()), all(specs.size());
+  std::vector<size_t> slots(specs.size());
+  for (int i = 0; i < n; ++i) {
+    const RelSeqSpec& q = specs[size_t(i)];
+    const size_t cap = c.ring > 0 ? size_t(c.ring) : size_t(q.position + q.rows + 16), e = cap * kv_dim;
+    slots[size_t(i)] = cap;
+    std::vector<uint8_t> k8(e), v8(e);
+    std::vector<float> ks(cap * nkv), vs(cap * nkv);
+    std::vector<uint16_t> k16(e), v16(e);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> sc(0.001f, 0.01f);
+    for (size_t j = 0; j < e; ++j) {  // the cache before the round (e4m3: no NaN code)
+      k8[j] = uint8_t(byte(rng)), v8[j] = uint8_t(byte(rng));
+      if ((k8[j] & 0x7f) == 0x7f) k8[j] ^= 1;
+      if ((v8[j] & 0x7f) == 0x7f) v8[j] ^= 1;
+    }
+    for (size_t j = 0; j < ks.size(); ++j) ks[j] = sc(rng), vs[j] = sc(rng);
+    const Vec kx = randv(e, 0.5), vx = randv(e, 0.5);
+    for (size_t j = 0; j < e; ++j) k16[j] = to_f16(kx[j]), v16[j] = to_f16(vx[j]);
+    const std::vector<float> win = as_f32(randv(FLYX_ROUND_SLOTS * w_stride, 0.5));
+    DevParams p{};
+    p.position = q.position;
+    p.round = i;  // the sequences' window and replay slots differ
+    p.stopped = q.stopped;
+    for (State* s : {&one[size_t(i)], &all[size_t(i)]}) {
+      const size_t bytes = e * (fp8 ? 1 : 2);
+      s->k = dev<uint8_t>(bytes);
+      s->v = dev<uint8_t>(bytes);
+      CK(cudaMemcpy(s->k, fp8 ? static_cast<const void*>(k8.data()) : k16.data(), bytes, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(s->v, fp8 ? static_cast<const void*>(v8.data()) : v16.data(), bytes, cudaMemcpyHostToDevice));
+      s->ks = fp8 ? dev<float>(ks.size()) : nullptr;
+      s->vs = fp8 ? dev<float>(vs.size()) : nullptr;
+      if (fp8) {
+        CK(cudaMemcpy(s->ks, ks.data(), ks.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(s->vs, vs.data(), vs.size() * 4, cudaMemcpyHostToDevice));
+      }
+      s->P = dev<DevParams>(1);
+      CK(cudaMemcpy(s->P, &p, sizeof p, cudaMemcpyHostToDevice));
+      s->win = dev<float>(win.size());
+      CK(cudaMemcpy(s->win, win.data(), win.size() * 4, cudaMemcpyHostToDevice));
+      s->replay = dev<float>(kGdnReplaySlots * r_stride);
+    }
+  }
+  auto kv_of = [&](const State& s) {
+    KvRef kv = s.kv();
+    kv.ring = c.ring;
+    return kv;
+  };
+  auto next_sel = [&](int i) { return specs[size_t(i)].direct ? int(kSlotNext) : -1; };
+  auto skip = [&](int i) { return specs[size_t(i)].direct ? int(kSkipIfStopped) : int(kSkipNever); };
+
+  const size_t q_floats = size_t(R) * q_dim, r_floats = size_t(R) * nh * dr;
+  float *q1 = dev<float>(q_floats), *q2 = dev<float>(q_floats), *r1 = dev<float>(r_floats), *r2 = dev<float>(r_floats);
+  float *out1 = dev<float>(q_floats), *out2 = dev<float>(q_floats);
+  for (float* p : {q1, q2, out1, out2}) CK(cudaMemset(p, 0xff, q_floats * 4));  // NaN: rows of no sequence stay so
+  CK(cudaMemset(r1, 0xff, r_floats * 4));
+  CK(cudaMemset(r2, 0xff, r_floats * 4));
+  float *part1 = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits)),
+        *part2 = dev<float>(attention_partial_floats(R, nh, hd, splits));
+
+  // A launch a sequence: its rows of the launch's row buffers, its own cache, parameters, window and replay.
+  std::vector<Q8Rows> q8_one(specs.size());
+  std::vector<std::vector<uint8_t>> planes_one(specs.size());
+  const bool staged = counters && hd % 32 == 0;  // the fused outputs: the scratch's 8-bit rows and bf16 planes
+  for (int i = 0; i < n; ++i) {
+    const RelSeqSpec& q = specs[size_t(i)];
+    const State& s = one[size_t(i)];
+    const KvRef kv = kv_of(s);
+    const size_t at = size_t(first[size_t(i)]);
+    const KvShortConv sc{d_kw, d_vw, d_kdyn ? d_kdyn + at * nkv * conv : nullptr,
+                         d_vdyn ? d_vdyn + at * nkv * conv : nullptr, s.win, w_stride, kSlotCur, next_sel(i), skip(i),
+                         s.replay, r_stride, kSlotCur, ch_total, conv};
+    rel_attn_prep(d_qin + at * q_dim, q_dim, d_kin + at * kv_dim, kv_dim, d_vin + at * kv_dim, kv_dim,
+                  d_rin + at * nh * dr, nh * dr, d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, nh, nkv,
+                  hd, dr, q.rows, s.P, kPosPosition, is_swa, q1 + at * q_dim, r1 + at * nh * dr, kv, 0, 0, 0,
+                  fused_sc ? &sc : nullptr);
+    auto attend = [&](float* out, bool q8) {
+      rel_attention(q1 + at * q_dim, r1 + at * nh * dr, kv, d_rb, d_sink + at * nh, nh, d_gate + at * q_dim, q_dim, nh,
+                    nkv, hd, dr, c.rel_extent, c.window, q.rows, s.P, out, q_dim, part1, splits, LC, 0, {}, q8);
+    };
+    attend(out1 + at * q_dim, false);
+    if (staged) {
+      attend(nullptr, true);
+      q8_one[size_t(i)] = q8_rows(q.rows, q_dim);
+      attend(nullptr, false);
+      for (int pl = 0; pl < 3; ++pl) {
+        const auto b = device_bytes(TL.scratch->plane(pl, q.rows, q_dim, "test"), size_t(q.rows) * q_dim * 2);
+        planes_one[size_t(i)].insert(planes_one[size_t(i)].end(), b.begin(), b.end());
+      }
+    }
+  }
+
+  // One launch: the table an entry a row, on the host and on the device.
+  std::vector<RelSeq> table(static_cast<size_t>(R));
+  for (int i = 0; i < n; ++i) {
+    const State& s = all[size_t(i)];
+    RelSeq e;
+    e.kv = kv_of(s);
+    e.P = s.P;
+    e.win = s.win;
+    e.replay = s.replay;
+    e.first = first[size_t(i)];
+    e.rows = specs[size_t(i)].rows;
+    e.next_sel = next_sel(i);
+    e.skip = skip(i);
+    for (int r = 0; r < e.rows; ++r) table[size_t(e.first + r)] = e;
+  }
+  RelSeq* d_table = dev<RelSeq>(table.size());
+  CK(cudaMemcpy(d_table, table.data(), table.size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
+  const KvShortConv sc_all{d_kw,   d_vw,    d_kdyn, d_vdyn,   nullptr,  w_stride, kSlotCur,
+                           -1,     kSkipNever, nullptr, r_stride, kSlotCur, ch_total, conv};
+  bool ran = rel_attn_prep_seqs(table.data(), d_table, R, d_qin, q_dim, d_kin, kv_dim, d_vin, kv_dim, d_rin, nh * dr,
+                                d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, nh, nkv, hd, dr, is_swa,
+                                q2, r2, 0, fused_sc ? &sc_all : nullptr);
+  auto attend_all = [&](float* out, bool q8) {
+    return rel_attention_seqs(table.data(), d_table, R, q2, r2, d_rb, d_sink, nh, d_gate, q_dim, nh, nkv, hd, dr,
+                              c.rel_extent, c.window, out, q_dim, part2, splits, LC, q8);
+  };
+  ran = attend_all(out2, false) && ran;
+  CK(cudaGetLastError());
+  seqs_expect(what + ": launched", ran);
+  seqs_expect(what + ": q and r",
+              device_bytes(q1, q_floats * 4) == device_bytes(q2, q_floats * 4) &&
+                  device_bytes(r1, r_floats * 4) == device_bytes(r2, r_floats * 4));
+  bool cache = true, sconv = true;
+  for (int i = 0; i < n; ++i) {
+    const State &a = one[size_t(i)], &b = all[size_t(i)];
+    const size_t bytes = slots[size_t(i)] * kv_dim * (fp8 ? 1 : 2), scales = slots[size_t(i)] * nkv * 4;
+    cache = device_bytes(a.k, bytes) == device_bytes(b.k, bytes) && cache;
+    cache = device_bytes(a.v, bytes) == device_bytes(b.v, bytes) && cache;
+    if (fp8)
+      cache = device_bytes(a.ks, scales) == device_bytes(b.ks, scales) &&
+              device_bytes(a.vs, scales) == device_bytes(b.vs, scales) && cache;
+    sconv = device_bytes(a.win, FLYX_ROUND_SLOTS * w_stride * 4) == device_bytes(b.win, FLYX_ROUND_SLOTS * w_stride * 4) &&
+            device_bytes(a.replay, kGdnReplaySlots * r_stride * 4) ==
+                device_bytes(b.replay, kGdnReplaySlots * r_stride * 4) && sconv;
+  }
+  seqs_expect(what + ": the caches" + (fp8 ? " and their scales" : ""), cache);
+  if (fused_sc) seqs_expect(what + ": the K/V ShortConv's replay rows and next windows", sconv);
+  seqs_expect(what + ": float32 outputs", device_bytes(out1, q_floats * 4) == device_bytes(out2, q_floats * 4));
+  if (staged) {
+    // The fused outputs at the rows' offsets: the scratch's rows poisoned first, so that a row no block wrote shows.
+    const Scratch& ts = *TL.scratch;
+    CK(cudaMemset(ts.q8, 0x55, q_floats));
+    CK(cudaMemset(ts.q8_scale, 0x55, q_floats / 32 * 4));
+    CK(cudaMemset(ts.q8_sums, 0x55, q_floats / 16 * 4));
+    ran = attend_all(nullptr, true);
+    const Q8Rows got = q8_rows(R, q_dim);
+    bool same = ran;
+    for (int i = 0; i < n; ++i) {
+      const Q8Rows& w = q8_one[size_t(i)];
+      const size_t at = size_t(first[size_t(i)]) * q_dim;
+      same = same && std::memcmp(got.q.data() + at, w.q.data(), w.q.size()) == 0 &&
+             std::memcmp(got.d.data() + at / 32, w.d.data(), w.d.size() * 4) == 0 &&
+             std::memcmp(got.sums.data() + at / 16, w.sums.data(), w.sums.size() * 4) == 0;
+    }
+    seqs_expect(what + ": 8-bit output rows (integers, scales, sums) at their rows' offsets", same);
+    for (int pl = 0; pl < 3; ++pl) CK(cudaMemset(ts.plane(pl, R, q_dim, "test"), 0x55, q_floats * 2));
+    ran = attend_all(nullptr, false);
+    same = ran;
+    for (int i = 0; i < n; ++i) {
+      const size_t at = size_t(first[size_t(i)]) * q_dim * 2, len = size_t(specs[size_t(i)].rows) * q_dim * 2;
+      for (int pl = 0; pl < 3; ++pl) {
+        const auto b = device_bytes(reinterpret_cast<const uint8_t*>(ts.plane(pl, R, q_dim, "test")) + at, len);
+        same = same && std::memcmp(b.data(), planes_one[size_t(i)].data() + size_t(pl) * len, len) == 0;
+      }
+    }
+    seqs_expect(what + ": bf16 output parts at their rows' offsets", same);
+  }
+  // Against the float64 attention on what the kernels read: the q and r the prep wrote, each cache as it holds it.
+  {
+    const Vec q_att = down(q2, q_floats), r_att = down(r2, r_floats), got = down(out2, q_floats);
+    const double scale = 1.0 / std::sqrt(double(hd));
+    double worst = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const RelSeqSpec& q = specs[size_t(i)];
+      const State& s = all[size_t(i)];
+      const size_t cap = slots[size_t(i)], e = cap * kv_dim, total = size_t(q.position + q.rows);
+      const auto kb = device_bytes(s.k, e * (fp8 ? 1 : 2)), vb = device_bytes(s.v, e * (fp8 ? 1 : 2));
+      std::vector<float> ks, vs;
+      if (fp8) {
+        ks.resize(cap * nkv), vs.resize(cap * nkv);
+        CK(cudaMemcpy(ks.data(), s.ks, ks.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(vs.data(), s.vs, vs.size() * 4, cudaMemcpyDeviceToHost));
+      }
+      Vec K(total * kv_dim, 0.0), V(total * kv_dim, 0.0);
+      const size_t lo = c.window > 0 ? size_t(std::max(0, q.position - c.window + 1)) : 0;
+      for (size_t j = lo; j < total; ++j) {
+        const size_t slot = c.ring > 0 ? j % size_t(c.ring) : j;
+        for (int x = 0; x < kv_dim; ++x) {
+          const size_t src = slot * kv_dim + x, dst = j * kv_dim + x;
+          if (fp8) {
+            K[dst] = ops::e4m3_to_double(kb[src]) * double(ks[slot * nkv + x / hd]);
+            V[dst] = ops::e4m3_to_double(vb[src]) * double(vs[slot * nkv + x / hd]);
+          } else {
+            uint16_t ku, vu;
+            std::memcpy(&ku, kb.data() + 2 * src, 2);
+            std::memcpy(&vu, vb.data() + 2 * src, 2);
+            K[dst] = from_f16(ku);
+            V[dst] = from_f16(vu);
+          }
+        }
+      }
+      for (int r = 0; r < q.rows; ++r) {
+        const size_t row = size_t(first[size_t(i)] + r);
+        Vec want(static_cast<size_t>(q_dim));
+        const Vec have(got.begin() + ptrdiff_t(row * q_dim), got.begin() + ptrdiff_t((row + 1) * q_dim));
+        for (int hh = 0; hh < nh; ++hh) {
+          ops::attend_rel(&q_att[(row * nh + hh) * hd], &r_att[(row * nh + hh) * dr], K.data(), V.data(),
+                          rel_bias.data(), sink[row * nh + hh], q.position + r, c.window, nkv, hd, dr, c.rel_extent,
+                          hh / (nh / nkv), scale, &want[size_t(hh) * hd]);
+          for (int d = 0; d < hd; ++d) want[size_t(hh) * hd + d] *= ops::sigmoid(gate[row * q_dim + hh * hd + d]);
+        }
+        worst = std::max(worst, relative_error(have, want));
+      }
+    }
+    const double tol = fp8 ? 5e-4 : 3e-5;
+    std::printf("  %-4s %s: outputs vs float64, worst row rel err %.2e (tol %.0e)\n", worst <= tol ? "ok" : "FAIL",
+                what.c_str(), worst, tol);
+    g_fail += !(worst <= tol);
+  }
+  if (counters && c.hd == 128 && nh == 3 * nkv && dr == 16 && !c.per_head) {
+    const auto counts = down_i(TL.scratch->round_count, size_t(R) * nkv);
+    seqs_expect(what + ": the split counters zero after the launches",
+                std::all_of(counts.begin(), counts.end(), [](int v) { return v == 0; }));
+  }
+  for (std::vector<State>* v : {&one, &all})
+    for (const State& s : *v)
+      for (void* p : std::initializer_list<void*>{s.k, s.v, s.ks, s.vs, s.P, s.win, s.replay}) cudaFree(p);
+  for (void* p : std::initializer_list<void*>{d_qin, d_kin, d_vin, d_rin, d_gate, d_sink, d_rb, d_qcw, d_rcw, d_kw,
+                                              d_vw, d_kdyn, d_vdyn, q1, q2, r1, r2, out1, out2, part1, part2,
+                                              d_table})
+    cudaFree(p);
+}
+}  // namespace
+
+// rel_attn_prep_seqs and rel_attention_seqs: several sequences' round rows in one launch of each kernel against
+// rel_attn_prep and rel_attention launched for each sequence on its own rows, byte for byte: q and r, the caches
+// (binary16 or e4m3 and their scales), the fused K/V ShortConv's replay rows and next windows, and the outputs in
+// float32, in 8 bits and as bf16 parts at their rows' offsets; and the float32 outputs against the float64 attention.
+// 1 to 16 rows in all, sequences of 1 to 16 rows at their own positions (a key against thousands, sliding windows
+// that wrap their rings), rows of no sequence between them; Inkling-2-Mini's head shape (k_rel_round_gqa, with its
+// counters and with its reducer kernel), the grouped kernel's and the per-head kernel's.
+void test_inkling2_rel_seqs() {
+  std::printf("inkling2 rel_attn_prep_seqs + rel_attention_seqs\n");
+  const RelSeqsShape shapes[] = {
+      {"hd128 G3 global", 6, 2, 128, 16, 64, 0, 0, false},
+      {"hd128 G3 ring", 6, 2, 128, 16, 32, 48, 112, false},
+      {"hd32 G2 global", 4, 2, 32, 8, 16, 0, 0, false},
+      {"hd32 G2 ring", 4, 2, 32, 8, 16, 8, 72, false},
+      {"hd64 per head global", 4, 2, 64, 8, 16, 0, 0, true},
+      {"hd64 per head ring", 4, 2, 64, 8, 24, 40, 104, true},
+  };
+  std::vector<RelSeqSpec> ones;
+  for (int i = 0; i < 16; ++i) ones.push_back({1, 5 + 61 * i, 0, true, i % 5 == 4});
+  const std::vector<std::pair<const char*, std::vector<RelSeqSpec>>> sets = {
+      {"one row", {{1, 77, 0, true}}},
+      {"3 + 8 + 1 + 4 rows", {{3, 120}, {8, 497}, {1, 1000, 0, true}, {4, 3, 0, true}}},
+      {"16 sequences of a row", ones},
+      {"16 rows of one sequence", {{16, 250}}},
+      {"2 + 5 + 1 rows and 3 of none", {{2, 40, 1}, {5, 300, 2}, {1, 9, 0, true}}},
+  };
+  for (const RelSeqsShape& c : shapes)
+    for (bool fp8 : {false, true}) {
+      for (const auto& s : sets) rel_seqs_case(c, fp8, true, true, s.second, s.first);
+      rel_seqs_case(c, fp8, false, true, sets[1].second, sets[1].first);
+      rel_seqs_case(c, fp8, true, false, sets[1].second, sets[1].first);
+      // a row over one key beside rows over thousands
+      if (!c.ring) rel_seqs_case(c, fp8, true, true, {{1, 0, 0, true}, {2, 5000}, {3, 1023}}, "1 + 2 + 3 rows, 1 to 5002 keys");
+    }
+  {  // what a launch does not take: FP8 and binary16 caches together (false, nothing ran); a table whose entries are
+     // not whole sequences' rows (an error)
+    DevParams* P = params(3);
+    float* buf = dev<float>(4096);
+    RelSeq a, b;
+    a.kv.k = a.kv.v = buf;
+    b.kv.k = b.kv.v = b.kv.ks = b.kv.vs = buf;
+    a.P = b.P = P;
+    a.first = 0, b.first = 1, a.rows = b.rows = 1;
+    const RelSeq mixed[2] = {a, b};
+    RelSeq* d_mixed = dev<RelSeq>(2);
+    CK(cudaMemcpy(d_mixed, mixed, sizeof mixed, cudaMemcpyHostToDevice));
+    const bool prep = rel_attn_prep_seqs(mixed, d_mixed, 2, buf, 128, buf, 32, buf, 32, buf, 32, buf, buf, 6.f, 4.f,
+                                         1e-6f, 32, 0.25f, 4, 1, 32, 8, false, buf, buf, 0);
+    const bool attn = rel_attention_seqs(mixed, d_mixed, 2, buf, buf, buf, buf, 4, buf, 128, 4, 1, 32, 8, 16, 0, buf,
+                                         128, buf, 64, TL);
+    seqs_expect("rel_attn_prep_seqs and rel_attention_seqs refuse FP8 and binary16 caches together", !prep && !attn);
+    RelSeq torn[2] = {a, a};
+    torn[1].first = 1;  // row 1 names a sequence of one row from row 1 with row 0's cache: but row 0 says rows [0, 1)
+    torn[0].rows = 2;   // ... and row 0 a sequence of two rows whose second row disagrees
+    bool threw = false;
+    try {
+      rel_attention_seqs(torn, d_mixed, 2, buf, buf, buf, buf, 4, buf, 128, 4, 1, 32, 8, 16, 0, buf, 128, buf, 64, TL);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    seqs_expect("rel_attention_seqs rejects a table whose entries are not whole sequences' rows", threw);
+    CK(cudaDeviceSynchronize());
+    cudaFree(P);
+    cudaFree(buf);
+    cudaFree(d_mixed);
+  }
+}
+
 }  // namespace flyx::optest

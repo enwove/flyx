@@ -2421,6 +2421,42 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add = 0, const RelWindow& win = {}, bool q8 = false);
+// A sequence of a round of several (rel_attn_prep_seqs, rel_attention_seqs): its rows [first, first + rows) of the
+// launch's row buffers, the cache its rows' K/V go to and its attention reads, its parameters, and its fused K/V
+// ShortConv's window and replay buffers with their selectors (KvShortConv's win, replay, next_sel and skip).
+struct RelSeq {
+  KvRef kv;
+  const DevParams* P = nullptr;
+  float* win = nullptr;
+  float* replay = nullptr;
+  int first = 0, rows = 0;
+  int next_sel = -1, skip = 0;
+};
+// rel_attn_prep of a round's rows (positions from P->position on) for several sequences in one launch.  The launch's
+// table has an entry a row: entry r the RelSeq of the sequence row r belongs to (rows 0: none, the row's blocks do
+// nothing).  `seqs` is the host's copy of it, `dev` the same entries in device memory, written before the launch
+// runs: the kernels read their row's entry there, so their parameters name no sequence.  Row r of a sequence is
+// row first + r of q_in, k_in, v_in, r_in, q_out, r_out and of kv_sc's dynamic taps, at position P->position + r,
+// its K/V into its sequence's cache; kv_sc gives the weights, strides, channels and in_sel / replay_sel of the fused
+// K/V ShortConv, each sequence its own window, replay, next_sel and skip.  Each row the bits rel_attn_prep gives it
+// in a launch of its sequence's own.  false (nothing ran): sequences one launch does not take together (FP8 and
+// binary16 caches, low-bit copies of different layouts).
+bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
+                        int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
+                        const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,
+                        float log_alpha, int nh, int nkv, int hd, int d_rel, bool is_swa, float* q_out, float* r_out,
+                        cudaStream_t st, const KvShortConv* kv_sc = nullptr);
+// rel_attention of a round's rows (no prompt pass's kernels, no key windows) for several sequences in one launch of
+// each of its kernels, the table as rel_attn_prep_seqs': row r of a sequence is row first + r of q, r, sink, gate,
+// the partials and the output (out, or with out == nullptr the fused split_out of the launch's rows: q8 as
+// rel_attention's), at position P->position + r over its sequence's keys.  Each row the bits rel_attention gives it
+// in a launch of its sequence's own (the same kernels and splits; the per-head kernel with one row a block, which
+// gives a row the same bits as four).  false (nothing ran): FP8 and binary16 caches together, or a head dim
+// rel_attention does not take.
+bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
+                        const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                        int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
+                        int splits, const Launch& L, bool q8 = false);
 
 // Sparse MoE routing, SiTU activation, and row-independent expert GEMMs (ops/moe/ref.h, ops/activation/ref.h).
 struct ExpertMat {
