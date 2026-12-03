@@ -1285,7 +1285,7 @@ int ExpertAddressSpace::set_resident(flyx_bmodel* model, int experts, flyx_resid
           pages.reserve(chosen.size());
           for (const auto& [pg, _] : chosen) pages.push_back(pg);
           moving = {&plane, SIZE_MAX};
-          relocate_expert_pages(plane.memory, pages, !shrink, &model->lent_pages, moving.second,
+          relocate_expert_pages(plane.memory, pages, !shrink, &model->lent_pages, relocation_staging_, moving.second,
                                 [&](size_t index) { publish(chosen[index].first, chosen[index].second); });
           continue;
         }

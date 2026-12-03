@@ -299,6 +299,7 @@ private:
   double read_ms_per_byte(const Histogram& h) const;
   std::array<DevicePieces, 2> prefill_backing_;
   std::deque<Plane> planes_;
+  ExpertRelocationStaging relocation_staging_;
   std::deque<MappedExpertPair> pairs_;
   StagingRing<2> prefill_ring_;  // drains before the views or their backing are released
   struct PrefillHold {

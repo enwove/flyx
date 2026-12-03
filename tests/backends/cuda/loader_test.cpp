@@ -731,7 +731,11 @@ void mapped_plane_alignment() {
   const std::vector<float> norm_w(H, 1.f);
   const std::vector<uint16_t> router_w(size_t(E) * H, 0);
   const std::vector<uint8_t> nvfp4_w(size_t(E) * I * (H / 64) * 36, 0);
-  const std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+  std::vector<uint16_t> down_w(size_t(E) * H * I, 0);
+#ifdef _WIN32
+  for (size_t i = 0, stride = gran / sizeof(uint16_t); i < down_w.size(); i += stride)
+    down_w[i] = uint16_t(0x3f00 + i / stride);
+#endif
   const std::vector<uint16_t> head_w(size_t(V) * H, 0);
   std::array<uint16_t, E> prior{};
   for (int e = 0; e < E; ++e) prior[size_t(e)] = e >= E / 2 ? 1000 : 1;
@@ -859,6 +863,9 @@ void mapped_plane_alignment() {
      // (LentPages: the loan's passes some 190 times slower).
     flyx_open_options opts{};
     opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+#ifdef _WIN32
+    opts.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_relocate_batch=1";
+#endif
     opts.gpu_experts_plus_one = flyx_encode_cap(6);
     flyx_bmodel* m = nullptr;
     require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts for lent pages");
@@ -867,6 +874,18 @@ void mapped_plane_alignment() {
     flyx_program wide{FLYX_PHASE_PREFILL, 0, 16, 3, nodes, 0, nullptr, 0};
     wide.temporary = 1;
     const size_t bytes_at_6 = m->bytes;
+#ifdef _WIN32
+    const auto* down = std::get<MoeBlock>(m->blocks[1]).down.w;
+    auto check_down = [&] {
+      for (size_t i = 0, stride = gran / sizeof(uint16_t); i < down_w.size(); i += stride) {
+        uint16_t word = 0;
+        CK(cudaMemcpy(&word, down + i, sizeof(word), cudaMemcpyDeviceToHost));
+        require(word == down_w[i], "the loan keeps the unique contents of each down page");
+      }
+    };
+    const auto resident_at_6 = read_resident(m, nullptr);
+    check_down();
+#endif
 
     require(api->keep_lent_pages(m, 1) == 0, "keep_lent_pages on");
     flyx_residency_cost cost{};
@@ -893,11 +912,38 @@ void mapped_plane_alignment() {
     api->plan_free(tmp);
     require(m->lent_pages.kept() == ws_handles.size(), "the freed workspace's pages kept for the return");
     rooms = room_calls;
-    require(api->set_expert_residency(m, 6, &cost) == 0 && cost.pages == lent && m->bytes == bytes_at_6,
+#ifdef _WIN32
+    // Only single-page staging reservations fit. The first copy's map and access succeed, but all three unmap
+    // attempts are refused. No page has been committed, and the workspace's loan handles are still available.
+    const auto resident_at_3 = read_resident(m, nullptr);
+    vmm_limit_expert_staging_for_test(1);
+    vmm_fault_for_test(3, 3, CUDA_ERROR_OUT_OF_MEMORY);
+    const int refusal = api->set_expert_residency(m, 6, &cost);
+    const int cleanup_calls = vmm_fault_calls_for_test();
+    vmm_fault_for_test(0, 0, 0);
+    require(refusal < 0 && cleanup_calls == 5 && cost.pages == 0 && m->lent_pages.kept() == ws_handles.size(),
+            "a staging cleanup refusal leaves the loan return uncommitted");
+    require(read_resident(m, nullptr) == resident_at_3, "a refused staging cleanup preserves the published residency");
+    check_down();
+    // The retry retains the refused alias and tries to unmap it first. A single transient refusal there clears.
+    vmm_fault_for_test(1, 1, CUDA_ERROR_OUT_OF_MEMORY);
+#endif
+    const int returned = api->set_expert_residency(m, 6, &cost);
+#ifdef _WIN32
+    const size_t fragmented = vmm_expert_staging_refusals_for_test();
+    vmm_limit_expert_staging_for_test(0);
+    vmm_fault_for_test(0, 0, 0);
+    require(fragmented > 0, "the batch return ran and fell back after a multi-page reservation refused");
+#endif
+    require(returned == 0 && cost.pages == lent && m->bytes == bytes_at_6,
             "return: residency 3 -> 6");
     require(room_calls - rooms == lent - ws_handles.size(),
             "the return asks room only for the pages the workspace did not hold");
     require(m->lent_pages.kept() == 0, "the return takes every kept page back");
+#ifdef _WIN32
+    require(read_resident(m, nullptr) == resident_at_6, "the batched loan restores the original residency");
+    check_down();
+#endif
     require(api->keep_lent_pages(m, 0) == 0, "keep_lent_pages off");
 
     // Off: the lend frees its pages and the workspace takes new memory, as before the ABI.
@@ -1248,15 +1294,20 @@ void page_move_faults() {
   require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
 #ifdef _WIN32
   DevicePieces batch;
-  auto* base = static_cast<uint8_t*>(expert_pages(3 * gran, 0, &batch));
-  require(base, "allocate three host pages for batched relocation");
+  auto* base = static_cast<uint8_t*>(expert_pages(3 * gran, 3 * gran, &batch));
+  require(base, "allocate three device pages for batched relocation");
   for (size_t i = 0; i < 3; ++i) fill(base + i * gran, int(0x40 + i));
-  const auto original = batch.handles;
   const std::array<size_t, 3> order{2, 0, 1};
   std::vector<size_t> committed;
   size_t changing = SIZE_MAX;
+  LentPages lent;
+  lent.set(true);
+  ExpertRelocationStaging staging;
+  relocate_expert_pages(batch, order, false, &lent, staging, changing, [](size_t) {});
+  require(lent.kept() == order.size(), "the batched lend keeps all three device handles");
+  const auto original = batch.handles;
   auto move = [&](std::span<const size_t> pages) {
-    relocate_expert_pages(batch, pages, true, nullptr, changing,
+    relocate_expert_pages(batch, pages, true, &lent, staging, changing,
                           [&](size_t index) { committed.push_back(pages[index]); });
   };
   vmm_fault_for_test(3, 1, kRefusal);  // fail the second staging map, before any original VA is touched
@@ -1264,13 +1315,14 @@ void page_move_faults() {
               batch.handles[0] == original[0] && batch.handles[1] == original[1] && batch.handles[2] != original[2],
           "a staging refusal still commits the copied prefix and leaves the other pages alone");
   const auto rest = std::span<const size_t>(order).subspan(1);
-  vmm_fault_for_test(9, 1, kRefusal);  // four staging calls, three first-page calls, second-page unmap then map
+  vmm_fault_for_test(11, 1, kRefusal);  // four staging calls, two cleanup unmaps, three first-page calls, then unmap/map
   require(refused([&] { move(rest); }) && changing == 1 && committed == std::vector<size_t>{2, 0} &&
               batch.handles[0] != original[0] && batch.handles[1] == original[1],
           "a commit refusal reports the page to repair and retains earlier commits");
   require(remap_expert_page(batch, changing, original[changing]), "restore the refused page's original backing");
   move(rest.subspan(1));
-  require(changing == SIZE_MAX && committed == std::vector<size_t>{2, 0, 1}, "the refused page can be retried");
+  require(changing == SIZE_MAX && lent.kept() == 0 && committed == std::vector<size_t>{2, 0, 1},
+          "the refused page can be retried and all loan handles are used");
   for (size_t i = 0; i < 3; ++i)
     require(batch.handles[i] != original[i] && reads(base + i * gran, int(0x40 + i)), "batched relocation keeps bytes");
 #endif

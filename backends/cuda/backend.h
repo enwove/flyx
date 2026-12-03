@@ -775,10 +775,22 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
 // new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
-// Relocate a plane's pages in order. The callback publishes a committed page's residency and prompt aliases.
+// The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
+struct ExpertRelocationStaging {
+  unsigned long long address = 0;
+  size_t bytes = 0, mapped = 0;
+  ExpertRelocationStaging() = default;
+  ExpertRelocationStaging(const ExpertRelocationStaging&) = delete;
+  ExpertRelocationStaging& operator=(const ExpertRelocationStaging&) = delete;
+  ~ExpertRelocationStaging();
+  int clear();  // zero on success, otherwise the driver's result, with unfinished cleanup retained
+};
+// Relocate a plane's pages in order, reducing the batch size if its staging reservation is refused.
+// The callback publishes a committed page's residency and prompt aliases.
 // On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.
 void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
-                           size_t& changing, const std::function<void(size_t)>& committed);
+                           ExpertRelocationStaging& staging, size_t& changing,
+                           const std::function<void(size_t)>& committed);
 // The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
 // first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
 // refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
@@ -789,6 +801,9 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
 void vmm_fault_for_test(int first, int count, int result);
 // Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
 int vmm_fault_calls_for_test();
+// Testing: refuse batched staging reservations larger than this many pages. Zero disarms and resets the count.
+void vmm_limit_expert_staging_for_test(size_t pages);
+size_t vmm_expert_staging_refusals_for_test();
 // Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
 // what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
 // disarms.
