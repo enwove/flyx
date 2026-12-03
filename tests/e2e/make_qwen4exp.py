@@ -475,9 +475,11 @@ def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer)
     _write_gguf(out / "qwen4_bad_both.gguf", "qwen4moe", keys, merged + extra, tokenizer)
     short = [(n, v[:-1] if n == "blk.0.attn_qkv_gate.weight" else v, r) for n, v, r in merged]
     _write_gguf(out / "qwen4_bad_rows.gguf", "qwen4moe", keys, short, tokenizer)
-    yarn = keys + [("str", "rope.scaling.type", "yarn"), ("f32", "rope.scaling.factor", 4.0),
-                   ("u32", "rope.scaling.original_context_length", 32)]
-    _write_gguf(out / "qwen4_yarn.gguf", "qwen4moe", yarn, merged, tokenizer)
+    bad_rope = keys + [("str", "rope.scaling.type", "linear"), ("f32", "rope.scaling.factor", 4.0)]
+    _write_gguf(out / "qwen4_bad_rope.gguf", "qwen4moe", bad_rope, merged, tokenizer)
+    bad_yarn = keys + [("str", "rope.scaling.type", "yarn"), ("f32", "rope.scaling.factor", 1.0),
+                       ("u32", "rope.scaling.original_context_length", 32)]
+    _write_gguf(out / "qwen4_bad_yarn_factor.gguf", "qwen4moe", bad_yarn, merged, tokenizer)
     _write_gguf(out / "qwen4_bad_gate.gguf", "qwen4moe", keys + [("str", "ssm.output_gate_type", "gelu")], merged,
                 tokenizer)
 
@@ -493,7 +495,7 @@ def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer)
     _write_gguf(out / ("mtp-" + stem + ".gguf"), "qwen4exp", mtp_keys, [x for x in apart if x[0].startswith("blk.4.")])
 
 
-def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
+def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yarn=None):
     """Qwen4-35B-A3B's shape scaled down (Qwen/Qwen4-35B-A3B-1118, served as qwen4_exp by sgl-project/sglang#54234;
     its dimensions from the SGLang and aiter PRs): three GDN layers to one QSA layer, 16 query heads over 2 K/V heads,
     partial rotary 0.25, a hyper-connection rank other than Flash-Next's, 8 of 16 routed experts and a shared one, PLE
@@ -507,7 +509,8 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
     one before them, a boundary past a round's 16 rows).  interval: full_attention_interval (2 puts a GDN+PLE layer
     and a second QSA layer after the first QSA layer so its outputs flow into later layers' states)."""
     torch.manual_seed(27182)
-    ctx = 128 if budget <= 8 else 256
+    ctx = 1024 if yarn else (128 if budget <= 8 else 256)
+    theta = float(yarn["rope_theta"]) if yarn and "rope_theta" in yarn else 10000000.0
     H, C, R, D, I, E, DI = 64, 4, 32, 64, 32, 16, 32
     nk, nv, dk = 2, 4, 32
     ple_idx = 1 if (1 + 1) % interval != 0 else 2
@@ -516,6 +519,20 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
     img_tok = tokens.index("<|image_pad|>")
     first_special = tokens.index("<|vision_start|>")
     eos = len(tokens) - 1
+    rope_params = dict(
+        rope_type="yarn" if yarn else "default",
+        rope_theta=theta,
+        partial_rotary_factor=0.25,
+        mrope_section=[3, 3, 2],
+        mrope_interleaved=True,
+    )
+    if yarn:
+        rope_params.update(
+            factor=float(yarn["factor"]),
+            original_max_position_embeddings=int(yarn["original_max_position_embeddings"]),
+            beta_fast=float(yarn.get("beta_fast", 32.0)),
+            beta_slow=float(yarn.get("beta_slow", 1.0)),
+        )
     cfg = Qwen4ExpTextConfig(
         vocab_size=len(tokens),
         hidden_size=H,
@@ -537,13 +554,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
         max_position_embeddings=ctx,
         output_gate_type=gate,
         eos_token_id=eos,
-        rope_parameters=dict(
-            rope_type="default",
-            rope_theta=10000000.0,
-            partial_rotary_factor=0.25,
-            mrope_section=[3, 3, 2],
-            mrope_interleaved=True,
-        ),
+        rope_parameters=rope_params,
         ple_layer_ids=[ple_idx + 1],
         ple_embed_dim=16 * 128,
         ngram_size=3,
@@ -599,9 +610,17 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
         "expert_feed_forward_length": I,
         "expert_shared_feed_forward_length": I,
     }.items()]
-    keys += [("f32", "rope.freq_base", 10000000.0), ("f32", "attention.layer_norm_rms_epsilon", 1e-6)]
+    keys += [("f32", "rope.freq_base", theta), ("f32", "attention.layer_norm_rms_epsilon", 1e-6)]
     ratios = [4 if (i + 1) % interval == 0 else 0 for i in range(4)] + [4]
     keys += [("arr", "attention.compress_ratios", ratios), ("arr", "rope.dimension_sections", [3, 3, 2, 0])]
+    if yarn:
+        keys += [
+            ("str", "rope.scaling.type", "yarn"),
+            ("f32", "rope.scaling.factor", float(yarn["factor"])),
+            ("u32", "rope.scaling.original_context_length", int(yarn["original_max_position_embeddings"])),
+            ("f32", "rope.scaling.yarn_beta_fast", float(yarn.get("beta_fast", 32.0))),
+            ("f32", "rope.scaling.yarn_beta_slow", float(yarn.get("beta_slow", 1.0))),
+        ]
     if gate != "sigmoid":
         keys.append(("str", "ssm.output_gate_type", gate))
 
@@ -696,7 +715,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4):
 
     merged = _merged(t.items, gdn_layers)
     _write_gguf(out / (stem + ".gguf"), "qwen4moe", keys, merged, tokenizer)
-    if gate == "sigmoid" and budget == 8:
+    if gate == "sigmoid" and budget == 8 and not yarn:
         _write_gguf(out / "qwen4_exp.gguf", "qwen4exp", keys, t.items, tokenizer)
         table = [x for x in merged if x[0] == "per_layer_token_embd.weight"]
         rest = [x for x in merged if x[0] != "per_layer_token_embd.weight"]
@@ -1593,6 +1612,12 @@ if __name__ == "__main__":
     write_qwen4(target)
     write_qwen4(target, gate="silu", stem="qwen4_silu")
     write_qwen4(target, stem="qwen4_wide", budget=64, interval=2)
+    write_qwen4(
+        target,
+        stem="qwen4_yarn",
+        yarn={"factor": 4.0, "original_max_position_embeddings": 256, "beta_fast": 8.0, "beta_slow": 1.0,
+              "rope_theta": 10000.0},
+    )
     write_qwen4_family(target)
     write_mmproj(target, proj_dim=64, stem="qwen4exp_mmproj")
     write_mmproj(target, proj_dim=32, stem="qwen4exp_mmproj_bad")

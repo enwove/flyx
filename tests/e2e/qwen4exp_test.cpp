@@ -1137,9 +1137,12 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   fixture(moe, true, backend, fused, "", {}, "none");
   fixture(moe, true, backend, fused, dir + "/qwen4_exp.gguf", {}, "none");
   fixture(dir + "/qwen4_silu", true, backend, fused, "", {}, "none");
+  fixture(dir + "/qwen4_yarn", true, backend, fused, "", {}, "none");
 
   const auto prompt = nlohmann::json::parse(std::ifstream(moe + ".json")).at("prompt").get<std::vector<int32_t>>();
   const auto whole = trace_of(moe + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  check(!same_bits(trace_of(dir + "/qwen4_yarn.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
+        "YaRN scaling changes the logits relative to unscaled RoPE (" + backend + ")");
   check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
         "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
   for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
@@ -1159,7 +1162,8 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
              {"qwen4_bad_both", "also holds its parts apart"},
              {"qwen4_bad_rows", "rows"},
-             {"qwen4_yarn", "rotary scaling"},
+             {"qwen4_bad_rope", "rotary scaling"},
+             {"qwen4_bad_yarn_factor", "YaRN requires"},
              {"qwen4_bad_gate", "ssm.output_gate_type"}}) {
       const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
       check(err.find(why) != std::string::npos, file + " is refused: " + err);
@@ -1230,6 +1234,22 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   check(fresh_generate(beside, make_text_req(prompt, 12, false)) == want_greedy &&
             fresh_generate(beside, make_text_req(prompt, 12, true)) == want_sampled,
         "... the tokens plain decoding gives (Gate 4)");
+
+  // Gate 4 with YaRN enabled on both target attention/QSA and MTP attention.
+  {
+    Engine yplain, ymtp;
+    auto yopt = base_opts(backend, fused);
+    load_or_throw(yplain, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn plain");
+    const auto ywant_g = fresh_generate(yplain, make_text_req(prompt, 12, false));
+    const auto ywant_s = fresh_generate(yplain, make_text_req(prompt, 12, true));
+    yopt.drafter = "mtp";
+    load_or_throw(ymtp, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn mtp");
+    check(ymtp.model().drafters() == 1, "qwen4_yarn MTP layer drafts");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, false)) == ywant_g,
+          "qwen4_yarn MTP greedy == plain (Gate 4)");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, true)) == ywant_s,
+          "qwen4_yarn MTP sampled == plain (Gate 4)");
+  }
 
   // GGML blocks: the merged matrices' rows as views of Q8_0 blocks, the bits of the separate ones'.
   check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),

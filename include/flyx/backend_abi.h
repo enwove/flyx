@@ -47,8 +47,9 @@ extern "C" {
  *         begin = 2 (the sole open request's prefill quiescence barrier), optional flyx_backend_api::seq_limits
  *         (flyx_seq_limits), flyx_program::temporary, set_expert_residency's grow bringing back first the pages
  *         its shrinks took, last first, and optional flyx_backend_api::keep_lent_pages.
- * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto). */
-#define FLYX_BACKEND_ABI_VERSION 76u
+ * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto).
+ * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling. */
+#define FLYX_BACKEND_ABI_VERSION 77u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -376,6 +377,21 @@ typedef struct {
   const uint64_t* moduli;
 } flyx_ple_block;
 
+/* ABI 77: YaRN rotary frequency scaling (Peng et al., 2023) on an attention block's rotary dims.
+ * Inactive when factor <= 1.0 (zero-initialized: plain RoPE).  When active, pair i of [0, rot_dim / 2) blends
+ * interpolated frequency 1 / (factor * theta^(2i/rot_dim)) with extrapolated 1 / theta^(2i/rot_dim) over the
+ * correction range [low, high] derived from (orig_ctx, beta_fast, beta_slow), and scales cos/sin on the first
+ * rot_dim dims by attn_factor (leaving dims [rot_dim, head_dim) unscaled). */
+typedef struct {
+  double factor;         /* > 1.0 enables YaRN; <= 1.0: plain RoPE */
+  int32_t orig_ctx;      /* original_max_position_embeddings (> 0 when active) */
+  int32_t truncate;      /* 1: floor(low), ceil(high) (Transformers default); 0: unrounded bounds */
+  double beta_fast;      /* high-frequency boundary rotations (default 32.0) */
+  double beta_slow;      /* low-frequency boundary rotations (default 1.0) */
+  double attn_factor;    /* cos/sin magnitude multiplier (mscale; default 0.1 * ln(factor) + 1.0) */
+  double ext_factor;     /* extrapolation blend scale (default 1.0; 0.0 = pure linear interpolation) */
+} flyx_rope_yarn;
+
 /* x += o(attention(rope(q_norm(q)), rope(k_norm(k)), v) [* sigmoid(gate)]) with
  * q, k, v projections of norm(x); per head, causal over the sequence, keys
  * and values from its cache.  gate: the q weight also holds the gate's rows
@@ -407,6 +423,7 @@ typedef struct {
   int32_t has_indexer, index_q, index_k, index_heads, index_kv_heads, index_dim;
   int32_t group_size, token_budget, index_state;
   flyx_norm index_q_norm, index_k_norm;
+  flyx_rope_yarn yarn;                 /* ABI 77: YaRN rotary scaling (factor <= 1.0: plain RoPE) */
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through

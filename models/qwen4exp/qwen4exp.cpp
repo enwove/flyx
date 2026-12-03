@@ -224,12 +224,49 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   require(sections[0] + sections[1] + sections[2] == uint64_t(a.rot_dim / 2) && sections[3] == 0,
           "invalid RoPE sections");
   a.mrope_interleaved = 1;
-  // Rotary scaling (llama.cpp's converter writes rope.scaling.type and .factor where the checkpoint's
-  // rope_parameters name a rope_type other than "default"): the rotary here is the plain one, which scaled
-  // positions would read as other positions.
-  require(m.text_or("rope.scaling.type", "none") == "none" && m.real_or("rope.scaling.factor", 1) == 1,
-          "rotary scaling (rope.scaling.type '" + m.text_or("rope.scaling.type", "none") + "') is not supported");
   a.theta = m.real_or("rope.freq_base", 10000000);
+  // Rotary scaling: plain RoPE ("none") or YaRN ("yarn", ABI 77). Other scaling types are refused rather than
+  // silently decoded as plain RoPE.
+  const std::string scale_type = m.text_or("rope.scaling.type", "none");
+  if (scale_type == "none") {
+    require(m.real_or("rope.scaling.factor", 1) == 1,
+            "rotary scaling (rope.scaling.type 'none' with rope.scaling.factor != 1) is not supported");
+  } else if (scale_type == "yarn") {
+    const double factor = m.real_or("rope.scaling.factor", 0);
+    require(std::isfinite(factor) && factor > 1.0, "YaRN requires rope.scaling.factor > 1");
+    const int orig_ctx = m.count("rope.scaling.original_context_length");
+    const double beta_fast = m.real_or("rope.scaling.yarn_beta_fast", 32.0);
+    const double beta_slow = m.real_or("rope.scaling.yarn_beta_slow", 1.0);
+    double ext_factor = 1.0;
+    if (m.has("rope.scaling.yarn_ext_factor")) {
+      const auto& v = m.at("rope.scaling.yarn_ext_factor");
+      require(v.is_number() && std::isfinite(v.get<double>()) && v.get<double>() >= 0.0,
+              "rope.scaling.yarn_ext_factor: expected finite number >= 0");
+      ext_factor = v.get<double>();
+    }
+    require(std::isfinite(beta_fast) && beta_fast > 0.0 && std::isfinite(beta_slow) && beta_slow > 0.0 &&
+                beta_fast >= beta_slow,
+            "invalid YaRN beta_fast/beta_slow parameters");
+    const bool has_af = m.has("rope.scaling.attn_factor"), has_yaf = m.has("rope.scaling.yarn_attn_factor");
+    double base_af = 0.0;
+    if (has_af) base_af = m.real_or("rope.scaling.attn_factor", 0.0);
+    if (has_yaf) {
+      const double yaf = m.real_or("rope.scaling.yarn_attn_factor", 0.0);
+      require(!has_af || base_af == yaf, "conflicting rope.scaling.attn_factor and rope.scaling.yarn_attn_factor");
+      base_af = yaf;
+    }
+    double mscale = base_af > 0.0 ? base_af : (0.1 * std::log(factor) + 1.0);
+    if (m.has("rope.scaling.yarn_log_multiplier")) {
+      const auto& v = m.at("rope.scaling.yarn_log_multiplier");
+      require(v.is_number() && std::isfinite(v.get<double>()), "rope.scaling.yarn_log_multiplier: not a finite number");
+      const double log_mul = v.get<double>();
+      if (log_mul != 0.0) mscale = (base_af > 0.0 ? base_af : 1.0) * (1.0 + log_mul * std::log(factor));
+    }
+    require(std::isfinite(mscale) && mscale > 0.0, "invalid YaRN attention factor");
+    a.yarn = {factor, orig_ctx, 1, beta_fast, beta_slow, mscale, ext_factor};
+  } else {
+    require(false, "rotary scaling (rope.scaling.type '" + scale_type + "') is not supported");
+  }
   a.gate = FLYX_GATE_PER_HEAD;
   const int q = product(a.n_heads, a.head_dim), kv = product(a.n_kv, a.head_dim);
   a.q = tables_.weight(p + "attn_q.weight", {product(2, q), h_});

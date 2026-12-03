@@ -336,7 +336,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.mrope_section[1] = b.mrope_section[1];
   a.mrope_section[2] = b.mrope_section[2];
   a.mrope_interleaved = b.mrope_interleaved;
-  rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
+  a.yarn = RopeYaRN::from(b.yarn);
+  if (a.yarn.active())
+    expect(std::isfinite(a.yarn.factor) && a.yarn.orig_ctx > 0 && std::isfinite(a.yarn.beta_fast) &&
+               a.yarn.beta_fast > 0.0 && std::isfinite(a.yarn.beta_slow) && a.yarn.beta_slow > 0.0 &&
+               std::isfinite(a.yarn.attn_factor) && a.yarn.attn_factor > 0.0 &&
+               std::isfinite(a.yarn.ext_factor) && a.yarn.ext_factor >= 0.0,
+           "invalid YaRN rotary scaling parameters");
+  rope_register(a.theta, a.rot, a.yarn);  // attn_prep's rotary factors, once
   a.gate = b.gate != FLYX_GATE_NONE;
   a.body_only = b.body_only != 0;
   a.norm = a.body_only ? Norm{} : norm(L, b.norm);

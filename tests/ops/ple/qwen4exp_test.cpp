@@ -84,6 +84,38 @@ int main() {
               std::abs(x[i + half] - (orig[i + half] * c + orig[i] * s)) < 1e-14;
     }
     check(exact, "uneven [11, 11, 10] 3-axis MRoPE rotates each pair by its distinct axis coordinate");
+
+    // YaRN rotary scaling: extrapolation, ramp blend, interpolation, mscale, and non-rotary invariance.
+    const flyx_rope_yarn yarn = rope_yarn_params(4.0, 2048, 32.0, 1.0, 0.0, 1.0, 1);
+    const double want_mscale = 0.1 * std::log(4.0) + 1.0;
+    check(std::abs(rope_yarn_mscale(yarn) - want_mscale) < 1e-15, "YaRN default mscale matches 0.1 * ln(factor) + 1");
+    const flyx_rope_yarn yarn_custom = rope_yarn_params(4.0, 2048, 32.0, 1.0, 1.25, 1.0, 1);
+    check(std::abs(rope_yarn_mscale(yarn_custom) - 1.25) < 1e-15, "YaRN explicit attn_factor overrides default mscale");
+    const double inv0 = rope_inv_freq(0, 10000.0, rot, yarn);
+    const double inv_last = rope_inv_freq(half - 1, 10000.0, rot, yarn);
+    const double base0 = 1.0;
+    const double base_last = 1.0 / std::pow(10000.0, double(2 * (half - 1)) / rot);
+    check(std::abs(inv0 - base0) < 1e-14, "YaRN preserves high-frequency pair 0 (extrapolation)");
+    check(std::abs(inv_last - base_last / 4.0) < 1e-14, "YaRN scales low-frequency last pair by 1 / factor");
+    const flyx_rope_yarn yarn_linear = rope_yarn_params(4.0, 2048, 32.0, 1.0, 0.0, 0.0, 1);
+    check(std::abs(rope_inv_freq(0, 10000.0, rot, yarn_linear) - 0.25) < 1e-14,
+          "YaRN ext_factor=0 reduces frequency scaling to pure linear interpolation");
+
+    // Apply YaRN 3D MRoPE to a 96-dim head (rot=64, 32 non-rotary dims): rotary dims scale by mscale, tail untouched.
+    constexpr int hd = 96;
+    std::vector<double> yh(hd), yorig(hd);
+    for (int i = 0; i < hd; ++i) yorig[i] = yh[i] = std::cos(0.29 * (i + 1));
+    rope_3d(yh.data(), pos[0], pos[1], pos[2], 10000.0, rot, sec, true, yarn);
+    bool yarn_ok = true;
+    for (int i = 0; i < half; ++i) {
+      const int axis = (i % 3 == 1 && i < 33) ? 1 : ((i % 3 == 2 && i < 30) ? 2 : 0);
+      const double a = pos[axis] * rope_inv_freq(i, 10000.0, rot, yarn);
+      const double c = std::cos(a) * want_mscale, s = std::sin(a) * want_mscale;
+      yarn_ok = yarn_ok && std::abs(yh[i] - (yorig[i] * c - yorig[i + half] * s)) < 1e-14 &&
+                std::abs(yh[i + half] - (yorig[i + half] * c + yorig[i] * s)) < 1e-14;
+    }
+    for (int i = rot; i < hd; ++i) yarn_ok = yarn_ok && yh[i] == yorig[i];
+    check(yarn_ok, "YaRN 3D MRoPE scales rotary dims by mscale and leaves non-rotary dims unchanged");
   }
   return flyx::test::finish("qwen4exp");
 }
