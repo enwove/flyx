@@ -2448,10 +2448,17 @@ struct RelWindow {
 // and a group of 16 rows without far keys takes no part in it.
 constexpr long long kRelFarPairs = 1ll << 20;
 bool rel_far_pass(int position, int rows, int rel_extent, int window);
+// The splits of a round's partials with which rel_attention's kernel at head dim 128 has room for a row's far key
+// tiles (option attn_round_far): its 48 near splits and the 16 far ones after them.
+constexpr int kRelRoundPartSplits = 64;
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.
 // q8 (a round's 1..16 rows, out == nullptr, no window state): the outputs in 8 bits where the output projection
 // reads them, a warp a group of 32 within a head, not as bf16 parts.
+// `partial` holds attention_partial_floats(rows, nh, hd, splits) floats.  A round's launch at head dim 128, three
+// query heads a KV head and relative dim 16 over a cache of a slot a position takes a row's far key tiles on tensor
+// cores (option attn_round_far) only with kRelRoundPartSplits splits or more: the far partials follow the 48 near
+// ones there.  With fewer splits every key of such a row goes to the float32 kernel: other bits for that row.
 void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,

@@ -5056,6 +5056,8 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
 constexpr int kAttnRelMaxSplits = 48;
 static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
               "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
+static_assert(kAttnRelMaxSplits + kRelRoundFarSplits == kRelRoundPartSplits,
+              "the splits a caller's partials hold for the near and the far partials (kernels.cuh)");
 
 // Whether a launch at this head shape is the grouped round kernel's (k_rel_round_gqa: both dispatchers' branch).
 bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {
@@ -5064,7 +5066,8 @@ bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {
 
 // Option attn_round_far: the far rule's `least` for a round's launch over cache `kv` (0: the launch has no far
 // kernel): a layer without a sliding window over a cache of a slot a position, in a launch whose partial buffer
-// holds the far partials after `slots` near splits (a round's: kRoundSplits; a prompt pass's last rows have none).
+// holds the far partials after `slots` near splits (kRelRoundPartSplits: a round's; a prompt pass's last rows have
+// fewer).
 int rel_round_far_least(const Launch& L, bool slot_a_position, int rel_extent, int window, int splits, int slots) {
   return window <= 0 && slot_a_position && rel_extent > 0 && splits >= slots + kRelRoundFarSplits
              ? std::max(0, opts(L).attn_round_far)
