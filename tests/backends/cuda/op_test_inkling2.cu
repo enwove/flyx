@@ -5055,10 +5055,13 @@ void test_moe_prompt_fast() {
     std::printf("  ok   moe_w4a4_fast moe_quant_a4 == moe_quant_a4 (K 256..4096, rows 1/5/37, aligned or not)\n");
 
     // Option moe_w4a4_tma: moe_w4a4's tiles from the producer warps' ring against its cp.async tiles, bit for bit: 150
-    // rows, 9 experts, top 3 (three hot experts: tasks of 64, 64 and 22 rows; the others a few rows, fewer than a
-    // slice); K of 7, 5 and 3 stages (the ring's three stages taken in turn more than once, and exactly once); down's
-    // columns ending inside a block (896 = 3 x 256 + 128: half its warps without columns), a paired gate|up's inside a
-    // warp (200 = 128 + 72); fused SiTU, raw columns, float32 and binary16 pairs.
+    // rows, 9 experts, top 3 (three hot experts: tasks of 64 rows and of what is left; a cold one of some 40 rows and
+    // one of some 28: tasks of three and of two slices; the others a few rows, fewer than a slice: the ring's stage
+    // loop of every slice count); K of 7, 5 and 3 stages (the ring's three stages taken in turn more than once, and
+    // exactly once) with the weights' scales by cp.async, and of 6 and 4 with them in TMA boxes (K a multiple of 256:
+    // a slot of boxes filled a second time); down's columns ending inside a block (896 = 3 x 256 + 128: half its
+    // warps without columns), a paired gate|up's inside a warp (200 = 128 + 72); fused SiTU, raw columns, float32
+    // and binary16 pairs.
     {
       const int R = 150, E = 9, top_k = 3;
       seed("moe_w4a4_tma", R, E, top_k);
@@ -5071,6 +5074,22 @@ void test_moe_prompt_fast() {
         ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, true, true, 1e-20, 1.0, &eidx[size_t(r) * top_k],
                        &ew[size_t(r) * top_k]);
       for (int r = 0; r < R; r += 7) eidx[size_t(r) * top_k + 2] = 3 + (r / 7) % (E - 3);  // the cold experts' rows
+      // More rows for two of them (a row's second pick, where its third is another expert): three slices, two slices.
+      for (int r = 1; r < R; r += 4)
+        if (eidx[size_t(r) * top_k + 2] != E - 1) eidx[size_t(r) * top_k + 1] = E - 1;
+      for (int r = 2; r < R; r += 6)
+        if (eidx[size_t(r) * top_k + 2] != E - 2) eidx[size_t(r) * top_k + 1] = E - 2;
+      {
+        std::vector<int> rows_of(static_cast<size_t>(E), 0);
+        for (int e : eidx) ++rows_of[size_t(e)];
+        bool seen[5] = {};
+        for (int n : rows_of)
+          for (int left = n; left > 0; left -= kMoeA4Rows) seen[(std::min(left, kMoeA4Rows) + 15) / 16] = true;
+        if (!(seen[1] && seen[2] && seen[3] && seen[4])) {
+          std::printf("  FAIL moe_w4a4_tma: the routes leave out a task of 1, 2, 3 or 4 slices\n");
+          ++g_fail;
+        }
+      }
       float* d_ew = up(ew);
       int* d_eidx = dev<int>(eidx.size());
       CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -5097,7 +5116,7 @@ void test_moe_prompt_fast() {
         int H, I;
         bool with_down;
       };
-      for (const Shape& sh : {Shape{896, 640, true}, Shape{384, 200, false}}) {
+      for (const Shape& sh : {Shape{896, 640, true}, Shape{384, 200, false}, Shape{768, 512, true}}) {
         const int H = sh.H, I = sh.I;
         const ExpertMat w_gu = planes(2 * I, H), w_dn = sh.with_down ? planes(H, I) : ExpertMat{};
         float* d_x = up(randv(size_t(R) * H, 0.5));

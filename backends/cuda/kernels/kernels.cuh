@@ -256,8 +256,9 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
-  bool moe_w4a4_tma = true;    // moe_nvfp4=2's expert GEMM (moe_w4a4): its tiles from a three-stage ring two
-                                // producer warps fill (TMA for the weights' codes), eight consumer warps on the MMAs
+  bool moe_w4a4_tma = true;    // moe_nvfp4=2's expert GEMM (moe_w4a4): its tiles from a three-stage ring four
+                                // producer warps fill (TMA for the weights' codes and, where their rows fit its
+                                // boxes, scales), eight consumer warps on the MMAs
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
