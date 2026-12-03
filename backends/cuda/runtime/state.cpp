@@ -883,6 +883,7 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
 // share the same physical memory during decode.
 int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
+  if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   // Wider: always.  Narrower: only over VMM, in place at the slab's addresses (make_prefill_rows); without it the
   // buffers stay as wide as the widest plan lowered (one allocation).
@@ -891,12 +892,16 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
+  } catch (const InvalidDeviceMapping& e) {
+    return fail_exception(e);
   } catch (const std::exception& e) {
     release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
         make_prefill_rows(m, had);
+      } catch (const InvalidDeviceMapping& rollback) {
+        return fail_exception(rollback);
       } catch (const std::exception&) {
       }
     return fail_exception(e, "prefill buffers: ");
@@ -986,7 +991,7 @@ int keep_lent_pages(flyx_bmodel* m, int32_t on) {
   return 0;
 }
 
-void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);
+void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);  // under prefill_mu
 
 namespace {
 
@@ -1147,6 +1152,7 @@ bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlaceme
   s.device_positions = std::max(0, l.device_positions);
   s.copy_host = std::max(0, l.copy_host);
   try {
+    std::lock_guard lock(m->prefill_mu);
     build_seq(m, l.max_ctx, &s);
   } catch (const std::exception& e) {
     return *why = e.what(), false;
@@ -1461,23 +1467,14 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.pinned_budget = pinned_budget;
   probe.device_positions = std::max(0, layout->device_positions);
   probe.copy_host = std::max(0, layout->copy_host);
-  try {
-    build_seq(m, layout->max_ctx, &probe);
-  } catch (const std::exception& e) {
-    return fail_exception(e, "seq_new: ");
-  }
-
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
   s->capture_only = capture_only;
   s->pinned_budget = pinned_budget;
   s->device_positions = std::max(0, layout->device_positions);
   s->copy_host = std::max(0, layout->copy_host);
-  s->own.gather_rows = probe.own.gather_rows;
-  s->arena_dev_bytes = probe.arena_dev_bytes;
-  s->arena_host_bytes = probe.arena_host_bytes;
   try {
-    build_seq(m, layout->max_ctx, s.get());
+    build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) { build_seq(m, layout->max_ctx, &seq); });
     if (m->offload && !capture_only) {
       if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
       else m->offload->on_session_open(m, s->st);
@@ -1579,7 +1576,10 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   s.copy_host = std::max(0, layout->copy_host);
   size_t room = 0;  // for its round graphs: the device memory the driver takes for them
   try {
-    build_seq(m, layout->max_ctx, &s);
+    {
+      std::lock_guard lock(m->prefill_mu);
+      build_seq(m, layout->max_ctx, &s);
+    }
     room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
   } catch (const std::exception& e) {
     return fail_exception(e);
@@ -2566,12 +2566,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const RowNeeds& n = m->need;
   // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
-  int plan_rows, sub_rows;
-  {
-    std::lock_guard lock(m->prefill_mu);
-    plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
-    sub_rows = m->layer_major.sub_rows;
-  }
+  const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
+  const int sub_rows = m->layer_major.sub_rows;
   const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;

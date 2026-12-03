@@ -170,12 +170,18 @@ int fail_device_lost() {
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
-  if (context_failed(&device)) {
+  const bool bad_mapping = dynamic_cast<const InvalidDeviceMapping*>(&e) != nullptr;
+  if (bad_mapping || context_failed(&device)) {
     {
       std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
+      if (g_device_lost_why.empty()) {
+        if (bad_mapping)
+          g_device_lost_why = "the GPU's CUDA address space could not be restored (" + what + e.what() +
+                              "); restart flyx";
+        else
+          g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                              "); every later call on the GPU fails the same way: restart flyx";
+      }
     }
     g_device_lost.store(true, std::memory_order_release);
     return fail_device_lost();

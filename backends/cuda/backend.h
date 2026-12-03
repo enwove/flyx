@@ -72,11 +72,16 @@ cudaError_t create_event_flags(cudaEvent_t* out, unsigned flags);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
+// A driver refusal left a virtual address that live plans can no longer use.
+struct InvalidDeviceMapping : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 // A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
 // the error it still fails to synchronize twice over, the second time with any error the context does not keep
 // cleared first), else FLYX_ERR_OOM for device memory, else -1; `what` before the exception's message.  The probe
 // runs only here, on a call that already failed: a call that succeeds waits for nothing more.  The failed context
-// is latched for the process (device_lost), its first error kept for every later message.
+// is latched for the process (device_lost), its first error kept for every later message. An address mapping that
+// could not be restored also latches the device before any later launch can use the address.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.

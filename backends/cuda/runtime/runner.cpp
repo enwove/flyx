@@ -524,6 +524,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     auto* m = const_cast<flyx_bmodel*>(s->m);
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> lock(m->prefill_mu);
+    if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
     RowBufs* bufs = p->loan_alloc ? &p->loan_bufs : &m->prefill_bufs;
     if (!p->loan_alloc) {
       save_prefill_owner(m);
