@@ -5,7 +5,7 @@
     python3 bench/tiers/tiers_table.py --order OUT TIER [--choosers "auto ..."] [--files "df ..."] -- DRAFTER...
                                                                                               (run_tiers.sh pack)
     python3 bench/tiers/tiers_table.py --recommended OUT TIER NAME=WORD... -- DRAFTER...      (run_tiers.sh pack)
-    python3 bench/tiers/tiers_table.py --fit OUT --cards "8 16 ..." --ram "16 32 ..." [--rank-ram R] [--min-ctx N] \
+    python3 bench/tiers/tiers_table.py --fit OUT --cards "8 8h 16 ..." --ram "16 32 ..." [--rank-ram R] [--min-ctx N] \
         [--max-kl X] [--min-tok-s S] [--choosers "auto ..."] [--files "df ..."] \
         [--model NAME --json OUT/cards.json [--ppl-basis B]] \
         TIER... -- DRAFTER...                                                                 (table)
@@ -15,24 +15,25 @@
     python3 bench/tiers/tiers_table.py --manifest OUT --mib "16=16303 ..." [--others G] [--smaller REPO] \
         --words "NAME=WORD ..." -- TIER=FILE...                                (run_tiers.sh manifest runs it)
 
-OUT/speed/<tier>/<drafter>.<workload>.<rep>.err hold `flyx run`'s reports, <drafter>.vram the sampled memory.used
-(MiB); OUT/sizes.tsv the tier files' sizes; OUT/kl/<tier>.txt kld's comparison with the reference; OUT/mismatches.txt
-the drafted outputs that are not plain decoding's. Per workload the median over repetitions; a config's headline
-tok/s is the geometric mean of its four workloads' medians (tokens/round: the arithmetic mean). A report is its line
-whole (to its "| finish N]"), and a speed run's timings count only once it finished: its speed-header.txt closed
-with a second header, written after every run and comparison (a run stopped part way times nothing).
+OUT/speed/<tier>/<drafter>.<workload>.<rep>.err hold `flyx run`'s reports (a rep counts only with its .ok beside it:
+flyx exited 0), <drafter>.vram the sampled memory.used (MiB); OUT/sizes.tsv the tier files' sizes; OUT/kl/<tier>.txt
+kld's comparison with the reference; OUT/mismatches.txt the drafted outputs that are not plain decoding's. Per workload
+the median over repetitions; a config's headline tok/s is the geometric mean of its four workloads' medians
+(tokens/round: the arithmetic mean). A report is its line whole (to its "| finish N]"), and a speed run's timings count
+only once it finished: its speed-header.txt closed with a second header, written after every run and comparison (a run
+stopped part way times nothing).
 
---fit prints, for every card (GiB of VRAM) of run_tiers.sh fit, two tiers to offer, ranked at one RAM size
-(--rank-ram, default the first) with their context at every RAM size: quality, the lowest KL of the tiers that get
---min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the model's own context
-(one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest context, then the
-fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding wherever they ran and were
-compared on the timing GPU and on that card (the first DRAFTER, itself a candidate only for a tier no drafter runs on,
-its file then recording none), it was timed, and flyx did not drop it to fit (keeping it with 4-bit layers is fine);
---max-kl leaves out tiers above that KL (and tiers without one); --min-tok-s leaves out configurations slower than
-that on the card (where flyx streams some of a tier's layers from RAM to hold the context, decoding slows: a card's
-own speeds, OUT/speed.<V>G or speed.<V>hG, are timed as fit loads), but not the no-drafter row, which offers plain
-decoding's speed for its quality by design;
+--fit prints, for every card of --cards (GB of VRAM; <V>h headless: run_tiers.sh fit's with HEADLESS=1), two tiers to
+offer, ranked at one RAM size (--rank-ram, default the first) with their context at every RAM size: quality, the lowest
+KL of the tiers that get --min-ctx tokens or more (default 32768); long context, the lowest KL of the tiers that get the
+model's own context (one row when it is the same tier). A tier's drafter is, of its drafters, the one with the longest
+context, then the fastest (headline tok/s). A drafter counts when its drafted texts matched plain decoding wherever they
+ran and were compared on the timing GPU and on that card (the first DRAFTER, itself a candidate only for a tier no
+drafter runs on, its file then recording none), it was timed, and flyx did not drop it to fit (keeping it with 4-bit
+layers is fine); --max-kl leaves out tiers above that KL (and tiers without one); --min-tok-s leaves out configurations
+slower than that on the card (where flyx streams some of a tier's layers from RAM to hold the context, decoding slows: a
+card's own speeds, OUT/speed.<V>G or speed.<V>hG, are timed as fit loads), but not the no-drafter row, which offers
+plain decoding's speed for its quality by design;
 --choosers names the configurations that choose a drafter as they run (auto), which a packed file cannot record and so
 are no candidates; --files names those drafting with a block drafter (run_tiers.sh file_drafters), of which a packed
 file holds one beside MTP (flyx takes one block drafter a model): a tier's is the one the fastest card that picks the
@@ -40,13 +41,13 @@ tier drafts with (where no card's pick has one, the timing GPU's fastest; cards.
 its drafter among what the tier's file holds. A load fit did not measure (it skipped it, or left no record) is "not
 measured", not one that does not load; a card where one that could change its picks is not measured at --rank-ram (a
 candidate whose tier's KL is no higher than the long-context pick's, or any where there is none, unless a candidate of
-its tier gets the model's own context there and is faster on the card, or as fast and before it in DRAFTERS; of a
-tier no finished speed run on the timing GPU ran, any within --max-kl, and one fit measured too where it gets
---min-ctx: "not timed", as of a tier a card's speed began and did not finish) offers nothing (cards.json's
-incomplete), as does a card fit made no directory of, which --cards and --manifest refuse. A finished run's tier
-whose every run failed failed (no candidate), not one not timed; a finished card's run that ran none of a tier (no
-log of it), the timing GPU's speeds stand in. Then every load: its context at each RAM size, or why it is not a
-candidate.
+its tier gets the model's own context there and is faster on the card, or as fast and before it in DRAFTERS (plain
+decoding: a drafter of its tier gets it, one slower than --min-tok-s too, however fast plain decoding is); of a tier no
+finished speed run on the timing GPU ran, any within --max-kl, and one fit measured too where it gets --min-ctx: "not
+timed", as of a tier a card's speed began and did not finish) offers nothing (cards.json's incomplete), as does a card
+fit made no directory of, which --cards and --manifest refuse. A finished run's tier whose every run failed failed (no
+candidate), not one not timed; a finished card's run that ran none of a tier (no log of it), the timing GPU's speeds
+stand in. Then every load: its context at each RAM size, or why it is not a candidate.
 
 --order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
 decoding, then each slower one only where it held less peak VRAM than every one before it; of --files, only the one
@@ -115,15 +116,17 @@ def timed_whole(out):
 
 
 def config(out, tier, drafter, speed="speed"):
-    """Per workload medians and the headline, or None when a workload has no report or the run did not finish
-    (speed: the directory under OUT, speed.<V>G for a real card's)."""
+    """Per workload medians and the headline, or None when a workload has no report of a rep that exited 0 (its .ok)
+    or the run did not finish (speed: the directory under OUT, speed.<V>G for a real card's)."""
     if not finished(out, speed):
         return None
     d = os.path.join(out, speed, tier)
     per = {}
+    names = sorted(os.listdir(d)) if os.path.isdir(d) else []
     for w in WORKLOADS:
-        rs = [r for r in (report(os.path.join(d, f)) for f in sorted(os.listdir(d)) if f.startswith(f"{drafter}.{w}.")
-                          and f.endswith(".err")) if r] if os.path.isdir(d) else []
+        # a rep that exited non-zero (no .ok: run_tiers.sh's run) times nothing, whatever its report
+        rs = [r for r in (report(os.path.join(d, f)) for f in names if f.startswith(f"{drafter}.{w}.")
+                          and f.endswith(".err") and f[:-len(".err")] + ".ok" in names) if r]
         if not rs:
             return None
         per[w] = (statistics.median(r["tok_s"] for r in rs), statistics.median(r["per_round"] for r in rs))
@@ -563,11 +566,18 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
         return why in (None, "plain decoding") and not (d != plain and slow(c, t, d))
 
     def dominated(c, t, d, allow):
-        """Whether configuration d of tier t, timed, is never the tier's on card c whatever it loads: a candidate of
-        the tier that allow lets in gets the model's own context there at rank_ram (no load gets more) and is faster
-        on the card, or as fast and before d in DRAFTERS (choose: the longest context, then the fastest, the first of
-        DRAFTERS of those as long and fast; plain decoding then none, and no no-drafter row of the tier)."""
-        if not own or unrun_on(c, t) or not (card_speed.get(c, {}).get((t, d)) or speed[(t, d)]):
+        """Whether configuration d of tier t is never the tier's on card c whatever it loads: a candidate of the tier
+        that allow lets in gets the model's own context there at rank_ram (no load gets more) and is faster on the
+        card than d, timed, or as fast and before d in DRAFTERS (choose: the longest context, then the fastest, the
+        first of DRAFTERS of those as long and fast). Plain decoding (DRAFTERS' first) whatever its speed: a drafter
+        of the tier why_not passes, slow or not, makes it no candidate, and one getting the model's own context leaves
+        the tier no no-drafter row (choose's bare)."""
+        if not own or unrun_on(c, t):
+            return False
+        if d == plain:
+            return any(allow(t, x) and why_not(c, t, x, allow) is None and ctx_of(c, rank_ram, t, x) >= own
+                       for x in drafters[1:])
+        if not (card_speed.get(c, {}).get((t, d)) or speed[(t, d)]):
             return False
         v = tok_s(c, t, d)[0]
         return any(x != d and allow(t, x) and why_not(c, t, x, allow) is None and not slow(c, t, x)
@@ -1006,8 +1016,18 @@ def manifest(out, mib, others, smaller, files, words):
     user's choice to make (--no-spec), not flyx's: it is left out. A card cards.json could not rank (incomplete),
     a pick not measured at a RAM size, one whose configuration has no word, one whose tier's packed file is not in
     OUT/pack (run_tiers.sh pack moves it there once it matched), or one drafted with a configuration the file does not
-    hold (its header's), is refused, as is a header packed_drafters refuses (one not as words gives it)."""
-    cards = json.load(open(os.path.join(out, "cards.json")))
+    hold (its header's), is refused, as is a header packed_drafters refuses (one not as words gives it). So is a
+    speed-header.txt there (OUT's, or a real card's speed.<V>G's) that speed did not close: a run begun since the
+    table (stopped, or running), its commit and date not the picks'."""
+    try:
+        cards = json.load(open(os.path.join(out, "cards.json")))
+    except FileNotFoundError:
+        sys.exit(f"{out}/cards.json: none (run_tiers.sh table writes it; speed and fit remove it)")
+    for sub in ["speed"] + card_dirs(out):
+        meta = out if sub == "speed" else os.path.join(out, sub)  # where speed wrote its header
+        if os.path.exists(os.path.join(meta, "speed-header.txt")) and not finished(out, sub):
+            sys.exit(f"{meta}/speed-header.txt: no closing header, a speed run there did not finish (or is running): "
+                     "cards.json's picks are not of its commit (run speed to its end, then table)")
     if cards["incomplete"]:
         sys.exit("--manifest: a load that could change the picks not measured (fit) or not timed (speed) at the "
                  "ranking RAM size of card "
@@ -1078,10 +1098,7 @@ def main(argv):
             opts[rest[0]], rest = rest[1], rest[2:]
         sep = rest.index("--")
         rams = opts["--ram"].split()
-        # each card, then its headless twin where fit loaded one (OUT/fit/<V>hG.<R>G)
-        cards = [x for c in opts["--cards"].split() for x in (c, c + "h")
-                 if x == c or any(os.path.isdir(os.path.join(out, "fit", f"{x}G.{r}G")) for r in rams)]
-        return fit(out, rest[:sep], rest[sep + 1:], cards, rams, opts.get("--rank-ram", rams[0]),
+        return fit(out, rest[:sep], rest[sep + 1:], opts["--cards"].split(), rams, opts.get("--rank-ram", rams[0]),
                    int(opts.get("--min-ctx", 32768)), float(opts["--max-kl"]) if "--max-kl" in opts else None,
                    opts.get("--choosers", "").split(), opts.get("--model", ""), opts.get("--json"),
                    opts.get("--ppl-basis", ""), float(opts["--min-tok-s"]) if "--min-tok-s" in opts else None,

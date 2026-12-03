@@ -35,9 +35,10 @@
 # with thinking, 2048), each configuration run as `flyx run` ships. The first rep of every drafted configuration that
 # ran must be plain decoding's first that ran, text byte for byte (greedy); a difference goes to $OUT/mismatches.txt
 # and is a bug to report, as does a workload no plain or no drafted rep ran (nothing compared). speed starts over:
-# it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all);
-# with CARD, its own speed.<CARD>G and nothing else. It closes speed-header.txt with a second header once every run
-# and comparison is done: tiers_table.py counts no timing of a run without it (stopped or failed part way).
+# it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all;
+# with CARD, its own speed.<CARD>G instead), and cards.json, the card table made of the earlier run (fit removes it
+# too). It closes speed-header.txt with a second header once every run and comparison is done:
+# tiers_table.py counts no timing of a run without it (stopped or failed part way), nor a rep's that exited non-zero.
 # Peak VRAM: nvidia-smi's memory.used sampled every 200 ms over a configuration's runs.
 # KL: bench/quality/kld over KL_TEXTS (the config's, or texts/code.txt, texts/en.txt and bench/quality/texts/zh.txt;
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
@@ -81,7 +82,7 @@ RANK_RAM=32                    # the RAM size (one of RAM_SIZES) the tiers offer
 MIN_CTX=32768                  # the fewest tokens of context a tier offered for a card gets
 MIN_TOK_S=100                  # the slowest decode (tok/s, the card's own) a drafted tier offered for a card has
 VRAM_OTHERS=2.5                # GiB of a card the system and other programs hold (a desktop: Windows', a browser)
-HEADLESS=1                     # fit also loads each card headless (nothing else holds its memory: <V>hG in fit/)
+HEADLESS=1                     # fit also loads each card headless (none of its memory held: <V>hG), table ranks it
 PPL_BASIS=                     # models with the same (one tokenizer) are ranked against each other by ppl (--cards)
 SMALLER=                       # flyx-tiers.json: the repository of a smaller model, for cards too small for this one
 MAX_KL=                        # the most KL a recommended tier may have (none: any)
@@ -119,7 +120,7 @@ fi
 
 mkdir -p "$OUT"
 # an earlier table's: a table that fails (here on too) leaves none for pack, manifest or verify to read
-[ "$PHASE" != table ] || rm -f "$OUT/cards.json"
+[ "$PHASE" != table ] || rm -f "$OUT/cards.json" || { echo "table: $OUT/cards.json not removed" >&2; exit 1; }
 if [ "${DRAFTERS[0]}" != plain ]; then
   echo "$CONFIG: DRAFTERS must start with plain, the text every drafted run is compared with" >&2
   exit 2
@@ -265,22 +266,28 @@ speed() {
       { [ "$st" != 3 ] || echo "speed: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
     root=$OUT/speed.${CARD}G meta=$root
   fi
-  # An earlier run's results would enter this one's medians and exclusions under this run's header.
-  rm -rf "$root" "$meta/failures.txt" "$meta/mismatches.txt"
-  mkdir -p "$root"
+  # An earlier run's results would enter this one's medians and exclusions under this run's header; cards.json, the
+  # card table made of them, would outlive them.
+  rm -rf "$root" "$meta/failures.txt" "$meta/mismatches.txt" "$OUT/cards.json" ||
+    { echo "speed: an earlier run's results in $meta not removed" >&2; return 1; }
+  mkdir -p "$root" || return 1
   header | tee "$meta/speed-header.txt" || return 1
-  [ -n "${CARD:-}" ] && echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" |
-    tee -a "$meta/speed-header.txt"
-  : > "$meta/sizes.tsv"
+  if [ -n "${CARD:-}" ]; then
+    echo "card: ${CARD}G as fit loads it (--ctx max, RAM $RANK_RAM GB)" | tee -a "$meta/speed-header.txt" || return 1
+  fi
+  : > "$meta/sizes.tsv" || return 1
   local t d wl rep flags dir plain_text text
   for t in "${TIERS[@]}"; do
     split_tier "$t"
     tier=$name tier_path=$path
     dir=$root/$tier
     # its directory once its file is there: none for a tier speed runs nothing of
-    if [ ! -f "$tier_path" ]; then echo "$tier: $tier_path missing, skipped" | tee -a "$meta/failures.txt"; continue; fi
-    mkdir -p "$dir"
-    printf '%s\t%s\n' "$tier" "$(stat -c %s "$tier_path")" >> "$meta/sizes.tsv"
+    if [ ! -f "$tier_path" ]; then
+      echo "$tier: $tier_path missing, skipped" | tee -a "$meta/failures.txt" || return 1
+      continue
+    fi
+    mkdir -p "$dir" || return 1
+    printf '%s\t%s\n' "$tier" "$(stat -c %s "$tier_path")" >> "$meta/sizes.tsv" || return 1
     cat "$tier_path" > /dev/null  # into the page cache: every timed load reads it from memory
     for d in "${DRAFTERS[@]}"; do
       flags=$(drafter_flags "$d") || continue
@@ -303,7 +310,7 @@ speed() {
           set_workload_args "$wl"
           # shellcheck disable=SC2086  # flags are words
           run "$dir" "$d" "$wl" "$rep" $flags ${card_flags[@]+"${card_flags[@]}"} ||
-            echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$meta/failures.txt"
+            echo "$tier $d $wl $rep: exit (see $dir/$d.$wl.$rep.err)" >> "$meta/failures.txt" || return 1
         done
       done
       if ! stop_sampler "$dir/$d.vram"; then
@@ -311,14 +318,15 @@ speed() {
         return 1
       fi
       [ "$d" = plain ] && continue
+      # each written, or the run stops before its closing header: one not written would be no exclusion
       for wl in code cache list reason; do
         plain_text=$(first_ok "$dir" plain "$wl") text=$(first_ok "$dir" "$d" "$wl")
         if [ -z "$plain_text" ]; then
-          echo "$tier $d $wl: not compared, no plain rep ran" | tee -a "$meta/mismatches.txt" >&2
+          echo "$tier $d $wl: not compared, no plain rep ran" | tee -a "$meta/mismatches.txt" >&2 || return 1
         elif [ -z "$text" ]; then
-          echo "$tier $d $wl: not compared, no rep of it ran" | tee -a "$meta/mismatches.txt" >&2
+          echo "$tier $d $wl: not compared, no rep of it ran" | tee -a "$meta/mismatches.txt" >&2 || return 1
         elif ! cmp -s "$plain_text" "$text"; then
-          echo "$tier $d $wl: DIFFERENT from plain" | tee -a "$meta/mismatches.txt" >&2
+          echo "$tier $d $wl: DIFFERENT from plain" | tee -a "$meta/mismatches.txt" >&2 || return 1
         fi
       done
     done
@@ -461,13 +469,13 @@ pack() {
   local flyx_name rec=() stage=$dir/unverified/$tier
   flyx_name=$(flyx_file)
   local packed=$stage/$flyx_name
-  rm -rf "$stage"
-  mkdir -p "$stage"
-  if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go
-    grep -v "^  $tier " "$dir/mismatches.txt" > "$stage/mismatches.txt"
-    mv "$stage/mismatches.txt" "$dir/mismatches.txt"
+  rm -rf "$stage" && mkdir -p "$stage" || { echo "pack: $tier: its stage $stage not made afresh" >&2; return 1; }
+  if [ -f "$dir/mismatches.txt" ]; then  # this tier's lines from an earlier pack of it go (grep: 1, none left)
+    { grep -v "^  $tier " "$dir/mismatches.txt" > "$stage/mismatches.txt" || [ $? = 1 ]; } &&
+      mv "$stage/mismatches.txt" "$dir/mismatches.txt" ||
+      { echo "pack: $tier: an earlier pack's lines in $dir/mismatches.txt not removed" >&2; return 1; }
   fi
-  rm -f "$dir/$flyx_name"
+  rm -f "$dir/$flyx_name" || { echo "pack: $tier: the earlier $dir/$flyx_name not removed" >&2; return 1; }
   if [ ${#named[@]} -gt 0 ]; then
     python3 "$HERE/tiers_table.py" --recommended "$OUT" "$tier" "${named[@]}" -- "${DRAFTERS[@]}" \
       > "$stage/$tier.json" || return 1
@@ -484,7 +492,7 @@ pack() {
     echo "$tier: packed with no drafter, nothing to compare it with"
     pack_logs "$stage" "$dir" "$tier" || return 1
     mv "$packed" "$dir/$flyx_name" || { echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
-    rm -rf "$stage"
+    rm -rf "$stage" || { echo "pack: $tier: its stage $stage not removed" >&2; return 1; }
     return 0
   fi
   word=${words[0]} flags=$first_flags drafter=${named[0]%%=*}
@@ -493,7 +501,8 @@ pack() {
     set_workload_args "$wl"
     # prompt lookup off in both drafted runs: the packed file's drafts are then its drafter's (--drafted), and the two
     # speeds compare; its rounds (--rounds) beside its log, as --drafted reads them
-    run_start "$stage/$tier.packed.$wl.err" "pack $tier $wl: the packed file"
+    run_start "$stage/$tier.packed.$wl.err" "pack $tier $wl: the packed file" ||
+      { echo "pack: $tier: $stage/$tier.packed.$wl.err not written" >&2; return 1; }
     "$BIN/flyx" run "$packed" "${workload_args[@]}" --no-lookup --rounds "$stage/$tier.packed.$wl.rounds" \
       > "$stage/$tier.packed.$wl.out" 2>> "$stage/$tier.packed.$wl.err"
     a=$?
@@ -525,7 +534,7 @@ pack() {
   pack_logs "$stage" "$dir" "$tier" || return 1
   [ -n "$ok" ] || { echo "pack: $tier: $packed stays unverified, not in $dir" >&2; return 1; }
   mv "$packed" "$dir/$flyx_name" || { echo "pack: $tier: $packed not moved into $dir" >&2; return 1; }
-  rm -rf "$stage"
+  rm -rf "$stage" || { echo "pack: $tier: its stage $stage not removed" >&2; return 1; }
   echo "$tier: $dir/$flyx_name"
 }
 
@@ -533,7 +542,8 @@ pack() {
 # moved to DIR under the same names in place of an earlier pack's; 1 where they could not be
 pack_logs() {
   local f
-  rm -f "$2/$3".pack.{out,err} "$2/$3".{packed,gguf,plain}.*.{out,err,rounds}
+  rm -f "$2/$3".pack.{out,err} "$2/$3".{packed,gguf,plain}.*.{out,err,rounds} ||
+    { echo "pack: $3: an earlier pack's logs in $2 not removed" >&2; return 1; }
   for f in "$1/$3".*.out "$1/$3".*.err "$1/$3".*.rounds; do
     [ -e "$f" ] || continue
     mv -f "$f" "$2/" || { echo "pack: $3: its logs not moved from $1 into $2" >&2; return 1; }
@@ -682,7 +692,8 @@ fit_skipped() {
 # stopped while it ran, or flyx was killed by a signal or failed after it had loaded)
 fit() {
   local dir=$OUT/fit t d v r flags res ram st run_dir total used others
-  rm -rf "$dir"  # an earlier run's loads would mix with this one's under its header
+  # an earlier run's loads would mix with this one's under its header; the card table's picks (cards.json) are theirs
+  rm -rf "$dir" "$OUT/cards.json" || { echo "fit: an earlier run's loads in $dir not removed" >&2; return 1; }
   mkdir -p "$dir"
   header | tee "$dir/header.txt" || return 1
   total=$(gpu_mib memory.total) || return 1
@@ -765,7 +776,10 @@ case $PHASE in
     python3 "$HERE/tiers_table.py" "$OUT" "${TIERS[@]%% *}" -- "${DRAFTERS[@]}" || exit 1
     if [ -d "$OUT/fit" ]; then
       echo
-      python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${VRAM_SIZES[*]}" --ram "${RAM_SIZES[*]}" \
+      # the cards fit loads, each then its headless twin with HEADLESS=1: one fit made no directory of is incomplete
+      cards=()
+      for v in "${VRAM_SIZES[@]}"; do cards+=("$v"); [ "$HEADLESS" != 1 ] || cards+=("${v}h"); done
+      python3 "$HERE/tiers_table.py" --fit "$OUT" --cards "${cards[*]}" --ram "${RAM_SIZES[*]}" \
         --rank-ram "$RANK_RAM" --min-ctx "$MIN_CTX" ${MAX_KL:+--max-kl "$MAX_KL"} \
         ${MIN_TOK_S:+--min-tok-s "$MIN_TOK_S"} --choosers "$(choosers)" --files "$(file_drafters)" \
         --model "$MODEL" --json "$OUT/cards.json" \
