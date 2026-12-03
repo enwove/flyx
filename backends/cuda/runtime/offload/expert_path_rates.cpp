@@ -58,6 +58,8 @@ bool is_cuda_context_fatal(cudaError_t err) {
   switch (err) {
     case cudaErrorIllegalAddress:
     case cudaErrorIllegalInstruction:
+    case cudaErrorInvalidAddressSpace:
+    case cudaErrorInvalidPc:
     case cudaErrorLaunchFailure:
     case cudaErrorLaunchTimeout:
     case cudaErrorMisalignedAddress:
@@ -73,13 +75,9 @@ bool is_cuda_context_fatal(cudaError_t err) {
   }
 }
 
-struct ProbeFatalError : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
-
 void throw_if_cuda_fatal(cudaError_t err, const char* where) {
   if (is_cuda_context_fatal(err)) {
-    throw ProbeFatalError(std::string(where) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    throw CudaContextFatal(std::string(where) + ": " + cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
   }
 }
 
@@ -149,15 +147,21 @@ void invoke_probe_worker_hook(int stage, int worker) {
   if (hook) hook(stage, worker, ctx);
 }
 
+std::atomic<int> g_probe_cuda_error{0};
+
 // The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
 double measure_link() {
   double best = 0;
   cudaError_t fatal = cudaSuccess;
   {
     ScopedProbeCuda r;
-    if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocDefault)) && r.note(cudaMalloc(&r.device, kLinkBytes)) &&
-        r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
-        r.note(cudaEventCreate(&r.t1))) {
+    const int injected = g_probe_cuda_error.load(std::memory_order_acquire);
+    if (injected != 0) {
+      (void)r.note(cudaError_t(injected));
+    } else if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocDefault)) &&
+               r.note(cudaMalloc(&r.device, kLinkBytes)) &&
+               r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
+               r.note(cudaEventCreate(&r.t1))) {
       std::memset(r.host, 0x5a, kLinkBytes);
       for (int i = 0; i < 6; ++i) {
         if (!r.note(cudaEventRecord(r.t0, r.st)) ||
@@ -771,7 +775,15 @@ bool effective_ticket_handoff(const BackendOptions& o) {
 std::string path_machine_prefix(const BackendOptions& o) {
   int device = 0, driver = 0;
   cudaDeviceProp p{};
-  if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&p, device) != cudaSuccess) {
+  const cudaError_t dev_err = cudaGetDevice(&device);
+  if (dev_err != cudaSuccess) {
+    throw_if_cuda_fatal(dev_err, "expert path machine key");
+    cudaGetLastError();
+    return "";
+  }
+  const cudaError_t prop_err = cudaGetDeviceProperties(&p, device);
+  if (prop_err != cudaSuccess) {
+    throw_if_cuda_fatal(prop_err, "expert path machine key");
     cudaGetLastError();
     return "";
   }
@@ -824,10 +836,19 @@ PathRates measure_rates(const BackendOptions& o, bool* complete) {
   {
     int device = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess)
-      can_map = prop.canMapHostMemory != 0;
-    else
+    const cudaError_t dev_err = cudaGetDevice(&device);
+    if (dev_err != cudaSuccess) {
+      throw_if_cuda_fatal(dev_err, "expert path probe");
       cudaGetLastError();
+    } else {
+      const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
+      if (prop_err != cudaSuccess) {
+        throw_if_cuda_fatal(prop_err, "expert path probe");
+        cudaGetLastError();
+      } else {
+        can_map = prop.canMapHostMemory != 0;
+      }
+    }
   }
   const bool use_planes = effective_cpu_planes(o);
   const bool use_ticket_handoff = effective_ticket_handoff(o);
@@ -848,7 +869,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete) {
   auto safe_probe = [](auto&& fn) {
     try {
       fn();
-    } catch (const ProbeFatalError&) {
+    } catch (const CudaContextFatal&) {
       throw;
     } catch (const std::bad_alloc&) {
     } catch (const std::system_error&) {
@@ -931,6 +952,12 @@ void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx) {
   std::lock_guard lock(g_probe_worker_hook_mu);
   g_probe_worker_ctx = hook ? ctx : nullptr;
   g_probe_worker_hook.store(hook, std::memory_order_release);
+}
+
+bool is_cuda_context_fatal_code(int cuda_error) { return is_cuda_context_fatal(cudaError_t(cuda_error)); }
+
+void expert_path_probe_cuda_error_for_test(int cuda_error) {
+  g_probe_cuda_error.store(cuda_error, std::memory_order_release);
 }
 
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {

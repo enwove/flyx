@@ -176,6 +176,10 @@ void expert_path_rates_override_for_test(const PathRates* rates);
 // 2 = ticketed visit driver; worker: 0-based worker index).  Pass nullptr to clear.
 using ProbeWorkerHook = void (*)(int stage, int worker, void* ctx);
 void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx = nullptr);
+// Whether a CUDA runtime error code indicates a sticky/context-fatal failure (not safe to clear or swallow).
+bool is_cuda_context_fatal_code(int cuda_error);
+// Test hook: inject a CUDA runtime error code into expert_path_rates' link probe (0 = none).
+void expert_path_probe_cuda_error_for_test(int cuda_error);
 
 // Check whether a CPU cold-expert plan of `bytes` host memory fits the host-room and (on Windows) commit-headroom
 // guards (device_vram: hypothetical VRAM budget for estimate_load, 0 queries live free VRAM).  Returns true when

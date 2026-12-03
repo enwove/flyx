@@ -2882,8 +2882,7 @@ int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, d
   const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
   return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
 } catch (const std::exception& error) {
-  g_error = std::string("qsa_fetch_rate: ") + error.what();
-  return -1;
+  return fail_exception(error, "qsa_fetch_rate: ");
 }
 
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,

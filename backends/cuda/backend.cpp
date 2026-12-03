@@ -180,6 +180,16 @@ int fail_exception(const std::exception& e, const std::string& what) {
     g_device_lost.store(true, std::memory_order_release);
     return fail_device_lost();
   }
+  if (dynamic_cast<const CudaContextFatal*>(&e)) {
+    {
+      std::lock_guard<std::mutex> lock(g_device_lost_mu);
+      if (g_device_lost_why.empty())
+        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
+                            "); every later call on the GPU fails the same way: restart flyx";
+    }
+    g_device_lost.store(true, std::memory_order_release);
+    return fail_device_lost();
+  }
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());
 }

@@ -4869,6 +4869,116 @@ void probe_worker_exception_handling() {
     require(src2 && std::string(src2) == "kept", "subsequent call hits kept cache after complete retry");
   }
 }
+
+// Context-fatal CUDA error codes (including cudaErrorInvalidAddressSpace=717 and cudaErrorInvalidPc=718) must not be
+// swallowed by probes or collapsed to generic -1 in plan_facts/plan_apply: they must throw CudaContextFatal and route
+// through fail_exception to FLYX_ERR_DEVICE with device_lost latched.
+void probe_fatal_cuda_error_routing() {
+  require(is_cuda_context_fatal_code(int(cudaErrorInvalidAddressSpace)),
+          "cudaErrorInvalidAddressSpace (717) is context-fatal");
+  require(is_cuda_context_fatal_code(int(cudaErrorInvalidPc)), "cudaErrorInvalidPc (718) is context-fatal");
+  require(is_cuda_context_fatal_code(int(cudaErrorIllegalAddress)), "cudaErrorIllegalAddress (700) is context-fatal");
+  require(!is_cuda_context_fatal_code(int(cudaErrorMemoryAllocation)),
+          "cudaErrorMemoryAllocation is not context-fatal");
+  require(!is_cuda_context_fatal_code(int(cudaSuccess)), "cudaSuccess is not context-fatal");
+
+  struct Guard {
+    ~Guard() {
+      expert_path_probe_cuda_error_for_test(0);
+      device_lost_for_test(-1);
+    }
+  } guard;
+
+  // Verify expert_path_rates rethrows CudaContextFatal (never swallowed by safe_probe) for 717 and 718.
+  for (int code : {int(cudaErrorInvalidAddressSpace), int(cudaErrorInvalidPc)}) {
+    BackendOptions o;
+    o.expert_path_cache = "none";
+    o.expert_threads = code == int(cudaErrorInvalidAddressSpace) ? 5 : 6;
+    o.expert_cpu_planes = false;
+    expert_path_probe_cuda_error_for_test(code);
+    bool caught_fatal = false;
+    try {
+      (void)expert_path_rates(o);
+    } catch (const CudaContextFatal&) {
+      caught_fatal = true;
+    }
+    expert_path_probe_cuda_error_for_test(0);
+    require(caught_fatal, "expert_path_rates throws CudaContextFatal on injected 717/718 error");
+  }
+
+  // Verify plan_facts routes a context-fatal probe error through fail_exception -> FLYX_ERR_DEVICE and latches
+  // device_lost.
+  constexpr int H = 256, I = 256, E = 2, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * 2 * I * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * (size_t(I) / 64 * 36), 0);
+  std::vector<uint16_t> router_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, router_data.data(), router_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 1;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,expert_path=cpu,expert_path_cache=none,expert_threads=7,expert_cpu_planes=0";
+  opts.gpu_experts_plus_one = flyx_encode_cap(1);
+  flyx_bmodel* m = nullptr;
+  require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny CPU-offload model for plan_facts fatal test");
+  struct CloseGuard {
+    const flyx_backend_api* api;
+    flyx_bmodel* m;
+    ~CloseGuard() {
+      device_lost_for_test(-1);
+      if (m) api->close(m);
+    }
+  } close_guard{api, m};
+
+  m->plan_rates_ready = false;
+  expert_path_probe_cuda_error_for_test(int(cudaErrorInvalidPc));
+  flyx_plan_facts facts{};
+  const int rc = api->plan_facts(m, &facts);
+  expert_path_probe_cuda_error_for_test(0);
+  require(rc == FLYX_ERR_DEVICE, "plan_facts returns FLYX_ERR_DEVICE on context-fatal probe error");
+  require(device_lost(), "plan_facts latches device_lost on context-fatal probe error");
+
+  // Once device_lost is latched, subsequent plan_facts and plan_apply calls also return FLYX_ERR_DEVICE.
+  require(api->plan_facts(m, &facts) == FLYX_ERR_DEVICE, "latched device_lost makes later plan_facts return FLYX_ERR_DEVICE");
+  flyx_cold_state st{};
+  require(api->plan_apply(m, nullptr, &st) == FLYX_ERR_DEVICE,
+          "latched device_lost makes later plan_apply return FLYX_ERR_DEVICE");
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -4958,6 +5068,7 @@ int main(int argc, char** argv) {
     cpu_profile_estimate_parity();
     ddr_handoff_bounded_cancel();
     probe_worker_exception_handling();
+    probe_fatal_cuda_error_routing();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
