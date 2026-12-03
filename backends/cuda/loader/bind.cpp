@@ -2445,7 +2445,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
 
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned());
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
   const auto& streamed = offload.stream;
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
@@ -2839,9 +2839,12 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
-  // ABI 72: the path these options take and, where auto chose it from the machine's rates (kept: no probe here), them.
-  out->cold_path = !bo.expert_direct ? int32_t(ExpertPath::cpu) : bo.expert_hybrid ? int32_t(ExpertPath::hybrid)
-                                                                                   : int32_t(ExpertPath::mapped);
+  // ABI 72: the path this plan actually takes (including any mapped -> CPU fallback in plan_offload) and, where auto
+  // chose from the machine's rates (kept: no probe here), them.
+  out->cold_path = offload.cold.pairs  ? int32_t(ExpertPath::cpu)
+                   : !bo.expert_direct ? int32_t(ExpertPath::cpu)
+                   : bo.expert_hybrid  ? int32_t(ExpertPath::hybrid)
+                                       : int32_t(ExpertPath::mapped);
   if (bo.expert_path_chosen) {
     const PathRates r = expert_path_rates(bo);
     out->link_rate = r.link * 1e9;

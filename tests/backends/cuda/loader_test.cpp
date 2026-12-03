@@ -3802,15 +3802,49 @@ void separate_gate_up_cpu_offload() {
               est_copy.offload_pinned_bytes == est_planes.offload_pinned_bytes,
           "expert_cpu_planes=1 drops exact 3-projection pageable copy for separate_gate_up");
 
-  // With a tight host_room, resolve_expert_path rejects the CPU path for separate_gate_up.
+  // With a tight host_room, resolve_expert_path rejects the CPU path for separate_gate_up, and an unmappable
+  // small-plane split cannot silently fall back from mapped to the CPU path past that guard; with ample room, the
+  // fallback succeeds and estimate_load reports the actual cold path (cpu, not mapped).
   if (expert_pages_supported()) {
+    PathRates cpu_favored{};
+    cpu_favored.link = 20.0;
+    cpu_favored.link_mapped = 20.0;
+    cpu_favored.cpu_gpu = cpu_favored.cpu_ggml = 100.0;
+    cpu_favored.cpu_gpu_r1 = cpu_favored.cpu_ggml_r1 = 100.0;
+    cpu_favored.cpu_gpu_r4 = cpu_favored.cpu_ggml_r4 = 100.0;
+    cpu_favored.cpu_threads = 8;
+    cpu_favored.hybrid_threads = 7;
+    struct RatesOverrideGuard {
+      explicit RatesOverrideGuard(const PathRates* r) { expert_path_rates_override_for_test(r); }
+      ~RatesOverrideGuard() { expert_path_rates_override_for_test(nullptr); }
+    } rates_guard(&cpu_favored);
+
     BackendOptions auto_opt = resolved("gpu_experts=0", {});
     auto_opt.host_room = 1ull << 16;  // 64 KiB: far below 3-projection cold bytes
     std::string why;
     resolve_nvfp4_decode(d, &auto_opt);
     resolve_expert_path(d, &auto_opt, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 24);
-    require(auto_opt.expert_direct,
+    require(auto_opt.expert_direct && auto_opt.expert_cpu_refused,
             ("resolve_expert_path rejects CPU path for separate_gate_up when host_room is tight: " + why).c_str());
+
+    flyx_open_options oo_tight{};
+    oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=auto";
+    oo_tight.gpu_experts_plus_one = flyx_encode_cap(4);
+    oo_tight.ple_host_room = 1ull << 16;
+    flyx_load_estimate est_tight{};
+    require(estimate_load(&d, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
+            "H2: unmappable small-plane split with tight host_room refuses auto mapped->CPU fallback");
+
+    oo_tight.options = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu,expert_path=mapped";
+    require(estimate_load(&d, &oo_tight, 1ull << 24, 1ull << 28, &est_tight) != 0,
+            "H2: unmappable small-plane split with tight host_room refuses mapped->CPU fallback");
+
+    flyx_open_options oo_ample = oo_tight;
+    oo_ample.ple_host_room = 1ull << 30;  // 1 GiB: ample host room
+    flyx_load_estimate est_ample{};
+    require(estimate_load(&d, &oo_ample, 1ull << 24, 1ull << 28, &est_ample) == 0 &&
+                est_ample.cold_path == int32_t(ExpertPath::cpu),
+            "H2: mapped->CPU fallback with ample room succeeds and reports cold_path == cpu");
   }
 
   // GGML mixed gate (Q8_0) + up (Q4_0) + down (Q8_0) separate_gate_up CPU offload: cpu_experts > 0 and bind matches est.

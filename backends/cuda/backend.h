@@ -289,6 +289,8 @@ struct BackendOptions {
   int expert_path = 0;
   std::string expert_path_cache = "auto";
   bool expert_path_chosen = false;  // auto chose the path from the machine's rates (resolve_expert_path), not an option
+  bool expert_cpu_refused = false;  // resolve_expert_path refused the CPU path (host/commit guard or pinned budget)
+  std::string expert_cpu_refusal;
   bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it

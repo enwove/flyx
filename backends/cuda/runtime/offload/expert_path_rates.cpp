@@ -821,19 +821,64 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 
 namespace {
 // The commit this process may still charge (Windows: the commit limit less the commit charge, GlobalMemoryStatusEx's
-// ullAvailPageFile); 0 elsewhere, where device memory is not charged to host commit.
-uint64_t commit_headroom() {
+// ullAvailPageFile); nullopt elsewhere, where device memory is not charged to host commit.
+std::optional<uint64_t> commit_headroom() {
 #ifdef _WIN32
   MEMORYSTATUSEX s{};
   s.dwLength = sizeof(s);
   if (GlobalMemoryStatusEx(&s)) return uint64_t(s.ullAvailPageFile);
 #endif
-  return 0;
+  return std::nullopt;
 }
 }  // namespace
 
+bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_t device_vram, std::string* why) {
+  if (why) why->clear();
+  if (o.host_room && !cpu_path_fits_host(bytes, o.host_room)) {
+    if (why) {
+      const char* what =
+          o.expert_cpu_planes && o.keep_expert_archive && o.expert_cpu_gpu_order && o.expert_cpu_kernels
+              ? "the cold experts' planes"
+              : !o.keep_expert_archive ? "the CPU's copy of the cold experts"
+                                       : "the cold experts' planes and the CPU's copy of them";
+      char msg[256];
+      std::snprintf(msg, sizeof(msg), "its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",
+                    double(bytes) / (1 << 30), what, 100 * kCpuPathHostShare, double(o.host_room) / (1 << 30));
+      *why = msg;
+    }
+    return false;
+  }
+  const std::optional<uint64_t> commit = commit_headroom();
+  if (commit.has_value()) {
+    // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
+    // free_vram during estimate_load, else live free VRAM.
+    uint64_t device_need = device_vram;
+    if (!device_need) {
+      size_t device_free = 0, device_total = 0;
+      if (gpu_memory(&device_free, &device_total)) device_need = uint64_t(device_free);
+      cudaGetLastError();
+    }
+    const bool exhausted = *commit == 0 && (bytes > 0 || device_need > 0);
+    if (exhausted || !cpu_path_fits_commit(bytes, device_need, *commit)) {
+      if (why) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "its host memory (%.2f GiB) and the device memory the load may take (%.2f GiB, charged to "
+                      "commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
+                      double(bytes) / (1 << 30), double(device_need) / (1 << 30), 100 * kCpuPathHostShare,
+                      double(*commit) / (1 << 30));
+        *why = msg;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why, size_t held_pinned,
                          uint64_t device_vram) {
+  o->expert_cpu_refused = false;
+  o->expert_cpu_refusal.clear();
   auto path = ExpertPath(std::clamp(o->expert_path, 0, 3));
   char reason[640] = "the option";
   if (path == ExpertPath::automatic) {
@@ -864,8 +909,8 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
         round_rows, (!drafter_free && o->round_rows > 1) ? " [pinned to plain: non-q8x CPU]" : "", source, r.link,
         r.link_mapped > 0 ? r.link_mapped : r.link, r.cpu, r.cpu_r1, r.cpu_r4, kPathProbeWideRows, r.cpu_threads,
         r.hybrid_link, r.hybrid_exact, r.hybrid_threads, 1 / mapped, 1 / hybrid, 1 / cpu);
-    const uint64_t commit = path == ExpertPath::cpu ? commit_headroom() : 0;
-    if (path == ExpertPath::cpu && (o->host_room || commit)) {
+    const bool check_guard = path == ExpertPath::cpu && (o->host_room || commit_headroom().has_value());
+    if (check_guard) {
       // The CPU path's host bytes at this split, as the load's estimate counts them (offload_plan.cpp: the pinned
       // bank planes and the CPU kernels' copy of the cold experts); the profile's per-layer counts keep the split's
       // bytes, so the count reads no profile.  A plan that cannot be made (its staging past the pinned budget) fits
@@ -877,44 +922,23 @@ void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::strin
       uint64_t bytes = 0;
       bool plan_failed = false;
       try {
-        const OffloadPlan plan = plan_offload(d, cpu_path, held_pinned);
+        const OffloadPlan plan = plan_offload(d, cpu_path, held_pinned, device_vram);
         bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
       } catch (const std::exception&) {
         plan_failed = true;
       }
-      // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
-      // free_vram during estimate_load, else live free VRAM.
-      uint64_t device_need = device_vram;
-      if (commit && !device_need) {
-        size_t device_free = 0, device_total = 0;
-        if (gpu_memory(&device_free, &device_total)) device_need = uint64_t(device_free);
-        cudaGetLastError();
-      }
+      std::string guard_why;
       if (plan_failed) {
+        guard_why = "its offload plan exceeds the pinned host memory budget";
+      } else if (!check_cpu_path_host_commit(*o, bytes, device_vram, &guard_why)) {
+        if (guard_why.empty()) guard_why = "host/commit memory guard refused the CPU path";
+      }
+      if (!guard_why.empty()) {
+        o->expert_cpu_refused = true;
+        o->expert_cpu_refusal = guard_why;
         path = choose_expert_path(r, round_rows, false);
         if (n > 0 && size_t(n) < sizeof(reason))
-          std::snprintf(reason + n, sizeof(reason) - size_t(n),
-                        "; not the CPU path: its offload plan exceeds the pinned host memory budget");
-      } else if (o->host_room && !cpu_path_fits_host(bytes, o->host_room)) {
-        path = choose_expert_path(r, round_rows, false);
-        const char* what = o->expert_cpu_planes && o->keep_expert_archive && o->expert_cpu_gpu_order &&
-                                   o->expert_cpu_kernels
-                               ? "the cold experts' planes"
-                               : !o->keep_expert_archive
-                                     ? "the CPU's copy of the cold experts"
-                                     : "the cold experts' planes and the CPU's copy of them";
-        if (n > 0 && size_t(n) < sizeof(reason))
-          std::snprintf(reason + n, sizeof(reason) - size_t(n),
-                        "; not the CPU path: its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",
-                        double(bytes) / (1 << 30), what, 100 * kCpuPathHostShare, double(o->host_room) / (1 << 30));
-      } else if (commit && !cpu_path_fits_commit(bytes, device_need, commit)) {
-        path = choose_expert_path(r, round_rows, false);
-        if (n > 0 && size_t(n) < sizeof(reason))
-          std::snprintf(reason + n, sizeof(reason) - size_t(n),
-                        "; not the CPU path: its host memory (%.2f GiB) and the device memory the load may take "
-                        "(%.2f GiB, charged to commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
-                        double(bytes) / (1 << 30), double(device_need) / (1 << 30), 100 * kCpuPathHostShare,
-                        double(commit) / (1 << 30));
+          std::snprintf(reason + n, sizeof(reason) - size_t(n), "; not the CPU path: %s", guard_why.c_str());
       }
     }
   }

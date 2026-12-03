@@ -163,6 +163,12 @@ bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
 // probing or touching disk.  Pass nullptr to restore normal behavior.
 void expert_path_rates_override_for_test(const PathRates* rates);
 
+// Check whether a CPU cold-expert plan of `bytes` host memory fits the host-room and (on Windows) commit-headroom
+// guards (device_vram: hypothetical VRAM budget for estimate_load, 0 queries live free VRAM).  Returns true when
+// allowed; false when refused (populating *why if non-null).
+bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_t device_vram = 0,
+                                std::string* why = nullptr);
+
 // o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
 // model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
 // chosen and from what, for the verbose report ("" where auto left the options as they were).  held_pinned: pinned
