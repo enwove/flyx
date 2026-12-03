@@ -1257,8 +1257,8 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
-  // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
-  // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
+  // first through VRAM, including the GDN layers' qkv|gate and beta|alpha views and HC down|inject views, keeping
+  // the whole model's bits.  gpu_experts=2 asks experts off the device;
   // when the fixture's small expert planes (<= 64 KiB) are below the driver's VMM mapping granularity they fall back
   // to the CPU cold-expert path (est.gather_row_bytes == 0, est.cpu_experts != 0, logits match within CPU-order
   // tolerance), whereas on a driver with granularity <= plane size they map directly (est.gather_row_bytes > 0,
@@ -1392,6 +1392,19 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(same_bits(trace_of(stem + "_" + z.variant + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                       trace_of(stem + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
             tag + ": gate and up as one matrix (" + z.variant + ") == apart, bit for bit");
+    if (backend == "cuda" && std::string_view(z.stem) == "qwen4_27b") {
+      const auto req = make_text_req(prompt, 12, false);
+      auto resident_opts = opt;
+      resident_opts.backend_options += ",qsa_host=0";
+      Engine resident;
+      load_or_throw(resident, stem + ".gguf", resident_opts, tag + " resident");
+      Engine streamed;
+      auto stream_opts = resident_opts;
+      stream_opts.gpu_layers = 0;
+      load_or_throw(streamed, stem + ".gguf", stream_opts, tag + " gpu_layers=0");
+      check(fresh_generate(streamed, req) == fresh_generate(resident, req),
+            tag + ": streaming HC and QSA projections preserves greedy tokens");
+    }
     if (z.mtp) {  // Gate 4: the file's MTP layer drafts what plain decoding gives
       const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
       const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));

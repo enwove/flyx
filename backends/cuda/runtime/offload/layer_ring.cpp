@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/offload/layer_ring.h"
 
 #include "backends/cuda/loader/layout.h"
+#include "backends/cuda/loader/loader.h"
 
 namespace flyx::cuda {
 std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<char>& draft, int resident) {
@@ -13,9 +14,16 @@ std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<ch
     const auto kind = d.blocks[i].kind;
     if (kind == FLYX_BLOCK_ATTN || kind == FLYX_BLOCK_GDN)
       ++layer;
-    else if (kind != FLYX_BLOCK_MLP)
+    else if (kind != FLYX_BLOCK_MLP && kind != FLYX_BLOCK_MOE)
       continue;
-    result[size_t(i)] = layer >= resident;
+    if (layer < resident) continue;
+    // A mixer or FFN may be preceded by its own HC mix. In particular, the
+    // attention mix is before the block that advances the layer number.
+    if (kind != FLYX_BLOCK_MOE) result[size_t(i)] = 1;
+    if (i > 0 && !draft[size_t(i - 1)]) {
+      const auto& prev = d.blocks[i - 1];
+      if (prev.kind == FLYX_BLOCK_HC && prev.hc.phase == FLYX_HC_MIX) result[size_t(i - 1)] = 1;
+    }
   }
   // DV's CONTEXT nodes execute the target projections directly.
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -37,6 +45,11 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
   if (stream.empty()) return out;
   out.host_weight.resize(size_t(d.n_weights));
   std::vector<char> resident(size_t(d.n_weights), 0);
+  const DraftQuant hc_quant = resolve_hc_quant(d, draft, options);
+  auto weight = [&](int w) -> const flyx_weight& {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) throw std::runtime_error("invalid streamed linear weight");
+    return d.weights[w];
+  };
   size_t next = 0, slot[2]{};
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
@@ -44,12 +57,13 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
     auto plane = [&](size_t bytes) {
       if (bytes) image = size_add(checkpoint_align(image), bytes);
     };
-    auto stack = [&](std::initializer_list<int> weights, size_t expected_rows, size_t expected_cols) {
+    auto stack = [&](std::initializer_list<int> weights, size_t expected_rows, size_t expected_cols,
+                     DraftQuant quant = DraftQuant::kNone) {
       size_t nrows = 0, cols = 0;
       for (int w : weights) {
-        if (w < 0 || w >= d.n_weights || !d.weights[w].t) throw std::runtime_error("invalid streamed linear weight");
-        check_linear_payload(d.weights[w]);
-        const auto& t = *d.weights[w].t;
+        const auto& source = weight(w);
+        check_linear_payload(source);
+        const auto& t = *source.t;
         if (t.ndim != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 || (cols && cols != size_t(t.shape[1])))
           throw std::runtime_error("invalid streamed linear dimensions");
         (stream[size_t(i)] ? out.host_weight : resident)[size_t(w)] = 1;
@@ -70,9 +84,15 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
       size_t weights_of[3] = {};
       for (int w : weights)
         weights_of[form(w)] = size_add(weights_of[form(w)], size_mul(size_t(d.weights[w].t->shape[0]), cols));
+      const size_t values = size_mul(nrows, cols);
+      // lin_stack_quant keeps packed or NVFP4 weights and converts an eligible floating-point HC stack to Q8_0.
+      if (quant == DraftQuant::kQ8 && cols % 32 == 0 && weights_of[kDense] == values) {
+        plane(values);
+        plane(size_mul(values / 32, sizeof(uint16_t)));
+        return;
+      }
       const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
       const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
-      const size_t values = size_mul(nrows, cols);
       if (major == kFp4) {
         plane(values / 2);
         plane(values / 16);
@@ -102,6 +122,8 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
       const size_t kv = size_mul(size_t(a.n_kv), size_t(a.head_dim));
       stack({a.q, a.k, a.v}, size_add(size_mul(a.gate == FLYX_GATE_NONE ? 1 : 2, q), size_mul(2, kv)), a.hidden);
       stack({a.o}, a.hidden, q);
+      if (a.has_indexer)
+        stack({a.index_q, a.index_k}, size_mul(size_add(size_t(a.index_heads), 1), size_t(a.index_dim)), a.hidden);
     } else if (b.kind == FLYX_BLOCK_GDN) {
       const auto& g = b.gdn;
       const size_t k = size_mul(size_t(g.nk), size_t(g.dk)), v = size_mul(size_t(g.nv), size_t(g.dv));
@@ -110,6 +132,16 @@ StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>
     } else if (b.kind == FLYX_BLOCK_MLP) {
       stack({b.mlp.gate, b.mlp.up}, size_mul(2, size_t(b.mlp.inter)), b.mlp.hidden);
       stack({b.mlp.down}, b.mlp.hidden, b.mlp.inter);
+    } else if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_COLLAPSE)) {
+      const auto& hc = b.hc;
+      const size_t wide = size_mul(size_t(hc.hidden), size_t(hc.streams));
+      if (hc.phase == FLYX_HC_MIX && linear_stack_compatible(weight(hc.down), weight(hc.inject), options.packed_blocks)) {
+        stack({hc.down, hc.inject}, size_add(size_t(hc.rank), size_t(hc.streams)), wide, hc_quant);
+      } else {
+        stack({hc.down}, hc.rank, wide, hc_quant);
+        if (hc.phase == FLYX_HC_MIX) stack({hc.inject}, hc.streams, wide, hc_quant);
+      }
+      stack({hc.up}, wide, hc.rank, hc_quant);
     } else if (b.kind == FLYX_BLOCK_EMBED)
       resident.at(size_t(b.embed.table)) = 1;
     else if (b.kind == FLYX_BLOCK_HEAD)
@@ -176,9 +208,16 @@ void LayerRing::archive(flyx_bmodel* m, int index) {
   if (auto a = std::get_if<AttnBlock>(&block)) {
     linear(a->w_in, a->n_in(), a->hidden);
     linear(a->w_out, a->hidden, a->nh * a->hd);
+    if (a->index_state >= 0) linear(a->index_in, (a->index_heads + 1) * a->index_dim, a->hidden);
   } else if (auto g = std::get_if<GdnBlock>(&block)) {
     linear(g->w_in, g->n_in(), g->hidden);
     linear(g->w_out, g->hidden, g->v_width());
+  } else if (auto hc = std::get_if<HcBlock>(&block)) {
+    const int wide = hc->hidden * hc->streams;
+    linear(hc->down_inject, hc->rank + hc->streams, wide);
+    linear(hc->down, hc->rank, wide);
+    linear(hc->inject, hc->streams, wide);
+    linear(hc->up, wide, hc->rank);
   } else {
     auto& f = std::get<MlpBlock>(block);
     linear(f.w_gu, 2 * f.inter, f.hidden);

@@ -768,6 +768,8 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
+  set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
   flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
                      ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
@@ -952,6 +954,8 @@ if(TARGET flyx-cuda)
                        ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
     set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   endforeach()
+  flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
+  flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in
