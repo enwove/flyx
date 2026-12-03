@@ -5193,7 +5193,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const double plain_ms = round_ms_[plain_idx];
           const double plain_se =
               plain_idx < round_ms_se_.size() && round_ms_se_[plain_idx] > 0.0 ? round_ms_se_[plain_idx] : 0.0;
-          const auto eval_oo = make_open_options(*model_);
           const uint64_t one_sess =
               budget_.session_bytes ? budget_.session_bytes
                                     : uint64_t(std::max<int64_t>(0, session_at(cur_est, prefill_chunk_)));
@@ -5229,10 +5228,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                               int* out_exp, int* out_lay) -> double {
             int cand_exp = resident_experts;
             int cand_lay = resident_layers;
-            auto base_oo = eval_oo;
+            auto base_oo = make_open_options(target_m);
             base_oo.lookup_plans = cand_lookup.first;
             base_oo.lookup_wide_plans = cand_lookup.second;
-            if (&target_m != model_.get()) base_oo.n_round_drafters = 0;
             flyx_load_estimate base_cur{};
             if (api_->estimate_load(&target_m.desc(), &base_oo, eval_free, eval_total, &base_cur) != 0) {
               if (out_exp) *out_exp = cand_exp;

@@ -340,10 +340,17 @@ uint8_t g_seen_round_adaptive_off = 0;
 uint8_t g_seen_device_reserve_set = 0;
 int32_t g_seen_n_round_drafters = 0;
 int32_t g_est_same_model_nolookup_drafters = -1;
+int32_t g_est_same_model_nolookup_round_rows = -1;
 int g_est_same_model_nolookup_calls = 0;
 bool g_est_same_model_nolookup_same_desc = false;
+int g_est_plain_reclaim_calls = 0;
+int32_t g_est_plain_reclaim_round_rows = -1;
+int32_t g_est_plain_reclaim_drafters = -1;
+bool g_est_plain_reclaim_all_match = true;
 const flyx_block* g_active_open_blocks = nullptr;
 int32_t g_active_open_n_blocks = 0;
+int32_t g_active_open_round_rows = 0;
+bool g_active_open_has_drafter = false;
 bool g_active_open_lookup_on = false;
 std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
 flyx_round_drafter_plan g_seen_round_drafters[4]{};
@@ -516,8 +523,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->prefill_row_bytes = g_ws_per_row;
     out->session_row_bytes = g_seq_row_bytes;
   }
-  if (!g_est_quiet && g_active_open_blocks != nullptr && g_active_open_lookup_on && desc && desc->blocks && opts &&
-      opts->lookup_plans < 0) {
+  if (!g_est_quiet && g_active_open_blocks != nullptr && desc && desc->blocks && opts) {
     bool has_d = false;
     for (int i = 0; i < desc->n_blocks; ++i) {
       const int k = desc->blocks[i].kind;
@@ -527,13 +533,21 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
         break;
       }
     }
-    if (has_d) {
+    if (g_active_open_lookup_on && opts->lookup_plans < 0 && has_d) {
       if (g_est_same_model_nolookup_calls == 0) {
         g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+        g_est_same_model_nolookup_round_rows = opts->round_rows;
         g_est_same_model_nolookup_same_desc =
             desc->blocks == g_active_open_blocks && desc->n_blocks == g_active_open_n_blocks;
       }
       ++g_est_same_model_nolookup_calls;
+    } else if (g_active_open_has_drafter && !has_d) {
+      if (g_est_plain_reclaim_calls == 0) {
+        g_est_plain_reclaim_round_rows = opts->round_rows;
+        g_est_plain_reclaim_drafters = opts->n_round_drafters;
+      }
+      if (opts->round_rows != 1 || opts->n_round_drafters != 0) g_est_plain_reclaim_all_match = false;
+      ++g_est_plain_reclaim_calls;
     }
   }
   if (!g_est_quiet && opts && opts->n_round_drafters > 0) {
@@ -681,9 +695,18 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
     g_open_most = std::max(g_open_most, ++g_open_now);
     g_active_open_blocks = desc ? desc->blocks : nullptr;
     g_active_open_n_blocks = desc ? desc->n_blocks : 0;
+    g_active_open_round_rows = opts ? opts->round_rows : 0;
+    g_active_open_has_drafter = false;
     g_active_open_lookup_on = opts && opts->lookup_plans >= 0;
     g_open_block_kinds.resize(size_t(desc->n_blocks));
-    for (int i = 0; i < desc->n_blocks; ++i) g_open_block_kinds[size_t(i)] = desc->blocks[i].kind;
+    for (int i = 0; i < desc->n_blocks; ++i) {
+      const int k = desc->blocks[i].kind;
+      g_open_block_kinds[size_t(i)] = k;
+      if (k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE || k == FLYX_BLOCK_DSPARK ||
+          k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV) {
+        g_active_open_has_drafter = true;
+      }
+    }
   }
   return rc;
 }
@@ -693,6 +716,8 @@ void hook_close(flyx_bmodel* m) {
   if (g_open_now == 0) {
     g_active_open_blocks = nullptr;
     g_active_open_n_blocks = 0;
+    g_active_open_round_rows = 0;
+    g_active_open_has_drafter = false;
     g_active_open_lookup_on = false;
   }
   if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
@@ -1365,10 +1390,17 @@ void reset_hooks() {
   g_seen_device_reserve_set = 0;
   g_seen_n_round_drafters = 0;
   g_est_same_model_nolookup_drafters = -1;
+  g_est_same_model_nolookup_round_rows = -1;
   g_est_same_model_nolookup_calls = 0;
   g_est_same_model_nolookup_same_desc = false;
+  g_est_plain_reclaim_calls = 0;
+  g_est_plain_reclaim_round_rows = -1;
+  g_est_plain_reclaim_drafters = -1;
+  g_est_plain_reclaim_all_match = true;
   g_active_open_blocks = nullptr;
   g_active_open_n_blocks = 0;
+  g_active_open_round_rows = 0;
+  g_active_open_has_drafter = false;
   g_active_open_lookup_on = false;
   g_est_drafter_tree_counts.clear();
   std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
@@ -6798,8 +6830,48 @@ void test_graph_room_and_open_options(const std::string& model) {
       // First candidate MTP (no trees) -> switches to EAGLE-4 (resolves default tree on EAGLE-4's first fit).
       verify_switch(packed_mtp_e4, 256ull << 20, 900ull << 20, "eagle4",
                     "default draft_trees: [mtp->eagle4] resolves EAGLE-4 default tree on candidate refit");
+
+      // M1: with automatic width (-1) and an auto-selected drafter on an offloaded model, estimate_reclaimed_plain must
+      // build base_oo from make_open_options(target_m): plain target gets round_rows=1 and n_round_drafters=0, while
+      // the same-descriptor lookup-off trial keeps drafted round_rows (> 1) and n_round_drafters=1.
+      setup(0);
+      g_layer_caps = true;
+      g_est_runtime = true;
+      g_est_graph_room = 64ull << 20;
+      g_est_lookup_graph_bytes = 16ull << 20;
+      g_free_vram = (2ull << 30) + 5 * (128ull << 20) + (900ull << 20);
+      g_round_delay_us_fn = [](int drafter_kind, int width, bool /*is_adaptive*/) -> int {
+        if (drafter_kind == FLYX_BLOCK_MTP) return 100;
+        if (width > 0) return 200000;
+        return 3000;
+      };
+      EngineOptions eo_m1 = opts();
+      eo_m1.speculative = true;
+      eo_m1.drafter = "";
+      eo_m1.width = -1;
+      eo_m1.lookup = true;
+      eo_m1.gpu_layers = 4;
+      {
+        Engine em1;
+        const bool loaded_m1 = em1.load(packed_mtp_e4, eo_m1, &err);
+        check(loaded_m1 && g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+                  g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match &&
+                  g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
+                  g_est_same_model_nolookup_drafters == 1 && g_active_open_round_rows > 1 &&
+                  g_est_same_model_nolookup_round_rows == g_active_open_round_rows &&
+                  std::string_view(em1.drafter()) == "mtp" && em1.lookup_widths().empty(),
+              "M1 estimate_reclaimed_plain recomputes round_rows from target_m (plain_calls=" +
+                  std::to_string(g_est_plain_reclaim_calls) + ", plain_rr=" +
+                  std::to_string(g_est_plain_reclaim_round_rows) + ", plain_d=" +
+                  std::to_string(g_est_plain_reclaim_drafters) + ", plain_all=" +
+                  std::to_string(g_est_plain_reclaim_all_match) + ", sm_calls=" +
+                  std::to_string(g_est_same_model_nolookup_calls) + ", sm_rr=" +
+                  std::to_string(g_est_same_model_nolookup_round_rows) + ", open_rr=" +
+                  std::to_string(g_active_open_round_rows) + ", drafter=" + std::string(em1.drafter()) + "): " + err);
+      }
     }
-    // H2: same-model lookup candidate evaluation on a drafted offloaded model retains n_round_drafters.
+    // H2: same-model lookup candidate evaluation on a drafted offloaded model retains n_round_drafters and drafted
+    // round_rows, while plain-target reclaim evaluation receives round_rows=1 and n_round_drafters=0.
     setup(0);
     g_layer_caps = true;
     g_est_runtime = true;
@@ -6814,19 +6886,29 @@ void test_graph_room_and_open_options(const std::string& model) {
     EngineOptions eo_sm = opts();
     eo_sm.speculative = true;
     eo_sm.drafter = "mtp";
+    eo_sm.width = -1;
     eo_sm.lookup = true;
     eo_sm.gpu_layers = 4;
-    Engine esm;
-    const bool loaded_sm = esm.load(model, eo_sm, &err);
-    check(loaded_sm && g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
-              g_est_same_model_nolookup_drafters == 1 && std::string_view(esm.drafter()) == "mtp" &&
-              esm.lookup_widths().empty(),
-          "H2 same-model lookup evaluation on drafted offloaded model observes lookup-off estimate with "
-          "n_round_drafters=1 (calls=" +
-              std::to_string(g_est_same_model_nolookup_calls) + ", same_desc=" +
-              std::to_string(g_est_same_model_nolookup_same_desc) + ", drafters=" +
-              std::to_string(g_est_same_model_nolookup_drafters) + ", drafter=" + std::string(esm.drafter()) +
-              ", n_lw=" + std::to_string(esm.lookup_widths().size()) + "): " + err);
+    {
+      Engine esm;
+      const bool loaded_sm = esm.load(model, eo_sm, &err);
+      check(loaded_sm && g_est_plain_reclaim_calls > 0 && g_est_plain_reclaim_round_rows == 1 &&
+                g_est_plain_reclaim_drafters == 0 && g_est_plain_reclaim_all_match &&
+                g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
+                g_est_same_model_nolookup_drafters == 1 && g_active_open_round_rows > 1 &&
+                g_est_same_model_nolookup_round_rows == g_active_open_round_rows &&
+                std::string_view(esm.drafter()) == "mtp" && esm.lookup_widths().empty(),
+            "H2 same-model lookup evaluation on drafted offloaded model observes lookup-off estimate with "
+            "n_round_drafters=1 and drafted round_rows (plain_calls=" +
+                std::to_string(g_est_plain_reclaim_calls) + ", plain_rr=" +
+                std::to_string(g_est_plain_reclaim_round_rows) + ", calls=" +
+                std::to_string(g_est_same_model_nolookup_calls) + ", same_desc=" +
+                std::to_string(g_est_same_model_nolookup_same_desc) + ", drafters=" +
+                std::to_string(g_est_same_model_nolookup_drafters) + ", est_rr=" +
+                std::to_string(g_est_same_model_nolookup_round_rows) + ", open_rr=" +
+                std::to_string(g_active_open_round_rows) + ", drafter=" + std::string(esm.drafter()) +
+                ", n_lw=" + std::to_string(esm.lookup_widths().size()) + "): " + err);
+    }
     setup(0);
     g_free_vram += 1ull << 30;
     EngineOptions eo_plain = opts();
