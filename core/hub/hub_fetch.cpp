@@ -238,21 +238,35 @@ struct BlobTransfer {
   }
 };
 
-// A snapshot entry holding a file's bytes with no blob beside it (huggingface_hub moves the blob there where it can
-// make no link): where its SHA-256 is the Hub's, it becomes the blob (a hard link to it), not fetched again.
-bool adopt(const fs::path& dst, const RepoFile& f, const fs::path& blob, const std::atomic<bool>* stop) {
-  std::error_code ec;
-  if (f.sha256.empty() || fs::is_symlink(dst, ec) || ec || !detail::has_size(dst, f.size)) return false;
-  std::ifstream in(dst, std::ios::binary);
+// Whether the bytes at `p` hash to `sha256` (the Hub's, lowercase); false where they cannot be read or `stop` came.
+bool hashes_to(const fs::path& p, const std::string& sha256, const std::atomic<bool>* stop) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) return false;
   Sha256 h;
   std::vector<char> buf(size_t(8) << 20);
   while (in.read(buf.data(), std::streamsize(buf.size())) || in.gcount() > 0) {
     if (stop && stop->load()) return false;
     h.update(buf.data(), size_t(in.gcount()));
   }
-  if (in.bad() || h.hex() != detail::lower(f.sha256)) return false;
-  fs::create_hard_link(dst, blob, ec);
-  return !ec;
+  return !in.bad() && h.hex() == sha256;
+}
+
+// A snapshot entry holding a file's bytes with no blob beside it (huggingface_hub moves the blob there where it can
+// make no link): where its SHA-256 is the Hub's, it becomes the blob, not fetched again.  Under the blob's lock the
+// entry is staged beside the blob (a hard link to it, else a copy), the staged file hashed and renamed to the blob:
+// what becomes the blob is what was hashed, whatever replaces the entry meanwhile.
+bool adopt(const fs::path& dst, const RepoFile& f, const fs::path& blob, const std::atomic<bool>* stop) {
+  std::error_code ec;
+  if (f.sha256.empty() || fs::is_symlink(dst, ec) || ec || !detail::has_size(dst, f.size)) return false;
+  const fs::path staged = fs::path(blob).concat(".flyx-adopt");
+  fs::remove(staged, ec);
+  ec.clear();
+  fs::create_hard_link(dst, staged, ec);
+  if (ec) ec.clear(), fs::copy_file(dst, staged, ec);
+  const bool ok = !ec && detail::has_size(staged, f.size) && hashes_to(staged, detail::lower(f.sha256), stop) &&
+                  (fs::rename(staged, blob, ec), !ec);
+  if (!ok) fs::remove(staged, ec);
+  return ok;
 }
 
 // One file into blobs/<id>: its pieces over several connections, each written where it belongs, the hash following
@@ -528,7 +542,14 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
         }
         // Paths one file stands for on a case-insensitive file system: kept for offline, where the cache shows one.
         r.aliased = detail::aliased_paths(r.files);
-        (void)detail::write_aliased(r, allow_path);  // fetch() keeps them before it places a file, or fails
+        // fetch() keeps them before it places a file, or fails.  A snapshot of this commit already there is read
+        // offline with what this leaves: where it cannot be kept, the repository is refused, not left to be misread.
+        std::error_code ec;
+        if (!detail::write_aliased(r, allow_path) && fs::is_directory(to_path(snapshot_dir(r)), ec)) {
+          *err = repo + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file "
+                        "system (" + from_path(detail::repo_dir(repo) / "flyx-aliased" / to_path(r.commit)) + ")";
+          return set_outcome(outcome, HubError::kNone);  // the cache's, not the Hub's
+        }
         *out = std::move(r);
         return true;
       }
@@ -839,8 +860,8 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
     if (r.from_cache)
       return paths->clear(), *err = r.id + ": " + f.path + " is not in the cache, and the Hub is not reached", false;
     const PartialBlob partial(blob, f.size);
-    if (!check_allow(to_path(from_path(blob) + ".flyx-lock")) || !check_allow(partial.data) ||
-        !check_allow(partial.map))
+    if (!check_allow(to_path(from_path(blob) + ".flyx-lock")) || !check_allow(fs::path(blob).concat(".flyx-adopt")) ||
+        !check_allow(partial.data) || !check_allow(partial.map))
       return false;
     missing.push_back({&f, blob});
   }
@@ -866,11 +887,33 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
       meter.done += f->size;
       continue;
     }
-    if (detail::has_size(blob, f->size)) meter.done += f->size;
-    else if (adopt(dst, *f, blob, stop)) {  // its blob now: nothing to place
+    // An entry that is no link beside a blob of its length (a copy place() made where it could make no link, or
+    // either damaged since): served where its bytes are the file's (its SHA-256 the Hub's; with none, the blob's
+    // bytes), else replaced only from a blob that is the file's (with no SHA-256, none is: fetched again, the new
+    // blob renamed over the old), never by length alone.
+    bool entry_wrong = false, blob_wrong = false;
+    if (detail::has_size(blob, f->size)) {
+      std::error_code ec;
+      const std::string sha = detail::lower(f->sha256);
+      const bool entry = !fs::is_symlink(dst, ec) && !ec && detail::has_size(dst, f->size);
+      const bool entry_ok = entry && (sha.empty() ? detail::same_contents(dst, blob, f->size)
+                                                  : hashes_to(dst, sha, stop));
+      if (stop && stop->load()) return *err = "stopped", false;
+      if (entry_ok) {
+        meter.done += f->size;
+        continue;
+      }
+      entry_wrong = entry;
+      blob_wrong = entry && (sha.empty() || !hashes_to(blob, sha, stop));
+      if (stop && stop->load()) return *err = "stopped", false;
+      if (blob_wrong && !sha.empty()) fs::remove(blob, ec);  // not the file's: its room counted as the fetch's
+    }
+    if (!blob_wrong && detail::has_size(blob, f->size)) meter.done += f->size;
+    else if (!entry_wrong && adopt(dst, *f, blob, stop)) {  // its blob now: nothing to place
       meter.done += f->size;
       continue;
     } else {
+      if (stop && stop->load()) return *err = "stopped", false;  // adopt() stopped
       if (!checked_space) {
         if (!has_room(r, blobs, missing, err)) return false;
         checked_space = true;

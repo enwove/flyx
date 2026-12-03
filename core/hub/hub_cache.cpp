@@ -6,8 +6,10 @@
 #include <cctype>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/json_depth.h"
@@ -173,20 +175,6 @@ bool inside(const fs::path& p, const fs::path& root) {
   return !rel.empty() && *rel.begin() != "..";
 }
 
-// A standalone copy has no link back to its blob. Verify the contents before reclaiming either file.
-bool same_contents(const fs::path& a, const fs::path& b, uint64_t size) {
-  constexpr uint64_t kChunk = uint64_t(1) << 20;
-  std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
-  if (!fa || !fb) return false;
-  std::vector<char> x(size_t(std::min(size, kChunk))), y(x.size());
-  while (size) {
-    const size_t n = size_t(std::min(size, kChunk));
-    if (!fa.read(x.data(), n) || !fb.read(y.data(), n) || !std::equal(x.begin(), x.begin() + n, y.begin())) return false;
-    size -= n;
-  }
-  return true;
-}
-
 // write_aliased's record of a commit: <repo>/flyx-aliased/<commit>, a JSON list of paths, never larger than the Hub's
 // listing it came from (describe reads at most 64 MiB of it).
 constexpr size_t kAliasedMaxBytes = size_t(64) << 20;
@@ -213,10 +201,14 @@ bool read_aliased(const fs::path& repo_dir, const std::string& commit, const Pat
   if (!text) return false;
   const auto j = nlohmann::json::parse(*text, nullptr, /*allow_exceptions=*/false);
   if (!j.is_array() || j.empty()) return false;
+  std::map<std::string, std::set<std::string>> same;  // each name a case-insensitive file system gives two or more
   for (const auto& p : j) {
     if (!p.is_string() || !detail::safe_path(p.get<std::string>())) return out->clear(), false;
     out->push_back(p.get<std::string>());
+    same[detail::fs_key(out->back())].insert(out->back());
   }
+  for (const auto& [key, paths] : same)
+    if (paths.size() < 2) return out->clear(), false;  // a path alone is one with none: the record is damaged
   return true;
 }
 
@@ -253,6 +245,21 @@ std::string read_text(const fs::path& p) {
 bool has_size(const fs::path& path, uint64_t size) {
   std::error_code ec;
   return fs::is_regular_file(path, ec) && fs::file_size(path, ec) == size && !ec;
+}
+
+// Whether a and b hold the same first `size` bytes (a standalone copy has no link back to its blob).
+bool same_contents(const fs::path& a, const fs::path& b, uint64_t size) {
+  constexpr uint64_t kChunk = uint64_t(1) << 20;
+  std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+  if (!fa || !fb) return false;
+  std::vector<char> x(size_t(std::min(size, kChunk))), y(x.size());
+  while (size) {
+    const size_t n = size_t(std::min(size, kChunk));
+    if (!fa.read(x.data(), n) || !fb.read(y.data(), n) || !std::equal(x.begin(), x.begin() + n, y.begin()))
+      return false;
+    size -= n;
+  }
+  return true;
 }
 
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path,
@@ -316,16 +323,23 @@ void write_ref(const Repo& r) {
 }
 
 bool write_aliased(const Repo& r, const PathAllowFn& allow_path) {
-  if (r.aliased.empty() || !valid_repo(r.id) || !is_commit(r.commit)) return true;
+  if (!valid_repo(r.id) || !is_commit(r.commit)) return true;
   const fs::path dir = repo_dir(r.id);
   std::error_code ec;
   if (!fs::is_directory(dir, ec) || ec) return true;  // nothing of it cached for a snapshot to stand for these
   const fs::path record = aliased_record(dir, r.commit);
-  if (allow_path && !(allow_path(from_path(dir)) && allow_path(from_path(record.parent_path())) &&
-                      allow_path(from_path(record))))
-    return false;
-  if (is_symlink_or_junction(record.parent_path(), ec) || ec || is_symlink_or_junction(record, ec) || ec)
-    return false;  // as read_aliased refuses it: nothing written through a link
+  const bool allowed = !allow_path || (allow_path(from_path(dir)) && allow_path(from_path(record.parent_path())) &&
+                                       allow_path(from_path(record)));
+  // As from_cache and read_aliased refuse them: nothing written (or removed) through a link.
+  const bool unlinked = allowed && !is_symlink_or_junction(dir, ec) && !ec &&
+                        !is_symlink_or_junction(record.parent_path(), ec) && !ec;
+  if (r.aliased.empty()) {
+    // None: a record there (damaged, say) stands for nothing, and is removed (a link itself, not what it names), so
+    // offline the snapshot is trusted.  One that stays only refuses the snapshot offline: no failure.
+    if (unlinked && fs::symlink_status(record, ec).type() != fs::file_type::not_found) fs::remove(record, ec);
+    return true;
+  }
+  if (!unlinked || is_symlink_or_junction(record, ec) || ec) return false;
   try {
     const std::string text = nlohmann::json(r.aliased).dump();
     if (const auto kept = interfaces::read_small_file(record, text.size()); kept && *kept == text) return true;
@@ -665,7 +679,7 @@ bool remove_cached(const std::string& repo, const std::string& commit, const std
             !fs::is_regular_file(b->symlink_status(e2)) || b->file_size(e2) != size)
           continue;
         const bool same = ops.equivalent(entry, b->path(), e2);
-        if (!e2 && (hard ? same : !same && same_contents(entry, b->path(), size))) blob = b->path();
+        if (!e2 && (hard ? same : !same && detail::same_contents(entry, b->path(), size))) blob = b->path();
       }
     }
     ec.clear();

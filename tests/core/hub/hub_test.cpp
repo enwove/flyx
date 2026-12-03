@@ -1192,8 +1192,11 @@ void aliased_cache(const fs::path& tmp) {
   std::vector<std::string> paths;
   std::string err;
   // A record that cannot be read: the snapshot is not trusted (any file in it could stand for another), and so said.
+  // A path alone, or one spelling twice, is one name with none: such a record is damaged too.
   for (const std::string& bad : {std::string("[\"Tiny-Q8_0.flyx\""), std::string("{}"), std::string("[\"../x\"]"),
-                                 std::string()}) {
+                                 std::string(), std::string(R"(["Tiny-Q8_0.flyx"])"),
+                                 std::string(R"(["Tiny-Q8_0.flyx","Tiny-Q8_0.flyx"])"),
+                                 std::string(R"(["Tiny-Q8_0.flyx","tiny-q8_0.flyx","Q4_K_M.flyx"])")}) {
     keep(bad);
     check(!flyx::hub::describe("acme/Cased-flyx", "main", &r, &err) &&
               err.find("flyx-aliased") != std::string::npos && err.find("cannot be read") != std::string::npos &&
@@ -1228,6 +1231,33 @@ void aliased_cache(const fs::path& tmp) {
     check(!flyx::hub::detail::write_aliased(r, {}) && fs::is_empty(tmp / "elsewhere") &&
               !flyx::hub::describe("acme/Cased-flyx", "main", &r, &err),
           "nothing kept through a link, and a snapshot whose record is one not trusted (" + err + ")");
+  fs::remove(record.parent_path(), ec);
+  // The repository itself a link: nothing kept through it either.
+  flyx::hub::Repo linked;
+  linked.id = "acme/Linked-flyx", linked.commit = commit, linked.aliased = {"Q8_0.flyx", "Q8_0.flyx."};
+  fs::create_directories(tmp / "linked-elsewhere");
+  fs::create_directory_symlink(tmp / "linked-elsewhere", tmp / "models--acme--Linked-flyx", ec);
+  if (!ec)
+    check(!flyx::hub::detail::write_aliased(linked, {}) && fs::is_empty(tmp / "linked-elsewhere"),
+          "nothing kept where the repository is a link");
+  // A listing with no such names: a record left there (damaged) is removed, and the snapshot trusted offline.
+  r.id = "acme/Cased-flyx", r.commit = commit, r.aliased.clear();
+  fs::create_directories(record.parent_path());
+  keep("{}");
+  check(!flyx::hub::describe("acme/Cased-flyx", "main", &r, &err), "a damaged record: the snapshot not trusted");
+  r.id = "acme/Cased-flyx", r.commit = commit, r.aliased.clear();
+  check(flyx::hub::detail::write_aliased(r, {}) && !fs::exists(record) &&
+            flyx::hub::describe("acme/Cased-flyx", "main", &r, &err) && r.from_cache && r.aliased.empty(),
+        "a listing with none of these names removes a damaged record; the snapshot then trusted (" + err + ")");
+  check(flyx::hub::detail::write_aliased(r, {}) && !fs::exists(record),
+        "  and with none there, nothing written");
+  fs::create_directories(record.parent_path());
+  std::ofstream(tmp / "kept-elsewhere", std::ios::binary) << "keep";
+  fs::create_symlink(tmp / "kept-elsewhere", record, ec);
+  if (!ec)
+    check(flyx::hub::detail::write_aliased(r, {}) && !fs::exists(fs::symlink_status(record)) &&
+              read_all(tmp / "kept-elsewhere") == "keep",
+          "  a link there removed, what it names left");
   set_env("HF_HUB_OFFLINE", "");
 }
 
@@ -1429,6 +1459,42 @@ void fetching(const fs::path& tmp) {
     fs::remove(to_path(flyx::hub::snapshot_dir(next)));
   }
   {
+    // A file the Hub keeps no SHA-256 of (no LFS: config.json): an entry that is no link is served where its bytes are
+    // its blob's, else fetched again, never placed from a blob whose bytes differ from it.
+    set_env("HF_HUB_CACHE", from_path(tmp / "config"));
+    flyx::hub::Repo r;
+    std::vector<std::string> placed;
+    check(flyx::hub::describe("acme/tiny-GGUF", "main", &r, &err), "listed: " + err);
+    const auto cfg = std::find_if(r.files.begin(), r.files.end(), [](const auto& f) { return f.path == "config.json"; });
+    check(cfg != r.files.end() && cfg->sha256.empty() && flyx::hub::fetch(r, {*cfg}, &placed, {}, nullptr, &err) &&
+              placed.size() == 1 && read_all(to_path(placed[0])) == "{}",
+          "config.json, no SHA-256: fetched (" + err + ")");
+    if (cfg != r.files.end() && placed.size() == 1) {
+      const fs::path entry = to_path(placed[0]);
+      const fs::path cfg_blob = tmp / "config" / "models--acme--tiny-GGUF" / "blobs" / cfg->blob_id;
+      const auto copy_in = [&](const fs::path& at, const std::string& bytes) {
+        fs::remove(at, ec);
+        std::ofstream(at, std::ios::binary) << bytes;
+      };
+      const int at_first = hub.storage;
+      copy_in(entry, "{}");
+      check(flyx::hub::fetch(r, {*cfg}, &placed, {}, nullptr, &err) && read_all(entry) == "{}" &&
+                !fs::is_symlink(entry) && hub.storage == at_first,
+            "  a copy of its blob's bytes: served, not placed again, nothing requested (" + err + ")");
+      copy_in(entry, "{]");
+      check(flyx::hub::fetch(r, {*cfg}, &placed, {}, nullptr, &err) && read_all(entry) == "{}" &&
+                hub.storage > at_first,
+            "  bytes other than its blob's: fetched again, not placed from either (" + err + ")");
+      const int at_second = hub.storage;
+      copy_in(entry, "{}");
+      copy_in(cfg_blob, "[]");
+      check(flyx::hub::fetch(r, {*cfg}, &placed, {}, nullptr, &err) && read_all(entry) == "{}" &&
+                read_all(cfg_blob) == "{}" && hub.storage > at_second,
+            "  its blob damaged: fetched again, the entry not replaced by the blob's bytes (" + err + ")");
+    }
+    set_env("HF_HUB_CACHE", cache);
+  }
+  {
     // A snapshot an older flyx wrote holds Tiny-Q8_0.flyx with the other file's bytes (one entry for both where case
     // is not told apart). Listed online, both names are refused, and kept so: offline, the cache, which shows one of
     // them, refuses both too; the other tier loads.
@@ -1467,6 +1533,13 @@ void fetching(const fs::path& tmp) {
     }
     set_env("HF_HUB_OFFLINE", "");
     flyx::hub::Repo fresh;
+    // The names one cannot be kept (a cache that cannot be written, a policy) where a snapshot of the commit is:
+    // listing refuses the repository, which offline would read as having none.
+    const auto no_record = [](std::string_view p) { return std::string(p).find("flyx-aliased") == std::string::npos; };
+    fs::remove_all(aliased_repo / "flyx-aliased");
+    check(!flyx::hub::describe("acme/Aliased-flyx", "main", &fresh, &err, nullptr, no_record) &&
+              err.find("cannot keep beside the cache") != std::string::npos,
+          "the names one not kept beside a snapshot of the commit: listing refuses the repository (" + err + ")");
     check(flyx::hub::describe("acme/Aliased-flyx", "main", &fresh, &err) && !fresh.aliased.empty(),
           "listed again: " + err);
     fs::remove_all(aliased_repo);
@@ -1524,28 +1597,48 @@ void fetching(const fs::path& tmp) {
     check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
               hub.storage == fetched_once,
           "  then its blob is the entry: served from the cache, nothing requested (" + err + ")");
-    // A copy of the blob (as place() leaves where it can make no link): placed again from the blob beside it.
+    // A copy of the blob (as place() leaves where it can make no link): its SHA-256 the Hub's, served as it is, not
+    // copied again at each load.
     const fs::path entry = to_path(placed[0]), blob = swapped_repo / "blobs" / sha(right, true);
     std::error_code ec;
-    fs::remove(entry, ec);
-    fs::copy_file(blob, entry, ec);
+    const auto copy_in = [&](const fs::path& at, const std::string& bytes) {
+      fs::remove(at, ec);
+      std::ofstream(at, std::ios::binary) << bytes;
+    };
+    copy_in(entry, right);
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              !fs::is_symlink(entry) && hub.storage == fetched_once,
+          "  a copy of the file beside its blob: served, not placed again, nothing requested (" + err + ")");
+    // Beside it a blob of its length that is damaged: the copy, the file's, is served, not replaced by the blob.
+    copy_in(blob, wrong);
     check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
               hub.storage == fetched_once,
-          "  an entry that is not its blob, the blob there: placed from it again, nothing requested (" + err + ")");
+          "  a copy of the file beside a damaged blob: the copy served, not the blob's bytes (" + err + ")");
+    // Both of another file's bytes: fetched, the file's own bytes served.
+    copy_in(entry, wrong);
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              read_all(blob) == right && hub.storage > fetched_once,
+          "  an entry and a blob both damaged: fetched again (" + err + ")");
+    const int fetched_twice = hub.storage;
+    // A damaged entry, the blob the file's: placed from the blob, nothing requested.
+    copy_in(entry, wrong);
+    check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
+              hub.storage == fetched_twice,
+          "  a damaged entry beside the file's blob: placed from it, nothing requested (" + err + ")");
     // The file itself with no blob (huggingface_hub's cache where it makes no link): its SHA-256 the Hub's, it becomes
     // the blob, nothing requested; another file's bytes of that length are fetched.
     fs::remove(entry, ec);
     fs::remove(blob, ec);
     std::ofstream(entry, std::ios::binary) << right;
     check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
-              hub.storage == fetched_once && fs::equivalent(entry, blob, ec),
+              hub.storage == fetched_twice && fs::equivalent(entry, blob, ec),
           "  the file itself with no blob: taken as its blob, nothing requested (" + err + ")");
     fs::remove(entry, ec);
     fs::remove(blob, ec);
     std::ofstream(entry, std::ios::binary) << wrong;
     check(flyx::hub::fetch(listed, picked, &placed, {}, nullptr, &err) && read_all(to_path(placed[0])) == right &&
-              hub.storage > fetched_once,
-          "  another file's bytes there with no blob: fetched (" + err + ")");
+              hub.storage > fetched_twice && !fs::exists(fs::path(blob).concat(".flyx-adopt")),
+          "  another file's bytes there with no blob: fetched, nothing of it staged left (" + err + ")");
     set_env("HF_HUB_CACHE", cache);
   }
   set_env("HF_HUB_OFFLINE", "1");
