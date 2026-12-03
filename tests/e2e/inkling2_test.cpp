@@ -5881,6 +5881,11 @@ int main(int argc, char** argv) {
               "Q8_0 projections Gate 4: Q8 DSpark greedy == cuda plain");
         check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, true), sampled),
               "Q8_0 projections Gate 4: Q8 DSpark sampled+penalties == cuda plain");
+        // Rounds of several sequences on this file.  Their attention inputs reach the group launch through the
+        // boundary's parts (each sequence's convolution, one mix, the inputs' norms staged in 8 bits), a sequence's
+        // own round through the boundary's kernel: every sequence the ring entries it gets alone.
+        std::printf("Inkling-2 Q8_0 projections: rounds of several sequences\n");
+        test_shared_rounds(dir, path.string(), dspark_q8.string());
         // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
         // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
         // rounds its input to 8 bits, where the mixed file's check (15 of 16) has a third of them: 14 of 16 here
