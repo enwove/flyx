@@ -1092,13 +1092,20 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
 def write_qwen4_family(out):
     """The Qwen4 sizes' networks (docs/models.md): Qwen4-4B's (a dense FFN, tied embeddings, hyper-connections, QSA,
     gated delta nets and PLE), Qwen4-27B's (a dense FFN, its own output.weight, an MTP layer of a dense FFN), and
-    Qwen4-35B-A3B's (256 routed experts, top 8, and a shared one, PLE, an MTP layer of the same experts), each under a
-    name llama.cpp or another converter may give it; and a dense model without hyper-connections, with QSA and gated
-    delta nets and an MTP layer (tied), with gated delta nets and no QSA (untied; qwen4_gdn: rounds of several sessions
-    run together on it, through gated delta nets of the sigmoid output gate), and with attention alone (untied).
-    Routed experts whose kept weights are not normalized (norm_topk_prob false: expert_weights_norm), llama.cpp's
-    routing keys at their Qwen values beside it.  And files a load refuses: PLE without hyper-connections, a plain
-    layer with both FFN norm names, routed experts in a file without expert_count."""
+    Qwen4-35B-A3B's (256 routed experts, top 8, and a shared one whose gate is a [1, H] matrix, llama.cpp's layout,
+    PLE, an MTP layer of the same experts), each under a name llama.cpp or another converter may give it; and a dense
+    model without hyper-connections, with QSA and gated delta nets and an MTP layer (tied), with gated delta nets and no
+    QSA (untied; qwen4_gdn: rounds of several sessions run together on it, through gated delta nets of the sigmoid
+    output gate), with attention alone (untied), and with QSA and gated delta nets of 128 key dimensions (tied;
+    qwen4_qsa_snapshot: QSA's host stores and snapshots, an index group past the chunked recurrence's alignment);
+    routed experts without hyper-connections, beside attention alone (qwen4_plain_moe, two sessions' rounds of it in
+    one launch_batch too); hyper-connections of rank 12 on a dense FFN (qwen4_bad_hc_rank: cpu_ref runs it, CUDA
+    refuses a rank 8 does not divide).  Routed experts whose kept weights are not normalized (norm_topk_prob false:
+    expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.  Dense models with hyper-connections
+    under the qwen4 pre-tokenizer, held to Transformers: one whose layers' kinds attention.recurrent_layers gives
+    (qwen4_recurrent, PLE beside them), and one whose QSA indexer has 16 heads of 256 (qwen4_idx16).  And files a load
+    refuses: PLE without hyper-connections, a dense FFN without feed_forward_length, a plain layer with both FFN norm
+    names, routed experts in a file without expert_count, a shared expert's gate of two rows."""
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
     _write_gguf(out / "qwen4_bad_ple.gguf", "qwen4", [k for k in keys if not k[1].startswith("hyper_connection.")],
                 merged, tok)
