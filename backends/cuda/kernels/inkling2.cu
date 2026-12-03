@@ -5988,8 +5988,13 @@ namespace {
 // What the host's copy of a launch's table says of its sequences (entry r the sequence of row r; RelSeq::rows 0:
 // none): whether there is one, their caches' kind, and whether they differ in what picks a kernel (FP8 or binary16;
 // the low-bit copies' layout).  Throws where the entries are not whole sequences' rows.
+// rel_attn_prep_seqs and rel_attention_seqs read the host's table for this and for RelSeqsRound, and decide by
+// their fields alone which kernels they launch for it and with which launch parameters; rel_seqs_kernels gives the
+// two as one number (number(): every such field a bit of it), by which a caller keeps the launches for other tables.
 struct RelSeqsKind {
   bool any = false, fp8 = false, copy = false, compact = false, mixed_fp8 = false, mixed_copy = false;
+  static constexpr int kBits = 4;  // number()'s
+  int number() const { return int(any) | int(fp8) << 1 | int(copy) << 2 | int(compact) << 3; }
 };
 RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what) {
   if (!seqs || rows < 1) throw std::invalid_argument(std::string(what) + ": no rows");
@@ -6017,6 +6022,7 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
 // loop takes every one (rel_round_steps), and whether every one holds a slot a position (rel_round_far_least).
 struct RelSeqsRound {
   bool steps = true, slot_a_position = true;
+  int number() const { return int(steps) | int(slot_a_position) << 1; }
 };
 RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
   RelSeqsRound k;
@@ -6033,8 +6039,7 @@ int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits) {
   const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_seqs_kernels");
   if (kind.mixed_fp8 || kind.mixed_copy) return -1;
   const RelSeqsRound round = rel_seqs_round(seqs, rows, std::min(std::max(1, splits), kAttnRelMaxSplits));
-  return int(kind.any) | int(kind.fp8) << 1 | int(kind.copy) << 2 | int(kind.compact) << 3 | int(round.steps) << 4 |
-         int(round.slot_a_position) << 5;
+  return kind.number() | round.number() << RelSeqsKind::kBits;
 }
 
 bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,

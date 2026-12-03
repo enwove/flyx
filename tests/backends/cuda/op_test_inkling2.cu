@@ -6771,8 +6771,12 @@ void test_inkling2_rel_seqs() {
     RelSeq ring = a, sunk = a;
     ring.kv.ring = 4096;  // a ring the lean key loop takes: no step of a split laps it
     sunk.kv.ring = 4096, sunk.kv.sink = 1;  // a ring with a sink: the loop with its tests
+    RelSeq c3 = c, c3_after = c;
+    c3.kv.bits = c3_after.kv.bits = 3, c3.kv.words = c3_after.kv.words = 24;  // at head dim 256: the compact layout
+    c3_after.first = 1;
     const RelSeq two16[2] = {a, a2}, two8[2] = {b0, b}, one16[2] = {a, RelSeq{}}, copied[2] = {c, RelSeq{}};
     const RelSeq ringed[2] = {ring, RelSeq{}}, sinked[2] = {sunk, RelSeq{}};
+    const RelSeq compact[2] = {c3, RelSeq{}}, layouts[2] = {c, c3_after};
     const int k16 = rel_seqs_kernels(two16, 2, 32, 64), k8 = rel_seqs_kernels(two8, 2, 32, 64);
     const int kring = rel_seqs_kernels(ringed, 2, 32, 64), ksunk = rel_seqs_kernels(sinked, 2, 32, 64);
     seqs_expect("rel_seqs_kernels: a kind for binary16 caches, another for FP8 ones, another with a low-bit copy, "
@@ -6782,6 +6786,9 @@ void test_inkling2_rel_seqs() {
                     rel_seqs_kernels(one16, 2, 32, 64) == k16 && rel_seqs_kernels(copied, 2, 32, 64) >= 0 &&
                     rel_seqs_kernels(copied, 2, 32, 64) != k16 && kring >= 0 && ksunk >= 0 && kring != k16 &&
                     ksunk != k16 && ksunk != kring);
+    const int k2 = rel_seqs_kernels(copied, 2, 256, 64), k3 = rel_seqs_kernels(compact, 2, 256, 64);
+    seqs_expect("rel_seqs_kernels: a kind for each layout of the low-bit copies, none for the two together",
+                k2 >= 0 && k3 >= 0 && k2 != k3 && rel_seqs_kernels(layouts, 2, 256, 64) == -1);
     RelSeq torn[2] = {a, a};
     torn[1].first = 1;  // row 1 names a sequence of one row from row 1 with row 0's cache: but row 0 says rows [0, 1)
     torn[0].rows = 2;   // ... and row 0 a sequence of two rows whose second row disagrees

@@ -2403,7 +2403,8 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
 // sequence's window and replay (RelSeq::win, replay) by its next_sel and skip with its parameters; sc gives post_raw,
 // the weights, the strides, in_sel, replay_sel, the channels, conv and res_push (its win, replay, next_sel and skip
 // are not read).  Each row, replay row and window the bits shortconv_res_mix_norm gives in a launch of the sequence's
-// own rows.
+// own rows.  Nothing of the table picks the kernel or a launch parameter (the host checks its entries, the kernel
+// reads them): the launch is the same for every table, which a caller that keeps it for other tables relies on.
 struct RelSeq;
 void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const SublayerPostConv& sc,
                                  const float* x_src, float* x_dst, float* bank, int n_blocks, const float* queries,
@@ -2471,7 +2472,8 @@ struct RelSeq {
 // its K/V into its sequence's cache; kv_sc gives the weights, strides, channels and in_sel / replay_sel of the fused
 // K/V ShortConv, each sequence its own window, replay, next_sel and skip.  Each row the bits rel_attn_prep gives it
 // in a launch of its sequence's own.  false (nothing ran): sequences one launch does not take together (FP8 and
-// binary16 caches, low-bit copies of different layouts).
+// binary16 caches, low-bit copies of different layouts).  What of the table picks its kernel or a launch parameter
+// is part of rel_seqs_kernels.
 bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
                         int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
                         const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,
@@ -2483,7 +2485,8 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 // rel_attention's), at position P->position + r over its sequence's keys.  Each row the bits rel_attention gives it
 // in a launch of its sequence's own (the same kernels and splits; the per-head kernel with one row a block, which
 // gives a row the same bits as four).  false (nothing ran): FP8 and binary16 caches together, or a head dim
-// rel_attention does not take.
+// rel_attention does not take.  What of the table picks its kernels or a launch parameter is part of
+// rel_seqs_kernels.
 bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
                         const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
                         int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
@@ -2493,14 +2496,17 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 // and of rel_attention_seqs with `splits` splits: its sequences' caches' kind (FP8 or binary16, with a low-bit copy
 // or without, the copy's layout, a slot a position or a ring, the lean key loop's or not).  Tables of equal values
 // launch the same kernels, to read their own entries: a caller that keeps a launch for other tables (a graph of a
-// round's rows) keeps it for those.  -1: sequences the two do not take together (they return false).
+// round's rows) keeps it for those.  -1: sequences the two do not take together (they return false).  A launcher of
+// several sequences' rows that comes to pick a kernel or a launch parameter by something else of its table gives
+// that a part of this value in the same change.
 int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits);
 
 // shortconv_pass of a round's rows (1..FLYX_MAX_ROWS) for several sequences in one launch, the table as
 // rel_attn_prep_seqs' (an entry a row, the host's copy and the device's): row r of a sequence is row first + r of x,
 // dyn, out and res_src, convolved through the sequence's own window and replay (RelSeq::win, replay) by its next_sel
 // and skip, with its parameters; the other operands are shortconv_pass's.  Each row, replay row and window the bits
-// shortconv_pass gives in a launch of the sequence's own.
+// shortconv_pass gives in a launch of the sequence's own.  Nothing of the table picks the kernel or a launch
+// parameter: the launch is the same for every table.
 void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
                          const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
                          int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
