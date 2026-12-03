@@ -334,7 +334,14 @@ bool time_rounds_at_long_context(const flyx_backend_api* api, flyx_bmodel* bm, f
   };
   std::vector<double> far_se;
   std::vector<double> at = time_at(context, what, with_se ? &far_se : nullptr);
-  bool plausible = plain >= round_ms->size() || costs_plausible(*round_ms, at, plain);
+  std::vector<bool> at_timed = timed_again;
+  auto all_measured = [&] {
+    if (round_timed->size() != at.size() || at_timed.size() != at.size()) return false;
+    for (size_t i = 0; i < at.size(); ++i)
+      if (!(*round_timed)[i] || !at_timed[i]) return false;
+    return true;
+  };
+  bool plausible = plain >= round_ms->size() || (all_measured() && costs_plausible(*round_ms, at, plain));
   for (int again = 0; again < 2 && !plausible; ++again) {
     // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
     // When SE tracking is active, update cost and SE together from the same timing group so they never mix.
@@ -352,14 +359,18 @@ bool time_rounds_at_long_context(const flyx_backend_api* api, flyx_bmodel* bm, f
         }
       }
       (*round_timed)[i] = (*round_timed)[i] || near_timed[i];
-      if (timed_again[i]) at[i] = std::min(at[i], far[i]);
+      if (timed_again[i]) {
+        at[i] = at_timed[i] ? std::min(at[i], far[i]) : far[i];
+        at_timed[i] = true;
+      }
     }
-    plausible = costs_plausible(*round_ms, at, plain);
+    plausible = all_measured() && costs_plausible(*round_ms, at, plain);
   }
   if (round_ms_per_token && longer > at_short) {
-    round_ms_per_token->resize(at.size(), 0.0);
+    round_ms_per_token->assign(at.size(), 0.0);
     for (size_t i = 0; i < at.size(); ++i)
-      (*round_ms_per_token)[i] = std::max(0.0, (at[i] - (*round_ms)[i]) / double(longer - at_short));
+      if (i < round_timed->size() && (*round_timed)[i] && i < at_timed.size() && at_timed[i])
+        (*round_ms_per_token)[i] = std::max(0.0, (at[i] - (*round_ms)[i]) / double(longer - at_short));
   }
   return plausible;
 }

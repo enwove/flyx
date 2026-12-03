@@ -29,6 +29,7 @@ struct Fake {
   int launch_rc = -1;
   uint64_t free = 0;              // the device's free memory memory() reports once a sequence is made (0: no device)
   int prefills = 0, freed = 0;    // prefill calls, sequences freed
+  int fail_long_prefills = 0;     // fail the first N prefills with len > 3
   std::deque<flyx_plan*> flight;  // launches not read yet, oldest first
   std::set<flyx_plan*> failed;    // the rounds a failed read belonged to
   double fake_ms = 1000.0;
@@ -60,6 +61,10 @@ int rewind(flyx_seq*, int32_t pos, int32_t) {
 }
 int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t len, const flyx_gen_params*) {
   ++g.prefills;
+  if (len > 3 && g.fail_long_prefills > 0) {
+    --g.fail_long_prefills;
+    return -1;
+  }
   g.seq_len += len;
   return g.prefill_rc;
 }
@@ -276,6 +281,47 @@ void skewed_mean_se_and_retry_pairing() {
           "when kept (p0=" +
               std::to_string(round_ms[0]) + "±" + std::to_string(round_se[0]) + ", p1=" + std::to_string(round_ms[1]) +
               "±" + std::to_string(round_se[1]) + ")");
+  }
+  // (c) Failed first long measurement (1.0 ms placeholder) must be replaced unconditionally by a valid 16.1 / 32.2 ms
+  // retry rather than keeping min(1.0, 16.1) = 1.0 and zeroing the context slope.
+  {
+    g = Fake{};
+    g.use_fake_clock = true;
+    g.fail_long_prefills = 1;  // initial long_ctx fails -> time_rounds leaves 1.0 ms placeholders with timed=false
+    // Call 2 (retry near prompt): 5 reps at 10.0 / 20.0
+    // Call 3 (retry long_ctx): 5 reps at 16.1 / 32.2 (delta = 6.1 / 12.2 over 61 tokens -> slopes 0.1 / 0.2 ms/tok)
+    g.rep_ms[p0] = {10.0, 10.0, 10.0, 10.0, 10.0, 16.1, 16.1, 16.1, 16.1, 16.1};
+    g.rep_ms[p1] = {20.0, 20.0, 20.0, 20.0, 20.0, 32.2, 32.2, 32.2, 32.2, 32.2};
+    std::vector<double> round_ms = {10.0, 20.0};
+    std::vector<double> round_se = {0.2, 0.3};
+    std::vector<bool> round_timed = {true, true};
+    std::vector<double> per_tok;
+    const bool plausible = flyx::spec::time_rounds_at_long_context(
+        &api, nullptr, nullptr, 16, rounds, labels, prompt, long_ctx, 0, flyx::spec::kOffloadTimingReps, 0, 0,
+        &round_ms, &round_se, &round_timed, &per_tok);
+    check(plausible && per_tok.size() == 2 && std::abs(per_tok[0] - 0.1) < 1e-6 && std::abs(per_tok[1] - 0.2) < 1e-6,
+          "failed first long measurement is displaced by a valid retry and yields true context slopes (plausible=" +
+              std::to_string(int(plausible)) + ", slope0=" + std::to_string(per_tok.empty() ? -1.0 : per_tok[0]) +
+              ", slope1=" + std::to_string(per_tok.size() < 2 ? -1.0 : per_tok[1]) + ")");
+  }
+  // (d) Unmeasured long-context placeholders (1.0 ms) must not look plausible against sub-1 ms near timings or yield
+  // nonzero slopes.
+  {
+    g = Fake{};
+    g.use_fake_clock = true;
+    g.fail_long_prefills = 10;  // every long_ctx measurement fails
+    g.rep_ms[p0] = {0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5};
+    g.rep_ms[p1] = {0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8};
+    std::vector<double> round_ms = {0.5, 0.8};
+    std::vector<double> round_se = {0.0, 0.0};
+    std::vector<bool> round_timed = {true, true};
+    std::vector<double> per_tok = {9.0, 9.0};
+    const bool plausible = flyx::spec::time_rounds_at_long_context(
+        &api, nullptr, nullptr, 16, rounds, labels, prompt, long_ctx, 0, flyx::spec::kOffloadTimingReps, 0, 0,
+        &round_ms, &round_se, &round_timed, &per_tok);
+    check(!plausible && per_tok.size() == 2 && per_tok[0] == 0.0 && per_tok[1] == 0.0,
+          "unmeasured long-context placeholders stay implausible with zero slope (plausible=" +
+              std::to_string(int(plausible)) + ", slope0=" + std::to_string(per_tok.empty() ? -1.0 : per_tok[0]) + ")");
   }
   flyx::os::set_now_ms_for_test(prev_clock);
 }
