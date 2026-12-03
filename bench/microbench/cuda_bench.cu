@@ -345,22 +345,28 @@ void bench_moe() {
 }
 
 // Inkling-2-Mini's (or Qwen4-35B-A3B's) prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's
-// planes, random codes): cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4] (mmq: the
-// prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the 16-row kernels with the rounds' bits; fp4:
-// NVFP4 experts with NVFP4 inputs).  Inkling-2-Mini: a bank of 128 experts, 8 a row, gate|up K = 2304 with fused SiTU
-// in float32, down K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up
-// K = 2048, down K = 512.  Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some
-// experts); a type whose blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the
-// outputs (a kernel change that keeps the bits keeps it).
+// planes, random codes): cuda_bench moepf [TYPE|all] [ROWS] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4]
+// [tma|tiles] [f32|f16] (mmq: the prompt passes' kernels; mma16: options moe_mmq=0 and moe_nvfp4=0, the 16-row kernels
+// with the rounds' bits; fp4: NVFP4 experts with NVFP4 inputs, their tiles from the producer warps' ring, option
+// moe_w4a4_tma, or with `tiles` by cp.async; f16: the down pairs in binary16, option moe_pairs_f16, where the kernel
+// writes them so).  Inkling-2-Mini: a bank of 128 experts, 8 a row, gate|up K = 2304 with fused SiTU in float32, down
+// K = 1152 into its slots and the weighted sum; Qwen4-35B-A3B: 256 experts, 8 a row, gate|up K = 2048, down K = 512.
+// Rows routed with a fixed skew (Zipf 0.8 over a shuffled bank, as real routers favour some experts); a type whose
+// blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel
+// change that keeps the bits keeps it).
 void bench_moe_prefill(int argc, char** argv) {
   const std::string type = argc > 2 ? argv[2] : "all";
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;
   const std::string which = argc > 4 ? argv[4] : "both";
   const std::string kernel = argc > 5 ? argv[5] : "mmq";
   const std::string shape = argc > 6 ? argv[6] : "inkling";
-  if (rows < 17 || rows > 4096 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4") ||
-      (shape != "inkling" && shape != "qwen4")) {
-    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..4096] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4]\n");
+  const std::string feed = argc > 7 ? argv[7] : "tma";
+  const std::string pairs_as = argc > 8 ? argv[8] : "f32";
+  if (rows < 17 || rows > 8192 || (kernel != "mmq" && kernel != "mma16" && kernel != "fp4") ||
+      (shape != "inkling" && shape != "qwen4") || (feed != "tma" && feed != "tiles") ||
+      (pairs_as != "f32" && pairs_as != "f16")) {
+    std::printf("usage: cuda_bench moepf [TYPE|all] [ROWS 17..8192] [gu|down|both] [mmq|mma16|fp4] [inkling|qwen4] "
+                "[tma|tiles] [f32|f16]\n");
     std::exit(2);
   }
   const bool qwen4 = shape == "qwen4";
@@ -382,9 +388,9 @@ void bench_moe_prefill(int argc, char** argv) {
                         {FLYX_DT_GGML_Q4_K, "Q4_K", true},        {FLYX_DT_GGML_Q5_K, "Q5_K", true},
                         {FLYX_DT_GGML_Q6_K, "Q6_K", true},        {FLYX_DT_GGML_IQ4_XS, "IQ4_XS", true}};
   header();
-  std::printf("%s prefill experts, H=%d I=%d E=%d top=%d, %d rows, Zipf 0.8 routes\n"
+  std::printf("%s prefill experts, H=%d I=%d E=%d top=%d, %d rows, Zipf 0.8 routes, fp4 tiles %s, down pairs %s\n"
               "op      format    rows       us   eff_TOPS  checksum\n",
-              qwen4 ? "Qwen4-35B-A3B" : "Inkling-2-Mini", H, I, E, top, rows);
+              qwen4 ? "Qwen4-35B-A3B" : "Inkling-2-Mini", H, I, E, top, rows, feed.c_str(), pairs_as.c_str());
   blocks_init();
   // Routes: each row takes `top` distinct experts drawn with weights 1 / (rank + 1)^0.8 of a shuffled bank.
   std::vector<int> routes(size_t(rows) * top);
@@ -441,6 +447,8 @@ void bench_moe_prefill(int argc, char** argv) {
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   KernelOptions options = g_bench_opts;
   options.moe_mmq = kernel == "mmq";
+  options.moe_w4a4_tma = feed == "tma";  // fp4: the expert GEMM's tiles from the producers' ring, or by cp.async
+  options.moe_pairs_f16 = pairs_as == "f16";  // down: the pairs in binary16 where the kernel writes them so
   options.moe_nvfp4 = kernel == "fp4" ? 2 : kernel == "mmq" ? 1 : 0;  // NVFP4: FP4 or bf16 inputs, or the 16-row
   const Launch launch{st, nullptr, &options};
   auto hash_of = [&](const float* p, size_t n) {
@@ -485,8 +493,14 @@ void bench_moe_prefill(int argc, char** argv) {
     }
     const double macs = double(pairs) * N * K;
     {
+      // Binary16 pairs (option moe_pairs_f16) as moe_layer takes them: where this pass's down kernel writes them so.
+      MoeScratch sc16 = sc;
+      const bool pairs16 = down && options.moe_pairs_f16 &&
+                           moe_down_pairs16(nvfp4, nvfp4 ? -1 : c.dtype, !nvfp4, rows, top, H, K, &sc, launch);
+      if (pairs16) sc16.down16 = reinterpret_cast<__half*>(sc.down_buf);
+      if (down && options.moe_pairs_f16 && !pairs16) std::printf("(float32 pairs: this kernel writes no binary16 ones)\n");
       auto call = [&] {
-        if (down) moe_down(act, I, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch);
+        if (down) moe_down(act, I, W, eidx, ew, rows, top, H, K, y, H, false, pairs16 ? &sc16 : &sc, launch);
         else moe_gate_up(x, H, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, launch);
       };
       CK(cudaStreamSynchronize(st));
