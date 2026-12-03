@@ -1474,6 +1474,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   opt.max_ctx = 512;
   opt.kv = FLYX_KV_16;
   opt.kv_gpu = 256;
+  opt.speculative = false;
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
@@ -1484,6 +1485,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
   auto drafted_opt = opt;
   drafted_opt.drafter = "mtp";
+  drafted_opt.speculative = true;
   Engine drafted;
   load_or_throw(drafted, moe, drafted_opt, "QSA: the same device split beside MTP");
   for (const bool sampled : {false, true}) {
