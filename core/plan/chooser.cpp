@@ -243,7 +243,7 @@ double round_ms(const ChooserInputs& in, int path, int rounds, bool gpu_order, c
   // reads the host suffix exactly. QSA's selected groups are billed separately from the ordinary suffix.
   const double scan_bytes =
       length >= layout.strata_from ? double(layout.hosted) * sh.copy_bytes * double(length) : 0.0;
-  const double exact_bytes = length < layout.strata_from
+  const double exact_bytes = (layout.copies == 0 || length < layout.strata_from)
                                  ? double(sh.states) * sh.kv_bytes * double(std::max(0, length - layout.device_positions))
                                  : 0.0;
   Forecast parts;

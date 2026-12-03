@@ -30,8 +30,10 @@ class ShadowModel : public interfaces::Model {
     states[0].kind = states[1].kind = FLYX_STATE_KV;
     states[0].layers = 1;
     states[0].n_kv = 4;
-    states[0].head_dim = 128;
+    states[0].head_dim = 256;
     states[1].layers = 5;
+    states[1].n_kv = states[0].n_kv;
+    states[1].head_dim = states[0].head_dim;
     states[1].window = 256;
     desc_.blocks = &attention;
     attention.kind = FLYX_BLOCK_ATTN;
@@ -57,7 +59,7 @@ class ShadowModel : public interfaces::Model {
 
 void shadow_kv_pricing() {
   constexpr int ctx = 8192;
-  constexpr uint64_t exact = 2048;
+  constexpr uint64_t exact = 4096;
   constexpr uint64_t index = 8;
   constexpr double link = 1e6;  // one millisecond per thousand bytes
   ShadowModel model;
@@ -86,6 +88,7 @@ void shadow_kv_pricing() {
   load.tiers.copy_gpu = 0;
   load.estimate = [](const std::string&, bool, flyx_load_estimate* e) {
     e->target_kv_bytes_per_position = exact;
+    e->window_kv_bytes_per_position = 5 * exact;
     return true;
   };
   auto measure = [&](int depth) {
@@ -101,6 +104,8 @@ void shadow_kv_pricing() {
   budget.layout = {ctx, 2048, FLYX_KV_READ_ALL};
   check(near(measure(3072).exact_ms, 1024 * exact / 1000.0),
         "the exact host scan uses all global bytes and no window bytes");
+  check(near(measure(ctx).exact_ms, (ctx - 2048) * exact / 1000.0),
+        "an exact-only layout still scans host rows at the full context");
   for (const int bits : {3, 4}) {
     budget.layout = {ctx, 2048, FLYX_KV_AUTO, bits, 1, 4096};
     const double row = double(plan::copy_position_bytes(model.desc(), bits));

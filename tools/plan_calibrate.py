@@ -177,7 +177,7 @@ def round_ms(inp, c, path, rounds, gpu_order, l, length, rows, cold_pairs, gpu_m
     R = max(1, rows)
     scan_bytes = l["hosted"] * sh["copy_bytes"] * length if length >= l["strata_from"] else 0.0
     exact_bytes = sh["states"] * sh["kv_bytes"] * max(0, length - l["device_positions"]) \
-        if length < l["strata_from"] else 0.0
+        if l.get("copies", 1) == 0 or length < l["strata_from"] else 0.0
     p = {"gpu": gpu_ms, "cold": 0.0, "scan": 0.0, "exact": 0.0, "fixed": 0.0}
     p["exact"] = exact_bytes / mapped_rate * 1e3 if mapped_rate > 0 else 0.0
     if rt["link"] > 0:
@@ -364,7 +364,8 @@ def runs_of(files):
 def layout_of(fc):
     l = fc["layout"]
     return {"fits": l["fits"], "device_positions": l["device_positions"], "strata_from": l["strata_from"],
-            "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False)}
+            "hosted": l["hosted_copies"], "copies": l["copies"], "refused": l.get("refused", False),
+            "qsa_round_bytes": l.get("qsa_round_bytes", 0), "qsa_prompt_bytes": l.get("qsa_prompt_bytes", 0)}
 
 
 def ran_layout(run):
