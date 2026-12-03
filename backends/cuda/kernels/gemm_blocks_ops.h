@@ -62,4 +62,16 @@ RoundStackFn round_stack_ops_k(const int* dtype, int n);
 RoundStackFn round_stack_ops_iq_low(const int* dtype, int n);
 RoundStackFn round_stack_ops_iq_high(const int* dtype, int n);
 
+// A group's runs of one type in one launch (gemm_blocks_round_group; gemm_blocks_round_group.cu): kernel 0 dp4a in
+// configuration cfg, 3 the streams split among blocks, 4 the same with the columns in the MMA's first operand (up to
+// 8 rows).  false: nothing run (a configuration in windows or not compiled for the type, a split launch without
+// room); nullptr for a type not compiled for groups.  A block's projections that read several inputs (Inkling-2's
+// relative attention: q|gate|rel and the sink, k, v and a global block's taps, each through its own norm or loop
+// controller) were a launch each, and each launch its own staging of the row: 9 to 15 launches a block for bytes
+// one launch streams.  Compiled for Q8_0, which the files whose experts alone are quantized lower keep for every
+// dense projection (ggml-org's Inkling-2-Mini NVFP4).
+using RoundGroupFn = bool (*)(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                              const Launch& L);
+RoundGroupFn round_group_ops(int dtype);
+
 }  // namespace flyx::cuda

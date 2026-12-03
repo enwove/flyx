@@ -251,6 +251,92 @@ bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, cons
   return columns == 2 * I;
 }
 
+namespace {
+
+// The kernel one launch runs a group's runs on, by the rules for their type, the round's rows and their columns
+// together: dp4a in a configuration not in windows (*kernel 0, *cfg), or the streams split among blocks (*kernel 3,
+// or 4 with the columns in the MMA's first operand).  false: no one launch (the runs not a group's, their type not
+// compiled for groups, or the rules another kernel).
+bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, int* kernel,
+                  int* cfg) {
+  if (!L.scratch || L.glu || n < 1 || n > kRoundGroupRuns || inputs < 1 || inputs > kRoundGroupInputs || rows < 1 ||
+      rows > 16 || K % 32 || size_t(inputs) * rows * K > L.scratch->q8_round_cap)
+    return false;
+  int columns = 0;
+  for (int i = 0; i < n; ++i) {
+    const RoundGroupRun& r = runs[i];
+    if (!r.W.q8 || r.W.dtype != runs[0].W.dtype || r.W.rows < 1 || r.input < 0 || r.input >= inputs || !r.y)
+      return false;
+    columns += r.W.rows;
+  }
+  const int dtype = runs[0].W.dtype;
+  if (!round_group_ops(dtype)) return false;
+  const tables::BlocksRoundRule& rule = default_round_rule(opts(L).tuning, dtype, columns, rows);
+  *kernel = rule.kernel;
+  *cfg = rule.cfg;
+  if (rule.kernel == 0) return !kRoundWindows[rule.cfg] && gemm_blocks_round_cfg_compiled(dtype, rule.cfg);
+  return (rule.kernel == 3 || rule.kernel == 4) && gemm_blocks_round_kernel_compiled(dtype, rule.kernel, rows);
+}
+
+void check_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows) {
+  bool ok = n >= 1 && n <= kRoundGroupRuns && inputs >= 1 && inputs <= kRoundGroupInputs && rows >= 1 && rows <= 16 &&
+            K % 32 == 0;
+  for (int i = 0; ok && i < n; ++i) ok = runs[i].W.q8 && runs[i].input >= 0 && runs[i].input < inputs && runs[i].y;
+  if (ok) return;
+  std::fprintf(stderr, "flyx-cuda: a group of round GEMMs takes 1..%d runs with inputs in 8 bits on 1..16 rows of "
+                       "1..%d inputs, K %% 32 == 0 (%d runs, %d inputs, rows %d, K %d)\n", kRoundGroupRuns,
+               kRoundGroupInputs, n, inputs, rows, K);
+  std::abort();
+}
+
+}  // namespace
+
+bool gemm_blocks_round_group_compiled(int dtype) { return round_group_ops(dtype) != nullptr; }
+
+bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  int kernel = 0, cfg = -1;
+  return group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg);
+}
+
+void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  check_group(runs, n, inputs, K, rows);
+  int kernel = 0, cfg = -1;
+  if (group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg) &&
+      round_group_ops(runs[0].W.dtype)(kernel, cfg, runs, n, inputs, K, rows, L))
+    return;
+  // A launch a run, on its input's rows.
+  for (int i = 0; i < n; ++i) {
+    const Scratch in = group_input(scratch(L), runs[i].input, rows, K);
+    Launch on = L;
+    on.scratch = &in;
+    gemm_blocks_round_q8(runs[i].W, K, runs[i].y, runs[i].ldy, rows, false, on);
+  }
+}
+
+bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                 const Launch& L) {
+  check_group(runs, n, inputs, K, rows);
+  const RoundGroupFn launch = round_group_ops(runs[0].W.dtype);
+  if (!launch || cfg < 0 || cfg >= FLYX_BLOCKS_ROUND_COUNT || rows > kRoundRows[cfg] || kRoundWindows[cfg] ||
+      !gemm_blocks_round_cfg_compiled(runs[0].W.dtype, cfg))
+    return false;
+  for (int i = 1; i < n; ++i)
+    if (runs[i].W.dtype != runs[0].W.dtype) return false;
+  return launch(0, cfg, runs, n, inputs, K, rows, L);
+}
+
+bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                   const Launch& L) {
+  check_group(runs, n, inputs, K, rows);
+  const RoundGroupFn launch = round_group_ops(runs[0].W.dtype);
+  const int kernel = columns ? 4 : 3;
+  if (!launch || (columns && rows > 8) || !gemm_blocks_round_kernel_compiled(runs[0].W.dtype, kernel, rows))
+    return false;
+  for (int i = 1; i < n; ++i)
+    if (runs[i].W.dtype != runs[0].W.dtype) return false;
+  return launch(kernel, -1, runs, n, inputs, K, rows, L);
+}
+
 bool gemm_blocks_round_stack_compiled(const int* dtype, int n) {
   return n >= 2 && n <= 3 && round_stack_ops(dtype, n) != nullptr;
 }

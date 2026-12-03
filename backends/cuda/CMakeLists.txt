@@ -24,7 +24,8 @@ add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 # block weights compile as one unit per group of block types (gemm_blocks_<group>.cu, side by side: as one they
 # took 100 s of a build's 99) and one for their staging and API (gemm_blocks.cu); so do their rounds in 8 bits
 # (gemm_blocks_round_<group>.cu: every configuration the variants compile, for every type, alone and before a run in
-# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's SwiGLU variant for every type (gemm_blocks_round_glu.cu).
+# Q8_0; gemm_blocks_round.cu), the dp4a kernel's SwiGLU variant for every type (gemm_blocks_round_glu.cu) and the
+# kernels of a group's runs in one launch (gemm_blocks_round_group.cu).
 # Non-FP8 heavy kernel units (GGML block GEMMs, strata attention, GDN): they use no sm_86-only instructions, so when
 # sm_80 is built its cubin runs on sm_86 via CUDA minor-version binary compatibility.  sm_89 keeps its own: the
 # prefill GEMM in 8 bits converts its sums exactly from zero there (kMagic's note), 5% faster prefill on an L4 and an
@@ -33,7 +34,8 @@ set(FLYX_CUDA_COMPAT_BLOCK_SOURCES
     kernels/gemm_blocks_legacy.cu kernels/gemm_blocks_k.cu
     kernels/gemm_blocks_iq_low.cu kernels/gemm_blocks_iq_high.cu
     kernels/gemm_blocks_round_legacy.cu kernels/gemm_blocks_round_k.cu
-    kernels/gemm_blocks_round_iq_low.cu kernels/gemm_blocks_round_iq_high.cu kernels/gemm_blocks_round_glu.cu)
+    kernels/gemm_blocks_round_iq_low.cu kernels/gemm_blocks_round_iq_high.cu kernels/gemm_blocks_round_glu.cu
+    kernels/gemm_blocks_round_group.cu)
 set(FLYX_CUDA_COMPAT_SOURCES ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu

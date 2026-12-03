@@ -232,6 +232,26 @@ constexpr int kRoundMore = 2;  // the most runs after the first
 struct RoundMore {
   RoundNext run[kRoundMore];
 };
+// The runs of a group launch (gemm_blocks_round_group) as its kernels take them: each run's weights, the rows its
+// columns go to, which of the launch's inputs its rows are, and its first turn (the dp4a kernel: a warp's columns a
+// turn; the split kernel: a tile), a run's turns after those of the run before it.  The staged rows hold the inputs
+// one after the other: input g's row r is row g rows + r of a round of inputs x rows rows.
+struct GroupRun {
+  const uint8_t* W = nullptr;
+  const uint16_t* D = nullptr;
+  float* y = nullptr;
+  int N = 0, ldy = 0, input = 0, turn0 = 0;
+};
+struct GroupRuns {
+  GroupRun run[kRoundGroupRuns];
+  int n = 0, turns = 0, inputs = 1;
+};
+struct NoRuns {};  // a launch of one run: its weights and its rows are the kernel's own parameters
+// The inputs a launch reads and the tiles of TW columns it takes: one run's of N columns, or a group's.
+__device__ __forceinline__ int runs_inputs(const NoRuns&) { return 1; }
+__device__ __forceinline__ int runs_inputs(const GroupRuns& G) { return G.inputs; }
+__device__ __forceinline__ int runs_tiles(const NoRuns&, int N, int TW) { return (N + TW - 1) / TW; }
+__device__ __forceinline__ int runs_tiles(const GroupRuns& G, int, int) { return G.turns; }
 template <class F>
 constexpr bool kTypeMins = F::kFlatRun != 0;  // a type with a minimum: the rows' sums are staged too
 template <>
@@ -502,6 +522,71 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
       round_more<Fn2, RP>(T, local_next2, a, da, sa, K, units, my_rows, warp, warps, turns + more.run[0].N,
                           more.run[1], yr + N + more.run[0].N, ldy, accumulate);
     }
+  }
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  }
+#endif
+}
+
+// The dp4a kernel over a group's runs (GroupRuns): the grid's turns are the runs' in order, ceil(N / C) of each, a
+// turn the warp's C columns of its run (RoundColumns, as k_round_blocks_q8 takes any columns), on the rows of the
+// run's input, into the run's own rows.  STAGED: every input's rows in shared memory, one input after the other as
+// the scratch holds them.  A column's sums are those of its run alone: the same bits.
+template <class F, int R, int C, int U, int NW, int STAGED, int P = 1>
+__global__ void __launch_bounds__(32 * NW) k_round_group_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
+                                                            int K, int rows, GroupRuns runs) {
+  static_assert(STAGED != 2, "a group: not in windows");
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, false, false>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
+  pdl_trigger();
+  constexpr bool MINS = kTypeMins<F>;
+  __shared__ typename F::Local local;
+  extern __shared__ __align__(16) unsigned char staged_rows[];  // [inputs R][K] values, their scales and sums
+  F::tables(T, local);
+  __syncthreads();
+  const int units = K / 32;
+  constexpr int RP = R / P;  // the rows a warp holds
+  const int wid = blockIdx.x * NW + int(threadIdx.x >> 5);
+  const int warp = wid / P, warps = gridDim.x * (NW / P), row0 = (wid % P) * RP;
+  const int my_rows = min(rows - row0, RP);  // this warp's rows (none: the round has fewer than its part's first)
+  const int first = my_rows > 0 ? warp : runs.turns;
+  int s = 0;  // the run of the warp's turn: its turns go up
+  RoundColumns<F, RP, C, U> cols;
+  constexpr bool EARLY = R <= 4;  // (as k_round_blocks_q8: the first weights on their way before the wait)
+  if (EARLY && first < runs.turns) {
+    while (s + 1 < runs.n && first >= runs.run[s + 1].turn0) ++s;
+    cols.start(runs.run[s].W, runs.run[s].D, runs.run[s].N, units, (first - runs.run[s].turn0) * C);
+  }
+  pdl_wait();  // the rows come from the kernel before
+  const int staged = runs.inputs * min(rows, R);  // the rows of every input
+  int8_t* const xa = reinterpret_cast<int8_t*>(staged_rows);
+  float* const xd = reinterpret_cast<float*>(staged_rows + size_t(runs.inputs) * R * K);
+  float* const xs = xd + size_t(runs.inputs) * R * units;
+  if constexpr (STAGED == 1) {
+    for (int i = threadIdx.x; i < staged * (K / 16); i += blockDim.x)
+      cp_async16(xa + 16 * size_t(i), A + 16 * size_t(i));
+    for (int i = threadIdx.x; i < staged * units; i += blockDim.x) cp_async4(xd + i, dA + i);
+    if constexpr (MINS) {
+      for (int i = threadIdx.x; i < staged * units * 2; i += blockDim.x) cp_async4(xs + i, sA + i);
+    }
+    cp_async_commit();
+    cp_async_wait<0>();
+    __syncthreads();
+  }
+  const int8_t* const a = STAGED == 1 ? xa : A;
+  const float* const da = STAGED == 1 ? xd : dA;
+  const float* const sa = STAGED == 1 ? xs : sA;
+  for (int t = first; t < runs.turns; t += warps) {
+    while (s + 1 < runs.n && t >= runs.run[s + 1].turn0) ++s;
+    const GroupRun run = runs.run[s];
+    const int n0 = (t - run.turn0) * C;
+    if (!EARLY || t != first) cols.start(run.W, run.D, run.N, units, n0);
+    const size_t at = size_t(run.input) * rows + row0;  // the warp's first row among the staged ones
+    cols.finish(T, local, a + at * K, da + at * units, sa + at * units * 2, K, units, my_rows, n0, run.N,
+                run.y + size_t(row0) * run.ldy, run.ldy, 0);
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
@@ -950,22 +1035,24 @@ constexpr bool kHasMmaLocal<F, std::void_t<typename F::MmaLocal>> = true;
 // The shared memory of k_round_blocks_split for R rows of K: the set's rows (8 groups of 32 a span, each row padded
 // by 32 bytes so that the eight rows a load reads are in different banks), their scales and (types with a minimum)
 // their sums: a group's two, or (sub-groups of 32) the two added as the kernels add them where they are used.
+// inputs: a group launch's (GroupRuns), R rows of each, one input after the other.
 template <class F, int R, bool BIG>
 struct SplitLayout {
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr int SUMS = F::kSub == 16 ? 2 : 1;  // sums a group
   int spans, row_stride, d_stride, s_stride;          // bytes; floats; floats
   size_t rows_at, d_at, s_at, local_at, bytes;
-  __host__ __device__ explicit SplitLayout(int K) {
+  __host__ __device__ explicit SplitLayout(int K, int inputs = 1) {
     const int units = K / 32;
+    const size_t held = size_t(inputs) * R;
     spans = (units + 31) / 32;
     row_stride = spans * 256 + 32;
     d_stride = spans * 8 + 2;  // two groups' scales a load (8-byte aligned), the eight rows a load reads in other banks
     s_stride = spans * 8 * SUMS + 2;
     rows_at = 0;
-    d_at = rows_at + size_t(R) * row_stride;
-    s_at = d_at + size_t(R) * d_stride * 4;
-    local_at = (s_at + (MINS ? size_t(R) * s_stride * 4 : 0) + 15) / 16 * 16;
+    d_at = rows_at + held * row_stride;
+    s_at = d_at + held * d_stride * 4;
+    local_at = (s_at + (MINS ? held * s_stride * 4 : 0) + 15) / 16 * 16;
     bytes = local_at + sizeof(typename SplitTables<F, BIG>::type);
   }
 };
@@ -974,11 +1061,15 @@ struct SplitLayout {
 // the same 8 weights of a group as with the rows there), the rows its second (the round's 8, row g a lane's): no
 // MMA multiplies rows of zeros, and a lane's sums are its own columns', whose factors it decoded itself (no
 // shuffles).  Every sum is a stream's of the same groups in the same order, so the bits are the same.
-template <class F, int R, int NW, bool BIG, bool COLS = false>
+// GROUP: a group launch's runs (G; W, D, N, y and ldy unused): the tiles are the runs' in order, ceil(N / TW) of
+// each, a tile's columns its run's, on the rows of the run's input (the block holds its set's share of every
+// input's rows), into the run's own rows.  A tile's sums are those of its run's own launch: the same bits.
+template <class F, int R, int NW, bool BIG, bool COLS = false, bool GROUP = false>
 __global__ void __launch_bounds__(32 * NW, 1)
 k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
                      const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
-                     int accumulate, float* __restrict__ parts, int* __restrict__ count) {
+                     int accumulate, float* __restrict__ parts, int* __restrict__ count,
+                     std::conditional_t<GROUP, GroupRuns, NoRuns> runs) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!round_tc_active<F, COLS ? 5 : (R == 8 ? 3 : 4)>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -997,27 +1088,39 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   using Lay = SplitLayout<F, R, BIG>;
   constexpr bool MINS = Lay::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  const Lay lay(K);
+  const int inputs = runs_inputs(runs), tiles = runs_tiles(runs, N, TW);
+  const Lay lay(K, inputs);
   int8_t* srows = reinterpret_cast<int8_t*>(smem_raw + lay.rows_at);
   float* sd = reinterpret_cast<float*>(smem_raw + lay.d_at);
   float* ss = reinterpret_cast<float*>(smem_raw + lay.s_at);
   auto& local = *reinterpret_cast<typename SplitTables<F, BIG>::type*>(smem_raw + lay.local_at);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int q = blockIdx.x % kSplitSets, m = blockIdx.x / kSplitSets, M = gridDim.x / kSplitSets;
-  const int units = K / 32, spans = lay.spans, blocks = K / F::kValues, tiles = (N + TW - 1) / TW;
+  const int units = K / 32, spans = lay.spans, blocks = K / F::kValues;
   // The warp's tiles: first, first + stride, ...; its items: (tile, span) in that order.
   const int first = m * NW + warp, stride = M * NW;
   const int my_tiles = first < tiles ? (tiles - first + stride - 1) / stride : 0, items = my_tiles * spans;
   constexpr int NC = COLS ? 2 : 1;  // the columns a lane decodes: g (and g + 8)
   typename F::Raw raw[SLOTS][NC][BPW];
   float rs[SLOTS][NC][BPW][2];
+  // A group's runs: that of the tile last loaded and that of the tile being computed (a warp's tiles go up).
+  int run_l = 0, run_c = 0;
   // Item (ti, j): the warp's tile ti, span j.
   auto load = [&](int ti, int j, typename F::Raw (*r)[BPW], float (*s)[BPW][2]) {
+    const uint8_t* Wt = W;  // the tile's run: its weights, its columns and the tile's first of them
+    const uint16_t* Dt = D;
+    int Nt = N, col0 = (first + ti * stride) * TW;
+    if constexpr (GROUP) {
+      const int tile = first + ti * stride;
+      while (run_l + 1 < runs.n && tile >= runs.run[run_l + 1].turn0) ++run_l;
+      Wt = runs.run[run_l].W, Dt = runs.run[run_l].D, Nt = runs.run[run_l].N;
+      col0 = (tile - runs.run[run_l].turn0) * TW;
+    }
 #pragma unroll
     for (int h = 0; h < NC; ++h) {
-      const int n = min((first + ti * stride) * TW + 8 * h + g, N - 1);
-      const uint8_t* wn = W + size_t(n) * blocks * F::kStride;
-      const uint16_t* dn = D + size_t(n) * blocks * F::kScales;
+      const int n = min(col0 + 8 * h + g, Nt - 1);
+      const uint8_t* wn = Wt + size_t(n) * blocks * F::kStride;
+      const uint16_t* dn = Dt + size_t(n) * blocks * F::kScales;
 #pragma unroll
       for (int bi = 0; bi < BPW; ++bi) {
         const int b0 = (32 * j + 8 * q) / GROUPS + bi, b = b0 < blocks ? b0 : blocks - 1;
@@ -1034,23 +1137,28 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   SplitTables<F, BIG>::fill(T, local);
   pdl_wait();  // the rows come from the kernel before
   // The set's rows, once: span j's groups 8 q .. 8 q + 7 (their first halves, then their second, as k_stage_q8_round
-  // lays a span out: round_q8_at); absent rows and groups past K: zeros (their sums are never written).
-  for (int i = tid; i < R * spans * 16; i += 32 * NW) {
+  // lays a span out: round_q8_at); absent rows and groups past K: zeros (their sums are never written).  A group's:
+  // every input's (held row r: row r % R of input r / R, the staged row (r / R) rows + r % R).
+  for (int i = tid; i < inputs * R * spans * 16; i += 32 * NW) {
     const int r = i / (spans * 16), rest = i - r * spans * 16, j = rest >> 4, c = rest & 15, s = c & 7;
     const int n_s = min(32, units - 32 * j), u = 8 * q + s;
     const int at = 32 * j * 32 + (c < 8 ? 16 * u : 16 * n_s + 16 * u);
-    const bool in = r < rows && u < n_s;
+    int row = r, from = r;  // the row within its input; the staged row
+    if constexpr (GROUP) row = r % R, from = (r / R) * rows + row;
+    const bool in = row < rows && u < n_s;
     cp_async16(srows + size_t(r) * lay.row_stride + j * 256 + 32 * s + (c < 8 ? 0 : 16),
-               A + size_t(in ? r : 0) * K + (in ? at : 0), in);
+               A + size_t(in ? from : 0) * K + (in ? at : 0), in);
   }
-  for (int i = tid; i < R * spans * 8; i += 32 * NW) {
+  for (int i = tid; i < inputs * R * spans * 8; i += 32 * NW) {
     const int r = i / (spans * 8), rest = i - r * spans * 8, j = rest >> 3, s = rest & 7;
     const int u = 32 * j + 8 * q + s;
-    const bool in = r < rows && u < units;
-    cp_async4(sd + r * lay.d_stride + rest, dA + (in ? size_t(r) * units + u : 0), in);
+    int row = r, from = r;
+    if constexpr (GROUP) row = r % R, from = (r / R) * rows + row;
+    const bool in = row < rows && u < units;
+    cp_async4(sd + r * lay.d_stride + rest, dA + (in ? size_t(from) * units + u : 0), in);
     if constexpr (MINS) {
       float2 v = make_float2(0.f, 0.f);
-      if (in) v = *reinterpret_cast<const float2*>(sA + (size_t(r) * units + u) * 2);
+      if (in) v = *reinterpret_cast<const float2*>(sA + (size_t(from) * units + u) * 2);
       if constexpr (Lay::SUMS == 2) {
         *reinterpret_cast<float2*>(ss + r * lay.s_stride + 2 * rest) = v;
       } else {
@@ -1063,6 +1171,9 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   __syncthreads();
 
   float acc[8][E];
+  // A group's rows held, of every input: srows, sd and ss go on to the input's of the tile being computed.
+  int8_t* const held_rows = srows;
+  float *const held_d = sd, *const held_s = ss;
   // Span j of the warp's tile: its 8 streams, its weights in r, sc (COLS: columns g and g + 8).
   auto compute = [&](int j, const typename F::Raw (*r)[BPW], const float (*sc)[BPW][2]) {
 #pragma unroll
@@ -1232,13 +1343,19 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
     for (int o = 0; o < kSplitSets; ++o)
 #pragma unroll
       for (int e = 0; e < E; ++e) set[o][e] = o == q ? p[e] : __ldcg(slot + size_t(o) * 32 * E + e);
+    float* yt = y;  // the tile's run: its rows, its columns and the tile's first of them
+    int ldt = ldy, Nt = N, col0 = tile * TW;
+    if constexpr (GROUP) {
+      yt = runs.run[run_c].y, ldt = runs.run[run_c].ldy, Nt = runs.run[run_c].N;
+      col0 = (tile - runs.run[run_c].turn0) * TW;
+    }
 #pragma unroll
     for (int e = 0; e < E; ++e) {
       const float v = (set[0][e] + set[1][e]) + (set[2][e] + set[3][e]);
       const int r = COLS ? 2 * t + (e & 1) : g + 8 * (e >> 1);
-      const int col = COLS ? tile * TW + g + 8 * (e >> 1) : tile * TW + 2 * t + (e & 1);
-      if (r < rows && col < N) {
-        float* dst = y + size_t(r) * ldy + col;
+      const int col = COLS ? col0 + g + 8 * (e >> 1) : col0 + 2 * t + (e & 1);
+      if (r < rows && col < Nt) {
+        float* dst = yt + size_t(r) * ldt + col;
         *dst = accumulate ? *dst + v : v;
       }
     }
@@ -1259,6 +1376,12 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
         for (int s = 0; s < 8; ++s)
 #pragma unroll
           for (int e = 0; e < E; ++e) acc[s][e] = 0.f;
+        if constexpr (GROUP) {  // the tile's run, and its input's rows among those held
+          const int tile = first + ti * stride;
+          while (run_c + 1 < runs.n && tile >= runs.run[run_c + 1].turn0) ++run_c;
+          const size_t at = size_t(runs.run[run_c].input) * R;
+          srows = held_rows + at * lay.row_stride, sd = held_d + at * lay.d_stride, ss = held_s + at * lay.s_stride;
+        }
       }
       if (i + SLOTS - 1 < items) load(tl, jl, raw[(k + SLOTS - 1) % SLOTS], rs[(k + SLOTS - 1) % SLOTS]);
       if (++jl == spans) jl = 0, ++tl;
@@ -1831,7 +1954,7 @@ bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows
     launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS>, dim3(per_set * kSplitSets), dim3(32 * NW), lay.bytes, L,
                           block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data + size_t(n0) * blocks * F::kStride,
                           W.scales + size_t(n0) * blocks * F::kScales, N, K, y + n0, ldy, rows, int(accumulate),
-                          sc.round_parts, sc.round_count);
+                          sc.round_parts, sc.round_count, NoRuns{});
   }
   return true;
 }
@@ -1962,6 +2085,122 @@ bool launch_round_stack(int cfg, const BlockMat* W, int K, float* y, int ldy, in
       return false;
   }
 }
+// ---- a group's runs in one launch (gemm_blocks_round_group) ---------------------------------------------------------
+// The runs as the kernels take them, each run's first turn where a turn takes `per` columns of it.
+inline GroupRuns group_runs(const RoundGroupRun* runs, int n, int inputs, int per) {
+  GroupRuns g;
+  g.n = n;
+  g.inputs = inputs;
+  for (int i = 0; i < n; ++i) {
+    g.run[i] = {runs[i].W.data, runs[i].W.scales, runs[i].y, runs[i].W.rows, runs[i].ldy, runs[i].input, g.turns};
+    g.turns += ceil_div(runs[i].W.rows, per);
+  }
+  return g;
+}
+
+// A configuration of the dp4a kernel over the runs (launch_round's choices: S, the inputs' rows staged in shared
+// memory where they fit, else the same configuration on 8 warps reading them from global memory).
+template <class F, int R, int CC, int CU, int NW, int S, int P = 1>
+void launch_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  static constexpr int C = kRoundColumns<F, CC>, U = kUnitsAhead<F, CC, CU>;
+  const Scratch& sc = scratch(L);
+  const GroupRuns g = group_runs(runs, n, inputs, C);
+  if constexpr (S != 0) {
+    static const int limit = optin_dynamic_smem(k_round_group_q8<F, R, C, U, NW, 1, P>);
+    const size_t smem = size_t(inputs) * round_rows_bytes<F, R>(K);
+    if (smem <= size_t(limit)) {
+      static ResidentCache cache;
+      const int resident = cache.get(k_round_group_q8<F, R, C, U, NW, 1, P>, 32 * NW, smem);
+      const int grid = balanced_grid(g.turns, NW / P, resident);
+      launch_dependent_smem(k_round_group_q8<F, R, C, U, NW, 1, P>, dim3(grid), dim3(32 * NW), smem, L, block_tables(),
+                            sc.q8, sc.q8_scale, sc.q8_sums, K, rows, g);
+      return;
+    }
+  }
+  constexpr int GW = S ? kRoundWarps : NW;  // the rows from global memory (P divides 8 as it divides NW)
+  static const int resident = resident_blocks(k_round_group_q8<F, R, C, U, GW, 0, P>, 32 * GW, 0);
+  const int grid = balanced_grid(g.turns, GW / P, resident);
+  launch_dependent(k_round_group_q8<F, R, C, U, GW, 0, P>, dim3(grid), dim3(32 * GW), L, block_tables(), sc.q8,
+                   sc.q8_scale, sc.q8_sums, K, rows, g);
+}
+
+// The runs in dp4a configuration cfg; false, nothing run: a configuration in windows, or one not compiled for F.
+template <class F>
+bool launch_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  constexpr int di = tables::ggml_type_index(F::kDtype);
+  switch (cfg) {
+#define X(i, R, C, U, NW, S, P)                                                                                 \
+  case i:                                                                                                       \
+    if constexpr (S != 2 &&                                                                                     \
+                  (FLYX_TUNE_CANDIDATES ||                                                                      \
+                   (di >= 0 && (tables::kReachRoundDp4a[tables::kArchBucketAny][di] & (1u << i))))) {           \
+      launch_group<F, R, C, U, NW, S, P>(runs, n, inputs, K, rows, L);                                          \
+      return true;                                                                                              \
+    }                                                                                                           \
+    return false;
+    FLYX_BLOCKS_ROUND(X)
+#undef X
+    default:
+      return false;
+  }
+}
+
+// The runs on the kernel that splits the streams among blocks (launch_round_split_as's choices); false, nothing run:
+// the scratch has no partial sums for every tile, or a block's share of the inputs' rows does not fit its shared
+// memory.
+template <class F, int R, int NW, bool BIG, bool COLS = false>
+bool launch_group_split_as(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  constexpr int E = COLS ? 4 : R / 4, TW = COLS ? 16 : 8;  // a lane's sums a stream; a tile's columns
+  const Scratch& sc = scratch(L);
+  const GroupRuns g = group_runs(runs, n, inputs, TW);
+  if (!sc.round_parts || size_t(g.turns) > std::min(sc.round_parts_cap / (kSplitSets * 32 * E), sc.round_count_cap))
+    return false;
+  static const int limit = optin_dynamic_smem(k_round_blocks_split<F, R, NW, BIG, COLS, true>);
+  const SplitLayout<F, R, BIG> lay(K, inputs);
+  if (lay.bytes > size_t(limit)) return false;
+  static ResidentCache cache;
+  const int resident = cache.get(k_round_blocks_split<F, R, NW, BIG, COLS, true>, 32 * NW, lay.bytes);
+  const int per_set = balanced_grid(g.turns, NW, std::max(1, resident / kSplitSets));
+  launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS, true>, dim3(per_set * kSplitSets), dim3(32 * NW),
+                        lay.bytes, L, block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, nullptr, nullptr, 0, K, nullptr,
+                        0, rows, 0, sc.round_parts, sc.round_count, g);
+  return true;
+}
+template <class F, int R, int NW, bool COLS = false>
+bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+  if (launch_group_split_as<F, R, NW, true, COLS>(runs, n, inputs, K, rows, L)) return true;
+  if constexpr (kHasMmaLocal<F>) return launch_group_split_as<F, R, NW, false, COLS>(runs, n, inputs, K, rows, L);
+  return false;
+}
+
+// A group's runs of type F in one launch: kernel 0 dp4a in configuration cfg, 3 the streams split among blocks, 4
+// the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3).  false: nothing run.
+template <class F>
+bool launch_group_kernel(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                         const Launch& L) {
+  if (kernel == 0) return launch_group_cfg<F>(cfg, runs, n, inputs, K, rows, L);
+  if (kernel != 3 && kernel != 4) return false;
+  if (kernel == 4 && rows <= 8) {
+    if constexpr (round_tc_active<F, 5>(0)) {
+      if (launch_group_split<F, 8, kSplitWarps, true>(runs, n, inputs, K, rows, L)) return true;
+    }
+  }
+  if (rows <= 8) {
+    if constexpr (round_tc_active<F, 3>(0)) return launch_group_split<F, 8, kSplitWarps>(runs, n, inputs, K, rows, L);
+  } else {
+    if constexpr (round_tc_active<F, 4>(0)) return launch_group_split<F, 16, kSplitWarps>(runs, n, inputs, K, rows, L);
+  }
+  return false;
+}
+
+// The group launcher of whichever of Fs has this dtype; nullptr if none does.
+template <class... Fs>
+RoundGroupFn round_group_of(int dtype) {
+  RoundGroupFn found = nullptr;
+  ((found = !found && dtype == Fs::kDtype ? &launch_group_kernel<Fs> : found), ...);
+  return found;
+}
+
 // The types of a stack compiled to run in one launch: F, then Fn, then Fn2 (void: two runs).
 template <class F, class Fn, class Fn2 = void>
 struct RoundStack {

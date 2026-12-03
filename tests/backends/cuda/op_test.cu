@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
+  test_blocks_round_group();
   test_rmsnorm();
   test_round_rows_bf16();
   std::printf("attention\n");

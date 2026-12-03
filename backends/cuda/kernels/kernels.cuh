@@ -283,7 +283,8 @@ struct Scratch {
   float* row_scale = nullptr;
   float* run_sums = nullptr;
   // ... or, with inputs in 8 bits (W.q8), the rows as int8 [rows][K] and a scale per 32 [rows][K / 32]; a
-  // round's (up to 16 rows, q8_round_cap values) laid out for its kernel, with the scale times the sum of each
+  // round's (up to 16 rows, q8_round_cap values; a group launch's inputs one after the other, gemm_blocks_round_group)
+  // laid out for its kernel, with the scale times the sum of each
   // 16 integers [rows][K / 16].  Between GEMMs on the same stream, draft_pick's partitioned selector may reuse
   // q8 (up to q8_round_cap bytes) as temporary per-row candidate pool keys/indices.
   int8_t* q8 = nullptr;
@@ -333,12 +334,15 @@ struct Scratch {
 // room for the runs of K of prefill GEMMs in 8 bits side by side (else they
 // take them in turn).  planes_at: where the 1..16-row GEMMs' planes lie (a
 // session's round set's first, carved where its arena starts: build_seq).
+// round_q8: the values a round stages in 8 bits at most (Scratch::q8_round_cap), where that is more than 16 rows of
+// k_max (a group launch's inputs: gemm_blocks_round_group).
 // scratch_carve() does no device work; scratch_in() also sets the tiles'
 // counters to zero, which memory that starts zeroed already has.
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true, size_t planes_at = kPlanesStaged);
+                     bool need_q4 = true, size_t planes_at = kPlanesStaged, size_t round_q8 = 0);
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged);
+                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged,
+                      size_t round_q8 = 0);
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                    size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
@@ -383,6 +387,9 @@ const KernelOptions& opts(const Launch& L);
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
+// The scratch whose 8-bit rows are input `input` of a group's (gemm_blocks_round_group: `rows` rows of K values an
+// input, one input after the other): what a launch of one run on those rows takes.
+Scratch group_input(const Scratch& s, int input, int rows, int K);
 // Both the current device and its kernel image support sm_90 instructions.
 bool sm90_or_newer();
 // Cache per-kernel cluster feasibility for KernelOptions::sc_cluster before a sequence captures its first round.
@@ -720,6 +727,33 @@ bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, fl
                                     bool accumulate, const Launch& L);
 int gemm_blocks_round_default(int tuning, int dtype, int N, int rows);
 int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
+// A round's GEMMs on several weights of one block type in one launch: run i's columns
+// y[r ldy + n] = sum_k a(x)[r, k] W[n, k] over the rows of one of the launch's `inputs` staged inputs, each run into
+// rows of its own.  The scratch holds the inputs as a round of inputs x rows rows, input g's row r the staged row
+// g rows + r (each input's rows as blocks_stage or a producer in 8 bits leaves them: group_input).  A column is
+// computed as its run's own launch computes it (gemm_blocks_staged on the input's rows: the same streams, order and
+// tree), so its bits are that launch's.  One launch where the runs' block type is compiled for it and the rules'
+// kernel for the type, the round's rows and the runs' columns together is one the group has (dp4a not in windows,
+// the streams split among blocks: gemm_blocks_round_group_takes); a launch a run elsewhere.
+constexpr int kRoundGroupRuns = 6, kRoundGroupInputs = 3;
+struct RoundGroupRun {
+  BlockMat W;          // [W.rows][K], its inputs in 8 bits (W.q8)
+  int input = 0;       // which of the launch's inputs its rows are
+  float* y = nullptr;  // its columns [rows][ldy]
+  int ldy = 0;
+};
+void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+// The block types whose runs one launch takes.
+bool gemm_blocks_round_group_compiled(int dtype);
+// Benchmarks and tests: the runs in one launch of the dp4a kernel in configuration cfg (rows: at most its own), or of
+// the kernel that splits the streams among blocks (columns: the columns in the MMA's first operand, up to 8 rows).
+// False, and nothing run: the type or the configuration is not compiled for groups (a configuration in windows is
+// not), or the launch has no room (the split kernel's shared memory and partial sums).  The same bits.
+bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                 const Launch& L);
+bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
+                                   const Launch& L);
 struct BlocksConfig {
   int nt, nw, kw;  // tiles of 8 columns a warp; warps that share a window; runs of K at once
 };

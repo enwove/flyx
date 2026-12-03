@@ -88,7 +88,7 @@ struct Carve {
 // >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
 // planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  size_t planes_at, Scratch* s) {
+                  size_t planes_at, size_t round_q8, Scratch* s) {
   Carve c{base};
   const bool first = planes_at != kPlanesStaged;
   s->planes_rows = std::min(rows, 16);
@@ -116,10 +116,11 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
   // and <=16 rows.
   Carve cq{work};
-  const size_t q8 = size_t(std::max(rows, 16)) * k_max;
+  // A round's rows: 16 of k_max, or a group launch's inputs where they take more (round_q8).
+  s->q8_round_cap = std::max(size_t(16) * k_max, (round_q8 + 31) / 32 * 32);
+  const size_t q8 = std::max(size_t(std::max(rows, 16)) * k_max, s->q8_round_cap);
   s->q8 = cq.take<int8_t>(q8, 256);
   s->q8_scale = cq.take<float>(q8 / 32, 16);  // 16-byte aligned: k_round_blocks_warps reads 4 groups' at once
-  s->q8_round_cap = size_t(16) * k_max;
   const uintptr_t q_tail = (cq.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
 
   Carve cb{q_tail};
@@ -132,7 +133,7 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   if (!first) s->planes = ca.take<bf16>(planes, 256);
   s->pairs_cap = pairs_values(rows, k_max);
   s->pairs = ca.take<uint16_t>(s->pairs_cap, 256);
-  s->q8_sums = ca.take<float>(size_t(k_max), 16);  // a round's: 16 rows, K / 16 each
+  s->q8_sums = ca.take<float>(s->q8_round_cap / 16, 16);  // a round's: a sum each 16 values
   // a round's SwiGLU in 8 bits, beside the gate|up GEMM's input (Launch::glu)
   s->q8_glu_scale = ca.take<float>(size_t(16) * k_max / 32, 256);
   s->q8_glu_sums = ca.take<float>(size_t(k_max), 256);
@@ -176,16 +177,17 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 }
 }  // namespace
 
-size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at) {
+size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at,
+                     size_t round_q8) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, round_q8, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4, size_t planes_at) {
+                      bool need_q4, size_t planes_at, size_t round_q8) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, round_q8, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);
@@ -222,6 +224,17 @@ Scratch side_scratch(const Scratch& s) {
   g.round_parts_cap = s.side_parts_cap;
   g.round_count = s.side_count;
   g.round_count_cap = s.side_count_cap;
+  return g;
+}
+
+Scratch group_input(const Scratch& s, int input, int rows, int K) {
+  const size_t at = size_t(input) * size_t(rows) * size_t(K);
+  check_fits(at + size_t(rows) * size_t(K), s.q8_round_cap, "a group's input in 8 bits");
+  Scratch g = s;
+  g.q8 = s.q8 + at;
+  g.q8_scale = s.q8_scale + at / 32;
+  g.q8_sums = s.q8_sums + at / 16;
+  g.q8_round_cap = s.q8_round_cap - at;
   return g;
 }
 
