@@ -4744,6 +4744,131 @@ void ddr_handoff_bounded_cancel() {
   cudaStreamDestroy(st);
   cudaFreeHost(host_words);
 }
+
+// Worker-thread exceptions in expert_path_rates (best_pass, hybrid concurrent workers, ticketed visit driver) must be
+// caught, signal the owner/GPU immediately without hanging or calling std::terminate, leave the failed rate zero,
+// refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to succeed.
+void probe_worker_exception_handling() {
+  int dev = 0;
+  cudaDeviceProp prop{};
+  if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return;
+
+  struct HookGuard {
+    ~HookGuard() { expert_path_probe_worker_hook_for_test(nullptr, nullptr); }
+  } hook_guard;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx_probe_worker_exc_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct DirGuard {
+    std::filesystem::path p;
+    ~DirGuard() {
+      std::error_code e;
+      std::filesystem::remove_all(p, e);
+    }
+  } dir_guard{tmp_dir};
+
+  BackendOptions o;
+  o.expert_path_cache = tmp_dir.string();
+  o.expert_threads = 3;
+  o.expert_cpu_kernels = true;
+  o.expert_cpu_gpu_order = true;
+  o.expert_ticket = true;
+  o.expert_mapped_output = true;
+  o.expert_cpu_handoff = true;
+  o.expert_cpu_driver = true;
+  o.expert_cpu_planes = false;  // distinct machine key from default planes=true probes
+
+  struct HookState {
+    int target_stage = -1;
+    int target_worker = 0;
+    std::atomic<bool> seen_worker0{false};
+    std::atomic<int> thrown{0};
+  };
+  auto hook_fn = [](int stage, int worker, void* ctx) {
+    auto* st = static_cast<HookState*>(ctx);
+    if (stage != st->target_stage) return;
+    if (worker == 0) st->seen_worker0.store(true, std::memory_order_release);
+    if (worker == st->target_worker) {
+      if (st->target_worker > 0) {
+        for (int i = 0; i < 2000 && !st->seen_worker0.load(std::memory_order_acquire); ++i) std::this_thread::yield();
+      }
+      st->thrown.fetch_add(1, std::memory_order_relaxed);
+      throw std::bad_alloc();
+    }
+  };
+  auto dir_empty = [&]() {
+    std::error_code e;
+    return std::filesystem::directory_iterator(tmp_dir, e) == std::filesystem::directory_iterator();
+  };
+
+  // Stage 0: best_pass worker 1 throws std::bad_alloc.
+  {
+    HookState st;
+    st.target_stage = 0;
+    st.target_worker = 1;
+    expert_path_probe_worker_hook_for_test(hook_fn, &st);
+    const char* src = nullptr;
+    const PathRates r = expert_path_rates(o, &src);
+    require(st.thrown.load() >= 1, "stage 0 fault hook fired in best_pass worker");
+    require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
+    require(r.cpu_ggml == 0.0 && r.cpu_gpu == 0.0, "stage 0 worker exception zeros cpu_ggml/cpu_gpu");
+    require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
+  }
+
+  // Stage 1: measure_hybrid_concurrent worker throws std::bad_alloc before publishing first chunk progress.
+  if (prop.canMapHostMemory) {
+    HookState st;
+    st.target_stage = 1;
+    st.target_worker = hybrid_pool_threads(o) >= 2 ? 1 : 0;
+    expert_path_probe_worker_hook_for_test(hook_fn, &st);
+    const char* src = nullptr;
+    const PathRates r = expert_path_rates(o, &src);
+    require(st.thrown.load() >= 1, "stage 1 fault hook fired in hybrid concurrent worker");
+    require(src && std::string(src) == "measured", "stage 1 failure reports measured");
+    require(r.hybrid_link_vec == 0.0 && r.hybrid_exact_vec == 0.0,
+            "stage 1 worker exception aborts hybrid concurrent probe without hanging");
+    require(dir_empty(), "stage 1 incomplete probe is not persisted to disk");
+  }
+
+  // Stage 2: measure_cpu_visit ticketed driver thread throws std::bad_alloc -> cancels GPU wait promptly.
+  double stage2_s = 0.0;
+  if (prop.canMapHostMemory) {
+    HookState st;
+    st.target_stage = 2;
+    st.target_worker = 0;
+    expert_path_probe_worker_hook_for_test(hook_fn, &st);
+    const char* src = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    const PathRates r = expert_path_rates(o, &src);
+    stage2_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    require(st.thrown.load() >= 1, "stage 2 fault hook fired in ticketed visit driver");
+    require(src && std::string(src) == "measured", "stage 2 failure reports measured");
+    require(r.cpu_ggml_r1 == 0.0 && r.cpu_gpu_r1 == 0.0, "stage 2 driver exception zeros visit rates");
+    require(dir_empty(), "stage 2 incomplete probe is not persisted to disk");
+  }
+
+  // Retry after clearing hook must re-probe cleanly and populate cache + kept map.
+  expert_path_probe_worker_hook_for_test(nullptr, nullptr);
+  {
+    const char* src = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    const PathRates r = expert_path_rates(o, &src);
+    const double retry_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
+    require(r.cpu_ggml > 0.0 && r.cpu_gpu > 0.0 && r.cpu_ggml_r1 > 0.0 && r.cpu_gpu_r1 > 0.0,
+            "retry produces positive CPU and visit rates");
+    if (prop.canMapHostMemory) {
+      require(r.hybrid_link_vec > 0.0 && r.hybrid_exact_vec > 0.0, "retry produces positive hybrid rates");
+      require(stage2_s < retry_s + 3.5, "stage 2 driver exception cancels GPU handoff without waiting for 5s deadline");
+    }
+    require(!dir_empty(), "complete retry writes cache file to disk");
+    const char* src2 = nullptr;
+    (void)expert_path_rates(o, &src2);
+    require(src2 && std::string(src2) == "kept", "subsequent call hits kept cache after complete retry");
+  }
+}
 }  // namespace
 
 void test_device_room(size_t) {
@@ -4832,6 +4957,7 @@ int main(int argc, char** argv) {
     separate_gate_up_cold_visit();
     cpu_profile_estimate_parity();
     ddr_handoff_bounded_cancel();
+    probe_worker_exception_handling();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

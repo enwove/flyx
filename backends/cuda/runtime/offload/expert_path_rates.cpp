@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -132,6 +133,22 @@ struct StopJoinGuard {
   }
 };
 
+std::mutex g_probe_worker_hook_mu;
+std::atomic<ProbeWorkerHook> g_probe_worker_hook{nullptr};
+void* g_probe_worker_ctx = nullptr;
+
+void invoke_probe_worker_hook(int stage, int worker) {
+  if (!g_probe_worker_hook.load(std::memory_order_acquire)) return;
+  ProbeWorkerHook hook = nullptr;
+  void* ctx = nullptr;
+  {
+    std::lock_guard lock(g_probe_worker_hook_mu);
+    hook = g_probe_worker_hook.load(std::memory_order_relaxed);
+    ctx = g_probe_worker_ctx;
+  }
+  if (hook) hook(stage, worker, ctx);
+}
+
 // The best of five 64 MiB pinned host to device copies after one to warm up, GB/s; 0 where it could not measure.
 double measure_link() {
   double best = 0;
@@ -169,11 +186,32 @@ double best_pass(int threads, size_t n, Fn fn) {
     const auto start = std::chrono::steady_clock::now();
     std::vector<std::thread> workers;
     workers.reserve(size_t(threads - 1));
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+    auto record_err = [&](std::exception_ptr ep) {
+      std::lock_guard lock(err_mu);
+      if (!first_err) first_err = ep;
+    };
     {
       JoinGuard join{workers};
-      for (int t = 1; t < threads; ++t) workers.emplace_back([&, t] { fn(n * t / threads, n * (t + 1) / threads); });
-      fn(0, n / threads);
+      for (int t = 1; t < threads; ++t) {
+        workers.emplace_back([&, t] {
+          try {
+            invoke_probe_worker_hook(0, t);
+            fn(n * size_t(t) / size_t(threads), n * size_t(t + 1) / size_t(threads));
+          } catch (...) {
+            record_err(std::current_exception());
+          }
+        });
+      }
+      try {
+        invoke_probe_worker_hook(0, 0);
+        fn(0, n / size_t(threads));
+      } catch (...) {
+        record_err(std::current_exception());
+      }
     }
+    if (first_err) std::rethrow_exception(first_err);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (pass && (best == 0 || s < best)) best = s;
   }
@@ -355,6 +393,8 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
           *host_abort = 0;
           *host_timed_out = 0;
           std::atomic<bool> abort{false};
+          std::atomic<bool> driver_failed{false};
+          std::exception_ptr driver_err;
           auto cancel_wait = [&] {
             abort.store(true, std::memory_order_release);
             std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
@@ -379,27 +419,38 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
             }
           } guard{abort, host_abort, host_pub, total, r.st, {}};
           guard.driver = std::thread([&] {
-            const std::atomic_ref<uint32_t> obs(*host_ticket);
-            std::atomic_ref<uint32_t> pub(*host_pub);
-            for (uint32_t g = 1; g <= total; ++g) {
-              while (int32_t(obs.load(std::memory_order_acquire) - g) < 0) {
-                if (abort.load(std::memory_order_relaxed)) {
-                  pub.store(total, std::memory_order_release);
-                  return;
-                }
+            try {
+              const std::atomic_ref<uint32_t> obs(*host_ticket);
+              std::atomic_ref<uint32_t> pub(*host_pub);
+              for (uint32_t g = 1; g <= total; ++g) {
+                while (int32_t(obs.load(std::memory_order_acquire) - g) < 0) {
+                  if (abort.load(std::memory_order_relaxed)) {
+                    pub.store(total, std::memory_order_release);
+                    return;
+                  }
 #if defined(_M_X64) || defined(__x86_64__)
-                _mm_pause();
+                  _mm_pause();
 #else
-                std::this_thread::yield();
+                  std::this_thread::yield();
 #endif
+                }
+                invoke_probe_worker_hook(2, 0);
+                run_visit_body();
+                pub.store(g, std::memory_order_release);
               }
-              run_visit_body();
-              pub.store(g, std::memory_order_release);
+            } catch (...) {
+              driver_err = std::current_exception();
+              driver_failed.store(true, std::memory_order_release);
+              cancel_wait();
             }
           });
 
           bool ok = true;
           for (uint32_t g = 1; g <= total && ok; ++g) {
+            if (driver_failed.load(std::memory_order_acquire)) {
+              ok = false;
+              break;
+            }
             if (g == uint32_t(warmup + 1) && !r.note(cudaEventRecord(r.t0, r.st))) {
               ok = false;
               break;
@@ -416,6 +467,7 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
               break;
             }
           }
+          if (driver_failed.load(std::memory_order_acquire)) ok = false;
           if (ok && !r.note(cudaEventRecord(r.t1, r.st))) ok = false;
           if (!ok) cancel_wait();
           if (ok && !r.note(cudaEventSynchronize(r.t1))) {
@@ -426,6 +478,11 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
           if (!r.note(cudaStreamSynchronize(r.st))) ok = false;
           cancel_wait();
           guard.driver.join();
+          if (driver_err) {
+            rates.clear();
+            if (r.fatal != cudaSuccess) break;
+            std::rethrow_exception(driver_err);
+          }
           if (std::atomic_ref<uint32_t>(*host_timed_out).load(std::memory_order_acquire) != 0) ok = false;
           float ms = 0;
           if (!ok || !r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) || !(ms > 0)) {
@@ -589,6 +646,9 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
         auto progress = std::make_unique<Progress[]>(size_t(threads));
         Progress* const prog = progress.get();
         std::atomic<bool> stop{false};
+        std::atomic<bool> failed{false};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
         std::vector<std::thread> workers;
         workers.reserve(size_t(threads));
         constexpr size_t kChunkRows = 256;
@@ -597,32 +657,50 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
         {
           StopJoinGuard guard{stop, workers};
           for (int t = 0; t < threads; ++t) {
-            workers.emplace_back([&job, &stop, prog, rows, row, threads, isa, t] {
-              const size_t lo = rows * size_t(t) / size_t(threads);
-              const size_t hi = rows * size_t(t + 1) / size_t(threads);
-              size_t pos = lo;
-              uint64_t done = 0;
-              while (!stop.load(std::memory_order_relaxed)) {
-                const size_t stop_r = std::min(pos + kChunkRows, hi);
-                cpu_gate_up(job, int(pos), int(stop_r), isa);
-                done += uint64_t(stop_r - pos) * uint64_t(row);
-                prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
-                pos = stop_r < hi ? stop_r : lo;
+            workers.emplace_back([&job, &stop, &failed, &err_mu, &first_err, prog, rows, row, threads, isa, t] {
+              try {
+                const size_t lo = rows * size_t(t) / size_t(threads);
+                const size_t hi = rows * size_t(t + 1) / size_t(threads);
+                size_t pos = lo;
+                uint64_t done = 0;
+                invoke_probe_worker_hook(1, t);
+                while (!stop.load(std::memory_order_relaxed)) {
+                  const size_t stop_r = std::min(pos + kChunkRows, hi);
+                  cpu_gate_up(job, int(pos), int(stop_r), isa);
+                  done += uint64_t(stop_r - pos) * uint64_t(row);
+                  prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
+                  pos = stop_r < hi ? stop_r : lo;
+                }
+              } catch (...) {
+                {
+                  std::lock_guard lock(err_mu);
+                  if (!first_err) first_err = std::current_exception();
+                }
+                failed.store(true, std::memory_order_release);
+                stop.store(true, std::memory_order_release);
               }
             });
           }
-          for (int t = 0; t < threads; ++t)
-            while (!prog[size_t(t)].bytes.load(std::memory_order_relaxed)) std::this_thread::yield();
-          auto sum_bytes = [prog, threads] {
-            uint64_t b = 0;
-            for (int t = 0; t < threads; ++t) b += prog[size_t(t)].bytes.load(std::memory_order_relaxed);
-            return b;
-          };
-          b0 = sum_bytes();
-          const auto t_start = std::chrono::steady_clock::now();
-          gl = gpu_scan(3);
-          wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-          b1 = sum_bytes();
+          for (int t = 0; t < threads && !failed.load(std::memory_order_acquire); ++t) {
+            while (!prog[size_t(t)].bytes.load(std::memory_order_relaxed) && !failed.load(std::memory_order_acquire))
+              std::this_thread::yield();
+          }
+          if (!failed.load(std::memory_order_acquire)) {
+            auto sum_bytes = [prog, threads] {
+              uint64_t b = 0;
+              for (int t = 0; t < threads; ++t) b += prog[size_t(t)].bytes.load(std::memory_order_relaxed);
+              return b;
+            };
+            b0 = sum_bytes();
+            const auto t_start = std::chrono::steady_clock::now();
+            gl = gpu_scan(3);
+            wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            b1 = sum_bytes();
+          }
+        }
+        if (first_err) {
+          if (r.fatal != cudaSuccess) return;
+          std::rethrow_exception(first_err);
         }
         if (gl > 0 && wall > 0 && b1 > b0) {
           *out_link = gl;
@@ -847,6 +925,12 @@ void expert_path_rates_override_for_test(const PathRates* rates) {
     g_rates_override = *rates;
   else
     g_rates_override.reset();
+}
+
+void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx) {
+  std::lock_guard lock(g_probe_worker_hook_mu);
+  g_probe_worker_ctx = hook ? ctx : nullptr;
+  g_probe_worker_hook.store(hook, std::memory_order_release);
 }
 
 bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo) {

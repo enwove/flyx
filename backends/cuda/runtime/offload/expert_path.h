@@ -172,6 +172,10 @@ bool cpu_path_bit_identical(const flyx_model_desc& d, const BackendOptions& bo);
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
 // probing or touching disk.  Pass nullptr to restore normal behavior.
 void expert_path_rates_override_for_test(const PathRates* rates);
+// Test hook: optional callback invoked inside probe worker threads (stage: 0 = best_pass, 1 = hybrid concurrent,
+// 2 = ticketed visit driver; worker: 0-based worker index).  Pass nullptr to clear.
+using ProbeWorkerHook = void (*)(int stage, int worker, void* ctx);
+void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx = nullptr);
 
 // Check whether a CPU cold-expert plan of `bytes` host memory fits the host-room and (on Windows) commit-headroom
 // guards (device_vram: hypothetical VRAM budget for estimate_load, 0 queries live free VRAM).  Returns true when
