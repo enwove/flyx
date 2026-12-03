@@ -195,16 +195,17 @@ if text:
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
-# The guessed experts a round prefetches, by GPU: a table's own, else the one it inherits, else none (0).
+# The guessed experts a round prefetches, by GPU: a table's own alone (a table that inherits takes none), else none (0).
 text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
                       "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
 check(text is not None, "tables that say prefetch_experts and guess_experts generate", err)
 if text:
     experts = entries(text, "kPrefetchExperts")[0].split(", ")
-    check(experts == ["8", "8", "6", "0"],
-          "prefetch_experts: the table's own, the inherited one, an inheriting table's own, none", experts)
+    check(experts == ["8", "0", "6", "0"],
+          "prefetch_experts: the table's own, none inherited, an inheriting table's own, none", experts)
     experts = entries(text, "kGuessExperts")[0].split(", ")
-    check(experts == ["6", "6", "6", "0"], "guess_experts: the table's own, inherited twice, none", experts)
+    check(experts == ["6", "0", "0", "0"], "guess_experts: the table's own, none inherited by a child or its child, none",
+          experts)
     check(all(set(row.strip("{}").split(", ")) == {"0"} for row in expert_task_rows(text)),
           "moe_expert_tasks: none says", expert_task_rows(text))
 

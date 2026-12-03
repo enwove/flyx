@@ -55,19 +55,19 @@ every projection is NVFP4 (those GEMMs read the high plane alone):
 way, else 0 (lay_out in kernels/common/launch.cu).  And how many guessed experts
 a round asks L2 for before a sparse MoE (regions/layers.cpp: rel_attn_layer), a
 one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
-= 8``, inherited the same way, else 0 (the options' defaults).  And from how
-many blocks at once a launch's weights are asked of L2 ahead of it (blocks_ahead
-in kernels/gemm_blocks_round.cu: a block's requests reach L2 one after another,
-so the blocks set the rate the bytes are asked at), ``ahead_blocks = 8``: a
-table's own count, which no table inherits (a GPU whose table says none asks
-none).  And the rows from which a staged packed expert dp4a GEMM takes whole
-experts as its tasks (kernels/moe.cu: moe_expert_tasks), by block type,
-``moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }``: a type the table does not name,
-or a GPU whose table (and the tables it inherits) says nothing, 0 (never: the
-dp4a tile's tasks of four pairs); and the pairs from which such a task can take
-its task slots in parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread
-= { NVFP4 = 2 }``, the same way, else 0 (one slot a task).  None of them changes
-a bit.
+= 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
+of it (blocks_ahead in kernels/gemm_blocks_round.cu: a block's requests reach L2
+one after another, so the blocks set the rate the bytes are asked at),
+``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
+measurement: a table that inherits takes none), else 0 (the options' defaults
+of the experts; no blocks ahead).  And the rows from which a staged packed
+expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu:
+moe_expert_tasks), by block type, ``moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17
+}``: a type the table does not name, or a GPU whose table (and the tables it
+inherits) says nothing, 0 (never: the dp4a tile's tasks of four pairs); and the
+pairs from which such a task can take its task slots in parts (kernels/moe.cu:
+moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2 }``, the same way, else 0
+(one slot a task).  None of them changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -166,12 +166,12 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
             "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",), "q8_0_pass": ("q8_0_pass",)}
-# A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts, and whether
-# a table that says none takes the nearest inherited table's.  The guessed experts a round prefetches before a sparse
-# MoE; the blocks a launch's weights are asked of L2 from ahead of it (a table's own: 0 where it says none).
-SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts", True),
-              ("prefetch_experts", "kPrefetchExperts", 256, "experts", True),
-              ("ahead_blocks", "kAheadBlocks", 64, "blocks", False))
+# A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
+# its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
+# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it.
+SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
+              ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
+              ("ahead_blocks", "kAheadBlocks", 64, "blocks"))
 # A table's rules of the whole-expert tasks of staged packed expert dp4a GEMMs, by block type: the rows from which a
 # GEMM takes them, and the pairs from which such a task can take its task slots in parts.  Each: its key, the array it
 # fills, the least and the most it takes (or 0), what it counts; and the types the kernel is compiled for
@@ -1200,7 +1200,7 @@ def main(argv=None) -> int:
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
         expert_prefill.append(rows)
-        for key, _, most, what, _ in SKU_COUNTS:
+        for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
             if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most):
                 raise SystemExit(f"{path}: {key} takes a count of {what} from 0 to {most}, not {n!r}")
@@ -1258,14 +1258,8 @@ def main(argv=None) -> int:
         while kib is None and s >= 0:
             kib, s = skus[s][4], skus[s][2]
         resolved.append((name, devs, parent, bool(pdl), kib or 0))
-    for key, _, _, _, inherited in SKU_COUNTS:  # a table's own, else (where inherited) the nearest inherited table's
-        counts = sku_counts[key]
-        for sid, n in enumerate(counts if inherited else ()):
-            s = skus[sid][2]
-            while n is None and s >= 0:
-                n, s = counts[s], skus[s][2]
-            counts[sid] = n
-        sku_counts[key] = [n or 0 for n in counts]
+    # A table's own counts alone: they are its GPU's measurement, which no other table takes.
+    sku_counts = {key: [n or 0 for n in counts] for key, counts in sku_counts.items()}
     for by_types in expert_by_type.values():  # a table's own, else the nearest inherited table's
         for sid, by_type in enumerate(by_types):
             s = skus[sid][2]

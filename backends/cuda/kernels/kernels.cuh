@@ -603,7 +603,8 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 // q8_0_pass rule, inherited as a family, else the defaults').
 int gemm_tuning_q8_0_pass_rows(int tuning);
 // The guessed experts a round asks L2 for before a sparse MoE on the GPU of this table, a one-row round (its
-// guess_experts) and a round of more rows (its prefetch_experts); 0 without a table or where none says.
+// guess_experts) and a round of more rows (its prefetch_experts): the table's own, 0 without a table or where it
+// says none.
 int gemm_tuning_guess_experts(int tuning);
 int gemm_tuning_prefetch_experts(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
