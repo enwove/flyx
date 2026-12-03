@@ -7766,72 +7766,74 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
               "all saved candidates + none failing descriptor reopen propagates error (loaded=" +
                   std::to_string(loaded) + ", fails=" + std::to_string(restore_fails) + "): " + rerr);
       }
-      {  // (5) 3-candidate restore fallback ([dflash2, dspark, mtp]):
-         //     dflash2 gets ctx=5120 (lookup max 3), dspark gets ctx=4608 (lookup max 7), mtp gets ctx=4096 (lookup
-         //     off). When restoring longest dflash2 fails descriptor open, next_or_longest must skip dflash2 and
-         //     restore the 2nd-ranked saved candidate (dspark, ctx=4608) with dspark's own lookup state ({3, 7}),
-         //     neither aborting nor inheriting dflash2's max 3 or mtp's lookup off.
-        const std::filesystem::path dspark_src = std::filesystem::path(tiny_base).parent_path() / "dspark-tiny-q8.gguf";
-        if (std::filesystem::exists(dspark_src)) {
-          const std::string packed_rec_3 =
-              (std::filesystem::temp_directory_path() /
-               ("elastic_load_offload_rec3-" + std::to_string(os::process_id()) + ".flyx"))
-                  .string();
-          {
-            ModelFile three;
-            std::string werr;
-            check(three.open(tiny_base, &werr) &&
-                      three.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
-                      three.add(dspark_src.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
-                      modelfile::write_packed(three, {{"recommended", {{"drafter", {"dflash2", "dspark", "mtp"}}}}},
-                                              packed_rec_3, &werr),
-                  "write packed 3-candidate [dflash2, dspark, mtp] fixture: " + werr);
-          }
-          setup_rec_lk(
-              640ull << 20, 768ull << 20,
-              [&](int dk, int w, bool) {
-                if (dk == 0 && w == 0) return 2000;
-                if (dk == 0) {
-                  if (g_opened_dflash) return w <= 3 ? 100 : 50000;
-                  if (g_opened_mtp) return 50000;
-                  return w <= 7 ? 100 : 50000;  // dspark: lookup fast up to 7
-                }
-                return 100;
-              });
-          g_dspark_bytes = 704ull << 20;  // dflash2=5120 ctx, dspark=4608 ctx, mtp=4096 ctx
-          int df_restore_fails = 0;
-          ScopedOpenModelForTest hook(
-              [&](const ModelFile& f, const interfaces::ModelOptions& mo,
-                  std::string* e) -> std::unique_ptr<interfaces::Model> {
-                if (g_open_calls >= 3 && mo.drafter == "dflash2") {
-                  ++df_restore_fails;
-                  if (e) *e = "injected 3-cand dflash2 reopen failure";
-                  return nullptr;
-                }
-                return interfaces::open_model(f, mo, e);
-              });
-          EngineOptions eo = base_opts();
-          eo.max_ctx = 8192;
-          eo.kv_ram = 0;
-          eo.lookup = true;
-          eo.lookup_given = false;
-          Engine e;
-          std::string rerr;
-          const bool loaded = e.load(packed_rec_3, eo, &rerr);
-          const std::vector<int> expect_w = {3, 7};
-          const LoadAdjustment* da = find_adj(e, "drafter");
-          check(loaded && df_restore_fails == 1 && std::string_view(e.drafter()) == "dspark" &&
-                    e.options().max_ctx == 4608 && e.lookup_widths() == expect_w && da &&
-                    da->detail.find("dflash2 5120, not loading again") != std::string::npos &&
-                    tokens(e) == plain_ref_tokens,
-                "3-candidate restore skips failed dflash2 and restores 2nd-ranked dspark with its own lookup {3,7} "
-                "(loaded=" +
-                    std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
-                    ", ctx=" + std::to_string(e.options().max_ctx) +
-                    ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + rerr);
-          std::error_code ec3;
-          std::filesystem::remove(packed_rec_3, ec3);
+      {  // (5) 3-candidate restore fallback ([dflash2, eagle4, mtp]):
+         //     dflash2 (512 MiB -> ctx=6144, lookup max 3), eagle4 (640 MiB -> ctx=5120, lookup {3, 7}), mtp (768 MiB
+         //     -> ctx=4096, lookup off). When restoring longest dflash2 fails descriptor open, next_or_longest must
+         //     skip dflash2 and restore the 2nd-ranked saved candidate (eagle4, ctx=5120) with eagle4's own lookup
+         //     state ({3, 7}), neither aborting nor inheriting dflash2's max 3 or mtp's lookup off.
+        const std::string eagle4_src =
+            (std::filesystem::path(tiny_base).parent_path() / "tiny_draft_eagle4.flyx").string();
+        const std::string packed_rec_3 =
+            (std::filesystem::temp_directory_path() /
+             ("elastic_load_offload_rec3-" + std::to_string(os::process_id()) + ".flyx"))
+                .string();
+        ModelFile eagle_mf;
+        {
+          ModelFile three;
+          std::string werr;
+          check(three.open(tiny_base, &werr) &&
+                    three.add(tiny_draft, &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                    modelfile::write_packed(three, {{"recommended", {{"drafter", {"dflash2", "eagle4", "mtp"}}}}},
+                                            packed_rec_3, &werr) &&
+                    eagle_mf.open(tiny_base, &werr) &&
+                    eagle_mf.add(eagle4_src, &werr, {}, ModelFile::CompanionRole::Drafter),
+                "write packed 3-candidate [dflash2, eagle4, mtp] fixture: " + werr);
         }
+        setup_rec_lk(
+            512ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;  // dflash2: lookup max 3
+                if (g_opened_mtp) return 50000;                    // mtp: lookup off
+                return w <= 7 ? 100 : 50000;                       // eagle4: lookup {3, 7}
+              }
+              return 100;
+            });
+        g_eagle4_bytes = 640ull << 20;
+        int df_restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (mo.drafter == "eagle4") return interfaces::open_model(eagle_mf, mo, e);
+              if (g_open_calls >= 3 && mo.drafter == "dflash2") {
+                ++df_restore_fails;
+                if (e) *e = "injected 3-cand dflash2 reopen failure";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_3, eo, &rerr);
+        const std::vector<int> expect_w = {3, 7};
+        const LoadAdjustment* da = find_adj(e, "drafter");
+        check(loaded && df_restore_fails == 1 && std::string_view(e.drafter()) == "eagle4" &&
+                  e.options().max_ctx == 5120 && e.lookup_widths() == expect_w && da &&
+                  da->detail.find("dflash2 6144, not loading again") != std::string::npos &&
+                  tokens(e) == plain_ref_tokens,
+              "3-candidate restore skips failed dflash2 and restores 2nd-ranked eagle4 with its own lookup {3,7} "
+              "(loaded=" +
+                  std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
+                  ", ctx=" + std::to_string(e.options().max_ctx) +
+                  ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + rerr);
+        std::error_code ec3;
+        std::filesystem::remove(packed_rec_3, ec3);
       }
       std::error_code ec;
       std::filesystem::remove(packed_rec_lk, ec);
