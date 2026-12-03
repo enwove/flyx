@@ -186,6 +186,17 @@ if text:
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
+# The guessed experts a round prefetches, by GPU: a table's own, else the one it inherits, else none (0).
+text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say prefetch_experts and guess_experts generate", err)
+if text:
+    experts = entries(text, "kPrefetchExperts")[0].split(", ")
+    check(experts == ["8", "8", "6", "0"],
+          "prefetch_experts: the table's own, the inherited one, an inheriting table's own, none", experts)
+    experts = entries(text, "kGuessExperts")[0].split(", ")
+    check(experts == ["6", "6", "6", "0"], "guess_experts: the table's own, inherited twice, none", experts)
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -610,6 +621,9 @@ refusals = {
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
+    "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
+    "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
+    "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

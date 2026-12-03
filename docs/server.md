@@ -378,9 +378,11 @@ Every option here but `moe_vec`, `moe_nvfp4_rounds` and `moe_situ` changes only 
 | `moe_situ` | `auto` \| `fast` \| `exact` | `auto` | The experts' activation in the 8-bit rounds and prompt passes of 16 rows or fewer (GGML block experts, NVFP4 under `q8`). `auto`: `exact` on an NVFP4 expert file under the `q8` rounds (its Q8_0 experts too), else `fast` (never `exact` by default on a file of other GGML experts). `fast`: `tanhf` and `__expf`. `exact`: a fixed sequence of rounded float32 operations a CPU reproduces (the CPU path's `expert_cpu_order=gpu`), within 8 ulp of float64. Another arithmetic contract. gpt-oss's clamped SwiGLU has no exact form: it keeps its one arithmetic under either. |
 | `sc_cluster` | `1` \| `4` \| `8` | `8` | A fused sublayer's row over a cluster of this many blocks (sm_90 and later, where the device fits the cluster; otherwise, and with `1`, one block). |
 | `warm` | sum of `1`, `2`, `4`, `16` | `23` | L2 warming on the expert stream during rounds: the next MoE's router (`1`), loop controller (`2`), residual query and norm (`4`), and the next attention's small weights (`16`). `0`: none. |
-| `expert_prefetch` | `0` \| `1` \| `2` | `2` | Guess the next MoE's experts from the residual and prefetch their weights: in rounds of 2 or more rows (`2`), in every round (`1`) or never (`0`). |
-| `guess` | `0` to `15` | `5` | One-row rounds: a second guess from the mixed residual, prefetching these planes (bits: gate and up codes `1`, their scales `2`, down codes `4`, their scales `8`). `0`: none. |
-| `guess_k` | `N` (≥ 0) | `4` | Prefetch the `N` best-scored guessed experts (`0`: all `top_k`). |
+| `expert_prefetch` | `0` \| `1` \| `2` | `2` | Guess the next MoE's experts from the first row's mixed residual and prefetch their weights once the attention's output projection is done: in rounds of 2 or more rows (`2`), in every round (`1`, in place of a one-row round's `guess`) or never (`0`). |
+| `prefetch` | `0` to `15` | `3` | Those rounds prefetch these planes (bits: gate and up codes `1`, their scales `2`, down codes `4`, their scales `8`). `0`: none. |
+| `prefetch_k` | `N` (0 to 256) | GPU table, otherwise `0` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). |
+| `guess` | `0` to `15` | `5` | One-row rounds: a guess from the mixed residual, prefetching these planes as the attention ends (bits as `prefetch`). `0`: none. |
+| `guess_k` | `N` (≥ 0) | GPU table, otherwise `4` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). |
 | `side_loop_msg` | `0` \| `1` | `1` | Loop messages on the side stream beside the sublayer's mix (needs `side_stream=1`). |
 | `side_companion` | `0` \| `1` | `1` | A sink or tap projection on the side stream beside the wide GEMM that shares its input (needs `side_stream=1`). |
 | `side_kv` | `0` \| `1` | `1` | A sliding-window round's K and V projections on the side stream beside the query path (needs `side_stream=1`). |

@@ -241,6 +241,8 @@ struct BackendOptions {
   bool tuning_defaults = false;  // tuning=defaults
   std::string tuning_table;      // tuning=NAME
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
+  bool guess_k_given = false;    // ... option guess_k (or its environment spelling), prefetch_k: the GPU table's
+  bool prefetch_k_given = false; // counts of guessed experts do not apply
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)

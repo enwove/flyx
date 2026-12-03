@@ -2451,20 +2451,20 @@ void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, co
 }
 
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up, const ExpertMat& down,
-                  int planes, int guess_k, cudaStream_t st) {
-  if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
-      gate_up.packed() || down.packed()) return;
+                  int planes, int n, cudaStream_t st) {
+  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
+      top_k > std::min(E, kRouteTop) || gate_up.packed() || down.packed())
+    return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const int mask = planes < 0 ? 15 : planes;
-  const PrefetchPlane none{nullptr, 0};
-  // For multi-row rounds (planes < 0) prefetch all top_k experts across all 4 planes with wide CTAs;
-  // for single-row guesses (planes > 0) keep the best-scored guess_k experts (default 4).
-  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
-  k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, (mask & 1) ? PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2} : none,
-      (mask & 2) ? PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16} : none,
-      (mask & 4) ? PrefetchPlane{down.q, dn_n * size_t(I) / 2} : none,
-      (mask & 8) ? PrefetchPlane{down.s, dn_n * size_t(I) / 16} : none);
+  // The planes asked for, first in the grid: no block for one left out.
+  PrefetchPlane p[4] = {};
+  int np = 0;
+  if (planes & 1) p[np++] = PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2};
+  if (planes & 2) p[np++] = PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16};
+  if (planes & 4) p[np++] = PrefetchPlane{down.q, dn_n * size_t(I) / 2};
+  if (planes & 8) p[np++] = PrefetchPlane{down.s, dn_n * size_t(I) / 16};
+  const int k = n > 0 ? std::min(n, top_k) : top_k;
+  k_moe_prefetch_wide<<<dim3(k, np), 256, 0, st>>>(scores, E, p[0], p[1], p[2], p[3]);
 }
 
 void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {

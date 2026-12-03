@@ -1659,11 +1659,44 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   float* rep = ps.round ? sc.replay : nullptr;
   const size_t rep_stride = ps.round ? sc.r_stride : 0;
 
-  // Each guess consumes the residual on the expert stream. Only that read must finish before an
-  // in-place ShortConv or the next layer can reuse the row/bank. Prefetching weights can continue.
+  // The MoE after this block: its experts guessed on the expert stream and their NVFP4 planes asked of L2 before it
+  // runs.  The guess is the MoE's router on the first row of the residual as the sublayer boundary leaves it, through
+  // the MoE's own residual mix where the boundary is fused (normed by the MoE norm's gain only, and without what this
+  // block's attention adds): its best-scored guess_k experts and the planes of option guess in a one-row round,
+  // prefetch_k experts and the planes of option prefetch in a round of more rows (option expert_prefetch).  The
+  // requests go out behind this block's attention, where the kernels up to the MoE's GEMMs mostly read what L2
+  // already holds (the MoE's sublayer boundary, router and routing): a one-row round's as its attention ends, beside
+  // the output projection; those of a round of more rows, whose output projection they would slow by more than they
+  // gain, once that is done.  Beside the Q/K/V projections or the attention they and those kernels wait on each
+  // other.  RTX PRO 6000, Inkling-2-Mini NVFP4 with DSpark, ms a round: 3 rows 8.00 with no requests, 7.63 with
+  // them; one row 5.37 with none, 4.98 with them, 5.07 with them held until the output projection is done.  Where
+  // a round of 3 rows sends them, in a build that could send them at each point: at once 7.73, as the attention
+  // starts 7.82, as it ends 7.70, once the output projection is done 7.50, against 8.06 with none.
+  // Each guess consumes the residual on the expert stream. Only that read must finish before an in-place ShortConv
+  // or the next layer can reuse the row/bank. Prefetching weights can continue.
   bool expert_read_pending = false;
-  auto guess_experts = [&](const float* row, bool mix, int planes) {
-    if (!ps.round || !ps.res || !ps.next_moe || !rv.b.moe_guess || !s->expert_side.st || st != s->st) return;
+  struct {
+    int planes = 0, n = 0;
+    bool late = false;  // requested once the output projection is done, not as the attention ends
+  } guessed;  // a guess whose requests are still to go out (ask_experts)
+  auto ask_experts = [&](bool late) {
+    if (!guessed.planes || guessed.late != late) return;
+    const MoeBlock& f = *ps.next_moe;
+    const SideStream& es = s->expert_side;
+    CK(cudaEventRecord(es.fork, st));
+    CK(cudaStreamWaitEvent(es.st, es.fork, 0));
+    moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, guessed.planes, guessed.n,
+                 es.st);
+    CK(cudaEventRecord(es.join, es.st));
+    guessed = {};
+  };
+  // x [R][H]: the rows' residual (mix: to go through the MoE's residual mix first).
+  auto guess_experts = [&](const float* x, bool mix) {
+    const bool rows_rule = R > 1 || ko.expert_prefetch == 1;  // option prefetch's planes and experts, requested late
+    const int planes = (rows_rule ? (ko.expert_prefetch ? ko.prefetch : 0) : ko.guess) & 15;
+    if (!planes || R > FLYX_MAX_ROWS || !ps.round || !ps.res || !ps.next_moe || !rv.b.moe_guess ||
+        !s->expert_side.st || st != s->st)
+      return;
     const MoeBlock& f = *ps.next_moe;
     const bf16* rb = f.router.round.b16 ? f.router.round.b16 : (f.router.round.f32 ? nullptr : f.router.w);
     if ((!rb && !f.router.round.f32) || f.n_experts < 1 || f.n_experts > 256 ||
@@ -1675,25 +1708,22 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaStreamWaitEvent(es.st, es.fork, 0));
     if (mix) {
       float* mixed = rv.b.moe_guess + f.n_experts;
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, row, f.res_query, 1, 1, H, mixed, es.st);
+      attn_res_mix(rv.b.res_bank, ps.res->res_n, x, f.res_query, 1, R, H, mixed, es.st);
       CK(cudaEventRecord(s->expert_read, es.st));
-      row = mixed;
+      x = mixed;
     }
-    moe_guess_scores(row, f.norm.w, f.norm.offset, rb, rb ? nullptr : f.router.round.f32,
+    moe_guess_scores(x, f.norm.w, f.norm.offset, rb, rb ? nullptr : f.router.round.f32,
                      f.router_bias, f.gating_sigmoid, f.n_experts, H, rv.b.moe_guess, es.st);
     if (!mix) CK(cudaEventRecord(s->expert_read, es.st));
     expert_read_pending = true;
-    moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, planes, ko.guess_k, es.st);
     CK(cudaEventRecord(es.join, es.st));
     ps.res->expert_work = true;
+    guessed = {planes, rows_rule ? ko.prefetch_k : ko.guess_k, rows_rule};
   };
   auto finish_residual_read = [&] {
     if (expert_read_pending) CK(cudaStreamWaitEvent(st, s->expert_read, 0));
     expert_read_pending = false;
   };
-  const int prefetch = ko.expert_prefetch;
-  if (prefetch && (prefetch != 2 || R > 1) && R <= FLYX_MAX_ROWS && ps.res)
-    guess_experts(ps.res->x_cur ? ps.res->x_cur : rv.b.x, false, -1);
 
   // The loop messages read only the loop bank, which no kernel of the pass writes: on the side stream beside the
   // sublayer's mix, joined before the controllers read them (option side_loop_msg=0: in turn).  Same bits.
@@ -1777,8 +1807,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       }
       warm_side(ps, r);
     }
-    // The one-row guess uses the mixed residual before the attention adds its contribution.
-    if (ko.guess > 0 && R == 1) guess_experts(x_dst, true, ko.guess & 15);
+    guess_experts(x_dst, true);
     in_raw[0] = rv.b.attn_in;
     in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
     in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
@@ -1790,6 +1819,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       flush_pending_post_conv(ps, false);
     }
     const float* cur_x = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
+    if (R > 1) guess_experts(cur_x, false);
     in_raw[0] = in_raw[1] = in_raw[2] = cur_x;
     if (a.res_query) {
       const int nq = a.res_queries();
@@ -2119,8 +2149,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
+  ask_experts(false);
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
+  ask_experts(true);
 
   finish_residual_read();
   if (round_q8 && ps.res && a.post_conv && rv.b.post_out && H <= 5120) {

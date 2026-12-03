@@ -19,6 +19,15 @@ inherit = "rtx5090"
 # 428.3 from the page's start; at 7 drafts 412.5 and 412.5.  The L40S, H100 and A100 ran these shapes as fast or
 # faster from the page's start as from 2 to 96 KiB on (their tables say none).
 nvfp4_planes_kib = 192
+# The experts a round asks L2 for ahead of a sparse MoE (regions/layers.cpp: rel_attn_layer), measured on
+# Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter, 2026-12-03, driver 620.70.06: `FLYX_ADAPTIVE=0 flyx
+# bench MODEL --ctx max --prompts SET -n 256 --temperature 0 --cycle K` (12 prompts with thinking on), ms a round.
+# One-row rounds, guess_k 4 / 5 / 6 / 8: 5.017 / 4.984 / 5.003 / 5.061 (5.372 with guess=0).
+# Rounds of 2 / 3 / 4 / 8 rows, prefetch_k 4: 6.659 / 7.726 / 8.562 / 11.261; 6: 6.575 / 7.644 / 8.464 / 11.175;
+# 8: 6.565 / 7.630 / 8.455 / 11.167 (6.957 / 8.000 / 8.817 / 11.485 with expert_prefetch=0; with 8, the codes alone
+# 6.598 / 7.661 / 8.491 / 11.187, all four planes 6.638 / 7.708 / 8.556 / 11.318).
+guess_experts = 5
+prefetch_experts = 8
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
 # a block.  `cuda_bench tune rel_flash`, 2026-12-03, driver 620.70.06, a sliding-window pass of 4096 rows, the median

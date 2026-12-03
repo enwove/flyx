@@ -194,6 +194,12 @@ int gemm_tuning_expert_prefill(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kExpertPrefillRows[tuning] : -1;
 }
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].pdl; }
+int gemm_tuning_guess_experts(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kGuessExperts[tuning] : 0;
+}
+int gemm_tuning_prefetch_experts(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kPrefetchExperts[tuning] : 0;
+}
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;

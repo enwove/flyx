@@ -212,11 +212,18 @@ struct KernelOptions {
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
-  int expert_prefetch = 2;    // the next MoE's experts guessed from the residual and prefetched on the expert stream:
-                              // 0 never, 2 rounds of 2 or more rows, any other value every round.  Same bits
-  int guess = 5;              // ... a one-row round's guess from the mixed residual: the planes it prefetches (low 4
-                              // bits: gate|up codes 1, scales 2, down codes 4, scales 8); 0: none.  Same bits
-  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k).  Same bits
+  int expert_prefetch = 2;    // rounds that prefetch the next MoE's experts, guessed from the first row's mixed
+                              // residual on the expert stream, once the attention's output projection is done: 0
+                              // none, 2 rounds of 2 or more rows, any other value every round (a one-row round's
+                              // guess below then stays out).  Same bits
+  int prefetch = 3;           // ... the planes they ask for (low 4 bits: gate|up codes 1, scales 2, down codes 4,
+                              // scales 8); 0: none.  Same bits
+  int prefetch_k = 0;         // ... of the best-scored this many experts (0: top_k); the backend: the GPU table's
+                              // where it says (gemm_tuning_prefetch_experts) unless option prefetch_k does.  Same bits
+  int guess = 5;              // a one-row round's guess, requested as its attention ends: the planes it prefetches
+                              // (low 4 bits as prefetch's); 0: none.  Same bits
+  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k); the backend: the GPU
+                              // table's where it says (gemm_tuning_guess_experts) unless option guess_k does.  Same bits
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
@@ -552,6 +559,10 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 // The rows from which Q8_0 linears' prompt passes with 8-bit inputs take gemm_q8_0_pass on the GPU of this table (its
 // q8_0_pass rule, inherited as a family, else the defaults').
 int gemm_tuning_q8_0_pass_rows(int tuning);
+// The guessed experts a round asks L2 for before a sparse MoE on the GPU of this table, a one-row round (its
+// guess_experts) and a round of more rows (its prefetch_experts); 0 without a table or where none says.
+int gemm_tuning_guess_experts(int tuning);
+int gemm_tuning_prefetch_experts(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -2518,11 +2529,10 @@ void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float
 void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, const bf16* router_b16,
                       const float* router_f32, const float* bias, bool sigmoid, int E, int H, float* scores,
                       cudaStream_t st);
-// Prefetch only immutable expert planes from private scores. Negative planes selects all top_k;
-// otherwise the bits choose gate/up codes/scales and down codes/scales for the guess_k best-scored experts
-// (KernelOptions::guess_k; 0 or less: all top_k).
+// Prefetch only immutable expert planes from private scores: of the n best-scored experts (0 or less: all top_k), the
+// planes the bits of `planes` name (gate|up codes 1, their scales 2, down codes 4, their scales 8).
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gu, const ExpertMat& down,
-                  int planes, int guess_k, cudaStream_t st);
+                  int planes, int n, cudaStream_t st);
 // Byte ranges for L2 (l2_warm): asks L2 for them on st and returns; changes no result.
 struct L2Ranges {
   const void* p[8] = {};

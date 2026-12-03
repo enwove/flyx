@@ -987,7 +987,26 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_int_choice_opt("expert_prefetch", &KernelOptions::expert_prefetch, {"0", "1", "2"}),
       kernel_whole_opt("guess", &KernelOptions::guess, 0, 15),
-      kernel_whole_opt("guess_k", &KernelOptions::guess_k),
+      {"guess_k",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->guess_k_given = true;
+         return parse_whole_val(key, val, &o->kernels.guess_k, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.kernels.guess_k != def.kernels.guess_k ? "guess_k=" + std::to_string(o.kernels.guess_k) : "";
+       }},
+      kernel_whole_opt("prefetch", &KernelOptions::prefetch, 0, 15),
+      {"prefetch_k",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.prefetch_k, err)) return false;
+         if (o->kernels.prefetch_k > 256) return *err = key + " takes 0 to 256", false;
+         o->prefetch_k_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.kernels.prefetch_k != def.kernels.prefetch_k ? "prefetch_k=" + std::to_string(o.kernels.prefetch_k)
+                                                               : "";
+       }},
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
@@ -1088,7 +1107,11 @@ const EnvAlias kEnvAliases[] = {
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
      [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
     {"FLYX_GUESS", "guess", [](BackendOptions* o, int v) { o->kernels.guess = v > 0 ? v & 15 : 0; }},
-    {"FLYX_GUESS_K", "guess_k", [](BackendOptions* o, int v) { o->kernels.guess_k = std::max(v, 0); }},
+    {"FLYX_GUESS_K", "guess_k",
+     [](BackendOptions* o, int v) {
+       o->kernels.guess_k = std::max(v, 0);
+       o->guess_k_given = true;
+     }},
     {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](BackendOptions* o, int v) { o->kernels.side_loop_msg = v != 0; }},
     {"FLYX_SIDE_COMPANION", "side_companion", [](BackendOptions* o, int v) { o->kernels.side_companion = v != 0; }},
     {"FLYX_SIDE_KV", "side_kv", [](BackendOptions* o, int v) { o->kernels.side_kv = v != 0; }},
@@ -1499,6 +1522,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
+    if (const int n = gemm_tuning_guess_experts(resolved.kernels.tuning); n > 0 && !resolved.guess_k_given)
+      resolved.kernels.guess_k = n;
+    if (const int n = gemm_tuning_prefetch_experts(resolved.kernels.tuning); n > 0 && !resolved.prefetch_k_given)
+      resolved.kernels.prefetch_k = n;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;

@@ -4831,6 +4831,11 @@ void env_aliases() {
               old.guess_k == 0 && old.side_loop_msg,
           "integers keep their old meanings");
   require(resolved(nullptr, {{"FLYX_SC_CLUSTER", "8"}, {"FLYX_GUESS", "-4"}}).kernels.guess == 0, "a negative guess");
+  // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
+  require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
+              resolved("guess_k=4", {}).guess_k_given && resolved(nullptr, {{"FLYX_GUESS_K", "4"}}).guess_k_given &&
+              resolved("prefetch_k=0", {}).prefetch_k_given && !resolved("prefetch_k=0", {}).guess_k_given,
+          "guess_k and prefetch_k given, by option or variable");
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
