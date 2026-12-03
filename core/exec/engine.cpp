@@ -5087,11 +5087,12 @@ std::string Engine::round_name(size_t i) const {
 }
 
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
+  std::lock_guard lock(session_mu_);
   // ABI 56 permits draft windows and their rollback policy to depend on the sequence capacity.
   if (model_->drafters() > 0) return full_session_;
   return plan::plan_for_capacity(api_, bm_, full_session_, capacity,
                                  ledger_.budget() ? budget_.sessions_room : UINT64_MAX, host_room(),
-                                 host_pageable_room());
+                                 host_pageable_budget_);
 }
 
 void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
@@ -5158,6 +5159,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   api_->memory(bm_, &held);
   dyn_.weights_at_load = held.weights;
   dyn_.lease_at_load = budget_.weights.bytes();
+  dyn_.workspace_at_load = budget_.workspace.bytes();
   dyn_.room_at_load = budget_.sessions_room;
   dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
   dyn_.host_pageable_at_load = host_pageable_budget_;
@@ -5188,6 +5190,7 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
 }
 
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {
+  std::lock_guard lock(session_mu_);
   const flyx_seq_layout& loaded = full_session_.layout;
   if (layout.method != loaded.method || layout.method_arg != loaded.method_arg ||
       layout.strata_from != loaded.strata_from)
@@ -5204,7 +5207,7 @@ bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out,
 bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, std::string* err) {
   static std::atomic<uint64_t> next_id{1};
   const auto owner = std::to_string(next_id++);
-  std::lock_guard<std::mutex> lock(session_mu_);
+  std::lock_guard lock(session_mu_);
   if (plan.size.host_mapped > plan.size.host) {
     *err = "backend session bill has host_mapped exceeding host";
     return false;
@@ -5313,6 +5316,7 @@ void Engine::observe_first_request(uint64_t snapshot_reserved) {
 }
 
 int Engine::sessions_that_fit() const {
+  std::lock_guard lock(session_mu_);
   uint64_t n = ledger_.budget() && budget_.session_bytes ? ledger_.available() / budget_.session_bytes : 1 << 20;
   if (budget_.session_host_bytes)
     n = std::min(n, host_ledger_.available() / budget_.session_host_bytes);
@@ -5328,6 +5332,7 @@ int Engine::sessions_that_fit() const {
 }
 
 std::string Engine::memory_report() const {
+  std::lock_guard lock(session_mu_);
   std::string r = ledger_.report() + " | one session (" + std::to_string(opt_.max_ctx) + " tokens) " +
                   gb(budget_.session_bytes);
   if (budget_.layout.device_positions < opt_.max_ctx)

@@ -15,7 +15,7 @@ Session::~Session() {
   }
 }
 
-bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure* failure) {
+bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFailure* failure) {
   if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "session already initialized", false;
   auto refused = [&](std::string why) {
@@ -23,7 +23,11 @@ bool Session::init(const plan::SessionPlan& plan, std::string* err, InitFailure*
     *err = std::move(why);
     return false;
   };
+  std::lock_guard admission_lock(e_->session_mu_);
   std::string why;
+  // A plan can have been selected before the permanent pass width changed. Charge the width seq_new_in will use.
+  plan::SessionPlan plan;
+  if (!e_->session_plan(requested.layout, &plan, &why)) return refused(std::move(why));
   if (!e_->reserve_session(plan, &lease_, &host_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
     return refused(std::move(why));
@@ -134,7 +138,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
                   : "relayout: the state came back at another position";
       api->seq_free(seq_);
       seq_ = nullptr;
-      e_->release_host_usage(to.size.host, to.size.host_mapped);
+      e_->release_host_usage(plan_.size.host, plan_.size.host_mapped);
       host_lease_.release();
       lease_.release();
       init_error_ = "the session is between layouts";

@@ -41,8 +41,14 @@ class Lease {
 class ResourceLedger {
  public:
   // budget 0: unknown (a CPU backend); every lease is granted.
-  void set_budget(uint64_t bytes) { budget_ = bytes; }
-  uint64_t budget() const { return budget_; }
+  void set_budget(uint64_t bytes) {
+    std::lock_guard lock(mu_);
+    budget_ = bytes;
+  }
+  uint64_t budget() const {
+    std::lock_guard lock(mu_);
+    return budget_;
+  }
   uint64_t used() const;
   uint64_t available() const;
   // A lease for `bytes` in `category` held by `owner`; on failure *why says

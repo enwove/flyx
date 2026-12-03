@@ -7,12 +7,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -144,6 +146,12 @@ bool g_warm_open = false;
 // refused, as the CUDA backend's allocator refuses it (the engine's own reserve is larger).  0: off.
 uint64_t g_ws_per_row = 0, g_ws_fixed = 0, g_open_weights = 0;
 int g_ws_rows = 0;
+std::function<void()> g_on_lower_prefill;
+uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
+flyx_plan* g_temp_plan = nullptr;
+uint64_t g_partial_lent_bytes = 0;
+bool g_partial_shrink = false;
+int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
 // On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
@@ -532,6 +540,17 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
     g_err = "bad row count";
     return -1;
   }
+  if (p->phase == FLYX_PHASE_PREFILL) {
+    if (auto before_lower = std::exchange(g_on_lower_prefill, {})) before_lower();
+    if (p->temporary && g_temp_row_bytes) {
+      const int rc = g_backend->lower(m, p, out);
+      if (rc == 0) {
+        g_temp_plan = *out;
+        g_temp_live_bytes = uint64_t(p->max_rows) * g_temp_row_bytes + (p->max_rows == 4096 ? g_temp_extra_bytes : 0);
+      }
+      return rc;
+    }
+  }
   if (g_split_ws_per_row && p->phase == FLYX_PHASE_PREFILL) {
     // The split's weights now (a residency change moves them) and the buffers of the widest prefill plan alive.
     flyx_memory_info mi{};
@@ -566,6 +585,21 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   const int rc = g_backend->lower(m, p, out);
   if (rc) g_err = g_backend->last_error();
   return rc;
+}
+
+void hook_plan_free(flyx_plan* p) {
+  if (p == g_temp_plan) {
+    g_temp_plan = nullptr;
+    g_temp_live_bytes = 0;
+  }
+  g_backend->plan_free(p);
+}
+
+int32_t hook_cold_routes(flyx_bmodel*, int32_t rows, double* out, int32_t count) {
+  g_widest_routes = std::max(g_widest_routes, int(rows));
+  for (int i = 0; i < count; ++i)
+    out[i] = std::max(0, g_model_experts - i) * (1.0 - std::pow(0.9999, rows));
+  return count;
 }
 
 int hook_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
@@ -677,8 +711,8 @@ int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
     *out = {};
     out->total = g_total_vram;
     out->free = g_free_vram;
-    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra;
-    out->workspace = g_split_ws_per_row ? uint64_t(g_ws_rows) * g_split_ws_per_row : 512ull << 20;
+    out->weights = g_target_bytes + uint64_t(kept) * g_expert_bytes + g_weights_extra - g_partial_lent_bytes;
+    out->workspace = (g_split_ws_per_row ? uint64_t(g_ws_rows) * g_split_ws_per_row : 512ull << 20) + g_temp_live_bytes;
     out->free = g_free_vram - std::min(g_free_vram, out->weights + out->workspace);
     out->reserve_floor = g_reserve_floor;
     return 0;
@@ -753,6 +787,13 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   if (experts < 0) return 0;  // asked only: nothing moves
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
+  if (to < now && std::exchange(g_partial_shrink, false)) {
+    --g_layer_experts.front();
+    out->pages = 1;
+    out->bytes = g_partial_lent_bytes = 2ull << 20;
+    g_err = "set_expert_residency: out of host memory after the first page (the test's)";
+    return FLYX_ERR_OOM;
+  }
   if (g_remap_refusals > 0 && to > now) {
     --g_remap_refusals;
     g_err = "set_expert_residency: the driver refused a remap (the test's)";
@@ -774,6 +815,11 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   }
   out->bytes = uint64_t(std::abs(to - now)) * g_expert_bytes;
   out->pages = uint32_t(out->bytes >> 21);
+  if (g_partial_lent_bytes) {
+    ++g_layer_experts.front();
+    out->bytes += std::exchange(g_partial_lent_bytes, 0);
+    ++out->pages;
+  }
   // The call's whole time, as the CUDA backend reports it: when g_fake_clock is active, advance the virtual clock by
   // the configured duration directly (zero wall-clock jitter); otherwise spin 1 ms as a fallback.
   if (g_fake_clock.load(std::memory_order_acquire)) {
@@ -994,6 +1040,11 @@ void reset_hooks() {
   g_est_session_more = 0;
   g_layer_bytes = 0;
   g_lower_oom_after_trim = 0;
+  g_on_lower_prefill = {};
+  g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
+  g_temp_plan = nullptr;
+  g_partial_shrink = false;
+  g_widest_routes = 0;
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
   g_link_rate_calls = 0;
@@ -3003,12 +3054,14 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
   setup();
   g_model_experts = 5;
   g_allocator_experts = 4;
+  g_seq_row_bytes = 16ull << 10;
   eo.backend_options = "";
   Engine e;
   if (!e.load(model, eo, &err)) return check(false, "request widths: load: " + err);
   if (!e.plan_dynamic()) return check(false, "request widths: plans off: " + e.plan_dynamic_off());
   Session s(&e);
   if (!s.init(&err)) return check(false, "request widths: session: " + err);
+  const auto narrow_bill = e.full_session();
   // The move a long prompt's plan makes: 2 experts and 1,024-row passes (forced here: the tiny model's experts weigh
   // too little for the prices to choose it; request_plan_test has the prices).
   Engine::PlanQuery q;
@@ -3024,6 +3077,8 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
             std::to_string(wide.device_positions) + " positions on the GPU)");
   wide.experts = 2;
   wide.rows = 1024;
+  wide.device_positions = s.plan().layout.device_positions;
+  wide.copies_host = s.plan().layout.copy_host;
   wide.in_place = false;
   wide.request_ms = 1e300;  // any placement the room gives
   const int seqs = g_seq_new_calls;
@@ -3036,6 +3091,11 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
             c.to.find("1024-row prefill passes") != std::string::npos,
         "to 2 experts and 1,024-row passes: the buffers and the session's sequence made for them (" + c.to + "; " +
             std::to_string(mi.workspace >> 20) + " MiB of buffers)");
+  flyx_seq_size resized{};
+  e.api()->seq_size(e.bmodel(), &s.plan().layout, &resized);
+  check(resized.device > narrow_bill.size.device && s.plan().size.device == resized.device &&
+            e.full_session().size.device == resized.device,
+        "widening rebills both the recreated sequence and the full-context admission plan");
   for (size_t i = 0; i < lengths.size(); ++i) {
     const int n = lengths[i], tail = n % 512;
     g_pass_rows.clear();
@@ -3098,6 +3158,193 @@ void request_widths(const std::string& model, flyx_backend_api* delegated) {
         "a width the device refuses: the move undone (" + c.why + ")");
   GenerateResult r;
   check(request(s, prompt_of(3000), 12, &r) == want[3], "after the refusal: the load's plan's tokens");
+}
+
+void set_profile_dir(const std::string& dir);
+
+void request_loan_admission(const std::string& model, flyx_backend_api* delegated) {
+  auto setup = [] {
+    reset_hooks();
+    g_expert_caps = g_mapped_experts = g_split_memory = true;
+    g_model_experts = 5;
+    g_allocator_experts = 4;
+    g_target_bytes = 1ull << 30;
+    g_expert_bytes = 256ull << 20;
+    g_split_ws_per_row = 1ull << 20;
+    g_temp_row_bytes = 56ull << 10;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 8ull << 10;
+    g_total_vram = 16ull << 30;
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  4 * g_expert_bytes + (992ull << 20);
+    g_max_prefill_rows = 8192;
+    g_pass_ms_fn = [](int rows, int) {
+      return rows == 512 ? 800 : rows == 1024 ? 1000 : rows == 2048 ? 1100 : rows == 4096 ? 1200 : 1300;
+    };
+    g_pass_ms_mock = true;
+  };
+  ScopedFakeClock clock;
+  delegated->set_expert_residency = hook_set_residency;
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 8192;
+  eo.kv_method = "exact";
+  eo.kv_ram = 32ll << 30;
+  eo.speculative = false;
+  eo.verbose = std::getenv("FLYX_TEST_VERBOSE") != nullptr;
+  std::string err;
+  {
+    const auto dir = std::filesystem::temp_directory_path() / ("flyx-loan-cache-" + std::to_string(os::process_id()));
+    std::filesystem::create_directories(dir);
+    const std::string old_dir = os::getenv_str(env::kStrataProfileDir);
+    set_profile_dir(dir.string());
+    setup();
+    {
+      Engine cold;
+      check(cold.load(model, eo, &err), "prime the loan pass cache: " + err);
+    }
+    bool edited = false;
+    for (const auto& f : std::filesystem::directory_iterator(dir)) {
+      if (f.path().filename().string().rfind("loan-passes-", 0) != 0) continue;
+      std::vector<std::string> lines;
+      {
+        std::ifstream in(f.path());
+        for (std::string line; std::getline(in, line);) {
+          if (!edited && line.rfind("ws ", 0) == 0) {
+            const auto bytes = line.find(' ', 3) + 1;
+            line.replace(bytes, line.find(' ', bytes) - bytes, "18446744073709551615");
+            edited = true;
+          }
+          lines.push_back(std::move(line));
+        }
+      }
+      std::ofstream out(f.path());
+      for (const auto& line : lines) out << line << '\n';
+    }
+    setup();
+    {
+      Engine warm;
+      const bool loaded = warm.load(model, eo, &err);
+      check(edited && loaded && std::count(g_pass_rows.begin(), g_pass_rows.end(), 8192) > 0,
+            "a cache with an impossible workspace size is discarded and reprobed");
+    }
+    set_profile_dir(old_dir);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+
+  setup();
+  delegated->expert_cold_routes = hook_cold_routes;
+  Engine e;
+  if (!e.load(model, eo, &err, 2) || !e.plan_dynamic())
+    return check(false, "loan admission setup: " + err + " " + e.plan_dynamic_off());
+  check(g_widest_routes == 8192, "cold-route sampling reaches a supported 8192-row pass");
+  delegated->expert_cold_routes = nullptr;
+
+  Session owner(&e);
+  if (!owner.init(&err)) return check(false, "loan admission session: " + err);
+  const int experts_at_load = e.plan_facts(owner.plan()).experts;
+  const uint64_t room_at_load = e.budget().sessions_room;
+  const uint64_t ws_at_load = e.budget().workspace.bytes();
+  if (e.prefill_chunk() != 512 || experts_at_load < 3)
+    return check(false, "loan admission fixture requires 512-row passes with room to lend");
+  Engine::PlanQuery q;
+  q.prompt = 4096;
+  q.expected_length = 4097;
+  q.session_rows = owner.seq_rows();
+  auto wide = e.plan_estimate(q, owner.plan());
+  wide.rows = 1024;
+  wide.experts = experts_at_load - 2;
+  wide.device_positions = owner.plan().layout.device_positions;
+  wide.copies_host = owner.plan().layout.copy_host;
+  wide.in_place = false;
+  wide.request_ms = 1e300;
+  Engine::PlanChange changed;
+  if (!e.plan_move(owner, wide, {}, "test: widen before loan", &changed) || e.prefill_chunk() != 1024)
+    return check(false, "loan admission fixture failed to widen: " + changed.why);
+  const uint64_t room_wide = room_at_load + 2 * g_expert_bytes - (e.budget().workspace.bytes() - ws_at_load);
+  check(e.budget().sessions_room == room_wide && room_wide >= 2 * e.full_session().size.device,
+        "the permanent width leaves two full-context session bills");
+
+  constexpr uint64_t free_before_loan = 120ull << 20;
+  if (e.ledger().available() <= free_before_loan) return check(false, "loan fixture needs additional VRAM slack");
+  auto fill = e.ledger().reserve("test", "other allocations", e.ledger().available() - free_before_loan, &err);
+  if (!fill) return check(false, "loan fixture reserve: " + err);
+  e.generation_began();
+  auto open = [&](int expected_rows) {
+    bool loaned = false;
+    const auto rc = e.open_request(owner, 0, 4096, true, &loaned, &err);
+    check(rc == 0 && loaned && e.active_prefill_chunk(owner) == expected_rows,
+          "loan takes " + std::to_string(expected_rows) + " rows (" + err + ")");
+  };
+
+  // Once the lend has freed the weight lease, session admission must wait for the workspace and return reserve.
+  auto bill = e.full_session();
+  bill.size.device = free_before_loan + 1;
+  std::future<bool> admission;
+  g_on_lower_prefill = [&] {
+    std::promise<void> attempting;
+    auto started = attempting.get_future();
+    admission = std::async(std::launch::async, [&, attempting = std::move(attempting)]() mutable {
+      attempting.set_value();
+      Lease device, host;
+      std::string why;
+      const bool ok = e.reserve_session(bill, &device, &host, &why);
+      if (ok) e.release_host_usage(bill.size.host, bill.size.host_mapped);
+      return ok;
+    });
+    started.wait();
+    admission.wait_for(std::chrono::milliseconds(250));
+  };
+  open(4096);
+  check(admission.valid() && !admission.get(), "admission during a lend cannot spend the pages needed for return");
+  check(e.ledger().available() == free_before_loan, "a loan holds the difference between lent pages and workspace");
+  e.end_prefill_loan(owner, false);
+  check(e.budget().sessions_room == room_wide, "a lend and return preserve the permanent workspace adjustment");
+
+  const auto base_pages = g_layer_experts;
+  g_partial_shrink = true;
+  open(2048);
+  check(!g_partial_shrink && g_layer_experts == base_pages,
+        "a narrower candidate at the base count reconciles pages from the partial OOM");
+  e.end_prefill_loan(owner, false);
+  check(g_layer_experts == base_pages, "the original physical expert placement is present after backoff and return");
+
+  g_temp_extra_bytes = 512ull << 20;
+  open(2048);
+  check(e.ledger().used() <= e.ledger().budget(), "an oversized actual workspace is refused and retried");
+  e.end_prefill_loan(owner, false);
+  g_temp_extra_bytes = 0;
+  fill.release();
+
+  // A second generation can fetch the old shared plan after the final sole-generation check unless admission
+  // is held through lowering and publication. Record whether it obtained the plan while replacement was paused.
+  std::future<void> other;
+  bool fetched_during_move = false;
+  Session incoming(&e);
+  if (incoming.init(&err)) {
+    g_on_lower_prefill = [&] {
+      std::promise<void> attempting;
+      auto started = attempting.get_future();
+      other = std::async(std::launch::async, [&, attempting = std::move(attempting)]() mutable {
+        attempting.set_value();
+        e.generation_began();
+        e.active_prefill_plan(incoming);
+        e.generation_ended();
+      });
+      started.wait();
+      fetched_during_move = other.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
+    };
+    auto narrow = wide;
+    narrow.rows = 512;
+    narrow.in_place = true;
+    check(e.plan_move(owner, narrow, {}, "test: width only", &changed) && e.prefill_chunk() == 512,
+          "the width-only admission fixture changes the shared plan");
+    check(other.valid() && !fetched_during_move, "a generation cannot fetch a prefill plan during replacement");
+    if (other.valid()) other.get();
+  } else {
+    check(false, "width-only admission session: " + err);
+  }
+  e.generation_ended();
 }
 
 // A long context, its sessions' K/V in host memory: a candidate's session takes all the room it is given (more positions
@@ -5502,6 +5749,7 @@ int main(int argc, char** argv) {
   delegated.open = hook_open;
   delegated.close = hook_close;
   delegated.lower = hook_lower;
+  delegated.plan_free = hook_plan_free;
   delegated.memory = hook_memory;
   delegated.trim = hook_trim;
   delegated.seq_size = hook_size;
@@ -5559,6 +5807,7 @@ int main(int argc, char** argv) {
     request_widths(model, &delegated);
     request_widths_long(model);
     request_admission(model, &delegated);
+    request_loan_admission(model, &delegated);
     return flyx::test::finish("elastic_load_test --plans");
   }
   if (widths_only) {
