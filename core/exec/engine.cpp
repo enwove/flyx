@@ -4727,8 +4727,29 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // load, which fits from the caller's caps again.
     if (ok && cost_drafted && probe == Probe::none) {
       flyx_seq_size sz{};
-      const int plain_switch =
-          api_->seq_size(bm_, &budget_.layout, &sz) == 0 ? std::min(sz.strata_from, budget_.layout.max_ctx) : -1;
+      int plain_switch = -1;
+      if (api_->seq_size(bm_, &budget_.layout, &sz) == 0) {
+        plain_switch = std::min(sz.strata_from, budget_.layout.max_ctx);
+      } else {
+        // Reuse an already-validated explicit switch if present; otherwise fail before teardown so the drafter
+        // cannot reopen at its own unfrozen precision boundary.
+        const std::string pinned = interfaces::backend_opt_get(clean_backend_opts, "strata_from");
+        int parsed = -1;
+        if (!pinned.empty() && std::sscanf(pinned.c_str(), "%d", &parsed) == 1 && parsed >= 0) {
+          plain_switch = std::min(parsed, budget_.layout.max_ctx);
+        } else if (budget_.layout.strata_from > 0) {
+          plain_switch = std::min(budget_.layout.strata_from, budget_.layout.max_ctx);
+        } else if (budget_.layout.strata_from == FLYX_STRATA_AT_ZERO) {
+          plain_switch = 0;
+        } else {
+          const std::string detail = api_->last_error() ? api_->last_error() : "seq_size failed";
+          tear_down();
+          model_ = std::move(cost_drafted);
+          opt_.lookup = cost_lookup;
+          *err = "cost switch: failed to query plain target's K/V switch: " + detail;
+          return false;
+        }
+      }
       plans_.free(api_);
       if (bm_) {
         api_->close(bm_);
@@ -4748,12 +4769,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       opt_.vision_device = b.vision_device;
       load_adjustments_ = b.adjustments;
       clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, "strata_from");
-      if (plain_switch >= 0) {
-        const auto handed = std::to_string(plain_switch);
-        clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + handed;
-        upsert_adj("strata_from", "auto", handed,
-                   "K/V read exactly up to " + handed + " tokens, plain decoding's switch (the cost fit)");
-      }
+      const auto handed = std::to_string(plain_switch);
+      clean_backend_opts += std::string(clean_backend_opts.empty() ? "" : ",") + "strata_from=" + handed;
+      upsert_adj("strata_from", "auto", handed,
+                 "K/V read exactly up to " + handed + " tokens, plain decoding's switch (the cost fit)");
       log::info("flyx: cost switch: plain decoding's switch at %d; the drafter's load takes it", plain_switch);
       cost_placed = false;
       cost_switch_pinned = false;

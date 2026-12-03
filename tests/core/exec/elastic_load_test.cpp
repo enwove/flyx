@@ -6710,6 +6710,104 @@ void test_offload_policy_reopen_invariants(const std::string& model, flyx_backen
                 std::to_string(g_open_calls) + ", adj=" + std::to_string(has_ep_adj) +
                 ", opts=" + g_opaque_options + "): " + err);
     }
+    {  // (d1) Fresh probe handoff: seq_size fails right after freeze_auto_switch validated strata_from=1536.
+       //      Must preserve the already-validated 1536 switch instead of stripping strata_from and opening at 3072.
+      std::filesystem::remove_all(h1_dir, ec);
+      std::filesystem::create_directories(h1_dir, ec);
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 1000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      static bool s_fail_handoff = false;
+      static int s_handoff_fails = 0;
+      static int (*s_orig_sz)(flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size*) = nullptr;
+      s_fail_handoff = false;
+      s_handoff_fails = 0;
+      auto* orig_pf = delegated->plan_facts;
+      s_orig_sz = delegated->seq_size;
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts*) -> int {
+        if (g_open_calls == 1) {
+          g_measured = 3072;
+          s_fail_handoff = true;
+        }
+        return -1;
+      };
+      delegated->seq_size = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+        if (s_fail_handoff && g_open_calls == 1) {
+          ++s_handoff_fails;
+          g_err = "injected handoff seq_size failure";
+          return -1;
+        }
+        return s_orig_sz(m, l, out);
+      };
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->plan_facts = orig_pf;
+      delegated->seq_size = s_orig_sz;
+      const int eff_strata = loaded ? placed_strata(e) : -1;
+      check(loaded && s_handoff_fails >= 1 && eff_strata == 1536 &&
+                g_opaque_options.find("strata_from=1536") != std::string::npos,
+            "fresh probe handoff seq_size failure reuses already-validated strata_from=1536 (loaded=" +
+                std::to_string(loaded) + ", fails=" + std::to_string(s_handoff_fails) +
+                ", eff=" + std::to_string(eff_strata) + ", opts=" + g_opaque_options + "): " + err);
+    }
+    {  // (d2) Fresh probe handoff: seq_size fails during freeze_auto_switch too so no validated switch exists.
+       //      Must fail the load instead of stripping strata_from and opening unfrozen at 3072.
+      std::filesystem::remove_all(h1_dir, ec);
+      std::filesystem::create_directories(h1_dir, ec);
+      setup_h1_cost(1536, [](int dk, int w, bool) { return (dk == 0 && w == 0) ? 2000 : 1000; });
+      EngineOptions eo = base_opts();
+      eo.max_ctx = 4096;
+      eo.prefill_chunk = 0;
+      eo.kv_method = "auto";
+      eo.lookup = false;
+      eo.lookup_given = true;
+      eo.backend_options = "cost_fit=on,cost_switch=on";
+      static bool s_fail_after_adv = false;
+      static int s_adv_sz_fails = 0;
+      static int (*s_orig_sz2)(flyx_bmodel*, const flyx_seq_layout*, flyx_seq_size*) = nullptr;
+      static int (*s_orig_prep)(flyx_bmodel*, const flyx_seq_layout*, const flyx_strata_request*,
+                                flyx_strata_report*) = nullptr;
+      s_fail_after_adv = false;
+      s_adv_sz_fails = 0;
+      auto* orig_pf = delegated->plan_facts;
+      s_orig_sz2 = delegated->seq_size;
+      s_orig_prep = delegated->prepare_strata_advice;
+      delegated->prepare_strata_advice = [](flyx_bmodel* m, const flyx_seq_layout* l, const flyx_strata_request* r,
+                                            flyx_strata_report* o) -> int {
+        if (g_open_calls == 1) {
+          g_measured = 3072;
+          s_fail_after_adv = true;
+        }
+        return s_orig_prep ? s_orig_prep(m, l, r, o) : -1;
+      };
+      delegated->plan_facts = [](flyx_bmodel*, flyx_plan_facts*) -> int { return -1; };
+      delegated->seq_size = [](flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out) -> int {
+        if (s_fail_after_adv && g_open_calls == 1) {
+          ++s_adv_sz_fails;
+          g_err = "injected unfrozen handoff seq_size failure";
+          return -1;
+        }
+        return s_orig_sz2(m, l, out);
+      };
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(packed_dflash, eo, &err);
+      delegated->prepare_strata_advice = s_orig_prep;
+      delegated->plan_facts = orig_pf;
+      delegated->seq_size = s_orig_sz2;
+      check(!loaded && s_adv_sz_fails >= 1 &&
+                err.find("injected unfrozen handoff seq_size failure") != std::string::npos,
+            "fresh probe handoff seq_size failure without validated switch fails load instead of unfreezing precision "
+            "(loaded=" +
+                std::to_string(loaded) + ", fails=" + std::to_string(s_adv_sz_fails) +
+                ", opts=" + g_opaque_options + "): " + err);
+    }
     set_strata_dir(prev_dir);
     std::filesystem::remove_all(h1_dir, ec);
   }
