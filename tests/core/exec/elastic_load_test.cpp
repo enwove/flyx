@@ -6301,6 +6301,50 @@ void test_offload_drafter_policy(const std::string& model, flyx_backend_api* del
                   ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
                   ", n_lw=" + std::to_string(e.lookup_widths().size()) + "): " + err);
       }
+      {  // (3) Same unequal-context candidates (dflash2 ctx=5120, mtp ctx=4096), but restoring the longest candidate
+         //     (dflash2) fails descriptor open: must propagate the restore error instead of reopening mtp with
+         //     dflash2's saved lookup state and reporting success.
+        int mtp_lookup_timed = 0;
+        setup_rec_lk(
+            640ull << 20, 768ull << 20,
+            [&](int dk, int w, bool) {
+              if (dk == 0 && w == 0) return 2000;
+              if (dk == 0) {
+                if (g_opened_dflash) return w <= 3 ? 100 : 50000;
+                if (g_opened_mtp) {
+                  ++mtp_lookup_timed;
+                  return 50000;
+                }
+              }
+              return 100;
+            });
+        int restore_fails = 0;
+        ScopedOpenModelForTest hook(
+            [&](const ModelFile& f, const interfaces::ModelOptions& mo,
+                std::string* e) -> std::unique_ptr<interfaces::Model> {
+              if (g_open_calls >= 2 && mo.drafter == "dflash2") {
+                ++restore_fails;
+                if (e) *e = "injected longest-candidate restore failure";
+                return nullptr;
+              }
+              return interfaces::open_model(f, mo, e);
+            });
+        EngineOptions eo = base_opts();
+        eo.max_ctx = 8192;
+        eo.kv_ram = 0;
+        eo.lookup = true;
+        eo.lookup_given = false;
+        Engine e;
+        std::string rerr;
+        const bool loaded = e.load(packed_rec_lk, eo, &rerr);
+        check(!loaded && mtp_lookup_timed > 0 && restore_fails == 1 &&
+                  rerr.find("injected longest-candidate restore failure") != std::string::npos,
+              "longest-candidate restore descriptor failure propagates error instead of reopening shorter candidate "
+              "(loaded=" +
+                  std::to_string(loaded) + ", drafter=" + std::string(e.drafter()) +
+                  ", mtp_lk=" + std::to_string(mtp_lookup_timed) +
+                  ", restore_fails=" + std::to_string(restore_fails) + "): " + rerr);
+      }
       std::error_code ec;
       std::filesystem::remove(packed_rec_lk, ec);
     }

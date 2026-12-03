@@ -3742,7 +3742,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   // The next drafter of the list that opens, else back to the longest loaded, else none (true: a load to make).  Each
   // drafter's load has the AUTO probe's whole budget: a load set aside spends none of the one kept.
-  auto next_or_longest = [&]() -> bool {
+  auto next_or_longest = [&](std::string* why_out = nullptr) -> bool {
     strata_spent_ms_ = 0;
     std::vector<LoadAdjustment> kept = load_adjustments_;
     std::erase_if(kept, [](const LoadAdjustment& a) { return a.kind == "draft_weights" || a.kind == "lookup"; });
@@ -3752,12 +3752,16 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         lookup_max_width_ = req_lookup_max_width;
         return true;
       }
-    settled = true;  // the load to make is the last
     const Drafted* longest = nullptr;
     for (const Drafted& d : drafted)
       if (!longest || d.ctx > longest->ctx) longest = &d;
     if (!longest) {
-      if (!draft_with("none", req_dw, kept)) return false;
+      std::string why;
+      if (!draft_with("none", req_dw, kept, &why)) {
+        if (why_out) *why_out = std::move(why);
+        return false;
+      }
+      settled = true;  // the load to make is the last
       opt_.lookup = req_lookup;
       lookup_max_width_ = req_lookup_max_width;
       drafter_named = false;  // none, chosen by the load: it may shorten prefill passes as for any file
@@ -3767,6 +3771,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       return true;
     }
     const Drafted back = *longest;
+    std::string why;
+    if (!draft_with(back.drafter, back.dw, back.adjustments, &why)) {
+      if (why_out) *why_out = std::move(why);
+      return false;
+    }
+    settled = true;  // the load to make is the last
     vdev = back.vdev;
     opt_.vision_device = back.vision_device;
     ple_placement = back.ple_placement;
@@ -3775,7 +3785,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     // Re-evaluate offload pruning on the final settled reload so in-place pruned drafter/lookup widths are not restored.
     offload_drafter_checked.clear();
     offload_lookup_checked.clear();
-    return draft_with(back.drafter, back.dw, back.adjustments);
+    return true;
   };
   // Another drafter of the file's list: the fit's state back at its start (the caller's caps, no probe, no retry, the
   // placed joint step not taken), the drafter's own fit before its open.  The splits and prefill passes the drafter
@@ -3819,8 +3829,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (drafter_changed) on_drafter_changed();
     fit_before_open();
   };
-  auto advance = [&]() -> bool {
-    if (!next_or_longest()) return false;
+  auto advance = [&](std::string* why_out = nullptr) -> bool {
+    if (!next_or_longest(why_out)) return false;
     restart_fit(/*drafter_changed=*/true);
     return true;
   };
@@ -4888,7 +4898,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       tear_down();
       log::warn("flyx: the model file's drafter %s loads only beside a split found by probing; trying the next",
                 opt_.drafter.c_str());
-      if (advance()) continue;
+      std::string why;
+      if (advance(&why)) continue;
+      *err = why.empty() ? "failed to open next recommended drafter descriptor" : why;
+      return false;
     }
     // If in-place set_expert_residency reduced resident experts after initial calibration, refresh round and lookup
     // timings at the post-move residency before offload evaluation and runtime adaptive scheduling use them.
@@ -5605,7 +5618,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       const bool last = !gpu_cut || next_drafter == later_drafters.size();
       if (!(last && longer)) {
         tear_down();
-        advance();  // a later drafter, or back to the longest: this one at least
+        std::string why;
+        if (!advance(&why)) {
+          *err = why.empty() ? "failed to restore recommended drafter descriptor" : why;
+          return false;
+        }
         continue;
       }
       settled = true;
