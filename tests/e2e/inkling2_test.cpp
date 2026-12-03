@@ -2895,6 +2895,7 @@ struct LoanMockState {
   uint64_t free_vram = 0;
   uint64_t base_weights = 2ull << 30;
   uint64_t expert_bytes = 512ull << 20;
+  uint64_t extra_growth = 0;
   uint64_t ws_fixed = 32ull << 20;
   uint64_t ws_per_row = 1ull << 20;
   uint64_t session_bytes = 64ull << 20;
@@ -2956,6 +2957,7 @@ struct LoanMockState {
     // (160 MiB < 256 MiB delta to 512-row workspace, so base prefill settles at 256 rows while 2 sessions fit).
     free_vram = reserve + base_weights + 2 * expert_bytes + ws_for(256) + 2 * session_bytes + (32ull << 20);
     current_experts = 2;
+    extra_growth = 0;
     max_prefill_rows = max_rows;
     seq_max_rows = 0;
     refuse_seq_rows = 0;
@@ -3086,6 +3088,7 @@ int loan_mock_memory(flyx_bmodel*, flyx_memory_info* out) {
   }
   out->total = g_loan_mock.total_vram;
   out->weights = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes;
+  if (g_loan_mock.current_experts == 1) out->weights -= g_loan_mock.extra_growth;
   out->workspace = g_loan_mock.base_ws + g_loan_mock.loan_ws;
   out->granularity = g_loan_mock.granularity;
   const uint64_t used = out->weights + out->workspace + g_loan_mock.live_session_bytes;
@@ -3910,11 +3913,14 @@ void test_prefill_loans_exec(const std::string& model_path) {
       bool scratch_fails = false, limits_fail = false, legacy_option = false;
       int switch_at = 969, cap = 512, oom_above = 0, pcie_width = 16;
       std::optional<bool> seed_moved;
+      uint64_t more_room = 0;
+      std::vector<int> loan_rows;
     };
     auto load_probe = [&](const ProbeCase& c, const std::vector<int>& widths, bool ran_wide) {
       g_loan_mock.reset(c.cap);
       g_loan_mock.session_switch = c.switch_at;
       g_loan_mock.oom_above_rows = c.oom_above;
+      g_loan_mock.free_vram += c.more_room;
       g_loan_mock.pcie_width = c.pcie_width;
       g_loan_mock.refuse_seq_rows = c.scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
       g_loan_mock.refuse_seq_limits = c.limits_fail;
@@ -3932,6 +3938,12 @@ void test_prefill_loans_exec(const std::string& model_path) {
         check((!g_loan_mock.residency_history.empty()) == *c.seed_moved, "residency seed cache follows the link");
       if (c.oom_above && ran_wide)
         check(g_loan_mock.moves.find("x+") != std::string::npos, "the widest temporary workspace was refused");
+      if (!c.loan_rows.empty()) {
+        std::vector<int> timed;
+        for (const auto& call : g_loan_mock.prefill_calls)
+          if (call.is_loan) timed.push_back(call.rows);
+        check(timed == c.loan_rows, "a resumed loan probe times only the missing width");
+      }
       return e.loan_pass_times().widths() == widths && timed_wide == ran_wide &&
              g_loan_mock.opened_dense_layers == c.dense;
     };
@@ -3960,6 +3972,51 @@ void test_prefill_loans_exec(const std::string& model_path) {
           "loan probe measures 512 rows before the 1024-row workspace is refused");
     check(load_probe(narrow_prefix, wide, false),
           "loan probe caches the measured prefix after wider workspace OOM");
+    const ProbeCase recovered{.dense = 2, .cap = 1024, .more_room = 64ull << 20, .loan_rows = {1024}};
+    check(load_probe(recovered, {256, 512, 1024}, true),
+          "a loan prefix extends when the same placement has more device room");
+    check(load_probe({.dense = 2, .cap = 1024, .more_room = 64ull << 20}, {256, 512, 1024}, false),
+          "the extended ladder is cached");
+
+    const auto another_model = dir / "second-model.gguf";
+    fs::copy_file(model_path, another_model, fs::copy_options::overwrite_existing);
+    size_t growth_before = 0, rates_before = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      growth_before += name.starts_with("residency-growth-");
+      rates_before += name.starts_with("residency-seed-");
+    }
+    {
+      g_loan_mock.reset(256);
+      g_loan_mock.extra_growth = 32ull << 20;
+      Engine e;
+      std::string err;
+      check(e.load(another_model.string(), make_opts("auto"), &err), "load a second model on the same link: " + err);
+      check(g_loan_mock.residency_history == std::vector<int>({1, 2}),
+            "a second model measures its own growth allowance on a warm link");
+    }
+    size_t growth_after = 0, rates_after = 0;
+    bool measured_growth = false;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename().string();
+      rates_after += name.starts_with("residency-seed-");
+      if (!name.starts_with("residency-growth-")) continue;
+      ++growth_after;
+      std::ifstream in(entry.path());
+      std::string key;
+      uint64_t bytes = 0;
+      std::getline(in, key);
+      measured_growth |= bool(in >> bytes) && bytes == (32ull << 20);
+    }
+    check(growth_after == growth_before + 1 && measured_growth && rates_after == rates_before,
+          "the second model saves its measured allowance beside the existing link rates");
+    {
+      g_loan_mock.reset(256);
+      Engine e;
+      std::string err;
+      check(e.load(another_model.string(), make_opts("auto"), &err) && g_loan_mock.residency_history.empty(),
+            "the second model can reuse its own saved growth allowance: " + err);
+    }
     for (const auto& entry : fs::directory_iterator(dir)) {
       if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
       std::ifstream in(entry.path());

@@ -170,6 +170,7 @@ uint64_t g_temp_row_bytes = 0, g_temp_extra_bytes = 0, g_temp_live_bytes = 0;
 flyx_plan* g_temp_plan = nullptr;
 uint64_t g_partial_lent_bytes = 0;
 bool g_partial_shrink = false;
+bool g_probe_remap_failure = false;
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
@@ -597,6 +598,7 @@ int hook_lower(flyx_bmodel* m, const flyx_program* p, flyx_plan** out) {
   }
   if (p->phase == FLYX_PHASE_PREFILL) {
     if (auto before_lower = std::exchange(g_on_lower_prefill, {})) before_lower();
+    if (g_probe_remap_failure && p->max_rows == 1024) return FLYX_ERR_OOM;
     if (p->temporary && g_temp_row_bytes) {
       const int rc = g_backend->lower(m, p, out);
       if (rc == 0) {
@@ -852,6 +854,10 @@ int hook_set_residency(flyx_bmodel*, int32_t experts, flyx_residency_cost* out) 
   if (experts < 0) return 0;  // asked only: nothing moves
   const int now = g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts;
   const int to = std::clamp(int(experts), 0, g_model_experts);
+  if (to < now && std::exchange(g_probe_remap_failure, false)) {
+    g_err = "set_expert_residency: mapping the first page back failed";
+    return -1;  // no page count, and the weight and base workspace bills still match
+  }
   if (to < now && std::exchange(g_partial_shrink, false)) {
     --g_layer_experts.front();
     out->pages = 1;
@@ -1120,6 +1126,7 @@ void reset_hooks() {
   g_temp_row_bytes = g_temp_extra_bytes = g_temp_live_bytes = g_partial_lent_bytes = 0;
   g_temp_plan = nullptr;
   g_partial_shrink = false;
+  g_probe_remap_failure = false;
   g_widest_routes = 0;
   g_link_rate_bytes_per_ms = 0;
   g_link_rate_rc = 0;
@@ -1500,6 +1507,22 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
               std::to_string(std::get<4>(m1_cold)) + "): " + std::get<6>(m1_cold));
     check(!least_tokens.empty() && std::get<5>(m1_cold) == least_tokens,
           "pass compute cold load (moe_nvfp4=1): tokens identical to baseline");
+
+    {
+      auto eo = setup(4096);
+      eo.backend_options = "strata_profile=nocache";
+      g_link_rate_bytes_per_ms = 16e6;
+      g_pass_ms = linear;
+      g_pass_ms_mock = true;
+      g_probe_remap_failure = true;
+      Engine e;
+      err.clear();
+      const bool loaded = e.load(model, eo, &err);
+      g_pass_ms_mock = false;
+      check(loaded && !g_probe_remap_failure && g_open_calls == 2 && int(g_used_experts) - 1 == 19 &&
+                e.prefill_chunk() == 512,
+            "pass compute reopens after an indeterminate remap with zero reported pages: " + err);
+    }
     const auto m1_warm = run_mode("moe_nvfp4=1", linear);
     check(std::get<0>(m1_warm) && std::get<1>(m1_warm) == 19 && std::get<2>(m1_warm) == 512 &&
               std::get<3>(m1_warm) == 1 && std::get<4>(m1_warm) == 0,

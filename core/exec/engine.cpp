@@ -3986,10 +3986,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         const int active_experts = resident_experts >= 0 ? resident_experts : now.experts_per_layer;
         int temp_experts = active_experts;
         bool moved_experts = false;
+        bool residency_failed = false;
         auto lend_expert = [&] {
           if (!fit_experts || temp_experts <= 0 || !api_->set_expert_residency) return false;
           flyx_residency_cost cost{};
           const int rc = api_->set_expert_residency(bm_, temp_experts - 1, &cost);
+          // An error other than a room refusal can leave the address space unusable before publishing any pages.
+          residency_failed = rc < 0 && rc != FLYX_ERR_OOM;
           moved_experts |= rc == 0 || cost.pages > 0;
           if (rc != 0) return false;
           --temp_experts;
@@ -4151,8 +4154,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           clean_backend_opts = std::move(had_options);
           load_adjustments_ = had_adjustments;
         }
-        bool restored = true;
-        if (!changed && grew_workspace) {
+        bool restored = !residency_failed;
+        if (!changed && restored && grew_workspace) {
           // All wider plans and scratch sequences are gone. Lower the open's own width again so its workspace
           // follows it down before reclaiming the expert pages.
           flyx_plan* base = nullptr;
