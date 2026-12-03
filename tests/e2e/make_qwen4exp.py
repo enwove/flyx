@@ -19,7 +19,7 @@ from make_gguf import F8_E4M3, _retype, e4m3_codes, nvfp4_blocks
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,
-                   experts=4, index_heads=2):
+                   experts=4, index_heads=2, index_dim=None):
     p = f"blk.{block_idx}."
     W = C * H
 
@@ -52,10 +52,11 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
     add_norm(p + "attn_q_norm.weight", D)
     add_norm(p + "attn_k_norm.weight", D)
     if include_unused_indexer:
-        add_mat(p + "indexer.q_proj.weight", (index_heads * D, H), H ** -0.5)
-        add_mat(p + "indexer.k_proj.weight", (D, H), H ** -0.5)
-        add_norm(p + "indexer.q_norm.weight", D)
-        add_norm(p + "indexer.k_norm.weight", D)
+        dim = D if index_dim is None else index_dim
+        add_mat(p + "indexer.q_proj.weight", (index_heads * dim, H), H ** -0.5)
+        add_mat(p + "indexer.k_proj.weight", (dim, H), H ** -0.5)
+        add_norm(p + "indexer.q_norm.weight", dim)
+        add_norm(p + "indexer.k_norm.weight", dim)
 
     if not experts:  # a dense FFN's, which the caller adds
         return
@@ -885,7 +886,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         keys += [("u32", "attention.indexer.head_count", 4), ("u32", "attention.indexer.key_length", DI),
                  ("u32", "attention.indexer.top_k", 8)]
         keys.append(("arr", "attention.compress_ratios",
-                     [4 if (i + 1) % interval == 0 else 0 for i in range(layers)] + ([0] if mtp else [])))
+                     [4 if (i + 1) % interval == 0 else 0 for i in range(layers)] + ([4 if hc and dense else 0] if mtp else [])))
     if dense:
         keys.append(("u32", "feed_forward_length", dense))
     else:
@@ -1001,8 +1002,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         if not hc:
             _add_plain_mtp_block(t, p, H, D, dense, 16, 2, rng)
         elif dense:
-            _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, include_unused_indexer=False, heads=16,
-                           kv_heads=2, experts=0)
+            _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, heads=16, kv_heads=2, experts=0, index_heads=4,
+                           index_dim=DI)
         else:
             _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, heads=16, kv_heads=2, experts=experts,
                            index_heads=4)

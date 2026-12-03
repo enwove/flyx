@@ -292,6 +292,8 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     const auto& b = d.blocks[i];
     if (o.gpu_layers != INT_MAX && b.kind == FLYX_BLOCK_MTP) {
       draft.at(size_t(b.mtp.attn)) = draft.at(size_t(b.mtp.mlp)) = 1;
+      if (b.mtp.has_hc)
+        for (int hc : {b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head}) draft.at(size_t(hc)) = 1;
     }
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;

@@ -1903,6 +1903,12 @@ const char* held_precision(const std::vector<const Lin*>& lins) {
 }
 
 
+DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options) {
+  return resolve_hc_quant(options, options.packed_blocks && options.hc_quant < 0
+                                       ? target_quant(d, draft, options.packed_blocks)
+                                       : TargetQuant::kFloat);
+}
+
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -2061,7 +2067,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         break;
       }
       case FLYX_BLOCK_HC:
-        put_block(m, i, bind_hc(L, b.hc, hc_dq));
+        put_block(m, i, bind_hc(layers, b.hc, hc_dq));
         break;
       case FLYX_BLOCK_HEAD: {
         HeadBlock h;

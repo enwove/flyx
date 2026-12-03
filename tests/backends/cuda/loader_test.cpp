@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,8 +27,10 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "core/modelfile/readers.h"
 #include "core/plan/budget.h"
 #include "core/speculation/calibrate.h"
+#include "models/qwen4exp/qwen4exp.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -2872,6 +2875,133 @@ void staging_rollover() {
   }
 }
 
+void qwen4_stream_estimate(bool hc) {
+  constexpr int h = 64, c = 4, r = 32;
+  std::vector<uint16_t> values(c * h * r, 0x3f80);
+  std::vector<flyx_tensor_view> tensors;
+  tensors.reserve(32);
+  std::vector<flyx_weight> weights;
+  auto weight = [&](int rows, int cols) {
+    tensors.push_back({"projection", FLYX_DT_BF16, 2, {rows, cols}, values.data(),
+                       size_t(rows) * cols * sizeof(uint16_t)});
+    weights.push_back({&tensors.back()});
+    return int(weights.size() - 1);
+  };
+  std::vector<flyx_block> blocks;
+  auto mix = [&] {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_HC;
+    b.hc.phase = FLYX_HC_MIX;
+    b.hc.hidden = h;
+    b.hc.streams = c;
+    b.hc.rank = r;
+    b.hc.down = weight(r, c * h);
+    b.hc.up = weight(c * h, r);
+    b.hc.inject = weight(c, c * h);
+    blocks.push_back(b);
+  };
+  for (int i = 0; i < 2; ++i) {
+    if (hc) mix();
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.q = weight(h, h);
+    a.attn.k = weight(h, h);
+    a.attn.v = weight(h, h);
+    a.attn.o = weight(h, h);
+    a.attn.hidden = a.attn.head_dim = h;
+    a.attn.n_heads = a.attn.n_kv = 1;
+    a.attn.has_indexer = !hc;
+    a.attn.index_heads = 2;
+    a.attn.index_dim = h;
+    if (!hc) {
+      a.attn.index_q = weight(2 * h, h);
+      a.attn.index_k = weight(h, h);
+    }
+    blocks.push_back(a);
+    if (hc) mix();
+    flyx_block f{};
+    f.kind = FLYX_BLOCK_MLP;
+    f.mlp.gate = weight(h, h);
+    f.mlp.up = weight(h, h);
+    f.mlp.down = weight(h, h);
+    f.mlp.hidden = f.mlp.inter = h;
+    blocks.push_back(f);
+  }
+  flyx_model_desc d{};
+  d.blocks = blocks.data();
+  d.n_blocks = int(blocks.size());
+  d.weights = weights.data();
+  d.n_weights = int(weights.size());
+  const std::vector<char> draft(blocks.size(), 0);
+  constexpr size_t attention = 4 * h * h * sizeof(uint16_t);
+  constexpr size_t mlp = 3 * h * h * sizeof(uint16_t);
+  constexpr size_t mix_bytes = c * h * (2 * r + c) * sizeof(uint16_t);
+  constexpr size_t index_bytes = 3 * h * h * sizeof(uint16_t);
+  const size_t layer_bytes = attention + mlp + (hc ? 2 * mix_bytes : index_bytes);
+  const size_t slots = hc ? mix_bytes + attention : layer_bytes;
+  for (int kept : {0, 1}) {
+    BackendOptions options;
+    options.gpu_layers = kept;
+    options.packed_blocks = false;
+    const auto stream = estimate_stream(d, draft, options);
+    require(stream.host_bytes == (2 - kept) * layer_bytes && stream.ring_bytes == slots,
+            hc ? "HC projection bytes belong to their layer's streamed images"
+               : "QSA indexer bytes belong to the streamed attention image");
+    for (int i = 0; i < d.n_blocks; ++i) {
+      const auto& b = blocks[size_t(i)];
+      const bool streamed = i >= kept * d.n_blocks / 2;
+      require(bool(stream.blocks[size_t(i)]) == streamed, "streaming respects the resident layer prefix");
+      if (b.kind == FLYX_BLOCK_HC)
+        for (int w : {b.hc.down, b.hc.up, b.hc.inject})
+          require(bool(stream.host_weight[size_t(w)]) == streamed, "HC weights are accounted by their placement");
+      if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer)
+        for (int w : {b.attn.index_q, b.attn.index_k})
+          require(bool(stream.host_weight[size_t(w)]) == streamed, "indexer weights are accounted by their placement");
+    }
+  }
+}
+
+void qwen4_stream_binding(const char* path) {
+  ModelFile file;
+  std::string err;
+  require(file.open(path, &err), err.c_str());
+  interfaces::ModelOptions model_options;
+  model_options.drafter = "mtp";
+  const auto model = models::qwen4exp::open(file, model_options, &err);
+  require(model != nullptr, err.c_str());
+  const auto& d = model->desc();
+  for (const char* opts : {"embed=gpu,hc_quant=0", "embed=gpu,hc_quant=1"}) {
+    flyx_open_options oo{};
+    oo.options = opts;
+    oo.gpu_layers_plus_one = flyx_encode_cap(0);
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &oo, 0, 0, &est) == 0, "estimate streamed Qwen4");
+    BackendOptions options;
+    require(parse_options(opts, &options, &err), err.c_str());
+    options.gpu_layers = 0;
+    flyx_bmodel m(options);
+    bind(&m, d);
+    const auto* ring = m.offload->layers();
+    int mixes = 0, indexers = 0;
+    for (int i = 0; i < d.n_blocks; ++i) {
+      const auto& b = d.blocks[i];
+      if (b.kind == FLYX_BLOCK_MTP) {
+        for (int inner : {b.mtp.attn, b.mtp.mlp, b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head})
+          require(!ring->wraps_node(size_t(inner)), "MTP projections stay resident");
+      } else if (b.kind == FLYX_BLOCK_HC && b.hc.phase == FLYX_HC_MIX) {
+        mixes += ring->wraps_node(size_t(i));
+      } else if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer && ring->wraps_node(size_t(i))) {
+        const auto& attn = std::get<AttnBlock>(m.blocks[size_t(i)]);
+        require(attn.index_in.w && !m.allocs.count(attn.index_in.w), "the streamed indexer uses the attention slot");
+        ++indexers;
+      }
+    }
+    require(mixes == 8 && indexers == 1, "every target HC mix and QSA indexer streams at gpu_layers=0");
+    require(m.pinned_bytes == est.offload_pinned_bytes && m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
+            "the Qwen4 load estimate matches the bound host images and bounce slots");
+  }
+}
+
 void layer_estimates() {
   constexpr int h = 64;
   std::vector<uint16_t> values(h * h, 0x3f80);
@@ -5668,6 +5798,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "sticky") return sticky_main();
     if (argc > 1 && std::string(argv[1]) == "probe-refused") return probe_refused_main();
     if (argc > 1 && std::string(argv[1]) == "probe-retry") return probe_retry_main();
+    if (argc > 1 && (std::string_view(argv[1]) == "stream-hc" || std::string_view(argv[1]) == "stream-indexer")) {
+      qwen4_stream_estimate(std::string_view(argv[1]) == "stream-hc");
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "cpu-profile-plans") {
       cpu_profile_estimate_parity(true);
       return 0;
@@ -5679,6 +5813,10 @@ int main(int argc, char** argv) {
     }
     if (argc > 1 && std::string(argv[1]) == "cpu-profile") {
       cpu_profile_estimate_parity();
+      return 0;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "stream-qwen4") {
+      qwen4_stream_binding(argv[2]);
       return 0;
     }
     expert_page_refusals();
