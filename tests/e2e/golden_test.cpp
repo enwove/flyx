@@ -887,15 +887,41 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
   sampled.temperature = 0.8f;
   sampled.seed = 7;
   constexpr int kTokens = 48;
-  bool same = true;
+  bool same = true, verified = true;
+  int stopped = 0;  // drafter's rounds that verified a checkpoint of its adaptive plan
   for (const SamplingParams& sp : {SamplingParams{}, sampled}) {
     Session a(on.get()), b(off.get());
     if (!init_checked(a) || !init_checked(b)) return;
-    same = same && gen(a, prompt, kTokens, nullptr, sp).tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    std::vector<flyx_round_result> trace;
+    std::vector<int> which;
+    a.trace_rounds = &which;
+    const std::vector<int32_t> tokens = gen(a, prompt, kTokens, &trace, sp).tokens;
+    a.trace_rounds = nullptr;
+    same = same && tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    // The drafts a round's result says it verified (the ring's n_drafts; `flyx bench --prompts --json` records it a
+    // round): plain decoding's none, a drafter's round its chain's width or, stopped by the drafter's adaptive plan,
+    // one of its checkpoints; never fewer than the round accepted.
+    const auto& cps = on->adaptive_checkpoints();
+    for (size_t k = 1; k < trace.size() && k < which.size(); ++k) {
+      const flyx_round_result& r = trace[k];
+      bool ok = r.n_accepted <= r.n_drafts;
+      if (which[k] >= 0) {
+        const size_t i = size_t(which[k]);
+        const int d = on->round_drafters()[i];
+        const bool at_checkpoint = d >= 0 && on->adaptive_plan(d) && size_t(d) < cps.size() &&
+                                   std::find(cps[size_t(d)].begin(), cps[size_t(d)].end(), r.n_drafts) !=
+                                       cps[size_t(d)].end();
+        ok = ok && (d < 0 ? r.n_drafts == 0 : r.n_drafts == on->widths()[i] || at_checkpoint);
+        stopped += at_checkpoint;
+      }
+      verified = verified && ok;
+    }
   }
   check(same, "adaptive stopping on and off (" + std::string(planned ? "active, " : "inactive, ") +
                   std::to_string(planned) + " of " + std::to_string(on->model().drafters()) +
                   " drafters planned): the same tokens, greedy and sampled");
+  check(verified, "adaptive stopping: a round's result says the drafts it verified, a drafter's its chain's width "
+                  "or a checkpoint of its adaptive plan (" + std::to_string(stopped) + " rounds at a checkpoint)");
 }
 
 // The end of the context, the same on every backend (flyx_room): plain
