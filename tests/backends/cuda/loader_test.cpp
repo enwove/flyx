@@ -3195,6 +3195,161 @@ void batch_head_estimates() {
            std::to_string(asked) + " times)").c_str());
 }
 
+// A model of an attention and an MLP layer between an embedding and a head, with an MTP drafter of an attention and
+// an MLP layer of its own (bf16 weights of zeros, float32 norms of ones): blocks 0 EMBED, 1 ATTN (K/V state 0), 2 MLP,
+// 3 HEAD, 4 the MTP layer's ATTN (the drafter's K/V state 1), 5 its MLP, 6 MTP (the hidden ring, state 2).
+struct TinyMtp {
+  static constexpr int H = 128, I = 256, V = 2048, kHeads = 2, kKv = 1, kHd = 64;
+  std::vector<uint16_t> table = std::vector<uint16_t>(size_t(V) * H, 0);
+  std::vector<uint16_t> proj = std::vector<uint16_t>(size_t(I) * H, 0);  // every other matrix's (I x H at most)
+  std::vector<float> ones = std::vector<float>(H, 1.f);
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state states[3]{};
+  flyx_block blocks[7]{};
+  flyx_model_desc d{};
+
+  TinyMtp() {
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int(views.size() - 1);
+    };
+    auto matrix = [&](int64_t rows, int64_t cols) {
+      return view(FLYX_DT_BF16, rows, cols, rows == V ? table.data() : proj.data(), size_t(rows * cols) * 2);
+    };
+    const int embed = matrix(V, H), norm = view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4);
+    auto attn = [&](int b, int kv) {
+      blocks[b].kind = FLYX_BLOCK_ATTN;
+      flyx_attn_block& a = blocks[b].attn;
+      a.hidden = H;
+      a.n_heads = kHeads;
+      a.n_kv = kKv;
+      a.head_dim = a.rot_dim = kHd;
+      a.theta = 10000.0;
+      a.norm = {norm, 0, 0.0, 1e-6};
+      a.q_norm.w = a.k_norm.w = -1;
+      a.q = matrix(kHeads * kHd, H);
+      a.k = matrix(kKv * kHd, H);
+      a.v = matrix(kKv * kHd, H);
+      a.o = matrix(H, kHeads * kHd);
+      a.kv = kv;
+      for (flyx_lora& l : a.lora) l = {-1, -1, 0, 0.f};
+    };
+    auto mlp = [&](int b) {
+      blocks[b].kind = FLYX_BLOCK_MLP;
+      flyx_mlp_block& f = blocks[b].mlp;
+      f.hidden = H;
+      f.inter = I;
+      f.norm = {norm, 0, 0.0, 1e-6};
+      f.gate = matrix(I, H);
+      f.up = matrix(I, H);
+      f.down = matrix(H, I);
+      for (flyx_lora& l : f.lora) l = {-1, -1, 0, 0.f};
+    };
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, embed, 0, {-1, 0, 0.0, 1e-6}};
+    attn(1, 0);
+    mlp(2);
+    blocks[3].kind = FLYX_BLOCK_HEAD;
+    blocks[3].head = {H, V, {norm, 0, 0.0, 1e-6}, matrix(V, H), V, 0.f, 0};
+    attn(4, 1);
+    mlp(5);
+    blocks[6].kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& x = blocks[6].mtp;
+    x.embed = 0;
+    x.head = 3;
+    x.attn = 4;
+    x.mlp = 5;
+    x.norm_emb = x.norm_hidden = x.norm = {norm, 0, 0.0, 1e-6};
+    x.fc = matrix(H, 2 * H);
+    x.ring = 2;
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) weights[i].t = &views[i];
+    for (int k = 0; k < 2; ++k) {
+      states[k].kind = FLYX_STATE_KV;
+      states[k].layers = 1;
+      states[k].n_kv = kKv;
+      states[k].head_dim = kHd;
+    }
+    states[1].draft = 1;
+    states[2].kind = FLYX_STATE_RING;
+    states[2].width = H;
+    d.hidden = H;
+    d.vocab = V;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = states;
+    d.n_states = 3;
+    d.blocks = blocks;
+    d.n_blocks = 7;
+  }
+  TinyMtp(const TinyMtp&) = delete;
+  TinyMtp& operator=(const TinyMtp&) = delete;
+};
+
+// The open's room for wide rounds is its load estimate's, free_vram less weights_bytes: the copy of the head an MTP
+// drafter keeps for speed only (draft_speed_bytes: its 1-bit copy, or under draft_head=full its NVFP4 one), which
+// weights_bytes leaves out and trim gives back first, counts as free at the open as at the estimate.  The device's
+// free memory past the weights and the copy, as the open reads it (test_gpu_memory's figure): 24 GB past the weights
+// give the open and the estimate 64 rows, a byte fewer both 16.
+void rows_room_with_head_copy() {
+  const TinyMtp t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr uint64_t k24GB = uint64_t(24) * 1000000000, kRoomy = uint64_t(80) * 1000000000;
+  for (const std::string copy : {"", "draft_head=full"}) {
+    auto options = [&](const char* more) { return copy.empty() ? std::string(more) : copy + "," + more; };
+    flyx_open_options opts{};
+    opts.max_ctx = 256;
+    auto estimate = [&](const std::string& o, uint64_t free) {
+      opts.options = o.c_str();
+      flyx_load_estimate e{};
+      require(estimate_load(&t.d, &opts, free, free, &e) == 0, ("estimate the MTP model, " + o).c_str());
+      return e;
+    };
+    const flyx_load_estimate narrow = estimate(options("wide=0"), kRoomy), wide = estimate(options("wide=1"), kRoomy);
+    require(wide.weights_bytes > narrow.weights_bytes && wide.session_bytes > narrow.session_bytes,
+            "the MTP model's 64 rows hold a batch's head and wider sessions");
+    // The open's rows, and the bytes of the head copy it makes.
+    auto open = [&](uint64_t figure, uint64_t* copied) {
+      opts.options = copy.c_str();
+      memory_figure = figure;
+      flyx_bmodel* m = nullptr;
+      const int rc = api->open(&t.d, &opts, &m);
+      memory_figure = 0;
+      require(rc == 0 && m, ("open the MTP model, " + copy).c_str());
+      const int rows = m->wide_rows;
+      *copied = draft_speed_bytes(m);
+      api->close(m);
+      return rows;
+    };
+    uint64_t copied = 0;
+    require(open(kRoomy, &copied) == FLYX_MAX_WIDE_ROWS && copied > 0,
+            "the open with room gives 64 rows and copies the drafter's head");
+    for (const uint64_t under : {uint64_t(0), uint64_t(1)}) {
+      const uint64_t room = k24GB - under;
+      uint64_t again = 0;
+      const int rows = open(room - copied, &again);  // the device's free memory past the weights and the copy
+      const flyx_load_estimate e = estimate(copy, narrow.weights_bytes + room);
+      const flyx_load_estimate& want = under ? narrow : wide;
+      require(again == copied && rows == (under ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS) &&
+                  e.weights_bytes == want.weights_bytes && e.session_bytes == want.session_bytes,
+              ("the open and its estimate " + std::to_string(room) + " bytes past the weights, " +
+               std::to_string(copied) + " of them the head's copy (" + (copy.empty() ? "1-bit" : copy) +
+               "): the open " + std::to_string(rows) + " rows, the estimate " +
+               (e.weights_bytes == wide.weights_bytes ? "64" : "16"))
+                  .c_str());
+    }
+  }
+}
+
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
 // page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
 void graph_host_copies() {
@@ -8057,6 +8212,7 @@ int main(int argc, char** argv) {
     graph_room_hosted();
     estimate_load_wide_rows();
     batch_head_estimates();
+    rows_room_with_head_copy();
     graph_host_copies();
     mapped_plane_alignment();
     single_row_bank_and_gather();

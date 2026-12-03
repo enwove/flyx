@@ -1328,6 +1328,14 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, uint64_t room) {
                             std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
 }
 
+// The device memory free past a bound model's weights, as its load estimate counts it (free_vram less
+// weights_bytes): the device's free memory and the copies the model holds for speed only (head_speed_bytes,
+// draft_speed_bytes: trim gives them back first, and weights_bytes leaves them out); 0 where the device tells none.
+uint64_t room_past_weights(const flyx_bmodel* m) {
+  const uint64_t free_memory = device_free_memory();
+  return free_memory ? size_add(free_memory, size_add(head_speed_bytes(m), draft_speed_bytes(m))) : 0;
+}
+
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   struct ForgetOnFail {
     bool armed = true;
@@ -1514,7 +1522,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (!supported(m.get(), b, &why)) return fail(why);
     make_draft_weights(m.get());
     t[3] = load_clock();
-    settle_rows(m.get(), *desc, device_free_memory());
+    settle_rows(m.get(), *desc, room_past_weights(m.get()));  // the drafters' head copies just made count as free
     init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
