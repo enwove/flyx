@@ -213,8 +213,8 @@ python tests/apps/flyx-server/check_dashboard_integration.py    # Playwright + P
 # Replay complete, interrupted, and error SSE streams in the Chat tab, and its browser-kept history
 python tests/apps/flyx-server/check_dashboard_chat.py
 
-# Model page: load settings and what a reload posts, the command line through this system's shells,
-# the library (Hugging Face, this machine's folders), a server with nothing loaded
+# Model page: load settings and what a reload posts (--prefer kept, not carried to another model), the command line
+# through this system's shells, the library (Hugging Face, this machine's folders), a server with nothing loaded
 python tests/apps/flyx-server/check_dashboard_model.py
 
 # Light and dark themes: light as it was, dark before the first paint and across a reload, the system's setting

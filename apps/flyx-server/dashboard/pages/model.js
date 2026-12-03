@@ -800,7 +800,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const advChanged = ["width", "head", "weights", "lookup", "trees"].filter((k) => was(k) !== null);
   useEffect(() => { if (advChanged.length) setAdvOpen(true); }, [advChanged.length]);
   // Companions (custom drafter, vision projector) and a custom API id belong to the model served: do not carry them
-  // onto a different model unless the user edited or picked them for the next load.
+  // onto a different model unless the user edited or picked them for the next load. --prefer, which no control shows,
+  // is the served model's alone: a reload keeps it, a different model takes the server's own.
   const keepDraft = changed.includes("drafter") || !!use.draftPicked;
   const keepMmproj = changed.includes("mmproj") || !!use.mmprojPicked;
   const keepName = changed.includes("name");
@@ -812,6 +813,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (!keepMmproj) { next.visionSource = "default"; next.mmproj = ""; }
       if (!keepName) next.name = "";
       if (!keepLora) next.lora = "";
+      next.prefer = "";
     }
     if (overrides && overrides.drafter) Object.assign(next, pickedDrafter(overrides.drafter, overrides.drafterKind));
     if (overrides && overrides.mmproj) {

@@ -1167,8 +1167,9 @@ def check_local(page, server):
 
 
 def check_switch_companions(open_page, want):
-    """Switching to another model drops the served model's companions and API id unless picked or edited for the switch."""
-    served = dict(want, model=FOLDER + "\\Qwen3.8-27B.gguf", name="served-alias",
+    """Switching to another model drops the served model's companions, API id and --prefer unless picked or edited for
+    the switch."""
+    served = dict(want, model=FOLDER + "\\Qwen3.8-27B.gguf", name="served-alias", prefer="quality",
                   drafter="dflash2", drafters=["acme/Tiny-27B-DFlash2"],
                   mmproj=FOLDER + "\\mmproj-Qwen3.8.gguf",
                   vision_device="host", vision_quant="nvfp4", vision_max_tokens=1024)
@@ -1185,7 +1186,8 @@ def check_switch_companions(open_page, want):
     confirm(page, "#mf-load", "Switch")
     body = server.posted[-1]
     assert body["model"] == FOLDER + "\\Other-12B-Q5_K_M.gguf", body
-    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"]) == (None, "", [], None), body
+    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"], body["prefer"]) == (
+        None, "", [], None, None), body
     assert (body["ctx"], body["kv"], body["kv_gpu"], body["kv_ram"], body["speculative"]) == (
         want["ctx"], want["kv"], want["kv_gpu"], want["kv_ram"], True), body
     assert (body["vision"], body["vision_device"], body["vision_quant"], body["vision_max_tokens"]) == (
@@ -1193,7 +1195,7 @@ def check_switch_companions(open_page, want):
     # The command line for the chosen other model agrees: no stale companion or alias flags.
     args = command(page)
     assert args[2] == FOLDER + "\\Other-12B-Q5_K_M.gguf", args
-    assert not ({"--mmproj", "--drafter", "--drafter-file", "--name"} & set(args)), args
+    assert not ({"--mmproj", "--drafter", "--drafter-file", "--name", "--prefer"} & set(args)), args
     # Switching to a Hugging Face model likewise drops stale companions.
     view(page, "library")
     page.locator('#src-seg [data-src="hub"]').click()
@@ -1201,7 +1203,8 @@ def check_switch_companions(open_page, want):
     confirm(page, "#mf-load", "Switch")
     body = server.posted[-1]
     assert body["model"] == REPO + ":Q5_K_M", body
-    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"]) == (None, "", [], None), body
+    assert (body["mmproj"], body["drafter"], body["drafters"], body["name"], body["prefer"]) == (
+        None, "", [], None, None), body
     # Explicitly picking a new projector for the switch keeps that projector while still dropping stale drafter/name.
     view(page, "library")
     page.locator('#src-seg [data-src="local"]').click()
