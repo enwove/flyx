@@ -1710,7 +1710,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // the output projection; those of a round of more rows, whose output projection they would slow by more than they
   // gain, once that is done.  Beside the Q/K/V projections or the attention they and those kernels wait on each
   // other.  How many experts a GPU asks for is its tuning table's (guess_experts, prefetch_experts: measured as the
-  // head of variants/sm120/tables/rtxpro6000.toml says).
+  // heads of variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say).
   // Each guess consumes the residual on the expert stream. Only that read must finish before an in-place ShortConv
   // or the next layer can reuse the row/bank. Prefetching weights can continue.
   bool expert_read_pending = false;
