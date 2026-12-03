@@ -2384,7 +2384,7 @@ void graph_room_estimate_and_keep() {
       flyx_model_desc df_tree_desc{};
       df_tree_desc.blocks = df_tree_blks;
       df_tree_desc.n_blocks = 4;
-      df_tree_desc.states = states;
+      df_tree_desc.states = &kv;
       df_tree_desc.n_states = 1;
       flyx_round_drafter_plan rd_no_tree{};
       rd_no_tree.block_kind = FLYX_BLOCK_DFLASH2;
@@ -2426,7 +2426,7 @@ void graph_room_estimate_and_keep() {
       flyx_model_desc dv_desc{};
       dv_desc.blocks = dv_blks;
       dv_desc.n_blocks = 3;
-      dv_desc.states = states;
+      dv_desc.states = &kv;
       dv_desc.n_states = 1;
       require(estimate_graph_room(dv_desc, bo, 120, false, false, -1, 0, false, 0, nullptr, 0, -1, 0, FLYX_MAX_ROWS,
                                   true, 2) == 0,
@@ -2517,7 +2517,7 @@ void graph_room_estimate_and_keep() {
       est_opts.options = est_opt_str.c_str();
       est_opts.gpu_experts_plus_one = flyx_encode_cap(4);
       flyx_load_estimate est_out{};
-      (void)api->estimate_load(&mix_desc, &est_opts, &est_out);
+      (void)api->estimate_load(&mix_desc, &est_opts, 8ull << 30, 8ull << 30, &est_out);
       require(ddr_envelope_measure_count() == meas_before,
               "M6: estimate_load with expert_hybrid_share=-3 does not run live DDR calibration on a cold cache");
       require(std::filesystem::is_empty(fresh_ddr, ddr_ec),
@@ -3047,39 +3047,44 @@ void graph_room_live_plan_parity() {
     w[6].t = &t_g;
     w[7].t = &t_u;
     w[8].t = &t_d;
-    flyx_state st[1]{};
-    st[0].kind = FLYX_STATE_KV;
-    st[0].layers = 2;
-    st[0].n_kv = nkv;
-    st[0].head_dim = hd;
+    flyx_state st[2]{};
+    for (int l = 0; l < 2; ++l) {
+      st[l].kind = FLYX_STATE_KV;
+      st[l].layers = 1;
+      st[l].n_kv = nkv;
+      st[l].head_dim = hd;
+    }
     flyx_block blks[6]{};
     blks[0].kind = FLYX_BLOCK_EMBED;
     blks[0].embed.hidden = H;
     blks[0].embed.vocab = V;
     blks[0].embed.table = 0;
+    blks[0].embed.norm = {-1, 0, 0.0, 1e-6};
     auto fill_attn = [&](flyx_block& b, int layer) {
       b.kind = FLYX_BLOCK_ATTN;
       b.attn.hidden = H;
       b.attn.n_heads = nh;
       b.attn.n_kv = nkv;
       b.attn.head_dim = hd;
-      b.attn.rope_dim = hd;
-      b.attn.rope_theta = 10000.f;
-      b.attn.norm = {1, 0.f, 1e-5f};
+      b.attn.rot_dim = hd;
+      b.attn.theta = 10000.0;
+      b.attn.norm = {1, 0, 0.0, 1e-5};
       b.attn.q = 2;
       b.attn.k = 3;
       b.attn.v = 4;
       b.attn.o = 5;
-      b.attn.kv = 0;
-      b.attn.kv_layer = layer;
-      b.attn.q_norm = {-1, 0.f, 0.f};
-      b.attn.k_norm = {-1, 0.f, 0.f};
+      b.attn.kv = layer;
+      b.attn.q_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.k_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.index_q = b.attn.index_k = b.attn.index_state = -1;
+      b.attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+      b.attn.index_k_norm = {-1, 0, 0.0, 1e-6};
     };
     auto fill_mlp = [&](flyx_block& b) {
       b.kind = FLYX_BLOCK_MLP;
       b.mlp.hidden = H;
       b.mlp.inter = I;
-      b.mlp.norm = {1, 0.f, 1e-5f};
+      b.mlp.norm = {1, 0, 0.0, 1e-5};
       b.mlp.gate = 6;
       b.mlp.up = 7;
       b.mlp.down = 8;
@@ -3091,7 +3096,7 @@ void graph_room_live_plan_parity() {
     blks[5].kind = FLYX_BLOCK_HEAD;
     blks[5].head.hidden = H;
     blks[5].head.vocab = V;
-    blks[5].head.norm = {1, 0.f, 1e-5f};
+    blks[5].head.norm = {1, 0, 0.0, 1e-5};
     blks[5].head.w = 0;
     flyx_model_desc sp_desc{};
     sp_desc.hidden = H;
@@ -3101,7 +3106,7 @@ void graph_room_live_plan_parity() {
     sp_desc.blocks = blks;
     sp_desc.n_blocks = 6;
     sp_desc.states = st;
-    sp_desc.n_states = 1;
+    sp_desc.n_states = 2;
 
     auto run_split_case = [&](int32_t lk_narrow, uint8_t lk_wide, uint64_t* est_out, size_t* live_out) {
       flyx_open_options oo{};
@@ -5254,7 +5259,7 @@ void mapped_offload_abi_metrics() {
     rblocks[2].moe.n_experts = E_res;
     rblocks[2].moe.router = 5;
     rblocks[3] = blocks[4];
-    rblocks[3].head.head = 8;
+    rblocks[3].head.w = 8;
 
     flyx_model_desc rd{};
     rd.hidden = H;
@@ -5721,7 +5726,11 @@ void mapped_cold_bytes_curve() {
       std::vector<flyx_cold_bytes_point> after(size_t(E) + 1);
       require(api->expert_cold_bytes(m, 0, after.data(), E + 1) == E + 1,
               "M1 lent_pages LIFO: expert_cold_bytes after grow");
-      const auto res_after = read_resident(m, nullptr);
+      const auto& fb = std::get<MoeBlock>(m->blocks[1]);
+      require(fb.mapped != nullptr && fb.mapped->resident != nullptr,
+              "M1 lent_pages LIFO: mapped MoE block exposes resident bitmask");
+      std::vector<uint8_t> res_after(size_t(E), 0);
+      CK(cudaMemcpy(res_after.data(), fb.mapped->resident, size_t(E) * sizeof(uint8_t), cudaMemcpyDeviceToHost));
       // LIFO return must have restored page 3 (experts 12..15), leaving hotter page 4 (experts 16..19) on host.
       require(res_after[12] != 0 && res_after[15] != 0 && res_after[16] == 0 && res_after[19] == 0,
               "M1 lent_pages LIFO: set_expert_residency restores lent page 3 rather than hotter page 4");
