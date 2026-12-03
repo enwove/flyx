@@ -135,6 +135,10 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                            : vm->in_hidden;
     if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8))
       return no("vision_merge dimensions must be multiples of 8");
+  } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
+    if (hc->rank <= 0 || hc->rank % 8 || hc->hidden <= 0 || hc->hidden % 8)
+      return no("hyper-connection dimensions must be positive multiples of 8 (rank " + std::to_string(hc->rank) +
+                ", hidden " + std::to_string(hc->hidden) + ")");
   }
   return true;
 }
@@ -172,6 +176,11 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
       if (e.post_conv >= 0 && (e.conv < 2 || e.conv > 64))
         return no("MoE block " + std::to_string(i) + ": ShortConv of " + std::to_string(e.conv) +
                   " taps, where the CUDA kernels take 2..64");
+    } else if (b.kind == FLYX_BLOCK_HC) {
+      const flyx_hc_block& hc = b.hc;
+      if (hc.rank <= 0 || hc.rank % 8 || hc.hidden <= 0 || hc.hidden % 8)
+        return no("HC block " + std::to_string(i) + ": rank (" + std::to_string(hc.rank) + ") and hidden (" +
+                  std::to_string(hc.hidden) + ") must be positive multiples of 8 for CUDA GEMM");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       const flyx_rel_attn_block& r = b.rel_attn;
       if (r.d_rel < 1 || r.d_rel > 1024) return no("CUDA relative attention width must be in 1..1024");

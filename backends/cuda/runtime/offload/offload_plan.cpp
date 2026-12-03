@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/offload/offload_plan.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <map>
@@ -12,6 +11,7 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
@@ -48,52 +48,6 @@ namespace {
 
 constexpr size_t kProfileCacheEntries = 8;
 
-struct TensorSig {
-  bool present = false;
-  const void* data = nullptr;
-  int dtype = 0;
-  int ndim = 0;
-  std::array<int64_t, 3> shape = {0, 0, 0};
-  size_t nbytes = 0;
-  uint64_t sample = 0;
-  bool operator==(const TensorSig&) const = default;
-};
-
-struct LayerSig {
-  std::array<TensorSig, 5> tensors;
-  bool operator==(const LayerSig&) const = default;
-};
-
-TensorSig make_tensor_sig(const flyx_tensor_view* v, bool whole) {
-  TensorSig s{};
-  if (!v) return s;
-  s.present = true;
-  s.data = v->data;
-  s.dtype = v->dtype;
-  s.ndim = v->ndim;
-  s.shape[0] = v->shape[0];
-  s.shape[1] = v->shape[1];
-  s.shape[2] = v->shape[2];
-  s.nbytes = v->nbytes;
-  if (v->data && v->nbytes) {
-    const auto* bytes = static_cast<const unsigned char*>(v->data);
-    constexpr size_t kSample = 32;
-    if (v->nbytes <= 3 * kSample) {
-      s.sample = fingerprint_bytes(kFingerprintSeed, bytes, v->nbytes);
-    } else {
-      uint64_t h = fingerprint_bytes(kFingerprintSeed, bytes, kSample);
-      if (whole) h = fingerprint_bytes(h, bytes + (v->nbytes - kSample) / 2, kSample);
-      s.sample = fingerprint_bytes(h, bytes + v->nbytes - kSample, kSample);
-    }
-  }
-  return s;
-}
-
-struct FingerprintCacheEntry {
-  std::vector<LayerSig> key;
-  uint64_t print = 0;
-};
-
 struct ProfileCacheKey {
   std::filesystem::path file;
   uint64_t print = 0;
@@ -115,41 +69,15 @@ std::mutex& cpu_profile_cache_mutex() {
   return mu;
 }
 
-std::vector<FingerprintCacheEntry>& fingerprint_cache() {
-  static std::vector<FingerprintCacheEntry> cache;
-  return cache;
-}
-
 std::vector<ProfileCacheEntry>& profile_file_cache() {
   static std::vector<ProfileCacheEntry> cache;
   return cache;
 }
 
-uint64_t cached_offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
+// A tensor view can be reused at the same address by another load. Hash the canonical bytes before consulting the
+// profile-file memo, which is keyed by this fingerprint.
+uint64_t offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
   auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
-  std::vector<LayerSig> sigs;
-  sigs.reserve(ordered.size());
-  for (const flyx_moe_block* f : ordered) {
-    const int g = first(*f);
-    sigs.push_back({{
-        make_tensor_sig(d.weights[f->router].t, true),
-        make_tensor_sig(f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr, true),
-        make_tensor_sig(d.weights[g].t, false),
-        make_tensor_sig(d.weights[f->down].t, false),
-        make_tensor_sig(f->separate_gate_up ? d.weights[f->up].t : nullptr, false),
-    }});
-  }
-  {
-    std::lock_guard lock(cpu_profile_cache_mutex());
-    auto& cache = fingerprint_cache();
-    for (auto it = cache.begin(); it != cache.end(); ++it) {
-      if (it->key == sigs) {
-        const uint64_t hit = it->print;
-        if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
-        return hit;
-      }
-    }
-  }
   uint64_t print = kFingerprintSeed;
   for (const flyx_moe_block* f : ordered) {
     const int g = first(*f);
@@ -158,18 +86,6 @@ uint64_t cached_offload_fingerprint(const flyx_model_desc& d, const std::vector<
                                         d.weights[g].t, d.weights[f->down].t};
     for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
     print = fingerprint_tensor(print, f->separate_gate_up ? d.weights[f->up].t : nullptr, false);
-  }
-  {
-    std::lock_guard lock(cpu_profile_cache_mutex());
-    auto& cache = fingerprint_cache();
-    auto it = std::find_if(cache.begin(), cache.end(), [&](const FingerprintCacheEntry& e) { return e.key == sigs; });
-    if (it != cache.end()) {
-      it->print = print;
-      if (it != cache.begin()) std::rotate(cache.begin(), it, it + 1);
-    } else {
-      cache.insert(cache.begin(), {std::move(sigs), print});
-      if (cache.size() > kProfileCacheEntries) cache.pop_back();
-    }
   }
   return print;
 }
@@ -260,7 +176,7 @@ static void read_cpu_profile(const flyx_model_desc& d, const BackendOptions& o,
     ordered.push_back(&f);
   }
   if (layers.empty()) return;
-  const uint64_t print = cached_offload_fingerprint(d, ordered);
+  const uint64_t print = offload_fingerprint(d, ordered);
   std::vector<ProfileLayer> profile;
   bool has_prior = true;
   std::vector<std::span<const uint16_t>> priors;
@@ -567,21 +483,25 @@ static OffloadPlan make_plan(const flyx_model_desc& d, const BackendOptions& o) 
     plan.pinned_bytes = size_add(plan.pinned_bytes, sizeof(uint32_t));
   return plan;
 }
-OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned) {
+OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned,
+                         uint64_t device_vram) {
   auto plan = make_plan(desc, options);
   // Cold experts on the CPU: expert_path=cpu (or auto's choice from the machine's rates) or expert_direct=0 asks for
   // it, else what keeps them off mapped pages (said at load).
   auto said = [&](OffloadPlan& p, std::string why) {
     if (p.cold.pairs) p.cpu_why = std::move(why);
   };
+  bool fell_back_to_cpu = false;
   // The refusal is asked only where it is said: asking it probes the driver, which a plan with no cold expert must not
   // (make_plan's rule).
   if (!options.expert_direct)
     said(plan, options.expert_path == 3      ? "expert_path=cpu asks for it"
                : options.expert_path_chosen ? "expert_path=auto chose it from this machine's measured rates"
                                             : "expert_direct=0 asks for it");
-  else if (!plan.direct && plan.cold.pairs) said(plan, expert_pages_refusal());
-  if (!plan.direct && !plan.pinned_bytes) return plan;
+  else if (!plan.direct && plan.cold.pairs) {
+    said(plan, expert_pages_refusal());
+    fell_back_to_cpu = true;
+  }
   const uint64_t live = query_pinned_budget(options);
   const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
@@ -600,8 +520,31 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     cpu.expert_direct = false;
     plan = make_plan(desc, cpu);
     said(plan, why);
+    fell_back_to_cpu = plan.cold.pairs != 0;
   }
-  plan.fit_pinned(budget);
+  const bool auto_cpu = options.expert_path_chosen && !options.expert_direct;
+  if (!plan.direct && !plan.pinned_bytes && !fell_back_to_cpu && !auto_cpu) return plan;
+  if (plan.direct || plan.pinned_bytes) plan.fit_pinned(budget);
+  // Enforce the host-room / Windows-commit guard on every implicit mapped -> CPU fallback (regardless of weight
+  // format) and every automatic CPU placement so no automatic/fallback path can exceed the guard; explicit
+  // expert_path=cpu / expert_direct=0 remains exempt.
+  if ((fell_back_to_cpu || auto_cpu) && plan.cold.pairs) {
+    const uint64_t cpu_host_bytes = uint64_t(plan.pinned_bytes) + uint64_t(plan.pageable_bytes);
+    std::string guard_why;
+    if (fell_back_to_cpu && options.expert_cpu_refused) {
+      guard_why = options.expert_cpu_refusal.empty() ? "the host/commit guard refused the CPU path"
+                                                     : options.expert_cpu_refusal;
+    } else if (!check_cpu_path_host_commit(options, cpu_host_bytes, device_vram, &guard_why)) {
+      if (guard_why.empty()) guard_why = "the host/commit guard refused the CPU path";
+    }
+    if (!guard_why.empty()) {
+      if (fell_back_to_cpu) {
+        throw std::runtime_error("cannot fall back from mapped experts to the CPU path (" + plan.cpu_why + "): " +
+                                 guard_why);
+      }
+      throw std::runtime_error("cannot place cold experts on the CPU path (expert_path=auto): " + guard_why);
+    }
+  }
   return plan;
 }
 }  // namespace flyx::cuda

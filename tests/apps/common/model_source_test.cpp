@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "apps/common/engine_flags.h"
 #include "apps/common/model_source.h"
 #include "core/modelfile/readers.h"
 #include "core/os/env.h"
@@ -735,6 +736,32 @@ int main(int argc, char** argv) {
       check(!mf.add(from_path(drafter_dir), &add_err, deny_shard) &&
                 add_err.find("remote path policy") != std::string::npos,
             "ModelFile::add blocks drafter safetensors shard rejected by allow_path: " + add_err);
+
+      // 5. Comma-separated --shard entries expand leading "~" on every item and enforce allow_path after expansion.
+      const fs::path fake_home = tmp / "fake_home";
+      const fs::path shard_a = fake_home / "a.gguf", shard_b = fake_home / "sub" / "b.gguf";
+      write_gguf(shard_a, "qwen4moe");
+      write_gguf(shard_b, "qwen4moe");
+      const std::string saved_home = flyx::os::getenv_str("HOME");
+      set_env("HOME", from_path(fake_home));
+      flyx::EngineOptions eo;
+      check(flyx::apps::engine_flag("--shard", [] { return std::string("~/a.gguf,~/sub/b.gguf"); }, &eo) &&
+                eo.shards == std::vector<std::string>{"~/a.gguf", "~/sub/b.gguf"},
+            "engine_flag splits comma-separated --shard entries");
+      flyx::apps::Fetched sf;
+      std::string serr;
+      const bool s_ok =
+          flyx::apps::fetch_model(from_path(model), {}, false, {}, nullptr, &sf, &serr, "", false, false, "", {},
+                                  eo.shards);
+      check(s_ok && sf.shards.size() == 2 && to_path(sf.shards[0]) == shard_a && to_path(sf.shards[1]) == shard_b,
+            "fetch_model expands ~ on every comma-separated --shard entry: " + serr);
+      serr.clear();
+      auto deny_sub = [](std::string_view p) { return p.find("fake_home") == std::string_view::npos; };
+      check(!flyx::apps::fetch_model(from_path(model), {}, false, {}, nullptr, &sf, &serr, "", false, false, "",
+                                     deny_sub, eo.shards) &&
+                serr.find("remote path policy") != std::string::npos,
+            "fetch_model enforces allow_path on tilde-expanded --shard entries: " + serr);
+      set_env("HOME", saved_home);
     }
   }
   set_env("HF_HUB_OFFLINE", "");

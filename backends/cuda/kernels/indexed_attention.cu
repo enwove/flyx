@@ -47,7 +47,7 @@ __device__ float prepare_query(float raw, float* sh, SparseIndex ix, const float
   if (d >= ix.rot) return v;
   const int half = ix.rot / 2, i = d % half;
   float c, s;
-  rope_cs(coords[axis(i, ix.rope)], i, ix.rot, ix.theta, &c, &s);
+  rope_cs(coords[axis(i, ix.rope)], i, ix.rot, ix.theta, &c, &s, ix.rope.yarn);
   return d < half ? v * c - sh[i + half] * s : v * c + sh[i] * s;
 }
 
@@ -95,7 +95,7 @@ __device__ void compute_group_key_warp(const SparseIndex& ix, const IndexCache& 
     if (d >= ix.rot) continue;
     const int i = d % half;
     float c, s;
-    rope_cs(coords[axis(i, ix.rope)], i, ix.rot, ix.theta, &c, &s);
+    rope_cs(coords[axis(i, ix.rope)], i, ix.rot, ix.theta, &c, &s, ix.rope.yarn);
     k[e] = d < half ? k[e] * c - wb[i + half] * s : k[e] * c + wb[i] * s;
   }
   __syncwarp();

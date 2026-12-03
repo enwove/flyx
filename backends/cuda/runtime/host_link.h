@@ -1,15 +1,32 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The host link's measured rate: pinned host memory copied to the device, the copies a prompt pass's cold experts
-// and a residency change's pages take.  Measured once a process (the link does not change while it runs), the first
-// time anything asks, and kept: one source for whatever prices transfers over the link (the engine's request plans
-// through flyx_backend_api::host_copy_rate, ABI 66).  The Strata probe (strata_probe.cpp: copy_gbps, stage_gbps,
-// pin_gbps) measures its own staging shapes beside it.
 #pragma once
+
+#include <array>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
 
 namespace flyx::cuda {
 
-// Bytes a millisecond of a pinned-host-to-device copy (cudaMemcpyAsync of 64 MiB, or 16 where the device has no room
-// for 64, the best of three after an untimed one); 0 where it could not be measured (no room, an error).
-double host_copy_bytes_per_ms();
+// One cache per probe. Bulk has no shape, while scattered QSA reads key on the tile geometry as well as the link.
+// The callback runs with device current and releases its CUDA resources before the caller's device is restored.
+// No status means the device could not be identified or selected. Failed measurements can be retried.
+class HostLinkRateCache {
+ public:
+  using Shape = std::array<int, 5>;
+  std::optional<int> measure(int device, const Shape& shape, double* bytes_per_ms,
+                             const std::function<int(double*)>& probe);
+
+ private:
+  std::mutex mutex_;
+  std::map<std::pair<std::string, Shape>, double> rates_;
+};
+
+// The fastest of three event-timed pinned H2D copies after a warmup, in bytes/ms. Try 64 MiB, then 16 MiB.
+// Keep the first successful measurement per link for the process. Zero means the rate is unavailable.
+double host_copy_bytes_per_ms(int device);
 
 }  // namespace flyx::cuda

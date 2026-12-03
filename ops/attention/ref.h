@@ -15,18 +15,19 @@ namespace flyx::ops {
 // One head of q or k (hd values) as attention takes it at position pos: its RMSNorm (w, offset, eps) where the
 // block has q/k norms, none where w is null (Llama: the head as projected), then rotary on the first rot_dim dims.
 inline void prep_head(const double* x, const double* w, int hd, double eps, double offset, int pos, double theta,
-                      int rot_dim, double* y) {
+                      int rot_dim, double* y, const flyx_rope_yarn& yarn = {}) {
   if (w) rmsnorm(x, w, hd, eps, offset, y);
   else if (y != x) std::copy(x, x + hd, y);
-  rope(y, pos, theta, rot_dim);
+  rope(y, pos, theta, rot_dim, yarn);
 }
 
 // Same as prep_head with 3D MRoPE coordinates (pt, ph, pw).
 inline void prep_head_3d(const double* x, const double* w, int hd, double eps, double offset, int pt, int ph, int pw,
-                         double theta, int rot_dim, const int sec[3], bool interleaved, double* y) {
+                         double theta, int rot_dim, const int sec[3], bool interleaved, double* y,
+                         const flyx_rope_yarn& yarn = {}) {
   if (w) rmsnorm(x, w, hd, eps, offset, y);
   else if (y != x) std::copy(x, x + hd, y);
-  rope_3d(y, pt, ph, pw, theta, rot_dim, sec, interleaved);
+  rope_3d(y, pt, ph, pw, theta, rot_dim, sec, interleaved, yarn);
 }
 
 // One query head against keys [k_begin, k_end): K and V are [total_keys, n_kv, hd]; kv head = h / group.
