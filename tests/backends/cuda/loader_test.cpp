@@ -5283,10 +5283,9 @@ void mapped_offload_abi_metrics() {
     rd.n_blocks = 4;
 
     auto run_verbose_case = [&](int verbose) -> double {
-      const std::string opt_str =
-          std::string("head_cert=0,blocks=bf16,expert_profile=0,verbose=") + std::to_string(verbose);
       flyx_open_options opts{};
-      opts.options = opt_str.c_str();
+      opts.options = "head_cert=0,blocks=bf16,expert_profile=0";
+      opts.verbose = verbose;
       opts.gpu_experts_plus_one = flyx_encode_cap(E_res);
       flyx_bmodel* rm = nullptr;
       require(api->open(&rd, &opts, &rm) == 0 && rm != nullptr, "mapped_offload_abi_metrics: M4(b) open");
