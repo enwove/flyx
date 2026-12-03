@@ -5893,6 +5893,10 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   const MoeScratch msc_one = moe_scratch(s_one), msc_all = moe_scratch(s_all), msc_gen = moe_scratch(s_gen);
   const bool moe_q8 = c.norm == Norm::MoeQ8, round_q8 = c.norm == Norm::AttnQ8Split || c.norm == Norm::AttnQ8;
   const bool q8 = moe_q8 || round_q8, sums = round_q8 || c.moe_mins, parts = c.norm == Norm::AttnQ8Split;
+  // The bf16 parts a row of AttnQ8Split holds beside its 8-bit row (the planes rmsnorm_q8_split writes).  Three are a
+  // float32 norm's high, middle and low parts: their sum is what the float64 norm is checked against.
+  const int planes = parts ? 3 : 0;
+  const bool float_parts = planes == 3;
   const bool y_rows = c.norm == Norm::F32 || moe_q8, mix_rows = c.norm == Norm::None || nq > 1;
   const int q_lo = c.norm == Norm::None ? 0 : 1;  // a norm takes the first query's mix without writing it
   // What a launch wrote for rows [at, at + rows) of a launch of `total` rows: the residual, the pushed bank block,
@@ -5911,8 +5915,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
       add(sublayer_bytes(sc.q8_scale + off / 32, len / 32 * 4));
       if (sums) add(sublayer_bytes(sc.q8_sums + off / 16, len / 16 * 4));
     }
-    if (parts)
-      for (int pl = 0; pl < 3; ++pl) add(sublayer_bytes(sc.plane(pl, total, H, "the test") + off, len * 2));
+    for (int pl = 0; pl < planes; ++pl) add(sublayer_bytes(sc.plane(pl, total, H, "the test") + off, len * 2));
     return b;
   };
 
@@ -5952,6 +5955,8 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   reset_state(gen);
   fill_bank(bank_gen);
   CK(cudaMemset(x_gen, 0x55, bytes));
+  // The generic kernels' bf16 parts start from the bytes the launches' start from: a part no kernel writes is equal.
+  for (int pl = 0; pl < planes; ++pl) CK(cudaMemset(s_gen.plane(pl, R, H, "the test"), 0x55, elems * sizeof(bf16)));
   if (c.push) CK(cudaMemcpy(bank_gen + size_t(nb) * elems, d_xsrc, bytes, cudaMemcpyDeviceToDevice));
   for (int i = 0; i < n; ++i) {
     const size_t at = size_t(first[size_t(i)]) * H;
@@ -6056,9 +6061,8 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
     std::vector<float> q8_d(elems / 32), q8_s(elems / 16);
     if (q8) CK(cudaMemcpy(q8_d.data(), s_all.q8_scale, q8_d.size() * 4, cudaMemcpyDeviceToHost));
     if (sums) CK(cudaMemcpy(q8_s.data(), s_all.q8_sums, q8_s.size() * 4, cudaMemcpyDeviceToHost));
-    Vec part[3];
-    if (parts)
-      for (int pl = 0; pl < 3; ++pl) part[pl] = down_bf16(s_all.plane(pl, R, H, "the test"), elems);
+    std::vector<Vec> part(static_cast<size_t>(planes));
+    for (int pl = 0; pl < planes; ++pl) part[size_t(pl)] = down_bf16(s_all.plane(pl, R, H, "the test"), elems);
     double worst_x = 0, worst_mix = 0, worst_norm = 0;
     bool state_ok = true, q8_ok = true;
     for (int i = 0; i < n; ++i) {
@@ -6103,8 +6107,12 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
         Vec have(static_cast<size_t>(H));
         if (y_rows) {
           std::copy_n(ny_got.begin() + ptrdiff_t(row), H, have.begin());
-        } else if (parts) {
-          for (int ch = 0; ch < H; ++ch) have[size_t(ch)] = part[0][row + ch] + part[1][row + ch] + part[2][row + ch];
+        } else if (float_parts) {
+          for (int ch = 0; ch < H; ++ch) {
+            double v = 0;
+            for (const Vec& plane : part) v += plane[row + size_t(ch)];
+            have[size_t(ch)] = v;
+          }
         } else {  // the 8-bit row alone: each value within half a step of its group's scale
           for (int g = 0; g < H / 32; ++g)
             for (int half = 0; half < 2; ++half)
@@ -6117,7 +6125,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
               }
         }
         worst_norm = std::max(worst_norm, relative_error(have, want_norm));
-        if (q8 && (y_rows || parts)) {  // the 8-bit row: the float32 norm the kernel wrote, rounded (ops::round_q8)
+        if (q8 && (y_rows || float_parts)) {  // the 8-bit row: the float32 norm the kernel wrote, by ops::round_q8
           std::vector<float> h32 = as_f32(have);
           std::vector<int8_t> p(static_cast<size_t>(H));
           std::vector<float> d(static_cast<size_t>(H / 32));
@@ -6160,8 +6168,8 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
 // bank block, the mixes, the norm's float32 rows, 8-bit rows and bf16 parts at the rows' offsets, every sequence's
 // window slots and replay rows), and against the float64 ops.  1 to 16 rows in all, sequences of 1 to 16 rows from
 // different window and replay slots, plain rounds (a stopped one among them) beside rounds with drafts, rows of no
-// sequence between them; every norm mode, 1 to 4 queries, with and without the bank's push, a row over clusters of
-// 8 and 4 blocks and over one.
+// sequence between them; every kernel the launch picks from (each norm mode, 1 to 4 queries, rows of up to 2560
+// values and of more), with and without the bank's push, a row over clusters of 8 and 4 blocks and over one.
 void test_inkling2_sublayer_seqs() {
   std::printf("inkling2 shortconv_res_mix_norm_seqs\n");
   using Norm = SublayerNorm;
@@ -6179,6 +6187,7 @@ void test_inkling2_sublayer_seqs() {
       {5120, 1, 1, Norm::MoeQ8, false, true},
       {2304, 6, 1, Norm::AttnQ8Split, false, false},
       {2304, 5, 3, Norm::AttnQ8Split, true, false},
+      {2592, 4, 1, Norm::AttnQ8Split, true, false},  // one query on rows of more than 2560 values
       {5120, 2, 3, Norm::AttnQ8Split, false, false},
       {2304, 6, 1, Norm::AttnQ8, false, false},
       {2592, 3, 1, Norm::AttnQ8, true, false},
