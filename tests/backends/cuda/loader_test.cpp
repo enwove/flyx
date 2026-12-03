@@ -3989,19 +3989,23 @@ void resolve_expert_path_guards() {
         }
       }
     }
-    // B3: expert_threads must be bounded to the execution pool's cap (64 for ColdPool, hardware_concurrency for
-    // RowPool) so absurd thread requests never try to spawn thousands of probe workers.
+    // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to the execution pool's cap (64 for ColdPool,
+    // hardware_concurrency for RowPool), while the legacy v3 machine identity preserves unclamped explicit counts so
+    // existing v3 plan calibrations remain matched.
     {
       const BackendOptions pool64 = resolved("expert_threads=64", {});
+      const BackendOptions pool128 = resolved("expert_threads=128", {});
       const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
-      require(expert_path_machine_key(pool64) == expert_path_machine_key(pool_huge),
-              "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
+      require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
+              "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
+      require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
+              "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
       const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
       const std::string row_cap_str = "expert_cpu_pool=0,expert_threads=" + std::to_string(hw);
       const BackendOptions row_cap = resolved(row_cap_str.c_str(), {});
       const BackendOptions row_huge = resolved("expert_cpu_pool=0,expert_threads=1000000", {});
-      require(expert_path_machine_key(row_cap) == expert_path_machine_key(row_huge),
-              "expert_threads is capped to RowPool's hardware_concurrency limit in rate probes");
+      require(expert_path_rates_key_for_test(row_cap) == expert_path_rates_key_for_test(row_huge),
+              "expert_threads is capped to RowPool's hardware_concurrency limit in v4 rate probes");
     }
   }
 }

@@ -804,12 +804,18 @@ std::string path_machine_prefix(const BackendOptions& o) {
   return s;
 }
 
-// Stable v3 identity format for plan calibrations (core/plan/chooser.h), unchanged by rates cache schema bumps.
+int legacy_cpu_threads(const BackendOptions& o) {
+  if (o.expert_threads > 0) return o.expert_threads;
+  return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
+}
+
+// Stable v3 identity format for plan calibrations (core/plan/chooser.h), unchanged by rates cache schema bumps
+// or the execution pool's thread clamp on explicit expert_threads > 64.
 std::string path_machine_v3(const BackendOptions& o) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
   char part[128];
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", legacy_cpu_threads(o), hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)));
   if (o.expert_cpu_planes) s += "|planes";
   return s + part;
