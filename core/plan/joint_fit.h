@@ -75,6 +75,11 @@ struct JointShape {
   // n = 0 .. experts, every visit's), as the placement ranks the experts; empty: uniform routing.
   std::vector<int> cold_rows;
   std::vector<std::vector<double>> cold_touched;
+  std::vector<uint64_t> tiered_scale_rows;  // FP8 scale bytes per position, per plane of each tierable cache
+  std::vector<size_t> tiered_rows;  // K or V bytes per position in each tierable cache
+  bool pageable_kv = false;
+  int pageable_heads = 0, pageable_head_dim = 0, pageable_element_bytes = 0;
+  int strata_denom = 0, strata_least = 0, strata_recent = 0, strata_most = 0;
 };
 
 // That prior: a row's reads into the caches of a layout with `device_positions` on the device at context `ctx`.
@@ -109,6 +114,7 @@ JointShape joint_cache_shape(const flyx_model_desc& model, const flyx_load_estim
                              bool kv_fp8, std::string_view options);
 struct JointHostBill {
   uint64_t ordinary = 0, qsa = 0, copies = 0;
+  uint64_t ordinary_mapped = 0;  // the part of ordinary that can reuse driver-pool pages
 };
 JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate& est, int ctx,
                              const JointCandidate& candidate);

@@ -1840,17 +1840,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   for (const KvSpec& k : m->states.kv)
     if (tiered_cache(m, k)) elem_most = std::max(elem_most, k.fp8 ? 1 : int(sizeof(kv16)));
   StrataSel page_how{};
-  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                 : kv_storage::strata_default_denom(s->kv_bits);
   page_how.least = m->opt.kernels.strata_least;
   page_how.recent = m->opt.kernels.strata_recent;
   page_how.most = m->opt.kernels.strata_most;
   const int page_sel_stride = std::max(1, page_how.groups(s->cap));
-  const size_t page_max_misses = size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride);
-  const size_t page_bounce_est =
-      page_max_misses * (4 * size_t(hd_most) * size_t(elem_most) + 4 * sizeof(float) + sizeof(PageGatherReq));
+  const uint64_t page_bounce_est =
+      kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, std::max(1, nkv_most), hd_most, elem_most, page_sel_stride);
   const bool page_eligible = strata && nh_most > 0 && s->copies > 0 && s->device_positions >= 0 &&
                              s->device_positions < s->cap && m->opt.pageable_kv != PageableKvMode::off &&
-                             page_bounce_est <= (64ull << 20);
+                             page_bounce_est <= kv_storage::kPageableBounceLimit;
   // Every cache in tiers keeps the same positions on the device, whole rows up to a boundary of the mapping's
   // granularity (tiered_device_positions): a layer's scales, its pageable buffers and its tail ring are split there
   // for K and V both, and the sizes below count on it.
@@ -2277,7 +2277,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   s->create_stage_stream();  // the copies to those caches' stagings
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
-    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                   : kv_storage::strata_default_denom(s->kv_bits);
     st.how.least = m->opt.kernels.strata_least;
     st.how.recent = m->opt.kernels.strata_recent;
     st.how.most = m->opt.kernels.strata_most;

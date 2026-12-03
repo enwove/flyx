@@ -2017,7 +2017,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
+  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
+  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) {
     m->offload = std::make_unique<OffloadRuntime>();
@@ -2989,6 +2990,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
     settled_wide_rows = r->wide_rows;
   }
+  out->kv_mapping_granularity = uint32_t(vmm_granularity());
   const bool allows_graphs = streamed.host_bytes == 0 && offload.cold.pairs == 0;
   {
     cudaDeviceProp prop{};

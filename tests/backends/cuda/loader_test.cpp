@@ -7617,12 +7617,17 @@ void resolve_expert_path_guards() {
                   ("R2-M7: auto open succeeds at round_rows=" + std::to_string(rr)).c_str());
           flyx_plan_facts facts{};
           const int frc = api->plan_facts(bm, &facts);
+          flyx_cold_state actual{};
+          const int arc = api->plan_apply(bm, nullptr, &actual);
           api->close(bm);
           require(frc == 0 && facts.path == est.cold_path && facts.path == want_path,
                   ("R2-M7: opened plan_facts.path matches estimate_load.cold_path at round_rows=" +
                    std::to_string(rr) + " (facts=" + std::to_string(facts.path) +
                    ", est=" + std::to_string(est.cold_path) + ")")
                       .c_str());
+          require(arc == 0 && actual.path == want_path &&
+                      actual.expert_arithmetic == FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT,
+                  "the bound arithmetic guard allows the q8x hybrid-to-CPU crossover");
         }
       }
     }

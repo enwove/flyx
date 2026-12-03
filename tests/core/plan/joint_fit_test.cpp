@@ -114,6 +114,60 @@ int main() {
           "wide binary16 QSA bills both host planes for 192 positions at context 128");
   }
 
+  {
+    flyx_state states[2]{};
+    for (auto& state : states) {
+      state.kind = FLYX_STATE_KV;
+      state.layers = 1;
+      state.n_kv = 2;
+      state.head_dim = 64;
+    }
+    flyx_model_desc desc{};
+    desc.n_states = 2;
+    desc.states = states;
+    flyx_load_estimate estimate{};
+    const uint64_t scale_row = 2 * 2 * sizeof(float);  // K and V, each for two heads
+    estimate.target_kv_bytes_per_position = 2 * (2 * 2 * 64 + scale_row);
+    const auto fp8 = plan::joint_cache_shape(desc, estimate, FLYX_KV_READ_ALL, 0, true, "pageable_kv=off");
+    plan::JointCandidate placement;
+    placement.device_positions = 65536;
+    const int ctx = 131072;
+    const auto bill = plan::joint_host_bill(fp8, estimate, ctx, placement);
+    const uint64_t expected = 2 * ((uint64_t(ctx - placement.device_positions) + fp8.capacity_padding) * 2 * 2 * 64 +
+                                   (uint64_t(ctx) + fp8.capacity_padding) * scale_row);
+    const uint64_t scales = 2 * (uint64_t(ctx) + fp8.capacity_padding) * scale_row;
+    check(bill.ordinary == expected && bill.ordinary_mapped == expected - scales,
+          "mapped FP8 ordinary caches bill both full host scale arrays outside the driver pool");
+  }
+
+  {
+    flyx_state states[2]{};
+    for (auto& state : states) {
+      state.kind = FLYX_STATE_KV;
+      state.layers = 1;
+      state.n_kv = 2;
+      state.head_dim = 128;
+    }
+    flyx_model_desc desc{};
+    desc.n_states = 2;
+    desc.states = states;
+    flyx_load_estimate estimate{};
+    estimate.target_kv_bytes_per_position = 2048;
+    estimate.kv_mapping_granularity = 2 << 20;
+    plan::JointCandidate placement;
+    placement.device_positions = 1024;
+    placement.copies_gpu = 2;
+    const auto shape = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false, "pageable_kv=on");
+    const auto bill = plan::joint_host_bill(shape, estimate, 8192, placement);
+    check(bill.ordinary == (8192 + 2 * FLYX_MAX_ROWS) * 2048ull && bill.ordinary_mapped == 0,
+          "pageable planes charge padded rows after rounding the device split down to a mapping boundary");
+    const auto uncapped = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false,
+                                                   "pageable_kv=on,strata_denom=1,strata_most=0");
+    const auto mapped = plan::joint_host_bill(uncapped, estimate, 131072, placement);
+    check(mapped.ordinary_mapped > 0 && mapped.ordinary_mapped == mapped.ordinary,
+          "a Strata gather exceeding the bounce limit leaves ordinary K/V in the driver pool");
+  }
+
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the
   // joint fit keeps the most experts (no regression).
   for (int ctx : {4096, 32768}) {
