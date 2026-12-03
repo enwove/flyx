@@ -3313,23 +3313,30 @@ void request_session_bills(const std::string& model, flyx_backend_api* delegated
           "an in-place grow exceeding its estimate is undone and the second session opens: " + change.why +
               (admitted ? "" : "; " + err));
   }
-  {
-    const EngineOptions eo = setup(160);
+  for (const int room_mib : {160, 240, 260}) {
+    const EngineOptions eo = setup(room_mib);
     g_allocator_experts = 3;
     g_seq_fixed_bytes = 11ull << 20;
     g_seq_per_ctx_bytes = g_kv_row_bytes = 16ull << 10;
     Engine e;
-    Session active(&e);
-    if (!e.load(model, eo, &err, 2) || !active.init(&err)) return check(false, "short idle slot setup: " + err);
+    Session active(&e), extra_idle(&e);
+    if (!e.load(model, eo, &err, 0) || !active.init(&err)) return check(false, "short idle slot setup: " + err);
+    const auto short_plan = e.plan_for_capacity(896);
+    if (room_mib != 160 && !extra_idle.init(short_plan, &err))
+      return check(false, "extra short idle slot admission: " + err);
+    const bool can_grow = room_mib == 260;
     {
       Session idle(&e);
-      if (!idle.init(e.plan_for_capacity(896), &err)) return check(false, "short idle slot admission: " + err);
+      if (!idle.init(short_plan, &err)) return check(false, "short idle slot admission: " + err);
       if (e.plan_facts(active.plan()).experts != 3 || idle.plan().size.device != (50ull << 20) ||
           active.plan().size.device != (100ull << 20))
         return check(false, "the short idle slot has a 50 MiB lease and the full slot needs 100 MiB");
-      check(!e.plan_fits(active.plan(), 4, 512), "the short idle slot keeps enough room to grow to full context");
+      check(e.plan_fits(active.plan(), 4, 512) == can_grow,
+            "a grow charges every lease and reserves two full contexts with " + std::to_string(room_mib) + " MiB");
       Engine::PlanChange change;
       move(e, active, 4, 512, true, &change);
+      check((e.plan_facts(active.plan()).experts == 4) == can_grow,
+            "the measured grow agrees with the fit at " + std::to_string(room_mib) + " MiB: " + change.why);
     }
     Session replacement(&e);
     const bool admitted = replacement.init(&err);

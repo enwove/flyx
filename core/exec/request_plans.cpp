@@ -412,19 +412,19 @@ bool Engine::plan_candidate(const plan::SessionPlan& session, bool own_held, int
   uint64_t host_pg = std::min(host, host_pageable_budget_ > other_unmapped
                                        ? host_pageable_budget_ - other_unmapped
                                        : 0);
-  // The ledgers charge each live sequence its allocation. Preserve the rest of the full bill for a short slot's
-  // growth, and the whole bill for a vacant slot. A wide live sequence cannot cover another slot's shortfall.
-  const int occupied = ledger_.reservations("session") + (own_held ? 0 : 1);
-  const int vacant = std::max(0, dyn_.planned - occupied);
+  // The ledgers charge every live sequence. Besides the current session, reserve full bills for vacant planned
+  // slots and the largest shortfalls for occupied ones, so any of the short sessions can grow within that count.
+  const int other_planned = std::max(0, dyn_.planned - 1);
+  const int other_live = std::max(0, ledger_.reservations("session") - (own_held ? 1 : 0));
+  const int vacant = std::max(0, other_planned - other_live);
   const auto& full = full_session_.size;
   const uint64_t full_pg = full.host - std::min(full.host, full.host_mapped);
   auto keep_room = [&](const ResourceLedger& ledger, uint64_t bill, uint64_t own, uint64_t& left) {
     if (dyn_.planned == 0) return true;
     if (vacant && bill > left / uint64_t(vacant)) return false;
     left -= bill * uint64_t(vacant);
-    const uint64_t shortfall = ledger.shortfall("session", bill);
-    const uint64_t own_shortfall = own_held ? bill - std::min(bill, own) : 0;
-    const uint64_t other_shortfall = shortfall - std::min(shortfall, own_shortfall);
+    const uint64_t other_shortfall =
+        ledger.shortfall("session", bill, other_planned - vacant, own_held ? std::optional(own) : std::nullopt);
     if (other_shortfall > left) return false;
     left -= other_shortfall;
     // A move that takes room also leaves the current slot able to grow to the load's full layout.

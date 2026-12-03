@@ -13,6 +13,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace flyx {
@@ -51,8 +52,8 @@ class ResourceLedger {
   }
   uint64_t used() const;
   int reservations(const std::string& category) const;
-  // The extra bytes each account in a category would need to reach `bytes`.
-  uint64_t shortfall(const std::string& category, uint64_t bytes) const;
+  // Sum the largest `slots` deficits below `bytes`, skipping one account of size `own` if given.
+  uint64_t shortfall(const std::string& category, uint64_t bytes, int slots, std::optional<uint64_t> own) const;
   uint64_t available() const;
   // A lease for `bytes` in `category` held by `owner`; on failure *why says
   // what is in use and what is missing.
