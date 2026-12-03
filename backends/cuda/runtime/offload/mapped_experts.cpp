@@ -1686,6 +1686,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     return;
   }
   const MappedExpertPair* widest_layer = nullptr;
+  int max_down_I = 0;
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
@@ -1764,17 +1765,12 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         if (down_ok && (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 &&
             I % down_align == 0 && I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
-          hybrid_down_ = true;
-          hybrid_N_ = std::max(hybrid_N_, d.N);
+          max_down_I = std::max(max_down_I, I);
         }
       }
       auto& h = histograms_.at(layer.weights);
       if (!h.cpu_ok) h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;
-      if (layer.hybrid_down) {
-        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
-        layer.cpu_ok_down = h.cpu_ok_down;
-      }
       publish_residency(layer.weights, h);
       const int gu_N = layer.separate ? 2 * g.N : g.N;
       hybrid_K_ = std::max(hybrid_K_, layer.hidden);
@@ -1788,6 +1784,26 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     if (verbose_) std::fprintf(stderr, "flyx-cuda: hybrid cold experts: no layer the CPU computes\n");
     hybrid_.reset();
     return;
+  }
+  if (max_down_I > 0) {
+    if (hybrid_->reserve_whole(max_down_I)) {
+      hybrid_down_ = true;
+      model->host_bytes = size_add(model->host_bytes, hybrid_whole_scratch_bytes(max_down_I));
+      std::unique_lock pages(pages_mu_);
+      std::lock_guard lock(mutex_);
+      for (auto& layer : pairs_) {
+        if (!layer.hybrid_down) continue;
+        auto& h = histograms_.at(layer.weights);
+        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+        layer.cpu_ok_down = h.cpu_ok_down;
+        publish_residency(layer.weights, h);
+        hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
+      }
+    } else {
+      for (auto& layer : pairs_) layer.hybrid_down = false;
+      if (verbose_)
+        std::fprintf(stderr, "flyx-cuda: whole-expert hybrid scratch unavailable; keeping gate|up hand-off\n");
+    }
   }
   const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
   // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
@@ -1972,6 +1988,7 @@ const char* hybrid_type_name(int dtype) {
     case FLYX_DT_GGML_IQ2_XS: return "IQ2_XS";
     case FLYX_DT_GGML_IQ2_S: return "IQ2_S";
     case FLYX_DT_GGML_IQ3_XXS: return "IQ3_XXS";
+    case FLYX_DT_GGML_Q4_K: return "Q4_K";
     case FLYX_DT_GGML_Q8_0: return "Q8_0";
     case FLYX_DT_GGML_NVFP4: return "NVFP4";
     default: return "?";

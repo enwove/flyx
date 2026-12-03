@@ -118,6 +118,12 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   Vec xs = randv(size_t(R) * ldx, 0.25);
   for (int i = 0; i < 32 && i < K; ++i) xs[size_t(i)] = 0.0;  // a group of zeros: its scale is 0
+  if (K >= 96) {
+    // Subnormal m / 127: 128 * 2^-149 / (128 * 2^-149 / 127.f) == 128.f before q8_of clamps to [-127, 127].
+    const double sub = double(std::ldexp(128.f, -149));
+    for (int i = 32; i < 64; ++i) xs[size_t(i)] = (i == 32) ? sub : 0.0;
+    for (int i = 64; i < 96; ++i) xs[size_t(i)] = (i == 64) ? -sub : 0.0;
+  }
   float* x = up(xs);
   float* rs = gains ? up({0.75, 1.125, 0.5, 1.5, 0.625}) : nullptr;
   const TestExperts experts = test_experts(dtype, E, N, K, rs, false);

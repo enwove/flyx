@@ -2898,7 +2898,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool hybrid = !gather && hybrid_round(ps, f, msc), hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
     const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc);
     const bool need_mins = moe_q8_mins(gate) || (f.separate_gate_up && moe_q8_mins(f.up));
-    if (hybrid_q8 && (!q8_in || (need_mins && !x_staged_moe_mins)))
+    const bool mins_ready = round_q8 || (pre_q8 && x_staged_moe_mins);
+    if (hybrid_q8 && (!q8_in || (need_mins && !mins_ready)))
       moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
     const int* gate_ids = hybrid ? hybrid_ring(ps, f, *msc, ids, nullptr, nullptr, hybrid_down) : ids;
     const BankRange every = hybrid && R > 1 ? BankRange{0, E} : BankRange{};

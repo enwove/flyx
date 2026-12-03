@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <iterator>
+#include <new>
 #include <system_error>
 #include <thread>
 
@@ -89,6 +90,34 @@ void HybridPool::stop_workers() noexcept {
   visit_cv_.notify_all();
   for (auto& t : workers_)
     if (t.joinable()) t.join();
+}
+
+bool HybridPool::reserve_whole(int max_I) noexcept {
+  if (max_I <= 0 || (max_I & 31)) return false;
+  const size_t gu_need = size_t(kHybridMaxPairs) * size_t(2) * size_t(max_I);
+  const size_t act_need = size_t(kHybridMaxPairs) * size_t(max_I);
+  const size_t dx_need = size_t(kHybridMaxPairs) * size_t(max_I / 32);
+  std::lock_guard lock(lead_mu_);
+  wait_current();
+  try {
+    if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
+    for (auto& v : visits_) {
+      if (v.gu_scratch.size() < gu_need) v.gu_scratch.resize(gu_need);
+      if (v.act_q8.size() < act_need) v.act_q8.resize(act_need);
+      if (v.act_dx.size() < dx_need) v.act_dx.resize(dx_need);
+    }
+  } catch (const std::bad_alloc&) {
+    for (auto& v : visits_) {
+      v.gu_scratch.clear();
+      v.gu_scratch.shrink_to_fit();
+      v.act_q8.clear();
+      v.act_q8.shrink_to_fit();
+      v.act_dx.clear();
+      v.act_dx.shrink_to_fit();
+    }
+    return false;
+  }
+  return true;
 }
 
 void HybridPool::add_plane(const uint8_t* base, size_t pages, size_t granule) {
@@ -914,6 +943,21 @@ bool HybridPool::start(Box& b, uint32_t bell) {
                        !readable(reinterpret_cast<const void*>(uintptr_t(job.down_scales)), down_s_bytes)))
       return false;
   }
+  if (down_dtype) {
+    const size_t gu_need = size_t(kHybridMaxPairs) * size_t(N);
+    const size_t act_need = size_t(kHybridMaxPairs) * size_t(I);
+    const size_t dx_need = size_t(kHybridMaxPairs) * size_t(I / 32);
+    if (v.gu_scratch.size() < gu_need || v.act_q8.size() < act_need || v.act_dx.size() < dx_need) {
+      try {
+        if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
+        if (v.gu_scratch.size() < gu_need) v.gu_scratch.resize(gu_need);
+        if (v.act_q8.size() < act_need) v.act_q8.resize(act_need);
+        if (v.act_dx.size() < dx_need) v.act_dx.resize(dx_need);
+      } catch (const std::bad_alloc&) {
+        return false;
+      }
+    }
+  }
   v.box = b.box;
   v.gen = bell;
   v.dtype = dtype;
@@ -938,12 +982,6 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     v.down_columns = dcols;
     v.down_per_job = (down_N + dcols - 1) / dcols;
     v.down_chunks = jobs * v.down_per_job;
-    const size_t gu_need = size_t(kHybridMaxPairs) * size_t(N);
-    const size_t act_need = size_t(kHybridMaxPairs) * size_t(I);
-    const size_t dx_need = size_t(kHybridMaxPairs) * size_t(I / 32);
-    if (v.gu_scratch.size() < gu_need) v.gu_scratch.resize(gu_need);
-    if (v.act_q8.size() < act_need) v.act_q8.resize(act_need);
-    if (v.act_dx.size() < dx_need) v.act_dx.resize(dx_need);
     for (int j = 0; j < jobs; ++j) v.job_done[j].store(0, std::memory_order_relaxed);
     v.jobs_ready.store(0, std::memory_order_relaxed);
   } else {

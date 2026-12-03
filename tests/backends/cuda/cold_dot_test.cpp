@@ -2271,6 +2271,81 @@ int main() {
         }
       }
       pool.remove(box);
+
+      // Whole-expert scratch estimate, pre-sizing, and allocation-failure handling.
+      {
+        const size_t est_1024 = cuda::hybrid_whole_scratch_bytes(1024);
+        const size_t expect_1024 =
+            size_t(2) * size_t(cuda::kHybridMaxPairs) * (2 * 1024 * sizeof(float) + 1024 + (1024 / 32) * sizeof(float));
+        test::check(cuda::hybrid_whole_scratch_bytes(0) == 0 && cuda::hybrid_whole_scratch_bytes(-32) == 0 &&
+                        est_1024 == expect_1024,
+                    "hybrid_whole_scratch_bytes matches both Visit slots' scratch buffers");
+      }
+      {
+        // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
+        cuda::HybridPool fresh(2, CpuIsa::scalar);
+        constexpr size_t kPage = 4096;
+        const auto [gp, gs] = make_weights(FLYX_DT_GGML_Q4_K, 512, K);
+        const auto [dp, ds] = make_weights(FLYX_DT_GGML_Q4_K, 16, 256);
+        auto reg_fresh = [&](const uint8_t* ptr, size_t bytes) {
+          const size_t pages = (bytes + kPage - 1) / kPage;
+          fresh.add_plane(ptr, pages, kPage);
+          for (size_t p = 0; p < pages; ++p) fresh.set_readable(ptr, p, true);
+        };
+        reg_fresh(gp, size_t(512) * size_t(K / 256) * 144);
+        reg_fresh(gs, size_t(512) * size_t(K / 256) * 4);
+        reg_fresh(dp, size_t(16) * size_t(256 / 256) * 144);
+        reg_fresh(ds, size_t(16) * size_t(256 / 256) * 4);
+        fresh.add(box);
+        box->dtype = FLYX_DT_GGML_Q4_K;
+        box->up_dtype = 0;
+        box->K = K;
+        box->N = 512;
+        box->jobs = 1;
+        box->down_dtype = FLYX_DT_GGML_Q4_K;
+        box->down_N = 16;
+        box->I = 256;
+        box->situ_beta = 0.f;
+        box->situ_linear_beta = 0.f;
+        cuda::HybridJob& hj = box->job[0];
+        hj = {};
+        hj.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gain = 1.f;
+        hj.down_gain = 1.f;
+        hj.rows = 1;
+        hj.x_rows[0] = hj.out_rows[0] = 0;
+
+        cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
+        test::check(!fresh.reserve_whole(256), "reserve_whole returns false cleanly on allocation failure");
+        test::check(!fresh.reserve_whole(0) && !fresh.reserve_whole(100),
+                    "reserve_whole rejects non-positive or unaligned intermediate widths");
+        gen = cuda::hybrid_next_gen(gen);
+        fresh.wake();
+        box->doorbell = gen;
+        while ((box->ticket & ~cuda::kHybridRefused) != gen) std::this_thread::yield();
+        test::check(box->ticket == (gen | cuda::kHybridRefused),
+                    "unreserved HybridPool refuses whole-expert visit cleanly on allocation failure");
+
+        // Once reserve_whole(256) succeeds before dispatch, subsequent visits need no allocation and succeed even
+        // when fail_scratch_for_test is re-armed.
+        cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
+        test::check(fresh.reserve_whole(256), "reserve_whole pre-sizes both Visit slots before dispatch");
+        cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
+        bool both_slots_ok = true;
+        for (int s = 0; s < 3; ++s) {
+          gen = cuda::hybrid_next_gen(gen);
+          fresh.wake();
+          box->doorbell = gen;
+          while ((box->ticket & ~cuda::kHybridRefused) != gen) std::this_thread::yield();
+          both_slots_ok = both_slots_ok && box->ticket == gen;
+        }
+        cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
+        test::check(both_slots_ok, "pre-sized HybridPool dispatches both Visit slots with zero worker allocations");
+        fresh.remove(box);
+      }
     }
   }
   return test::finish("cold_dot");

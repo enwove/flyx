@@ -98,7 +98,8 @@ float half_value(uint16_t h) {
 }
 
 // Independent CPU emulation of GPU k_moe_stage_q8<true> + FQ4_K + moe_dp4a_tile + warp_tree_sum.
-void gpu_emulate_q4_k(const CpuGateUpJob& job, int c0, int c1, float* out) {
+// If q8_s_in is non-null, uses those staged 16-element sums (as GPU k_moe_stage_q8<true> produces from int p) directly.
+void gpu_emulate_q4_k(const CpuGateUpJob& job, int c0, int c1, float* out, const float* q8_s_in = nullptr) {
   const int K = job.K, blocks = K / 256, units = K / 32;
   const auto* scales = static_cast<const uint16_t*>(job.scales);
   for (int r = 0; r < job.rows; ++r) {
@@ -107,13 +108,18 @@ void gpu_emulate_q4_k(const CpuGateUpJob& job, int c0, int c1, float* out) {
     const int8_t* x = job.x + xr * K;
     const float* dx = job.dx + xr * units;
     // Emulate k_moe_stage_q8<true>: two 16-element sums scaled separately by dg.
-    std::vector<float> q8_s(size_t(units) * 2);
-    for (int u = 0; u < units; ++u) {
-      int s0 = 0, s1 = 0;
-      for (int i = 0; i < 16; ++i) s0 += int(x[32 * u + i]);
-      for (int i = 16; i < 32; ++i) s1 += int(x[32 * u + i]);
-      q8_s[2 * u] = dx[u] * float(s0);
-      q8_s[2 * u + 1] = dx[u] * float(s1);
+    std::vector<float> q8_s_buf;
+    const float* q8_s = q8_s_in ? q8_s_in + xr * size_t(units) * 2 : nullptr;
+    if (!q8_s) {
+      q8_s_buf.resize(size_t(units) * 2);
+      for (int u = 0; u < units; ++u) {
+        int s0 = 0, s1 = 0;
+        for (int i = 0; i < 16; ++i) s0 += int(x[32 * u + i]);
+        for (int i = 16; i < 32; ++i) s1 += int(x[32 * u + i]);
+        q8_s_buf[2 * u] = dx[u] * float(s0);
+        q8_s_buf[2 * u + 1] = dx[u] * float(s1);
+      }
+      q8_s = q8_s_buf.data();
     }
     for (int n = c0; n < c1; ++n) {
       const uint8_t* row_p = job.payload + size_t(n) * blocks * 144;
@@ -266,8 +272,98 @@ bool check_q4_k_edges() {
   return true;
 }
 
+// Regression test from float32 activations through clamped q8 staging (matching CUDA q8_of, ops/dtype/ref.h, and
+// cpu_situ_exact_stage_q8): on subnormal m/127 (e.g. 128 * 2^-149), v/dg == 128 before clamping; without the
+// [-127, 127] clamp, GPU k_moe_stage_q8<true> sums int p == 128 while stored int8_t(128) == -128 makes CPU q4_k_ds
+// sum -128.  Verifies that clamped int-p sums match stored-byte sums and Q4_K outputs across scalar, AVX2, and AVX-512.
+bool check_q4_k_f32_staging() {
+  constexpr int K = 512, N = 13, R = 4, units = K / 32;
+  // Witness that subnormal 128 * 2^-149 reaches 128.f before clamping.
+  const float sub = std::ldexp(128.f, -149);
+  const float sub_dg = std::fabs(sub) / 127.f;
+  if (!(sub_dg > 0.f && std::nearbyintf(sub / sub_dg) == 128.f)) {
+    std::fprintf(stderr, "Q4_K f32 staging witness failed (sub_dg=%g ratio=%g)\n", double(sub_dg), double(sub / sub_dg));
+    return false;
+  }
+
+  Fixture f(FLYX_DT_GGML_Q4_K, K, N, R, 1, 20260418u);
+  std::vector<float> xf(size_t(R) * K, 0.f);
+  // Row 0: subnormal edge cases (+128*2^-149, -128*2^-149, all +128*2^-149, all -128*2^-149, subnormal ramp, normals).
+  xf[0] = sub;
+  xf[32] = -sub;
+  for (int i = 64; i < 96; ++i) xf[size_t(i)] = sub;
+  for (int i = 96; i < 128; ++i) xf[size_t(i)] = -sub;
+  for (int i = 128; i < 160; ++i) xf[size_t(i)] = std::ldexp(float((i - 127) * ((i & 1) ? -1 : 1)), -149);
+  for (int i = 160; i < K; ++i) xf[size_t(i)] = f.xf[size_t(i)];
+  // Row 1: zeros, -0.f, smallest subnormals.
+  for (int i = 0; i < K; ++i)
+    xf[size_t(K) + i] = (i < 32) ? ((i & 1) ? -0.f : 0.f) : std::ldexp((i & 1) ? -1.f : 1.f, -149);
+  // Rows 2-3: wide normal finite values from Fixture.
+  for (int i = 2 * K; i < R * K; ++i) xf[size_t(i)] = f.xf[size_t(i)];
+
+  // Stage with the clamped q8_of rule, keeping int-p sums as GPU k_moe_stage_q8<true> produces them.
+  std::vector<float> q8_s_gpu(size_t(R) * units * 2, 0.f);
+  for (int r = 0; r < R; ++r) {
+    for (int u = 0; u < units; ++u) {
+      float m = 0.f;
+      for (int i = 0; i < 32; ++i) {
+        const float v = xf[size_t(r) * K + 32 * u + i];
+        if (std::isfinite(v)) m = std::fmax(m, std::fabs(v));
+      }
+      const float dg = m / 127.f;
+      f.dx[size_t(r) * units + u] = dg;
+      int s0_int = 0, s1_int = 0, s0_i8 = 0, s1_i8 = 0;
+      for (int i = 0; i < 32; ++i) {
+        const float v = xf[size_t(r) * K + 32 * u + i];
+        int p = 0;
+        if (dg > 0.f && dg <= 3.402823466e38f && std::isfinite(v)) {
+          const int q = int(std::nearbyintf(v / dg));
+          p = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        const int8_t b = int8_t(p);
+        f.x[size_t(r) * K + 32 * u + i] = b;
+        if (i < 16) {
+          s0_int += p;
+          s0_i8 += int(b);
+        } else {
+          s1_int += p;
+          s1_i8 += int(b);
+        }
+      }
+      if (s0_int != s0_i8 || s1_int != s1_i8) {
+        std::fprintf(stderr, "Q4_K f32 staging int-p sum (%d,%d) != int8 sum (%d,%d)\n", s0_int, s1_int, s0_i8, s1_i8);
+        return false;
+      }
+      q8_s_gpu[(size_t(r) * units + u) * 2] = dg * float(s0_int);
+      q8_s_gpu[(size_t(r) * units + u) * 2 + 1] = dg * float(s1_int);
+    }
+  }
+  if (f.x[0] != int8_t(127) || f.x[32] != int8_t(-127)) {
+    std::fprintf(stderr, "Q4_K f32 staging did not clamp +/-128*2^-149 to +/-127 (got %d, %d)\n", int(f.x[0]),
+                 int(f.x[32]));
+    return false;
+  }
+
+  std::vector<float> emu(size_t(R) * N, -123.f), got(size_t(R) * N, -123.f);
+  f.job.out = emu.data();
+  f.job.ld_out = N;
+  gpu_emulate_q4_k(f.job, 0, N, emu.data(), q8_s_gpu.data());
+  for (auto isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
+    if (isa > cpu_gate_up_isa()) continue;
+    got.assign(size_t(R) * N, -123.f);
+    f.job.out = got.data();
+    cpu_gate_up(f.job, 0, N, isa);
+    if (std::memcmp(emu.data(), got.data(), emu.size() * sizeof(float)) != 0) {
+      std::fprintf(stderr, "Q4_K f32 staging isa=%d differs from GPU int-sum emulation\n", int(isa));
+      return false;
+    }
+  }
+  return true;
+}
+
 int check() {
   if (!check_q4_k_edges()) return 1;
+  if (!check_q4_k_f32_staging()) return 1;
   size_t compared = 0;
   for (Type t : types) {
     const bool sub256 = t.dtype == FLYX_DT_GGML_NVFP4 || t.dtype == FLYX_DT_GGML_Q8_0;

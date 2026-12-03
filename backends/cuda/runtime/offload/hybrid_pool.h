@@ -167,6 +167,17 @@ class HybridTuner {
   int mode_cap_[2] = {-1, -1};
 };
 
+// Pageable host bytes held by HybridPool's two Visit slots for whole-expert scratch at max intermediate width `max_I`
+// (gu_scratch: 2*max_I floats, act_q8: max_I int8s, act_dx: max_I/32 floats, for kHybridMaxPairs pairs per slot).
+inline size_t hybrid_whole_scratch_bytes(int max_I) {
+  if (max_I <= 0) return 0;
+  const size_t pairs = size_t(kHybridMaxPairs);
+  const size_t I = size_t(max_I);
+  const size_t per_slot =
+      pairs * (2 * I * sizeof(float) + I * sizeof(int8_t) + (I / 32) * sizeof(float));
+  return 2 * per_slot;
+}
+
 class HybridPool {
  public:
   // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads; the engine passes its
@@ -177,8 +188,14 @@ class HybridPool {
   ~HybridPool();
   // Testing: the worker of this index fails to start, as if the system refused its thread (-1: none).
   static inline std::atomic<int> fail_worker_for_test{-1};
+  // Testing: whole-expert scratch allocation throws std::bad_alloc (reserve_whole and start).
+  static inline std::atomic<bool> fail_scratch_for_test{false};
   HybridPool(const HybridPool&) = delete;
   HybridPool& operator=(const HybridPool&) = delete;
+
+  // Pre-size both visit slots' whole-expert scratch for intermediate width up to `max_I` before dispatch, so worker
+  // threads do not allocate on the hot path and allocation failure is handled cleanly at load time.
+  bool reserve_whole(int max_I) noexcept;
 
   // A plane of expert pages the CPU may read once marked readable: `pages` pages of `granule` bytes from `base`.
   // Pages change between readable and not only while quiesced.
