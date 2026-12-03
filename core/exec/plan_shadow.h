@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,7 +50,7 @@ struct PlanRecord {
   // layer-major MoE (attention in passes, each layer's MoE once over the whole prompt: its cold banks read once).
   struct PromptPlan {
     int path = 0, rows = 0;
-    std::string order;  // "passes", "lent", "layer_major"
+    std::string order;  // "passes", "hypothetical_lent", "layer_major"
     double prompt_ms = 0, memory_bytes = 0;
     bool fits = false;
   };
@@ -73,9 +74,12 @@ class PlanShadow {
     const interfaces::Model* model = nullptr;
     plan::KvTiers tiers;
     const plan::Budget* budget = nullptr;
-    uint64_t free_vram = 0, total_vram = 0, device_reserve = 0;
     int prefill_chunk = 1024, prefill_align = 1, max_ctx = 0, resident_experts = -1;
     bool has_drafter = false, prefill_pinned = false;
+    bool kv_fp8 = false;
+    bool cuda_storage = false, compact_hosted_copies = false;
+    std::optional<uint64_t> auto_switch_room;  // device bytes after reserve, before the target's weights and runtime
+    bool loaded_switch_pinned = false;  // a switch pinned by this load's fit, not by the caller
     bool live = false;  // FLYX_PLAN=live: apply what the loaded representation takes between requests
     bool cpu_split_refused = false;  // the load gave the CPU path up beside the drafter (plain decoding's split)
     Estimate estimate;
@@ -89,11 +93,13 @@ class PlanShadow {
   struct Begin {
     flyx_plan_facts facts{};
     bool ok = false;
+    std::vector<plan::Layout> layouts;
     std::vector<plan::Forecast> at_start;
     int choice_at_start = -1;
     std::string applied, live_why;  // apply_live's
   };
-  Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs);
+  Begin begin(const flyx_backend_api* api, flyx_bmodel* bm, int prompt_start, int prompt_rows, int outputs,
+              const plan::SessionPlan* session = nullptr);
   // FLYX_PLAN=live, at a request's start with no other request on the model (the caller's quiescence): the best
   // forecast among the plans the loaded representation takes (plan::live_action), against what runs, applied through
   // plan_apply where it differs; each plan applied starts a new epoch.
@@ -107,8 +113,12 @@ class PlanShadow {
 
  private:
   plan::RequestShape shape_of(int prompt_start, int prompt_rows, int outputs) const;
+  plan::Layout priced_layout(const flyx_seq_layout& layout, const flyx_seq_size& size, int64_t room_delta = 0) const;
+  std::vector<plan::Layout> session_layouts(const flyx_backend_api* api, flyx_bmodel* bm,
+                                            const plan::SessionPlan* session) const;
   // The layouts for one request: a lent wider pass fits only where its request leaves the scratch unwritten.
-  std::vector<plan::Layout> request_layouts(int prompt_start, int prompt_rows, int outputs) const;
+  std::vector<plan::Layout> request_layouts(const std::vector<plan::Layout>& layouts, int prompt_start, int prompt_rows,
+                                           int outputs) const;
   double lendable(const plan::Layout& l, int reach) const;
   uint64_t workspace_ = 0;
   int chunk_ = 1024;
@@ -117,6 +127,14 @@ class PlanShadow {
   plan::ChooserInputs in_;
   std::vector<plan::Candidate> candidates_;
   std::vector<plan::Layout> layouts_;
+  std::vector<flyx_seq_layout> placements_;
+  struct KvCache {
+    int heads, head_dim;
+  };
+  std::vector<KvCache> tiered_caches_;
+  std::optional<uint64_t> exact_host_row_bytes_;
+  int qsa_sink_ = 0;
+  bool compact_hosted_copies_ = false;
   int incumbent_ = -1;
   bool live_ = false;
   int applied_ = -1;      // the candidate running: the load's until a plan is applied live
@@ -124,6 +142,7 @@ class PlanShadow {
   int verbose_ = 0;
   mutable std::mutex mu_;
   plan::Observed basis_;           // the last request's observation
+  plan::Layout basis_layout_;       // the layout that supplied the observation
   double rows_ = 1, tokens_per_round_ = 1;
   double outputs_ewma_ = 0;
   PlanRecord last_;

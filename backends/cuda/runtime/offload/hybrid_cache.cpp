@@ -14,8 +14,8 @@
 namespace flyx::cuda {
 namespace {
 // The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4) and keeps what
-// each saves and the kernels' idle cost, so tables 1 measured are measured again.
-constexpr unsigned kVersion = 2;
+// each saves and the kernels' idle cost; 3 distinguishes separate and stacked gate/up.
+constexpr unsigned kVersion = 3;
 constexpr const char* kMagic = "flyx hybrid takes";
 
 std::string hex_take(const HybridTake& t) {
@@ -106,7 +106,7 @@ uint64_t hybrid_cache_key(const std::string& machine, const HybridCacheKernel& k
   h = fingerprint_bytes(h, kwords, sizeof(kwords));
   h = fingerprint_bytes(h, tuning.data(), tuning.size());
   for (const auto& e : shapes) {
-    const int64_t words[] = {e.dtype, e.N, e.K, e.host};
+    const int64_t words[] = {e.dtype, e.N, e.K, e.host, e.separate};
     h = fingerprint_bytes(h, words, sizeof(words));
   }
   return h;
@@ -124,8 +124,9 @@ std::string encode_hybrid_takes(uint64_t key, const std::vector<HybridTakeEntry>
   std::snprintf(line, sizeof(line), "%s %u\nkey %016llx\n", kMagic, kVersion, static_cast<unsigned long long>(key));
   s << line;
   for (const auto& e : entries)
-    s << "shape " << e.dtype << ' ' << e.N << ' ' << e.K << ' ' << e.host << ' ' << hex_take(e.take[0]) << ' '
-      << hex_take(e.take[1]) << ' ' << encode_value(e.value[0]) << ' ' << encode_value(e.value[1]) << '\n';
+    s << "shape " << e.dtype << ' ' << e.N << ' ' << e.K << ' ' << e.host << ' ' << e.separate << ' '
+      << hex_take(e.take[0]) << ' ' << hex_take(e.take[1]) << ' ' << encode_value(e.value[0]) << ' '
+      << encode_value(e.value[1]) << '\n';
   const std::string body = s.str();
   std::snprintf(line, sizeof(line), "sum %016llx\n",
                 static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, body.data(), body.size())));
@@ -153,7 +154,8 @@ bool decode_hybrid_takes(const std::string& text, uint64_t key, std::vector<Hybr
     std::istringstream f(line);
     std::string word, one, wide, one_value, wide_value, rest;
     HybridTakeEntry e;
-    if (!(f >> word >> e.dtype >> e.N >> e.K >> e.host >> one >> wide >> one_value >> wide_value) || (f >> rest) ||
+    if (!(f >> word >> e.dtype >> e.N >> e.K >> e.host >> e.separate >> one >> wide >> one_value >> wide_value) ||
+        (f >> rest) ||
         word != "shape" || !unhex_take(one, &e.take[0]) || !unhex_take(wide, &e.take[1]) ||
         !decode_value(one_value, &e.value[0]) || !decode_value(wide_value, &e.value[1]))
       return false;
