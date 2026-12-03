@@ -2100,6 +2100,7 @@ struct ResState {
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
+struct BatchPass;
 struct Pass {
   flyx_plan* p;
   flyx_seq* s;
@@ -2128,6 +2129,10 @@ struct Pass {
   bool next_fused = false;                  // whether that next node uses a fused override
   SplitRound* split = nullptr;  // records host boundaries during split capture
   BusBill* audit = nullptr;
+  // A round of several sequences whose every row this pass holds (run_batch's pass of the layers that run row by row
+  // on a stack with relative-position attention, regions/batch_rel.cpp): what reads or writes a sequence's own state
+  // runs for each of its sequences on its rows.  Null: the pass of one sequence, s.
+  const BatchPass* batch = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
   // plain: their MoE layers record none of the hand-off (hybrid_round).
   uint8_t hybrid_plain = 0;

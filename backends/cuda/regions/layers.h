@@ -100,6 +100,31 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
+// regions/batch_rel.cpp: a round of several sequences through relative-position attention and MoE blocks.  Their
+// layers run once on every row of the round (rel_attn_layer and moe_layer on SharedRows::all, a pass with
+// Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that pass:
+// shortconv_seqs: the ShortConv of rows x (ldx apart; C channels from ch_off of the ShortConv state `sconv`; dyn: a
+// global layer's taps, n_heads x conv a row) into out, each sequence's rows through its own window and replay as its
+// own round's shortconv_pass takes them (plain decoding writes the next window, a round with drafts the replay);
+// rel_attention_seqs: rel_attn_prep and rel_attention on each sequence's rows of the round's projections (k_dyn,
+// v_dyn: a global layer's taps), its K/V written to and read from its own cache at its positions, the attention's
+// float32 rows in the round's act (kv_conv: K's and V's ShortConv in the prep kernel, rel_attn_layer's fuse_kv_sc).
+void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
+                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src);
+void rel_attention_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv);
+// The round's rows all together, for run_batch: the pass its row-by-row layers take, with the residual's state
+// between the nodes as a sequence's own pass keeps it (forward_nodes' ResState; a stack with an AttnRes bank).
+// before: a sublayer's pending ShortConv lands in x ahead of a node that does not take it itself; bank_node: the
+// AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row, false for any other node.
+struct SharedRows {
+  explicit SharedRows(const BatchPass& bp);
+  SharedRows(const SharedRows&) = delete;
+  SharedRows& operator=(const SharedRows&) = delete;
+  void before(const flyx_node& n, const Block* b);
+  bool bank_node(const flyx_node& n, const Block* b);
+  ResState res{};
+  Pass all;
+};
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);

@@ -5,7 +5,8 @@
 // contexts) runs on its slice of the rows, from and into its own state.  The 1..16-row kernels give a row the same
 // bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
-// attention writes its slice to act before the shared output GEMM (same bits as the generic path).
+// attention writes its slice to act before the shared output GEMM (same bits as the generic path).  A stack of
+// relative-position attention and MoE blocks: regions/batch_rel.cpp.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -16,6 +17,11 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
+  }
+  if (e.has_norm) {  // the table's rows through the embedding's own norm
+    embed_tokens(e, v.b.tokens, v.b.h, bp.rows, v.L.st);
+    rmsnorm(v.b.h, e.hidden, e.norm.w, e.norm.offset, e.norm.eps, v.b.x, e.hidden, bp.rows, e.hidden, v.L.st);
+    return;
   }
   embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
 }
@@ -138,6 +144,7 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   const int V = h.vocab;
   cudaStream_t st = v.L.st;
   head_logits(h, v, 0, bp.rows, bp.cert, lead->cert, m->opt.kernels);
+  if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
@@ -486,10 +493,13 @@ void run_batch(const BatchPass& bp) {
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const size_t t0 = target_start(p0);
+  SharedRows shared(bp);  // every row at once, for a stack of relative-position attention and MoE blocks
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];
     const bool fused = !generic_impl(p0->impl[k]);
+    shared.before(n, b);
+    if (shared.bank_node(n, b)) continue;
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e);
@@ -502,6 +512,10 @@ void run_batch(const BatchPass& bp) {
         all.rows = bp.rows;
         all.v = bp.v;
         mlp_layer(all, *f, fused);
+      } else if (const auto* r = std::get_if<RelAttnBlock>(b)) {
+        rel_attn_layer(shared.all, *r, fused);
+      } else if (const auto* me = std::get_if<MoeBlock>(b)) {
+        moe_layer(shared.all, *me, fused);
       } else if (!n.arg0) {
         head_rows(bp, std::get<HeadBlock>(*b));
       }
