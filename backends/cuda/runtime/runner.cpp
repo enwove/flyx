@@ -2290,6 +2290,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     }
     if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
     ++s->seq_no;
+    s->shared_round = 0;  // (its head's rows: its own)
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
     if (s->bus_bill) s->bus_bill->submitted(ps);
@@ -2675,11 +2676,16 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       CK(cudaEventRecord(s->ev[s->seq_no % kRing], B.st));
       const auto& phase = bp.seq[size_t(i)];
       s->pending.push_back({'R', phase.rows});
+      s->shared_round = B.launched;  // (its head's rows: among the round's, in the lead's logits)
+      s->shared_first = bp.first[size_t(i)];
+      s->shared_rows = phase.rows;
       if (s->bus_bill) s->bus_bill->submitted(phase);
       if (phase.p->resident_routes) m->offload->count_fully_resident(phase.p->resident_routes * phase.rows);
       s->update_write_hi();
       CK(cudaStreamWaitEvent(s->st, B.done, 0));  // what the sequence does next, after this round
     }
+    B.last_lead = lead;
+    B.last_lead_no = lead->seq_no;
     CK(cudaGetLastError());
     return 0;
   });
@@ -2740,7 +2746,10 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   });
 }
 
-// Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.
+// Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.  A
+// round the sequence ran with others (launch_batch) scored every sequence's rows into its lead's logits: the
+// sequence's rows are read from there, for as long as they are that round's (no later round of several sequences,
+// none of the lead's own); after that, and for a row beyond the sequence's, an error.
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
@@ -2749,7 +2758,17 @@ int read_logits(flyx_seq* s, int32_t row, float* out) {
   return guarded([&] {
     sync_stream(s);
     check_ple_io(s);
-    CK(cudaMemcpy(out, s->logits + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
+    const float* rows = s->logits;
+    std::unique_lock<std::mutex> lock;
+    if (s->shared_round) {
+      BatchRounds& B = *s->m->batch;
+      lock = std::unique_lock<std::mutex>(B.mu);
+      if (row >= s->shared_rows) return fail("logits: a row beyond the sequence's rows of its last round");
+      if (B.launched != s->shared_round || !B.last_lead || B.last_lead->seq_no != B.last_lead_no)
+        return fail("logits: a later round took the rows of the round the sequence ran with other sequences");
+      rows = B.last_lead->logits + size_t(s->shared_first) * s->m->vocab;
+    }
+    CK(cudaMemcpy(out, rows + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
                   cudaMemcpyDeviceToHost));
     return 0;
   });

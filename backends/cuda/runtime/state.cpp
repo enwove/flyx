@@ -3030,6 +3030,7 @@ void seq_free(flyx_seq* s) {
   if (s && s->m && s->m->batch) {
     BatchRounds& B = *s->m->batch;
     std::lock_guard<std::mutex> lock(B.mu);
+    if (B.last_lead == s) B.last_lead = nullptr;  // (its logits held the last batch round's rows)
     bool synced = false;
     for (auto it = B.graphs.begin(); it != B.graphs.end();) {
       bool uses = false;

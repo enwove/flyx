@@ -4255,10 +4255,13 @@ std::vector<int32_t> seeded_prompt(int n, int first, int step) {
 // many accepted, position, stopped) the same rounds give it alone, and is left in the state they leave it in alone:
 // the bytes a checkpoint of it saves (its K/V, its ShortConv windows, its drafter's caches and ring).  rewind_at:
 // before that round every sequence goes back to where its last round started, with another anchor; checkpoint_at and
-// restore_at: the state every sequence keeps before the one round, it takes back before the other.  Returns the
-// rounds launched together.
+// restore_at: the state every sequence keeps before the one round, it takes back before the other.  logits (an
+// engine that scores every row, backend option head_cert=0, whose rounds here all run together): after each round
+// every sequence without drafts also reads its rows of the head's logits (the ABI's logits), the bits of its round
+// alone, and no row beyond its own; and once the round's lead sequence, whose buffers hold them, has run another
+// round, the other sequences' rows are refused.  Returns the rounds launched together.
 int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
-                  int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1) {
+                  int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false) {
   const auto* api = e->api();
   const size_t n = members.size();
   const int vocab = e->model().desc().vocab;
@@ -4346,7 +4349,18 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
       for (Seq* q : {&alone[i], &together[i]})
         must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
   }
-  int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0;
+  // A sequence's rows of the last round's logits; false where the backend refuses one.
+  auto head_rows = [&](flyx_seq* s, int count, std::vector<float>* out) {
+    out->assign(size_t(count) * size_t(vocab), 0.f);
+    for (int row = 0; row < count; ++row)
+      if (api->logits(s, row, out->data() + size_t(row) * size_t(vocab)) != 0) return false;
+    return true;
+  };
+  auto same_bits = [](const std::vector<float>& x, const std::vector<float>& y) {
+    return x.size() == y.size() && std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+  };
+  std::vector<float> beyond(static_cast<size_t>(vocab));
+  int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0, past = 0;
   for (int r = 0; r < rounds; ++r) {
     for (auto* set : {&alone, &together})
       for (Seq& q : *set) {
@@ -4371,16 +4385,26 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
     std::vector<flyx_gen_params> ga(n), gb(n);
     std::vector<const flyx_gen_params*> gens(n);
     std::vector<flyx_round_result> a(n), b(n);
+    std::vector<std::vector<float>> la(n);
     for (size_t i = 0; i < n; ++i) {
       ga[i] = params(alone[i], i);
       must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
            "a round alone");
+      if (logits && a[i].n_drafts == 0) must(head_rows(alone[i].s->seq(), 1, &la[i]), "a round's logits alone");
       gb[i] = params(together[i], i);
       gens[i] = &gb[i];
     }
     must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
     ++launched;
     for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
+    for (size_t i = 0; logits && i < n; ++i) {
+      if (b[i].n_drafts != 0) continue;
+      std::vector<float> lb;
+      must(head_rows(seqs[i], 1, &lb), "a sequence's logits of a round with others");
+      ++scored;
+      scored_same += same_bits(lb, la[i]);
+      past += api->logits(seqs[i], 1, beyond.data()) == 0;  // (row 1 of the round is another sequence's)
+    }
     for (size_t i = 0; i < n; ++i, ++total) {
       const flyx_round_result &x = a[i], &y = b[i];
       same += x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
@@ -4397,6 +4421,25 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
         if (res->n_tokens > 0) q->next = res->tokens[res->n_tokens - 1];
       }
     }
+  }
+  // The lead sequence of the last round (the one at the lowest address: its buffers hold that round's rows) runs
+  // another round, alone, as its twin does: it reads that round's logits, and the other sequences' rows of the
+  // round they shared, which the lead's buffers no longer hold, are refused.
+  bool lead_same = true, others_refused = true;
+  if (logits) {
+    size_t lead = 0;
+    for (size_t i = 1; i < n; ++i)
+      if (std::less<const flyx_seq*>()(seqs[i], seqs[lead])) lead = i;
+    const flyx_gen_params gx = params(alone[lead], lead), gy = params(together[lead], lead);
+    flyx_round_result x{}, y{};
+    must(api->launch(plans[lead], alone[lead].s->seq(), &gx) == 0 && api->read(alone[lead].s->seq(), &x) == 0 &&
+             api->launch(plans[lead], seqs[lead], &gy) == 0 && api->read(seqs[lead], &y) == 0,
+         "the lead's round alone");
+    std::vector<float> lx, ly;
+    must(head_rows(alone[lead].s->seq(), 1, &lx) && head_rows(seqs[lead], 1, &ly), "the lead's logits");
+    lead_same = same_bits(lx, ly);
+    for (size_t i = 0; i < n; ++i)
+      if (i != lead) others_refused = others_refused && api->logits(seqs[i], 0, beyond.data()) != 0;
   }
   bool rooms = true;
   for (size_t i = 0; i < n; ++i) {
@@ -4428,6 +4471,15 @@ int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std:
             " stopped), its graphs within its room");
   check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
                               std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
+  if (logits) {
+    check(scored > 0 && scored_same == scored && past == 0,
+          what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
+              std::to_string(scored_same) + " of " + std::to_string(scored) + "), and no other sequence's (" +
+              std::to_string(past) + " read)");
+    check(lead_same && others_refused,
+          what + ": after the lead's next round it reads that round's logits, and the other sequences' rows of the "
+                 "round they shared are refused");
+  }
   return launched;
 }
 
@@ -4896,6 +4948,23 @@ void test_shared_rows_graph(const std::filesystem::path& dir, const std::string&
           what + ": captured once, then launched for every round's sequences (" + std::to_string(graphed) + " of " +
               std::to_string(together) + " rounds from " + std::to_string(captured) + " graph)");
   }
+}
+
+// The ABI's logits after rounds of several sequences (backend option head_cert=0: every row scored): each sequence
+// reads its row of the round's head, wherever the round's rows are held, through the rounds that capture the rows'
+// graph and launch it (shared_rounds' logits).
+void test_shared_logits(const std::string& model) {
+  auto e = load_engine(model, "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+  flyx_plan* plain = e->round_plan(0);
+  const flyx_gen_params greedy = greedy_params();
+  flyx_gen_params seeded = greedy;
+  seeded.temperature = 1.f;
+  seeded.seed = 7;
+  (void)shared_rounds(e.get(),
+                      {{seeded_prompt(20, 10, 7), plain, 0, greedy},
+                       {seeded_prompt(16, 30, 11), plain, 0, seeded},
+                       {seeded_prompt(9, 50, 13), plain, 0, greedy}},
+                      "three plain sequences, every row scored (head_cert=0)", 11, -1, -1, -1, true);
 }
 
 // Sequences whose caches keep a low-bit copy for the rounds past a switch (kv_method auto, the switch at 48
@@ -6233,6 +6302,7 @@ int main(int argc, char** argv) {
                   " paired batches) == fresh");
       }
       test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
+      test_shared_logits(bf16_gguf.string());
       test_shared_copy(dir, bf16_gguf.string(), dspark_bf16.string());
       test_shared_rows_graph(dir, bf16_gguf.string(), dspark_bf16.string());
       test_scheduler_shared(dir, bf16_gguf.string(), dspark_bf16.string());

@@ -753,6 +753,10 @@ struct BatchRounds {
   std::vector<signed char> seq_kernels;
   bool rows_graphs = true;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
+  // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences, and the lead's
+  // seq_no after it: the rows are that round's until the lead launches again (read_logits).  Null: none, or freed.
+  flyx_seq* last_lead = nullptr;
+  unsigned long long last_lead_no = 0;
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
@@ -1606,6 +1610,11 @@ struct flyx_seq {
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
   flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
+  // Its last round ran with other sequences' (launch_batch): that round among the model's (BatchRounds::launched; 0:
+  // its last round was its own) and its rows there, [shared_first, shared_first + shared_rows) of the round's, whose
+  // head rows the round's lead sequence holds (read_logits).
+  long shared_round = 0;
+  int shared_first = 0, shared_rows = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
     int rows = 0;   // rows the pass may write past `position`
