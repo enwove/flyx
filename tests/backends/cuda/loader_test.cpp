@@ -2481,16 +2481,21 @@ void graph_room_estimate_and_keep() {
       mix_blks[0].moe.n_experts = mE2;
       mix_blks[0].moe.top_k = 2;
       mix_blks[0].moe.separate_gate_up = 1;
+      mix_blks[0].moe.norm = {-1, 0, 0.0, 1e-6};
       mix_blks[0].moe.gate = 0;
       mix_blks[0].moe.up = 1;
       mix_blks[0].moe.down = 2;
       mix_blks[0].moe.router = 6;
+      mix_blks[0].moe.router_bias = -1;
+      mix_blks[0].moe.post_conv = mix_blks[0].moe.res_query = mix_blks[0].moe.sconv = -1;
+      mix_blks[0].moe.loop_ctrl_down = mix_blks[0].moe.loop_ctrl_gain = mix_blks[0].moe.loop_ctrl_forget = -1;
       mix_blks[1] = mix_blks[0];
       mix_blks[1].moe.gate = 3;
       mix_blks[1].moe.up = 4;
       mix_blks[1].moe.down = 5;
       flyx_model_desc mix_desc{};
       mix_desc.hidden = mH;
+      mix_desc.vocab = 64;
       mix_desc.blocks = mix_blks;
       mix_desc.n_blocks = 2;
       mix_desc.weights = mix_w;
@@ -2507,7 +2512,7 @@ void graph_room_estimate_and_keep() {
       const uint64_t mix_1x = estimate_graph_room(mix_desc, bo, 120, true, false, -1, -1, false, 0, nullptr, 0, 1);
       const uint64_t mix_cold_bf16 = estimate_graph_room(mix_desc, bo_mix, 120, true, false, -1, -1, false, 0, nullptr,
                                                          0, 1, 0, FLYX_MAX_ROWS, false, 0, &mix_plan);
-      require(mix_cold_bf16 == mix_1x,
+      require(mix_1x > 0 && mix_cold_bf16 == mix_1x,
               "H2: fully resident hybrid-eligible layer does not inflate graph room when only ineligible layer is cold");
       mix_plan.hot = {4, 4, 4, mE2, mE2, mE2, 0};  // layer 0 cold (eligible), layer 1 resident
       const uint64_t mix_cold_fp4 = estimate_graph_room(mix_desc, bo_mix, 120, true, false, -1, -1, false, 0, nullptr,
@@ -2531,6 +2536,13 @@ void graph_room_estimate_and_keep() {
       require(ddr_envelope_measure_count() == meas_before,
               "M6: estimate_graph_room does not run live DDR calibration on a cold cache");
       const flyx_backend_api* api = flyx_backend_get_api();
+      flyx_open_options est_base_opts{};
+      est_base_opts.options = "head_cert=0,expert_path=mapped,expert_hybrid=0";
+      est_base_opts.gpu_experts_plus_one = flyx_encode_cap(4);
+      flyx_load_estimate est_base{};
+      require(api->estimate_load(&mix_desc, &est_base_opts, 8ull << 30, 8ull << 30, &est_base) == 0 &&
+                  est_base.graph_room_bytes > 0,
+              "M6: baseline mapped estimate_load succeeds with nonzero graph room");
       const std::string est_opt_str =
           "head_cert=0,expert_path=hybrid,expert_hybrid=2,expert_hybrid_share=-3,moe_nvfp4_rounds=q8,moe_situ=exact,"
           "expert_path_cache=" +
@@ -2539,7 +2551,9 @@ void graph_room_estimate_and_keep() {
       est_opts.options = est_opt_str.c_str();
       est_opts.gpu_experts_plus_one = flyx_encode_cap(4);
       flyx_load_estimate est_out{};
-      (void)api->estimate_load(&mix_desc, &est_opts, 8ull << 30, 8ull << 30, &est_out);
+      require(api->estimate_load(&mix_desc, &est_opts, 8ull << 30, 8ull << 30, &est_out) == 0 &&
+                  est_out.graph_room_bytes == 3 * est_base.graph_room_bytes,
+              "M6: cold-DDR hybrid estimate_load succeeds with conservative 3x graph room");
       require(ddr_envelope_measure_count() == meas_before,
               "M6: estimate_load with expert_hybrid_share=-3 does not run live DDR calibration on a cold cache");
       require(std::filesystem::is_empty(fresh_ddr, ddr_ec),
