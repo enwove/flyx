@@ -6374,11 +6374,81 @@ void mapped_cold_bytes_curve() {
   {
     const size_t gran = vmm_granularity();
     constexpr int H = 256, E = 32, V = 64, top_k = 2;
-    // Choose I so packed Q8_0 gate|up payload stride = gran/8 (4 pages for E=32: 8 slots/page) and down payload
-    // stride = gran/16 (2 pages for E=32: 16 slots/page), creating a partially resident pair on slots 8..15 at cap=8.
-    const int I = std::max(64, int((gran / 8) / (2 * size_t(H))) / 32 * 32);
-    const double gu_stride = double(2 * size_t(I) * size_t(H));
-    const double dn_stride = double(size_t(H) * size_t(I));
+    // Choose I (multiple of 32, >= 32) so packed Q8_0 gate|up payload stride <= gran/4 (with down payload stride
+    // half of gate|up) and scale planes stay < gran across both 64 KiB and 2+ MiB VMM granules, guaranteeing a
+    // partially resident asymmetric band (cold gate|up, hot down) at cap_partial = gu_slots_per_page.
+    const int I = std::max(32, int((gran / 8) / (2 * size_t(H))) / 32 * 32);
+    const size_t gu_payload_stride = 2 * size_t(I) * size_t(H);
+    const size_t gu_scale_stride = 2 * size_t(I) * size_t(H / 32) * 2;
+    const size_t dn_payload_stride = size_t(H) * size_t(I);
+    const size_t dn_scale_stride = size_t(H) * size_t(I / 32) * 2;
+    struct SimPlane {
+      size_t stride;
+      bool is_scale;
+      size_t total_pages;  // 0 when < gran (permanently device-resident)
+    };
+    auto make_plane = [&](size_t stride, bool is_scale) -> SimPlane {
+      const size_t bytes = size_t(E) * stride;
+      return {stride, is_scale, bytes < gran ? 0 : (bytes + gran - 1) / gran};
+    };
+    const std::array<SimPlane, 2> gu_planes = {make_plane(gu_payload_stride, false), make_plane(gu_scale_stride, true)};
+    const std::array<SimPlane, 2> dn_planes = {make_plane(dn_payload_stride, false), make_plane(dn_scale_stride, true)};
+    const int gu_slots_per_page = std::max(1, int(gran / gu_payload_stride));
+    const int cap_partial = std::min(E - 1, gu_slots_per_page);
+
+    auto expected_buckets = [&](int cap, bool whole_mode) -> std::array<double, 4> {
+      const size_t slots = mapped_layer_resident_slots(gu_payload_stride, size_t(E), size_t(cap), gran);
+      auto plane_dev_pages = [&](const SimPlane& pl) -> size_t {
+        if (pl.total_pages == 0) return 0;
+        return mapped_plane_device_pages(pl.total_pages, pl.stride, size_t(E), slots, gran);
+      };
+      auto slot_host_bytes = [&](const std::array<SimPlane, 2>& pls, size_t s) -> double {
+        double b = 0.0;
+        for (const auto& pl : pls) {
+          if (pl.total_pages == 0) continue;
+          const size_t dev = plane_dev_pages(pl);
+          const size_t begin = s * pl.stride, end = begin + pl.stride;
+          for (size_t pg = begin / gran; pg < pl.total_pages && pg * gran < end; ++pg)
+            if (pg >= dev) b += double(std::min(end, (pg + 1) * gran) - std::max(begin, pg * gran));
+        }
+        return b;
+      };
+      auto slot_readable = [&](const std::array<SimPlane, 2>& pls, size_t s) -> bool {
+        for (const auto& pl : pls) {
+          if (pl.total_pages == 0) {
+            if (!pl.is_scale) return false;
+            continue;  // small scale planes are copied to host for CPU workers
+          }
+          const size_t dev = plane_dev_pages(pl);
+          const size_t first = (s * pl.stride) / gran, last = ((s + 1) * pl.stride - 1) / gran;
+          for (size_t pg = first; pg <= last; ++pg)
+            if (pg < dev) return false;
+        }
+        return true;
+      };
+      std::array<double, 4> sums{};
+      const double w = double(top_k) / double(E);
+      for (size_t s = 0; s < size_t(E); ++s) {
+        const double gu_b = slot_host_bytes(gu_planes, s);
+        const double dn_b = slot_host_bytes(dn_planes, s);
+        if (gu_b == 0.0 && dn_b == 0.0) continue;
+        const bool gu_ok = slot_readable(gu_planes, s);
+        const bool dn_ok = whole_mode && slot_readable(dn_planes, s);
+        if (!gu_ok) {
+          sums[0] += w * (gu_b + dn_b);
+        } else if (whole_mode) {
+          if (dn_ok)
+            sums[3] += w * (gu_b + dn_b);
+          else
+            sums[0] += w * (gu_b + dn_b);
+        } else {
+          sums[1] += w * gu_b;
+          sums[2] += w * dn_b;
+        }
+      }
+      return sums;
+    };
+
     const std::vector<uint16_t> embed_w(size_t(V) * H, 0);
     const std::vector<float> norm_w(H, 1.f);
     const std::vector<uint16_t> router_w(size_t(E) * H, 0);
@@ -6442,127 +6512,147 @@ void mapped_cold_bytes_curve() {
                 c_map[0].hybrid_gu == 0.0 && c_map[0].hybrid_gu_down == 0.0 && c_map[0].hybrid_whole == 0.0,
             "M5 hybrid buckets: expert_hybrid=0 places all cold bytes in mapped_only");
 
-    bool has_hybrid_gu = false;
-    const auto c_gu = query_curve(
-        "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
-        "expert_hybrid_mode=fixed",
-        &has_hybrid_gu);
-    require(has_hybrid_gu, "M5 hybrid buckets: gate|up-only Q8_0 fixture activates hybrid pool");
-    require(std::abs(c_gu[0].hybrid_gu - double(top_k) * gu_stride) <= 1.0 &&
-                std::abs(c_gu[0].hybrid_gu_down - double(top_k) * dn_stride) <= 1.0 && c_gu[0].mapped_only == 0.0 &&
-                c_gu[0].hybrid_whole == 0.0,
-            "M5 hybrid buckets: gate|up-only mode separates hybrid_gu and hybrid_gu_down at cap=0");
-    // At cap=8, slots 0..7 are hot on both planes, slots 8..15 have cold gate|up + hot down, and 16..31 have both cold.
-    require(std::abs(c_gu[8].hybrid_gu - (24.0 / 32.0) * double(top_k) * gu_stride) <= 1.0 &&
-                std::abs(c_gu[8].hybrid_gu_down - (16.0 / 32.0) * double(top_k) * dn_stride) <= 1.0 &&
-                c_gu[8].mapped_only == 0.0 && c_gu[8].hybrid_whole == 0.0,
-            "M5 hybrid buckets: gate|up-only mode prices partially resident slots 8..15 as hybrid_gu");
-
-    bool has_hybrid_whole = false;
-    const auto c_whole = query_curve(
-        "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,"
-        "expert_hybrid_mode=fixed,moe_situ=exact",
-        &has_hybrid_whole);
-    require(has_hybrid_whole, "M5 hybrid buckets: whole-pair Q8_0 fixture activates hybrid pool");
-    require(std::abs(c_whole[0].hybrid_whole - double(top_k) * (gu_stride + dn_stride)) <= 1.0 &&
-                c_whole[0].mapped_only == 0.0 && c_whole[0].hybrid_gu == 0.0 && c_whole[0].hybrid_gu_down == 0.0,
-            "M5 hybrid buckets: whole-pair mode places all cold bytes in hybrid_whole at cap=0");
-    // Partially resident pair check: in whole-pair mode at cap=8, slots 8..15 have cold gate|up with device-resident
-    // down so cpu_ok_down is false; their cold gate|up bytes must land in mapped_only, while slots 16..31 land in
-    // hybrid_whole.
-    const double expect_partial_mapped = (8.0 / 32.0) * double(top_k) * gu_stride;
-    const double expect_whole_cold = (16.0 / 32.0) * double(top_k) * (gu_stride + dn_stride);
-    require(std::abs(c_whole[8].mapped_only - expect_partial_mapped) <= 1.0 &&
-                std::abs(c_whole[8].hybrid_whole - expect_whole_cold) <= 1.0 && c_whole[8].hybrid_gu == 0.0 &&
-                c_whole[8].hybrid_gu_down == 0.0 &&
-                std::abs((c_whole[8].mapped_only + c_whole[8].hybrid_whole) - c_whole[8].total) <= 1.0,
-            "M5 hybrid buckets: partially resident pair in whole-pair mode falls back to mapped_only");
-
-    // Zero-take layer: hybrid pool exists, but expert_hybrid_share=0 hands 0 candidates to CPU -> all mapped_only.
-    bool has_hybrid_zero = false;
-    const auto c_zero = query_curve(
-        "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=0,expert_hybrid_threads=1,"
-        "expert_hybrid_mode=fixed",
-        &has_hybrid_zero);
-    require(has_hybrid_zero, "M5 hybrid buckets: zero-take fixture still initializes hybrid pool");
-    require(c_zero[0].total > 0.0 && std::abs(c_zero[0].mapped_only - c_zero[0].total) <= 1e-6 &&
-                c_zero[0].hybrid_gu == 0.0 && c_zero[0].hybrid_gu_down == 0.0 && c_zero[0].hybrid_whole == 0.0 &&
-                std::abs(c_zero[8].mapped_only - c_zero[8].total) <= 1e-6,
-            "M5 hybrid buckets: zero-take hybrid layer classifies all cold bytes as mapped_only");
-
-    // Disabled one-row hybrid layer (hybrid_pays[0] == false): must fall back to mapped_only even with positive take
-    // and even when hybrid_value[0].measured is true with positive measured savings (must respect hybrid_pays_for(1)).
+    // Hybrid CPU workers require host-readable mapped expert pages (grant_host_reads); probe explicitly rather than
+    // assuming expert_pages_supported() guarantees it on every driver.
+    bool host_reads_ok = false;
     {
-      flyx_open_options opts{};
-      opts.options =
-          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
-          "expert_hybrid_mode=fixed";
-      opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
-      flyx_bmodel* m = nullptr;
-      require(api->open(&d, &opts, &m) == 0 && m != nullptr, "M5 hybrid buckets: open for disabled-layer check");
-      auto* mp = const_cast<MappedExpertPair*>(std::get<MoeBlock>(m->blocks[1]).mapped);
-      require(mp != nullptr, "M5 hybrid buckets: layer 1 has mapped pair");
-      const std::atomic<bool>* saved_pays = mp->hybrid_pays;
-      const HybridValue saved_val = mp->hybrid_value[0];
-      std::atomic<bool> off[2] = {false, false};
-      mp->hybrid_pays = off;
-      mp->hybrid_value[0].measured = true;
-      mp->hybrid_value[0].idle_us = 0.f;
-      mp->hybrid_value[0].save_us[1] = 100.f;
-      mp->hybrid_value[0].save_us[2] = 100.f;
-      std::vector<flyx_cold_bytes_point> c_off(size_t(E) + 1);
-      require(api->expert_cold_bytes(m, 0, c_off.data(), E + 1) == E + 1, "M5 hybrid buckets: disabled-layer query");
-      mp->hybrid_pays = saved_pays;
-      mp->hybrid_value[0] = saved_val;
-      api->close(m);
-      require(c_off[0].total > 0.0 && std::abs(c_off[0].mapped_only - c_off[0].total) <= 1e-6 &&
-                  c_off[0].hybrid_gu == 0.0 && c_off[0].hybrid_gu_down == 0.0 && c_off[0].hybrid_whole == 0.0,
-              "M5 hybrid buckets: measured-disabled layer (hybrid_pays[0]==false) classifies all bytes as mapped_only");
+      DevicePieces probe;
+      if (expert_pages(gran, 0, &probe) != nullptr) host_reads_ok = grant_host_reads(probe, 0);
     }
+    if (!host_reads_ok) {
+      std::printf("  skip M5/M6 hybrid buckets: grant_host_reads unavailable on this driver\n");
+    } else {
+      const auto exp_gu_0 = expected_buckets(0, false);
+      const auto exp_gu_p = expected_buckets(cap_partial, false);
+      const auto exp_wh_0 = expected_buckets(0, true);
+      const auto exp_wh_p = expected_buckets(cap_partial, true);
+      require(exp_wh_p[0] > 0.0 && exp_wh_p[3] > 0.0,
+              "M5 hybrid buckets: fixture geometry yields both asymmetric and whole-cold slots at cap_partial");
 
-    // M6 take-bound: top_k=2 with 25% share (take[1]=0, take[2]=1) and E_one = slots_per_gu_page + 1 leaves only 1
-    // distinct executable host slot at cap = slots_per_gu_page, so hybrid.cu:47-63 takes 0 and cold bytes must fall
-    // back to mapped_only at that cap while cap=0 (E_one >= 2 eligible slots) still buckets into hybrid_gu.
-    {
-      const int slots_per_gu_page = std::max(2, int(gran / size_t(gu_stride)));
-      const int E_one = slots_per_gu_page + 1;
-      const std::vector<uint16_t> r_one(size_t(E_one) * H, 0);
-      const std::vector<uint8_t> gu_one(size_t(E_one) * 2 * size_t(I) * (H / 32) * 34, 0);
-      const std::vector<uint8_t> dn_one(size_t(E_one) * H * (size_t(I) / 32) * 34, 0);
-      flyx_tensor_view tv_r1{"r_one", FLYX_DT_BF16, 2, {E_one, H}, r_one.data(), r_one.size() * 2};
-      flyx_tensor_view tv_gu1{"gu_one", FLYX_DT_GGML_Q8_0, 3, {E_one, 2 * I, H}, gu_one.data(), gu_one.size()};
-      flyx_tensor_view tv_dn1{"dn_one", FLYX_DT_GGML_Q8_0, 3, {E_one, H, I}, dn_one.data(), dn_one.size()};
-      flyx_weight w1[] = {{&tv_embed}, {&tv_norm}, {&tv_r1}, {&tv_gu1}, {&tv_dn1}, {&tv_head}};
-      w1[3].activations = FLYX_ACT_Q8;
-      w1[4].activations = FLYX_ACT_Q8;
-      flyx_block b1[3]{blocks[0], blocks[1], blocks[2]};
-      b1[1].moe.n_experts = E_one;
-      flyx_model_desc d1{};
-      d1.hidden = H;
-      d1.vocab = V;
-      d1.weights = w1;
-      d1.n_weights = 6;
-      d1.blocks = b1;
-      d1.n_blocks = 3;
+      bool has_hybrid_gu = false;
+      const auto c_gu = query_curve(
+          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
+          "expert_hybrid_mode=fixed",
+          &has_hybrid_gu);
+      require(has_hybrid_gu, "M5 hybrid buckets: gate|up-only Q8_0 fixture activates hybrid pool");
+      require(std::abs(c_gu[0].mapped_only - exp_gu_0[0]) <= 1.0 && std::abs(c_gu[0].hybrid_gu - exp_gu_0[1]) <= 1.0 &&
+                  std::abs(c_gu[0].hybrid_gu_down - exp_gu_0[2]) <= 1.0 &&
+                  std::abs(c_gu[0].hybrid_whole - exp_gu_0[3]) <= 1.0,
+              "M5 hybrid buckets: gate|up-only mode separates hybrid_gu and hybrid_gu_down at cap=0");
+      require(std::abs(c_gu[size_t(cap_partial)].mapped_only - exp_gu_p[0]) <= 1.0 &&
+                  std::abs(c_gu[size_t(cap_partial)].hybrid_gu - exp_gu_p[1]) <= 1.0 &&
+                  std::abs(c_gu[size_t(cap_partial)].hybrid_gu_down - exp_gu_p[2]) <= 1.0 &&
+                  std::abs(c_gu[size_t(cap_partial)].hybrid_whole - exp_gu_p[3]) <= 1.0,
+              "M5 hybrid buckets: gate|up-only mode prices partially resident slots at cap_partial as hybrid_gu");
 
-      flyx_open_options opts{};
-      opts.options =
-          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=25,expert_hybrid_threads=1,"
-          "expert_hybrid_mode=fixed";
-      opts.gpu_experts_plus_one = flyx_encode_cap(slots_per_gu_page);
-      flyx_bmodel* m1 = nullptr;
-      require(api->open(&d1, &opts, &m1) == 0 && m1 != nullptr, "M6 take-bound: open E_one fixture");
-      std::vector<flyx_cold_bytes_point> c1(size_t(E_one) + 1);
-      require(api->expert_cold_bytes(m1, 0, c1.data(), E_one + 1) == E_one + 1, "M6 take-bound: expert_cold_bytes");
-      api->close(m1);
-      require(c1[0].hybrid_gu > 0.0 && c1[0].mapped_only == 0.0,
-              "M6 take-bound: cap=0 with >=2 eligible slots buckets into hybrid_gu under 25% share");
-      require(c1[size_t(slots_per_gu_page)].total > 0.0 &&
-                  std::abs(c1[size_t(slots_per_gu_page)].mapped_only - c1[size_t(slots_per_gu_page)].total) <= 1e-6 &&
-                  c1[size_t(slots_per_gu_page)].hybrid_gu == 0.0 &&
-                  c1[size_t(slots_per_gu_page)].hybrid_gu_down == 0.0 &&
-                  c1[size_t(slots_per_gu_page)].hybrid_whole == 0.0,
-              "M6 take-bound: cap with only 1 distinct eligible slot under 25% share (take[1]=0) falls back to mapped_only");
+      bool has_hybrid_whole = false;
+      const auto c_whole = query_curve(
+          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=2,expert_hybrid_share=50,expert_hybrid_threads=1,"
+          "expert_hybrid_mode=fixed,moe_situ=exact",
+          &has_hybrid_whole);
+      require(has_hybrid_whole, "M5 hybrid buckets: whole-pair Q8_0 fixture activates hybrid pool");
+      require(std::abs(c_whole[0].mapped_only - exp_wh_0[0]) <= 1.0 &&
+                  std::abs(c_whole[0].hybrid_gu - exp_wh_0[1]) <= 1.0 &&
+                  std::abs(c_whole[0].hybrid_gu_down - exp_wh_0[2]) <= 1.0 &&
+                  std::abs(c_whole[0].hybrid_whole - exp_wh_0[3]) <= 1.0,
+              "M5 hybrid buckets: whole-pair mode places all cold bytes in hybrid_whole at cap=0");
+      // Partially resident pair check: in whole-pair mode at cap_partial, slots with cold gate|up and device-resident
+      // down have cpu_ok_down=false; their cold bytes must land in mapped_only, while fully cold slots land in
+      // hybrid_whole.
+      require(std::abs(c_whole[size_t(cap_partial)].mapped_only - exp_wh_p[0]) <= 1.0 &&
+                  std::abs(c_whole[size_t(cap_partial)].hybrid_gu - exp_wh_p[1]) <= 1.0 &&
+                  std::abs(c_whole[size_t(cap_partial)].hybrid_gu_down - exp_wh_p[2]) <= 1.0 &&
+                  std::abs(c_whole[size_t(cap_partial)].hybrid_whole - exp_wh_p[3]) <= 1.0 &&
+                  std::abs((c_whole[size_t(cap_partial)].mapped_only + c_whole[size_t(cap_partial)].hybrid_whole) -
+                           c_whole[size_t(cap_partial)].total) <= 1.0,
+              "M5 hybrid buckets: partially resident pair in whole-pair mode falls back to mapped_only");
+
+      // Zero-take layer: hybrid pool exists, but expert_hybrid_share=0 hands 0 candidates to CPU -> all mapped_only.
+      bool has_hybrid_zero = false;
+      const auto c_zero = query_curve(
+          "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=0,expert_hybrid_threads=1,"
+          "expert_hybrid_mode=fixed",
+          &has_hybrid_zero);
+      require(has_hybrid_zero, "M5 hybrid buckets: zero-take fixture still initializes hybrid pool");
+      require(c_zero[0].total > 0.0 && std::abs(c_zero[0].mapped_only - c_zero[0].total) <= 1e-6 &&
+                  c_zero[0].hybrid_gu == 0.0 && c_zero[0].hybrid_gu_down == 0.0 && c_zero[0].hybrid_whole == 0.0 &&
+                  std::abs(c_zero[size_t(cap_partial)].mapped_only - c_zero[size_t(cap_partial)].total) <= 1e-6,
+              "M5 hybrid buckets: zero-take hybrid layer classifies all cold bytes as mapped_only");
+
+      // Disabled one-row hybrid layer (hybrid_pays[0] == false): must fall back to mapped_only even with positive take
+      // and even when hybrid_value[0].measured is true with positive measured savings (must respect hybrid_pays_for(1)).
+      {
+        flyx_open_options opts{};
+        opts.options =
+            "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=50,expert_hybrid_threads=1,"
+            "expert_hybrid_mode=fixed";
+        opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+        flyx_bmodel* m = nullptr;
+        require(api->open(&d, &opts, &m) == 0 && m != nullptr, "M5 hybrid buckets: open for disabled-layer check");
+        auto* mp = const_cast<MappedExpertPair*>(std::get<MoeBlock>(m->blocks[1]).mapped);
+        require(mp != nullptr, "M5 hybrid buckets: layer 1 has mapped pair");
+        const std::atomic<bool>* saved_pays = mp->hybrid_pays;
+        const HybridValue saved_val = mp->hybrid_value[0];
+        std::atomic<bool> off[2] = {false, false};
+        mp->hybrid_pays = off;
+        mp->hybrid_value[0].measured = true;
+        mp->hybrid_value[0].idle_us = 0.f;
+        mp->hybrid_value[0].save_us[1] = 100.f;
+        mp->hybrid_value[0].save_us[2] = 100.f;
+        std::vector<flyx_cold_bytes_point> c_off(size_t(E) + 1);
+        require(api->expert_cold_bytes(m, 0, c_off.data(), E + 1) == E + 1, "M5 hybrid buckets: disabled-layer query");
+        mp->hybrid_pays = saved_pays;
+        mp->hybrid_value[0] = saved_val;
+        api->close(m);
+        require(c_off[0].total > 0.0 && std::abs(c_off[0].mapped_only - c_off[0].total) <= 1e-6 &&
+                    c_off[0].hybrid_gu == 0.0 && c_off[0].hybrid_gu_down == 0.0 && c_off[0].hybrid_whole == 0.0,
+                "M5 hybrid buckets: measured-disabled layer (hybrid_pays[0]==false) classifies all bytes as mapped_only");
+      }
+
+      // M6 take-bound: top_k=2 with 25% share (take[1]=0, take[2]=1) and E_one = slots_per_gu_page + 1 leaves only 1
+      // distinct executable host slot at cap = slots_per_gu_page, so hybrid.cu:47-63 takes 0 and cold bytes must fall
+      // back to mapped_only at that cap while cap=0 (E_one >= 2 eligible slots) still buckets into hybrid_gu.
+      {
+        const int slots_per_gu_page = std::max(2, int(gran / gu_payload_stride));
+        const int E_one = slots_per_gu_page + 1;
+        const std::vector<uint16_t> r_one(size_t(E_one) * H, 0);
+        const std::vector<uint8_t> gu_one(size_t(E_one) * 2 * size_t(I) * (H / 32) * 34, 0);
+        const std::vector<uint8_t> dn_one(size_t(E_one) * H * (size_t(I) / 32) * 34, 0);
+        flyx_tensor_view tv_r1{"r_one", FLYX_DT_BF16, 2, {E_one, H}, r_one.data(), r_one.size() * 2};
+        flyx_tensor_view tv_gu1{"gu_one", FLYX_DT_GGML_Q8_0, 3, {E_one, 2 * I, H}, gu_one.data(), gu_one.size()};
+        flyx_tensor_view tv_dn1{"dn_one", FLYX_DT_GGML_Q8_0, 3, {E_one, H, I}, dn_one.data(), dn_one.size()};
+        flyx_weight w1[] = {{&tv_embed}, {&tv_norm}, {&tv_r1}, {&tv_gu1}, {&tv_dn1}, {&tv_head}};
+        w1[3].activations = FLYX_ACT_Q8;
+        w1[4].activations = FLYX_ACT_Q8;
+        flyx_block b1[3]{blocks[0], blocks[1], blocks[2]};
+        b1[1].moe.n_experts = E_one;
+        flyx_model_desc d1{};
+        d1.hidden = H;
+        d1.vocab = V;
+        d1.weights = w1;
+        d1.n_weights = 6;
+        d1.blocks = b1;
+        d1.n_blocks = 3;
+
+        flyx_open_options opts{};
+        opts.options =
+            "head_cert=0,blocks=packed,expert_profile=0,expert_hybrid=1,expert_hybrid_share=25,expert_hybrid_threads=1,"
+            "expert_hybrid_mode=fixed";
+        opts.gpu_experts_plus_one = flyx_encode_cap(slots_per_gu_page);
+        flyx_bmodel* m1 = nullptr;
+        require(api->open(&d1, &opts, &m1) == 0 && m1 != nullptr, "M6 take-bound: open E_one fixture");
+        std::vector<flyx_cold_bytes_point> c1(size_t(E_one) + 1);
+        require(api->expert_cold_bytes(m1, 0, c1.data(), E_one + 1) == E_one + 1, "M6 take-bound: expert_cold_bytes");
+        api->close(m1);
+        require(c1[0].hybrid_gu > 0.0 && c1[0].mapped_only == 0.0,
+                "M6 take-bound: cap=0 with >=2 eligible slots buckets into hybrid_gu under 25% share");
+        require(c1[size_t(slots_per_gu_page)].total > 0.0 &&
+                    std::abs(c1[size_t(slots_per_gu_page)].mapped_only - c1[size_t(slots_per_gu_page)].total) <= 1e-6 &&
+                    c1[size_t(slots_per_gu_page)].hybrid_gu == 0.0 &&
+                    c1[size_t(slots_per_gu_page)].hybrid_gu_down == 0.0 &&
+                    c1[size_t(slots_per_gu_page)].hybrid_whole == 0.0,
+                "M6 take-bound: cap with only 1 distinct eligible slot under 25% share (take[1]=0) falls back to mapped_only");
+      }
     }
   }
 }
