@@ -4648,8 +4648,7 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
 
 // A block of the far kernel: a KV head's three query heads, a warp a head's rows, kRelRoundFarRows of them; over an
 // FP8 cache five warps more, which take the tiles' bytes to binary16 while the three compute (a tile's conversion is
-// as long as its tensor-core work: with the three warps doing both, 150K keys of Inkling-2-Mini take 573 us where
-// the float32 kernel takes 328 for one row).
+// as long as its tensor-core work, so three warps doing both would take a tile twice as long).
 constexpr int kRelRoundFarRows = 16;
 __host__ __device__ constexpr int rel_round_far_threads(bool fp8) { return (fp8 ? 8 : 3) * 32; }
 
@@ -5117,6 +5116,12 @@ bool rel_round_steps(const KvRef& kv, int slots) {
 //   the largest number of blocks that divides the splits and runs at once (24 for one row, 16 a row for two: 150K
 //   keys in 420 us instead of 512, 96 percent of the memory's rate).  An FP8 cache's keys are half the bytes and
 //   more work: its rows keep a block a split.
+// The waves, the rows and kRelRoundLongTiles hold on the GPUs measured (cuda_bench relround CTX 0 200
+// L0C48F0,L1C0F0: the lean loop with these counts against the loop with its tests and a block a split, no cell
+// slower): the RTX PRO 6000 Blackwell above (188 SMs, driver 620.70.06) and an RTX 5090 (170 SMs, 595.112.07:
+// sixteen rows over full windows 66 -> 37 us a visit, one row over 150K keys 522 -> 377) at positions 300, 37000
+// and 150000, an H100 (132 SMs, 620.70.06: sixteen rows over 301 keys 46 -> 30, one row over 37K keys 142 -> 93)
+// at 300 and 37000.
 constexpr int kRelRoundWaves = 3, kRelRoundStreamRows = 2;
 RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int nkv, int slots) {
   if (opts(L).attn_round_ctas > 0) {

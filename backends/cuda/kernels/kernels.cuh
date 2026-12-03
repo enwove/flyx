@@ -202,7 +202,15 @@ struct KernelOptions {
   int attn_round_far = 128;   // ... a row of a layer without a sliding window takes its key tiles of 32 keys that lie
                               // wholly beyond the bias extent on binary16 tensor cores (k_rel_round_far) where they
                               // number this many or more (the row's own position decides), and the float32 kernel
-                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row
+                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row.
+                              // 128 tiles (4,096 far keys) is where one row over a binary16 cache stops costing
+                              // more than in the float32 kernel alone (us a global visit of Inkling-2-Mini on an
+                              // RTX PRO 6000 Blackwell, alone -> with far tiles: 11.5 -> 13.4 at 1,501 keys, 16.4
+                              // -> 16.5 at 4,002, 25.8 -> 22.8 at 5,002), and rounds of two rows and more gain over
+                              // both cache types from there (5,002 keys, binary16: 28.7 -> 22.9 for two rows,
+                              // 104.9 -> 51.4 for sixteen; FP8: 22.8 -> 20.8, 112.2 -> 52.2).  One row over an FP8
+                              // cache breaks even near 6,000 keys (17.9 -> 18.4), and on an RTX 5090 one row is 1
+                              // to 9 percent behind at 37K and 150K keys where two rows are 4 to 23 percent ahead
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
