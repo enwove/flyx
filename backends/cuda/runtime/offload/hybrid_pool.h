@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -243,7 +244,15 @@ class HybridPool {
   bool seed(int share);
   bool tuned() const { return share_ != nullptr; }
   int ceiling() const { return load_ceiling_; }
-  int slot_share(int slot) const { return (share_ && slot >= 0 && slot < kHybridSlots) ? int(share_[slot]) : 255; }
+  // Consistent snapshot of the active arm revision and per-slot online shares taken under lead_mu_ so concurrent
+  // estimator queries never race with publish_arm()/measured()/set_share() or tear an arm against a later share write.
+  struct ArmSnapshot {
+    uint64_t revision = 0;
+    std::array<uint8_t, kHybridSlots> shares{};
+    ArmSnapshot() { shares.fill(255); }
+    int share(int slot) const { return (slot >= 0 && slot < kHybridSlots) ? int(shares[size_t(slot)]) : 255; }
+  };
+  ArmSnapshot arm_snapshot(int rows) const;
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
@@ -297,7 +306,7 @@ class HybridPool {
   std::vector<std::thread> workers_;
   std::mutex planes_mu_;
   std::vector<Plane> planes_;
-  std::mutex lead_mu_;  // the leader's: starts a visit; add, remove and quiesce take it too
+  mutable std::mutex lead_mu_;  // the leader's: starts a visit; add, remove, quiesce and arm_snapshot take it too
   std::mutex boxes_mu_;
   std::vector<Box> boxes_;
   size_t next_box_ = 0;

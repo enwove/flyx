@@ -536,6 +536,45 @@ void hybrid_share_accounting() {
           "start_hybrid accounts the kHybridSlots share table in pinned_bytes and host_bytes");
 }
 
+void hybrid_arm_snapshot_consistency() {
+  // Untuned pool reports default share 255 for all slots.
+  HybridPool pool(1, CpuIsa::scalar);
+  const auto untuned = pool.arm_snapshot(1);
+  require(!HybridPool::plain_arm(untuned.revision) && !HybridPool::down_arm(untuned.revision) &&
+              untuned.share(0) == 255 && untuned.share(-1) == 255 && untuned.share(kHybridSlots) == 255,
+          "hybrid_arm_snapshot_consistency: untuned pool returns default share 255");
+
+  std::array<uint8_t, kHybridSlots> shares{};
+  pool.tune(shares.data(), /*start=*/0, /*ceiling=*/255, /*per_token=*/false, /*spin_first=*/false,
+            /*whole_pair=*/false, /*both_modes=*/true);
+  std::atomic<bool> done{false};
+  std::thread writer([&] {
+    for (int i = 0; i < 2000; ++i) {
+      const bool whole = (i & 1) != 0;
+      require(pool.restart(whole ? 255 : 0, 255, whole ? 2 : 1),
+              "hybrid_arm_snapshot_consistency: restart toggles mode and shares together");
+    }
+    done.store(true, std::memory_order_release);
+  });
+  int reads = 0;
+  bool saw_mode1 = false, saw_mode2 = false;
+  while (!done.load(std::memory_order_acquire) || reads < 64) {
+    const auto snap = pool.arm_snapshot(1);
+    const bool whole = HybridPool::down_arm(snap.revision);
+    const int expected = whole ? 255 : 0;
+    if (whole) saw_mode2 = true;
+    else saw_mode1 = true;
+    for (int slot = 0; slot < kHybridSlots; slot += 2) {
+      require(snap.share(slot) == expected,
+              "hybrid_arm_snapshot_consistency: arm revision and share table never tear across concurrent restart()");
+    }
+    ++reads;
+  }
+  writer.join();
+  require(reads >= 64 && (saw_mode1 || saw_mode2),
+          "hybrid_arm_snapshot_consistency: observed synchronized snapshots under concurrent updates");
+}
+
 // flyx_moe_block::expert_prior (ABI 66): the backend reads a model-supplied per-expert routing count prior generically
 // for any n_experts (here 32, not 128), places higher-scoring experts on device pages at load, and ignores the prior
 // when expert_profile=0.
@@ -8589,6 +8628,7 @@ int main(int argc, char** argv) {
     pieces_and_alias();
     arena_packing();
     hybrid_share_accounting();
+    hybrid_arm_snapshot_consistency();
     generic_expert_prior();
     page_move_faults();
     refused_page_moves();

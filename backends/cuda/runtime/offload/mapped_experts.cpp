@@ -1306,9 +1306,9 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   // When one-row hybrid is active, materialize each plane's hot-page mask at each cap and classify each slot by actual
   // one-row executability (cpu_readable for gate|up / whole-pair) and active layer mode (positive take & paying gain).
   using Buckets = std::array<double, 4>;
-  const uint64_t rev_1 = hybrid_ ? hybrid_->revision(1) : 0;
-  const bool hybrid_active_1 = hybrid_ != nullptr && !HybridPool::plain_arm(rev_1);
-  const bool hybrid_down_1 = hybrid_active_1 && HybridPool::down_arm(rev_1);
+  const HybridPool::ArmSnapshot arm_1 = hybrid_ ? hybrid_->arm_snapshot(1) : HybridPool::ArmSnapshot{};
+  const bool hybrid_active_1 = hybrid_ != nullptr && !HybridPool::plain_arm(arm_1.revision);
+  const bool hybrid_down_1 = hybrid_active_1 && HybridPool::down_arm(arm_1.revision);
   const std::vector<size_t> no_lent;
 
   struct PlaneCurve {
@@ -1475,7 +1475,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       hp.share = &sit->second;
       hp.top_k = double(std::max(1, p.top_k));
       hp.pairs_1 = std::min(std::max(1, p.top_k), p.gate.mat.n_experts);
-      const int share_1 = p.hybrid_share ? hybrid_->slot_share(p.hybrid_slot(1)) : 255;
+      const int share_1 = p.hybrid_share ? arm_1.share(p.hybrid_slot(1)) : 255;
       hp.takes_any_1 = p.cpu_ok != nullptr && p.top_k <= kHybridPublishPairs &&
                        hybrid_takes_any(p.hybrid_take_for(1), hp.pairs_1) && ((hp.pairs_1 * share_1 + 128) >> 8) > 0;
       if (hp.takes_any_1) {

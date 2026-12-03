@@ -548,6 +548,15 @@ void HybridPool::set_share(int slot, int share) {
   (wide_ && (slot & 1) ? wide_stats_ : stats_) = controller(slot).stats();
 }
 
+HybridPool::ArmSnapshot HybridPool::arm_snapshot(int rows) const {
+  std::lock_guard lead(lead_mu_);
+  ArmSnapshot snap;
+  snap.revision = revision_[rows >= kHybridTakeWideRows].load(std::memory_order_acquire);
+  if (share_)
+    for (int i = 0; i < kHybridSlots; ++i) snap.shares[size_t(i)] = share_[i];
+  return snap;
+}
+
 HybridTuner::HybridTuner(int start, int ceiling, bool per_token, bool spin_first)
     : ceiling_(std::clamp(ceiling, 0, 255)), restart_share_(std::clamp(start, 1, 255)),
       per_token_(per_token), cap_(per_token && spin_first ? 0 : ceiling_) {
