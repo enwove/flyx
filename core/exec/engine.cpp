@@ -5288,11 +5288,17 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             return e.weights_bytes + rt;
           };
+          // Candidate cold-expert pricing matches the planned operation:
+          // - kInPlace: true in-place residency migration without reopening (uses target_only=0).
+          // - kFreshTargetOnly: tear_down() + restart_fit() opening a drafter-free target (uses target_only=1).
+          // - kFreshFullUnpriced: tear_down() + restart_fit() retaining drafter(s), where no backend curve prices a
+          //   fresh full-descriptor reopen (withholds cold-expert credit while still pricing dense-layer savings).
+          enum class ReclaimPricing { kInPlace, kFreshTargetOnly, kFreshFullUnpriced };
           // Estimate plain decoding latency on `target_m` after reclaiming VRAM down to `cand_gather_rows` and
           // `cand_lookup` relative to `target_fp` (symmetric footprint comparison without one-sided extra).
           auto estimate_reclaimed_plain = [&](const interfaces::Model& target_m, uint64_t target_fp,
                                               int cand_gather_rows, std::pair<int32_t, uint8_t> cand_lookup,
-                                              int* out_exp, int* out_lay) -> double {
+                                              ReclaimPricing pricing, int* out_exp, int* out_lay) -> double {
             int cand_exp = resident_experts;
             int cand_lay = resident_layers;
             auto base_oo = make_open_options(target_m);
@@ -5347,9 +5353,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             if (out_exp) *out_exp = cand_exp;
             if (out_lay) *out_lay = cand_lay;
-            const bool cand_plain_reopen = (&target_m != model_.get());
-            const bool may_deconcentrate = cand_plain_reopen && off_exp && !cur_est.cpu_experts &&
-                                           cand_exp >= resident_experts && api_->expert_cold_bytes != nullptr;
+            const bool cand_fresh_target = (pricing == ReclaimPricing::kFreshTargetOnly);
+            const bool cand_expert_credit_allowed = (pricing != ReclaimPricing::kFreshFullUnpriced);
+            const bool may_deconcentrate = cand_fresh_target && (&target_m != model_.get()) && off_exp &&
+                                           !cur_est.cpu_experts && cand_exp >= resident_experts &&
+                                           api_->expert_cold_bytes != nullptr;
+            if (!cand_expert_credit_allowed && cand_lay <= resident_layers) return plain_ms;
             if (cand_exp <= resident_experts && cand_lay <= resident_layers && !may_deconcentrate) return plain_ms;
             double mapped_rate = 0.0;
             double cold_host_share = -1.0;
@@ -5389,8 +5398,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }();
             const bool need_dma =
                 cand_lay > resident_layers ||
-                (!path_mismatch && (cand_exp > resident_experts || may_deconcentrate) && cold_path == 1 &&
-                 mapped_rate <= 0.0);
+                (cand_expert_credit_allowed && !path_mismatch && (cand_exp > resident_experts || may_deconcentrate) &&
+                 cold_path == 1 && mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             const plan::JointShape shape = joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg,
@@ -5468,8 +5477,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if (!path_mismatch && (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) &&
-                exp_rate > 0.0) {
+            if (cand_expert_credit_allowed && !path_mismatch &&
+                (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) && exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
@@ -5495,7 +5504,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                                                                int(cur_curve.size()));
                     bool have_both = false;
                     flyx_cold_bytes_point cur_pt{}, cand_pt{};
-                    if (cand_plain_reopen) {
+                    if (cand_fresh_target) {
                       std::vector<flyx_cold_bytes_point> cand_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
                       const int nb_cand = api_->expert_cold_bytes(bm_, /*target_only=*/1, cand_curve.data(),
                                                                   int(cand_curve.size()));
@@ -5651,13 +5660,14 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                     // Check what lookup width cap (if any) would survive without the neural drafter so
                     // disabling a slow drafter gets credit for reclaiming gather/graph VRAM when lookup also loses.
                     const double t0 = estimate_reclaimed_plain(*plain_m, target_fp, no_spec_gather_rows, {-1, 0},
-                                                               nullptr, nullptr);
+                                                               ReclaimPricing::kFreshTargetOnly, nullptr, nullptr);
                     std::vector<double> t_cap(plans_.given_widths.size(), plain_ms);
                     for (size_t k = 0; k < plans_.given_widths.size(); ++k) {
                       const int w = plans_.given_widths[k];
                       if (w > 0 && w <= FLYX_MAX_ROWS - 1) {
                         t_cap[k] = estimate_reclaimed_plain(*plain_m, target_fp, needed_gather_rows(*plain_m, true, w),
-                                                            planned_lookup_counts(true, w), nullptr, nullptr);
+                                                            planned_lookup_counts(true, w),
+                                                            ReclaimPricing::kFreshTargetOnly, nullptr, nullptr);
                       }
                     }
                     const auto lv = spec::evaluate_offload_lookup(plans_.given_widths, lookup_ms_, lookup_ms_se_,
@@ -5672,7 +5682,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                   }
                 }
                 plain_ms_est = estimate_reclaimed_plain(*plain_m, target_fp, plain_gather_rows, plain_lookup_plans,
-                                                        nullptr, nullptr);
+                                                        ReclaimPricing::kFreshTargetOnly, nullptr, nullptr);
               }
             }
 
@@ -5878,10 +5888,15 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               std::erase_if(load_adjustments_, [](const LoadAdjustment& a) { return a.kind == "drafter"; });
               if (prev_drafter_adj_before_prune) load_adjustments_.push_back(*prev_drafter_adj_before_prune);
             };
+            // Lookup refits that reclaim VRAM call tear_down() + restart_fit(): price drafter-free reopens with the
+            // verified fresh-target curve (target_only=1), and withhold cold-expert credit when retaining a drafter
+            // because no curve prices a fresh full-descriptor reopen.
+            const ReclaimPricing lookup_pricing =
+                model_->drafters() == 0 ? ReclaimPricing::kFreshTargetOnly : ReclaimPricing::kFreshFullUnpriced;
             const int no_lookup_rows = needed_gather_rows(*model_, false, 0);
             int no_lookup_exp = resident_experts, no_lookup_lay = resident_layers;
-            const double plain_ms_no_lookup =
-                estimate_reclaimed_plain(*model_, target_fp, no_lookup_rows, {-1, 0}, &no_lookup_exp, &no_lookup_lay);
+            const double plain_ms_no_lookup = estimate_reclaimed_plain(*model_, target_fp, no_lookup_rows, {-1, 0},
+                                                                       lookup_pricing, &no_lookup_exp, &no_lookup_lay);
             std::vector<double> plain_ms_at_cap(plans_.given_widths.size(), plain_ms);
             std::vector<int> cap_exp(plans_.given_widths.size(), resident_experts);
             std::vector<int> cap_lay(plans_.given_widths.size(), resident_layers);
@@ -5890,7 +5905,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (w > 0 && w <= FLYX_MAX_ROWS - 1) {
                 const int rows = needed_gather_rows(*model_, true, w);
                 plain_ms_at_cap[k] = estimate_reclaimed_plain(*model_, target_fp, rows, planned_lookup_counts(true, w),
-                                                              &cap_exp[k], &cap_lay[k]);
+                                                              lookup_pricing, &cap_exp[k], &cap_lay[k]);
               }
             }
             const spec::OffloadLookupEval lev =

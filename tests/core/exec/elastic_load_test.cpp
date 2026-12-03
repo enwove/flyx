@@ -5443,6 +5443,100 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
               /*all_unresolved=*/false, /*neg_cap3=*/true, /*draft_bytes=*/256ull << 20, /*exp_budget_slots=*/4,
               /*want_drop=*/true, /*want_kept=*/4,
               "all-resident cap=4 (0.0) still drops drafter when partial cap=3 carries negative sentinel");
+
+  // (t) Round-10 M4: lookup refits that reclaim VRAM call tear_down() + restart_fit() and must price by the planned
+  //     operation rather than using the in-place curve (target_only=0):
+  //     (i) Drafter-free lookup reopen uses target_only=1: when in-place cap=3 is 0.0 (full credit) but target_only=1
+  //         cap=3 is -1.0 (fresh topology/profile mismatch), credit is withheld and lookup stays enabled at 2 experts.
+  //     (ii) Drafter-free lookup reopen positive control: when target_only=1 cap=3 is 0.0, lookup is disabled and
+  //          reopen reclaims to 3 experts.
+  //     (iii) Drafter-retaining lookup reopen (fast dflash2 kept): even when both target_only=0 and target_only=1
+  //           report 0.0 at cap=3, no backend curve prices a fresh full-descriptor reopen, so cold-expert credit is
+  //           withheld and lookup stays enabled alongside dflash2 at 2 experts.
+  static bool s_lk_t1_neg = false;
+  static int s_lk_t1_calls = 0;
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
+    if (!out || n < 5) return 0;
+    if (target_only != 0) ++s_lk_t1_calls;
+    out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
+    out[3] = (target_only != 0 && s_lk_t1_neg) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
+                                              : flyx_cold_bytes_point{0.0, 0.0, 0.0, 0.0, 0.0};
+    out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    return 5;
+  };
+  auto run_r10_lookup = [&](const char* drafter_opt, bool t1_neg, bool want_lookup, int want_kept,
+                            const char* want_drafter, bool want_t1_queried, const char* label) {
+    reset_hooks();
+    delegated->set_expert_residency = nullptr;
+    s_path = plan::kMapped;
+    s_hybrid_mode = 0;
+    s_rounds = 1;
+    s_cpu_dot_bps = 0.0;
+    s_hybrid_dot_bps = 0.0;
+    s_use_routes = false;
+    s_lk_t1_neg = t1_neg;
+    s_lk_t1_calls = 0;
+    g_total_vram = 16ull << 30;
+    g_expert_caps = true;
+    g_mapped_experts = true;
+    g_model_experts = 4;
+    g_target_bytes = 2ull << 30;
+    g_expert_bytes = 128ull << 20;
+    g_dflash_bytes = 0;
+    g_dflash_savings = 0;
+    g_session_bytes = 128ull << 20;
+    g_est_session = 128ull << 20;
+    g_est_gather_row = 12ull << 20;  // 16 lookup rows = 192 MiB; disabling frees >= 132 MiB (>= 1 expert = 128 MiB)
+    g_size_add_gather = true;
+    g_ws_per_row = 128ull << 10;
+    g_est_runtime = true;
+    g_mapped_read_bytes_per_ms = 1e3;  // slow cold reads: 40000 B -> 0 B would save > 15 ms if credited
+    g_link_rate_bytes_per_ms = 20e6;
+    // Fits 2 experts + 16 gather rows (+32 MiB slack), cannot fit 3 experts + 16 rows (+128 > 32),
+    // CAN fit 3 experts without lookup (<= 5 rows frees >= 132 MiB), cannot fit 4 experts (+256 - 180 > 32).
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 2 * g_expert_bytes +
+                  g_session_bytes + 16 * g_est_gather_row + 256 * g_ws_per_row + (32ull << 20);
+    // Plain = 20 ms; lookup blended ~19.5 ms/tok (beats 20 ms without reclaim, loses if +1 expert is credited);
+    // neural drafter (dk > 0) = 2 ms so dflash2 stays enabled in the drafter-retaining lookup case.
+    g_round_delay_us_fn = [](int dk, int w, bool) {
+      if (dk > 0) return 2000;
+      if (w == 0) return 20000;
+      return 10000 + (w + 1) * 14375;
+    };
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 4096;
+    eo.prefill_chunk = 256;
+    eo.kv_method = "exact";
+    eo.kv_ram = int64_t(4ull << 30);
+    eo.speculative = true;
+    eo.drafter = drafter_opt;
+    eo.lookup = true;
+    eo.lookup_given = false;
+    eo.plan_switch = "off";
+    eo.backend_options = "cost_fit=off";
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
+    const bool has_lookup = !e.lookup_widths().empty();
+    const bool t1_ok = !want_t1_queried || s_lk_t1_calls > 0;
+    check(loaded && has_lookup == want_lookup && kept == want_kept && std::string_view(e.drafter()) == want_drafter &&
+              t1_ok && tokens(e) == plain_ref,
+          std::string("r10-m4 ") + label + " (drafter=" + std::string(e.drafter()) +
+              ", has_lookup=" + std::to_string(has_lookup) + ", kept=" + std::to_string(kept) +
+              ", t1_calls=" + std::to_string(s_lk_t1_calls) + "): " + err);
+  };
+  run_r10_lookup("none", /*t1_neg=*/true, /*want_lookup=*/true, /*want_kept=*/2, "none", /*want_t1_queried=*/true,
+                 "drafter-free lookup reopen withholds when target_only=-1 despite in-place=0");
+  run_r10_lookup("none", /*t1_neg=*/false, /*want_lookup=*/false, /*want_kept=*/3, "none", /*want_t1_queried=*/true,
+                 "drafter-free lookup reopen credits valid target_only=0 and reclaims to 3 experts");
+  run_r10_lookup("dflash2", /*t1_neg=*/false, /*want_lookup=*/true, /*want_kept=*/2, "dflash2",
+                 /*want_t1_queried=*/false,
+                 "drafter-retaining lookup reopen withholds cold-expert credit despite 0.0 curves");
+
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
   delegated->expert_cold_routes = orig_routes;
