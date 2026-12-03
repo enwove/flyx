@@ -5134,7 +5134,7 @@ void mapped_offload_abi_metrics() {
   //    must be excluded from mapped_cold_host_share, mapped_cold_bytes_per_token, and mapped_resident_ms_per_token.
   {
     const flyx_memory_info base_mi = query_mem("head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string());
-    constexpr int S = 2, R = 2, W = S * H;
+    constexpr int S = 2, R = 8, W = S * H;
     const std::vector<uint16_t> mtp_gu(size_t(E) * 2 * I * H, 0);
     const std::vector<uint16_t> mtp_down(size_t(E) * H * I, 0);
     const std::vector<uint16_t> mtp_fc(size_t(H) * 2 * H, 0);
@@ -5964,7 +5964,7 @@ void mapped_cold_bytes_curve() {
   //    at cap=28, target_only=0 concentrates 8 cold slots on target ({8, 0}), whereas target_only=1 runs
   //    mapped_cold_split on the single target layer ({4}), matching a plain target reopen at cap=28.
   {
-    constexpr int H = 256, E = 32, V = 64, top_k = 4, S = 2, R = 2, W = S * H;
+    constexpr int H = 256, E = 32, V = 64, top_k = 4, S = 2, R = 8, W = S * H;
     constexpr size_t step = 4;
     if (gran >= step * size_t(H) * 2 * sizeof(uint16_t) && gran % (step * size_t(H) * 2 * sizeof(uint16_t)) == 0) {
       const int I = int(gran / (step * size_t(H) * 2 * sizeof(uint16_t)));
