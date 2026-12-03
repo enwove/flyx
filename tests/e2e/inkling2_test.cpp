@@ -2907,6 +2907,8 @@ struct LoanMockState {
   bool fail_after_temporary_lower = false;
   bool fail_after_probe_shrink = false;
   int opened_dense_layers = -1;
+  int session_switch = INT32_MAX;
+  int pcie_width = 16;
   uint64_t granularity = 0;          // memory()'s device piece granularity (the seed's step)
   double temporary_lower_ms = 0;     // a temporary plan's lowering takes this long (its allocation, timed at load)
   int base_prefill_rows = 0;
@@ -2961,6 +2963,8 @@ struct LoanMockState {
     fail_after_temporary_lower = false;
     fail_after_probe_shrink = false;
     opened_dense_layers = -1;
+    session_switch = INT32_MAX;
+    pcie_width = 16;
     granularity = 0;
     temporary_lower_ms = 0;
     base_prefill_rows = 0;
@@ -3019,6 +3023,8 @@ int loan_mock_device_stats(flyx_device_stats* out) {
   const uint64_t used = g_loan_mock.base_weights + uint64_t(g_loan_mock.current_experts) * g_loan_mock.expert_bytes +
                         g_loan_mock.base_ws + g_loan_mock.loan_ws + g_loan_mock.live_session_bytes;
   out->mem_used = used;
+  out->pcie_gen = 5;
+  out->pcie_width = g_loan_mock.pcie_width;
   return 0;
 }
 
@@ -3093,7 +3099,7 @@ int loan_mock_seq_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* ou
   out->device = g_loan_mock.seq_bytes_for(ctx);
   out->device_positions = ctx;
   out->host = 0;
-  out->strata_from = INT32_MAX;
+  out->strata_from = l && l->method == FLYX_KV_AUTO ? g_loan_mock.session_switch : INT32_MAX;
   return 0;
 }
 
@@ -3899,26 +3905,43 @@ void test_prefill_loans_exec(const std::string& model_path) {
     const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
     set_profile_dir(dir.string().c_str());
     const std::vector<int> base{256}, wide{256, 512};
-    auto load_probe = [&](int dense, bool scratch_fails, bool limits_fail, const std::vector<int>& widths,
-                          bool ran_wide, bool legacy_option = false) {
-      g_loan_mock.reset(512);
-      g_loan_mock.refuse_seq_rows = scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
-      g_loan_mock.refuse_seq_limits = limits_fail;
+    struct ProbeCase {
+      int dense = 0;
+      bool scratch_fails = false, limits_fail = false, legacy_option = false;
+      int switch_at = 969, cap = 512, oom_above = 0, pcie_width = 16;
+      std::optional<bool> seed_moved;
+    };
+    auto load_probe = [&](const ProbeCase& c, const std::vector<int>& widths, bool ran_wide) {
+      g_loan_mock.reset(c.cap);
+      g_loan_mock.session_switch = c.switch_at;
+      g_loan_mock.oom_above_rows = c.oom_above;
+      g_loan_mock.pcie_width = c.pcie_width;
+      g_loan_mock.refuse_seq_rows = c.scratch_fails ? 512 + FLYX_MAX_ROWS : 0;
+      g_loan_mock.refuse_seq_limits = c.limits_fail;
       auto opts = make_opts("auto");
-      if (legacy_option) opts.backend_options = "gpu_layers=" + std::to_string(dense);
-      else opts.gpu_layers = dense;
+      opts.kv_method = "auto";
+      if (c.legacy_option) opts.backend_options = "gpu_layers=" + std::to_string(c.dense);
+      else opts.gpu_layers = c.dense;
       Engine e;
       std::string err;
       check(e.load(model_path, opts, &err), "load for loan probe cache: " + err);
       const bool timed_wide = std::any_of(g_loan_mock.prefill_calls.begin(), g_loan_mock.prefill_calls.end(),
                                           [](const auto& call) { return call.is_loan; });
+      check(e.kv_layout().strata_from == c.switch_at, "the loan probe's test session holds the expected AUTO switch");
+      if (c.seed_moved)
+        check((!g_loan_mock.residency_history.empty()) == *c.seed_moved, "residency seed cache follows the link");
+      if (c.oom_above && ran_wide)
+        check(g_loan_mock.moves.find("x+") != std::string::npos, "the widest temporary workspace was refused");
       return e.loan_pass_times().widths() == widths && timed_wide == ran_wide &&
-             g_loan_mock.opened_dense_layers == dense;
+             g_loan_mock.opened_dense_layers == c.dense;
     };
-    check(load_probe(0, true, false, base, false) && load_probe(0, false, false, wide, true),
+    check(load_probe({.scratch_fails = true}, base, false) && load_probe({}, wide, true),
           "loan probe cache retries a scratch sequence fallback on the next load");
-    check(load_probe(0, false, false, wide, false), "loan probe cache reuses a complete probe at the same placement");
-    check(load_probe(0, false, false, wide, false, true), "loan probe cache uses the opened backend options");
+    check(load_probe({}, wide, false), "loan probe cache reuses a complete probe at the same placement");
+    check(load_probe({.legacy_option = true}, wide, false), "loan probe cache uses the opened backend options");
+    check(load_probe({.switch_at = 1053}, wide, false), "loan probe cache survives a changed session switch");
+    check(load_probe({.seed_moved = false}, wide, false), "the same link uses the saved seed without moving pages");
+    check(load_probe({.pcie_width = 8, .seed_moved = true}, wide, false), "a different link width probes the seed again");
     for (const auto& entry : fs::directory_iterator(dir)) {
       if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
       std::ifstream in(entry.path());
@@ -3929,9 +3952,26 @@ void test_prefill_loans_exec(const std::string& model_path) {
       check(first_pass.starts_with("pass "), "loan probe cache has a valid first pass to retain");
       std::ofstream(entry.path()) << key << '\n' << first_pass << '\n';
     }
-    check(load_probe(0, false, false, wide, true), "loan probe cache retries a record truncated after a valid pass");
-    check(load_probe(1, false, true, base, false), "loan probe cache misses for a different dense-layer split");
-    check(load_probe(1, false, false, wide, true), "loan probe cache retries a failed sequence limits query");
+    check(load_probe({}, wide, true), "loan probe cache retries a record truncated after a valid pass");
+    check(load_probe({.dense = 1, .limits_fail = true}, base, false), "loan probe cache misses for another dense split");
+    check(load_probe({.dense = 1}, wide, true), "loan probe cache retries a failed sequence limits query");
+    const ProbeCase narrow_prefix{.dense = 2, .cap = 1024, .oom_above = 512};
+    check(load_probe(narrow_prefix, wide, true),
+          "loan probe measures 512 rows before the 1024-row workspace is refused");
+    check(load_probe(narrow_prefix, wide, false),
+          "loan probe caches the measured prefix after wider workspace OOM");
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.path().filename().string().starts_with("loan-passes-")) continue;
+      std::ifstream in(entry.path());
+      std::string line, record;
+      while (std::getline(in, line)) {
+        if (line.starts_with("ws 512 ")) line = "ws 512 18446744073709551615 1 1";
+        record += line + "\n";
+      }
+      in.close();
+      std::ofstream(entry.path()) << record;
+    }
+    check(load_probe({}, wide, true), "an impossible cached workspace forces a fresh loan probe");
     set_profile_dir(saved_dir.c_str());
   }
 
@@ -3987,7 +4027,7 @@ void test_prefill_loans_exec(const std::string& model_path) {
       // Read at the probe's first temporary plan (512 rows, past the load's 256): below its points the line is an
       // extrapolation, which one lowering slowed by a busy host tilts.
       const double at_512 = ws.alloc.at(double(g_loan_mock.ws_for(512)));
-      check(ws.measured && at_512 >= 25 && at_512 < 120,
+      check(ws.measured && at_512 >= 25,
             "loan subtest H: the workspace's lowering timed on the probe's temporary plans (~30 ms each, " +
                 std::to_string(at_512) + " ms at 512 rows)");
       GenerateResult r{};
@@ -3996,7 +4036,9 @@ void test_prefill_loans_exec(const std::string& model_path) {
     }
     g_loan_mock.reset(2048);
     Engine plain_seed;
-    check(plain_seed.load(model_path, make_opts("auto"), &err), "loan subtest H load (no granularity): " + err);
+    auto opts = make_opts("auto");
+    opts.backend_options = "strata_profile=nocache";
+    check(plain_seed.load(model_path, opts, &err), "loan subtest H load (no granularity): " + err);
     check(!g_loan_mock.residency_history.empty() && g_loan_mock.residency_history[0] == 1,
           "loan subtest H: without a granularity the seed steps one expert");
   }

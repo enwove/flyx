@@ -71,19 +71,21 @@ std::string key_field(std::string s) {
   return s;
 }
 
-std::string loan_probe_path(const std::string& dir, const std::string& key) {
+std::string plan_cache_path(const std::string& dir, const char* kind, const std::string& key) {
   uint64_t h = 1469598103934665603ull;  // FNV-1a
   for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
   char name[48];
-  std::snprintf(name, sizeof(name), "/loan-passes-%016llx.txt", static_cast<unsigned long long>(h));
+  std::snprintf(name, sizeof(name), "/%s-%016llx.txt", kind, static_cast<unsigned long long>(h));
   return dir + name;
 }
 
 bool loan_probe_ms(double ms) { return std::isfinite(ms) && ms >= 0 && ms <= kMaxLoanProbeMs; }
 
-std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std::string& key) {
+std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std::string& key, int base, int widest,
+                                               int load_experts, uint64_t max_workspace) {
   if (dir.empty() || key.empty()) return std::nullopt;
-  const auto text = interfaces::read_small_file(os::to_path(loan_probe_path(dir, key)), kMaxLoanProbeFileBytes);
+  const auto text = interfaces::read_small_file(os::to_path(plan_cache_path(dir, "loan-passes", key)),
+                                                kMaxLoanProbeFileBytes);
   if (!text) return std::nullopt;
   std::istringstream in(*text);
   std::string line;
@@ -107,20 +109,26 @@ std::optional<LoanProbeRecord> read_loan_probe(const std::string& dir, const std
     if (kind == "pass") {
       plan::PassSample p;
       if (!(ls >> p.rows >> p.experts >> p.ms) || (ls >> extra)) return std::nullopt;
-      if (p.rows <= 0 || p.rows > kMaxLoanProbeRows || p.experts < 0 || !loan_probe_ms(p.ms) || !(p.ms > 0))
+      const int rows = out.passes.empty() ? base : 2 * out.passes.back().rows;
+      const int experts = out.passes.empty() ? load_experts : out.passes.back().experts;
+      if (p.rows != rows || p.rows > widest || p.rows > kMaxLoanProbeRows || p.experts < 0 ||
+          p.experts > experts || (p.rows == base && p.experts != experts) || !loan_probe_ms(p.ms) || !(p.ms > 0))
         return std::nullopt;
       out.passes.push_back(p);
     } else if (kind == "ws") {
       LoanProbeRecord::Workspace w;
       if (!(ls >> w.rows >> w.bytes >> w.alloc_ms >> w.free_ms) || (ls >> extra)) return std::nullopt;
-      if (w.rows <= 0 || w.rows > kMaxLoanProbeRows || !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms))
+      const size_t pass = out.workspaces.size() + 1;
+      if (pass >= out.passes.size() || w.rows != out.passes[pass].rows || w.bytes > max_workspace ||
+          !loan_probe_ms(w.alloc_ms) || !loan_probe_ms(w.free_ms))
         return std::nullopt;
       out.workspaces.push_back(w);
     } else {
       return std::nullopt;
     }
   }
-  if (!complete || out.passes.empty() || in.peek() != std::char_traits<char>::eof()) return std::nullopt;
+  if (!complete || out.passes.size() != out.workspaces.size() + 1 || in.peek() != std::char_traits<char>::eof())
+    return std::nullopt;
   return out;
 }
 
@@ -141,7 +149,50 @@ void write_loan_probe(const std::string& dir, const std::string& key, const Loan
     body += buf;
   }
   body += "end\n";
-  interfaces::write_file_atomic(os::to_path(loan_probe_path(dir, key)), body);
+  interfaces::write_file_atomic(os::to_path(plan_cache_path(dir, "loan-passes", key)), body);
+}
+
+struct ResidencySeed {
+  plan::PageRate shrink, grow;
+  uint64_t files = 0, overshoot = 0;
+  int experts = -1, step = 0;
+};
+
+bool valid_page_rate(const plan::PageRate& r) {
+  return std::isfinite(r.bytes_per_ms) && r.bytes_per_ms > 0 && loan_probe_ms(r.fixed_ms);
+}
+
+std::optional<ResidencySeed> read_residency_seed(const std::string& path, const std::string& key, uint64_t device_bytes) {
+  const auto text = interfaces::read_small_file(os::to_path(path), kMaxLoanProbeFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
+  std::string header, end, extra;
+  ResidencySeed r;
+  if (!std::getline(in, header) || header != key ||
+      !(in >> r.shrink.bytes_per_ms >> r.shrink.fixed_ms >> r.grow.bytes_per_ms >> r.grow.fixed_ms >>
+        r.files >> r.overshoot >> r.experts >> r.step >> end) || end != "end" || (in >> extra) ||
+      !valid_page_rate(r.shrink) || !valid_page_rate(r.grow) || r.overshoot > device_bytes ||
+      r.experts < 0 || r.step <= 0)
+    return std::nullopt;
+  return r;
+}
+
+void write_residency_seed(const std::string& path, const std::string& key, const ResidencySeed& r) {
+  if (!valid_page_rate(r.shrink) || !valid_page_rate(r.grow)) return;
+  char line[256];
+  std::snprintf(line, sizeof(line), "\n%.17g %.17g %.17g %.17g\n%llu %llu %d %d\nend\n",
+                r.shrink.bytes_per_ms, r.shrink.fixed_ms, r.grow.bytes_per_ms, r.grow.fixed_ms,
+                static_cast<unsigned long long>(r.files), static_cast<unsigned long long>(r.overshoot),
+                r.experts, r.step);
+  interfaces::write_file_atomic(os::to_path(path), key + line);
+}
+
+std::string plan_cache_machine(const flyx_device_info& device, const std::string& backend, const std::string& build) {
+  return "|backend " + key_field(backend) + "|device " + key_field(device.name) + " " +
+         std::to_string(device.mem_total) + " sm " + std::to_string(device.sm_major) + "." +
+         std::to_string(device.sm_minor) + " sms " + std::to_string(device.sm_count) + "|driver " +
+         key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
+         key_field(build);
 }
 
 // The lower median of `samples` (none: 0): one measurement far off, a move another program slowed, does not set it;
@@ -661,7 +712,7 @@ void Engine::plan_refresh_routes() {
   dyn_.shape.cold_touched = std::move(touched);
 }
 
-bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err) {
+bool Engine::plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err) {
   const double t0 = os::now_ms();
   double rate = 0;
   if (api_->host_copy_rate && api_->host_copy_rate(bm_, &rate) == 0 && rate > 0) {
@@ -690,8 +741,33 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
   // relocation is driver work beside its copy, and a split's pages move beyond the estimates' difference: at the copy
   // rate alone a first request's move from 104 experts a layer to 105 was priced 7 ms and took 1.90 s (766 pages).
   // The step (seed_step): past one device piece in every expert plane, whose pages move by whole pieces.
+  const std::string profile_dir = os::strata_profile_dir();
+  std::string key, path;
+  std::optional<ResidencySeed> cached;
+  if (interfaces::strata_cache_enabled(profile_dir, opened.options) && std::isfinite(dyn_.link.bytes_per_ms) &&
+      dyn_.link.bytes_per_ms > 0) {
+    flyx_device_stats stats{};
+    std::string link;
+    if (device_stats(&stats) && stats.pcie_gen > 0 && stats.pcie_width > 0) {
+      link = std::to_string(stats.pcie_gen) + "x" + std::to_string(stats.pcie_width);
+    } else {
+      // The transfer's order of magnitude in powers of two distinguishes link classes without hashing jitter.
+      link = "rate " + std::to_string(std::ilogb(dyn_.link.bytes_per_ms));
+    }
+    key = "flyx residency seed 1" + plan_cache_machine(device_, backend_name_, backend_build_) +
+          "|link " + link + "|pages " + std::to_string(granularity) +
+          "|os " + key_field(os::os_release()) + "|paged " + std::to_string(os::gpu_memory_paged());
+    path = plan_cache_path(profile_dir, "residency-seed", key);
+    cached = read_residency_seed(path, key, device_.mem_total);
+  }
   double seed_ms = 0;
-  if (const int e = dyn_.experts; e >= 0) {
+  if (cached) {
+    dyn_.link.shrink = cached->shrink;
+    dyn_.link.grow = cached->grow;
+    // Only the move rates transfer across models. Weight-estimate error belongs to that particular split.
+    if (cached->files == files_id_ && cached->experts == dyn_.experts && cached->step == seed_step)
+      dyn_.overshoot = cached->overshoot;
+  } else if (const int e = dyn_.experts; e >= 0) {
     const int other = e > 0 ? std::max(0, e - std::max(1, seed_step)) : std::min(dyn_.high, e + std::max(1, seed_step));
     if (other >= 0 && other <= dyn_.high && other != e) {
       flyx_residency_cost down{}, up{};
@@ -740,6 +816,8 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
         };
         dyn_.link.shrink = other < e ? rate_of(down, wall_down) : rate_of(up, wall_up);
         dyn_.link.grow = other < e ? rate_of(up, wall_up) : rate_of(down, wall_down);
+        if (!path.empty())
+          write_residency_seed(path, key, {dyn_.link.shrink, dyn_.link.grow, files_id_, dyn_.overshoot, e, seed_step});
       }
     }
   }
@@ -760,11 +838,12 @@ bool Engine::plan_seed_link(int seed_step, const flyx_open_options& opened, std:
   if (opt_.verbose)
     log::info("flyx: request plans' link: copies %.1f GB/s (measured in %.0f ms), a move's pages %.1f GB/s and %.0f ms "
               "beside them out, %.1f GB/s and %.0f ms back (a step of %d experts a layer down and back in %.0f ms, up "
-              "%.0f MB past its estimate), a prompt pass %.1f ms beside its rows and reads (%d rows timed in %.1f ms at "
+              "%.0f MB past its estimate%s), a prompt pass %.1f ms beside its rows and reads (%d rows timed in %.1f ms at "
               "load), a width change %.0f ms",
               dyn_.link.bytes_per_ms / 1e6, t1 - t0, dyn_.link.shrink.bytes_per_ms / 1e6, dyn_.link.shrink.fixed_ms,
               dyn_.link.grow.bytes_per_ms / 1e6, dyn_.link.grow.fixed_ms, std::max(1, seed_step), seed_ms,
-              dyn_.overshoot / 1e6, dyn_.link.pass_ms, calib_pass_rows_, calib_pass_ms_, dyn_.link.width_ms);
+              dyn_.overshoot / 1e6, cached ? "; move rates from cache" : "", dyn_.link.pass_ms, calib_pass_rows_,
+              calib_pass_ms_, dyn_.link.width_ms);
   return true;
 }
 
@@ -1668,6 +1747,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   const int base = prefill_chunk_;
   if (base <= FLYX_MAX_ROWS) return true;  // loans take passes past a round's rows only (begin_prefill_loan)
   const int widest_base = plan_widths().back();
+  const int probe_rows = std::min(opt_.max_ctx, backend_max_prefill_rows());
   const int load_experts = dyn_.experts;
   auto describe_workspace = [this](const char* what) {
     std::lock_guard<std::mutex> lock(plan_mu_);
@@ -1677,27 +1757,28 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
               dyn_.workspace.free.fixed_ms, dyn_.workspace.free.ms_per_byte * 1e6,
               dyn_.workspace.measured && dyn_.pass_times.widths().size() > 1 ? "" : " (no loan is priced)");
   };
-  // The configuration: what a pass's time follows (the files, the device and its driver, the backend and its options,
-  // the K/V's placement, the activations) and the ladder's own start (the load's pass, the request plans' widest).
+  // Scratch passes start at position zero with the backend's all-device, exact sequence (seq_new). They do not
+  // read the loaded session's K/V placement or its AUTO switch. The ladder's bounds and the weights still matter.
   const std::string opened_text = opened.options;
   const std::string profile_dir = os::strata_profile_dir();
   const std::string cache_dir = interfaces::strata_cache_enabled(profile_dir, opened_text) ? profile_dir : std::string();
-  const auto& layout = budget_.layout;
   const std::string cache_key =
-      "flyx loan passes 3|files " + std::to_string(files_id_) + "|backend " + key_field(backend_name_) + "|device " +
-      key_field(device_.name) + " " + std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) +
-      "." + std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
-      key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) + "|build " +
-      key_field(backend_build_) + "|ctx " + std::to_string(opt_.max_ctx) + "|kv " + std::to_string(opt_.kv) + " " +
-      std::to_string(layout.method) + "/" + std::to_string(layout.method_arg) + "/" +
-      std::to_string(layout.device_positions) + "/" + std::to_string(layout.copy_host) + "/" +
-      std::to_string(layout.strata_from) + "|placement " + std::to_string(load_experts) + " " +
+      "flyx loan passes 4|files " + std::to_string(files_id_) +
+      plan_cache_machine(device_, backend_name_, backend_build_) +
+      "|kv " + std::to_string(opened.kv_fp8) + "|placement " +
+      std::to_string(load_experts) + " " +
       std::to_string(opened.gpu_layers_plus_one) + " " + std::to_string(opened.ple_placement) + " " +
-      std::to_string(opened.ple_hot_bytes) + "|auto " + std::to_string(opened.lock_auto_from) + "/" +
-      std::to_string(opened.auto_from) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
+      std::to_string(opened.ple_hot_bytes) + "|act " + key_field(opt_.activations) + "|drafter " + key_field(opt_.drafter) +
       " " + std::to_string(opened.draft_weights) + " " + key_field(active_draft_weights_) + "|passes " +
-      std::to_string(base) + " " + std::to_string(widest_base) + "|opts " + key_field(opened_text);
-  if (const auto cached = read_loan_probe(cache_dir, cache_key)) {
+      std::to_string(base) + " " + std::to_string(widest_base) + " " + std::to_string(probe_rows) + "|opts " +
+      key_field(interfaces::backend_opt_strip(opened_text, "strata_from"));
+  // The scratch sequence has no lease here yet. Even before charging for it, the workspace cannot use more than
+  // the ledger's remaining room and every expert page the model could lend.
+  uint64_t lendable = budget_.weights.bytes();
+  const auto loaded = plan_weights_at(load_experts), cold = plan_weights_at(0);
+  if (loaded && cold) lendable = std::min(lendable, loaded->first - std::min(loaded->first, cold->first));
+  const uint64_t max_workspace = ledger_.available() + lendable;
+  if (const auto cached = read_loan_probe(cache_dir, cache_key, base, probe_rows, load_experts, max_workspace)) {
     std::string timed;
     {
       std::lock_guard<std::mutex> lock(plan_mu_);
@@ -1726,6 +1807,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
   LoanProbeRecord record;
   bool complete = true;
   bool measured_stop = false;
+  bool workspace_oom = false;
   int experts = load_experts;
   bool moved = false;
   bool restored = true;
@@ -1751,7 +1833,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     const ScopeExit free_seq{[&] {
       if (seq) api_->seq_free(seq);
     }};
-    int widest = std::min(opt_.max_ctx, backend_max_prefill_rows());
+    int widest = probe_rows;
     for (; widest >= base; widest /= 2) {
       if (api_->seq_new(bm_, widest + FLYX_MAX_ROWS, &seq) == 0 && seq) break;
       complete = false;
@@ -1822,6 +1904,7 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
         alloc_ms = os::now_ms() - t0;
         if (rc != 0 || !temporary) {
           stopped = std::to_string(rows) + " rows: " + why("their temporary plan was refused");
+          workspace_oom = rc == FLYX_ERR_OOM;
           break;
         }
         api_->memory(bm_, &after);
@@ -1872,9 +1955,10 @@ bool Engine::time_loan_passes(const flyx_open_options& opened) {
     return false;
   }
   note_workspace(0, -1, -1);  // fit
-  // Kept where the ladder settled: its measurements stopped it, or it timed every width up to its widest.  A refusal or
-  // a failed pass may not repeat on the next load, which times again.
-  if (complete && (measured_stop || stopped.empty())) write_loan_probe(cache_dir, cache_key, record);
+  // A wider workspace refused for lack of device room still leaves a usable measured prefix. A failed pass or a
+  // failed scratch-sequence/limit query does not establish the end of the ladder.
+  if (complete && (measured_stop || stopped.empty() || (workspace_oom && record.passes.size() > 1)))
+    write_loan_probe(cache_dir, cache_key, record);
   if (opt_.verbose) {
     char took[64];
     std::snprintf(took, sizeof(took), " (timed in %.0f ms", os::now_ms() - t_all);

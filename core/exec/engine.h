@@ -705,7 +705,7 @@ class Engine {
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
   // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
   // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err);
+  bool plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
