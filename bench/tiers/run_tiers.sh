@@ -28,14 +28,16 @@
 #                                 table's pick on the card of this size ($OUT/cards.json: table first, under this
 #                                 config's RANK_RAM, MIN_CTX, MIN_TOK_S and MAX_KL)
 #
-# A tier is one GGUF file (a split GGUF is not one).
+# A tier is one GGUF file (a split GGUF is not one), packed into pack/ under its name: two tiers of one name (letter
+# case aside) are refused.
 #
 # Speed: bench/drafters_27b_common.sh's workloads (code, cache and list without thinking, 512 new tokens; reason
 # with thinking, 2048), each configuration run as `flyx run` ships. The first rep of every drafted configuration that
 # ran must be plain decoding's first that ran, text byte for byte (greedy); a difference goes to $OUT/mismatches.txt
 # and is a bug to report, as does a workload no plain or no drafted rep ran (nothing compared). speed starts over:
 # it removes an earlier run's speed/, failures.txt and mismatches.txt from $OUT (the header names one commit for all);
-# with CARD, its own speed.<CARD>G and nothing else.
+# with CARD, its own speed.<CARD>G and nothing else. It closes speed-header.txt with a second header once every run
+# and comparison is done: tiers_table.py counts no timing of a run without it (stopped or failed part way).
 # Peak VRAM: nvidia-smi's memory.used sampled every 200 ms over a configuration's runs.
 # KL: bench/quality/kld over KL_TEXTS (the config's, or texts/code.txt, texts/en.txt and bench/quality/texts/zh.txt;
 # fixed copies so that runs at different commits compare), the first --start tokens prefilled and the next
@@ -98,6 +100,23 @@ MODELS=${MODELS:-$HOME/models}
 OUT=${OUT:-$HOME/tiers-out}
 REPS=${REPS:-2}
 KL_TOKENS=${KL_TOKENS:-1024}
+
+# "name repo file" -> $name $repo $file $path
+split_tier() { read -r name repo file <<< "$1"; path=$MODELS/$repo/$file; }
+# flyx_file: the tier's packed file in $OUT/pack (split_tier's $file): its GGUF's name, .flyx for .gguf
+flyx_file() { echo "$(basename "${file%.gguf}").flyx"; }
+
+# Two tiers packed into one file name would overwrite each other's in pack/ under locks of their own (lock_tiers), and
+# manifest and verify read one for both; letter case aside too, which a filesystem may not tell apart.
+same_file=$(for t in "${TIERS[@]}"; do split_tier "$t"; printf '%s\t%s\n' "$(flyx_file)" "$name"; done |
+            awk -F '\t' '{ f = tolower($1); x = $2 " (" $1 ")" }
+                         f in seen { print seen[f] " and " x; exit }
+                         { seen[f] = x }')
+if [ -n "$same_file" ]; then
+  echo "$CONFIG: tiers $same_file pack into one file in pack/ (letter case aside): rename a GGUF file" >&2
+  exit 2
+fi
+
 mkdir -p "$OUT"
 # an earlier table's: a table that fails (here on too) leaves none for pack, manifest or verify to read
 [ "$PHASE" != table ] || rm -f "$OUT/cards.json"
@@ -105,9 +124,6 @@ if [ "${DRAFTERS[0]}" != plain ]; then
   echo "$CONFIG: DRAFTERS must start with plain, the text every drafted run is compared with" >&2
   exit 2
 fi
-
-# "name repo file" -> $name $repo $file $path
-split_tier() { read -r name repo file <<< "$1"; path=$MODELS/$repo/$file; }
 
 fetch_file() {
   split_tier "$1"
@@ -307,6 +323,7 @@ speed() {
       done
     done
   done
+  # the closing header: every tier's runs and their comparisons done (tiers_table.py: a run without it did not finish)
   header | tee -a "$meta/speed-header.txt" || return 1
 }
 
@@ -442,7 +459,7 @@ pack() {
   # fails or is stopped leaves no file of the tier there, and the next pack of the tier starts its stage over. Its
   # logs move to pack/ once it has decided, under the names the messages give.
   local flyx_name rec=() stage=$dir/unverified/$tier
-  flyx_name=$(basename "${file%.gguf}").flyx
+  flyx_name=$(flyx_file)
   local packed=$stage/$flyx_name
   rm -rf "$stage"
   mkdir -p "$stage"
@@ -553,7 +570,7 @@ manifest() {
   local files=() mibs=() t v
   for t in "${TIERS[@]}"; do
     split_tier "$t"
-    files+=("$name=$(basename "${file%.gguf}").flyx")
+    files+=("$name=$(flyx_file)")
   done
   for v in "${VRAM_SIZES[@]}"; do mibs+=("$v=$(card_mib "$v")"); done
   mkdir -p "$OUT/pack"
@@ -622,9 +639,11 @@ verify() {
   echo "this GPU: $total MiB, the ${card} GB card of fit; RAM $RANK_RAM GB (half of it for flyx)" |
     tee -a "$dir/header.txt"
   for t in "${tiers[@]}"; do
-    rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok" "$dir/$t.rounds"  # an earlier run's load is not this one's
+    # an earlier run's load is not this one's
+    rm -f "$dir/$t.out" "$dir/$t.err" "$dir/$t.ok" "$dir/$t.rounds" ||
+      { echo "verify: $t: an earlier load's logs in $dir not removed" >&2; return 1; }
     split_tier "$(printf '%s\n' "${TIERS[@]}" | awk -v t="$t" '$1 == t')"
-    local packed=$OUT/pack/$(basename "${file%.gguf}").flyx
+    local packed=$OUT/pack/$(flyx_file)
     named+=("$t=$(basename "$packed")")
     [ -f "$packed" ] || { echo "$t: $packed missing (pack it here, or copy it)" | tee "$dir/$t.err"; continue; }
     flags=$(python3 "$HERE/tiers_table.py" --pick-flags "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" \
@@ -636,11 +655,11 @@ verify() {
     ram=$(ram_flags "$RANK_RAM") || st=$?
     ram_status "$st" verify "$RANK_RAM" ||
       { [ "$st" != 3 ] || echo "verify: less than $((RANK_RAM / 2)) GiB of RAM available" >&2; return 1; }
-    run_start "$dir/$t.err" "verify $t"
+    run_start "$dir/$t.err" "verify $t" || return 1
     # shellcheck disable=SC2086  # ram_flags' and --pick-flags' words
     if "$BIN/flyx" run "$packed" -p "Hello." -n 16 --ctx max --vram-reserve "$res" $ram $flags \
          --rounds "$dir/$t.rounds" > "$dir/$t.out" 2>> "$dir/$t.err"; then
-      : > "$dir/$t.ok"
+      : > "$dir/$t.ok" || return 1
     fi
   done
   python3 "$HERE/tiers_table.py" --verify "$OUT" "$card" "$RANK_RAM" --words "$(drafter_words)" --policy "$(policy)" \

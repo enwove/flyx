@@ -80,7 +80,10 @@ are chosen and packed (step 7), or build flyx again on a new one for that.
 Report flyx bugs found this way as issues or fixes of their own; then measure again with the fix, since the numbers
 before it are not the tier's. `speed` starts over: it removes the earlier run's `speed/`, `failures.txt` and
 `mismatches.txt` from `$OUT` (`kl/` stays; with `CARD`, step 6, its own `speed.<CARD>G/` alone), so measure every tier
-to report in that run, or give it a fresh `OUT` and keep the earlier one.
+to report in that run, or give it a fresh `OUT` and keep the earlier one. It closes `speed-header.txt` with a second
+header once every run and its comparison with plain decoding is done: a run stopped or failed part way has the first
+alone, and none of its timings counts (a drafter's reps are compared after its last, so a stopped run's may not be),
+in the tables, `pack` and `manifest`; run it again. Copy `speed-header.txt` with `speed/` when merging machines.
 
 ## 5. Recommend
 
@@ -127,11 +130,13 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
   after it had loaded (its log, no marker), or one that loaded with its log cut short (no context in it). A card
   missing one at `RANK_RAM` that could change its picks (a candidate of a tier whose KL is no higher than the
   long-context pick's, or any where it has none, unless a candidate of its tier measured there gets the model's own
-  context and is faster on the card: it never outruns that one; of a tier the timing GPU's `speed` timed no run of, its
-  logs empty or cut short included, any within `MAX_KL`, measured too where it gets `MIN_CTX`: "not timed", as of a
-  tier a card's `speed` began and timed no run of) offers nothing, and `manifest` refuses it, as it refuses a pick not
-  measured at every RAM size. `speed` makes no directory of a tier whose file is missing, and an empty one (a card's
-  included) is a tier it ran nothing of there, not one that failed;
+  context and is faster on the card, or as fast and before it in `DRAFTERS`: it never outruns that one; of a tier no
+  finished `speed` on the timing GPU ran, any within `MAX_KL`, measured too where it gets `MIN_CTX`: "not timed", as
+  of a tier a card's `speed` began and did not finish) offers nothing, as does a card `fit` made no directory of
+  (stopped or failed before it), and `manifest` refuses it, as it refuses a pick not measured at every RAM size.
+  `speed` makes no directory of a tier whose file is missing, and a finished run's empty one (a card's included) is a
+  tier it ran nothing of there, not one that failed; a finished run's tier none of whose runs decoded (out of memory)
+  failed there, and is no tier not timed;
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
   the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
@@ -239,8 +244,9 @@ named (both with `--no-lookup`, so that the packed file's drafts are its drafter
 packed file with `--no-spec`. **All three texts must be equal** (the packed file decodes what the GGUF does), and the
 packed file's drafted run must log `the model file's recommended settings: drafter <first word>`, keep it (the timing
 GPU gives every drafter the context asked: not dropped, no other of the file's taken), and draft (its rounds, `flyx run
---rounds`' file beside its log, giving that drafter's drafts: exact counts, where the report's drafts/round reads 0.0
-below 0.05; no round of prompt lookup's), its last run's report and log alone counting (from the line `run_tiers.sh:
+--rounds`' file beside its log, as many as its report gives, giving that drafter's drafts: exact counts, where the
+report's drafts/round reads 0.0 below 0.05; no other drafter's, none in a round of no drafter's, no round of prompt
+lookup's), its last run's report and log alone counting (from the line `run_tiers.sh:
 flyx run` that `pack` writes its log with: flyx prints no line every run starts with): equal greedy texts alone do not
 show that it drafted. `FLYX_DRAFTER` is unset for every phase, since it would choose the drafter instead. A failure goes
 to `$OUT/pack/mismatches.txt`, the phase exits non-zero, and the file stays in `unverified/<tier>/` until the tier's
@@ -252,7 +258,9 @@ Its speeds are a check that the packed file drafts about as fast as the GGUF wit
 the table's numbers are.
 
 A drafter must be one the configuration names with `--drafter WORD` (`dflash2`, `dspine`, `mtp`, ...); a chooser such as
-`auto` has nothing to record. Copy `$OUT/pack/` home before destroying the machine (not `unverified/`: files whose texts
+`auto` has nothing to record. `pack` refuses where the timing GPU's `speed` did not finish (step 4). A tier's file is
+named by its GGUF's (`.flyx` for `.gguf`): a configuration two of whose tiers would share one, letter case aside, is
+refused by every phase. Copy `$OUT/pack/` home before destroying the machine (not `unverified/`: files whose texts
 did not match). Uploading the files to the Hub is the people's decision: say where they are and their sizes in
 `results.md`.
 
@@ -297,8 +305,9 @@ GPU's memory (none: it stops), and prints `$OUT/verify/verify.md`: per tier the 
 drafter and context it offers it with (`cards.json`: its configuration, as the file's header records its own), and the
 ones the file got here, where the load's last run (from `verify`'s line `run_tiers.sh: flyx run` on) must end with its
 decode report (a report cut short after it is none, as is one a later load's lines follow) and its log, that run's
-alone, and its rounds (`$OUT/verify/<tier>.rounds`) also say that it took the file's drafters and drafted (as `pack`
-checks), or, for a pick of plain decoding, that it drafted nothing. A `cards.json` ranked under another `RANK_RAM`,
+alone, and its rounds (`$OUT/verify/<tier>.rounds`, as many as its report gives) also say that it took the file's
+drafters and drafted (as `pack` checks), or, for a pick of plain decoding, that it drafted nothing, its report giving
+no drafts either. A `cards.json` ranked under another `RANK_RAM`,
 `MIN_CTX`, `MIN_TOK_S` or `MAX_KL` than the config's, or one in which `fit` measured nothing of this card, is refused:
 run `table` again. The file keeps its drafters by its own order and the context they get, the table by the card's speeds
 too (`MIN_TOK_S`), so they can differ. A tier the table does not offer there has nothing to check. A difference, a tier

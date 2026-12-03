@@ -18,7 +18,9 @@
 OUT/speed/<tier>/<drafter>.<workload>.<rep>.err hold `flyx run`'s reports, <drafter>.vram the sampled memory.used
 (MiB); OUT/sizes.tsv the tier files' sizes; OUT/kl/<tier>.txt kld's comparison with the reference; OUT/mismatches.txt
 the drafted outputs that are not plain decoding's. Per workload the median over repetitions; a config's headline
-tok/s is the geometric mean of its four workloads' medians (tokens/round: the arithmetic mean).
+tok/s is the geometric mean of its four workloads' medians (tokens/round: the arithmetic mean). A report is its line
+whole (to its "| finish N]"), and a speed run's timings count only once it finished: its speed-header.txt closed
+with a second header, written after every run and comparison (a run stopped part way times nothing).
 
 --fit prints, for every card (GiB of VRAM) of run_tiers.sh fit, two tiers to offer, ranked at one RAM size
 (--rank-ram, default the first) with their context at every RAM size: quality, the lowest KL of the tiers that get
@@ -38,11 +40,12 @@ tier drafts with (where no card's pick has one, the timing GPU's fastest; cards.
 its drafter among what the tier's file holds. A load fit did not measure (it skipped it, or left no record) is "not
 measured", not one that does not load; a card where one that could change its picks is not measured at --rank-ram (a
 candidate whose tier's KL is no higher than the long-context pick's, or any where there is none, unless a candidate of
-its tier gets the model's own context there and is faster on the card; of a tier the timing GPU's speed timed no run
-of (a log without a report is none), any within --max-kl, and one fit measured too where it gets --min-ctx: "not
-timed", as of a tier a card's speed began and timed no run of) offers nothing (cards.json's incomplete), which --cards
-and --manifest refuse; a card's speed directory of a tier holding no log is a speed that ran none of it there (the
-timing GPU's speeds stand in), not one that failed. Then every load: its context at each RAM size, or why it is not a
+its tier gets the model's own context there and is faster on the card, or as fast and before it in DRAFTERS; of a
+tier no finished speed run on the timing GPU ran, any within --max-kl, and one fit measured too where it gets
+--min-ctx: "not timed", as of a tier a card's speed began and did not finish) offers nothing (cards.json's
+incomplete), as does a card fit made no directory of, which --cards and --manifest refuse. A finished run's tier
+whose every run failed failed (no candidate), not one not timed; a finished card's run that ran none of a tier (no
+log of it), the timing GPU's speeds stand in. Then every load: its context at each RAM size, or why it is not a
 candidate.
 
 --order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
@@ -50,7 +53,8 @@ decoding, then each slower one only where it held less peak VRAM than every one 
 cards.json gives the tier (kept whatever its speed and VRAM; with no cards.json, the fastest). --recommended prints the
 JSON `flyx pack --recommended` puts in a tier's file: the drafters' --drafter words in that order (flyx drafts with
 the first, and tries the next where one costs context), and the measurements behind them (every drafter's headline
-tok/s and peak VRAM, KL and top-1 when measured, the commit and GPU).
+tok/s and peak VRAM, KL and top-1 when measured, the commit and GPU). Both refuse where the timing GPU's speed did
+not finish.
 
 --cards merges several models' --fit tiers (each OUT/cards.json, the model to prefer first) into one card table:
 with one ppl basis, each model's own picks ranked against the other models' by ppl; else a card's quality tier is
@@ -67,8 +71,11 @@ import re
 import statistics
 import sys
 
-REPORT = re.compile(r"\[prompt (\d+) \(reused \d+\) \| prefill ([\d.]+) ms \| (\d+) tokens in ([\d.]+) ms = ([\d.]+) "
-                    r"tok/s \| (\d+) rounds, ([\d.]+) tokens/round")
+# flyx run's report of a decode that ran to its end (main.cpp's report(), its line whole: one cut short is none): its
+# tokens, tok/s, rounds, tokens a round, drafts a round, and the rounds by drafter and lookup's
+DECODED = re.compile(r"^\[prompt \d+ \(reused \d+\) \| prefill [\d.]+ ms \| (\d+) tokens in [\d.]+ ms = ([\d.]+) "
+                     r"tok/s \| (\d+) rounds, ([\d.]+) tokens/round, ([\d.]+) drafts/round(?: \| ([^|\]]*))? "
+                     r"\| finish -?\d+\]$", re.M)
 WORKLOADS = ("code", "cache", "list", "reason")
 KL = re.compile(r"^all\s+(\d+) positions\s+KL mean ([\d.]+)\s+p90 ([\d.]+)\s+p99 ([\d.]+)\s+same top-1\s+([\d.]+)%"
                 r"\s+ppl ([\d.]+) \(ref ([\d.]+)\)", re.M)
@@ -76,20 +83,42 @@ KL = re.compile(r"^all\s+(\d+) positions\s+KL mean ([\d.]+)\s+p90 ([\d.]+)\s+p99
 
 def report(path):
     try:
-        m = REPORT.findall(open(path, errors="replace").read())
+        m = DECODED.findall(open(path, errors="replace").read())
     except OSError:
         return None
     if not m:
         return None
-    _, _, new, _, tok_s, _, per_round = m[-1]
+    new, tok_s, _, per_round, _, _ = m[-1]
     if float(tok_s) <= 0:  # no decode timed (a run of one token): a failed workload, not a speed
         return None
     return {"new": int(new), "tok_s": float(tok_s), "per_round": float(per_round)}
 
 
+def finished(out, speed="speed"):
+    """Whether run_tiers.sh speed ran to its end in OUT/<speed> (speed.<V>G: a real card's): its speed-header.txt
+    (OUT's for speed/, speed.<V>G's own) closes with a second header, which speed writes once every tier's runs and
+    their comparison with plain decoding are done. A run stopped or failed part way has the first alone: its timings
+    may be of reps not compared yet (mismatches.txt written after a drafter's last rep), a tier of it part run."""
+    meta = out if speed == "speed" else os.path.join(out, speed)  # where speed wrote its header
+    try:
+        lines = open(os.path.join(meta, "speed-header.txt")).readlines()
+    except OSError:
+        return False
+    return sum(x.startswith("# ") for x in lines) >= 2
+
+
+def timed_whole(out):
+    """Exits where the timing GPU's speed (OUT/speed) did not finish: what a packed file records needs it."""
+    if not finished(out):
+        sys.exit(f"{out}/speed-header.txt: no closing header, run_tiers.sh speed did not finish (or did not run) "
+                 "there: no drafter's timing and comparison with plain decoding is known")
+
+
 def config(out, tier, drafter, speed="speed"):
-    """Per workload medians and the headline, or None when a workload has no report (speed: the directory under OUT,
-    speed.<V>G for a real card's)."""
+    """Per workload medians and the headline, or None when a workload has no report or the run did not finish
+    (speed: the directory under OUT, speed.<V>G for a real card's)."""
+    if not finished(out, speed):
+        return None
     d = os.path.join(out, speed, tier)
     per = {}
     for w in WORKLOADS:
@@ -145,6 +174,7 @@ def order(out, tier, drafters, choosers=(), files=()):
     drafts with in OUT/cards.json (--fit's) is kept whatever its speed and VRAM here: flyx-tiers.json names it, and the
     file must hold it.  Of --files (block drafters, one of which a file holds), only the tier's in cards.json (--fit's
     choice: the cards' picks are among what the file holds), else, with no cards.json, the fastest."""
+    timed_whole(out)
     bad = mismatches(out)
     timed = {d: config(out, tier, d) for d in drafters[1:] if d not in choosers and (tier, d) not in bad}
     path = os.path.join(out, "cards.json")
@@ -203,10 +233,6 @@ LAYERS = re.compile(r"(\d+) target layers resident on GPU")
 DROPPED = "skipped due to tight VRAM"  # flyx dropped the drafter named (engine.cpp's "drafter" adjustment)
 NVFP4 = "weights quantized to NVFP4 (4-bit) to save VRAM"  # flyx kept the drafter with 4-bit layers
 SWITCHED = re.compile(r"Drafter (\S+) for the longest context")  # a packed file's later drafter (#114)
-# flyx run's report of a decode that ran to its end: its tokens, rounds, drafts a round, and the rounds by drafter and
-# lookup's
-DECODED = re.compile(r"^\[prompt .* \| (\d+) tokens in [\d.]+ ms = [\d.]+ tok/s \| (\d+) rounds, [\d.]+ tokens/round, "
-                     r"([\d.]+) drafts/round(?: \| ([^|\]]*))? \| finish -?\d+\]$", re.M)
 PROMPT = re.compile(r"^\[prompt\b.*$", re.M)  # a report's line, ended or cut short: one flyx run's last line
 RECOMMENDED = re.compile(r"^flyx: the model file's recommended settings:", re.M)  # a load's, as it opens the file
 # The line run_tiers.sh writes a flyx run's log with before flyx's own (flyx prints no line every run starts with)
@@ -219,11 +245,11 @@ def took_drafter(text, word):
 
 
 def final_report(text):
-    """flyx run's report of the log's last run (DECODED, on its last report line) as prompt lookup's rounds and that
-    run's log ("log": from its RUN_START line, or the report line after it, to the report); the last run: from the
-    log's last RUN_START line on. None where the log has no RUN_START line or that run no report, where its last report
-    line is cut short (stopped), or where a load's line follows it (its file opened, its context: a later load's,
-    its decode not reported)."""
+    """flyx run's report of the log's last run (DECODED, on its last report line): its rounds, drafts a round, the
+    rounds by drafter ("by") and prompt lookup's, and that run's log ("log": from its RUN_START line, or the report line
+    after it, to the report); the last run: from the log's last RUN_START line on. None where the log has no RUN_START
+    line or that run no report, where its last report line is cut short (stopped), or where a load's line follows it
+    (its file opened, its context: a later load's, its decode not reported)."""
     starts = list(RUN_START.finditer(text))
     run = text[starts[-1].end():] if starts else ""
     lines = list(PROMPT.finditer(run))
@@ -231,46 +257,76 @@ def final_report(text):
     if not m or any(x.start() > m.end() for x in (*CTX.finditer(run), *RECOMMENDED.finditer(run))):
         return None
     by = {}
-    for part in (m[4] or "").split(","):
+    for part in (m[6] or "").split(","):
         name, _, n = part.strip().rpartition(" ")
         if name and n.isdigit():
             by[name] = int(n)
-    return {"lookup": by.get("lookup", 0), "log": run[lines[-2].end() if len(lines) > 1 else 0:m.end()]}
+    return {"rounds": int(m[3]), "drafts": float(m[5]), "lookup": by.pop("lookup", 0), "by": by,
+            "log": run[lines[-2].end() if len(lines) > 1 else 0:m.end()]}
 
 
 def proposed(log):
-    """The drafts proposed in the run of a log's --rounds file (LOG.rounds beside LOG.err: flyx run's JSON line a
-    round, main.cpp's, its "drafts" and its "round", Engine::round_name's: "mtp 3", "dflash2 tree 11", "mtp warm-up";
-    "0" a round of no drafter, "lookup", "prefill"), summed by the round's first word (a drafter's --drafter word);
-    None where there is none or a line is no such round. Exact counts: flyx run's report gives drafts a round to one
-    place (0.0 below 0.05) and each drafter's rounds only where the model has several."""
+    """A log's --rounds file (LOG.rounds beside LOG.err: flyx run's JSON line a round, main.cpp's, the prefill's first,
+    its "drafts" and its "round", Engine::round_name's: "mtp 3", "dflash2 tree 11", "mtp warm-up"; "0" a round of no
+    drafter, "lookup", "prefill"): "by", the drafts proposed summed by the round's first word (a drafter's --drafter
+    word; a key for every word of a round, none proposed or not), and "rounds", its rounds after the prefill (each a
+    round flyx run's report counts, lookup's too); None where there is none, it is empty, or a line is no such round.
+    Exact counts: flyx run's report gives drafts a round to one place (0.0 below 0.05) and each drafter's rounds only
+    where the model has several."""
     try:
         lines = open(os.path.splitext(log)[0] + ".rounds").read().splitlines()
     except OSError:
         return None
-    by = {}
+    by, rounds = {}, 0
     for line in lines:
         try:
             row = json.loads(line)
             n, name = row["drafts"], row["round"].split()[0]
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             return None
-        if type(n) is not int or n < 0:
+        if type(n) is not int or n < 0 or name == "?":  # "?": a round main.cpp did not know
             return None
         by[name] = by.get(name, 0) + n
-    return by
+        rounds += name != "prefill"
+    return {"by": by, "rounds": rounds} if lines else None
+
+
+def rounds_whole(rep, drafts):
+    """Why a load's --rounds file (drafts: proposed's) is not its last run's (rep: final_report's), or None: there is
+    none, or it holds other than the report's rounds (cut short, or another run's)."""
+    if drafts is None:
+        return "no rounds file"
+    return "rounds not the run's" if drafts["rounds"] != rep["rounds"] else None
+
+
+def drafts_differ(rep, drafts, word):
+    """How a load's last run (rep and its --rounds file, drafts: rounds_whole's) drafted other than with the drafter
+    word alone (None: plain decoding, --no-spec), loaded with prompt lookup off, or None: plain decoding's "drafted" (a
+    draft in any round, prompt lookup's rounds, or the report's drafts a round or a drafter's rounds); a drafter's
+    "prompt lookup drafted" (a round of its), "did not draft" (no draft of word's), or "another drafter drafted" (a
+    draft in a round of another drafter's, or of no drafter's)."""
+    lookup = rep["lookup"] > 0 or "lookup" in drafts["by"]
+    if word is None:
+        return "drafted" if lookup or any(drafts["by"].values()) or rep["drafts"] > 0 or any(rep["by"].values()) \
+            else None
+    if lookup:
+        return "prompt lookup drafted"
+    if drafts["by"].get(word, 0) == 0:
+        return "did not draft"
+    if any(n > 0 for name, n in drafts["by"].items() if name not in (word, "prefill")):
+        return "another drafter drafted"
+    return None
 
 
 def drafted_with(text, word, drafts):
     """Whether a log of a packed file's load (run_tiers.sh pack, with --no-lookup: its drafts the drafter's) took its
-    first recommended drafter word and drafted with it: its last run's report complete, no round of prompt lookup's,
-    the drafter neither dropped nor another of the file's taken (#114), and its --rounds file (drafts: proposed's)
-    giving the drafter's rounds drafts."""
+    first recommended drafter word and drafted with it: its last run's report complete, the drafter neither dropped nor
+    another of the file's taken (#114), and its --rounds file (drafts: proposed's) that run's, with drafts of the
+    drafter's and of no other drafter's or prompt lookup's (drafts_differ)."""
     rep = final_report(text)
-    if rep is None or not took_drafter(rep["log"], word) or SWITCHED.search(rep["log"]) or DROPPED in rep["log"] \
-            or rep["lookup"] > 0:
+    if rep is None or not took_drafter(rep["log"], word) or SWITCHED.search(rep["log"]) or DROPPED in rep["log"]:
         return False
-    return drafts is not None and drafts.get(word, 0) > 0
+    return rounds_whole(rep, drafts) is None and drafts_differ(rep, drafts, word) is None
 
 
 # --drafter words that choose (auto, all) or name none: no drafter a packed file can record (engine.cpp
@@ -440,19 +496,27 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     unmeasured = {key for key in loads if not measured(
         os.path.join(out, "fit", f"{key[0]}G.{key[1]}G", f"{key[2]}.{key[3]}.err"))}
 
-    def logs_in(sub, t):  # OUT/<sub>/<t>'s runs' logs: none, a speed that ran nothing of the tier there
+    def ran(sub, t):
+        """What speed in OUT/<sub> did of tier t: "done" (it finished, and ran the tier: each configuration timed or
+        failed, and compared), "stopped" (it did not finish and began the tier: no timing of it known), or None (it
+        ran none of it: no directory of it, or an empty one in a run that finished)."""
         d = os.path.join(out, sub, t)
-        return [os.path.join(d, f) for f in os.listdir(d) if f.endswith(".err")] if os.path.isdir(d) else []
-
-    def timed_in(sub, t):  # whether a run of it there timed a decode (report's: an empty or cut-short log none)
-        return any(report(f) for f in logs_in(sub, t))
-    # Tiers the timing GPU's speed timed no run of (their file missing there, no speed run, or one stopped before a
-    # report): every candidate needs its timing there (why_not), so not timed is then not measured, not a
-    # configuration that failed.  A card's speed that began a tier and timed no run of it (stopped, or every run
-    # failed) leaves it not timed on that card alike; one that ran nothing of it, the timing GPU's speeds stand in.
-    unrun = {t for t in tiers if not timed_in("speed", t)}
-    card_unrun = {c: {t for t in tiers if logs_in(f"speed.{c}G", t) and not timed_in(f"speed.{c}G", t)}
-                  for c in card_speed}
+        if not os.path.isdir(d):
+            return None
+        if not finished(out, sub):
+            return "stopped"
+        return "done" if any(f.endswith(".err") for f in os.listdir(d)) else None
+    for sub in ["speed"] + [f"speed.{c}G" for c in card_speed]:
+        if os.path.isdir(os.path.join(out, sub)) and not finished(out, sub):
+            print(f"warning: {out}/{sub}: speed did not finish (no closing header in its speed-header.txt): no tier "
+                  "it began counts as timed", file=sys.stderr)
+    # Tiers the timing GPU's speed did not run to the end (their file missing there, no speed run, or one stopped):
+    # every candidate needs its timing there (why_not), so not timed is then not measured, not a configuration that
+    # failed.  A card's speed that began a tier and did not finish leaves it not timed on that card alike; one that
+    # ran nothing of it, the timing GPU's speeds stand in; one that finished it, every configuration of it that did
+    # not run there failed there.
+    unrun = {t for t in tiers if ran("speed", t) != "done"}
+    card_unrun = {c: {t for t in tiers if ran(f"speed.{c}G", t) == "stopped"} for c in card_speed}
 
     def unrun_on(c, t):
         return t in unrun or t in card_unrun.get(c, ())
@@ -464,8 +528,8 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
             return "chooser"
         if t in card_unrun.get(c, ()):
             return "not timed"
-        if c in card_speed and timed_in(f"speed.{c}G", t) and not card_speed[c][(t, d)]:
-            return "failed on the card"  # the card timed the tier and this did not run: no timing GPU's speed for it
+        if c in card_speed and ran(f"speed.{c}G", t) == "done" and not card_speed[c][(t, d)]:
+            return "failed on the card"  # the card ran the tier and this did not run: no timing GPU's speed for it
         if d == drafters[0] and any(allow(t, x) and why_not(c, t, x, allow) is None for x in drafters[1:]):
             return "plain decoding"  # the reference (DRAFTERS' first): the pick only for a tier no drafter runs
         if (t, d) in mismatched[c]:
@@ -501,12 +565,15 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     def dominated(c, t, d, allow):
         """Whether configuration d of tier t, timed, is never the tier's on card c whatever it loads: a candidate of
         the tier that allow lets in gets the model's own context there at rank_ram (no load gets more) and is faster
-        on the card (choose: the longest context, then the fastest; plain decoding then none, and no no-drafter row
-        of the tier)."""
+        on the card, or as fast and before d in DRAFTERS (choose: the longest context, then the fastest, the first of
+        DRAFTERS of those as long and fast; plain decoding then none, and no no-drafter row of the tier)."""
         if not own or unrun_on(c, t) or not (card_speed.get(c, {}).get((t, d)) or speed[(t, d)]):
             return False
+        v = tok_s(c, t, d)[0]
         return any(x != d and allow(t, x) and why_not(c, t, x, allow) is None and not slow(c, t, x)
-                   and ctx_of(c, rank_ram, t, x) >= own and tok_s(c, t, x)[0] > tok_s(c, t, d)[0] for x in drafters)
+                   and ctx_of(c, rank_ram, t, x) >= own
+                   and (tok_s(c, t, x)[0] > v or tok_s(c, t, x)[0] == v and drafters.index(x) < drafters.index(d))
+                   for x in drafters)
 
     def missing_of(c, long_, allow):
         """The loads at rank_ram not measured that could change card c's picks among the configurations
@@ -617,25 +684,29 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
           + " | tok/s | KL | ppl |")
     print("|" + "---|" * (7 + len(rams)))
     picked = {}  # card -> every candidate tier, the ones offered marked, for --cards
-    incomplete = []  # measured cards whose ranking RAM size lacks a load (or its tier a timing) that could change picks
+    incomplete = []  # unfitted cards, or ones lacking a load or timing at the ranking RAM size that may change picks
     fmt = lambda x: "-" if x is None else x  # noqa: E731
     for c in cards:
-        fitted = fitted_on(c)
+        if not fitted_on(c):  # fit made no directory of it (stopped or failed before it, or not run for it): unranked
+            incomplete.append(str(c))
+            print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams)
+                  + " | - | not measured: fit has no record of the card | - |")
+            continue
         best, quality, long_, no_drafter, picks = choose(c, packable)
         # a drafter the tier's file does not hold changes nothing here, but may change which drafter the file holds
         missing = list(dict.fromkeys(missing_of(c, long_, packable) + unvoted.get(c, (None, []))[1]))
-        if fitted and missing:  # a pick ranked without them could be the wrong one
+        if missing:  # a pick ranked without them could be the wrong one
             incomplete.append(str(c))
             untimed = [m for m in missing if m.endswith(UNTIMED)]
             why = (["fit skipped them or has no record"] if len(untimed) < len(missing) else []) + (
-                ["not timed: speed timed no run of the tier"] if untimed else [])
+                ["not timed: no speed run finished the tier"] if untimed else [])
             print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + " | - | "
                   f"not measured at RAM {rank_ram} GB: {', '.join(missing)} ({'; '.join(why)}) | - |")
             continue
         if not best:
             floor = f" at {min_tok_s:g} tok/s" if min_tok_s is not None else ""
-            note = (f"nothing gets {k(min_ctx)}{floor}" if fitted else "not measured (larger than the GPU)")
-            print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + f" | - | {note} | - |")
+            print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams)
+                  + f" | - | nothing gets {k(min_ctx)}{floor} | - |")
         offered = {(t, d): pick for pick, t, d in picks}
         for t in sorted(set(best) | {no_drafter} - {None}, key=tiers.index):
             for d in dict.fromkeys(x for x in (best[t][0] if t in best else None,
@@ -693,6 +764,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
 
 def recommended(out, tier, named, drafters):
     """named: (configuration, --drafter word) pairs, in the order the file tries them."""
+    timed_whole(out)
     bad = mismatches(out)
     res = {d: config(out, tier, d) for d in drafters}
     words = [w for _, w in named]
@@ -865,10 +937,10 @@ def verify(out, card, ram, policy, files, words):
     kept, as the file's own header records its configuration: two configurations may share a --drafter word; words:
     each one's word, none for plain decoding; a header not as they give it exits, packed_drafters) and its context at
     RAM ram. The load's last run (final_report's) must end with flyx run's decode report, and that run's log alone says
-    the rest with its --rounds file (OUT/verify/<tier>.rounds, proposed's): a drafted pick's that it took the file's
-    drafters and that the one kept proposed drafts (with prompt lookup off, the drafter's), a pick of plain decoding's
-    (none, loaded with --no-spec) that no round proposed any. A tier the table does not offer on this card has nothing
-    to check. Exits 1 when a load differs."""
+    the rest with its --rounds file (OUT/verify/<tier>.rounds, proposed's: that run's, rounds_whole): a drafted pick's
+    that it took the file's drafters and that the one kept proposed drafts, and nothing else did (drafts_differ; with
+    prompt lookup off), a pick of plain decoding's (none, loaded with --no-spec) that no round proposed any nor its
+    report gives any. A tier the table does not offer on this card has nothing to check. Exits 1 when a load differs."""
     cards = verify_cards(out, card, ram, policy)
     offered = offered_on(cards, card)
     k = lambda n: f"{n / 1024:.0f}K" if n >= 1024 else str(n)  # noqa: E731
@@ -901,26 +973,23 @@ def verify(out, card, ram, policy, files, words):
                 got = int(CTX.findall(log)[-1]) if CTX.search(log) else None
             took = re.search(r"^flyx: the model file's recommended settings: drafter (\S+)", log, re.M)
             drafts = proposed(err)
+            plain = expect == "none" or not listed  # --no-spec: no drafter taken, no round drafted, lookup's neither
+            switched = SWITCHED.findall(log)
+            word = None if plain else switched[-1] if switched else listed[0]
             if not report:
                 drafter = "no decode report"
-            elif drafts is None:
-                drafter = "no rounds file"
-            elif expect == "none" or not listed:  # --no-spec: no drafter taken, no round drafted, lookup's neither
-                drafted = sum(drafts.values()) > 0 or report["lookup"] > 0
-                drafter = "drafted" if drafted else f"took {took[1]}" if took else "none"
+            elif rounds_whole(report, drafts):
+                drafter = rounds_whole(report, drafts)
+            elif plain:
+                drafter = drafts_differ(report, drafts, None) or (f"took {took[1]}" if took else "none")
             elif DROPPED in log:
                 drafter = "dropped"
             elif not took_drafter(log, listed[0]):
                 drafter = "not the file's drafters"
-            elif report["lookup"] > 0:
-                drafter = "prompt lookup drafted"  # loaded with --no-lookup: its drafts are not the drafter's alone
+            elif drafts_differ(report, drafts, word):  # loaded with --no-lookup: its drafts the drafter's alone
+                drafter = drafts_differ(report, drafts, word)
             else:
-                switched = SWITCHED.findall(log)
-                word = switched[-1] if switched else listed[0]
-                if drafts.get(word, 0) == 0:
-                    drafter = "did not draft"  # with word
-                else:
-                    drafter = confs[listed.index(word)] if word in listed else word
+                drafter = confs[listed.index(word)] if word in listed else word
         same = got is not None and drafter == expect_conf and ctx is not None and got == ctx
         differ += not same
         print(f"| {t} | {' '.join(confs or listed) or 'none'} | {expect_conf} | "
@@ -1061,6 +1130,9 @@ def main(argv):
             sizes[t] = int(s) / 1e9
     mismatched = mismatches(out)  # the timing GPU's and every real card's, as --fit excludes them
     drafted = [d for d in drafters if d != "plain"]
+    if not finished(out):
+        print(f"warning: {out}/speed-header.txt has no closing header: speed did not finish (or did not run) there, "
+              "and none of its timings counts", file=sys.stderr)
 
     print("| tier | size GB | KL mean | KL p99 | top-1 % | ppl (BF16) | plain tok/s | best drafter | best tok/s | "
           + " | ".join(drafted) + " | peak VRAM GB (best) |")

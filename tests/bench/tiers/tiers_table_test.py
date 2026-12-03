@@ -10,7 +10,9 @@ they are one tier), a tier's drafter the longest context then the fastest, a dra
 and one it dropped, plain decoding, a chooser, a tier above --max-kl or one slower than --min-tok-s on the card (its
 own speed, a headless card's speed.<V>hG; the no-drafter row not held to it) none, a configuration not compared on a
 real card left out there alone, a card timed without its headless twin warned of, the layers flyx kept on the GPU
-where it streamed the rest, a card larger than the GPU not measured.
+where it streamed the rest, a card fit has no record of incomplete; timings of speed runs that finished alone (their
+header closed), a report its line whole; --verify's and --drafted's --rounds file the report's run, its drafts the
+drafter's alone.
 
     python tests/bench/tiers/tiers_table_test.py
 """
@@ -47,6 +49,18 @@ def write(path, text):
         f.write(text)
 
 
+CLOSE = "# 2026-11-29T12:00Z, flyx abc1234, config m.sh\n"  # speed's closing header: written once it ran to its end
+
+
+def ended(*dirs):
+    """Each dir's speed-header.txt as run_tiers.sh speed leaves a run it finished: its header (a date line, where it has
+    none), then the closing one."""
+    for d in dirs:
+        path = os.path.join(d, "speed-header.txt")
+        write(path, (open(path).read() if os.path.exists(path) else "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\n")
+              + CLOSE)
+
+
 def rounds(log, *rows):
     """LOG.rounds beside LOG.err: flyx run --rounds' file (main.cpp's JSON line a round, nlohmann's keys sorted), the
     prefill's line, then rows of (round, drafts), Engine::round_name's round ("mtp 3", "0": no drafter, "lookup")."""
@@ -56,9 +70,10 @@ def rounds(log, *rows):
     write(os.path.splitext(log)[0] + ".rounds", "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in lines))
 
 
-DF = (("dflash2 7", 7), ("dflash2 3", 3))  # rounds the first drafter proposed drafts in
-MTP = (("mtp 3", 3), ("0", 0))
-NONE = (("0", 0), ("0", 0))  # plain decoding's: no drafts
+# a run's rounds after the prefill, as many as its report gives (DRAFTED's 6, PLAIN's 15)
+DF = (("dflash2 7", 7), ("dflash2 3", 3)) + (("0", 0),) * 4  # rounds the first drafter proposed drafts in
+MTP = (("mtp 3", 3),) + (("0", 0),) * 5
+NONE = (("0", 0),) * 15  # plain decoding's: no drafts
 
 
 def packed(out, name, words=None, confs=None, header=None, magic=b"FLYX\0\0\0\0", cut=0, version=2,
@@ -88,7 +103,7 @@ def made_up(out):
     write(os.path.join(out, "sizes.tsv"), "T\t14350000000\n")
     write(os.path.join(out, "mismatches.txt"), "T fast reason: DIFFERENT from plain\n")
     write(os.path.join(out, "speed-header.txt"),
-          "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA GeForce RTX 5090, 610.57.04, 2900 MHz\n")
+          "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA GeForce RTX 5090, 610.57.04, 2900 MHz\n" + CLOSE)
     write(os.path.join(out, "kl", "T.txt"), "all  3072 positions  KL mean 0.0133  p90 0.0400  p99 0.1050  same top-1"
           "  95.35%  ppl 4.127 (ref 4.100)\n")
     write(os.path.join(out, "kl", "header.txt"), "# 2026-11-29T11:00Z\nNVIDIA RTX PRO 6000, 615.71.09, 2000 MHz\n")
@@ -125,6 +140,25 @@ with tempfile.TemporaryDirectory() as out:
     check(code == 0 and "300.0 (3.00/r) MISMATCH" in row and "| - | nan |" in row,
           "table: a real card's mismatch too (a blank line skipped)", row)
     os.remove(os.path.join(out, "speed.16G", "mismatches.txt"))
+    # a report cut short after its tokens a round (its line not ended with "| finish N]") is no timing
+    whole = {}
+    for rep in (1, 2, 3):
+        path = os.path.join(out, "speed", "T", f"slow.list.{rep}.err")
+        whole[path] = open(path).read()
+        write(path, whole[path][:whole[path].index(" tokens/round") + len(" tokens/round")])
+    code, table, _ = run(out, "T", "--", *drafters)
+    row = next((line for line in table.splitlines() if line.startswith("| T | 14.35 |")), "")
+    check(code == 0 and "| - | nan | 400.0 (3.00/r) MISMATCH | fail |" in row,
+          "table: a decode report cut short after its tokens a round no timing", row)
+    for path, text in whole.items():
+        write(path, text)
+    # a speed run that did not finish (no closing header): none of its timings counts, said
+    write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
+    code, table, err = run(out, "T", "--", *drafters)
+    row = next((line for line in table.splitlines() if line.startswith("| T | 14.35 |")), "")
+    check(code == 0 and "| fail | - | nan | fail | fail | fail |" in row and "speed did not finish" in err,
+          "table: a speed run not finished times nothing, and says so", (row, err))
+    made_up(out)
 
     code, text, _ = run("--recommended", out, "T", "slow=sl", "zero=ze", "--", *drafters)
     check(code != 0, "--recommended: a configuration with a failed workload refused", code)
@@ -191,6 +225,7 @@ with tempfile.TemporaryDirectory() as out:
     for (t, d), v in speeds.items():
         for w in WORKLOADS:
             write(os.path.join(out, "speed", t, f"{d}.{w}.1.err"), report(float(v)))
+    ended(out)
     for t, kl in (("A", "0.0100"), ("B", "0.0500")):
         write(os.path.join(out, "kl", f"{t}.txt"), f"all  3072 positions  KL mean {kl}  p90 0.1  p99 0.2  same top-1"
               "  95.00%  ppl 4.1 (ref 4.1)\n")
@@ -222,11 +257,11 @@ with tempfile.TemporaryDirectory() as out:
     for w in WORKLOADS:
         write(os.path.join(out, "speed.12G", "B", f"mtp.{w}.1.err"), report(150.0))
     write(os.path.join(out, "speed.12G", "speed-header.txt"),
-          "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n")
+          "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n" + CLOSE)
     fit_failed(out, (8, 12, "12h", 16, 20, 24), (16, 32), "AB", ("plain", "df", "mtp", "auto"))  # 32 GB: not fit
 
-    def picks(*extra):
-        code, text, _ = run("--fit", out, "--cards", "8 12 16 20 24 32", "--ram", "16 32", "--rank-ram", "32",
+    def picks(*extra, cards="8 12 16 20 24"):
+        code, text, _ = run("--fit", out, "--cards", cards, "--ram", "16 32", "--rank-ram", "32",
                             "--model", "M", "--json", os.path.join(out, "cards.json"), *extra,
                             "--choosers", "auto", "A", "B", "--", "plain", "df", "mtp", "auto")
         rows = {}
@@ -269,8 +304,11 @@ with tempfile.TemporaryDirectory() as out:
     check([r[1:4] for r in rows.get(12, [])] == [["quality", "B", "mtp"], ["long context", "-", "-"]],
           "fit: a dropped drafter and a tier below --min-ctx no candidates; no tier gets 256K", rows.get(12))
     check("nothing gets 32K" in rows.get(8, [[""] * 9])[0][7], "fit: a card where nothing loads", rows.get(8))
-    check("not measured" in rows.get(32, [[""] * 9])[0][7], "fit: a card larger than the GPU is not measured",
-          rows.get(32))
+    code, rows32, _ = picks(cards="8 12 16 20 24 32")
+    check(code == 0 and rows32.get(32, [[""] * 9])[0][7] == "not measured: fit has no record of the card"
+          and json.load(open(os.path.join(out, "cards.json")))["incomplete"] == ["32"],
+          "fit: a card fit has no record of (no directory of it at any RAM size) is incomplete, not one offering "
+          "nothing", rows32.get(32))
     check("| 16 | A | df | no | 89K (2K) nvfp4 |" in text and "| 12 | A | df | no | 256K (256K) dropped |" in text
           and "| 16 | A | auto (chooser) |" in text and "| 16 | A | plain (plain decoding) |" in text,
           "fit: every load, 4-bit and dropped drafters, plain decoding and choosers marked",
@@ -294,12 +332,12 @@ with tempfile.TemporaryDirectory() as out:
     for w in WORKLOADS:
         write(os.path.join(out, "speed.12hG", "B", f"mtp.{w}.1.err"), report(90.0))
     write(os.path.join(out, "speed.12hG", "speed-header.txt"),
-          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n")
+          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070, 600.1, 2 MiB, 12227 MiB\n" + CLOSE)
     code, rows, text = picks()
     check(rows.get("12 headless", [[""] * 9])[0][6] == "90.0", "fit: a headless card's own speeds (speed.<V>hG)",
           rows.get("12 headless"))
     write(os.path.join(out, "speed.12hG", "speed-header.txt"),
-          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070 Ti, 600.1, 2 MiB, 12227 MiB\n")
+          "# 2026-11-30T13:00Z, flyx abc, config c.sh\nNVIDIA GeForce RTX 5070 Ti, 600.1, 2 MiB, 12227 MiB\n" + CLOSE)
     code, rows, text = picks()
     check("Timed on: 12 GB: RTX 5070; 12 GB headless: RTX 5070 Ti; * the timing GPU." in text
           and json.load(open(os.path.join(out, "cards.json")))["gpus"] == {"12": "RTX 5070", "12h": "RTX 5070 Ti"},
@@ -375,7 +413,7 @@ with tempfile.TemporaryDirectory() as out:
     picks()
     for t in "AB":
         packed(out, f"M-{t}.flyx", ["dflash2", "mtp"], ["df", "mtp"])
-    write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
+    write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n" + CLOSE)
     code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--others",
                           "2.5", "--smaller", "S/small", "--words", "df=dflash2 mtp=mtp plain=none auto=auto", "--",
                           "A=M-A.flyx", "B=M-B.flyx")
@@ -538,7 +576,8 @@ with tempfile.TemporaryDirectory() as out:
     code, _, err = run("--manifest", out, "--mib", mib, "--words", words, "--", "A=M-A.flyx")
     check(code == 0, "--manifest: a file of format 1 (no \"requires\") read", err)
     # a headless card whose speed run timed nothing (it stopped before a load): its twin still warned of
-    write(os.path.join(out, "speed.24G", "speed-header.txt"), "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA X\n")
+    write(os.path.join(out, "speed.24G", "speed-header.txt"),
+          "# 2026-11-30T12:00Z, flyx abc, config c.sh\nNVIDIA X\n" + CLOSE)
     for w in WORKLOADS:
         write(os.path.join(out, "speed.24G", "A", f"df.{w}.1.err"), report(300.0))
     write(os.path.join(out, "speed.24hG", "speed-header.txt"), "# 2026-11-30T12:00Z, flyx abc, config c.sh\n")
@@ -574,6 +613,7 @@ with tempfile.TemporaryDirectory() as out:
                 write(os.path.join(out, f"speed.{c}G", t, f"{d}.{w}.1.err"), report(float(own_speeds[d])))
         for c in (16, 24, 32):
             fit_load(out, c, 32, t, d, 262144)
+    ended(out, os.path.join(out, "speed.16G"), os.path.join(out, "speed.24G"))
     for t, kl in (("T", "0.0100"), ("U", "0.0500")):
         write(os.path.join(out, "kl", f"{t}.txt"), f"all  3072 positions  KL mean {kl}  p90 0.1  p99 0.2  same top-1"
               "  95.00%  ppl 4.1 (ref 4.1)\n")
@@ -634,6 +674,7 @@ with tempfile.TemporaryDirectory() as out:
                 write(os.path.join(out, f"speed.{c}G", "T", f"{d}.{w}.1.err"), report(float(v)))
             if (c, d) != (16, "E"):
                 fit_load(out, c, 32, "T", d, 262144)
+    ended(out, os.path.join(out, "speed.16G"), os.path.join(out, "speed.24G"))
     write(os.path.join(out, "kl", "T.txt"), "all  3072 positions  KL mean 0.0100  p90 0.1  p99 0.2  same top-1  95.00%"
           "  ppl 4.1 (ref 4.1)\n")
 
@@ -662,6 +703,7 @@ with tempfile.TemporaryDirectory() as out:
             if (c, d) != (16, "E"):
                 fit_load(out, c, 32, "T", d, 262144)
     write(os.path.join(out, "fit", "16G.32G", "T.E.skipped"), "this GPU had less free memory than the card\n")
+    ended(out, os.path.join(out, "speed.16G"), os.path.join(out, "speed.24G"))
     write(os.path.join(out, "kl", "T.txt"), "all  3072 positions  KL mean 0.0100  p90 0.1  p99 0.2  same top-1  95.00%"
           "  ppl 4.1 (ref 4.1)\n")
 
@@ -699,6 +741,7 @@ def dominance(out, on_card, skipped, ctx=None, files=("--files", "D E")):
                 write(os.path.join(out, "fit", f"{c}G.32G", f"T.{d}.skipped"), "less free memory than the card\n")
             else:
                 fit_load(out, c, 32, "T", d, (ctx or {}).get((c, d), 262144))
+    ended(out, *(os.path.join(out, f"speed.{c}G") for c in on_card))
     write(os.path.join(out, "kl", "T.txt"), KL_LINE)
     cards = " ".join(map(str, on_card))
     code, text, _ = run("--fit", out, "--cards", cards, "--ram", "32", "--json", os.path.join(out, "cards.json"),
@@ -733,6 +776,15 @@ with tempfile.TemporaryDirectory() as out:
             check(code == 0 and incomplete == ["16"] and "not measured at RAM 32 GB: T E" in text,
                   f"fit{' --files' if extra else ''}: a rival not measured {why} leaves the card incomplete",
                   (incomplete, text))
+    # as fast: choose keeps the first of DRAFTERS (plain D E) of a context and speed, so E not measured after D,
+    # measured at the model's own context, is never the card's; D not measured before E could be
+    tie = {16: {"plain": 150, "D": 400, "E": 400}, 24: {"plain": 150, "D": 300, "E": 300}}
+    for skipped, want, why in (("E", [], "after a measured drafter as fast changes no pick"),
+                               ("D", ["16", "24"], "before a measured drafter as fast leaves the card incomplete")):
+        for extra in (("--files", "D E"), ()):
+            code, incomplete, files, text = dominance(out, tie, {(16, skipped), (24, skipped)}, None, extra)
+            check(code == 0 and incomplete == want and (not extra or want or files == {"T": "D"}),
+                  f"fit{' --files' if extra else ''}: a rival not measured {why}", (incomplete, files, text))
 
 with tempfile.TemporaryDirectory() as out:
     # --files D E G, T and U of one KL; the 24 GB card votes U's G (T gets 128K there), no card T's.  On the 32 GB
@@ -753,6 +805,7 @@ with tempfile.TemporaryDirectory() as out:
                     write(os.path.join(out, "fit", f"{c}G.32G", f"{t}.{d}.skipped"), "less free memory\n")
                 elif t in "TU":
                     fit_load(out, c, 32, t, d, 131072 if (c, t) == (24, "T") else 262144)
+    ended(out, os.path.join(out, "speed.24G"), os.path.join(out, "speed.32G"))
     for t in "TU":
         write(os.path.join(out, "kl", f"{t}.txt"), KL_LINE)
     fit_failed(out, (24, 32), (32,), "TU", ("plain", "D", "E", "G", "M"))
@@ -781,13 +834,13 @@ with tempfile.TemporaryDirectory() as out:
         check(code == 0 and incomplete == ["16"] and "T D (not timed)" in text,
               f"fit{' --files' if extra else ''}: a drafter not timed (no speed run) leaves the card incomplete",
               (incomplete, files, text))
-    # speed stopped before its first report: the empty log (or one cut short) times nothing of the tier
-    for log in ("", "run_tiers.sh: flyx run\n[prompt 40 (reused 0) | prefill 12.0 ms"):
+    # speed stopped (its header not closed) before its first report, in it, or after it: nothing of the tier timed
+    for log, when in (("", "before its first report"), ("[prompt 40 (reused 0) | prefill 12.0 ms", "in it"),
+                      (report(100.0), "after it")):
         write(os.path.join(out, "speed", "T", "plain.code.1.err"), log)
         code, incomplete, files, text = untimed("--files", "D")
         check(code == 0 and incomplete == ["16"] and "T D (not timed)" in text,
-              f"fit: a speed run stopped before its first report ({'empty' if not log else 'cut short'}) times "
-              "nothing", (incomplete, text))
+              f"fit: a speed run stopped {when} times nothing", (incomplete, text))
     code, _, err = run("--manifest", out, "--mib", "16=16303", "--words", "plain=none D=dflash2", "--", "T=T.flyx")
     check(code != 0 and "ranking RAM size of card 16" in err, "--manifest: a card a stopped speed run left refused",
           err)
@@ -796,19 +849,101 @@ with tempfile.TemporaryDirectory() as out:
     for d, v in (("plain", 100), ("D", 300)):
         for w in WORKLOADS:
             write(os.path.join(out, "speed", "T", f"{d}.{w}.1.err"), report(float(v)))
+    ended(out)
     write(os.path.join(out, "speed.16G", "T", "plain.code.1.err"), "")
     code, incomplete, files, text = untimed("--files", "D")
     check(code == 0 and incomplete == ["16"] and "T D (not timed)" in text,
           "fit: a card's speed run stopped before its first report leaves the card incomplete", (incomplete, text))
-    os.remove(os.path.join(out, "speed.16G", "T", "plain.code.1.err"))
+    # ... or after the first workload, in the next (cache): not every configuration failed on the card
+    write(os.path.join(out, "speed.16G", "T", "plain.code.1.err"), report(90.0))
+    write(os.path.join(out, "speed.16G", "T", "plain.cache.1.err"), "")
+    code, incomplete, files, text = untimed("--files", "D")
+    check(code == 0 and incomplete == ["16"] and "T D (not timed)" in text,
+          "fit: a card's speed run stopped in a tier, a workload of it timed, leaves the card incomplete",
+          (incomplete, text))
+    code, _, err = run("--manifest", out, "--mib", "16=16303", "--words", "plain=none D=dflash2", "--", "T=T.flyx")
+    check(code != 0 and "ranking RAM size of card 16" in err,
+          "--manifest: a card whose speed run stopped in a tier refused, not published with no tier", err)
+    shutil.rmtree(os.path.join(out, "speed.16G", "T"))
+    os.makedirs(os.path.join(out, "speed.16G", "T"))
+    ended(os.path.join(out, "speed.16G"))
     code, incomplete, files, text = untimed("--files", "D")
     check(code == 0 and incomplete == [] and files == {"T": "D"} and "| 16 | quality | T | D |" in text,
           "fit: with both speed runs whole (the card's ran nothing of T), the card complete", (incomplete, text))
+    # the timing GPU's speed stopped in D's second rep (REPS=2), before D was compared with plain decoding (no
+    # mismatches.txt yet): its first rep's timings are no candidate's, and --order lists nothing
+    write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\n")
+    for d in ("plain", "D"):
+        for w in WORKLOADS:
+            write(os.path.join(out, "speed", "T", f"{d}.{w}.2.err"), report(100.0 if d == "plain" else 300.0))
+    os.remove(os.path.join(out, "speed", "T", "D.reason.2.err"))
+    code, incomplete, files, text = untimed("--files", "D")
+    code_order, order_out, err = run("--order", out, "T", "--files", "D", "--", "plain", "D")
+    check(code == 0 and incomplete == ["16"] and "T D (not timed)" in text and code_order != 0
+          and order_out == "" and "speed did not finish" in err,
+          "fit, --order: a speed run stopped between reps, its drafter not compared yet, times nothing",
+          (incomplete, text, code_order, order_out, err))
+
+with tempfile.TemporaryDirectory() as out:
+    # The 16 GB card's speed ran to its end: every run of T (KL 0.01) failed there (out of memory after fit's short
+    # load), U's (KL 0.05) all decoded.  T failed on the card, which is no stopped run: the card offers U.
+    for t, kl in (("T", "0.0100"), ("U", "0.0500")):
+        write(os.path.join(out, "kl", f"{t}.txt"), KL_LINE.replace("0.0100", kl))
+        for d, v in (("plain", 100), ("D", 300)):
+            fit_load(out, 16, 32, t, d, 262144)
+            for w in WORKLOADS:
+                write(os.path.join(out, "speed", t, f"{d}.{w}.1.err"), report(float(v)))
+                write(os.path.join(out, "speed.16G", t, f"{d}.{w}.1.err"),
+                      "error: out of memory\n" if t == "T" else report(float(v) - 10))
+    ended(out, os.path.join(out, "speed.16G"))
+    packed(out, "U.flyx", ["dflash2"], ["D"])
+    code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
+                        "T", "U", "--", "plain", "D")
+    doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
+    code_m, manifest_out, err = run("--manifest", out, "--mib", "16=16303", "--words", "plain=none D=dflash2", "--",
+                                    "T=T.flyx", "U=U.flyx")
+    check(code == 0 and doc["incomplete"] == [] and "| 16 | both | U | D |" in text
+          and "| 16 | T | D (failed on the card) |" in text and code_m == 0
+          and [c["quality"]["file"] for c in json.loads(manifest_out)["cards"]] == ["U.flyx"],
+          "fit, --manifest: a tier every run of which failed in a card's finished speed run fails there, a tier that "
+          "ran there published", (doc.get("incomplete"), text, err))
+    # ... and on the timing GPU alike: T failed there (its finished run timed none of it), not a tier speed did not run
+    for d in ("plain", "D"):
+        for w in WORKLOADS:
+            write(os.path.join(out, "speed", "T", f"{d}.{w}.1.err"), "error: out of memory\n")
+    shutil.rmtree(os.path.join(out, "speed.16G"))
+    code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
+                        "T", "U", "--", "plain", "D")
+    doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
+    check(code == 0 and doc["incomplete"] == [] and "| 16 | both | U | D |" in text,
+          "fit: a tier every run of which failed in the timing GPU's finished speed run is no tier not timed",
+          (doc.get("incomplete"), text))
+
+with tempfile.TemporaryDirectory() as out:
+    # fit stopped (or failed) after its header, before the first card's directory: every card of --cards unranked,
+    # none offering nothing (manifest would publish no card)
+    for d, v in (("plain", 100), ("D", 300)):
+        for w in WORKLOADS:
+            write(os.path.join(out, "speed", "T", f"{d}.{w}.1.err"), report(float(v)))
+    ended(out)
+    write(os.path.join(out, "kl", "T.txt"), KL_LINE)
+    write(os.path.join(out, "fit", "header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\n")
+    code, text, _ = run("--fit", out, "--cards", "16 32", "--ram", "16 32", "--rank-ram", "32", "--json",
+                        os.path.join(out, "cards.json"), "T", "--", "plain", "D")
+    doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
+    code_m, _, err = run("--manifest", out, "--mib", "16=16303 32=32607", "--words", "plain=none D=dflash2", "--",
+                         "T=T.flyx")
+    check(code == 0 and doc["incomplete"] == ["16", "32"] and doc["measured"] == []
+          and "| 16 | - | - | - | - | - | - | not measured: fit has no record of the card | - |" in text
+          and code_m != 0 and "ranking RAM size of card 16, 32" in err,
+          "fit, --manifest: a card fit made no directory of (stopped before it) incomplete, refused",
+          (doc.get("incomplete"), text, err))
 
 with tempfile.TemporaryDirectory() as out:
     # a tier whose file was missing: speed ran none of it (its directory empty), fit skipped every load: the card is
     # incomplete, not one where nothing loads (manifest would publish no card)
     os.makedirs(os.path.join(out, "speed", "M"))
+    ended(out)
     for d in ("plain", "mtp"):
         write(os.path.join(out, "fit", "16G.32G", f"M.{d}.skipped"), "the tier's file missing\n")
     code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
@@ -821,6 +956,7 @@ with tempfile.TemporaryDirectory() as out:
           err)
     # ... with the 16 GB card's speed run of it as empty (its file missing there too): no timing either
     os.makedirs(os.path.join(out, "speed.16G", "M"))
+    ended(os.path.join(out, "speed.16G"))
     code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
                         "M", "--", "plain", "mtp")
     doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
@@ -836,8 +972,8 @@ with tempfile.TemporaryDirectory() as out:
     code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
                         "M", "--", "plain", "mtp")
     doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
-    check(code == 0 and doc["incomplete"] == ["16"] and "M plain (not timed), M mtp (not timed) (not timed: speed "
-          "timed no run of the tier)" in text,
+    check(code == 0 and doc["incomplete"] == ["16"] and "M plain (not timed), M mtp (not timed) (not timed: no speed "
+          "run finished the tier)" in text,
           "fit: a tier fit measured and no speed run timed leaves the card incomplete", (doc, text))
     code, _, err = run("--manifest", out, "--mib", "16=16303", "--words", "plain=none mtp=mtp", "--", "M=M.flyx")
     check(code != 0 and "ranking RAM size of card 16" in err, "--manifest: such a card refused too", err)
@@ -848,6 +984,7 @@ with tempfile.TemporaryDirectory() as out:
             write(os.path.join(out, "speed", "M", f"{d}.{w}.1.err"), report(float(v)))
     os.makedirs(os.path.join(out, "speed.16G", "M"))
     write(os.path.join(out, "speed.16G", "N", "plain.code.1.err"), report(90.0))  # the card timed another tier
+    ended(os.path.join(out, "speed.16G"))
     code, text, _ = run("--fit", out, "--cards", "16", "--ram", "32", "--json", os.path.join(out, "cards.json"),
                         "M", "--", "plain", "mtp")
     doc = json.load(open(os.path.join(out, "cards.json"))) if code == 0 else {}
@@ -864,6 +1001,7 @@ with tempfile.TemporaryDirectory() as out:
             write(os.path.join(out, "speed", "T", f"{d}.{w}.1.err"), report(float(v)))
         write(os.path.join(out, "speed", "T", f"{d}.vram"), f"{vram}\n")
     write(os.path.join(out, "mismatches.txt"), "T bad code: DIFFERENT from plain\n")
+    ended(out)
     write(os.path.join(out, "speed.log"), "a file named like a card's directory\n")
     code, text, _ = run("--order", out, "T", "--choosers", "auto", "--", "plain", "df", "dspine", "mtp", "eagle",
                         "bad", "auto", "lean")
@@ -1012,8 +1150,8 @@ with tempfile.TemporaryDirectory() as out:
     write(os.path.join(out, "cards.json"), json.dumps(dict(head, cards={"16": [
         {"pick": "both", "tier": "W", "drafter": "plain", "ctx": {"32": 131072}},
         {"pick": "both", "tier": "T", "drafter": "mtp", "ctx": {"32": 262144}}]})))
-    loaded("T", took + own_ctx + switched + drafted.replace("drafts/round", "drafts/round | lookup 6"),
-           MTP + (("lookup", 6),))
+    loaded("T", took + own_ctx + switched + drafted.replace("drafts/round", "drafts/round | lookup 5"),
+           MTP[:1] + (("lookup", 1),) * 5)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, "W=W.flyx", "T=T.flyx")
     check(code != 0 and "| W | none | none | 128K | no decode report | 128K | **no** |" in text
           and "| prompt lookup drafted | 256K | **no** |" in text,
@@ -1024,9 +1162,9 @@ with tempfile.TemporaryDirectory() as out:
              "262144)\n")
     for log, rows, got, why in ((took + w_ctx + plain_run, NONE, "took dflash2", "taking a drafter (no --no-spec)"),
                                 (w_ctx + plain_run.replace("drafts/round", "drafts/round | lookup 1"),
-                                 NONE + (("lookup", 2),), "drafted", "with prompt lookup rounds"),
+                                 NONE[1:] + (("lookup", 2),), "drafted", "with prompt lookup rounds"),
                                 # sparse drafting, its drafts/round printed 0.0: its --rounds file shows it
-                                (w_ctx + sparse, NONE + (("mtp 1", 1),), "drafted", "proposing a draft"),
+                                (w_ctx + sparse, (("0", 0),) * 510 + (("mtp 1", 1),), "drafted", "proposing a draft"),
                                 (w_ctx + plain_run + w_ctx, NONE, "no decode report",
                                  "whose report a later load followed"),
                                 (w_ctx + plain_run + "\n[prompt 4 (reused 0) | prefill 9.0 ms", NONE,
@@ -1046,6 +1184,28 @@ with tempfile.TemporaryDirectory() as out:
     check(code == 0 and "| T | df mtp | mtp | 256K | mtp | 256K | yes |" in text,
           "--verify: sparse drafting (0.0 drafts/round, none accepted) of the drafter kept, by its --rounds file",
           text)
+    # the --rounds file as the report's run gives it: as many rounds after the prefill (a file cut short, or empty, is
+    # none), drafts of the drafter kept alone (no other drafter's, none in a round of no drafter, no round of prompt
+    # lookup's: loaded with --no-lookup); plain decoding's report giving no drafts and no drafter's rounds
+    w_drafted = plain_run.replace("0.0 drafts/round", "0.2 drafts/round | mtp 6, dflash2 2")
+    for t, log, rows, got, why in (
+            ("W", w_ctx + w_drafted, None, "no rounds file", "plain decoding's pick with an empty --rounds file"),
+            ("W", w_ctx + w_drafted, NONE, "drafted", "plain decoding's pick whose report gives drafts"),
+            ("W", w_ctx + plain_run.replace("0.0 drafts/round", "0.0 drafts/round | mtp 1"), NONE, "drafted",
+             "plain decoding's pick whose report gives a drafter's rounds"),
+            ("T", took + own_ctx + switched + drafted, MTP[:2], "rounds not the run's",
+             "a --rounds file cut short (2 of the report's 6 rounds)"),
+            ("T", took + own_ctx + switched + drafted, MTP[:1] + (("dflash2 7", 7),) + MTP[2:],
+             "another drafter drafted", "another drafter's drafts beside the drafter kept"),
+            ("T", took + own_ctx + switched + drafted, MTP[:1] + (("0", 2),) + MTP[2:], "another drafter drafted",
+             "drafts in a round of no drafter"),
+            ("T", took + own_ctx + switched + drafted, MTP[:1] + (("lookup", 0),) + MTP[2:],
+             "prompt lookup drafted", "a round of prompt lookup's (loaded with --no-lookup)")):
+        loaded(t, log, rows or ())
+        if rows is None:
+            write(os.path.join(vdir, f"{t}.rounds"), "")
+        code, text, _ = run("--verify", out, "16", "32", "--words", words, "--policy", policy, f"{t}={t}.flyx")
+        check(code != 0 and f" | {got} | " in text and "**no**" in text, f"--verify: {why} refused", text)
     # a run's log from run_tiers.sh's line on: a later run's recommendation stopped there, or an earlier run's
     # recommendation before the last run's line, is not the last run's
     for log, got, why in ((took + own_ctx + switched + drafted + start + took, "no decode report",
@@ -1069,9 +1229,13 @@ with tempfile.TemporaryDirectory() as out:
             # sparse drafting, none accepted: drafts/round printed 0.0, the one drafter's rounds not given, as many
             # tokens as rounds; its --rounds file gives the drafter's 21 drafts
             (took + own_ctx + sparse, sparse_df, 0, "sparse drafting (0.0 drafts/round, none accepted), by --rounds,"),
-            (took + own_ctx + sparse, NONE * 255, 1, "no drafts in its --rounds file"),
-            (took + own_ctx + sparse, (("mtp 1", 1),) * 21, 1, "the drafts another drafter's"),
+            (took + own_ctx + sparse, (("0", 0),) * 511, 1, "no drafts in its --rounds file"),
+            (took + own_ctx + sparse, (("0", 0),) * 490 + (("mtp 1", 1),) * 21, 1, "the drafts another drafter's"),
             (took + own_ctx + drafted, None, 1, "no --rounds file"),
+            # its --rounds file the report's run (as many rounds), drafts of the drafter's alone
+            (took + own_ctx + drafted, DF[:2], 1, "a --rounds file cut short"),
+            (took + own_ctx + drafted, DF[:2] + (("mtp 3", 3),) + DF[3:], 1, "another drafter's drafts beside its"),
+            (took + own_ctx + drafted, DF[:2] + (("lookup", 0),) + DF[3:], 1, "a lookup round in its --rounds file"),
             (took + own_ctx + drafted, (("dflash2 7", "7"),), 1, "a --rounds line that is no round's"),
             (took + own_ctx + drafted.replace("drafts/round", "drafts/round | lookup 6"), DF, 1,
              "every round prompt lookup's"),
