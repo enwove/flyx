@@ -36,20 +36,20 @@ set(FLYX_CUDA_COMPAT_BLOCK_SOURCES
     kernels/gemm_blocks_round_iq_low.cu kernels/gemm_blocks_round_iq_high.cu kernels/gemm_blocks_round_glu.cu)
 set(FLYX_CUDA_COMPAT_SOURCES ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
-    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu
+    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
     kernels/attention_strata.cu kernels/gdn.cu)
 set(FLYX_CUDA_TABLE_SOURCES
     kernels/gemm.cu kernels/gemm_decode.cu kernels/attention_flash.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_round.cu ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe.cu kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
-    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu)
+    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu)
 set(FLYX_CUDA_KERNEL_SOURCES
-    kernels/common/launch.cu
+    kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu
     kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/strata_probe.cu kernels/tree.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
-    kernels/dv.cu kernels/head_cert.cu kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/ple.cu
+    kernels/dv.cu kernels/head_cert.cu kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/hybrid.cu kernels/dspark.cu kernels/dspine.cu)
 
 # The device code's flags: line tables unless left out, the fatbinary's compression (top-level CMakeLists.txt).
@@ -108,7 +108,7 @@ target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_compat_kernels)
 set(flyx_arch_numbers ${FLYX_CUDA_ARCHS})
 list(TRANSFORM flyx_arch_numbers REPLACE "-(real|virtual)$" "")
 if("120" IN_LIST flyx_arch_numbers)
-  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_w4a4.cu)
+  add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_w4a4.cu kernels/gemm_q8_tma.cu)
   flyx_configure_cuda_lib(flyx_cuda_sm120a "120a-real")
   target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_sm120a)
 else()
@@ -120,15 +120,18 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
-  loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp
-  runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/cpu_budget.cpp runtime/offload/hybrid_cache.cpp
-  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/device_stats.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp
+  loader/bind.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/offload_plan.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
+  runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
+  runtime/offload/cpu_gate_up.cpp runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
+  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/device_stats.cpp runtime/tiers.cpp
+  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
-# The CPU gate|up gives the GPU's bits only with its roundings as written: GCC and Clang in GNU mode would fuse a
-# multiply and an add into one rounding, even across statements (tests/CMakeLists.txt sets the same for cuda_op_test).
+# The CPU gate|up gives the GPU's bits, and the CPU path's ggml dots their scalar form's, only with their roundings as
+# written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements
+# (tests/CMakeLists.txt and bench/CMakeLists.txt set the same).
 if(NOT MSVC)
-  set_source_files_properties(runtime/offload/cpu_gate_up.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(runtime/offload/cpu_gate_up.cpp runtime/offload/cold_q8.cpp
+                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 # Reuse the same loader, plan and sequence objects in the allocation-failure integration test.
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES})

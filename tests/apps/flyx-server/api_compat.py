@@ -139,6 +139,25 @@ def check_compat(url):
         counted[name] = c["input_tokens"]
     assert counted["absent"] == counted["disabled"] < counted["adaptive"], counted
 
+    # Claude Code sends its environment block (working directory, platform, git state) as a system turn inside
+    # the history, where Anthropic's spec has only user and assistant: the turn is counted and answered, and a
+    # role the templates have no token for is still refused.
+    env = {"model": MODEL_NAME, "max_tokens": 4,
+           "messages": [{"role": "user", "content": "Fix the test."},
+                        {"role": "system", "content": [{"type": "text", "text": "# Environment"},
+                                                       {"type": "text", "text": "Platform: linux."}]}]}
+    st, c = cl.post("/v1/messages/count_tokens", env)
+    assert st == 200, (st, c)
+    st, r = cl.post("/v1/messages", {**env, "temperature": 0})
+    assert st == 200 and r["role"] == "assistant" and r["content"], (st, r)
+    st, r = cl.post("/v1/messages", {**env, "temperature": 0,
+                                     "messages": env["messages"] + [{"role": "developer", "content": "Be brief."}]})
+    assert st == 200, (st, r)
+    for role in ("tool", ""):
+        st, r = cl.post("/v1/messages", {"model": MODEL_NAME, "max_tokens": 4,
+                                         "messages": [{"role": role, "content": "out"}]})
+        assert st == 400, (role, st, r)
+
     # This template writes no thinking markers: "enabled" asks for thinking its replies cannot have, refused before
     # anything streams (streamed too, a real 400), counted tokens alike, with or without a budget; "adaptive" (Claude
     # Code's, with every request) and "disabled" are taken, as is "enabled" whose chat_template_kwargs turn thinking

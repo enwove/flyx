@@ -32,10 +32,11 @@ __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int*
   ids[size_t(r) * heads + head] = int(b.offsets[head] + hash % b.moduli[head]);
 }
 
-__device__ float unpack(const uint8_t* src, int dtype, int d) {
+__device__ float unpack(const uint8_t* src, int dtype, int d, float scale) {
   if (dtype == FLYX_DT_F32) return reinterpret_cast<const float*>(src)[d];
   if (dtype == FLYX_DT_F16) return __half2float(reinterpret_cast<const __half*>(src)[d]);
   if (dtype == FLYX_DT_BF16) return __bfloat162float(reinterpret_cast<const bf16*>(src)[d]);
+  if (dtype == FLYX_DT_F8E4M3) return e4m3_to_float(src[d]) * scale;
   const int lane = d % 32;
   const bool q8 = dtype == FLYX_DT_GGML_Q8_0, q5 = dtype == FLYX_DT_GGML_Q5_0;
   src += size_t(d / 32) * (q8 ? 34 : q5 ? 22 : 18);
@@ -49,11 +50,11 @@ __device__ float unpack(const uint8_t* src, int dtype, int d) {
 }
 
 __global__ void decode_rows(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count,
-                            float* out) {
+                            float* out, float scale) {
   for (size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x; at < size_t(count) * width;
        at += size_t(gridDim.x) * blockDim.x) {
     const int slot = int(at / width);
-    out[at] = unpack(table + size_t(ids ? ids[slot] : slot) * stride, dtype, int(at % width));
+    out[at] = unpack(table + size_t(ids ? ids[slot] : slot) * stride, dtype, int(at % width), scale);
   }
 }
 
@@ -115,9 +116,9 @@ void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int ro
   hash_rows<<<dim3(((b.ngram - 1) * b.heads_per_order + 31) / 32, rows), 32, 0, st>>>(b, w, tokens, ids, p, tree);
 }
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
-                cudaStream_t st) {
+                cudaStream_t st, float scale) {
   const int grid = int(std::min<size_t>(65535, (size_t(count) * width + 255) / 256));
-  decode_rows<<<grid, 256, 0, st>>>(table, stride, dtype, width, ids, count, out);
+  decode_rows<<<grid, 256, 0, st>>>(table, stride, dtype, width, ids, count, out, scale);
 }
 void ple_gates(const float* k, const float* q, const float* v, int h, int streams, int rows, float* y,
                cudaStream_t st) {

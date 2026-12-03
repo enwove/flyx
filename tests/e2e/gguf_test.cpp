@@ -1201,6 +1201,27 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
+// A prefill chunk of the backend's pass limit (flyx_device_info::max_prefill_rows) loads and one past it is refused at
+// load, the message naming the limit; a backend without a limit (0) has nothing to check.
+void prefill_chunk_range(const std::string& dir, const std::string& backend) {
+  EngineOptions probe;
+  probe.backend = backend;
+  std::string found, why;
+  flyx_device_info dev{};
+  if (!probe_device(probe, &found, &dev, &why)) return check(false, "probe the device: " + why);
+  const int cap = dev.max_prefill_rows;
+  if (cap <= 0) return;
+  const std::string path = dir + "/tiny_gguf.gguf";
+  const bool most = engine(path, backend, {.prefill_chunk = cap, .max_ctx = 1024}, &why) != nullptr;
+  const std::string loaded = why;
+  const bool past = !engine(path, backend, {.prefill_chunk = cap + 1, .max_ctx = 1024}, &why) &&
+                    why.find(std::to_string(cap)) != std::string::npos &&
+                    why.find("--prefill-chunk") != std::string::npos;
+  check(most && past, "--prefill-chunk " + std::to_string(cap) + " (the backend's pass limit) loads" +
+                          (most ? std::string() : " (" + loaded + ")") + ", " + std::to_string(cap + 1) +
+                          " refused at load (" + why + ")");
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -1216,6 +1237,7 @@ int main(int argc, char** argv) {
     dflash_file(dir, backend);
     dspine_file(dir, backend);
     tier_mixes(dir, backend);
+    prefill_chunk_range(dir, backend);
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

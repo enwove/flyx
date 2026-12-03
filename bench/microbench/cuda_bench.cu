@@ -38,11 +38,19 @@
 //   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers, DV's adapters and head: the prefill
 //                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
 //                          configuration (bf16_mt), us and GB/s of weights
+//   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
+//                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
+//                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
+//                          against planes 16 rows of K_MAX values apart from random 256-byte offsets of the pages
+//   cuda_bench planes4 N K ROWS K_MAX [PAGES [KIB,...]]  the same for the NVFP4 GEMM, which reads the high plane
+//                          alone: that plane where an NVFP4 stack's round set has it (lay_out: the GPU's table's
+//                          nvfp4_planes_kib into a page) and at each offset listed from each page's start
 //
 // Weights rotate through enough copies to exceed the L2 cache, as in a real
 // forward pass where every weight is read once per round.  Kernels launch as
 // programmatic dependents where the GPU's table says so (FLYX_BENCH_PDL=0|1
-// otherwise), as the engine launches them.
+// otherwise), as the engine launches them; the configurations are the GPU's
+// table's, or FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -52,6 +60,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -233,6 +243,9 @@ void bench_moe_projection(int dtype, bool down) {
     moe_stage_q8(x, K, K, kMaxBenchRows, sc, moe_q8_mins(W), 0);
   }
   float* y = mem.alloc<float>(size_t(kMaxBenchRows) * H);
+  float* act_f32 = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * std::max(I, K)) : nullptr;  // NVFP4's float32 rows
+  if (act_f32) k_fill_f<<<64, 256>>>(act_f32, size_t(max_pairs) * std::max(I, K), 37u, -1.f, 2.f);
+  float* gu_out = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * I) : nullptr;
   int* indices = mem.alloc<int>(kMoeRouteSets * max_pairs);
   float* ew = mem.alloc<float>(max_pairs);
   k_fill_f<<<1, 256>>>(ew, max_pairs, 23u, 0.1f, 0.05f);
@@ -243,17 +256,24 @@ void bench_moe_projection(int dtype, bool down) {
   for (int rows : {1, 2, 4, 6, 8, 16}) {
     const int distinct = make_moe_routes(indices, rows, E, top);
     const size_t bytes = distinct * expert_bytes;
-    // -1: the rules (default); then every configuration this build compiles for the type, op and row band
-    for (int v = -1; v < (nvfp4 ? 0 : kMoeDp4aConfigCount); ++v) {
-      if (v >= 0 && !moe_dp4a_compiled(dtype, v, !down, rows)) continue;
-      options.moe_dp4a = v;
+    auto run_case = [&](int rounds_kind, int dp4a_cfg, const char* label) {
+      if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
+      options.moe_dp4a = dp4a_cfg;
+      const bool q8 = nvfp4 && rounds_kind == kNvfp4RoundsQ8;
+      // q8 gate|up reads rows the norm staged (as rounds do); its down stages the activation itself.
+      if (q8 && !down) moe_stage_q8(act_f32, K, K, rows, sc, false, st);
       cudaGraph_t graph;
       cudaGraphExec_t exec;
       CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
       for (int i = 0; i < kMoeRouteSets; ++i) {
         const int* eidx = indices + i * rows * top;
-        if (down)
-          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nvfp4 ? act : nullptr);
+        if (nvfp4 && down)
+          moe_down(rounds_kind == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc,
+                   launch, rounds_kind == kNvfp4RoundsMma ? act : nullptr);
+        else if (nvfp4)
+          moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, gu_out, I, &sc, launch, q8, nullptr);
+        else if (down)
+          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nullptr);
         else
           moe_gate_up(x, K, W, eidx, rows, top, I, K, 6.f, 8.f, true, nullptr, I, &sc, launch, true, act);
       }
@@ -262,9 +282,23 @@ void bench_moe_projection(int dtype, bool down) {
       const double ms = time_ms([&] { CK(cudaGraphLaunch(exec, 0)); }, 5) / kMoeRouteSets;
       CK(cudaGraphExecDestroy(exec));
       CK(cudaGraphDestroy(graph));
-      std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-8s %10.2f %9.1f\n", down ? "down" : "gate|up",
-                  nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6,
-                  nvfp4 ? "control" : moe_dp4a_name(options.moe_dp4a), ms * 1e3, bytes / (ms * 1e6));
+      std::printf("%-7s %-8s %4d %4d %4d %7d %12.3f %-11s %10.2f %9.1f\n", down ? "down" : "gate|up",
+                  nvfp4 ? "NVFP4" : block_type_name(dtype), N, K, rows, distinct, bytes / 1e6, label, ms * 1e3,
+                  bytes / (ms * 1e6));
+    };
+    if (nvfp4) {
+      run_case(kNvfp4RoundsMma, -1, "mma");
+      run_case(kNvfp4RoundsVec, -1, "vec");
+      for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        const std::string name = c < 0 ? "q8" : (std::string("q8:") + moe_dp4a_name(c));
+        run_case(kNvfp4RoundsQ8, c, name.c_str());
+      }
+    } else {
+      for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        run_case(kNvfp4RoundsMma, c, moe_dp4a_name(c));
+      }
     }
     std::fflush(stdout);
   }
@@ -282,9 +316,11 @@ void bench_moe() {
               "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16. Down includes the weighted sum and reads "
               "staged BF16 (NVFP4) or stages Q8 (Q4_K). Each call builds its grouping when rows > 1.\n"
               "Q4_K down uses K=1280, the next whole 256-value block above 1152. NVFP4 down uses K=1152.\n"
-              "op      format      N    K rows experts  distinct_MB variant     us/call  eff_GB/s\n", driver);
+              "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s\n", driver);
   blocks_init();
-  for (int dtype : kMoeDp4aTypes) bench_moe_projection(dtype, false);
+  for (int dtype : kMoeDp4aTypes)
+    if (dtype != FLYX_DT_GGML_NVFP4) bench_moe_projection(dtype, false);
+  bench_moe_projection(FLYX_DT_GGML_NVFP4, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, true);
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
 }
@@ -1329,27 +1365,71 @@ void bench_flash(int argc, char** argv) {
                   (void*)P})
     cudaFree(p);
 }
-// Index keys as write_index keeps them: `dim` raw values and the three rotary coordinates of the position.
-__global__ void k_fill_index_keys(float* keys, int positions, int dim, uint32_t seed) {
-  const size_t width = size_t(dim) + 3, n = size_t(positions) * width;
+// Fill materialized group keys directly for microbenchmarking (FP32, FP16, or FP8 E4M3 + per-group scale).
+__global__ void k_fill_group_keys(IndexCache cache, int groups, int dim, uint32_t seed) {
+  const size_t n = size_t(groups) * dim;
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const size_t pos = i / width, d = i % width;
-    keys[i] = d < size_t(dim) ? float(weight_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f : __int_as_float(int(pos));
+    const float v = float(weight_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f;
+    if (cache.prec == kIndexFp32) static_cast<float*>(cache.groups)[i] = v;
+    else if (cache.prec == kIndexFp16) static_cast<kv16*>(cache.groups)[i] = __float2half_rn(v);
+    else {
+      const float sc = 1.f / 448.f;
+      if (i % dim == 0) cache.group_scales[i / dim] = sc;
+      static_cast<uint8_t*>(cache.groups)[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(
+          fminf(fmaxf(v / sc, -448.f), 448.f), __NV_SATFINITE, __NV_E4M3));
+    }
   }
 }
 
-// cuda_bench qsa [ROWS...]: QSA (indexed attention, kernels/indexed_attention.cu) at Qwen4-35B-A3B's shape per layer
-// (16 query heads over 2 KV heads of 256 dims, partial rotary 64 interleaved over [11, 11, 10]; the indexer's 4 heads
-// of 128 dims scoring groups of 4 keys, its 2048 tokens: 512 groups) at 8K, 32K, 128K and 256K positions: us a layer
-// for a pass of ROWS rows ending there (1: decoding; 8: a round of drafts; 1024: a prompt pass's chunk), binary16
-// K/V, and the bytes a position takes (K/V and the indexer's raw keys).
+__global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t seed) {
+  const size_t width = size_t(dim) + 3, n = size_t(raw_ring) * width;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const size_t pos = i / width, d = i % width;
+    raw[i] = d < size_t(dim) ? float(weight_hash(i, seed) >> 8) * (2.f / 16777216.f) - 1.f : __int_as_float(int(pos));
+  }
+}
+
+// cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
+//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512]:
+// QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
 void bench_qsa(int argc, char** argv) {
   header();
-  const int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
-  std::vector<int> row_counts;
-  for (int i = 2; i < argc; ++i) row_counts.push_back(std::atoi(argv[i]));
+  int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
+  int prec = kIndexFp32, store = 0, slots_opt = 0;
+  bool kv_fp8 = false, stages = false, use_host = false;
+  std::vector<int> row_counts, ctxs;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "prec=fp32") prec = kIndexFp32;
+    else if (arg == "prec=fp16") prec = kIndexFp16;
+    else if (arg == "prec=fp8") prec = kIndexFp8;
+    else if (arg == "kv=fp16") kv_fp8 = false;
+    else if (arg == "kv=fp8") kv_fp8 = true;
+    else if (arg == "stages=1") stages = true;
+    else if (arg == "host=1") use_host = true;
+    else if (arg == "store=exact") store = 0;
+    else if (arg == "store=sym4") store = kQsaStoreSym4, use_host = true;
+    else if (arg == "store=q4_0") store = kQsaStoreQ4_0, use_host = true;
+    else if (arg == "store=k8v4") store = kQsaStoreK8V4, use_host = true;
+    else if (arg == "store=nvfp4") store = kQsaStoreNvfp4, use_host = true;
+    else if (arg.rfind("slots=", 0) == 0) slots_opt = std::atoi(arg.c_str() + 6), use_host = true;
+    else if (arg.rfind("nh=", 0) == 0) nh = std::atoi(arg.c_str() + 3);
+    else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
+    else if (arg.rfind("hd=", 0) == 0) hd = std::atoi(arg.c_str() + 3);
+    else if (arg.rfind("keep=", 0) == 0) keep = std::atoi(arg.c_str() + 5);
+    else if (arg.rfind("ctx=", 0) == 0) {
+      size_t p = 4;
+      while (p < arg.size()) {
+        const size_t c = arg.find(',', p);
+        ctxs.push_back(std::atoi(arg.substr(p, c == std::string::npos ? c : c - p).c_str()));
+        if (c == std::string::npos) break;
+        p = c + 1;
+      }
+    } else row_counts.push_back(std::atoi(argv[i]));
+  }
   if (row_counts.empty()) row_counts = {1, 8, 1024};
-  cudaStream_t st = nullptr;  // time_ms's events are on the default stream
+  if (ctxs.empty()) ctxs = {6144, 32768, 131072, 262144, 524288, 1048576};
+  cudaStream_t st = nullptr;
   const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
   float* ones;
   CK(cudaMalloc(&ones, dim * 4));
@@ -1364,55 +1444,235 @@ void bench_qsa(int argc, char** argv) {
   k_fill_f<<<256, 256>>>(gate, size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
   DevParams* P;
   CK(cudaMalloc(&P, sizeof(DevParams)));
-  const size_t kv_bytes = size_t(2) * nkv * hd * 2, index_bytes = size_t(dim + 3) * 4;
-  std::printf("QSA layer (16 x 256 heads over 2, indexer 4 x 128, groups of 4, top 2048): us a layer; a position "
-              "keeps %zu B (K/V binary16 %zu, index keys float32 %zu)\n",
-              kv_bytes + index_bytes, kv_bytes, index_bytes);
-  for (int ctx : {8192, 32768, 131072, 262144}) {
-    const size_t cells = size_t(ctx) * nkv * hd;
-    kv16 *K, *V;
-    float *keys, *scores;
-    int* selected;
-    CK(cudaMalloc(&K, cells * 2));
-    CK(cudaMalloc(&V, cells * 2));
-    CK(cudaMalloc(&keys, size_t(ctx) * (dim + 3) * 4));
+  const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  const char* snames[5] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+  const size_t kv_bytes = size_t(2) * nkv * hd * (kv_fp8 ? 1 : 2) + (kv_fp8 ? size_t(2) * nkv * 4 : 0);
+  const size_t grp_bytes = prec == kIndexFp32 ? size_t(dim) * 4
+                           : prec == kIndexFp16 ? size_t(dim) * 2
+                                                : size_t(dim) + sizeof(float);
+  const double index_bpt = double(grp_bytes) / double(group);
+  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s): "
+              "us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
+              nh, hd, nkv, heads, dim, group, keep * group, kv_fp8 ? "fp8" : "fp16", pnames[prec],
+              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "", double(kv_bytes) + index_bpt,
+              kv_bytes, index_bpt);
+  const int raw_ring = ((max_rows + 128 + group - 1) / group) * group;
+  for (int ctx : ctxs) {
+    const int max_groups = ctx / group + 2;
     const int stride = ctx / group + 1;
-    CK(cudaMalloc(&scores, size_t(kIndexTile) * stride * 4));
-    CK(cudaMalloc(&selected, size_t(kIndexTile) * keep * 4));
-    k_fill_kv<<<1024, 256>>>(K, cells, 31u, -1.f, 2.f);
-    k_fill_kv<<<1024, 256>>>(V, cells, 37u, -1.f, 2.f);
-    k_fill_index_keys<<<1024, 256>>>(keys, ctx, dim, 53u);
+    const size_t score_budget = size_t(32) << 20;
+    const int tile = std::max(FLYX_MAX_ROWS, std::min(kIndexTileMax, int(score_budget / (size_t(stride) * 4))));
     KvRef kv{};
-    kv.k = K;
-    kv.v = V;
-    std::printf("  ctx %6d |", ctx);
+    QsaCache qc{};
+    const QsaCache* qsa_ptr = nullptr;
+    void *K = nullptr, *V = nullptr;
+    float *ks = nullptr, *vs = nullptr;
+    if (use_host) {
+      qc.group = group;
+      qc.keep = keep;
+      qc.sink = (keep + 1) * group;
+      qc.host_store = store;
+      qc.exact_window = store ? keep * group : 0;
+      qc.wide_rows = FLYX_MAX_ROWS;
+      qc.tail = (std::max(max_rows, FLYX_MAX_ROWS) + qc.exact_window + 3 * group - 1) / group * group;
+      qc.slots = slots_opt > 0 ? slots_opt : std::min(ctx / group + 1, std::max(keep * 8, 4096));
+      qc.slots = std::max(qc.slots, keep);
+      qc.nkv = nkv;
+      qc.row = int(size_t(nkv) * hd * (kv_fp8 ? 1 : sizeof(kv16)));
+      const int dev_cells = qc.sink + qc.slots * group + qc.tail;
+      const size_t dev_elems = size_t(dev_cells) * nkv * hd;
+      const size_t host_bytes = size_t(ctx) * qc.row;
+      CK(cudaHostAlloc(&qc.host_k, host_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&qc.host_v, host_bytes, cudaHostAllocMapped));
+      std::memset(qc.host_k, kv_fp8 ? 0x38 : 0x3c, host_bytes);
+      std::memset(qc.host_v, kv_fp8 ? 0x38 : 0x3c, host_bytes);
+      if (kv_fp8) {
+        CK(cudaHostAlloc(&qc.host_ks, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&qc.host_vs, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
+        for (size_t i = 0; i < size_t(ctx) * nkv; ++i) qc.host_ks[i] = 0.015f, qc.host_vs[i] = 0.015f;
+        CK(cudaMalloc(&K, dev_elems));
+        CK(cudaMalloc(&V, dev_elems));
+        CK(cudaMalloc(&ks, size_t(dev_cells) * nkv * 4));
+        CK(cudaMalloc(&vs, size_t(dev_cells) * nkv * 4));
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), dev_elems, 31u, 0x20, 0x40);
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), dev_elems, 37u, 0x20, 0x40);
+        k_fill_f<<<256, 256>>>(ks, size_t(dev_cells) * nkv, 59u, 0.01f, 0.01f);
+        k_fill_f<<<256, 256>>>(vs, size_t(dev_cells) * nkv, 61u, 0.01f, 0.01f);
+        kv.ks = ks;
+        kv.vs = vs;
+      } else {
+        CK(cudaMalloc(&K, dev_elems * 2));
+        CK(cudaMalloc(&V, dev_elems * 2));
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), dev_elems, 31u, -1.f, 2.f);
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), dev_elems, 37u, -1.f, 2.f);
+      }
+      kv.k = K;
+      kv.v = V;
+      kv.ring = dev_cells;
+      kv.sink = qc.sink;
+      kv.ring_pad = qc.slots * group;
+      CK(cudaMalloc(&qc.map, size_t(max_groups) * 4));
+      CK(cudaMalloc(&qc.owner, size_t(qc.slots) * 4));
+      CK(cudaMalloc(&qc.stamp, size_t(qc.slots) * 4));
+      CK(cudaMalloc(&qc.misses, size_t(kQsaCacheTile) * keep * 4));
+      CK(cudaMalloc(&qc.placed, size_t(kQsaCacheTile) * keep * 4));
+      CK(cudaMalloc(&qc.ctl, sizeof(QsaCtl)));
+      const size_t spill_cells = size_t(kQsaCacheTile) * keep * group;
+      CK(cudaMalloc(&qc.spill.k, spill_cells * qc.row));
+      CK(cudaMalloc(&qc.spill.v, spill_cells * qc.row));
+      if (kv_fp8) {
+        CK(cudaMalloc(&qc.spill.ks, spill_cells * nkv * 4));
+        CK(cudaMalloc(&qc.spill.vs, spill_cells * nkv * 4));
+      }
+      qsa_init(qc, max_groups, st);
+      CK(cudaMemcpy(&qc.ctl->host_hi, &ctx, sizeof ctx, cudaMemcpyHostToDevice));
+      qsa_ptr = &qc;
+    } else {
+      const size_t cells = size_t(ctx) * nkv * hd;
+      if (kv_fp8) {
+        CK(cudaMalloc(&K, cells));
+        CK(cudaMalloc(&V, cells));
+        CK(cudaMalloc(&ks, size_t(ctx) * nkv * 4));
+        CK(cudaMalloc(&vs, size_t(ctx) * nkv * 4));
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), cells, 31u, 0x20, 0x40);
+        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), cells, 37u, 0x20, 0x40);
+        k_fill_f<<<256, 256>>>(ks, size_t(ctx) * nkv, 59u, 0.01f, 0.01f);
+        k_fill_f<<<256, 256>>>(vs, size_t(ctx) * nkv, 61u, 0.01f, 0.01f);
+        kv.k = K;
+        kv.v = V;
+        kv.ks = ks;
+        kv.vs = vs;
+      } else {
+        CK(cudaMalloc(&K, cells * 2));
+        CK(cudaMalloc(&V, cells * 2));
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), cells, 31u, -1.f, 2.f);
+        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), cells, 37u, -1.f, 2.f);
+        kv.k = K;
+        kv.v = V;
+      }
+    }
+    IndexCache cache{};
+    cache.max_groups = max_groups;
+    cache.raw_ring = raw_ring;
+    cache.prec = prec;
+    const size_t g_elem = prec == kIndexFp32 ? 4 : prec == kIndexFp16 ? 2 : 1;
+    CK(cudaMalloc(&cache.groups, size_t(max_groups) * dim * g_elem));
+    if (prec == kIndexFp8) CK(cudaMalloc(&cache.group_scales, size_t(max_groups) * 4));
+    CK(cudaMalloc(&cache.raw, size_t(raw_ring) * (dim + 3) * 4));
+    k_fill_group_keys<<<1024, 256>>>(cache, max_groups, dim, 53u);
+    k_fill_index_raw<<<256, 256>>>(cache.raw, raw_ring, dim, 55u);
+    float *scores, *part;
+    int* selected;
+    void* sel_scratch = nullptr;
+    CK(cudaMalloc(&scores, size_t(tile) * stride * 4));
+    CK(cudaMalloc(&selected, size_t(tile) * keep * 4));
+    CK(cudaMalloc(&part, size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2) * 4));
+    if (stride > kQsaSelectSplitMin) CK(cudaMalloc(&sel_scratch, qsa_select_scratch_bytes(tile, keep)));
+    std::printf("  ctx %7d (tile %3d) |", ctx, tile);
     for (int rows : row_counts) {
+      const bool prefill_tc = rows > FLYX_MAX_ROWS;
       DevParams hp{};
-      hp.position = ctx - rows;  // the pass's last row sees ctx positions
+      hp.position = ctx - rows;
       CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-      // write_index rewrites the pass's rows of proj (its queries rotated in place) and keys: fresh ones each call.
-      const double us = 1e3 * time_ms(
-                                  [&] {
-                                    k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
-                                    indexed_attention(ix, proj, keys, scores, stride, selected, q, kv, nh, nkv, hd, gate,
-                                                      nh * hd, out, rows, P, nullptr, st);
-                                  },
-                                  rows > 64 ? 3 : 20);
+      const int iters = rows > 64 ? 3 : 20;
       const double fill = 1e3 * time_ms(
                                     [&] {
                                       k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f,
                                                                    2.f);
                                     },
                                     20);
+      const double us = 1e3 * time_ms(
+                                  [&] {
+                                    k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
+                                    indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
+                                                      gate, nh * hd, out, rows, P, nullptr, st, tile, part,
+                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr);
+                                  },
+                                  iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
+      if (stages) {
+        const double w_us =
+            1e3 * time_ms(
+                      [&] {
+                        k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
+                        qsa_write_index(ix, proj, cache, rows, P, nullptr, st);
+                      },
+                      iters) -
+            fill;
+        const double ss_us =
+            1e3 * time_ms(
+                      [&] {
+                        for (int f = 0; f < rows; f += tile)
+                          qsa_score_and_select(ix, proj, cache, f, std::min(tile, rows - f), scores, stride, selected,
+                                               P, nullptr, st, prefill_tc, sel_scratch);
+                      },
+                      iters);
+        QsaExactWindow ew{};
+        if (qsa_ptr && qsa_ptr->host_store) {
+          ew.sink = qsa_ptr->sink;
+          ew.window = qsa_ptr->exact_window;
+          ew.host_store = qsa_ptr->host_store;
+          ew.round_fallback = rows > qsa_ptr->exact_window - ix.group + 1;
+        }
+        const double a_us =
+            1e3 * time_ms(
+                      [&] {
+                        for (int f = 0; f < rows; f += tile) {
+                          const int n = std::min(tile, rows - f);
+                          if (!qsa_ptr) {
+                            qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
+                                                   nullptr, st, part, kQsaDecodeSplits, prefill_tc);
+                          } else {
+                            for (int at = 0; at < n; at += kQsaCacheTile) {
+                              const int m = std::min(kQsaCacheTile, n - at);
+                              const int* rsel = selected + size_t(at) * ix.keep;
+                              qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
+                              qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m, P,
+                                                     nullptr, st, part, kQsaDecodeSplits, prefill_tc, qsa_ptr->map,
+                                                     qsa_ptr->spill, ew);
+                            }
+                          }
+                        }
+                      },
+                      iters);
+        std::printf(" [w=%.1f ss=%.1f att=%.1f] |", w_us, ss_us, a_us);
+      }
     }
     std::printf("\n");
+    if (use_host) {
+      cudaFreeHost(qc.host_k);
+      cudaFreeHost(qc.host_v);
+      cudaFreeHost(qc.host_ks);
+      cudaFreeHost(qc.host_vs);
+      cudaFree(qc.map);
+      cudaFree(qc.owner);
+      cudaFree(qc.stamp);
+      cudaFree(qc.misses);
+      cudaFree(qc.placed);
+      cudaFree(qc.ctl);
+      cudaFree(qc.spill.k);
+      cudaFree(qc.spill.v);
+      cudaFree(qc.spill.ks);
+      cudaFree(qc.spill.vs);
+    }
     cudaFree(K);
     cudaFree(V);
-    cudaFree(keys);
+    cudaFree(ks);
+    cudaFree(vs);
+    cudaFree(cache.groups);
+    cudaFree(cache.group_scales);
+    cudaFree(cache.raw);
     cudaFree(scores);
     cudaFree(selected);
+    cudaFree(part);
+    cudaFree(sel_scratch);
   }
+  cudaFree(ones);
+  cudaFree(proj);
+  cudaFree(q);
+  cudaFree(gate);
+  cudaFree(out);
+  cudaFree(P);
 }
 
 // A round's exact attention over an FP8 cache in page-locked host memory: `cuda_bench attnhost
@@ -2705,6 +2965,153 @@ void bench_mt(int argc, char** argv) {
   }
 }
 
+// The planes' place (lay_out: a session's round set's 1..16-row GEMMs' planes first in its arena, plane_gap(K) apart):
+// the GEMM on inputs a producer left (gemm_presplit) with its planes from the start of each of PAGES 2 MiB pages
+// (physical pages of their own), plane_gap(K) apart and every spacing of the list apart (KiB), against the same planes
+// 16 rows of K_MAX values apart from 24 random 256-byte offsets of each page (a scratch anywhere in a page, its planes
+// one after the other); every placement in a shuffled order, three times, the median of each.  fp4 (planes4): the
+// NVFP4 GEMM (gemm_fp4_presplit), which reads the high plane alone: that plane where an NVFP4 stack's round set has it
+// in a scratch at each page's start (gemm_tuning_nvfp4_planes_at on), and at every offset of the list (KiB) from each
+// page's start.
+void bench_planes(int argc, char** argv, bool fp4) {
+  const int N = argc > 2 ? std::atoi(argv[2]) : 0, K = argc > 3 ? std::atoi(argv[3]) : 0;
+  const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
+  const int pages = argc > 6 ? std::atoi(argv[6]) : 8;
+  std::vector<size_t> list{0};  // bytes: a spacing (bf16) or an offset (fp4), after the engine's placement
+  for (const char* at = argc > 7 ? argv[7] : ""; *at;) {
+    char* stop = nullptr;
+    const long kib = std::strtol(at, &stop, 10);
+    if (stop == at || kib < 0) break;
+    list.push_back(size_t(kib) * 1024);
+    at = *stop == ',' ? stop + 1 : stop;
+  }
+  bool fit = true;
+  for (size_t i = 1; i < list.size(); ++i)
+    fit = fit && (fp4 ? list[i] % 256 == 0 : list[i] >= size_t(rows) * K * sizeof(bf16));
+  if (N < 1 || rows < 1 || rows > 16 || K < 64 || K % 64 || k_max % 64 || K > k_max || pages < 1 || !fit) {
+    std::printf("usage: cuda_bench planes|planes4 N K ROWS K_MAX [PAGES [KIB,...]]  (ROWS 1..16, K %% 64 == 0, K <= "
+                "K_MAX, K_MAX %% 64 == 0; planes: each spacing ROWS x K values or more; planes4: offsets)\n");
+    return;
+  }
+  header();
+  constexpr size_t kPage = size_t(2) << 20;
+  constexpr int kRandom = 24;
+  // where an NVFP4 stack's round set, or another's, has them on this GPU
+  const size_t where = fp4 ? gemm_tuning_nvfp4_planes_at(g_bench_opts.tuning) : 0;
+  const size_t bytes = scratch_bytes(16, k_max, false, false, true, true, where);
+  const size_t most = *std::max_element(list.begin(), list.end()) + 2 * plane_gap(k_max) * sizeof(bf16);
+  const size_t span = size_t(pages + 1) * kPage + 2 * most + size_t(96) * k_max + bytes;
+  unsigned char* raw = nullptr;
+  CK(cudaMalloc(&raw, span + kPage));
+  unsigned char* region = raw + (kPage - reinterpret_cast<uintptr_t>(raw) % kPage) % kPage;
+  k_fill_bf16<<<1024, 256>>>(reinterpret_cast<bf16*>(region), span / sizeof(bf16), 7u, -1.f, 2.f);
+  // bf16 weights, or NVFP4 codes, block scales and row factors, in copies past the L2
+  std::optional<Weights> W;
+  if (!fp4) W.emplace(Shape{"", N, K}, true);
+  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
+  const size_t copies = fp4 ? std::max<size_t>(1, (512ull << 20) / (qb + sb) + 1) : 0;
+  std::vector<uint8_t*> Q(copies), S(copies);
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaMalloc(&Q[i], qb));
+    CK(cudaMemset(Q[i], 0x11, qb));
+    CK(cudaMalloc(&S[i], sb));
+    CK(cudaMemset(S[i], 0x38, sb));
+  }
+  float *rs = nullptr, *y = nullptr;
+  CK(cudaMalloc(&rs, size_t(N) * sizeof(float)));
+  CK(cudaMemset(rs, 0, size_t(N) * sizeof(float)));
+  CK(cudaMalloc(&y, size_t(16) * N * sizeof(float)));
+  std::vector<Scratch> at;  // a page's: its list's, then its random offsets'
+  uint32_t h = 12345u;
+  for (int p = 0; p < pages; ++p) {
+    unsigned char* page = region + size_t(p) * kPage;
+    const Scratch sc = scratch_carve(page, bytes, 16, k_max, false, false, true, true, where);
+    for (size_t j = 0; j < list.size(); ++j) {  // the first the engine's placement, the rest the list's
+      Scratch s = sc;
+      if (j && fp4) {  // the high plane at page + list[j]
+        s.planes = reinterpret_cast<bf16*>(page + list[j]);
+      } else if (j) {
+        s.planes_gap = list[j] / sizeof(bf16);
+      }
+      at.push_back(s);
+    }
+    for (int i = 0; i < kRandom; ++i) {
+      h = h * 1664525u + 1013904223u;
+      Scratch r = sc;
+      r.planes = reinterpret_cast<bf16*>(page + size_t(h >> 8) % (kPage / 256) * 256);
+      r.planes_gap = size_t(16) * k_max;
+      at.push_back(r);
+    }
+  }
+  std::vector<std::vector<double>> us(at.size());
+  std::vector<size_t> order(at.size());
+  std::iota(order.begin(), order.end(), size_t(0));
+  size_t next = 0;
+  for (int rep = 0; rep < 3; ++rep) {
+    for (size_t i = order.size(); i > 1; --i) {  // a shuffle of its own: the same order on every run
+      h = h * 1664525u + 1013904223u;
+      std::swap(order[i - 1], order[size_t(h >> 8) % i]);
+    }
+    for (size_t i : order) {
+      const Launch L{nullptr, &at[i], &g_bench_opts};
+      us[i].push_back(1e3 * time_ms([&] {
+        if (fp4) {
+          const size_t c = next++ % copies;
+          gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
+        } else {
+          gemm_presplit(W->next(), N, K, y, N, rows, false, L);
+        }
+      }, 48));
+    }
+  }
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+  };
+  const size_t per_page = list.size() + kRandom;
+  std::vector<double> random;
+  for (size_t i = 0; i < at.size(); ++i)
+    if (i % per_page >= list.size()) random.push_back(median(us[i]));
+  std::sort(random.begin(), random.end());
+  const double mean = std::accumulate(random.begin(), random.end(), 0.0) / double(random.size());
+  auto pct = [&](double t) { return 100.0 * (t / mean - 1.0); };
+  const char* table = gemm_tuning_name(g_bench_opts.tuning);
+  const int c = gemm_config(g_bench_opts.tuning, fp4 ? 1 : 0, N, K, rows);
+  if (fp4)
+    std::printf("%d x %d, %d rows, NVFP4 (table %s: configuration %d): us a launch, the median of 3, on %d pages\n", N,
+                K, rows, table ? table : "defaults", c, pages);
+  else
+    std::printf("%d x %d, %d rows (table %s: nt %d, %d warps, unroll %d): us a launch, the median of 3, on %d pages\n",
+                N, K, rows, table ? table : "defaults", kBf16Configs[c].nt, kBf16Configs[c].warps,
+                kBf16Configs[c].unroll, pages);
+  for (size_t v = 0; v < list.size(); ++v) {
+    std::vector<double> t;
+    for (int p = 0; p < pages; ++p) t.push_back(median(us[size_t(p) * per_page + v]));
+    const double m = std::accumulate(t.begin(), t.end(), 0.0) / double(t.size());
+    const double worst = *std::max_element(t.begin(), t.end());
+    const unsigned char* page0 = region;
+    if (fp4)
+      std::printf("  high plane at %4zu KiB%s from each page's start:",
+                  size_t(reinterpret_cast<const unsigned char*>(at[v].plane(0, rows, K, "planes4")) - page0) / 1024,
+                  v ? "" : " (lay_out)");
+    else
+      std::printf("  %4zu KiB apart%s from each page's start:", (v ? list[v] : plane_gap(K) * sizeof(bf16)) / 1024,
+                  v ? "" : " (plane_gap)");
+    for (double x : t) std::printf(" %.2f", x);
+    std::printf("  mean %.2f (%+.1f%%) worst %.2f (%+.1f%%)\n", m, pct(m), worst, pct(worst));
+  }
+  std::printf("  %zu random offsets, planes %zu KiB apart: min %.2f (%+.1f%%) mean %.2f p90 %.2f (%+.1f%%) max %.2f "
+              "(%+.1f%%)\n", random.size(), size_t(32) * k_max / 1024, random.front(), pct(random.front()), mean,
+              random[random.size() * 9 / 10], pct(random[random.size() * 9 / 10]), random.back(), pct(random.back()));
+  for (size_t i = 0; i < copies; ++i) {
+    CK(cudaFree(Q[i]));
+    CK(cudaFree(S[i]));
+  }
+  CK(cudaFree(rs));
+  CK(cudaFree(y));
+  CK(cudaFree(raw));
+}
+
 }  // namespace
 
 namespace flyx::bench {
@@ -2727,8 +3134,15 @@ int main(int argc, char** argv) {
   {
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
-    // The table the engine takes for this device (backend.cpp, option tuning=table).
+    // The table the engine takes for this device (backend.cpp, option tuning=table), or the one named.
     g_bench_opts.tuning = gemm_tuning_auto(prop.name, prop.major * 10 + prop.minor, compiled_arch());
+    if (const char* e = std::getenv("FLYX_BENCH_TUNING"); e && *e) {
+      g_bench_opts.tuning = gemm_tuning_named(e);
+      if (g_bench_opts.tuning < 0) {
+        std::fprintf(stderr, "FLYX_BENCH_TUNING: no tuning table named \"%s\" (%s)\n", e, gemm_tuning_names().c_str());
+        return 2;
+      }
+    }
     // Kernels launch as the engine launches them on this GPU; FLYX_BENCH_PDL=0|1 says otherwise.
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
@@ -2785,11 +3199,12 @@ int main(int argc, char** argv) {
   else if (what == "stream") bench_stream();
   else if (what == "graphs") bench_graphs(argc, argv);
   else if (what == "mt") bench_mt(argc, argv);
+  else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|strata|mlp|w4a4|w12|pick|dots|blocks|"
                 "q8runs|rounds|"
-                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa\n");
+                "round|moe|moepf|cold_dot|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

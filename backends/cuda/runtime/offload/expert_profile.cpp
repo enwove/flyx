@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -73,7 +74,13 @@ size_t file_size_for(const std::vector<ProfileLayer>& layers) {
   for (const auto& layer : layers) size += 16 + sizeof(uint64_t) * layer.scores.size();
   return size;
 }
+
+std::atomic<uint64_t> g_profile_generation{0};
 }  // namespace
+
+uint64_t expert_profile_generation() noexcept {
+  return g_profile_generation.load(std::memory_order_acquire);
+}
 
 uint64_t add_routes(uint64_t a, uint64_t b) {
   return a + std::min(UINT64_MAX - a, b);
@@ -208,6 +215,7 @@ bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprin
       fs::remove(partial, ec);
       return false;
     }
+    g_profile_generation.fetch_add(1, std::memory_order_release);
     *increments = std::move(totals);
     return true;
   } catch (...) {

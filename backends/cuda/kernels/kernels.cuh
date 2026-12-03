@@ -90,7 +90,8 @@ enum AttnImpl : int { kAttnAuto = 0, kAttnSplit = 1, kAttnPerHead = 2 };
 // moe_dp4a; tools/codegen/gen_gemm_tables.py's MOE_DP4A_TYPES says the same): the other types the original tiles
 // alone.  Also those cuda_bench and cuda_op_test exercise.
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
-                                        FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K};
+                                        FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
+                                        FLYX_DT_GGML_NVFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -101,7 +102,8 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     case FLYX_DT_GGML_IQ2_XXS:
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ4_NL:
-    case FLYX_DT_GGML_Q4_K: return true;
+    case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_NVFP4: return true;
     default: return false;
   }
 }
@@ -111,6 +113,22 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
 constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
 // Every weight KernelOptions::warm can warm: its bits.
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
+// The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
+// option moe_nvfp4_rounds): each its own arithmetic contract (numerics.md), never a tuning.
+// The kernels' value is the one a load resolved (resolve_nvfp4_decode: q8 on an NVFP4 expert file unless given, else
+// mma, the value here):
+//   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width;
+//   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
+//                    CPU reproduces;
+//   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
+//                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
+//                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
+// The experts' activation in the 8-bit rounds' kernels (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and
+// __expf; kSituExact situ_exact.h's sequence of rounded binary32 operations, which a CPU reproduces (the CPU path's
+// GPU order, expert_cpu_order=gpu).  Another arithmetic contract, not a tuning.  A load resolves it with the rounds
+// (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
+inline constexpr int kSituFast = 0, kSituExact = 1;
 struct KernelOptions {
   int tuning = -1;            // GEMM tuning table (gemm_tuning_for), -1 = the defaults
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
@@ -177,12 +195,18 @@ struct KernelOptions {
                               // later, where the device fits it); 1: one block a row.  Same bits
   bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
                               // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
+  int moe_situ = kSituFast;   // the experts' activation in the 8-bit rounds and passes of 16 rows or fewer
+                              // (moe_situ_exact): tanhf and __expf, or the CPU-reproducible sequence (kSituExact)
+  int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
+                              // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
+                              // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
-  int moe_nvfp4 = 1;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
+  int moe_nvfp4 = 2;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the
                               // whole pass (MoeScratch::group_rows), the rounds' bits; 0, its 256-row chunks, the same
-                              // bits; 2, NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4 tensor cores where
-                              // they run (moe_w4a4_supported), another arithmetic contract (numerics.md), else as 1
+                              // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
+                              // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
+                              // (numerics.md), else as 1
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
@@ -194,15 +218,59 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
+  int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
+  // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
+  bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
+                                // the stage buffer sized for a whole pass of cold 8-bit inputs
+  bool moe_q8_fast = true;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
+                                // the weighted sums of the down pairs in float4
+  bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
+                                // sm_120a e2m1x2 conversions
+  bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
+                                // experts' ids read once in one batch (group_tasks)
+  bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
+                                // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
+                                // MoE files (numerics.md, moe_pairs_f16)
+  // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
+  bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
+                                   // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
+  bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
+  bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
+  bool attn_gqa_block = true;      // ... a block takes a key/value head's whole query group (each key tile read once)
+  bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
+                                   // logits without a branch a pair
+  bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes): a warp a (row, head), no barriers
+  bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
+  bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
+                                   // a kernel that fits two blocks an SM
+  bool loop_ctrl_up_fuse = true;   // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
+  bool proj_norm_q8 = true;        // ... its q (and global k, v) projections and their companions: the norm writes the
+                                   // 8-bit rows both GEMMs read, staged once
+  bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
+                                   // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
 };
+// Elements from one of the three bf16 planes a 1..16-row GEMM on rows of K values reads to the next, in a session's
+// round set (launch.cu: the rule and what it was measured on).
+size_t plane_gap(int K);
+// scratch_bytes' and scratch_carve's planes_at: the 1..16-row GEMMs' three planes first, that many bytes into the
+// scratch (a multiple of 256), plane_gap(K) apart (a session's round set: 0, or its tuning table's for an NVFP4 stack,
+// gemm_tuning_nvfp4_planes_at), or, kPlanesStaged, among its round staging, one after the other (any other scratch).
+constexpr size_t kPlanesStaged = ~size_t(0);
 // Device scratch for GEMM inputs: the split activations of the 1..16-row
-// GEMMs (three bf16 parts, split_cap elements each) and the bf16 rows of the
-// prefill GEMMs.  The backend owns it: each session one for its rounds, the
-// model one for prefill passes; the kernels of one stream use it in turn.
+// GEMMs (three bf16 planes, plane()) and the bf16 rows of the prefill GEMMs.
+// The backend owns it: each session one for its rounds, the model one for
+// prefill passes; the kernels of one stream use it in turn.
 constexpr int kQ8Tiles = 4096;  // tiles of a prefill GEMM in 8 bits whose runs of K can go side by side
 struct Scratch {
-  bf16* split = nullptr;
-  size_t split_cap = 0;
+  // The 1..16-row GEMMs' three planes, from `planes`: up to planes_rows rows of up to planes_k values each,
+  // plane_gap(K) apart (a session's round set: lay_out), or planes_gap apart where it is set (the other scratches,
+  // one plane after the other; cuda_bench planes, a spacing to time).  Every address in them comes from plane().
+  bf16* planes = nullptr;
+  int planes_rows = 0, planes_k = 0;
+  size_t planes_gap = 0;
+  // The i-th plane (0 the high parts, 1 the middle ones, 2 the low ones) of `rows` rows of K values, a row every K
+  // values; aborts where the scratch holds no such rows (a sizing bug in the backend; `what`: the kernel that asked).
+  bf16* plane(int i, int rows, int K, const char* what) const;
   bf16* abuf = nullptr;
   size_t abuf_cap = 0;
   // GEMMs on GGML block weights (gemm_blocks.cu): 1..16 rows as binary16 in pairs of rows (pairs_cap values),
@@ -261,14 +329,16 @@ struct Scratch {
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
 // (one layout does both; memory too small is a bug and aborts).  q8_parts:
 // room for the runs of K of prefill GEMMs in 8 bits side by side (else they
-// take them in turn).  scratch_carve() does no device work; scratch_in()
-// also sets the tiles' counters to zero, which memory that starts zeroed
-// already has.
+// take them in turn).  planes_at: where the 1..16-row GEMMs' planes lie (a
+// session's round set's first, carved where its arena starts: build_seq).
+// scratch_carve() does no device work; scratch_in() also sets the tiles'
+// counters to zero, which memory that starts zeroed already has.
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
-                     bool need_q4 = true);
+                     bool need_q4 = true, size_t planes_at = kPlanesStaged);
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                      bool need_glu = true, bool need_q4 = true);
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false);
+                      bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
+                   size_t planes_at = kPlanesStaged);
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // silu(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives.
 struct RoundGlu {
@@ -442,6 +512,9 @@ int gemm_tuning_for(const char* device_name, int cc, bool* by_arch = nullptr);
 int gemm_tuning_named(const char* name);
 std::string gemm_tuning_names();
 const char* gemm_tuning_name(int tuning);
+// Bytes into a session's round set's scratch where an NVFP4 stack's 1..16-row GEMMs' planes start on this table's
+// GPU (its nvfp4_planes_kib; 0 without a table or where it says none): those GEMMs read the high plane alone.
+size_t gemm_tuning_nvfp4_planes_at(int tuning);
 // Whether tuning table `tuning` has its kernels compiled for compute capability `cc` (always true with FLYX_TUNE_CANDIDATES).
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
@@ -1047,16 +1120,44 @@ struct PleWindow {
   size_t w_stride, r_stride;
 };
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st);
+void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st, float scale = 1.f);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y, cudaStream_t st);
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
                   int snap, int snap_rows, cudaStream_t st);
 void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
-constexpr int kIndexTile = 8;
-// Whether indexed_attention's kernels take an indexer of `heads` heads of `dim` dims (a key in a warp, 8 values a
-// lane: dims at most 256; a tile's queries in 48 KB of shared memory).
+// QSA (qsa_*, indexed_attention): rows a tile scores and selects at once (kIndexTile, at most kIndexTileMax where the
+// scores' buffer takes them), the splits of the decode attention, and the chunks of the 2-stage select (past
+// kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
+// misses and the session's spill cells hold that many rows' groups.
+constexpr int kIndexTile = 64;
+constexpr int kIndexTileMax = 128;
+constexpr int kQsaCacheTile = 8;
+constexpr int kQsaDecodeSplits = 32;
+constexpr int kQsaSelectChunks = 32;
+constexpr int kQsaSelectSplitMin = 16384;
+
+enum IndexPrec : int { kIndexFp32 = 0, kIndexFp16 = 1, kIndexFp8 = 2 };
+
+// Materialized QSA indexer state: completed groups [0..max_groups) hold pooled, normalized, rotated keys in `groups`
+// (fp32, fp16, or e4m3 with per-group float32 `group_scales`); `raw` is a fixed-size ring (multiple of ix.group)
+// holding raw unpooled keys + 3 rotary coords for the current incomplete group, active pass rows, tree drafts, and
+// rollback window.
+struct IndexCache {
+  void* groups = nullptr;
+  float* group_scales = nullptr;
+  float* raw = nullptr;
+  int raw_ring = 0;
+  int max_groups = 0;
+  int prec = kIndexFp32;
+};
+
+constexpr size_t qsa_select_scratch_bytes(int max_rows, int keep) {
+  return size_t(max_rows) * kQsaSelectChunks * (size_t(keep) * (sizeof(float) + sizeof(int)) + sizeof(int));
+}
+
+// Whether QSA kernels take an indexer of `heads` heads of `dim` dims (dims at most 256).
 bool index_fits(int heads, int dim);
 struct SparseIndex {
   int dim, heads, group, keep, rot;
@@ -1065,13 +1166,175 @@ struct SparseIndex {
   const float *qn, *kn;
   float eps, offset;
 };
-void indexed_attention(SparseIndex index, float* proj, float* keys, float* scores, int score_stride,
+// A QSA layer's K/V in host memory, read by selection (qsa_cache.cu): every position in page-locked host memory
+// (host_k, host_v: [cap][nkv][hd] binary16 or e4m3; host_ks, host_vs: FP8 scales [cap][nkv], null for binary16), and
+// on the device the KvRef the layer writes and its attention reads: positions [0, sink) whole, then `slots` slots of a
+// group's positions each, then a ring of `tail` cells (KvRef::slot_of: ring = sink + slots * group + tail, ring_pad
+// = slots * group).  map (group_to_slot, [cap / group + 1]): the cell of group g's first position where g is cached
+// or below sink, -2 - its first cell in `spill` where the tile reads it there (no slot left: spill, the session's,
+// holds a tile's groups past the slots, kQsaCacheTile * keep at most), else -1; owner and stamp a slot's group (-1:
+// none) and the tile that last read it.  The ring holds a
+// pass's rows, what qsa_flush has not yet copied to host memory, and before P->position as many positions as the rows
+// of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
+// read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
+// first row's position and selected groups, trace_cap tiles round.
+// QSA host store modes: auto (-1, resolves by qsa_store_resolve: q4_0 over a binary16 cache, exact over an FP8 one),
+// exact (0), sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32 vals),
+// k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated: E2M1
+// codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
+// (docs/prior-art.md).
+constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3,
+              kQsaStoreNvfp4 = 4;
+__host__ __device__ inline bool qsa_store_packed(int mode) {
+  return mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4;
+}
+// auto: q4_0 over a binary16 cache (power-of-two head dims 32..256; exact otherwise); exact over an FP8 cache, whose
+// own rounding the 4-bit store would add to (docs/design/numerics.md: Flash-Next's KL with FP8 K/V and q4_0 or k8v4
+// past the owner's bar at 256K, with exact under it).
+inline int qsa_store_resolve(int opt_mode, int hd, bool fp8) {
+  const bool valid_hd = hd >= 32 && hd <= 256 && (hd & (hd - 1)) == 0;
+  if (opt_mode == kQsaStoreAuto) return valid_hd && !fp8 ? kQsaStoreQ4_0 : kQsaStoreExact;
+  return opt_mode;
+}
+__host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, bool fp8) {
+  if (mode == kQsaStoreQ4_0) return nkv * (hd / 32) * 18;
+  if (mode == kQsaStoreK8V4) {
+    if (fp8) return nkv * hd;
+    const int blk = hd >= 64 ? 64 : hd;
+    return nkv * (hd / blk) * (2 + blk);
+  }
+  return nkv * hd * (fp8 ? 1 : 2);
+}
+__host__ __device__ inline int qsa_host_v_row(int mode, int nkv, int hd, bool fp8) {
+  if (mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4) return nkv * (hd / 32) * 18;
+  return nkv * hd * (fp8 ? 1 : 2);
+}
+// Reuse distances of a tile's groups that the cache keeps (not below sink, not in the ring's window): how many tiles
+// since the group was last selected, in log2 buckets (bucket b: [2^b, 2^(b+1)) tiles), groups never selected before
+// apart (cold); a round's tiles and a prompt pass's apart.  The working sets they give price the cache
+// (qsa_round_bytes, qsa_prompt_bytes).
+constexpr int kQsaReuseBuckets = 24;
+struct QsaCtl {
+  int hand, now, host_hi, n_miss, done;  // now: the tiles prepared
+  int round;                             // the tile is a round's (a pass of at most wide_rows rows)
+  int n_spill;                           // the tile's groups in spill
+  // Groups found and missed (fetched into slots, or into spill: overflow); positions copied to host memory; of those,
+  // the rounds' tiles and what they missed.
+  unsigned long long hits, missed, overflow, flushed;
+  unsigned long long round_tiles, round_missed, round_overflow;
+  unsigned long long reuse[kQsaReuseBuckets], reuse_cold, reuse_n;
+  unsigned long long prompt_reuse[kQsaReuseBuckets], prompt_cold, prompt_n, prompt_tiles, prompt_rows;
+};
+struct QsaCache {
+  void *host_k = nullptr, *host_v = nullptr;
+  float *host_ks = nullptr, *host_vs = nullptr;
+  int *map = nullptr, *owner = nullptr, *stamp = nullptr;
+  int* misses = nullptr;  // [kQsaCacheTile * keep]: a tile's missed groups, then their slots (placed)
+  int* placed = nullptr;   // a miss's slot, or -2 - its group's place in spill
+  KvRef spill;             // device cells, kQsaCacheTile * keep groups (null k: none)
+  QsaCtl* ctl = nullptr;
+  int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
+  int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
+  int nkv = 0, row = 0;            // bytes a position of device k (and of v)
+  int host_k_row = 0, host_v_row = 0;  // bytes a position of host_k and host_v (packed when qsa_store_packed(host_store))
+  int host_store = 0;    // qsa_host_store: query-relative exact window (p < sink || p >= q - exact_window exact; else rounded)
+  int exact_window = 0;  // W = keep * group when host_store != 0 (0 when host_store == 0)
+  int* trace = nullptr;
+  int trace_cap = 0;
+  int* last = nullptr;  // [cap / group + 1]: the tile that last selected group g (0: none), for the reuse distances
+  __host__ __device__ bool packed_host() const { return qsa_store_packed(host_store); }
+  // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
+  __host__ __device__ int ring_window(int reach) const {
+    const int w = tail - (reach > wide_rows ? reach : wide_rows) - group;
+    return window > 0 && window < w ? window : w;
+  }
+};
+// Query-relative exact window for qsa_host_store (host_store == 0: disabled, zero extra work).
+// When host_store != 0: for query at absolute position q attending to position p,
+//   p < sink || p >= q - window  -> exact (device ring / sink),
+//   sink <= p < q - window       -> store-rounded (cache slot / far spill, or on-the-fly rounded fallback).
+// round_fallback: set when a narrow/round pass may attend to an uncached position in [sink, q - window)
+// (e.g., rows > window - group + 1 on tiny models or direct calls without group_to_slot).
+struct QsaExactWindow {
+  int sink = 0;
+  int window = 0;
+  int host_store = 0;
+  bool round_fallback = false;
+};
+// Before a pass writes (its rows take ring cells that positions before it may hold) or after (a prompt pass, whose
+// rows are final): the positions [host_hi, P->position + add) from the device cells to host memory; a position below
+// host_hi (a rewind) drops the cached groups from it on first.  host_hi is then P->position + add + coming: the
+// `coming` positions past them the caller copies to host memory itself (flyx_seq::qsa_copy), ordered before anything
+// reads them there.
+void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st);
+// Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
+// into slots (from host memory), map updated (rows first .. first + n, n at most kQsaCacheTile, of a pass of `reach`
+// rows past P->position; `selected` those rows').  With host_store != 0, fetches every selected group with any position
+// in [sink, q - exact_window) (up to host_hi) into the cache slot or spill cell (decoding packed host_k/host_v when
+// packed_host(), else rounding), leaving the exact device ring untouched.
+void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
+                 const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
+// host_hi = pos (a rewind, a restore, a snapshot loaded: position pos); `pos` 0 forgets every cached group.
+void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st);
+// The map and the slots as allocated: no group cached, host_hi 0.
+void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
+// Prefill staging map for groups covering [0, base): groups below `sink` map in place to device `kv` (g * group),
+// groups from `sink` up to `base` map into the staged `far` buffer (-2 - (g * group - sink)).
+void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st);
+// Apply qsa_store_round to staged prefill positions [pos_lo, pos_hi) in `dst` (at row `pos - c.sink`), reading
+// in-place from `dst` when !from_ring or from `src_kv.slot_of(pos)` when from_ring (same-pass rows with R > W).
+void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
+                     cudaStream_t st);
+// Encode exact GPU ring rows [pos_lo, pos_hi) into packed contiguous device staging buffers (enc_k / enc_v) for
+// async D2H DMA on qsa_side.st.  For k8v4 + fp8, K is copied as native FP8 (only V is WHT+Q4_0 encoded).
+void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, int pos_lo, int pos_hi, cudaStream_t st);
+// The unstaged fetch's reads alone, for measuring their rate (qsa_fetch_rate): n rows of row_bytes from mapped host
+// memory at rows[i] * row_bytes, lanes on consecutive lane_bytes-byte elements (2 or 1), into dst in order.
+void qsa_fetch_probe(const void* host, void* dst, const int* rows, int n, int row_bytes, int lane_bytes,
+                     cudaStream_t st);
+// Decode `count` packed host rows staged on device (`src_k`, `src_v`) into `dst` starting at row `dst_row_off`
+// (scales dst.ks/dst.vs already copied to dst when fp8).  When skip_k is true (k8v4 + fp8 where K was DMA'd directly
+// into dst.k), only V is decoded.
+void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, const void* src_v, int dst_row_off,
+                      int count, bool skip_k, cudaStream_t st);
+
+// Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
+// newly completed groups into `cache.groups`.
+void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
+                     const TreeRows* tree, cudaStream_t st);
+// Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
+// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order.
+void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
+                          int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                          bool prefill_tc = false, void* select_scratch = nullptr);
+// Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
+// K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
+// `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
+// -2 - group_to_slot[g] + pos % group in `far` (QsaCache::spill) where it is <= -2; every other position (a group
+// mapped -1, the rows' own, the trailing partial group, every position without a map) at kv.slot_of(tree_slot(pos)).
+// With exact_win.host_store != 0: positions p < exact_win.sink or p >= q - exact_win.window read exact kv.slot_of;
+// positions sink <= p < q - exact_win.window read store-rounded values from group_to_slot/far (or on-the-fly fallback).
+// Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
+// takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
+// kernel (no tree).
+void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
+                            const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
+                            const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
+                            bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
+                            QsaExactWindow exact_win = {});
+// Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
+// each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
+// and cache->spill.
+void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
-                       int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-// The raw index keys of `rows` rows of a prompt pass (no tree) and their rotated indexer queries, as indexed_attention
-// writes them, for rows that attend to every position before them.
-void index_keys(SparseIndex index, float* proj, float* keys, int rows, const DevParams* p, cudaStream_t st);
-void compact_index(float* rows, int width, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+                       int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                       int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr);
+// Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
+void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
+// Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
+void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
 
 // Attention input prep for one projection output row block:
 //   qkv rows: [q heads (nh*hd) | other (skip) | k (nkv*hd) | v (nkv*hd)] at the given column offsets.
@@ -1305,19 +1568,24 @@ struct GdnBufs {
   size_t slot_stride = 0;  // floats between slots (0 = prefill)
   int rows_cap = 0;
   GdnDims d{};
+  float* qn = nullptr;     // external normalized-q scratch for rounds (never replayed); null = in-slot (prefill)
   __host__ __device__ size_t o_v() const {
     if (slot_stride) return size_t(rows_cap) * d.C();
     const size_t max_chunks = size_t(rows_cap + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
     return max_chunks * size_t(d.nv) * (2 * kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
   }
   __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.nv * d.dv; }
-  __host__ __device__ size_t o_kn() const { return o_qn() + size_t(rows_cap) * d.nk * d.dk; }
+  __host__ __device__ size_t o_kn() const {
+    return o_v() + size_t(rows_cap) * d.nv * d.dv + (slot_stride ? 0 : size_t(rows_cap) * d.nk * d.dk);
+  }
   __host__ __device__ size_t o_beta() const { return o_kn() + size_t(rows_cap) * d.nk * d.dk; }
   __host__ __device__ size_t o_g() const { return o_beta() + size_t(rows_cap) * d.nv; }
   __host__ __device__ size_t floats() const { return o_g() + size_t(rows_cap) * d.nv; }
-  static GdnBufs prefill(int rows, GdnDims dims) { return {nullptr, 0, rows, dims}; }
+  __host__ __device__ float* qn_ptr(float* slot) const { return qn ? qn : slot + o_qn(); }
+  __host__ __device__ const float* qn_ptr(const float* slot) const { return qn ? qn : slot + o_qn(); }
+  static GdnBufs prefill(int rows, GdnDims dims) { return {nullptr, 0, rows, dims, nullptr}; }
   static GdnBufs round(int rows, GdnDims dims) {
-    GdnBufs b{nullptr, 1, rows, dims};
+    GdnBufs b{nullptr, 1, rows, dims, nullptr};
     b.slot_stride = (b.floats() + 3) / 4 * 4;
     return b;
   }
@@ -1804,6 +2072,15 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
                const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st,
                int cfg = -1, bf16* glu = nullptr, float* glu_amax = nullptr, bf16* y16 = nullptr);
 
+// ---- Q8_0 prefill GEMM on 8-bit inputs with TMA loads (sm_120a; KernelOptions::q8_tma) ----
+// Whether this build has it and the device runs it (compute capability 12.x).
+bool gemm_q8_0_tma_supported();
+// y [M][ldy] (=|+=) A W^T: A the rows in 8 bits (codes [M][K], float32 scales [M][K/32]), W Q8_0 (codes [N][K],
+// binary16 scales [N][K/32]); K added up in `runs` runs of whole 256-value windows (gemm_blocks_q8_runs), the bits of
+// k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
+bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
   float survival;
@@ -1866,19 +2143,33 @@ void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_
 // Block Attention Residuals depth-wise mixing (ops/attnres/ref.h):
 //   bank [n_blocks, rows, H] (may be null when n_blocks == 0), cur [rows, H], queries [n_queries, H]
 //   -> out [n_queries, rows, H] (query-major so each query's output is contiguous [rows, H]).
+// lean (option attn_res_lean, passes of more than 16 rows): groups of four queries the same bits from a kernel that
+// fits two blocks an SM.
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,
-                  int H, float* out, cudaStream_t st);
+                  int H, float* out, cudaStream_t st, bool lean = false);
 
 // Cross-pass loop gate controller prep and apply (ops/attnres/ref.h):
 //   prep:  cat_out [rows, 2*H] = [rmsnorm(cur, 1e-6) | rmsnorm(msg, 1e-6)]
 //   apply: out [rows, H] = cur - tanh(forget) * cur + tanh(gain) * msg  (out may alias cur)
 //   apply_norm: fused prefill apply + downstream rmsnorm -> y (exact k_rmsnorm 512-thread sum order)
 void loop_ctrl_prep(const float* cur, const float* msg, int rows, int H, float* cat_out, cudaStream_t st);
+void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf16* cat_out, cudaStream_t st);
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
-                     int ld_forget, int rows, int H, float* out, cudaStream_t st);
+                     int ld_forget, int rows, int H, float* out, cudaStream_t st, bool fast = false);
 void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
-                          float* y, int ldy, cudaStream_t st);
+                          float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+// Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
+// takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
+bool loop_ctrl_up_apply_takes(const float* gate, const bf16* W, const float* cur, const float* msg, const float* out,
+                              int rank, int rows, int H, const Launch& L);
+// The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one
+// kernel: out [rows][H] (may alias cur), the bits of gemm + loop_ctrl_apply.
+void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float* cur, const float* msg, int rows,
+                        int H, float* out, cudaStream_t st);
+// loop_ctrl_apply_norm's norm on rows v [rows][H] the apply already wrote: its bits.
+void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
+                         float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {
@@ -1920,7 +2211,8 @@ struct ShortConvLayer {
 void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, float* win, size_t win_stride,
                     int in_sel, int next_sel, int skip, float* replay, size_t replay_stride, int replay_sel,
                     int ch_off, int ch_total, int C, int conv, int n_heads, const DevParams* P, int rows, float* out,
-                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr);
+                    int ldo, cudaStream_t st, bool accumulate = false, const float* res_src = nullptr,
+                    bool fast = false);
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
                     int out_sel, int replay_sel, int channels, int conv, const DevParams* P, int rows,
                     const int* rows_dev, bool skip_if_noop, cudaStream_t st);
@@ -1969,7 +2261,8 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
-                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr);
+                   cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr,
+                   bool warp_heads = false);
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
@@ -2009,6 +2302,9 @@ struct MoeScratch {
   MoeTask* tasks = nullptr;    // [max(chunk_rows, group_rows) * max_top_k] (compacted per-expert BM-row tiles)
   int* n_tasks = nullptr;      // [1]
   float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]
+  // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
+  // pair element i at half i.  Every producer of the pass writes them so and its sum reads them so.
+  __half* down16 = nullptr;
   // The q8 planes and bf16_a alias one buffer. Each view has its own capacity.
   int8_t* q8_a = nullptr;      // [q8_capacity()]
   float* q8_d = nullptr;       // [q8_capacity() / 32]
@@ -2046,9 +2342,10 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 // the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): SiTU (fuse) or
 // both raw columns of each output; else the raw columns [pairs][ld_out] (gate|up) or the down projection into
 // down_buf's rows (is_down).  K % 128 == 0.
+// out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, float situ_beta, float situ_linear_beta, bool fuse, float* out, int ld_out,
-              const MoeScratch* sc, int max_tiles, const Launch& L);
+              const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2079,8 +2376,9 @@ void l2_warm(const L2Ranges& r, cudaStream_t st);
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
                bool force_generic = false);
+// exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
-               cudaStream_t st);
+               cudaStream_t st, bool exact = false);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:
 // output columns a warp (gate/up pairs where the activation is fused) and K/32 units a lane has in flight; columns 0
 // and units 0, the original tiles, which every block type compiles (kMoeDp4aTypes compile the others).  _name:
@@ -2103,7 +2401,26 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
 // options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
+// The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
+inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
+// The kernels NVFP4 experts take in a call of `rows` rows (kNvfp4Rounds*): option moe_vec's vector kernels at every
+// width; else KernelOptions::moe_nvfp4_rounds for a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
+// (Launch::pass_rows where the caller names it, else the call's rows), so plain decoding, verification and the passes
+// that compute as rounds share one order (numerics classes R and K); a longer prompt pass the tensor cores.
+// moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
+int moe_nvfp4_rounds_kind(const Launch& L, int rows);
+bool moe_nvfp4_vec(const Launch& L, int rows);
+// Whether a call of `rows` rows over W computes the activation as situ_exact.h does: option moe_situ=exact, W's rounds
+// on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8), in a round (Launch::round_rows) or a pass of 16 rows
+// or fewer, the rows the CPU path computes too; situ_rows takes it for the unfused rows of such a call.
+bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
+// An NVFP4 ExpertMat as the packed 8-bit block type the q8 rounds take (FLYX_DT_GGML_NVFP4: its Q plane the payload,
+// its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
+// in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
+ExpertMat nvfp4_q8_view(const ExpertMat& W);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
+// The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
@@ -2124,8 +2441,14 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
 // the ones this GEMM would group (0: group them here).
 // q8_ready: sc->q8_a/q8_d/q8_s already holds the staged 8-bit activations (e.g. from swiglu_moe_q8).
 // Reduce unweighted GPU and CPU slots in the router's original order.
+// pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st);
+                   bool accumulate, cudaStream_t st, bool fast = false, const __half* pairs16 = nullptr);
+// Option moe_pairs_f16: whether every expert kernel a prompt pass of pass_rows rows takes for down projections of this
+// format writes its pairs in binary16 (NVFP4 experts on NVFP4 inputs, moe_nvfp4=2's W4A4 kernel; Q8_0 experts on
+// moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).
+bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int top_k, int H, int K,
+                      const MoeScratch* sc, const Launch& L);
 void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
               const bf16* act_bf16 = nullptr, int grouped = 0, bool q8_ready = false);
@@ -2184,11 +2507,26 @@ struct HybridPublish {
   int slot = 0;
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
-  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type
-  const uint8_t* payload = nullptr;   // the gate|up weights (ExpertMat::blk) and an expert's bytes and scales in them
-  const uint16_t* scales = nullptr;
+  const float* xf = nullptr;        // NVFP4 (cpu_gate_up_f32): the round's float32 inputs [rows][K] instead
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
+  // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each.
+  const uint8_t* payload = nullptr;
+  const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
   const float* gains = nullptr;       // ExpertMat::rs
+  // Separately stored up weights (up_dtype != 0; N = 2*I, gate and up each hold I rows).
+  int up_dtype = 0;
+  const uint8_t* up_payload = nullptr;
+  const void* up_scales = nullptr;
+  size_t up_expert_payload = 0, up_expert_scales = 0;
+  const float* up_gains = nullptr;
+  // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
+  int down_dtype = 0, down_N = 0, I = 0;
+  float situ_beta = 0.f, situ_linear_beta = 0.f;
+  const uint8_t* down_payload = nullptr;
+  const void* down_scales = nullptr;
+  size_t down_expert_payload = 0, down_expert_scales = 0;
+  const float* down_gains = nullptr;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
@@ -2203,27 +2541,52 @@ struct HybridFinish {
   const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
-  const uint8_t* W = nullptr;    // the gate|up weights (ExpertMat::blk.data, .scales, .rs)
+  const float* xf = nullptr;     // NVFP4: the round's float32 inputs [rows][K]
+  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
   const uint16_t* D = nullptr;
+  const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
+  const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8)
+  const uint16_t* D_up = nullptr;
+  const float* RS_up = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
+  int col_off = 0;               // unfused mailbox column offset (0 for stacked or gate, I for separately stored up)
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
+  bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type).
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the CPU computes (cpu_gate_up_type); NVFP4
+// takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
+// Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d only when visit->late != 0.
+void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
+                          int pairs, cudaStream_t st);
+// Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
+void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
+// published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
+// `cold` is written (expert_cpu_handoff: the sum is queued before the CPU computes), then reads `cold` uncached.
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st);
+                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
+                    const uint32_t* published = nullptr, uint32_t generation = 0);
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
 void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
 
+// What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
+// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;
+  // Option moe_stage_once: the caller's record of what the stage buffer holds of this projection's inputs, shared by
+  // the bank calls of one projection of one layer, which all read the same rows (gate|up the normed rows, down the
+  // activations).  A call that takes its rows in one chunk stages nothing when an earlier call left them whole in the
+  // form it reads; every staging updates the record.  null: each call stages its own (the same values either way).
+  MoeStaged* staged = nullptr;
 };
 struct BankDispatch {
   BankRange range;

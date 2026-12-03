@@ -26,6 +26,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -36,8 +37,12 @@
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
+#include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
+#include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -112,6 +117,8 @@ inline void destroy_side(SideStream& s) {
 //                         it its rank divides into), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (one-lane ranks)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
+//   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
+//                         ~1/4 memory; fp16: half memory; fp32: exact)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
@@ -137,6 +144,14 @@ inline void destroy_side(SideStream& s) {
 //                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
 //                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
 //                         (copy_ring_buys), whole copies elsewhere
+//   copy_calendar=0       the copy ring as fixed buffers, the stage lane starting each staging's first copy at
+//                         once, its copies whole (as before the calendar).  The default (1): the copy ring's bytes as
+//                         one ring of positions (runtime/copy_calendar.h): a pass's chunks placed first-in first-out
+//                         in read order, as many in flight as the bytes hold, each waiting for the last item that
+//                         wrote its positions; the stage lane (copies and stage_dma's windows) started strictly in
+//                         read order; its copies in pieces of copy_dma_us=N microseconds of the lane's measured rate
+//                         (150; 0: whole); copy_lead=N: chunks of up to a ring's Nth (0: a fixed buffer's); the same
+//                         bits either way
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
 //                         exactly (4096; 0: its whole cache on the device, every position exact) and the others
@@ -144,6 +159,12 @@ inline void destroy_side(SideStream& s) {
 //                         for: none, then its first mtp_sink=N exactly, 64);
 //                         mtp_ring=0: its cache a slot a position, not a ring (tests)
 //                         dflash_ring=0: a sliding-window DFlash2 cache flat, not a ring (tests)
+//   qsa_host=auto|0|1     a QSA layer's K/V in host memory, its selected groups read through a device cache
+//                         (auto: where the layout puts positions in host memory, the cache as large as its device
+//                         positions); ablations: qsa_slots=N the cache's groups (at least 8 x the layer's kept
+//                         groups), qsa_window=N at most N positions before a pass read in its ring, qsa_protect=N
+//                         tiles a group read lately stays; qsa_stats=1 its counts printed when a session ends,
+//                         qsa_trace=N its last N tiles' selections written to qsa-trace-kvK.bin
 //   strata_denom=N strata attention refines one pair of positions in N a row (default 16 with
 //                         a 2-bit copy, 64 with more; 0: none, the copy alone), at least strata_least=N pairs (32),
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
@@ -170,6 +191,13 @@ enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
+  bool ddr_probe = false;
+  int bus_bill = 0;  // measure one fixed-width round per this many decode launches
+  // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
+  // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc
+  // of a slot: 14-67 ms for Inkling-2-Mini's 107-205 MiB).  0: each slot at its first checkpoint.  The bytes are the
+  // ones the session's budget counts already (dry_host_bytes); the bits are the same.
+  int checkpoint_ahead = 0;
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
@@ -202,12 +230,66 @@ struct BackendOptions {
   bool keep_expert_archive = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
+  // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
+  // this many rows in turn, a layer's weights and an offloaded MoE's cold experts read once a pass; 0: off;
+  // kLayerMajorAuto ("auto"): the sub-passes' rows chosen for the pass the engine sizes (prefill_rows_like).
+  int prefill_layer_major = 0;
+  // The CPU path's staged banks of cold experts: at most this many experts each (0: about 128 MiB of them).
+  int expert_bank_experts = 0;
+  // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
+  // dots (cold_q8.cpp); 0 keeps the generic cold dots.  The expert_cpu_* options but expert_cpu_order are on by default:
+  // they apply only where the CPU path runs.
+  bool expert_cpu_kernels = true;
+  // ... and their order (option expert_cpu_order): llama.cpp's CPU arithmetic, as Basalt's RAM experts (ggml), or the
+  // GPU's q8 rounds' (gpu: the GPU's 8-bit groups, 32 lanes, the xor tree), whose output equals the mapped path's at
+  // every placement under moe_nvfp4_rounds=q8 and moe_situ=exact.  Another arithmetic contract.  auto (the default)
+  // leaves it to resolve_nvfp4_decode: gpu on an NVFP4 expert file under q8x, else ggml.
+  bool expert_cpu_gpu_order = false;
+  // Under expert_cpu_order=gpu with the bank archive kept, compute cold NVFP4 and Q8_0 experts directly from the bank
+  // planes and drop ColdMatrix::data (the duplicate GGUF-block copy).  Bit-identical to expert_cpu_planes=0, which
+  // keeps the copy (for comparison).  On by default: the same bits, no slower anywhere measured, and the cold experts
+  // held once (a pageable copy Windows paged out after the load, the first request then decoding at half speed).
+  bool expert_cpu_planes = true;
+  // The load estimate reports every split that leaves cold experts to the CPU as moving the tokens (cpu_experts), as
+  // before q8x made them placement-invariant: the engine's refusal beside a drafter at another split, for tests.
+  bool expert_split_strict = false;
+  // moe_nvfp4_rounds (or moe_vec_rounds), moe_situ and expert_cpu_order given by name: auto, the default, leaves each
+  // to resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file q8x.
+  bool nvfp4_rounds_given = false, moe_situ_given = false, expert_cpu_order_given = false, moe_pairs_f16_given = false;
+  // The CPU cold-expert path places each layer's resident experts from the local decode profile at load (expert_profile
+  // names its folder): 1 within each layer's count, 2 the layers' counts from it too (the uniform split's bytes, by
+  // routes a byte), 3 (the default) the same by routes (the fewest bytes the CPU reads); 0 keeps the path's own
+  // placement (IDs in order, then prompt routes between sessions).
+  int expert_cpu_profile = 3;
+  // The CPU cold-expert path's own workers (cold_pool.h): a visit's gate|up and down in one batch of small tasks the
+  // threads claim, spinning spin_us after a batch before they sleep; expert_threads sets their number (0: the physical
+  // cores within the affinity and a CPU quota).  0 keeps RowPool.
+  bool expert_cpu_pool = true;
+  int expert_cpu_spin_us = 2000;
+  // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
+  // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
+  bool expert_cpu_handoff = true;
+  // ... and a decode round's visits leave that host side to a thread of its own (cold_driver.h), so the round's launch
+  // returns once its GPU work is queued and the engine reads the round before while the CPU computes this one.
+  bool expert_cpu_driver = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off).  share: the percent of a visit's host experts the CPU takes (-1: online-tuned from half; -2: the measured
-  // take); threads: its workers (0: the cores but one, at most 16; explicit values capped at 64); wait_us: how long a
-  // round waits for them before computing those experts itself.
-  bool expert_hybrid = false;
-  int expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // off, 1 gate|up, 2 whole pairs).  share: the percent of a visit's host experts the CPU takes (-1: online-tuned
+  // from half; -2: the measured take); threads: its workers (0: the cores but one, at most 16; explicit values capped
+  // at 64); wait_us: how long a round waits for them before computing those experts itself.
+  int expert_hybrid = 0, expert_hybrid_share = -1, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // expert_hybrid_mode: 0 auto (where the load hands visits either way, gate|up or whole pairs, the online take
+  // chooses the mode per row class, starting from expert_hybrid's), 1 fixed (expert_hybrid's mode throughout).
+  int expert_hybrid_mode = 0;
+  // NVFP4 expert offload's path (runtime/offload/expert_path.h): 0 auto (the default: chosen per machine from its
+  // measured link and CPU rates where the offloaded experts are mostly NVFP4, else as expert_direct and expert_hybrid
+  // say), 1 mapped, 2 hybrid (mapped with part of gate|up on the CPU), 3 cpu (the CPU cold-expert path); the option's
+  // exact is 1 or 2 once parsed (parse_options: the GPU's bits under the rounds the options name).  Under auto,
+  // expert_direct or expert_hybrid given by name decide as before.  expert_path_cache: the machine's measured rates
+  // between loads (auto, 0 or a folder).
+  int expert_path = 0;
+  std::string expert_path_cache = "auto";
+  bool expert_path_chosen = false;  // auto chose the path from the machine's rates (resolve_expert_path), not an option
+  bool expert_direct_given = false, expert_hybrid_given = false;
   int gpu_experts = INT_MAX;  // resident expert IDs [0, gpu_experts) at each MoE layer
   bool packed_blocks = true;     // blocks=bf16 clears it
   int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
@@ -217,6 +299,20 @@ struct BackendOptions {
   int wide = 0;                  // wide=auto (0: wide lookup rounds where the GPU has room, open_model), 0 (1), 1 (2)
   int strata_copy_slots = 2;
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
+  // copy_calendar (default on; 0: the fixed buffers): the copy ring as one ring of positions, the stage lane in read
+  // order (runtime/tiers.cpp); copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions);
+  // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
+  bool copy_calendar = true;
+  int copy_lead = 0, copy_dma_us = 150;
+  // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 69,
+  // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
+  // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
+  const volatile int32_t* cpu_cap = nullptr;
+  std::string cpu_brand;
+  int cpu_quota_milli = 0;
+  // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
+  // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
+  uint64_t host_room = 0;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
   // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
@@ -225,7 +321,23 @@ struct BackendOptions {
   //   off:  always pin all host K/V via cuMemCreate/cudaHostAlloc.
   PageableKvMode pageable_kv = PageableKvMode::automatic;
   int pinned_host_mb = -1;  // override pinned host budget in MiB (-1: query DXGI NON_LOCAL on Windows, unlimited else)
+  // A QSA layer's K/V (KvBuf::qsa, qsa_cache.cu): qsa_host=auto in host memory where the layout puts positions there
+  // (its device part short of the context), 1 always, 0 never.  Ablations and diagnostics: qsa_slots=N the device
+  // cache's groups (0: as the layout's device positions give, at least the layer's keep);
+  // qsa_window=N at most N positions before a pass read in the ring (0: what it holds); qsa_protect=N tiles a group
+  // read lately stays (0: the hand takes any slot the tile does not read); qsa_stats=1 prints each layer's cache
+  // counts when its session ends; qsa_trace=N writes its tiles' selections.
+  int qsa_host = -1, qsa_slots = 0, qsa_window = 0, qsa_protect = 0;
+  int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
+  bool qsa_stats = false;
+  int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
+  int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto: qsa_store_resolve)
+  bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
   strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
+  // Where the load's strata advice has nothing to measure (the switch at its floor, or no depth worth measuring) but
+  // rounds past the switch read the copy: 1 launches the probe's kernels once at load all the same (the unpriced
+  // warm-up), so their modules load there and not in a request's first round past the switch.
+  int strata_warm = 1;
 };
 // The core's placement trial is authoritative over a backend default.
 inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* out) {
@@ -238,6 +350,11 @@ inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* 
 }
 
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
+// The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
+// ledger's threads but its lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's (RowPool::default_threads,
+// within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+int hybrid_pool_threads(const BackendOptions& o);
+size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
 // The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
@@ -330,6 +447,8 @@ struct RowBufs {
   float *post_raw = nullptr, *post_out = nullptr;
   int* moe_idx = nullptr;
   int gather_rows = -1;
+  size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
+  size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
   uint8_t* gathered = nullptr;  // gather_bytes(pairs): the selected experts' copies, a projection at a time
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
@@ -369,6 +488,10 @@ struct RowNeeds {
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
+  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
+  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
+  // (wide=auto)
+  bool fp4 = false;
   bool dspark = false;
 };
 
@@ -545,15 +668,53 @@ inline double load_clock() {
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
 // Physical VMM pieces backing the model's prefill workspace, shared with sessions' strata copy pools.
-// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab.
+// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab past its addresses.  At one range
+// of addresses reserved for wider ones (prefill_vmm_resize): handles back [0, bytes) of it; kept, the pieces after
+// them a narrowing unmapped that a pool still maps (the device keeps them while it does), mapped again first when it
+// widens; holders, the pieces each pool maps from the start (hold, unhold).
 struct VmmSlab {
-  std::vector<unsigned long long> handles;
+  std::vector<unsigned long long> handles, kept;
   size_t gran = 0, bytes = 0;
+  std::mutex mu;
+  std::multiset<size_t> holders;
+  void hold(size_t pieces);
+  void unhold(size_t pieces);
+  size_t held();  // the most pieces a pool maps
   ~VmmSlab();  // runtime/tiers.cpp
 };
 
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes);
+// reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
 void prefill_vmm_free(flyx_bmodel* m);
+// The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
+// but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
+// cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
+// pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
+bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
+// Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
+void prefill_vmm_reclaim(flyx_bmodel* m);
+
+// keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
+// its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
+// loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
+// and cudaMemGetInfo's alike, unchanged 5 s later), and placed the 8 MiB pieces of a workspace taken again past it in
+// host memory: Inkling-2-Mini NVFP4, a 32K-token prompt, 2048-row loan passes, RTX 5070 Ti 16 GB, driver 610.88: 17 and
+// 18 of the workspace's 39 chunks of 32 MiB written at 40 to 150 GB/s, not some 800, its first pass 41.7 s, not 0.2.
+// Each a granule's handle, unmapped; off frees them.  Its lock is taken last.
+struct LentPages {
+  std::mutex mu;
+  bool on = false;
+  std::vector<unsigned long long> handles;
+  LentPages() = default;
+  LentPages(const LentPages&) = delete;
+  LentPages& operator=(const LentPages&) = delete;
+  ~LentPages() { set(false); }
+  void set(bool keep);                // off: the kept pages freed
+  bool take(unsigned long long* h);   // a kept page, if any
+  bool keep(unsigned long long h);    // kept (while on); false: the caller frees it
+  size_t kept();                      // the pages kept
+  void free_kept();                   // the pages kept freed, keeping on (runtime/tiers.cpp, as the above)
+};
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
@@ -564,6 +725,7 @@ struct DevicePieces {
   size_t mapped = 0;  // of it mapped so far (what release unmaps)
   std::vector<unsigned long long> handles;
   bool granule_mappings = false;
+  LentPages* lent = nullptr;  // release() gives the handles to it while it keeps pages (lent_pages_range)
   DevicePieces() = default;
   DevicePieces(const DevicePieces&) = delete;
   DevicePieces& operator=(const DevicePieces&) = delete;
@@ -577,6 +739,9 @@ struct DevicePieces {
 void* device_pieces(size_t bytes, DevicePieces* out);
 void* device_alias(size_t bytes, DevicePieces* out);
 void* expert_pages(size_t total, size_t resident, DevicePieces* out);
+// `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
+// them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
+void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
 // Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
@@ -604,8 +769,9 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
 // location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
 // stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
-// at quiescence (no round reads the page).
-void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device);
+// at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
+// new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.
+void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
 // The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
 // first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
 // refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
@@ -664,6 +830,28 @@ size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_
 // between them rather than only the ring's buffers' worth.
 bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes);
 
+// A layer-major prompt pass (option prefill_layer_major; docs/design/numerics.md, class K): a pass of more rows than
+// sub_rows runs every node of its plan over sub-passes of at most sub_rows rows in turn, each one a pass of its own
+// rows at its own positions.  A layer's weights and an offloaded MoE visit's cold experts are then read once a pass,
+// however many sub-passes it has.  A row buffer one node leaves to a later one (the residual, the AttnRes and loop
+// banks at the depths the prefill program reaches, the loop messages, the drafter's taps, the tokens) holds every row
+// of the pass, a slot of sub_rows rows a sub-pass, laid out as a pass buffer of sub_rows rows; every other row buffer
+// holds sub_rows rows, which the sub-passes share.  Every sub-pass has more than 16 rows, so every row has the bits
+// a pass of any length gives it (K).
+struct LayerMajor {
+  int sub_rows = 0;  // 0: a pass runs as one (no layer-major buffers)
+  int slots = 0;     // the sub-passes of the widest pass
+  // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
+  int res_depth = 0, prelude_depth = 0, loop_depth = 0;
+  bool depths = false;          // the depths were counted (a prefill plan was lowered)
+  int auto_sub = 0;             // option auto: the sub-passes' rows prefill_rows_like chose (0: none yet)
+  DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
+};
+// The sub-passes of a layer-major pass of `rows` rows at most `sub_rows` each: as many as that takes, of nearly equal
+// rows (the first rows % subs one more), more than 16 each where rows > sub_rows >= kMinLayerMajorSubRows.
+inline int layer_major_subs(int rows, int sub_rows) { return (rows + sub_rows - 1) / sub_rows; }
+inline int layer_major_first(int rows, int subs, int j) { return int(int64_t(rows) * j / subs); }
+
 }  // namespace flyx::cuda
 
 namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
@@ -688,6 +876,7 @@ struct flyx_bmodel : ModelAllocations {
   int ple_placement = FLYX_PLE_AUTO;
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
+  flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
@@ -718,7 +907,10 @@ struct flyx_bmodel : ModelAllocations {
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
 
-  int prefill_rows = 0;  // rows of the widest prefill plan lowered: the shared prefill buffers hold them
+  // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
+  // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  int prefill_rows = 0;
+  std::multiset<int> prefill_plans;  // the rows of every prefill plan alive (lower, plan_free; under prefill_mu)
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
@@ -732,15 +924,37 @@ struct flyx_bmodel : ModelAllocations {
   // (copy_ring_geometry), rather than chunks every 16 rows would copy again.
   bool wide_round = false;
   flyx::cuda::RowBufs prefill_bufs;  // shared by every session's prefill
+  // The prefill buffers' layer-major layout (option prefill_layer_major): sub_rows 0 where passes run as one.
+  flyx::cuda::LayerMajor layer_major;
   std::vector<void*> prefill_allocs;
   std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
   unsigned long long prefill_va = 0;
-  size_t prefill_va_bytes = 0;
+  size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
+  size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
   void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
   size_t prefill_zero_bytes = 0;
   flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
   bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
   size_t prefill_bytes = 0;
+  std::atomic<size_t> loan_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
+  flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
+  int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
+  size_t prefill_tok_host_cap = 0;
+  // Shared prefill staging for QSA layers' host K/V ([sink, base) in 1 or 2 slots, double-buffered across QSA layers):
+  // allocated with prefill buffers (and priced in prefill_rows_bytes), released when decode rounds run, re-acquired on
+  // wide prefill passes under prefill_mu.
+  int max_ctx = 0;
+  int qsa_stage_positions = 0, qsa_stage_groups = 0, qsa_stage_row = 0, qsa_stage_nkv = 0, qsa_stage_slots = 0;
+  int qsa_stage_enc_k_row = 0, qsa_stage_enc_v_row = 0, qsa_stage_chunk = 0;
+  bool qsa_stage_fp8 = false;
+  size_t qsa_stage_cap_bytes = 0;
+  std::atomic<size_t> qsa_stage_held{0};
+  flyx::cuda::DevicePieces qsa_stage_pieces;
+  void* qsa_stage_raw = nullptr;
+  flyx::cuda::KvRef qsa_stage_kv[2]{};
+  void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
+  int* qsa_stage_map = nullptr;
+  bool qsa_stage_ready() const { return qsa_stage_held.load(std::memory_order_acquire) > 0 && qsa_stage_map != nullptr; }
   // Reusable device staging for multimodal prefill_ex (guarded by prefill_mu; allocated lazily on first VLM prefill).
   float* prefill_embeds = nullptr;
   size_t prefill_embeds_cap = 0;
@@ -752,6 +966,13 @@ struct flyx_bmodel : ModelAllocations {
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
   std::mutex prefill_mu;                // lock order: prefill_mu before batch->mu
+  // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
+  // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
+  struct QsaReuse {
+    uint64_t hist[flyx::cuda::kQsaReuseBuckets] = {}, cold = 0, n = 0, tiles = 0, rows = 0;
+  };
+  std::mutex qsa_mu;
+  QsaReuse qsa_reuse, qsa_prompt_reuse;  // rounds' tiles (a row each), prompt passes' (rows: theirs)
   bool kv_fp8 = false;   // the target's K/V caches in e4m3 (open option)
   bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
@@ -760,15 +981,33 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
+  // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
+  std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
+  std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
+  std::mutex plan_rates_mu;
+  bool plan_rates_ready = false;
+  flyx::cuda::PathRates plan_rates{};
+  uint64_t plan_machine = 0;
+  // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
+  // device room) is not retried by every later caller; a later load measures again (host_copy_bytes_per_ms keeps only
+  // a success for the process).
+  bool host_copy_tried = false;
+  double host_copy_bytes = 0;
+  // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
+  // bytes a second, 0 until one did.
+  std::atomic<double> lane_rate{0};
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
   std::map<const flyx_plan*, flyx::cuda::PlanGraph> round_graphs;
 
   ~flyx_bmodel() {
     batch.reset();  // its graphs and stream before the memory they use
     if (prefill_ev) cudaEventDestroy(prefill_ev);
+    if (prefill_tok_host) cudaFreeHost(prefill_tok_host);
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
+    if (qsa_stage_raw) cudaFree(qsa_stage_raw);
     flyx::cuda::prefill_vmm_free(this);
     for (void* p : prefill_allocs) cudaFree(p);
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
@@ -887,6 +1126,12 @@ struct flyx_plan {
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
   bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
   bool adaptive() const { return checkpoints.size() > 1; }
+  // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
+  // touching the shared ones: in device pieces where the driver maps them (loan_pieces), else one allocation.
+  void* loan_alloc = nullptr;
+  size_t loan_bytes = 0;
+  std::unique_ptr<flyx::cuda::DevicePieces> loan_pieces;
+  flyx::cuda::RowBufs loan_bufs{};
 };
 
 namespace flyx::cuda {
@@ -915,8 +1160,22 @@ constexpr int kStrataHostExact = 0;
 // at: the prefix's next span, the rows of the rounds in flight past it and a wide round's.
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
-constexpr int kMaxPrefillRows = 4096;
+constexpr int kMaxPrefillRows = 16384;
 constexpr int kPrefillSplits = 8;
+// A layer-major prefill pass (option prefill_layer_major): its rows at most.  Its sub-passes are kMaxPrefillRows rows
+// at most; the pass's rows cost only the buffers a node leaves to the next (LayerMajor).
+constexpr int kMaxLayerMajorRows = 65536;
+constexpr int kMinLayerMajorSubRows = 64;
+constexpr int kLayerMajorAuto = -1;  // option prefill_layer_major=auto
+// prefill_layer_major=auto: a pass of this many sub-passes in a plain pass's memory.  Measured on Inkling-2-Mini (RTX
+// 5070 Ti, PCIe 4.0 x16 and 5.0 x8; report: layer-major/report.md): a sub-pass costs ~50 ms of launches beside a pass
+// and a cold read 170-340 ms, so 2 to 4 a pass were within a few percent of each other on both links, 3 the best on
+// the wider one and 4 on the narrower; 1-row-in-4 sub-passes of the plain pass lost 36% at 256K.  One GPU measured,
+// so auto stays opt-in (prefill_layer_major=0 by default) and a fixed prefill_layer_major=N names the sub-pass rows on
+// another; a GPU that measures otherwise needs a rule from the sub-pass's launch cost and the link's cold reads, not a
+// second constant.
+constexpr int kLayerMajorAutoSubs = 3;
+
 
 }  // namespace flyx::cuda
 
@@ -950,7 +1209,15 @@ struct flyx_seq {
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
-  int max_ctx = 0, cap = 0, rows_cap = 0;
+  // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
+  // window rings; pass_cap: the rows of a prefill pass of the model's shared buffers at most (a temporary plan's, a
+  // prefill loan's, runs as one up to max_pass_rows).
+  int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
+  // The most rows one pass run as one takes on this session (a pageable K/V layer's ring of slots holds that many,
+  // beside its recent window), and the most rows a pass may run past its intra-pass snapshot before a window ring wraps
+  // over the window there: what seq_limits reports, each at least rows_cap.
+  int max_pass_rows = flyx::cuda::kMaxPrefillRows;
+  int ring_snap_cap = flyx::cuda::kMaxPrefillRows;
   cudaStream_t st = nullptr;
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
@@ -982,10 +1249,13 @@ struct flyx_seq {
   // state, as the model's state table declares it
   std::vector<flyx::cuda::KvBuf> kv;
   std::vector<flyx::cuda::GdnBuf> gdn;
+  float* gdn_qn = nullptr;  // shared round normalized-q scratch across GDN layers (never replayed)
   std::vector<flyx::cuda::ShortConvBuf> sconv;
-  std::vector<float*> index_keys;
+  std::vector<flyx::cuda::IndexBuf> index_bufs;
+  int index_tile = flyx::cuda::kIndexTile;
   float* index_scores = nullptr;
   int* index_selected = nullptr;
+  void* index_select_scratch = nullptr;
   // Every gated delta net's state, window and replay buffers on the device, for a round's commit in two launches
   // (gdn_fold_layers); null where the layers are not alike or their states not 16-byte aligned.
   flyx::cuda::GdnLayer* gdn_layers = nullptr;
@@ -1117,6 +1387,17 @@ struct flyx_seq {
   // in round slot snap_slot; -1: none.  Valid until the next pass or round.
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
+  struct TimedHybridRound {
+    cudaEvent_t begin{};
+    uint64_t revision = 0;
+    bool pending = false;
+    ~TimedHybridRound() {
+      if (begin) cudaEventDestroy(begin);
+    }
+  };
+  std::unique_ptr<TimedHybridRound[]> hybrid_timing;
+  std::unique_ptr<flyx::cuda::BusBill> bus_bill;
+  flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
   struct PendingOp {
     char kind = 0;  // 'P' prefill entry, 'R' round entry
@@ -1157,6 +1438,7 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     std::shared_ptr<flyx::cuda::SplitRound> split;
+    uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
@@ -1184,6 +1466,8 @@ struct flyx_seq {
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
+    if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
+    if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
     if (ple_side.st) cudaStreamSynchronize(ple_side.st);
     release_prefill_pool();
     if (profile) print_profile();
@@ -1220,6 +1504,12 @@ struct flyx_seq {
     flyx::cuda::destroy_side(expert_side);
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
+    flyx::cuda::destroy_side(qsa_side);
+    for (auto& e : qsa_stage_ready)
+      if (e) cudaEventDestroy(e);
+    for (auto& e : qsa_stage_free)
+      if (e) cudaEventDestroy(e);
+    flyx::cuda::destroy_side(qsa_stage_side);
     if (st) cudaStreamDestroy(st);
   }
   // dry: count the bytes the allocations would take, allocate nothing (seq_bytes).
@@ -1362,12 +1652,59 @@ struct flyx_seq {
   std::vector<std::pair<void*, size_t>> pageable_allocs;
   std::deque<flyx::cuda::PageGatherCtx> page_ctxs;  // stable pointers captured by cudaLaunchHostFunc graph nodes
   std::vector<int> page_layers;                     // kv[] indices backed by pageable host RAM
+  std::vector<int> qsa_layers;                      // kv[] indices of QSA layers whose K/V is in host memory (KvBuf::qsa)
+  flyx::cuda::KvRef qsa_spill;                      // their tiles' groups past the slots (QsaCache::spill), shared
+  size_t index_scores_bytes = 0, index_select_scratch_bytes = 0;
+  size_t qsa_spill_kv_bytes = 0, qsa_spill_scale_bytes = 0;
+  size_t transient_pool_bytes = 0;                  // shared transient pool bytes without own.gathered (gather_row_bytes)
+  std::vector<flyx::cuda::QsaCtl> qsa_seen;         // their counts as qsa_collect last added them to the model's
+  // The QSA caches' reuse distances since the last call, added to the model's (flyx_bmodel::qsa_reuse).
+  void qsa_collect();
+  // QSA layers' K/V in host memory (qsa_cache.cu): `committed` the position whose earlier positions are final, `pos`
+  // the position the sequence goes on from (a rewind, a restore, a snapshot loaded): what host memory lacks of them
+  // copied there, the cached groups from the earlier of the two on forgotten, the ring's window and the positions below
+  // sink from `reload` on read back from host memory.  Then a snapshot reads (or a load wrote) host memory.
+  void qsa_resync(int committed, int pos, int reload);
+  // The positions [0, pos) of every QSA layer's K/V in host memory, final (after qsa_resync's copy).
+  void qsa_settle(int pos);
+  // A QSA layer's positions [lo, hi) between its device cells (`r`, where its passes write) and host memory, by
+  // copies on stream `on` (the cells below sink in place, the others in the ring, to its end at a time).
+  void qsa_copy(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, bool to_host,
+                cudaStream_t on);
+  void qsa_copy_packed(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, cudaStream_t on);
+  void *qsa_enc_k = nullptr, *qsa_enc_v = nullptr;
+  int qsa_enc_cap = 0;
+  // A prompt pass's QSA rows go to host memory on qsa_side (layers.cpp; a session that runs passes has it), copies
+  // qsa_join puts the session's stream after (when the pass ends, and before anything else touches those cells).
+  flyx::cuda::SideStream qsa_side{};
+  bool qsa_copying = false;
+  void qsa_join() noexcept;
+  // Cross-layer prefill staging for QSA layers' host K/V: qsa_stage_begin prefetches the first 1..2 layers on
+  // qsa_stage_side, qsa_stage_wait synchronizes before attention, qsa_stage_after releases the slot and starts the
+  // next layer's copy while intervening layers run, qsa_stage_end joins the stream.
+  flyx::cuda::SideStream qsa_stage_side{};
+  cudaEvent_t qsa_stage_ready[2]{}, qsa_stage_free[2]{};
+  std::vector<int> qsa_stage_order;
+  size_t qsa_stage_next = 0, qsa_stage_issued = 0;
+  bool qsa_stage_on = false, qsa_round_dirty = false;
+  unsigned long long qsa_staged_passes = 0, qsa_staged_bytes = 0;
+  void qsa_stage_begin(std::vector<int> order, cudaStream_t st);
+  void qsa_stage_copy(int kv_idx, int slot);
+  bool qsa_stage_matches(int kv_idx) const {
+    return qsa_stage_on && qsa_stage_next < qsa_stage_order.size() && qsa_stage_order[qsa_stage_next] == kv_idx;
+  }
+  int qsa_stage_slot() const { return int(qsa_stage_next % size_t(m->qsa_stage_slots)); }
+  void qsa_stage_wait(cudaStream_t st);
+  void qsa_stage_after(cudaStream_t st);
+  void qsa_stage_end(cudaStream_t st) noexcept;
   void* page_pinned_host = nullptr;                 // single mapped pinned allocation for gather bounce + round drain
   void* page_pinned_dev = nullptr;
   flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;
   std::vector<flyx::cuda::PageDrainLayer> page_drain_host;
   void* pageable_alloc_raw(size_t bytes);
   void flush_page_prefill(int start, int n);
+  // The same for one cache (kv index `idx`), where it is pageable: a layer-major pass's attention after each sub-pass.
+  void flush_page_layer(int idx, int start, int n);
   void drain_page_host(unsigned long long seq, int pos, int n_tokens);
   void reload_page_ring(int pos);
   // True when an exact (non-strata-only) round reaches past any pageable layer's rounded device_positions:
@@ -1394,12 +1731,33 @@ struct flyx_seq {
     int from = 0;  // first position the staging kernel copies; for a copy's chunk, DMA handles those before it
     int to = 0, parity = -1;  // prefill window [from, to) at parity
     int chunk = -1, slot = -1;
+    // copy_calendar: a copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
+    // (those before it the chunk before wrote, whose positions it continues in the ring); the item of the order whose
+    // release its copy waits for (calendar::waits; -1: none).
+    int at = -1, dma_lo = -1, wait = -1;
+    // A layer-major pass's sub-pass (LayerMajor): the position it starts at and its device parameters, which what
+    // was written before it is read up to (stage_ahead), copied ahead while an earlier sub-pass runs; -1 and null: the
+    // sequence's own (a pass of its own).
+    int pass_at = -1;
+    flyx::cuda::DevParams* pass_params = nullptr;
   };
   flyx::cuda::SideStream stage_side{};
   std::vector<cudaEvent_t> stage_ready, stage_free;  // per staging: the K/V's (k's index), then the copies'
   std::vector<StageItem> stage_order;
   size_t stage_next = 0;
   bool stage_on = false;
+  // copy_calendar: the ring of positions in the copy ring's bytes (from copy_stage_off), the lane's copies' pieces
+  // (0: whole), the order's items started on the lane so far; stage_ready and stage_free an item of the order each.
+  bool calendar = false;
+  flyx::cuda::calendar::Layout ring_layout{};
+  size_t lane_piece = 0;
+  size_t stage_started = 0;
+  std::vector<int> stage_waits;  // calendar::waits of the order: StageItem::wait
+  // A copy of the lane in lane_piece pieces; the order's items from stage_started on, in order, whose waits are
+  // among the first `released` items (calendar::startable), started on the lane.
+  void lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st) const;
+  void lane_start(size_t released);
+  flyx::cuda::StrataChunks::View ring_view(const flyx::cuda::KvBuf& kb, int at, int first) const;
   size_t stage_event(const StageItem& x) const {
     const flyx::cuda::KvBuf& b = kv[size_t(x.kv)];
     return x.copy ? staging.size() + size_t(x.slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
@@ -1580,6 +1938,21 @@ struct Pass {
   const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
   bool next_fused = false;                  // whether that next node uses a fused override
   SplitRound* split = nullptr;  // records host boundaries during split capture
+  BusBill* audit = nullptr;
+  // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
+  // plain: their MoE layers record none of the hand-off (hybrid_round).
+  uint8_t hybrid_plain = 0;
+  // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
+  // hybrid_down_round).
+  uint8_t hybrid_down = 0;
+  // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
+  int sub = -1, subs = 0;
+  // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
+  // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
+  const int* embed_lo = nullptr;
+  // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
+  // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
+  bool* pages_flushed = nullptr;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -1644,18 +2017,66 @@ void run_batch(const BatchPass& bp);
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
+// The shared prefill buffers for a plan of `rows` rows about to be lowered: the widest plan alive's, `rows` or wider.
+// Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
+// beyond what a session's strata pool still maps of the old slab).  Lowering and freeing happen at quiescence: no pass
+// runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
+// Whether the model's prefill passes may run layer-major (option prefill_layer_major, LayerMajor): no, with why, where
+// a pass stages nothing (every weight resident), for a prefill alignment above 1 (GDN's intra-pass snapshots), a bf16
+// residual, or blocks whose row buffers carried from node to node it does not lay out (hyper-connections, PLE, MTP,
+// EAGLE-4, DV, adapters).
+bool layer_major_takes(flyx_bmodel* m, std::string* why);
+// Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
+// node leaves to the next in its slot (LayerMajor).
+RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int slot, int first_row);
+// The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
+// `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
+int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
+// The sub-passes' rows of a layer-major pass: the option's, or auto's choice; 0: none (passes run as one).
+int layer_major_sub_rows(const flyx_bmodel* m);
+// The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
+// temporary plan (a prefill loan's own row buffers hold no layer-major banks: its passes run as one).
+inline int layer_major_rows_of(const flyx_plan* p) { return p->loan_alloc ? 0 : p->m->layer_major.sub_rows; }
+int alloc_loan_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
+void free_loan_prefill(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
+// The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
+// (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
+// architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
+// a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);
+// QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
+void init_qsa_stage_shape(flyx_bmodel* m);
+bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);
+void release_qsa_stage(flyx_bmodel* m);
 // Whether NVFP4 weights take FP4 inputs in prefill passes (*on), as the open sets the kernels' prefill_fp4.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
 int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
+// runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
+int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
+// The hybrid's online take restarted between requests (ABI 68).
+int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
+int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
+int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
+// loader/bind.cpp: estimate_load's companion (ABI 72).
+int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
+                             int32_t n_out);
+// loader/bind.cpp: the unstaged QSA fetch's rate under these options (ABI 74), measured by backend.cpp's
+// measure_qsa_fetch on the shape it gives.
+int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
+int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
+                      double* bytes_per_ms);
+// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 73).
+int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
+                          flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);
@@ -1664,6 +2085,8 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 // (flyx_seq::capture_only): its device arena takes one piece of physical memory where the driver maps memory.
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
+int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
+                        size_t* gather_lse);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
@@ -1729,6 +2152,8 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n);
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
+int seq_limits(flyx_seq* s, flyx_seq_limits* out);
+int keep_lent_pages(flyx_bmodel* m, int32_t on);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);

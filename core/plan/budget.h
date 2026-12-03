@@ -97,6 +97,9 @@ struct KvTiers {
   // The switch every layout placed from these tiers takes (flyx_seq_layout::strata_from): 0 the open's, as before
   // the load freezes one; then a literal position (freeze_auto_switch), the same in every placement tried.
   int strata_from = FLYX_STRATA_INHERIT;
+  // Minimum prefill workspace to reserve even if a backend released prefill-only buffers (e.g. QSA staging) during
+  // round calibration before account() ran.
+  uint64_t min_workspace = 0;
   // Per-machine measured host reserve profile (core/plan/host_keep.h); used when ram < 0 and ram_reserve < 0.
   HostKeepProfile host_keep_profile;
   // True when host K/V or mandatory host checkpoints do not allocate via cuMemCreate(HOST) (CPU backend or --kv-ram 0
@@ -176,6 +179,9 @@ int copy_words(int head_dim, int bits);
 // 2, 3 and 4 bits hold exactly this.  0: no such cache.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
+// Compatibility AUTO switch at open, using the room the target alone leaves beside its weights and runtime.
+int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room);
+
 // Where account() would place budget.layout's session had the sessions `room` device bytes (the load's joint fit: a
 // split with fewer resident experts; the plan chooser's candidates), with the same method and tiers, AUTO's switch
 // the backend's advice for that placement; false where it does not fit there or in the host budget.
@@ -214,6 +220,12 @@ bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
 void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
                         const flyx_strata_request* measure = nullptr, const ResourceLedger* ledger = nullptr,
                         int session_limit = 1);
+
+// Where account() would place budget.layout's session had the sessions `room` device bytes (the plan chooser's
+// candidates: another cold-expert path's weights, the drafter's memory given back, a wider prompt pass's workspace),
+// with the same context, method and tiers; false where it does not fit there or in the host budget.
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, flyx_seq_layout* layout, flyx_seq_size* size);
 
 // Try to fit two sessions at the context, attention precision and switch account() and freeze_auto_switch selected
 // for one.  The model and workspace are already charged to the ledger.  With preserve_placement (sessions the

@@ -42,5 +42,7 @@ bool load_expert_profile(const std::filesystem::path& file, uint64_t fingerprint
 // on contention or I/O failure leave the increments with the caller for a later retry.
 bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprint,
                           std::vector<ProfileLayer>* increments) noexcept;
+// Monotonically incremented after every successful merge_expert_profile() in this process.
+uint64_t expert_profile_generation() noexcept;
 
 }  // namespace flyx::cuda

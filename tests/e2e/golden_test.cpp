@@ -35,6 +35,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -1052,6 +1053,39 @@ void mid_pass_checkpoint(const std::string& model, const std::string& backend, c
   run_mode(true, "mtp", "mtp");
 }
 
+// A snapshot a pass keeps lies no further back from the pass end than the session's rings hold its window
+// (seq_limits' max_snap_lag: here the MTP layer's ring, past 8 of mtp_window's windows).  One asked for further back,
+// in a pass wider than the session was built for (a prefill loan's), is refused, not dropped (its checkpoint would hold
+// the pass end's state); one within it is kept.
+void snapshot_lag(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
+  auto e = make(model, backend, true, "mtp", false, "mtp_window=16", false, 512, 0, false, -1, "exact", -1, 64);
+  const auto* api = e->api();
+  const int align = e->prefill_align();
+  if (align <= 1 || !api->prefill_snapshot) return;
+  Session s(e.get());
+  if (!init_checked(s)) return;
+  flyx_seq_limits lim{};
+  const bool reported = api->seq_limits && api->seq_limits(s.seq(), &lim) == 0;
+  check(reported && lim.max_snap_lag >= e->prefill_chunk() && lim.max_snap_lag < 512,
+        "seq_limits: the MTP ring keeps a snapshot's window " + std::to_string(lim.max_snap_lag) + " rows back");
+  const int n = std::min(lim.max_rows, (lim.max_snap_lag / align + 2) * align);
+  if (n > 512) return;
+  std::vector<int32_t> p;
+  while (int(p.size()) < n) p.insert(p.end(), base.begin(), base.end());
+  p.resize(size_t(n));
+  flyx_plan* wide = nullptr;
+  bool ok = plan::lower_prefill(api, e->bmodel(), e->model(), n, &wide, /*temporary=*/true) == 0;
+  const bool refused = ok && api->prefill_snapshot(s.seq(), 0) == 0 &&
+                       api->prefill(wide, s.seq(), p.data(), n, nullptr) != 0 &&
+                       std::string(api->last_error()).find("seq_limits") != std::string::npos;
+  const int near = (n - 1) / align * align;
+  const bool kept = ok && api->prefill_snapshot(s.seq(), near) == 0 &&
+                    api->prefill(wide, s.seq(), p.data(), n, nullptr) == 0 && api->checkpoint(s.seq(), 0) == near;
+  if (wide) api->plan_free(wide);
+  check(refused && kept, "a snapshot " + std::to_string(n) + " rows before a " + std::to_string(n) +
+                             "-row pass's end is refused, one " + std::to_string(n - near) + " rows back kept");
+}
+
 // Rewinding partway into a committed round must clamp that slot's valid row count so a later prefill + rewind past the
 // cut point never replays stale pre-edit GDN rows.
 void rewind_prefill_rewind(const std::string& model, const std::string& backend, const std::vector<int32_t>& base) {
@@ -1434,13 +1468,17 @@ flyx_graph_stats graph_stats(Engine* e, Session& s);
 // (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in buffers of 16,384, two to
 // four chunks a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
 // (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), plain decoding and each drafter's rows, and two
-// sessions' rounds batched; whole copies (strata_copy_chunks=1), and as the default chooses (here, where the ring's
-// buffers take no less than whole copies', whole).  Each session decodes, takes an edited prompt that keeps the first
-// 21,000 tokens (a rewind below the positions its round graphs were made for: they are made again), then one that
-// runs on past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the tokens of the
-// same engine with every copy on the GPU, whose scan reads the whole copies; the chunks' rounds hold graphs of more
-// nodes than whole copies' (their scans and copies a chunk: the chunks ran).  And wide lookup rounds (wide=1: a copy
-// staged once for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain decoding.
+// sessions' rounds batched, all through the ring's fixed buffers (copy_calendar=0); whole copies
+// (strata_copy_chunks=1), and as the default chooses (here, where the ring's buffers take no less than whole copies',
+// whole); and the ring's calendar (the default: its bytes one ring of positions, the stage lane in read order), staged
+// both ways, on the attention's stream, in 64 KiB pieces, in chunks of half the ring, with each drafter's rows, whole
+// copies and batched.  Each session decodes,
+// takes an edited prompt that keeps the first 21,000 tokens (a rewind below the positions its round graphs were made
+// for: they are made again), then one that runs on past 29,000 (past their 4,096 positions: made again, at four
+// chunks).  Every one gives the tokens of the same engine with every copy on the GPU, whose scan reads the whole
+// copies; the chunks' rounds hold graphs of more nodes than whole copies' (their scans and copies a chunk: the chunks
+// ran).  And wide lookup rounds (wide=1: a copy staged once for all of a round's rows, flyx_bmodel::wide_round) the
+// tokens of that engine's plain decoding.
 void copy_ring_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& seed) {
   if (backend != "cuda") return;
   constexpr int kCtx = 32768, kChunk = 512, kN = 40, kFirst = 24000, kKept = 21000, kLast = 29600;
@@ -1486,9 +1524,10 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
   const Run want = three(gpu.get());
   check(want.tokens.size() == size_t(3 * kN) && want.reused <= kKept,
         "copy ring: the reference decodes, the edited prompt reusing " + std::to_string(want.reused) + " tokens");
-  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.
-  const std::string chunked = "strata_copy_chunks=16";
-  auto hosted_whole = engine(false, "", "strata_copy_chunks=1", 0);
+  // Whole copies first: the graphs the chunks' rounds hold are more than theirs.  The ring's fixed buffers
+  // (copy_calendar=0, the switch that turns the default calendar off) and the calendar (the default) each by name.
+  const std::string chunked = "strata_copy_chunks=16,copy_calendar=0", calendar = "strata_copy_chunks=16";
+  auto hosted_whole = engine(false, "", "strata_copy_chunks=1,copy_calendar=0", 0);
   const Run whole = three(hosted_whole.get());
   check(hosted_whole->kv_layout().copy_host > 0 && whole.tokens == want.tokens && whole.graphs.held > 0,
         "copy ring, whole copies (strata_copy_chunks=1): every copy in host memory, the tokens of the copies on the "
@@ -1507,7 +1546,16 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
       {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
       {"MTP's rows", true, "mtp", chunked, false, -1},
       {"the block drafter's rows", true, g_block, chunked, false, -1},
-      {"as the default chooses (whole copies here)", false, "", "", false, 0},
+      {"as the default chooses (whole copies here, through the calendar)", false, "", "", false, 0},
+      // The default calendar: the ring's bytes as one ring of positions, the lane in read order (copy_calendar.h).
+      {"the calendar (the default)", false, "", calendar, false, 1},
+      {"the calendar staged by the stage kernel", false, "", calendar + ",stage_dma=0", false, 1},
+      {"the calendar on the attention's stream", false, "", calendar + ",stage_ahead=0", false, -1},
+      {"the calendar in pieces of 64 KiB (copy_dma_us=1)", false, "", calendar + ",copy_dma_us=1", false, 1},
+      {"the calendar's wide chunks (copy_lead=2)", false, "", calendar + ",copy_lead=2", false, -1},
+      {"the calendar, MTP's rows", true, "mtp", calendar, false, -1},
+      {"the calendar, the block drafter's rows", true, g_block, calendar, false, -1},
+      {"the calendar, whole copies", false, "", "strata_copy_chunks=1", false, 0},
   };
   for (const auto& c : cases) {
     const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
@@ -1521,8 +1569,9 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
               "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
               " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");
   }
-  {  // two sessions' rounds batched: each chunk copied on the batch's stream
-    auto hosted = engine(false, "", chunked, 0);
+  for (const std::string& options : {chunked, calendar}) {
+    // two sessions' rounds batched: each chunk copied on the batch's stream
+    auto hosted = engine(false, "", options, 0);
     std::vector<int32_t> other = first;
     other[0] = (other[0] + 5) % 300;
     std::vector<size_t> plain_round;
@@ -1530,7 +1579,7 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
       if (hosted->widths()[i] == 0) plain_round.push_back(i);
     if (!plain_round.empty())
       batch_rounds(hosted.get(), {first, other}, {plain_round[0], plain_round[0]},
-                   "copy ring: two sessions' rounds batched, every copy in host memory");
+                   "copy ring: two sessions' rounds batched, every copy in host memory (" + options + ")");
   }
   {  // wide lookup rounds, their copies staged once for all of a round's rows
     auto wide = make(model, backend, true, "none", false, narrow + ",wide=1", true, kCtx, kReferenceWidth, false, 0,
@@ -5550,6 +5599,7 @@ int main(int argc, char** argv) {
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") mid_pass_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
+  if (backend == "cuda") snapshot_lag(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   rewind_prefill_rewind(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (variant.empty()) {
     dspark_checks(dir, backend);

@@ -41,6 +41,10 @@
 
 namespace flyx {
 
+// A conversation's disk and prompt-prefix anchors: a checkpoint at the first pass start of each run of this many
+// tokens (Generation::prefill).
+inline constexpr int kAnchorTokens = 10 * 1024;
+
 class GrammarMatcher;
 
 struct SamplingParams {
@@ -208,10 +212,11 @@ class Generation {
   void launch_failed(const std::string& why) { fail("launch: " + why, true); }
 
  private:
-  enum class Phase { kStart, kPrefill, kFinishPrefill, kRounds, kDone };
+  enum class Phase { kStart, kAdmission, kPrefill, kFinishPrefill, kRounds, kDone };
 
   bool start();
-  bool prefill();
+  bool admit(bool wait);
+  bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
@@ -246,6 +251,13 @@ class Generation {
   const flyx_backend_api* api_;
   const GenerateRequest& req_;
   bool request_started_ = false;
+  // The plan chooser's shadow (Engine::plan_shadow): its counters at the request's start, the prompt's passes.
+  PlanShadow::Begin shadow_;
+  bool shadowed_ = false;
+  uint64_t shadow_epoch_ = 0;
+  int shadow_passes_ = 0;
+  void shadow_begin(int reused);
+  void shadow_end();
   ReplyText reply_;
   GenerateResult result_;
   std::string error_;
@@ -270,6 +282,7 @@ class Generation {
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
+  bool prefill_loaned_ = false;    // this generation used a temporary wide prefill loan
   FreshPasses fresh_;              // fresh_passes()
   int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
                                    // restore point in place of its end (-1: none; Session::round_tail)

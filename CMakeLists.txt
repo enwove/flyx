@@ -189,10 +189,13 @@ add_library(flyx_core STATIC
   core/vision/image.cpp
   core/plan/plans.cpp
   core/plan/budget.cpp
+  core/plan/chooser.cpp
   core/plan/host_keep.cpp
   core/plan/joint_fit.cpp
   core/plan/pass_width.cpp
+  core/plan/prefill_loan.cpp
   core/plan/request_plan.cpp
+  core/plan/load_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
@@ -204,7 +207,10 @@ add_library(flyx_core STATIC
   core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
   core/exec/telemetry.cpp
+  core/exec/plan_shadow.cpp
   core/resources/ledger.cpp
+  core/resources/cpu_budget.cpp
+  core/resources/core_ledger.cpp
   core/speculation/controller.cpp
   core/speculation/round_costs.cpp
   core/speculation/confidence.cpp

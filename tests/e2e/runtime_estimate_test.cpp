@@ -55,17 +55,19 @@ int64_t prefill_workspace(const flyx_backend_api* api, flyx_bmodel* bm, int rows
 }
 
 void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const std::string& name, int ctx, bool fp8,
-              int lock, bool* windowed, int experts = -1, const std::vector<flyx_node>* lookup = nullptr) {
+              int lock, bool* windowed, int experts = -1, const std::vector<flyx_node>* lookup = nullptr,
+              const char* options = "") {
   flyx_open_options oo{};
   oo.max_ctx = ctx;
   if (experts >= 0) oo.gpu_experts_plus_one = flyx_encode_cap(experts);
   oo.kv_fp8 = fp8;
   oo.lock_auto_from = lock > 0;
   oo.auto_from = lock;
-  oo.options = "";
+  oo.options = options;
   const std::string at = name + (experts >= 0 ? " at " + std::to_string(experts) + " experts" : std::string()) +
                          " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
-                         (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") + ")";
+                         (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") +
+                         (options && *options ? std::string(", ") + options : std::string()) + ")";
   flyx_load_estimate est{};
   const bool estimated = api->estimate_load(&desc, &oo, 0, 0, &est) == 0;
   check(estimated && est.session_bytes > 0 && est.prefill_row_bytes > 0,
@@ -181,6 +183,13 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, std::s
     one_case(api, model->desc(), name, ctx, false, 0, windowed);
   }
   one_case(api, model->desc(), name, 65536, fp8_ok, 8192, windowed);
+  bool has_indexer = false;
+  for (int i = 0; i < model->desc().n_blocks; ++i)
+    if (model->desc().blocks[i].kind == FLYX_BLOCK_ATTN && model->desc().blocks[i].attn.has_indexer) has_indexer = true;
+  if (has_indexer) {
+    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "index_prec=fp32");
+    one_case(api, model->desc(), name, 65536, fp8_ok, 0, windowed, -1, nullptr, "qsa_host=1,qsa_stage=1");
+  }
 }
 
 }  // namespace

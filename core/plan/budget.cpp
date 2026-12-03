@@ -264,11 +264,13 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   *reserve_out = 0;
   const bool reported = api->memory(bm, mi) == 0 && mi->total > 0;
   out->held = held_of(*mi);
+  const uint64_t ws_reserve = std::max(mi->workspace, tiers.min_workspace);
   uint64_t reserve = 0;
   auto fail_vram = [&] {
     out->oom = true;
-    const uint64_t overhead = mi->workspace + out->held.runtime + reserve;
-    const uint64_t missing = reserve > mi->free ? reserve - mi->free : 0;
+    const uint64_t ws_extra = ws_reserve > mi->workspace ? ws_reserve - mi->workspace : 0;
+    const uint64_t overhead = ws_reserve + out->held.runtime + reserve;
+    const uint64_t missing = reserve + ws_extra > mi->free ? reserve + ws_extra - mi->free : 0;
     *err = vram_short_error(out->held, mi->weights, 0, overhead, missing, has_drafter, mostly_bf16);
     return false;
   };
@@ -289,7 +291,7 @@ bool init_device_budget(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   std::string why;
   out->weights = ledger->reserve("weights", "model", mi->weights, &why);
   if (!out->weights) return fail_vram();
-  out->workspace = ledger->reserve("workspace", "kernels", mi->workspace, &why);
+  out->workspace = ledger->reserve("workspace", "kernels", ws_reserve, &why);
   if (!out->workspace) return fail_vram();
   out->sessions_room = ledger->budget() ? ledger->available() : 0;
   return true;
@@ -761,6 +763,12 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   return 0;
 }
 
+int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room) {
+  for (uint64_t held : {target.weights_bytes, target.min_runtime_bytes}) device_room -= std::min(device_room, held);
+  const uint64_t row = target.target_kv_bytes_per_position + target.window_kv_bytes_per_position;
+  return row ? int(std::min<uint64_t>(INT32_MAX, device_room / row)) : INT32_MAX;
+}
+
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
                    uint64_t room, uint64_t host_budget, flyx_seq_layout* layout, flyx_seq_size* size, int max_ctx,
                    int32_t strata_from, uint64_t host_pageable_budget) {
@@ -973,6 +981,21 @@ void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* t
     probe = placed;  // another device part: its advice, once
   }
   freeze(kept, now, resident ? kExact : "the load's estimate (the advice did not hold its placement)");
+}
+
+bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
+                   uint64_t room, flyx_seq_layout* layout, flyx_seq_size* size) {
+  const flyx_seq_layout& l = budget.layout;
+  KvTiers t = tiers;
+  t.method = l.method;
+  t.method_arg = l.method_arg;
+  std::string why;
+  flyx_seq_layout placed{};
+  flyx_seq_size s{};
+  if (!tiered(api, bm, l.max_ctx, t, room, &placed, &s, &why) || s.host > budget.host_budget) return false;
+  *layout = placed;
+  *size = s;
+  return true;
 }
 
 void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers,

@@ -358,6 +358,7 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   out->queued = queued();
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
   *device_ok = engine_ && engine_->device_stats(device);
+  if (engine_ && engine_->plan_shadow()) out->plan_json = plan_record_json(engine_->plan_shadow()->last(), /*compact=*/true);
 }
 
 bool Scheduler::plan_state(PlanState* out) const {
@@ -593,9 +594,12 @@ void Scheduler::loop() {
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
 
+    const bool loan_was_active = engine_ && engine_->prefill_loan_active();
     lock.unlock();
     advance_all();
     lock.lock();
+    // A loan just ended: a job that waited for its memory is admitted now, not at the next second's look.
+    if (loan_was_active && engine_ && !engine_->prefill_loan_active() && !queue_.empty()) admit_due_ = true;
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
       if (running_[i]->gen->done()) {
@@ -670,6 +674,11 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
+    // A generation's prefill loan holds expert pages and a wide workspace: a job that can run, or one that waits for
+    // memory, asks it to end the loan at its next pass boundary (a job that waits for a busy session does not).  The
+    // running one's generation waits for that before it starts (Generation::advance).
+    if ((how == Start::kRunning || how == Start::kPressure) && engine_ && engine_->prefill_loan_active())
+      engine_->request_loan_yield();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
       // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time
@@ -966,6 +975,7 @@ void Scheduler::finish(Running& r) {
   rec.plan_epoch = res.plan.epoch;
   rec.plan_experts = res.plan.experts;
   rec.plan_device_positions = std::min(res.plan.layout.device_positions, res.plan.layout.max_ctx);
+  rec.plan_prefill_rows = res.plan.rows;
   rec.plan_copies_host = std::min(res.plan.layout.copy_host, res.plan.copies);
   rec.plan_note = res.plan_note;
   telemetry_->finish(r.telemetry_id, rec);

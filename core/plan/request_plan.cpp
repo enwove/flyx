@@ -12,18 +12,48 @@ namespace {
 
 // The distinct cold experts `rows` rows touch in one visit, uniform routing (RFC 3.4's P = 1 - (1 - s)^R), by their
 // bytes over every visit.
-double cold_bytes(const JointShape& shape, int rows, int experts) {
+double uniform_cold_bytes(const JointShape& shape, int rows, int experts) {
   if (shape.experts <= 0) return 0;
   const double touch = 1.0 - std::pow(1.0 - double(shape.topk) / shape.experts, double(std::max(1, rows)));
   return double(shape.moe_visits) * double(std::max(0, shape.experts - experts)) * touch * shape.expert_bytes;
+}
+
+// The same by the backend's routing profile where it reports one (shape.cold_touched, at the counts of rows it was
+// read at, between them on a line in log rows), else uniform routing's, and never more than uniform routing's every
+// cold expert.  The placement keeps the experts the routes favour on the device: the coldest few of 128 take a
+// fraction of a percent of a token's routes, which uniform routing counts at their number's share (Q2_K_XL on an RTX
+// 5070 Ti, 115 against 105 experts: +0.4 ms a token measured, +4.3 priced uniformly at the link's rate), and a prompt
+// pass of 256 rows reads only some of the coldest.
+double cold_bytes(const JointShape& shape, int rows, int experts) {
+  const double uniform = uniform_cold_bytes(shape, rows, experts);
+  const size_t m = std::min(shape.cold_rows.size(), shape.cold_touched.size());
+  if (!m) return uniform;
+  rows = std::max(1, rows);
+  size_t hi = 0;
+  while (hi + 1 < m && shape.cold_rows[hi] < rows) ++hi;
+  auto at = [&](size_t i) {
+    const auto& t = shape.cold_touched[i];
+    return t.empty() ? 0.0 : t[size_t(std::clamp(experts, 0, int(t.size()) - 1))];
+  };
+  double touched = at(hi);
+  if (hi > 0 && shape.cold_rows[hi] > rows) {  // between two counts read: on the line in log rows
+    const double a = std::log(double(shape.cold_rows[hi - 1])), b = std::log(double(shape.cold_rows[hi]));
+    const double f = (std::log(double(rows)) - a) / (b - a);
+    touched = at(hi - 1) + f * (touched - at(hi - 1));
+  }
+  return std::min(uniform, touched * shape.expert_bytes);
 }
 
 // The exact positions before `at` past the device's part that a read of [0, at) takes over the link (AUTO: those
 // below the switch alone, past it the copy stands in).
 double exact_host_bytes(const JointShape& shape, const PlanPoint& p, int at, bool through_copy) {
   const int end = through_copy ? std::min(at, p.strata_from) : at;
-  return end > p.device_positions ? double(end - p.device_positions) * double(shape.kv_bytes) : 0.0;
+  const uint64_t exact = shape.kv_bytes - std::min(shape.kv_bytes, shape.qsa_bytes);
+  return end > p.device_positions ? double(end - p.device_positions) * double(exact) : 0.0;
 }
+
+// The QSA layers' cache reads of a round at `at`: none while every position before it is on the device.
+double qsa_round_bytes(const PlanPoint& p, int at) { return at > p.device_positions ? p.qsa_round : 0.0; }
 
 }  // namespace
 
@@ -32,7 +62,8 @@ double round_cold_bytes(const JointShape& shape, int rows, int experts) { return
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;
-  return cold_cost * cold_bytes(shape, rows, p.experts) + other_cost * (scan + exact_host_bytes(shape, p, at, true));
+  return cold_cost * cold_bytes(shape, rows, p.experts) +
+         other_cost * (scan + exact_host_bytes(shape, p, at, true) + qsa_round_bytes(p, at));
 }
 
 namespace {
@@ -112,7 +143,8 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
   // read the cache, never the copy.
   for (int at = from; at < to;) {
     const int end = std::min(to, at + c);
-    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false);
+    bytes += cold_bytes(shape, end - at, p.experts) + exact_host_bytes(shape, p, end, false) +
+             double(std::max(0, end - std::max(at, p.device_positions))) * p.qsa_prompt;
     at = end;
   }
   return bytes;
@@ -121,7 +153,9 @@ double prefill_link_bytes(const JointShape& shape, int chunk, const PlanPoint& p
 RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const RequestSpan& span, const LinkModel& link) {
   const double rate = link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
   RequestCost c;
-  c.prefill_ms = prefill_link_bytes(shape, span.chunk, p, span.reused, span.begin) / rate;
+  const int rows = std::max(1, p.rows > 0 ? p.rows : span.chunk);
+  c.prefill_ms = prefill_link_bytes(shape, rows, p, span.reused, span.begin) / rate;
+  if (span.begin > span.reused) c.prefill_ms += double((span.begin - span.reused + rows - 1) / rows) * link.pass_ms;
   // Decode: the rounds' bytes averaged over eight stretches of [begin, end] (their ends, each half weighed: the
   // trapezoid rule on bytes that grow in pieces linear in the position).
   const int begin = std::max(0, span.begin), end = std::max(begin, span.end);
@@ -138,20 +172,22 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
   return c;
 }
 
-double pages_ms(uint64_t bytes, const LinkModel& link) {
-  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
-                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
-                                                   : kDefaultLinkBytesPerMs;
-  return link.switch_fixed_ms + double(bytes) / rate;
+namespace {
+double page_rate(const LinkModel& link, PageWay way) {
+  const PageRate& r = link.pages(way);
+  return r.bytes_per_ms > 0 ? r.bytes_per_ms : link.bytes_per_ms > 0 ? link.bytes_per_ms : kDefaultLinkBytesPerMs;
+}
+}  // namespace
+
+double pages_ms(uint64_t bytes, const LinkModel& link, PageWay way) {
+  return std::max(0.0, link.pages(way).fixed_ms) + double(bytes) / page_rate(link, way);
 }
 
-double switch_ms(uint64_t bytes, const LinkModel& link, uint64_t state_bytes) {
+double switch_ms(uint64_t bytes, const LinkModel& link, PageWay way, uint64_t state_bytes) {
   const double scale = std::max(1.0, link.switch_scale);
-  const double pages = pages_ms(bytes, link) * scale + std::max(0.0, link.relayout_ms);
+  const double pages = pages_ms(bytes, link, way) * scale + std::max(0.0, link.relayout_ms);
   if (!state_bytes) return pages;
-  const double rate = link.switch_bytes_per_ms > 0 ? link.switch_bytes_per_ms
-                      : link.bytes_per_ms > 0      ? link.bytes_per_ms
-                                                   : kDefaultLinkBytesPerMs;
+  const double rate = page_rate(link, way);
   return pages + (link.state_bytes_per_ms > 0 ? 2.0 * double(state_bytes) / link.state_bytes_per_ms
                                               : 2.0 * double(state_bytes) / rate * scale);
 }
@@ -176,7 +212,7 @@ SwitchVerdict judge_switch(const JointShape& shape, const PlanPoint& now, const 
   v.request_ms = a.total();
   v.gain_ms = a.total() - b.total();
   v.later_ms = later_ms;
-  v.cost_ms = switch_ms(switch_bytes, link, state_bytes);
+  v.cost_ms = switch_ms(switch_bytes, link, page_way(now.experts, next.experts), state_bytes);
   const double margin = (reverses ? 2.0 : 1.0) * policy.cost_factor;
   const int later = std::max(1, policy.horizon) - 1;
   const double over_horizon = v.gain_ms + double(later) * later_ms;

@@ -23,6 +23,10 @@ struct OffloadStats {
   uint64_t visits = 0, chunks = 0, slots = 0, cpu_pairs = 0;
   double route_seconds = 0, cpu_seconds = 0, decode_handoff = 0, decode_cpu = 0;
   uint64_t decode_visits = 0, decode_bytes = 0;
+  // What a switch to the CPU path redoes, as this load timed it (the plan chooser's switch cost, RFC hook H11): its
+  // worker pool's start, and its expert exchanges (placed from the decode profile at load, moved between requests).
+  double pool_start_seconds = 0, exchange_seconds = 0;
+  uint64_t exchanges = 0;
   void report(FILE* file, size_t threads) const {
     for (int round = 0; round < 2; ++round) {
       const CopyStats& phase = copies[round];

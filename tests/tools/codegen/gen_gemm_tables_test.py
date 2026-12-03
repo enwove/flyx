@@ -71,9 +71,9 @@ check(text is not None, "a table with rules of its own generates", err)
 if text:
     skus = entries(text, "kSkus")
     round_bit, runs_bit = 1 << list(gen.FAMILIES).index("blocks_round"), 1 << list(gen.FAMILIES).index("blocks_q8_runs")
-    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, false}}',
+    check(skus[0] == f'{{"a", kDevices0, 1, -1, {round_bit | runs_bit}u, false, 0}}',
           "the GPU's table says which families it has", skus[0])
-    check(skus[1] == '{"b", kDevices1, 1, 0, 0u, false}',
+    check(skus[1] == '{"b", kDevices1, 1, 0, 0u, false, 0}',
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
@@ -158,9 +158,18 @@ text, err = generate({"a": 'sku = "a"\npdl = true\n', "b": 'sku = "b"\ninherit =
                       "c": 'sku = "c"\ninherit = "a"\npdl = false\n', "d": 'sku = "d"\n'})
 check(text is not None, "tables that say pdl generate", err)
 if text:
-    pdl = [s.rsplit(", ", 1)[1].rstrip("}") for s in entries(text, "kSkus")]
+    pdl = [s.rsplit(", ", 2)[1] for s in entries(text, "kSkus")]
     check(pdl == ["true", "true", "false", "false"],
           "pdl: the table's own, the inherited one, an inheriting table's own, none", pdl)
+
+# Where an NVFP4 stack's round set has its planes, by GPU: a table's own, else the one it inherits, else none (0).
+text, err = generate({"a": 'sku = "a"\nnvfp4_planes_kib = 16\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nnvfp4_planes_kib = 0\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say nvfp4_planes_kib generate", err)
+if text:
+    kib = [s.rsplit(", ", 1)[1].rstrip("}") for s in entries(text, "kSkus")]
+    check(kib == ["16", "16", "0", "0"],
+          "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
@@ -271,13 +280,13 @@ if text and base:
                   f"{{0, FLYX_DT_GGML_IQ2_S, 1, {INF}, {moe[(1, 2)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
           "the GPU's MoE rules: its type's in order, then the original tiles for every type", own)
     moe_bit = 1 << list(gen.FAMILIES).index("moe_gate_up")
-    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, false}}',
+    check(entries(text, "kSkus")[0] == f'{{"a", kDevices0, 0, -1, {moe_bit}u, false, 0}}',
           "the GPU's table says it has the family", entries(text, "kSkus")[0])
     check(entries(base, "kMoeGateUp")[-1] == f"{{-1, -1, 1, {INF}, {original}}}",
           "the defaults end with the original tiles for every type", entries(base, "kMoeGateUp")[-1])
 
     def moe_reach(t):
-        body = re.search(r"kReachMoeDp4a\[7\]\[2\]\[21\] = \{(.*?)\n\};", t, re.S).group(1)
+        body = re.search(rf"kReachMoeDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
         rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
         assert len(rows) == 14
         return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]
@@ -351,6 +360,8 @@ refusals = {
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
+    "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
+    "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

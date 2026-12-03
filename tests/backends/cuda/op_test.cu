@@ -23,6 +23,23 @@ void test_rel_attention() {
   test_inkling2_rel_attn();
 }
 
+void test_qsa_all() {
+  test_sparse_index();
+  for (bool rotary : {false, true}) {
+    test_sparse_index_wide(false, rotary);
+    test_sparse_index_wide(true, rotary);
+  }
+  test_sparse_index_indirection();
+  test_sparse_index_prefill_tc();
+  test_sparse_index_rollback_and_prec();
+  test_qsa_store_bits();
+  test_qsa_fetch_probe();
+  for (bool overflow : {false, true}) {
+    test_qsa_cache(false, overflow);
+    test_qsa_cache(true, overflow);
+  }
+}
+
 int report_result() {
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
@@ -37,14 +54,20 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
+    if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
+    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
+    if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
+    if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
   }
   if (argc != 1 && !filtered_test) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--filter ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
-                 "separate_gate_up|hybrid_gate_up|hc]\n");
+                 "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
+                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -62,12 +85,31 @@ int main(int argc, char** argv) {
     std::printf("no CUDA device\n");
     return 2;
   }
-  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384)
-    const int rows = filtered_test ? 16 : 1024, width = filtered_test ? 5120 : 16384;
-    const size_t bytes = scratch_bytes(rows, width, !filtered_test);
-    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !filtered_test);
+  {  // scratch for every GEMM input the tests stage (prefill rows up to 1024, K up to 16384; a small filter's a round's
+     // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
+     // holds them (test_fused_producers takes the other layout too)
+    // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM
+    const bool small = filtered_test && filtered_test != test_blocks && filtered_test != test_rel_attention &&
+                       filtered_test != test_inkling2_loop_ctrl;
+    const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
+    const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
+    static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
     TL.scratch = &sc;
   }
+  // The tests' baseline options: the prompt-pass options that are on by default (each the same bits as its generic
+  // form) off, and NVFP4 prompt passes on the 16-row kernel (moe_nvfp4=1, the rounds' bits).  A test turns an option
+  // on, or names moe_nvfp4=2, against these.
+  static const KernelOptions generic = [] {
+    KernelOptions o;
+    o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
+    o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
+    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
+    o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
+    o.moe_nvfp4 = 1;
+    return o;
+  }();
+  TL.opt = &generic;
   cudaDeviceProp p{};
   cudaGetDeviceProperties(&p, 0);
   std::printf("device: %s (sm_%d%d)\n", p.name, p.major, p.minor);
@@ -111,6 +153,9 @@ int main(int argc, char** argv) {
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
   // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
   for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
+  // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
+  test_attention(128, 64, 16, 8, 37, 300, true, 1e6);
+  test_attention(256, 64, 8, 4, 37, 300, true, 1e7);     // ... at head dim 256
   // No q/k norms (Llama) in MiniCPM5-1B's layer: 16 query heads on 2 KV heads of 128, the whole head
   // rotated.  100 rows give a block three heads, which the barrier standing in for the norm's sum keeps apart.
   test_attention(128, 128, 16, 2, 16, 300, true, 5e6, 0, false);   // verify rows
@@ -173,11 +218,7 @@ int main(int argc, char** argv) {
   test_lora();
   test_lora_kernels();
   test_hc();
-  test_sparse_index();
-  for (bool rotary : {false, true}) {
-    test_sparse_index_wide(false, rotary);
-    test_sparse_index_wide(true, rotary);
-  }
+  test_qsa_all();
   test_ple();
   test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
   test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model
@@ -240,6 +281,7 @@ int main(int argc, char** argv) {
   test_rel_attention();
   test_inkling2_rel_strata();
   test_inkling2_moe();
+  test_moe_prompt_fast();
   test_moe_separate_gate_up();
   test_hybrid_gate_up();
   test_dspark();
