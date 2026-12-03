@@ -341,6 +341,10 @@ uint8_t g_seen_device_reserve_set = 0;
 int32_t g_seen_n_round_drafters = 0;
 int32_t g_est_same_model_nolookup_drafters = -1;
 int g_est_same_model_nolookup_calls = 0;
+bool g_est_same_model_nolookup_same_desc = false;
+const flyx_block* g_active_open_blocks = nullptr;
+int32_t g_active_open_n_blocks = 0;
+bool g_active_open_lookup_on = false;
 std::vector<std::pair<int, int>> g_est_drafter_tree_counts;  // (first round_drafter block_kind, n_tree_widths)
 flyx_round_drafter_plan g_seen_round_drafters[4]{};
 // Offload drafter evaluation test hooks (ABI 76 mapped read metrics, deterministic per-round delay, adaptive tracking).
@@ -512,7 +516,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->prefill_row_bytes = g_ws_per_row;
     out->session_row_bytes = g_seq_row_bytes;
   }
-  if (desc && desc->blocks && opts && opts->lookup_plans < 0) {
+  if (!g_est_quiet && g_active_open_blocks != nullptr && g_active_open_lookup_on && desc && desc->blocks && opts &&
+      opts->lookup_plans < 0) {
     bool has_d = false;
     for (int i = 0; i < desc->n_blocks; ++i) {
       const int k = desc->blocks[i].kind;
@@ -523,8 +528,12 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
       }
     }
     if (has_d) {
-      g_est_same_model_nolookup_drafters = opts->n_round_drafters;
-      if (!g_est_quiet && g_open_calls > 0) ++g_est_same_model_nolookup_calls;
+      if (g_est_same_model_nolookup_calls == 0) {
+        g_est_same_model_nolookup_drafters = opts->n_round_drafters;
+        g_est_same_model_nolookup_same_desc =
+            desc->blocks == g_active_open_blocks && desc->n_blocks == g_active_open_n_blocks;
+      }
+      ++g_est_same_model_nolookup_calls;
     }
   }
   if (!g_est_quiet && opts && opts->n_round_drafters > 0) {
@@ -670,6 +679,9 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   if (rc != 0) g_err = g_backend->last_error();
   if (rc == 0) {
     g_open_most = std::max(g_open_most, ++g_open_now);
+    g_active_open_blocks = desc ? desc->blocks : nullptr;
+    g_active_open_n_blocks = desc ? desc->n_blocks : 0;
+    g_active_open_lookup_on = opts && opts->lookup_plans >= 0;
     g_open_block_kinds.resize(size_t(desc->n_blocks));
     for (int i = 0; i < desc->n_blocks; ++i) g_open_block_kinds[size_t(i)] = desc->blocks[i].kind;
   }
@@ -678,6 +690,11 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
 
 void hook_close(flyx_bmodel* m) {
   if (m) --g_open_now;
+  if (g_open_now == 0) {
+    g_active_open_blocks = nullptr;
+    g_active_open_n_blocks = 0;
+    g_active_open_lookup_on = false;
+  }
   if (m && ++g_closes == g_shrink_at_close) g_free_vram -= std::min(g_free_vram, g_shrink_bytes);
   g_backend->close(m);
 }
@@ -1349,6 +1366,10 @@ void reset_hooks() {
   g_seen_n_round_drafters = 0;
   g_est_same_model_nolookup_drafters = -1;
   g_est_same_model_nolookup_calls = 0;
+  g_est_same_model_nolookup_same_desc = false;
+  g_active_open_blocks = nullptr;
+  g_active_open_n_blocks = 0;
+  g_active_open_lookup_on = false;
   g_est_drafter_tree_counts.clear();
   std::memset(g_seen_round_drafters, 0, sizeof(g_seen_round_drafters));
   g_mapped_read_bytes_per_ms = 0.0;
@@ -6797,11 +6818,13 @@ void test_graph_room_and_open_options(const std::string& model) {
     eo_sm.gpu_layers = 4;
     Engine esm;
     const bool loaded_sm = esm.load(model, eo_sm, &err);
-    check(loaded_sm && g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_drafters == 1 &&
-              std::string_view(esm.drafter()) == "mtp" && esm.lookup_widths().empty(),
+    check(loaded_sm && g_est_same_model_nolookup_calls > 0 && g_est_same_model_nolookup_same_desc &&
+              g_est_same_model_nolookup_drafters == 1 && std::string_view(esm.drafter()) == "mtp" &&
+              esm.lookup_widths().empty(),
           "H2 same-model lookup evaluation on drafted offloaded model observes lookup-off estimate with "
           "n_round_drafters=1 (calls=" +
-              std::to_string(g_est_same_model_nolookup_calls) + ", drafters=" +
+              std::to_string(g_est_same_model_nolookup_calls) + ", same_desc=" +
+              std::to_string(g_est_same_model_nolookup_same_desc) + ", drafters=" +
               std::to_string(g_est_same_model_nolookup_drafters) + ", drafter=" + std::string(esm.drafter()) +
               ", n_lw=" + std::to_string(esm.lookup_widths().size()) + "): " + err);
     setup(0);
