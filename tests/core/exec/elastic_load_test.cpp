@@ -94,6 +94,16 @@ int g_cpu_path_opens = 0;
 uint64_t g_dspark_bytes = 300ull << 20;
 uint64_t g_session_bytes = 0;
 uint32_t g_used_experts = 0, g_used_layers = 0;
+int g_open_round_rows = 0;
+struct EstCall {
+  bool has_df = false;
+  bool has_mtp = false;
+  bool has_dspark = false;
+  uint32_t exp_cap = 0;
+  int round_rows = 0;
+};
+std::vector<EstCall> g_est_calls;
+bool g_round_rows_crossover = false;
 int g_allocator_experts = -1;
 int g_allocator_experts_plain = -1;  // without a drafter, when set: the device takes more experts (-2: every one)
 std::vector<int> g_refused_experts;  // splits (resident experts per layer) whose weights the device refuses
@@ -106,6 +116,7 @@ uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its chec
 // device caches and a prompt row's (0: the backend's).
 uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
 uint64_t g_qsa_host_row = 0;
+int g_mock_cpu_expert_token = 0;  // positive only while checking the tokens of a particular CPU split
 std::vector<int32_t> g_seen_dw;
 std::string g_active_dw;
 std::string g_opaque_options;
@@ -350,6 +361,8 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
   *out = {};
   const bool has_df = has_block(desc, FLYX_BLOCK_DFLASH2);
   const bool has_mtp = has_block(desc, FLYX_BLOCK_MTP);
+  const bool has_ds = has_block(desc, FLYX_BLOCK_DSPARK);
+  g_est_calls.push_back({has_df, has_mtp, has_ds, opts ? opts->gpu_experts_plus_one : 0u, opts ? opts->round_rows : 0});
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
   if (g_cost_fit_splits && opts->gpu_experts_plus_one)
     g_cost_fit_splits->push_back(int(opts->gpu_experts_plus_one - 1));
@@ -365,7 +378,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     }
   }
   if (has_mtp) draft_b += g_mtp_bytes;
-  if (has_block(desc, FLYX_BLOCK_DSPARK)) draft_b += g_dspark_bytes;
+  if (has_ds) draft_b += g_dspark_bytes;
   out->weights_bytes = g_target_bytes + draft_b;
   if (g_expert_caps && g_layer_caps && g_layer_bytes > 0) {
     int kept_e =
@@ -413,6 +426,10 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     } else {
       out->offload_pageable_bytes = off_bytes;
       if (g_mapped_experts) out->offload_pinned_bytes = off_bytes;
+    }
+    if (g_round_rows_crossover && opts && opts->round_rows >= 4 && off_bytes > 0) {
+      // Simulate crossover at 4r (CPU path adds extra pageable host footprint vs 1r hybrid).
+      out->offload_pageable_bytes += 64ull << 20;
     }
     out->cpu_experts = (g_cpu_experts && g_expert_caps && kept < g_model_experts) || (pin_exceeded && g_pin_fallback_cpu);
     if (g_auto_cpu_path) {
@@ -474,6 +491,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_prefill_rows = 0;
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
+  g_open_round_rows = opts->round_rows;
   g_open_mapped = !g_q8x_cpu_path && g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
   g_layer_experts.assign(4, g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts);
   if (g_warm_open && g_open_mapped && g_layer_experts[0] > 0) --g_layer_experts[0], ++g_layer_experts[1];
@@ -1010,7 +1028,10 @@ int hook_read(flyx_seq* s, flyx_round_result* out) {
     }
     return 0;
   }
-  return g_backend->read(s, out);
+  const int rc = g_backend->read(s, out);
+  if (!rc && out && g_mock_cpu_expert_token > 0)
+    for (int i = 0; i < out->n_tokens; ++i) out->tokens[i] = g_mock_cpu_expert_token;
+  return rc;
 }
 
 const char* hook_last_error() { return g_err.c_str(); }
@@ -1085,6 +1106,9 @@ void reset_hooks() {
   g_non_vram_error = false;
   g_generic_rc_with_vram_text = false;
   g_open_calls = 0;
+  g_open_round_rows = 0;
+  g_est_calls.clear();
+  g_round_rows_crossover = false;
   g_expert_caps = g_layer_caps = false;
   g_mapped_experts = g_cpu_experts = g_auto_cpu_path = g_q8x_cpu_path = false;
   g_cpu_path_opens = 0;
@@ -2114,12 +2138,12 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
   }
 
   for (const auto mode : {std::string_view("forced"), std::string_view("pool only"), std::string_view("auto"),
-                          std::string_view("sparse copy"), std::string_view("padded")}) {
+                          std::string_view("sparse copy"), std::string_view("padded"), std::string_view("kv cap")}) {
     const bool short_ctx = mode == "sparse copy" || mode == "padded";
     const os::ScopedHostMemoryForTest warm_host([mode] {
       os::HostMemory m;
       m.total = m.host_total = m.cgroup_limit = 32ull << 30;
-      const uint64_t ordinary_room = (mode == "forced" ? 2ull << 30 : 0) + (4ull << 20);
+      const uint64_t ordinary_room = (mode == "forced" || mode == "kv cap" ? 2ull << 30 : 0) + (4ull << 20);
       m.available = m.cgroup_available = m.cgroup_non_file_available = ordinary_room;
       if (mode == "sparse copy") m.available = m.cgroup_available = m.cgroup_non_file_available = 8ull << 10;
       if (mode == "padded") m.available = m.cgroup_available = m.cgroup_non_file_available = 72ull << 10;
@@ -2138,6 +2162,7 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
     g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
                   (mode == "auto" ? 10240 : 1024) * g_seq_per_ctx_bytes + (16ull << 20) +
                   plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    if (mode == "kv cap") g_seq_per_ctx_bytes = 0;  // isolate the pre-open QSA bill from simulated ordinary K/V
     opt = request_plans_options(mode == "auto" ? "qsa_host=auto,qsa_host_store=exact" :
                                                "qsa_host=1,qsa_host_store=exact");
     opt.kv = FLYX_KV_16;
@@ -2148,7 +2173,7 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       opt.kv_method = "strata:2";
       opt.kv_copy_gpu = 0;
     }
-    if (short_ctx) {
+    if (short_ctx || mode == "kv cap") {
       opt.verbose = true;
       log::set_sink([](log::Level, std::string_view msg) {
         found_split |= msg.starts_with("flyx: joint fit for the target:");
@@ -2157,7 +2182,7 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
     opt.drafter = "none";
     opt.max_ctx = short_ctx ? 128 : 16384;
     opt.ctx_given = true;
-    opt.kv_ram = -1;
+    opt.kv_ram = mode == "kv cap" ? 64ll << 10 : -1;
     opt.ram_reserve = 0;
     opt.joint_fit = "on";
     opt.plan_switch = "off";
@@ -2176,7 +2201,7 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
       };
     Engine e;
     const bool loaded = e.load(model, opt, &err);
-    if (short_ctx) log::set_sink(nullptr);
+    if (short_ctx || mode == "kv cap") log::set_sink(nullptr);
     delegated.open = hook_open;
     delegated.estimate_load = hook_estimate_load;
     const bool lowered = first_open > 0 && first_open < 5;
@@ -2184,9 +2209,222 @@ void qsa_placement(const std::string& model, flyx_backend_api& delegated) {
           "warm driver pool: " + std::string(mode == "auto" ? "a fully resident candidate needs no auto QSA arena"
                                             : mode == "sparse copy" ? "a sparse cache has no copy to charge"
                                             : mode == "padded" ? "the QSA arena needs room for the padded positions"
+                                            : mode == "kv cap" ? "the pre-open joint split respects the session cap"
                                             : "the QSA arena must fit ordinary RAM beside the offload") +
               " (" + std::string(mode) + ", first cap " + std::to_string(first_open) + "): " + err);
   }
+}
+
+void qsa_drafter_arithmetic(const std::string& model, flyx_backend_api& delegated) {
+  static bool opened_cpu_experts;
+  static int opened_cold_path;
+  static bool round_rows_crossover;
+  static uint64_t live_pin_budget;
+  delegated.open = [](const flyx_model_desc* d, const flyx_open_options* o, flyx_bmodel** m) {
+    const int kept = o->gpu_experts_plus_one ? int(o->gpu_experts_plus_one - 1) : g_model_experts;
+    const uint64_t cold = uint64_t(g_model_experts - kept) * g_expert_bytes;
+    const uint64_t streamed = o->gpu_layers_plus_one
+        ? uint64_t(g_model_dense_layers - int(o->gpu_layers_plus_one - 1)) * g_layer_bytes : 0;
+    opened_cpu_experts = cold && (g_cpu_experts || (live_pin_budget && cold + streamed > live_pin_budget));
+    opened_cold_path = !cold ? plan::kNoPath : opened_cpu_experts ? plan::kCpuPath : plan::kMapped;
+    if (cold && round_rows_crossover) opened_cold_path = o->round_rows > 1 ? plan::kCpuPath : plan::kHybrid;
+    return hook_open(d, o, m);
+  };
+  const auto old_apply = delegated.plan_apply;
+  delegated.plan_apply = [](flyx_bmodel*, const flyx_cold_plan*, flyx_cold_state* state) {
+    *state = {};
+    state->path = opened_cold_path;
+    state->expert_arithmetic = opened_cpu_experts ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT
+                                                   : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
+    return 0;
+  };
+  enum class Case { automatic_store, staging, exact_store, lookup, live_fallback, fixed_count, matching_cpu, crossover };
+  for (const auto scenario : {Case::automatic_store, Case::staging, Case::exact_store, Case::lookup,
+                             Case::live_fallback, Case::fixed_count, Case::matching_cpu, Case::crossover}) {
+    const bool fixed_count = scenario == Case::fixed_count;
+    const bool staging = scenario == Case::staging || fixed_count;
+    const bool lookup = scenario == Case::lookup;
+    const bool live_fallback = scenario == Case::live_fallback;
+    const bool matching_cpu = scenario == Case::matching_cpu;
+    round_rows_crossover = scenario == Case::crossover;
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 64ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_cpu_experts = !(staging || live_fallback || matching_cpu || round_rows_crossover) || fixed_count;
+    g_max_prefill_rows = staging ? 256 : 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = staging ? "qsa_host=1,expert_path=mapped" : "expert_path=cpu,qsa_stage=0";
+    if (scenario == Case::exact_store || lookup) eo.backend_options += ",qsa_host_store=exact";
+    if (live_fallback || matching_cpu) eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    if (round_rows_crossover) {
+      eo.backend_options = "expert_path=auto,qsa_host_store=exact,qsa_stage=0";
+      eo.width = 3;
+      g_max_prefill_rows = 256;
+      g_mtp_bytes = 160ull << 20;
+    }
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes +
+                  6 * g_expert_bytes + g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    live_pin_budget = 0;
+    if (live_fallback) {
+      // A different loaded model's pins are credited to the estimates. Its pins remain held during both opens.
+      live_pin_budget = 2 * g_expert_bytes;
+      g_expert_pin_budget = live_pin_budget + g_expert_bytes;
+      g_pin_fallback_cpu = true;
+      g_max_prefill_rows = 256;
+      g_mtp_bytes = 160ull << 20;
+    }
+    if (lookup) g_est_gather_row = 12ull << 20;
+    if (matching_cpu) {
+      g_max_prefill_rows = 256;
+      eo.gpu_experts = 6;
+      g_expert_caps = g_layer_caps = g_pin_fallback_cpu = true;
+      g_model_dense_layers = 2;
+      g_layer_bytes = 128ull << 20;
+      g_expert_pin_budget = 2 * g_expert_bytes + g_layer_bytes / 2;
+      live_pin_budget = g_expert_pin_budget - g_layer_bytes;
+      g_free_vram += 2 * g_layer_bytes;
+      g_mtp_bytes = 160ull << 20;
+    }
+    if (staging) {
+      g_expert_pin_budget = 2 * g_expert_bytes;
+      live_pin_budget = g_expert_pin_budget;
+      g_pin_fallback_cpu = true;
+      delegated.estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free,
+                                   uint64_t total, flyx_load_estimate* e) {
+        const int rc = hook_estimate_load(d, o, free, total, e);
+        if (!rc && interfaces::backend_opt_get(o->options, "qsa_stage") == "1") e->session_bytes += 96ull << 20;
+        return rc;
+      };
+      delegated.qsa_fetch_rate = [](const flyx_model_desc*, const flyx_open_options*, double* rate) {
+        *rate = 100000;
+        return 0;
+      };
+    }
+    if (fixed_count) eo.gpu_experts = 5;
+    auto greedy = [&](Engine& engine) {
+      const int split = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
+      g_mock_cpu_expert_token = opened_cpu_experts ? split + 1 : 0;
+      auto result = tokens(engine);
+      g_mock_cpu_expert_token = 0;
+      return result;
+    };
+    std::string err;
+    std::vector<int32_t> want;
+    {
+      Engine plain;
+      if (plain.load(model, eo, &err)) want = greedy(plain);
+      check(want.size() == 12 && g_used_experts == (fixed_count ? 6 : 7),
+            "plain QSA decoding fits the expected split and emits tokens: " + err);
+      if (round_rows_crossover)
+        check(g_open_round_rows == 1 && opened_cold_path == plan::kHybrid, "the 1-row plain fit uses the hybrid path");
+    }
+    if (scenario == Case::staging) {
+      g_free_vram -= g_mtp_bytes;  // plain now has the same staging headroom the drafted load will have
+      Engine tight;
+      const bool loaded = tight.load(model, eo, &err);
+      check(loaded && g_used_experts == 6 && greedy(tight) != want,
+            "plain QSA keeps its original staging and CPU-dot choice under tight room: " + err);
+      g_free_vram += g_mtp_bytes;
+    }
+    eo.drafter = lookup ? "none" : "mtp";
+    eo.lookup = lookup;
+    eo.speculative = true;
+    Engine drafted;
+    const bool loaded = drafted.load(model, eo, &err);
+    const auto actual = loaded ? greedy(drafted) : std::vector<int32_t>{};
+    if (scenario == Case::staging) {
+      check(loaded && drafted.model().drafters() > 0 && actual == want && g_used_experts == 7,
+            "drafted QSA staging cannot trade mapped expert dots for CPU dots: " + err);
+    } else if (fixed_count) {
+      check(loaded && actual == want && g_used_experts == 6 &&
+                interfaces::backend_opt_get(g_opaque_options, "qsa_stage") == "1",
+            "an explicit CPU expert split can stage QSA at the same count: " + err);
+    } else if (matching_cpu) {
+      check(loaded && actual == want && g_used_experts == 7 && g_used_layers == 2,
+            "both actual opens use CPU dots at six experts even if the plain estimate says mapped: " + err);
+    } else if (round_rows_crossover) {
+      check(loaded && actual == want && g_open_round_rows == 4 && opened_cold_path == plan::kCpuPath &&
+                g_used_experts == 6 && interfaces::backend_opt_get(g_opaque_options, "expert_path") == "auto",
+            "drafter-aware auto can use bit-identical CPU dots at four rows and a different split: " + err);
+    } else {
+      const char* path = live_fallback ? "after the live pin budget changes the cold path" :
+                         lookup ? "with lookup alone" :
+                         scenario == Case::exact_store ? "with an exact QSA store" : "with an automatic QSA store";
+      check((loaded && (lookup || drafted.model().drafters() > 0) && actual == want) ||
+                (!loaded && err.find("split plain decoding loads at") != std::string::npos),
+            std::string("speculation preserves the plain QSA expert arithmetic ") + path + ": " + err);
+    }
+    delegated.estimate_load = hook_estimate_load;
+    delegated.qsa_fetch_rate = nullptr;
+  }
+  round_rows_crossover = false;
+  {
+    request_plans_setup();
+    g_cpu_experts = true;
+    g_allocator_experts = -1;
+    g_expert_bytes = 1ull << 30;
+    g_mtp_bytes = 0;
+    g_qsa_host_row = 256;
+    g_seq_per_ctx_bytes = g_kv_row_bytes = 256ull << 10;
+    g_free_vram = g_target_bytes + 4 * g_expert_bytes + (512ull << 20) + g_seq_fixed_bytes +
+                  4096 * g_seq_per_ctx_bytes + (16ull << 20) +
+                  plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    live_pin_budget = 0;
+    auto eo = request_plans_options("expert_path=cpu,qsa_stage=0");
+    eo.kv = FLYX_KV_16;
+    eo.ctx_given = true;
+    eo.max_ctx = 8192;
+    eo.joint_fit = "on";
+    eo.plan_switch = "off";
+    eo.drafter = "none";
+    std::string err;
+    std::vector<int32_t> want;
+    {
+      Engine plain;
+      if (plain.load(model, eo, &err)) {
+        g_mock_cpu_expert_token = opened_cpu_experts ? int(g_used_experts) : 0;
+        want = tokens(plain);
+        g_mock_cpu_expert_token = 0;
+      }
+      check(want.size() == 12 && g_used_experts > 0 && g_used_experts <= 4,
+            "plain joint fit uses a placement-sensitive CPU split: " + err);
+    }
+    static int drafted_split_failures;
+    drafted_split_failures = 0;
+    const auto sized = delegated.seq_size;
+    delegated.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size) {
+      if (g_opened_mtp && g_used_experts && int(g_used_experts - 1) < g_model_experts) {
+        ++drafted_split_failures;
+        g_err = "simulated: the drafted joint split's session does not fit";
+        return FLYX_ERR_OOM;
+      }
+      return hook_size(m, layout, size);
+    };
+    static bool retried_without_joint;
+    retried_without_joint = false;
+    log::set_sink([](log::Level, std::string_view text) {
+      retried_without_joint |= text.starts_with("flyx: the joint fit's split did not load");
+    });
+    eo.drafter = "mtp";
+    eo.speculative = true;
+    Engine drafted;
+    const bool loaded = drafted.load(model, eo, &err);
+    log::set_sink(nullptr);
+    delegated.seq_size = sized;
+    g_mock_cpu_expert_token = opened_cpu_experts ? int(g_used_experts) : 0;
+    const auto actual = loaded ? tokens(drafted) : std::vector<int32_t>{};
+    g_mock_cpu_expert_token = 0;
+    check(drafted_split_failures > 0 && retried_without_joint &&
+              (loaded ? actual == want : err.find("split plain decoding loads at") != std::string::npos),
+          "a drafter's joint-off retry still checks the original plain split: " + err);
+  }
+  delegated.open = hook_open;
+  delegated.plan_apply = old_apply;
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
@@ -2204,7 +2442,7 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   };
   std::string err;
   std::string input = model;
-  auto load = [&](const std::string& options, bool placement_sensitive = false) {
+  auto load = [&](const std::string& options, bool placement_sensitive = false, int kv = FLYX_KV_DEFAULT) {
     request_plans_setup();
     g_mapped_experts = false;
     g_cpu_experts = placement_sensitive;
@@ -2217,6 +2455,12 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
     eo.prefill_chunk = 0;
     eo.ctx_given = true;
     eo.plan_switch = "off";
+    if (kv != FLYX_KV_DEFAULT) {
+      eo.kv = kv;
+      eo.kv_method = "auto";
+      eo.kv_gpu = 1024;
+      g_qsa_host_row = 144;
+    }
     splits.clear();
     Engine e;
     const bool loaded = e.load(input, eo, &err);
@@ -2251,8 +2495,14 @@ void cost_fit_splits(const std::string& model, flyx_backend_api* delegated) {
   };
   check(load("cost_switch=on") && records() == 1 && load("cost_switch=on") && splits.empty(),
         "cost fit persists and reuses a decision with the Strata cache on: " + err);
+  check(load("cost_switch=on", false, FLYX_KV_16) && !splits.empty() && records() == 2,
+        "binary16 K/V writes a cost-fit record at an explicit AUTO boundary: " + err);
+  const bool separate_precision = load("cost_switch=on", false, FLYX_KV_FP8) && !splits.empty() && records() == 3;
+  check(separate_precision && load("cost_switch=on", false, FLYX_KV_FP8) && splits.empty(),
+        "FP8 K/V performs its own cost fit once at the same initial AUTO switch: " + err);
   const std::string long_prior = "cost_switch=on,cost_fit_long=0.75";
-  const bool separate_prior = load(long_prior) && !splits.empty() && records() == 2;
+  const int before_prior = records();
+  const bool separate_prior = load(long_prior) && !splits.empty() && records() == before_prior + 1;
   check(separate_prior && load(long_prior) && splits.empty(),
         "a different long-request weight gets its own reusable cost-fit record: " + err);
   for (const std::string opt : {"off", "nocache"}) {
@@ -4319,6 +4569,30 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
             "with pageable offload bytes in 1 open (kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
+    {
+      request_plans_setup();
+      g_allocator_experts = -1;
+      auto eo = request_plans_options("pageable_kv=on");
+      eo.drafter = "none";
+      eo.joint_fit = "on";
+      eo.plan_switch = "off";
+      eo.kv_method = "strata:2";
+      eo.kv_gpu = 1024;
+      eo.kv_ram = -1;
+      eo.max_ctx = 16384;  // more ordinary K/V than the 6 GiB pageable ceiling at every split
+      eo.ctx_given = true;
+      eo.verbose = true;
+      static bool fitted_before_open;
+      fitted_before_open = false;
+      log::set_sink([](log::Level, std::string_view msg) {
+        fitted_before_open |= msg.starts_with("flyx: joint fit for the target:");
+      });
+      Engine e;
+      std::string err;
+      const bool ok = e.load(model, eo, &err);
+      log::set_sink(nullptr);
+      check(!ok && !fitted_before_open, "pre-open joint fit cannot spend driver-pool pages on pageable K/V: " + err);
+    }
     // Post-open joint-fit loop: pre-open estimate omits 768 MiB real session VRAM (g_extra_fn), so open #1 keeps 4
     // experts; post-open joint-fit tries fewer experts with pg_left (~1.25 GiB > 0 as int) and must reopen at < 4.
     {
@@ -4344,12 +4618,19 @@ void request_admission(const std::string& model, flyx_backend_api* delegated) {
       eo.speculative = false;
       eo.drafter = "none";
       eo.plan_switch = "off";
+      delegated->estimate_load = [](const flyx_model_desc* d, const flyx_open_options* o, uint64_t free,
+                                    uint64_t total, flyx_load_estimate* e) {
+        const int rc = hook_estimate_load(d, o, free, total, e);
+        if (!rc && e->offload_pinned_bytes) e->offload_pinned_bytes += 2ull << 30;
+        return rc;
+      };
       Engine e_post;
       std::string err;
       const bool ok = e_post.load(model, eo, &err);
+      delegated->estimate_load = hook_estimate_load;
       const int kept = g_used_experts ? int(g_used_experts - 1) : g_model_experts;
       check(ok && kept < 4 && g_open_calls == 2,
-            "post-open joint-fit passes pg_left as host_pageable_budget (not max_ctx) and reopens at fewer experts "
+            "post-open joint fit reopens when weights exceed the session cap but hosted K/V fits it "
             "(kept=" +
                 std::to_string(kept) + ", opens=" + std::to_string(g_open_calls) + "): " + err);
     }
@@ -5942,7 +6223,6 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
               std::to_string(loaded ? e.prefill_chunk() : -1) + "): " + err);
   }
 
-  ScopedFakeClock pass_clock;
   // Item 5b: Drafted model with --joint-fit on and 64 MiB persistent lazy prefill-module drop must NOT double-credit
   // refit_vram_paid_ into joint_fit_of (cold Load 1 == warm Load 2).
   {
@@ -6562,6 +6842,7 @@ int main(int argc, char** argv) {
   }
   if (qsa_only) {
     qsa_placement(model, delegated);
+    qsa_drafter_arithmetic(model, delegated);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
@@ -9730,6 +10011,450 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     test_host_keep_engine_path(model);
     test_layer_major_tail(model, delegated);
     test_pr129_review_fixes(model, delegated);
+    // Verify Engine passes expected round_rows to open_options: 1 for plain and lookup-only, median+1 for adaptive
+    // drafter, and width+1 for pinned drafter width.
+    {
+      const auto assets = std::filesystem::path(model).parent_path();
+      const std::string qwen3 = (assets / "tiny_qwen3.flyx").string();
+      const std::string dspark = (assets / "tiny_dspark_qwen3.flyx").string();
+      auto run_rows = [&](bool spec, bool lookup, const char* drafter, int width) {
+        reset_hooks();
+        g_total_vram = 16ull << 30;
+        g_free_vram = 14ull << 30;
+        g_dflash_bytes = 0;
+        g_dflash_savings = 0;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = spec;
+        eo.lookup = lookup;
+        eo.drafter = drafter;
+        eo.width = width;
+        if (std::string_view(drafter) == "dspark") eo.drafter_files = {dspark};
+        Engine e;
+        std::string rerr;
+        const bool ok = e.load(qwen3, eo, &rerr);
+        return std::pair{ok, g_open_round_rows};
+      };
+      const auto r_plain = run_rows(false, false, "none", -1);
+      const auto r_lookup = run_rows(true, true, "none", -1);
+      const auto r_adapt = run_rows(true, false, "dspark", -1);
+      const auto r_w3 = run_rows(true, false, "dspark", 3);
+      check(r_plain.first && r_plain.second == 1,
+            "round_rows plain == 1 (got " + std::to_string(r_plain.second) + ")");
+      check(r_lookup.first && r_lookup.second == 1,
+            "round_rows lookup-only == 1 (got " + std::to_string(r_lookup.second) + ")");
+      check(r_adapt.first && r_adapt.second > 1,
+            "round_rows adaptive dspark > 1 (got " + std::to_string(r_adapt.second) + ")");
+      check(r_w3.first && r_w3.second == 4,
+            "round_rows pinned dspark width=3 == 4 (got " + std::to_string(r_w3.second) + ")");
+      // H1: every estimate_load call must pass the estimated model's own round_rows across:
+      // (1) single-drafter fallback (candidate model vs combined incumbent),
+      // (2) target-only fitting beside an active drafter, and
+      // (3) drafter joint fit (routing rows = 1 vs backend round_rows = drafter width + 1).
+      {
+        // (1) Single-drafter fallback on `model` (dflash2 + mtp): force OOM on dflash2 so fallback prices candidates.
+        reset_hooks();
+        g_total_vram = 12ull << 30;
+        g_free_vram = 10ull << 30;
+        g_target_bytes = 8ull << 30;
+        g_dflash_bytes = 4ull << 30;
+        g_dflash_savings = 0;
+        g_mtp_bytes = 300ull << 20;
+        g_oom_any_dflash = true;
+        EngineOptions eo;
+        eo.backend = "test-host-kv";
+        eo.prefill_chunk = 128;
+        eo.max_ctx = 512;
+        eo.speculative = true;
+        eo.drafter = "all";
+        eo.width = -1;
+        Engine e;
+        std::string ferr;
+        const bool ok = e.load(model, eo, &ferr);
+        check(ok && e.options().drafter == "mtp", "H1 fallback loads mtp: " + ferr);
+        int mtp_only_est = 0, mtp_only_bad = 0, combined_est = 0, combined_rows = 0;
+        for (const auto& c : g_est_calls) {
+          if (c.has_mtp && !c.has_df) {
+            ++mtp_only_est;
+            if (c.round_rows != g_open_round_rows) ++mtp_only_bad;
+          } else if (c.has_mtp && c.has_df) {
+            ++combined_est;
+            combined_rows = c.round_rows;
+          }
+        }
+        check(mtp_only_est > 0 && mtp_only_bad == 0 && combined_est > 0 && g_open_round_rows > 1 &&
+                  combined_rows > g_open_round_rows,
+              "H1 fallback prices mtp-only candidate at mtp's own rows, not combined (seen=" +
+                  std::to_string(mtp_only_est) + ", bad=" + std::to_string(mtp_only_bad) +
+                  ", mtp_open=" + std::to_string(g_open_round_rows) +
+                  ", combined=" + std::to_string(combined_rows) + ")");
+      }
+      {
+        // (2) Target-only fitting inside fit_weights beside an active DSpark (width=3 -> 4r), plus
+        // (3) Drafter joint fit (`joint_fit_of(*model_, 1, ...)`): plain target estimates must pass 1r,
+        // while drafted estimates (including joint_fit_of's cap probes) must pass 4r.
+        for (const bool cpu_flag : {true, false}) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 9ull << 30;
+          g_target_bytes = 8ull << 30;
+          g_dspark_bytes = 256ull << 20;
+          g_dflash_bytes = 256ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_cpu_experts = cpu_flag;
+          g_round_rows_crossover = true;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = 256ull << 10;
+          g_strata = true;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.prefill_chunk = 128;
+          eo.max_ctx = 2048;
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = 3;
+          Engine e;
+          std::string ferr;
+          const bool ok = e.load(qwen3, eo, &ferr);
+          check(ok, std::string("H1 expert fit/joint_fit loads (cpu=") + (cpu_flag ? "1" : "0") + "): " + ferr);
+          int plain_est = 0, plain_bad = 0, draft_est = 0, draft_bad = 0, draft_capped = 0;
+          for (const auto& c : g_est_calls) {
+            if (!c.has_dspark && !c.has_df && !c.has_mtp) {
+              ++plain_est;
+              if (c.round_rows != 1) ++plain_bad;
+            } else if (c.has_dspark || c.has_df) {
+              ++draft_est;
+              if (c.exp_cap != 0) ++draft_capped;
+              if (c.round_rows != 4) ++draft_bad;
+            }
+          }
+          check(plain_est > 0 && plain_bad == 0 && draft_est > 0 && draft_bad == 0 && draft_capped > 0 &&
+                    g_open_round_rows == 4,
+                std::string("H1 plain vs drafted round_rows parity (cpu=") + (cpu_flag ? "1" : "0") +
+                    ", plain=" + std::to_string(plain_est) + "/" + std::to_string(plain_bad) +
+                    ", draft=" + std::to_string(draft_est) + "/" + std::to_string(draft_bad) +
+                    ", capped=" + std::to_string(draft_capped) + ", open=" + std::to_string(g_open_round_rows) + ")");
+        }
+      }
+      // M8: cost_fit warm-record cache key is versioned (v2) and separates drafter loads by round_rows/width/adaptive
+      // while preserving plain decoding's shared switch key.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-m8-costfit-width-test").string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreM8 {
+          std::string saved;
+          std::string dir;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreM8() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            set_profile_dir(saved);
+          }
+        } restore_m8{saved_dir, dir, &delegated, facts_before};
+        set_profile_dir(dir);
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_costfit = [&](int width, bool adaptive) {
+          reset_hooks();
+          g_total_vram = 10ull << 30;
+          g_free_vram = 8ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dspark_bytes = 128ull << 20;
+          g_dflash_bytes = 128ull << 20;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = "dspark";
+          eo.drafter_files = {dspark};
+          eo.width = width;
+          eo.adaptive = adaptive;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(qwen3, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          return std::tuple{ok, g_open_round_rows, exp, pf, rec_own, cerr};
+        };
+        const auto w1_cold = run_costfit(1, false);
+        const auto files_w1 = read_costfit_files();
+        check(std::get<0>(w1_cold) && std::get<1>(w1_cold) == 2 && files_w1.size() == 2,
+              "M8 cold width=1 writes plain + width=1 v5 costfit records (files=" + std::to_string(files_w1.size()) +
+                  ", rows=" + std::to_string(std::get<1>(w1_cold)) + "): " + std::get<5>(w1_cold));
+        std::filesystem::path w1_file;
+        bool saw_plain_key = false, saw_w1_key = false;
+        for (const auto& [p, k] : files_w1) {
+          if (k.rfind("flyx cost fit 5|", 0) != 0) continue;
+          if (k.find("|drafter ") == std::string::npos && k.find("|rows ") == std::string::npos)
+            saw_plain_key = true;
+          if (k.find("|rows 2|width 1|adapt 0") != std::string::npos) {
+            saw_w1_key = true;
+            w1_file = p;
+          }
+        }
+        check(saw_plain_key && saw_w1_key && !w1_file.empty(),
+              "M8 costfit keys use v5 header and encode rows/width/adapt only on drafter key");
+        // Mutate width=1's own record to a picked split (2 experts, 512 rows) so a cross-width replay is unmistakable.
+        if (!w1_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(w1_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(w1_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto w1_warm = run_costfit(1, false);
+        check(std::get<0>(w1_warm) && std::get<1>(w1_warm) == 2 && std::get<2>(w1_warm) == 2 &&
+                  std::get<3>(w1_warm) == 512 && std::get<4>(w1_warm),
+              "M8 warm width=1 replays its own recorded split (exp=" + std::to_string(std::get<2>(w1_warm)) +
+                  ", pf=" + std::to_string(std::get<3>(w1_warm)) + ", rec=" + std::to_string(std::get<4>(w1_warm)) +
+                  "): " + std::get<5>(w1_warm));
+        const auto w3_load = run_costfit(3, false);
+        const auto files_w3 = read_costfit_files();
+        bool saw_w3_key = false;
+        for (const auto& [p, k] : files_w3) {
+          if (k.find("|rows 4|width 3|adapt 0") != std::string::npos) saw_w3_key = true;
+        }
+        check(std::get<0>(w3_load) && std::get<1>(w3_load) == 4 && !std::get<4>(w3_load) &&
+                  std::get<2>(w3_load) != 2 && std::get<3>(w3_load) != 512 && files_w3.size() == 3 && saw_w3_key,
+              "M8 width=3 ignores width=1's recorded split and stores its own key (exp=" +
+                  std::to_string(std::get<2>(w3_load)) + ", pf=" + std::to_string(std::get<3>(w3_load)) +
+                  ", rec=" + std::to_string(std::get<4>(w3_load)) + ", files=" + std::to_string(files_w3.size()) +
+                  "): " + std::get<5>(w3_load));
+        const auto adapt_load = run_costfit(-1, true);
+        const auto files_ad = read_costfit_files();
+        bool saw_adapt_key = false;
+        for (const auto& [p, k] : files_ad) {
+          if (k.find("|width -1|adapt 1") != std::string::npos) saw_adapt_key = true;
+        }
+        check(std::get<0>(adapt_load) && !std::get<4>(adapt_load) && files_ad.size() == 4 && saw_adapt_key,
+              "M8 adaptive drafter gets its own key while still sharing plain switch record (files=" +
+                  std::to_string(files_ad.size()) + "): " + std::get<5>(adapt_load));
+      }
+      // R2-M6: when a first drafter candidate fails and is replaced (via recommended-list advance() or step_down()),
+      // cost_key_own and per-candidate cost-fit state must be refreshed so the replacement candidate's fit is stored
+      // under its own key and cannot pollute a subsequent load where the first candidate is viable.
+      {
+        const std::string saved_dir = os::getenv_str(env::kStrataProfileDir);
+        const std::string dir = (std::filesystem::temp_directory_path() / "flyx-r2-m6-costfit-replace-test").string();
+        const std::string packed_r2_m6 =
+            (std::filesystem::temp_directory_path() /
+             ("elastic_load_r2_m6_adv-" + std::to_string(os::process_id()) + ".flyx"))
+                .string();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove(packed_r2_m6, ec);
+        auto* facts_before = delegated.plan_facts;
+        struct RestoreR2M6 {
+          std::string saved, dir, packed;
+          flyx_backend_api* api;
+          decltype(delegated.plan_facts) prev_facts;
+          ~RestoreR2M6() {
+            api->plan_facts = prev_facts;
+            std::error_code e;
+            std::filesystem::remove_all(dir, e);
+            std::filesystem::remove(packed, e);
+            set_profile_dir(saved);
+          }
+        } restore_r2_m6{saved_dir, dir, packed_r2_m6, &delegated, facts_before};
+        set_profile_dir(dir);
+        {
+          const auto assets = std::filesystem::path(model).parent_path();
+          ModelFile two;
+          std::string werr;
+          check(two.open((assets / "tiny_gguf.gguf").string(), &werr) &&
+                    two.add((assets / "tiny_draft_q8.gguf").string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+                    modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed_r2_m6,
+                                            &werr),
+                "R2-M6: write packed model recommending [dflash2, mtp]: " + werr);
+        }
+        delegated.plan_facts = [](flyx_bmodel*, flyx_plan_facts* out) {
+          *out = {};
+          out->choice = 1;
+          out->path = 3;
+          out->link = 16.0;
+          out->cpu_dot[0] = 10.0;
+          out->cpu_dot[1] = 10.0;
+          out->resident = double(g_used_experts ? int(g_used_experts) - 1 : g_model_experts);
+          return 0;
+        };
+        auto read_costfit_files = [&] {
+          std::vector<std::pair<std::filesystem::path, std::string>> out;
+          std::error_code e;
+          if (!std::filesystem::exists(dir, e)) return out;
+          for (const auto& f : std::filesystem::directory_iterator(dir, e)) {
+            const std::string name = f.path().filename().string();
+            if (name.rfind("costfit-", 0) != 0) continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string key;
+            if (std::getline(in, key)) {
+              if (!key.empty() && key.back() == '\r') key.pop_back();
+              out.emplace_back(f.path(), key);
+            }
+          }
+          return out;
+        };
+        auto run_replace = [&](const std::string& path_in, const std::string& req_drafter, bool fail_dflash) {
+          reset_hooks();
+          g_total_vram = 12ull << 30;
+          g_free_vram = 10ull << 30;
+          g_target_bytes = 6ull << 30;
+          g_dflash_bytes = 128ull << 20;
+          g_dflash_savings = 0;
+          g_mtp_bytes = 64ull << 20;
+          g_oom_any_dflash = fail_dflash;
+          g_expert_caps = true;
+          g_mapped_experts = true;
+          g_strata = true;
+          g_auto_switch = 1024;
+          g_expert_bytes = 256ull << 20;
+          g_kv_row_bytes = g_seq_per_ctx_bytes = 256ull << 10;
+          EngineOptions eo;
+          eo.backend = "test-host-kv";
+          eo.backend_options = "cost_fit=on,cost_switch=on";
+          eo.prefill_chunk = 0;
+          eo.max_ctx = 4096;
+          eo.kv_ram = int64_t(4ull << 30);
+          eo.speculative = true;
+          eo.drafter = req_drafter;
+          Engine e;
+          std::string cerr;
+          const bool ok = e.load(path_in, eo, &cerr);
+          bool rec_own = false;
+          for (const auto& a : e.load_adjustments()) {
+            if ((a.kind == "gpu_experts" || a.kind == "prefill_chunk") &&
+                a.detail.find("(the cost fit, as recorded)") != std::string::npos)
+              rec_own = true;
+          }
+          const int exp = ok ? int(g_used_experts ? g_used_experts - 1 : g_model_experts) : -1;
+          const int pf = ok ? e.prefill_chunk() : -1;
+          const std::string active = ok ? std::string(e.drafter()) : std::string();
+          return std::tuple{ok, active, exp, pf, rec_own, cerr};
+        };
+
+        // (1) Recommended-list advance: candidate 1 (dflash2) fails open, advances to candidate 2 (mtp).
+        const auto adv_fail = run_replace(packed_r2_m6, "", true);
+        const auto files_adv1 = read_costfit_files();
+        std::filesystem::path mtp_file;
+        bool saw_dflash_key = false, saw_mtp_key = false;
+        for (const auto& [p, k] : files_adv1) {
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key = true;
+          if (k.find("|drafter mtp ") != std::string::npos) {
+            saw_mtp_key = true;
+            mtp_file = p;
+          }
+        }
+        check(std::get<0>(adv_fail) && std::get<1>(adv_fail) == "mtp" && saw_mtp_key && !saw_dflash_key,
+              "R2-M6 advance: replacement mtp writes under mtp's key, not failed dflash2's (active=" +
+                  std::get<1>(adv_fail) + ", saw_mtp=" + std::to_string(saw_mtp_key) +
+                  ", saw_dflash=" + std::to_string(saw_dflash_key) + "): " + std::get<5>(adv_fail));
+        // Poison the recorded mtp split (2 experts, 512 rows) so any erroneous reuse by dflash2 is caught immediately.
+        if (!mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        // Subsequent load where candidate 1 (dflash2) IS viable must not reuse mtp's record.
+        const auto adv_ok = run_replace(packed_r2_m6, "", false);
+        const auto files_adv2 = read_costfit_files();
+        bool saw_dflash_key_after = false;
+        for (const auto& [p, k] : files_adv2)
+          if (k.find("|drafter dflash2 ") != std::string::npos) saw_dflash_key_after = true;
+        check(std::get<0>(adv_ok) && std::get<1>(adv_ok) == "dflash2" && !std::get<4>(adv_ok) &&
+                  std::get<2>(adv_ok) != 2 && std::get<3>(adv_ok) != 512 && saw_dflash_key_after,
+              "R2-M6 advance: fresh viable dflash2 ignores mtp's record and stores its own key (active=" +
+                  std::get<1>(adv_ok) + ", exp=" + std::to_string(std::get<2>(adv_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(adv_ok)) + ", rec=" + std::to_string(std::get<4>(adv_ok)) +
+                  "): " + std::get<5>(adv_ok));
+
+        // (2) step_down replacement (all mtp+dflash2 -> mtp): replacement writes under mtp's key, not all's.
+        std::filesystem::remove_all(dir, ec);
+        const auto sd_fail = run_replace(model, "all", true);
+        const auto files_sd1 = read_costfit_files();
+        std::filesystem::path sd_mtp_file;
+        bool saw_dual_key = false, saw_sd_mtp_key = false;
+        for (const auto& [p, k] : files_sd1) {
+          if (k.find("|drafter all 2|") != std::string::npos) saw_dual_key = true;
+          if (k.find("|drafter mtp 1|") != std::string::npos) {
+            saw_sd_mtp_key = true;
+            sd_mtp_file = p;
+          }
+        }
+        check(std::get<0>(sd_fail) && std::get<1>(sd_fail) == "mtp" && saw_sd_mtp_key && !saw_dual_key,
+              "R2-M6 step_down: replacement mtp writes under mtp's key, not all dual-drafter's (active=" +
+                  std::get<1>(sd_fail) + ", saw_mtp=" + std::to_string(saw_sd_mtp_key) +
+                  ", saw_all=" + std::to_string(saw_dual_key) + "): " + std::get<5>(sd_fail));
+        if (!sd_mtp_file.empty()) {
+          std::string key;
+          {
+            std::ifstream in(sd_mtp_file, std::ios::binary);
+            std::getline(in, key);
+            if (!key.empty() && key.back() == '\r') key.pop_back();
+          }
+          std::ofstream(sd_mtp_file, std::ios::binary | std::ios::trunc) << key << "\n1 2 512 1024\n";
+        }
+        const auto sd_ok = run_replace(model, "all", false);
+        check(std::get<0>(sd_ok) && std::get<1>(sd_ok) == "mtp+dflash2" && !std::get<4>(sd_ok) &&
+                  std::get<2>(sd_ok) != 2 && std::get<3>(sd_ok) != 512,
+              "R2-M6 step_down: subsequent viable mtp+dflash2 ignores replacement mtp's record (active=" +
+                  std::get<1>(sd_ok) + ", exp=" + std::to_string(std::get<2>(sd_ok)) +
+                  ", pf=" + std::to_string(std::get<3>(sd_ok)) + ", rec=" + std::to_string(std::get<4>(sd_ok)) +
+                  "): " + std::get<5>(sd_ok));
+      }
+    }
   }
 
   return flyx::test::finish("elastic_load_test");

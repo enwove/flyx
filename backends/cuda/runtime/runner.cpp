@@ -524,6 +524,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     auto* m = const_cast<flyx_bmodel*>(s->m);
     auto reads = m->offload ? m->offload->expert_reads() : std::shared_lock<std::shared_mutex>();
     std::unique_lock<std::mutex> lock(m->prefill_mu);
+    if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
     RowBufs* bufs = p->loan_alloc ? &p->loan_bufs : &m->prefill_bufs;
     if (!p->loan_alloc) {
       save_prefill_owner(m);
@@ -766,15 +767,16 @@ int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residen
 
 int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms) {
   if (!m || !bytes_per_ms) return fail("host_copy_rate: a null model or result");
-  {
+  *bytes_per_ms = 0;
+  return guarded([&] {
     std::lock_guard<std::mutex> lock(m->plan_rates_mu);
     if (!m->host_copy_tried) {
-      m->host_copy_bytes = host_copy_bytes_per_ms();
+      m->host_copy_bytes = host_copy_bytes_per_ms(kBackendDevice);
       m->host_copy_tried = true;
     }
     *bytes_per_ms = m->host_copy_bytes;
-  }
-  return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured (no device room)");
+    return *bytes_per_ms > 0 ? 0 : fail("host_copy_rate: the copy could not be measured");
+  });
 }
 
 int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out) {

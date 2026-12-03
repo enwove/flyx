@@ -19,6 +19,12 @@
 
 namespace flyx::cuda {
 
+template <typename Placements, typename Clear, typename Publish>
+void clear_calibration_routes(Placements& placements, Clear clear, Publish publish) {
+  for (auto& [_, p] : placements) clear(p);
+  publish();
+}
+
 // The share of a layer's rows with at least one of their `top_k` routes on a host expert, each route on one as often as
 // `host_routes` of `routes`: what gathering a round's host experts pays for (ExpertAddressSpace::select_gather).
 inline double host_row_share(double routes, double host_routes, int top_k) {

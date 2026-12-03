@@ -110,8 +110,10 @@ struct Calibration {
   // candidate on another one is forecast but never chosen (its terms are extrapolated).
   int measured_rounds[4] = {};
 };
+inline constexpr size_t kCalibrationMaxBytes = 64u << 10;
 // "flyx plan calibration 1" text: key value lines; false where the text is not one.
 bool decode_calibration(const std::string& text, Calibration* out);
+bool read_calibration_file(const std::string& path, Calibration* out);
 std::string encode_calibration(const Calibration& c);
 
 // What the plan that ran did, from the backend's counters and the engine's timings: the basis the other candidates

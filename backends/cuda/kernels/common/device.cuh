@@ -121,14 +121,37 @@ __device__ __forceinline__ void unpack8(uint4 raw, float* w) {
 }
 
 // Rotary angle in double (positions reach 2^18), then single-precision sin/cos.  rope_inv: pair i's factor, which
-// rope_table keeps (made once with this function: the same bits as the pow in a launch).
-__device__ __forceinline__ double rope_inv(int i, int rot_dim, double theta) { return pow(theta, -2.0 * i / rot_dim); }
-__device__ __forceinline__ void rope_cs_inv(int pos, double inv, float* c, float* s) {
+// rope_table keeps (made once with this function: the same bits as the pow in a launch).  Optional YaRN scaling
+// blends interpolated and extrapolated frequencies and scales cos/sin on rotary dims by yarn.mscale().
+__device__ __forceinline__ double rope_inv(int i, int rot_dim, double theta, const RopeYaRN& yarn = {}) {
+  const double inv_extrap = pow(theta, -2.0 * i / rot_dim);
+  if (!yarn.active()) return inv_extrap;
+  constexpr double kTwoPi = 6.283185307179586476925286766559;
+  const double log_base = 2.0 * log(theta);
+  double low = (rot_dim * log(double(yarn.orig_ctx) / (yarn.beta_fast * kTwoPi))) / log_base;
+  double high = (rot_dim * log(double(yarn.orig_ctx) / (yarn.beta_slow * kTwoPi))) / log_base;
+  if (yarn.truncate) {
+    low = floor(low);
+    high = ceil(high);
+  }
+  low = fmax(low, 0.0);
+  high = fmin(high, double(rot_dim - 1));
+  if (low == high) high += 0.001;
+  const double ramp = fmin(fmax((double(i) - low) / (high - low), 0.0), 1.0);
+  const double extrap = (1.0 - ramp) * yarn.ext_factor;
+  return (inv_extrap / yarn.factor) * (1.0 - extrap) + inv_extrap * extrap;
+}
+__device__ __forceinline__ void rope_cs_inv(int pos, double inv, float* c, float* s, float mscale = 1.f) {
   double a = fmod(double(pos) * inv, 6.283185307179586);
   sincosf(float(a), s, c);
+  if (mscale != 1.f) {
+    *c *= mscale;
+    *s *= mscale;
+  }
 }
-__device__ __forceinline__ void rope_cs(int pos, int i, int rot_dim, double theta, float* c, float* s) {
-  rope_cs_inv(pos, rope_inv(i, rot_dim, theta), c, s);
+__device__ __forceinline__ void rope_cs(int pos, int i, int rot_dim, double theta, float* c, float* s,
+                                        const RopeYaRN& yarn = {}) {
+  rope_cs_inv(pos, rope_inv(i, rot_dim, theta, yarn), c, s, yarn.mscale());
 }
 
 // ---- NVFP4 quantization (weights in quantize_nvfp4, activations in quantize_rows_nvfp4) ----

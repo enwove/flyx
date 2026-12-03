@@ -63,8 +63,8 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
       }
       rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
     }
-    if (rope) rope_cs_inv(rpos, rope[d], &cs[d], &cs[half + d]);
-    else rope_cs(rpos, d, rot_dim, theta, &cs[d], &cs[half + d]);
+    if (rope) rope_cs_inv(rpos, rope[d], &cs[d], &cs[half + d], mrope.yarn.mscale());
+    else rope_cs(rpos, d, rot_dim, theta, &cs[d], &cs[half + d], mrope.yarn);
   }
   const int h_end = min(nh + nkv, (blockIdx.x + 1) * hpb);
   for (int hidx = blockIdx.x * hpb; hidx < h_end; ++hidx) {
@@ -833,6 +833,7 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
   dim3 grid((H + hpb - 1) / hpb, rows);
   const size_t shared = (hd + rot_dim + (kv.kq ? 2 * hd : 0)) * sizeof(float);
   const bool use_mrope = mrope.active();
+  const double* rtab = rope_table(theta, rot_dim, mrope.yarn);
   if (canvas.s0 >= 0) {
     if (tree || kv.kq) {  // DV's trees read every position exactly: no tree rows here, no low-bit copy to write
       std::fprintf(stderr, "flyx-cuda: attn_prep of a canvas pass with a tree or a low-bit copy\n");
@@ -841,19 +842,19 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
     if (use_mrope)
       k_attn_prep<false, true, true><<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
                                                                eps, theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop,
-                                                               q_out, kv, pos_add, hpb, nullptr, rope_table(theta, rot_dim),
-                                                               0, canvas.s0, mrope);
+                                                               q_out, kv, pos_add, hpb, nullptr, rtab, 0, canvas.s0,
+                                                               mrope);
     else
       k_attn_prep<false, true, false><<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
                                                                 eps, theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop,
-                                                                q_out, kv, pos_add, hpb, nullptr, rope_table(theta, rot_dim),
-                                                                0, canvas.s0);
+                                                                q_out, kv, pos_add, hpb, nullptr, rtab, 0, canvas.s0,
+                                                                mrope);
     return;
   }
   auto run = [&](auto compact_tag, auto mrope_tag) {
     k_attn_prep<decltype(compact_tag)::value, false, decltype(mrope_tag)::value><<<grid, hd, shared, st>>>(
         qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, P, pos_sel,
-        skip_if_noop, q_out, kv, pos_add, hpb, tree, rope_table(theta, rot_dim), strata_base, -1, mrope);
+        skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base, -1, mrope);
   };
   const bool compact = hd == 256 && kv.bits == 3 && kv.words == 24;
   if (compact && use_mrope) run(std::true_type{}, std::true_type{});
@@ -923,7 +924,7 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
 }
 
 // ---- the rotary factors (rope_table) ---------------------------------------------------------------------
-// A pair (theta, rot_dim)'s factors in a slot of a table in device memory, made by the kernels' own rope_inv: a
+// A (theta, rot_dim, yarn) tuple's factors in a slot of a table in device memory, made by the kernels' own rope_inv: a
 // float64 pow takes about 3 us of a launch on this GPU (k_attn_prep at one row 5.5 -> 2.5 us a layer).
 constexpr int kRopeSlots = 32, kRopePairs = 128;  // 32 KB; a model registers one or two pairs, the tests more
 __device__ double g_rope[kRopeSlots][kRopePairs];
@@ -932,40 +933,44 @@ struct RopeSlot {
   int dev = 0;
   double theta = 0;
   int rot = 0;
+  RopeYaRN yarn{};
   const double* ptr = nullptr;
 };
 std::mutex g_rope_mu;
 RopeSlot g_rope_slots[kRopeSlots];
 std::atomic<int> g_rope_used{0};
-__global__ void k_rope_fill(double* out, double theta, int rot_dim) {
-  for (int i = threadIdx.x; i < rot_dim / 2; i += blockDim.x) out[i] = rope_inv(i, rot_dim, theta);
+__global__ void k_rope_fill(double* out, double theta, int rot_dim, RopeYaRN yarn) {
+  for (int i = threadIdx.x; i < rot_dim / 2; i += blockDim.x) out[i] = rope_inv(i, rot_dim, theta, yarn);
 }
 }  // namespace
 
-void rope_register(double theta, int rot_dim) {
+void rope_register(double theta, int rot_dim, RopeYaRN yarn) {
   if (rot_dim <= 0 || rot_dim % 2 || rot_dim / 2 > kRopePairs) return;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return;
   std::lock_guard<std::mutex> lock(g_rope_mu);
   const int used = g_rope_used.load(std::memory_order_relaxed);
   for (int i = 0; i < used; ++i)
-    if (g_rope_slots[i].dev == dev && g_rope_slots[i].theta == theta && g_rope_slots[i].rot == rot_dim) return;
+    if (g_rope_slots[i].dev == dev && g_rope_slots[i].theta == theta && g_rope_slots[i].rot == rot_dim &&
+        g_rope_slots[i].yarn == yarn)
+      return;
   if (used == kRopeSlots) return;  // the kernels take the pow themselves
   double* base = nullptr;
   if (cudaGetSymbolAddress(reinterpret_cast<void**>(&base), g_rope) != cudaSuccess) return;
   double* slot_ptr = base + size_t(used) * kRopePairs;
-  k_rope_fill<<<1, kRopePairs>>>(slot_ptr, theta, rot_dim);
+  k_rope_fill<<<1, kRopePairs>>>(slot_ptr, theta, rot_dim, yarn);
   if (cudaDeviceSynchronize() != cudaSuccess) return;
-  g_rope_slots[used] = {dev, theta, rot_dim, slot_ptr};
+  g_rope_slots[used] = {dev, theta, rot_dim, yarn, slot_ptr};
   g_rope_used.store(used + 1, std::memory_order_release);
 }
 
-const double* rope_table(double theta, int rot_dim) {
+const double* rope_table(double theta, int rot_dim, RopeYaRN yarn) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
   const int used = g_rope_used.load(std::memory_order_acquire);
   for (int i = 0; i < used; ++i)
-    if (g_rope_slots[i].dev == dev && g_rope_slots[i].theta == theta && g_rope_slots[i].rot == rot_dim)
+    if (g_rope_slots[i].dev == dev && g_rope_slots[i].theta == theta && g_rope_slots[i].rot == rot_dim &&
+        g_rope_slots[i].yarn == yarn)
       return g_rope_slots[i].ptr;
   return nullptr;
 }
