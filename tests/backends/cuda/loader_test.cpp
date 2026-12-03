@@ -2456,7 +2456,9 @@ void graph_room_live_plan_parity() {
     flyx_state states[3]{};
     states[0] = {FLYX_STATE_KV, 0, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     states[1] = {FLYX_STATE_KV, 1, 1, nkv, hd, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    states[2] = {FLYX_STATE_RING, 1, 0, 0, 0, 0, 0, 0, H, 0, 0, 0, 0, 0};
+    states[2].kind = FLYX_STATE_RING;
+    states[2].draft = 1;
+    states[2].width = H;
     flyx_block blocks[7]{};
     blocks[0].kind = FLYX_BLOCK_EMBED;
     blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
@@ -4690,7 +4692,7 @@ void mapped_offload_abi_metrics() {
     mstates[0].head_dim = H / 4;
     mstates[0].draft = 1;
     mstates[1].kind = FLYX_STATE_RING;
-    mstates[1].width = H;
+    mstates[1].width = S * H;
     flyx_block mblocks[11]{};
     for (int i = 0; i < 5; ++i) mblocks[i] = blocks[i];
     // Block 5: draft attn
@@ -4757,32 +4759,55 @@ void mapped_offload_abi_metrics() {
     md.states = mstates;
     md.n_states = 2;
 
-    const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
-    flyx_open_options opts{};
-    opts.options = opt_str.c_str();
-    opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
-    flyx_bmodel* mm = nullptr;
-    require(api->open(&md, &opts, &mm) == 0 && mm != nullptr,
-            "mapped_offload_abi_metrics: open model with HC/MTP draft MoE");
-    flyx_memory_info mi{};
-    require(api->memory(mm, &mi) == 0, "mapped_offload_abi_metrics: memory() on HC/MTP model");
-    std::vector<double> mtp_curve(size_t(E) + 1, -1.0);
-    require(api->expert_cold_bytes(mm, mtp_curve.data(), E + 1) == E + 1,
-            "mapped_offload_abi_metrics: expert_cold_bytes returns E+1 entries on HC/MTP model");
-    api->close(mm);
+    auto run_mtp_case = [&](const uint16_t* draft_prior, bool expect_exact_base, const char* tag) {
+      mblocks[6].moe.expert_prior = draft_prior;
+      const std::string opt_str = "head_cert=0,blocks=bf16,expert_profile=" + tmp_dir.string();
+      flyx_open_options opts{};
+      opts.options = opt_str.c_str();
+      opts.gpu_experts_plus_one = flyx_encode_cap(E / 2);
+      flyx_bmodel* mm = nullptr;
+      require(api->open(&md, &opts, &mm) == 0 && mm != nullptr,
+              (std::string("mapped_offload_abi_metrics: open HC/MTP model (") + tag + ")").c_str());
+      flyx_memory_info mi{};
+      require(api->memory(mm, &mi) == 0,
+              (std::string("mapped_offload_abi_metrics: memory() (") + tag + ")").c_str());
+      std::vector<double> mtp_curve(size_t(E) + 1, -1.0);
+      require(api->expert_cold_bytes(mm, mtp_curve.data(), E + 1) == E + 1,
+              (std::string("mapped_offload_abi_metrics: expert_cold_bytes returns E+1 (") + tag + ")").c_str());
+      api->close(mm);
 
-    require(std::abs(mi.mapped_cold_host_share - base_mi.mapped_cold_host_share) < 1e-4,
-            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not alter mapped_cold_host_share");
-    require(std::abs(mi.mapped_cold_bytes_per_token - base_mi.mapped_cold_bytes_per_token) <=
-                1e-2 * base_mi.mapped_cold_bytes_per_token,
-            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not alter mapped_cold_bytes_per_token");
-    require(std::abs(mtp_curve[size_t(E / 2)] - base_mi.mapped_cold_bytes_per_token) <=
-                1e-2 * base_mi.mapped_cold_bytes_per_token,
-            "mapped_offload_abi_metrics: expert_cold_bytes excludes draft-only HC/MTP MoE bank");
-    const double base_ratio = base_mi.mapped_resident_ms_per_token / base_mi.mapped_resident_visit_ms;
-    const double mtp_ratio = mi.mapped_resident_ms_per_token / mi.mapped_resident_visit_ms;
-    require(std::abs(mtp_ratio - base_ratio) < 1e-6,
-            "mapped_offload_abi_metrics: draft-only HC/MTP MoE does not inflate mapped_resident_ms_per_token visits");
+      require(mi.mapped_cold_host_share >= 0.0 && mi.mapped_cold_bytes_per_token >= 0.0,
+              (std::string("mapped_offload_abi_metrics: draft-only HC/MTP MoE does not poison metrics (") + tag + ")")
+                  .c_str());
+      require(std::abs(mtp_curve[size_t(E / 2)] - mi.mapped_cold_bytes_per_token) <=
+                  1e-2 * std::max(1.0, mi.mapped_cold_bytes_per_token),
+              (std::string("mapped_offload_abi_metrics: expert_cold_bytes[E/2] matches mapped_cold_bytes_per_token (") +
+               tag + ")")
+                  .c_str());
+      if (expect_exact_base) {
+        require(std::abs(mi.mapped_cold_host_share - base_mi.mapped_cold_host_share) < 1e-4,
+                "mapped_offload_abi_metrics: matched-prior HC/MTP draft MoE does not alter mapped_cold_host_share");
+        require(std::abs(mi.mapped_cold_bytes_per_token - base_mi.mapped_cold_bytes_per_token) <=
+                    1e-2 * base_mi.mapped_cold_bytes_per_token,
+                "mapped_offload_abi_metrics: matched-prior HC/MTP draft MoE does not alter mapped_cold_bytes_per_token");
+        require(std::abs(mtp_curve[size_t(E / 2)] - base_mi.mapped_cold_bytes_per_token) <=
+                    1e-2 * base_mi.mapped_cold_bytes_per_token,
+                "mapped_offload_abi_metrics: expert_cold_bytes excludes matched-prior HC/MTP draft MoE bank");
+      } else {
+        // Unobserved (0-score) draft bank yields its device pages to the hotter target banks during rank_experts,
+        // lowering target cold share without poisoning it to -1 or adding draft cold traffic.
+        require(mi.mapped_cold_host_share <= base_mi.mapped_cold_host_share + 1e-4 &&
+                    mi.mapped_cold_bytes_per_token <= base_mi.mapped_cold_bytes_per_token * 1.01,
+                "mapped_offload_abi_metrics: unobserved HC/MTP draft MoE does not inflate target cold share/bytes");
+      }
+      const double base_ratio = base_mi.mapped_resident_ms_per_token / base_mi.mapped_resident_visit_ms;
+      const double mtp_ratio = mi.mapped_resident_ms_per_token / mi.mapped_resident_visit_ms;
+      require(std::abs(mtp_ratio - base_ratio) < 1e-6,
+              (std::string("mapped_offload_abi_metrics: HC/MTP draft MoE does not inflate target visits (") + tag + ")")
+                  .c_str());
+    };
+    run_mtp_case(prior_mtp.data(), /*expect_exact_base=*/false, "unobserved-draft");
+    run_mtp_case(prior1.data(), /*expect_exact_base=*/true, "matched-prior-draft");
   }
   std::filesystem::remove_all(tmp_dir, ec);
 }

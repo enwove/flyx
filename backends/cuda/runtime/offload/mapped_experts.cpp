@@ -1808,7 +1808,8 @@ void ExpertAddressSpace::save_profile() {
     const auto& total = totals[i++].scores;
     for (size_t e = 0; e < h.unsaved.size(); ++e) {
       h.unsaved[e] -= std::min(h.unsaved[e], saved[e]);
-      h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]), has_prior_ ? h.prior[e] * kPriorWeight : 0);
+      h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]),
+                             (has_prior_ && e < h.prior.size()) ? h.prior[e] * kPriorWeight : 0);
     }
   }
 }
@@ -1826,15 +1827,18 @@ void ExpertAddressSpace::load_profile() {
   uint64_t local_slots = 0;
   for (const auto& layer : layers)
     for (const auto n : layer.scores) local_slots = add_routes(local_slots, n);
-  has_prior_ = std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {
-    return !entry.second.prior.empty();
-  });
+  const bool any_prior = std::any_of(histograms_.begin(), histograms_.end(),
+                                     [](const auto& entry) { return !entry.second.prior.empty(); });
+  has_prior_ = any_prior && std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {
+                 return entry.second.target_top_ks.empty() || !entry.second.prior.empty();
+               });
   if (!has_prior_ && !local_slots) return;
   size_t i = 0;
   for (auto& [_, h] : histograms_) {
     h.heat = std::move(layers[i++].scores);
-    if (has_prior_)
-      for (size_t e = 0; e < h.heat.size(); ++e) h.heat[e] = add_routes(h.heat[e], h.prior[e] * kPriorWeight);
+    if (has_prior_ && !h.prior.empty())
+      for (size_t e = 0; e < h.heat.size() && e < h.prior.size(); ++e)
+        h.heat[e] = add_routes(h.heat[e], h.prior[e] * kPriorWeight);
     h.order.scores = h.heat;
   }
   warm_start_ = true;
