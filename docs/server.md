@@ -204,7 +204,7 @@ Passed verbatim to the backend (`backends/cuda/backend.cpp`). Unknown keys or in
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
-| `profile` | `0` \| `1` | `0` | Print per-node GPU time (disables CUDA graphs). Also supported by `cpu_ref`. |
+| `profile` | `0` \| `1` | `0` | Print per-node GPU time (disables CUDA graphs). Rounds several sessions run batched together are not timed (`--no-batch` times each session's). Also supported by `cpu_ref`. |
 | `expert_simd` | nonnegative integer | 512 | Maximum cold-dot SIMD width in bits. Zero forces scalar. Values below the next implementation width use the narrower available path. |
 | `expert_integer` | `0` or `1` | 1 | Use integer products for supported IQ weights with Q8 inputs. |
 | `expert_cpu_profile` | `0` to `3` | 3 | CPU cold-expert path: place each layer's resident experts from the local decode profile at load (the file `expert_profile` names, as the mapped path records it at the same split), blended with the shipped default profile where the model's routers have one, as the mapped path blends it (that alone without a local profile); `2` also gives each layer its count from it, the uniform split's bytes going to the experts with the most routes a byte; `3` the same by routes, which leaves the CPU the fewest bytes to read. Its output depends on the placement, as the path's always does; plain decoding and speculation load the same one. |
