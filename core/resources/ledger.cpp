@@ -1,7 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/resources/ledger.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <vector>
 
 namespace flyx {
 
@@ -38,6 +40,40 @@ uint64_t ResourceLedger::used_locked() const {
 uint64_t ResourceLedger::used() const {
   std::lock_guard<std::mutex> lock(mu_);
   return used_locked();
+}
+
+int ResourceLedger::reservations(const std::string& category) const {
+  const std::string prefix = category + ": ";
+  std::lock_guard lock(mu_);
+  int count = 0;
+  for (auto it = held_.lower_bound(prefix); it != held_.end() && it->first.starts_with(prefix); ++it)
+    ++count;
+  return count;
+}
+
+uint64_t ResourceLedger::shortfall(const std::string& category, uint64_t bytes, int slots,
+                                  std::optional<uint64_t> own) const {
+  if (slots <= 0 || bytes == 0) return 0;
+  const std::string prefix = category + ": ";
+  std::lock_guard lock(mu_);
+  std::vector<uint64_t> deficits;
+  for (auto it = held_.lower_bound(prefix); it != held_.end() && it->first.starts_with(prefix); ++it) {
+    if (own && it->second == *own) {
+      own.reset();
+      continue;
+    }
+    if (it->second < bytes) deficits.push_back(bytes - it->second);
+  }
+  if (deficits.size() > size_t(slots)) {
+    std::sort(deficits.rbegin(), deficits.rend());
+    deficits.resize(size_t(slots));
+  }
+  uint64_t total = 0;
+  for (const uint64_t extra : deficits) {
+    if (extra > UINT64_MAX - total) return UINT64_MAX;
+    total += extra;
+  }
+  return total;
 }
 
 uint64_t ResourceLedger::available() const {

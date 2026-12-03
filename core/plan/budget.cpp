@@ -566,7 +566,7 @@ bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers
 SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, const SessionPlan& full, int capacity,
                               uint64_t device_room, uint64_t host_room, uint64_t host_pageable_room) {
   if (capacity <= 0 || capacity >= full.layout.max_ctx) return full;
-  SessionPlan short_plan{full.layout, {}};
+  SessionPlan short_plan{full.layout, {}, full.sizing_epoch};
   short_plan.layout.max_ctx = capacity;
   auto& size = short_plan.size;
   if (api->seq_size(bm, &short_plan.layout, &size) != 0) return full;
