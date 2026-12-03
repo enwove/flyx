@@ -1596,9 +1596,12 @@ constexpr double kCpuKlBf16Trunk = 1e-2, kCpuKlMixed = 1e-3;
 // kl_limit bounds the placements with every expert on the GPU and cpu_kl_limit those with experts on the CPU, whose
 // default arithmetic (expert_cpu_kernels: ggml's 8-bit inputs on NVFP4 and Q8_0) is its own.  extra: options before
 // each placement's; exact: every placement's logits the resident ones bit for bit instead (the CPU path in the GPU's
-// order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).
+// order, expert_cpu_order=gpu, under moe_nvfp4_rounds=q8 and moe_situ=exact).  all_on_cpu false: without the
+// placements that keep no expert on the GPU (a file whose logits the CPU path's own arithmetic moves past
+// cpu_kl_limit there).
 void test_fused_rounds(const std::filesystem::path& path, const std::string& model, const std::vector<int32_t>& prompt,
-                       double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false) {
+                       double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false,
+                       bool all_on_cpu = true) {
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
   for (const std::string fusion :
@@ -1606,6 +1609,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         "fusion=1,gpu_experts=0", "fusion=0,gpu_experts=2,expert_prefill_min=2",
         "fusion=1,gpu_experts=2,expert_prefill_min=2", "fusion=0,gpu_experts=0,expert_prefill_min=2",
         "fusion=1,gpu_experts=0,expert_prefill_min=2"}) {
+    if (!all_on_cpu && fusion.find("gpu_experts=0") != std::string::npos) continue;
     const std::string opts = "head_cert=0,blocks=packed," + extra + fusion;
     auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .backend_opts = opts});
     if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
@@ -5335,6 +5339,38 @@ int main(int argc, char** argv) {
         // at one placement and fails the top-1 and KL checks with every path computing what it should.
         write_tiny_inkling2(path, experts, true, 2013);
         test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
+      }
+      // Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16), whose rounds take
+      // k_rel_round_gqa (the other tiny files take the grouped kernel of every other shape).  Every row of a round's
+      // fused logits against the generic layers'; a reply long enough to run the sliding-window rings round, plain
+      // and drafted by DSpark, greedy and sampled, token for token with the generic layers; rounds of several
+      // sequences (k_rel_round_gqa_seqs); and its start as cpu_ref decodes it.
+      {
+        TinySpec heads = spec;
+        heads.nh = 6, heads.nkv = 2, heads.hd = 128, heads.d_rel = 16;
+        const auto heads_gguf = dir / "tiny_inkling2_mini_heads.gguf";
+        const auto heads_dspark = dir / "dspark-tiny-mini-heads.gguf";
+        write_tiny_inkling2(heads_gguf, heads, false, 1001);
+        write_tiny_dspark(heads_dspark, heads, false, 3003);
+        const std::string what = "Mini's heads";
+        test_fused_rounds(heads_gguf, what, prompt, 1e-6, kCpuKlBf16Trunk, "", false, false);
+        auto fused = load_engine(heads_gguf.string(), "cuda");
+        auto generic = load_engine(heads_gguf.string(), "cuda", {.backend_opts = "fusion=0"});
+        auto drafted = load_engine(heads_gguf.string(), "cuda",
+                                   {.speculative = true, .drafter = "dspark", .drafter_files = {heads_dspark.string()}});
+        for (bool sampled : {false, true}) {
+          const auto want = fresh_gen(*generic, prompt, 150, sampled);
+          const std::string how = sampled ? " (sampled)" : " (greedy)";
+          check(want.size() == 150 && same_tokens(fresh_gen(*fused, prompt, 150, sampled), want),
+                what + ": 150 tokens through the rings' wrap, the fused layers == the generic layers" + how);
+          check(same_tokens(fresh_gen(*drafted, prompt, 150, sampled), want),
+                what + ": DSpark's rounds == plain decoding" + how);
+        }
+        std::printf("Inkling-2 Mini's heads: rounds of several sequences\n");
+        test_shared_rounds(dir, heads_gguf.string(), heads_dspark.string());
+        auto ref = load_engine(heads_gguf.string(), "cpu_ref");
+        check(same_tokens(fresh_gen(*fused, prompt, 24, false), fresh_gen(*ref, prompt, 24, false)),
+              what + ": CUDA greedy == cpu_ref");
       }
       // The CPU path in the GPU's order (expert_cpu_order=gpu): with the q8 rounds and the exact SiTU on every NVFP4
       // and Q8_0 layer, a placement's tokens and logits are the resident ones bit for bit, fused or not, the CPU's
