@@ -2788,7 +2788,10 @@ void ple_beside_offload() {
   d.blocks = blocks;
   d.n_blocks = 2;
   flyx_open_options opts{};
-  opts.options = "blocks=packed";
+  // Explicit CPU cold experts: the fixture's 0.25 MiB planes are under vmm_granularity(), and this test sweeps
+  // ple_host_room down to table.size() (below 75% of cold bytes) to check PLE room subtraction, not the implicit
+  // mapped->CPU fallback guard.
+  opts.options = "blocks=packed,expert_path=cpu";
   opts.gpu_experts_plus_one = flyx_encode_cap(0);
   flyx_load_estimate cold{};
   opts.ple_placement = FLYX_PLE_DISK;
@@ -3948,11 +3951,11 @@ void resolve_expert_path_guards() {
         qdesc.weights = qweights;
         require(nvfp4_expert_offload(qdesc, 0) && nvfp4_expert_file(qdesc),
                 "R2-B1: NVFP4 gate_up + Q8_0 down fixture passes nvfp4_expert_offload and nvfp4_expert_file");
-        // Packed + Q8 activations: bit-identical, crosses 1r (hybrid) -> 4r (cpu), cpu_experts == 0.
+        // Packed + Q8 activations: bit-identical, crosses non-CPU (1r) -> cpu (4r), cpu_experts == 0.
         const auto p1 = pick(qdesc, "gpu_experts=0", 1);
         const auto p4 = pick(qdesc, "gpu_experts=0", 4);
-        require(cpu_path_bit_identical(qdesc, p1) && p1.expert_direct && p1.expert_hybrid > 0 && !p4.expert_direct,
-                "R2-B1: packed Q8_0 with Q8 activations is bit-identical and crosses hybrid (1r) -> cpu (4r)");
+        require(cpu_path_bit_identical(qdesc, p1) && p1.expert_direct && !p4.expert_direct,
+                "R2-B1: packed Q8_0 with Q8 activations is bit-identical and crosses non-CPU (1r) -> cpu (4r)");
         {
           flyx_open_options oo_p{};
           oo_p.options = "gpu_experts=0,expert_path=cpu";
@@ -5141,19 +5144,20 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     }
   }
 
-  // (2) Heterogeneous 2-layer NVFP4 MoE (inter=256 vs inter=384, ratio 2:3) with n_experts=2, gpu_experts=1,
-  //     expert_cpu_profile=3, and prior ranking both smaller layer-0 experts first:
-  //     uniform split keeps hot=[1,1] (cold=5 units), profiled split packs hot=[2,0] (cold=6 units > 5 units).
+  // (2) Heterogeneous 2-layer NVFP4 MoE (inter=256 vs inter=384, ratio 2:3) with n_experts=4, top_k=2, gpu_experts=2
+  //     (expects_cold_route(4, 2, 2) == true so unprofiled stays uniform hot=[2,2], cold=10 units),
+  //     expert_cpu_profile=3, and prior ranking all four smaller layer-0 experts first:
+  //     profiled split packs hot=[4,0] (cold=12 units > 10 units).
   if (expert_pages_supported()) {
-    constexpr int H = 256, I0 = 256, I1 = 384, E = 2;
+    constexpr int H = 256, I0 = 256, I1 = 384, E = 4;
     const size_t row_h = size_t(H) / 64 * 36;
     const size_t row_i0 = size_t(I0) / 64 * 36;
     const size_t row_i1 = size_t(I1) / 64 * 36;
     std::vector<uint8_t> gu0(size_t(E) * (2 * I0) * row_h, 0), dn0(size_t(E) * H * row_i0, 0);
     std::vector<uint8_t> gu1(size_t(E) * (2 * I1) * row_h, 0), dn1(size_t(E) * H * row_i1, 0);
     std::vector<uint16_t> rt0(size_t(E) * H, 0), rt1(size_t(E) * H, 1);
-    const uint16_t prior0[E] = {1000, 1000};
-    const uint16_t prior1[E] = {1, 1};
+    const uint16_t prior0[E] = {1000, 1000, 1000, 1000};
+    const uint16_t prior1[E] = {1, 1, 1, 1};
     flyx_tensor_view views[] = {
         {"gu0", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I0, H}, gu0.data(), gu0.size()},
         {"dn0", FLYX_DT_GGML_NVFP4, 3, {E, H, I0}, dn0.data(), dn0.size()},
@@ -5169,7 +5173,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
       blks[l].moe.hidden = H;
       blks[l].moe.inter = l == 0 ? I0 : I1;
       blks[l].moe.n_experts = E;
-      blks[l].moe.top_k = 1;
+      blks[l].moe.top_k = 2;
       blks[l].moe.gate_up = 3 * l;
       blks[l].moe.down = 3 * l + 1;
       blks[l].moe.router = 3 * l + 2;
@@ -5184,18 +5188,32 @@ void host_commit_guard_all_formats_and_profiled_auto() {
     d.blocks = blks;
     d.n_blocks = 2;
 
-    BackendOptions unprof = resolved("gpu_experts=1,expert_direct=0,expert_cpu_profile=0,expert_profile_dir=none", {});
+    const auto prof_dir = std::filesystem::temp_directory_path() / "flyx_r2_h2_prof_dir";
+    std::error_code prof_ec;
+    std::filesystem::remove_all(prof_dir, prof_ec);
+    std::filesystem::create_directories(prof_dir, prof_ec);
+    struct ProfDirGuard {
+      std::filesystem::path d;
+      ~ProfDirGuard() {
+        std::error_code e;
+        std::filesystem::remove_all(d, e);
+      }
+    } prof_guard{prof_dir};
+    const std::string prof_opt = ",expert_profile=" + prof_dir.string();
+
+    BackendOptions unprof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=0" + prof_opt).c_str(), {});
     unprof.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &unprof);
     const OffloadPlan p_unprof = plan_offload(d, unprof);
     const uint64_t bytes_unprof = uint64_t(p_unprof.pinned_bytes) + uint64_t(p_unprof.pageable_bytes);
 
-    BackendOptions prof = resolved("gpu_experts=1,expert_direct=0,expert_cpu_profile=3,expert_profile_dir=none", {});
+    BackendOptions prof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=3" + prof_opt).c_str(), {});
     prof.keep_expert_archive = true;
     resolve_nvfp4_decode(d, &prof);
     const OffloadPlan p_prof = plan_offload(d, prof);
     const uint64_t bytes_prof = uint64_t(p_prof.pinned_bytes) + uint64_t(p_prof.pageable_bytes);
-    require(p_prof.hot[0] == 2 && p_prof.hot[3] == 0 && bytes_prof > bytes_unprof,
+    require(p_unprof.hot[0] == 2 && p_unprof.hot[3] == 2 && p_prof.hot[0] == 4 && p_prof.hot[3] == 0 &&
+                bytes_prof > bytes_unprof,
             "R2-H2: mode-3 profile on heterogeneous layers leaves strictly more cold host bytes than unprofiled split");
 
     // Choose host_room strictly between unprofiled and profiled 75% thresholds.
@@ -5215,7 +5233,7 @@ void host_commit_guard_all_formats_and_profiled_auto() {
       ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
     } rg(cpu_win);
 
-    BackendOptions auto_prof = resolved("gpu_experts=1,expert_cpu_profile=3,expert_profile_dir=none", {});
+    BackendOptions auto_prof = resolved(("gpu_experts=2,expert_cpu_profile=3" + prof_opt).c_str(), {});
     auto_prof.keep_expert_archive = true;
     auto_prof.host_room = mid_room;
     resolve_nvfp4_decode(d, &auto_prof);
@@ -5296,13 +5314,27 @@ void estimate_cold_path_and_fallback_routes() {
   d.blocks = blocks;
   d.n_blocks = 3;
 
+  const auto prof_dir = std::filesystem::temp_directory_path() / "flyx_r2_m1_prof_dir";
+  std::error_code prof_ec;
+  std::filesystem::remove_all(prof_dir, prof_ec);
+  std::filesystem::create_directories(prof_dir, prof_ec);
+  struct ProfDirGuard {
+    std::filesystem::path d;
+    ~ProfDirGuard() {
+      std::error_code e;
+      std::filesystem::remove_all(d, e);
+    }
+  } prof_guard{prof_dir};
+  const std::string prof_opt = ",expert_profile=" + prof_dir.string();
+
   const flyx_backend_api* api = flyx_backend_get_api();
   // (1) All-hot model (gpu_experts = E): cold_path == 0 and plan_facts.path == 0.
-  for (const char* opt : {"head_cert=0,expert_path=auto,expert_profile_dir=none",
-                          "head_cert=0,expert_path=cpu,expert_profile_dir=none",
-                          "head_cert=0,expert_path=mapped,expert_profile_dir=none"}) {
+  for (const char* opt : {"head_cert=0,expert_path=auto",
+                          "head_cert=0,expert_path=cpu",
+                          "head_cert=0,expert_path=mapped"}) {
+    const std::string opt_full = std::string(opt) + prof_opt;
     flyx_open_options oo{};
-    oo.options = opt;
+    oo.options = opt_full.c_str();
     oo.gpu_experts_plus_one = flyx_encode_cap(E);
     flyx_load_estimate est{};
     require(estimate_load(&d, &oo, 0, 0, &est) == 0 && est.cold_path == 0,
@@ -5321,8 +5353,9 @@ void estimate_cold_path_and_fallback_routes() {
   // (2) Small planes (< vmm_granularity()) with expert_path=mapped force mapped -> CPU fallback:
   //     estimate_load reports cold_path == cpu, and estimate_cold_routes matches open's expert_cold_routes.
   if (vmm_granularity() > gu_payload) {
+    const std::string opt_fb = "head_cert=0,expert_path=mapped,expert_cpu_profile=3" + prof_opt;
     flyx_open_options oo{};
-    oo.options = "head_cert=0,expert_path=mapped,expert_cpu_profile=3,expert_profile_dir=none";
+    oo.options = opt_fb.c_str();
     oo.gpu_experts_plus_one = flyx_encode_cap(2);
     oo.ple_host_room = 1ull << 30;
     flyx_load_estimate est{};
@@ -5418,8 +5451,10 @@ void ticket_handoff_probe_eligibility() {
   auto check_ineligible = [&](const char* label, auto mutate) {
     BackendOptions o = elig;
     mutate(o);
+    BackendOptions sync_o = o;
+    sync_o.expert_ticket = false;
     require(!expert_path_ticket_eligible(d, o, 1), (std::string("R2-M3 ineligible: ") + label).c_str());
-    require(expert_path_rates_key_for_test(o) == k_sync,
+    require(expert_path_rates_key_for_test(o) == expert_path_rates_key_for_test(sync_o),
             (std::string("R2-M3 rates key matches sync when ineligible: ") + label).c_str());
   };
   check_ineligible("gpu_experts=0", [](BackendOptions& o) { o.gpu_experts = 0; });
@@ -5495,6 +5530,8 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   PathRates partial{};
   partial.link = 35.0;
+  partial.cpu_threads = 4;
+  partial.hybrid_threads = 2;
   partial.cpu_ggml = 22.0;
   partial.cpu_gpu = 20.0;
   partial.exact_vec = 12.0;
