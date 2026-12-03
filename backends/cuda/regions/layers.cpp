@@ -3361,15 +3361,25 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
     if (two_stage) gemm_sign_rough(s->ds_hn, H, head.coarse, V, H, s->logits, ld, nr_total, L);
     else draft_logits(head, s->ds_hn, H, s->logits, nr_total, L);
   }
-  for (int step = start; step < nr_end; ++step) {
+  dspark_draft_steps(s, b, start, nr_end, s->ds_hn, s->logits, L);
+}
+
+void dspark_draft_steps(flyx_seq* s, const DSparkBlock& b, int start, int end, const float* hn, float* scores,
+                        const Launch& L) {
+  const auto& head = block<HeadBlock>(s->m, b.head);
+  const int H = b.hidden, V = head.vocab, Rk = b.markov_rank;
+  const bool two_stage = draft_head_additive_ready(head, b.markov_w2, b.markov_coarse, Rk);
+  const int ld = two_stage ? std::max(V, kDraftPickFloats) : V;
+  cudaStream_t st = L.st;
+  for (int step = start; step < end; ++step) {
     if (b.markov_w1_blk.data) embed_blocks(s->ds_prev, b.markov_w1_blk, Rk, s->ds_joint + Rk, 1, st);
     else embed(s->ds_prev, b.markov_w1, Rk, s->ds_joint + Rk, 1, st);
-    dspark_markov_pack(s->P, s->ds_state, nullptr, s->ds_hn + size_t(step) * H, s->ring, Rk, H, s->ds_joint, st);
+    dspark_markov_pack(s->P, s->ds_state, nullptr, hn + size_t(step) * H, s->ring, Rk, H, s->ds_joint, st);
     gemm(s->ds_joint, 2 * Rk + 2 * H, b.joint_proj, 3 * Rk, 2 * Rk + 2 * H, s->ds_jout, 3 * Rk, 1, false, L);
     dspark_markov_gate(s->ds_jout, b.joint_proj_b, Rk, s->ds_state, s->ds_markov, st);
-    float* row_logits = s->logits + size_t(step) * ld;
+    float* row_logits = scores + size_t(step) * ld;
     if (two_stage) {
-      draft_head_pick_additive_step(head, s->ds_hn + size_t(step) * H, b.markov_w2, b.markov_coarse, b.markov_w2_b,
+      draft_head_pick_additive_step(head, hn + size_t(step) * H, b.markov_w2, b.markov_coarse, b.markov_w2_b,
                                     s->ds_markov, Rk, b.softcap, row_logits, ld, s->ds_bias, 1, s->ds_prev, nullptr,
                                     s->draft_prob + step, s->draft_margin + step, L, s->P, 1 + step, s->G);
     } else {

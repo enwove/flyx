@@ -10,6 +10,8 @@
 // shortconv_pass_seqs, rel_attn_prep_seqs, rel_attention_seqs: a block finds its row's sequence in the round's
 // table, seq_tables), the generic ones once a sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a
 // sequence's blocks are those of a round of its own, on its rows' values: the same bits.
+// A DSpark drafter beside that stack: the sequences that draft run its block a group at a time (dspark_draft_group),
+// so its layers' weights too are read once for the group; each one's attention and draft steps stay its own.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -169,7 +171,148 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
   return false;
 }
 
-SharedRows::SharedRows(const BatchPass& bp) : all(bp.seq[0]) {
+namespace {
+
+// DSpark's block for a group of drafting sequences in one pass: their block rows (B_i = min(block, width_i + 1) each,
+// block rows in all at most) one after the other in the first one's draft buffers, so the three layers' projections
+// and the head's 1-bit copy are read once for the group.  What reads a sequence's own state stays its own launch on
+// its rows: the anchor and the mask rows, rotary and the K/V of its block rows, the attention over its drafter cache,
+// and its draft steps (dspark_draft_steps), which find their normed rows and the head's scores of them in the
+// group's.  The projections give a row the same bits whatever rows run with it, and the 1-bit head scores a sequence
+// of one draft as its own one-row launch does (exact_1row; two rows and more score alike at any count), so every
+// sequence drafts what dspark_draft drafts for it.
+void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused) {
+  flyx_seq* g = bp.seq[members[0]].s;  // its buffers hold the group's rows
+  const flyx_bmodel* m = g->m;
+  const auto& E = block<EmbedBlock>(m, b.embed);
+  const auto& head = block<HeadBlock>(m, b.head);
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter, V = head.vocab, Rk = b.markov_rank;
+  const int nqkv = (nh + 2 * nkv) * hd, q_dim = nh * hd, ld = std::max(V, kDraftPickFloats);
+  const cudaStream_t st = bp.v.L.st;
+  Launch L = rows_of(g).L;  // the group's projections: the first sequence's scratch, on the round's stream
+  L.st = st;
+  int first[FLYX_MAX_ROWS], rows[FLYX_MAX_ROWS], hn_at[FLYX_MAX_ROWS], R = 0, ones = 0, more = 0;
+  for (int j = 0; j < n; ++j) {
+    const Pass& q = bp.seq[members[j]];
+    rows[j] = std::min(b.block, q.p->nodes[0].arg0 + 1);
+    first[j] = R;
+    R += rows[j];
+    (rows[j] == 2 ? ones : more) += rows[j] - 1;
+  }
+  // The drafts' normed rows, a sequence of one draft before those of more (the head scores the two sets apart).
+  for (int j = 0, a = 0, c = ones; j < n; ++j) {
+    int& at = rows[j] == 2 ? a : c;
+    hn_at[j] = at;
+    at += rows[j] - 1;
+  }
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = bp.seq[members[j]].s;
+    build_rows(s->P, nullptr, 0, s->dtok, 1, st);
+    embed_tokens(E, s->dtok, s->ds_h, 1, st);
+    dspark_prep_block(s->P, s->ds_h, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, rows[j], H,
+                      g->ds_x + size_t(first[j]) * H, s->ds_prev, s->ds_state, Rk, st);
+  }
+  const float scale = 1.f / std::sqrt(float(hd));
+  const int ldp = g->ld_ds_proj;
+  for (int layer = 0; layer < b.layers(); ++layer) {
+    const auto& l = block<DSparkLayer>(m, b.first_layer + layer);
+    if (l.stacked_qkv) {
+      norm_project(g->ds_x, g->ds_h, g->ds_proj, ldp, R, l.norm, l.w_qkv, nqkv, H, L, fused);
+    } else {
+      rmsnorm(g->ds_x, H, l.norm.w, l.norm.offset, l.norm.eps, g->ds_h, H, R, H, st);
+      gemm(g->ds_h, H, l.w_q, q_dim, H, g->ds_proj, ldp, R, false, L);
+      gemm(g->ds_h, H, l.w_k, nkv * hd, H, g->ds_proj + q_dim, ldp, R, false, L);
+      gemm(g->ds_h, H, l.w_v, nkv * hd, H, g->ds_proj + (nh + nkv) * hd, ldp, R, false, L);
+    }
+    for (int j = 0; j < n; ++j) {
+      flyx_seq* s = bp.seq[members[j]].s;
+      const KvBuf& kv = s->kv[size_t(l.kv)];
+      const float* proj = g->ds_proj + size_t(first[j]) * ldp;
+      float* q = g->ds_q + size_t(first[j]) * q_dim;
+      Launch own = rows_of(s).L;  // its attention's counters, as in a draft of its own
+      own.st = st;
+      attn_prep(proj, ldp, 0, q_dim, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset, l.q_norm.eps, b.theta,
+                hd, nh, nkv, hd, rows[j], s->P, kPosPosition, false, q, kv.draft_ref(0), st);
+      dspark_block_attention(q, kv.k16(0), kv.v16(0), nh, nkv, hd, rows[j], l.window > 0 ? l.window : kv.window,
+                             scale, s->P, g->ds_act + size_t(first[j]) * q_dim, q_dim, s->own.part, kRoundSplits, own,
+                             kv.ring);
+    }
+    gemm(g->ds_act, q_dim, l.w_o, H, q_dim, g->ds_x, H, R, true, L);
+    if (l.stacked_gu) {
+      norm_project(g->ds_x, g->ds_h, g->ds_proj, ldp, R, l.post_norm, l.w_gu, 2 * I, H, L, fused);
+    } else {
+      rmsnorm(g->ds_x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, g->ds_h, H, R, H, st);
+      gemm(g->ds_h, H, l.w_gate, I, H, g->ds_proj, ldp, R, false, L);
+      gemm(g->ds_h, H, l.w_up, I, H, g->ds_proj + I, ldp, R, false, L);
+    }
+    if (fused) {
+      swiglu_split(g->ds_proj, ldp, I, R, L, l.w_down.q8_inputs());
+      gemm_presplit(l.w_down, H, I, g->ds_x, H, R, true, L);
+    } else {
+      swiglu(g->ds_proj, ldp, I, g->ds_act, g->ld_ds_act, R, st);
+      gemm(g->ds_act, g->ld_ds_act, l.w_down, H, I, g->ds_x, H, R, true, L);
+    }
+  }
+  for (int j = 0; j < n; ++j)
+    rmsnorm(g->ds_x + size_t(first[j] + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps,
+            g->ds_hn + size_t(hn_at[j]) * H, H, rows[j] - 1, H, st);
+  if (ones > 0) gemm_sign_rough(g->ds_hn, H, head.coarse, V, H, g->logits, ld, ones, L, ones > 1);
+  if (more > 0)
+    gemm_sign_rough(g->ds_hn + size_t(ones) * H, H, head.coarse, V, H, g->logits + size_t(ones) * ld, ld, more, L);
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = bp.seq[members[j]].s;
+    Launch own = rows_of(s).L;
+    own.st = st;
+    dspark_draft_steps(s, b, 0, rows[j] - 1, g->ds_hn + size_t(hn_at[j]) * H, g->logits + size_t(hn_at[j]) * ld, own);
+  }
+}
+
+}  // namespace
+
+bool SharedRows::drafts(size_t i) {
+  const Pass& q = bp_.seq[i];
+  if (!all.res || target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1)
+    return false;
+  const auto* d = std::get_if<DSparkBlock>(q.p->block[0]);
+  if (!d || (dspark_ && dspark_ != d)) return false;
+  // The two-stage head's rows are what a group shares; the block's rows of a sequence fit a group's buffers.
+  const auto& head = block<HeadBlock>(q.s->m, d->head);
+  if (!draft_head_additive_ready(head, d->markov_w2, d->markov_coarse, d->markov_rank) ||
+      q.p->nodes[0].arg0 + 1 > d->block)
+    return false;
+  dspark_ = d;
+  drafting_.push_back(i);
+  return true;
+}
+
+void SharedRows::draft() {
+  if (drafting_.empty()) return;
+  const DSparkBlock& b = *dspark_;
+  const bool fused = !generic_impl(bp_.seq[drafting_[0]].p->impl[0]);
+  for (size_t at = 0; at < drafting_.size();) {
+    // A group: the next sequences whose block rows fit one sequence's draft buffers together.
+    int rows = 0;
+    size_t end = at;
+    for (; end < drafting_.size(); ++end) {
+      const int r = std::min(b.block, bp_.seq[drafting_[end]].p->nodes[0].arg0 + 1);
+      if (rows + r > b.block) break;
+      rows += r;
+    }
+    if (end - at >= 2) {
+      dspark_draft_group(bp_, b, drafting_.data() + at, int(end - at), fused);
+    } else {  // a block of its own, as its plan runs it
+      end = at + 1;
+      const Pass& q = bp_.seq[drafting_[at]];
+      Pass own = q;
+      own.v = rows_of(q.s);
+      own.v.L.st = bp_.v.L.st;
+      q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
+    }
+    at = end;
+  }
+}
+
+SharedRows::SharedRows(const BatchPass& bp) : all(bp.seq[0]), bp_(bp) {
   all.rows = bp.rows;
   all.v = bp.v;
   all.strata = kStrataNone;

@@ -6,7 +6,7 @@
 // bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
 // attention writes its slice to act before the shared output GEMM (same bits as the generic path).  A stack of
-// relative-position attention and MoE blocks: regions/batch_rel.cpp.
+// relative-position attention and MoE blocks, and DSpark beside it: regions/batch_rel.cpp.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -442,9 +442,11 @@ void run_batch(const BatchPass& bp) {
   std::vector<size_t> mtp_members, dflash_members;
   std::vector<bool> has_conf(bp.seq.size(), true);
   const BatchDFlash& df = bp.seq[0].s->m->batch->dflash;
+  SharedRows shared(bp);  // every row at once, for a stack of relative-position attention and MoE blocks
   for (size_t idx = 0; idx < bp.seq.size(); ++idx) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
+    if (shared.drafts(idx)) continue;  // (DSpark's sequences of that stack: drafted together below)
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
           t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
@@ -490,10 +492,10 @@ void run_batch(const BatchPass& bp) {
     own.v.L.st = bp.v.L.st;
     ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
   }
+  shared.draft();
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const size_t t0 = target_start(p0);
-  SharedRows shared(bp);  // every row at once, for a stack of relative-position attention and MoE blocks
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];

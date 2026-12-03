@@ -134,17 +134,34 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // between the nodes as a sequence's own pass keeps it (forward_nodes' ResState; a stack with an AttnRes bank).
 // before: a sublayer's pending ShortConv lands in x ahead of a node that does not take it itself; bank_node: the
 // AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row, false for any other node.
+// drafts / draft: DSpark's drafting for the round's sequences that draft with it.  drafts(i) takes sequence i's
+// drafting from its plan's own node (false: the node runs as it is); draft() then runs the block once for each group
+// of them whose block rows fit a sequence's draft buffers together (the drafter's layers and the head's 1-bit copy
+// read once a group), each sequence's attention and draft steps its own, and gives every sequence the drafts its own
+// node drafts.
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
   SharedRows& operator=(const SharedRows&) = delete;
   void before(const flyx_node& n, const Block* b);
   bool bank_node(const flyx_node& n, const Block* b);
+  bool drafts(size_t i);
+  void draft();
   ResState res{};
   Pass all;
+
+ private:
+  const BatchPass& bp_;
+  const DSparkBlock* dspark_ = nullptr;
+  std::vector<size_t> drafting_;
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
+// DSpark's draft steps [start, end) of a sequence whose block has run: step i reads the block's normed row hn + i H
+// and the head's scores of it, scores + i ld (the rows dspark_draft keeps in the sequence's own buffers, or a group's:
+// regions/batch_rel.cpp), and writes the sequence's draft i, its Markov state and its confidence.
+void dspark_draft_steps(flyx_seq* s, const DSparkBlock& b, int start, int end, const float* hn, float* scores,
+                        const Launch& L);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
 // A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:
 // RowNeeds::lora.  lora_begin then lora_in_end does the same for the linears that read one input,

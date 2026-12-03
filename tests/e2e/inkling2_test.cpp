@@ -4627,6 +4627,68 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
   }
 }
 
+// DSpark's two-stage draft head in shared rounds: the sequences that draft together run the drafter's block once a
+// group (regions/batch_rel.cpp: their block rows through its layers together, the head's 1-bit copy read once), and
+// each still drafts what it drafts alone: eight sequences of one draft (two groups of four, the head scoring their
+// rows as one-row launches do), four of three drafts (two groups of two), one and more drafts in a group, beside
+// plain rounds; greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.
+void test_shared_drafts(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
+                        const std::string& tag) {
+  flyx_gen_params sampled = greedy_params();
+  sampled.temperature = 0.8f;
+  sampled.top_p = 0.9f;
+  sampled.top_k = 20;
+  sampled.seed = 42;
+  sampled.presence_penalty = 0.4f;
+  sampled.frequency_penalty = 0.15f;
+  const flyx_gen_params greedy = greedy_params();
+  for (const std::string opts : {"", "fusion=0"}) {
+    const std::string what = tag + (opts.empty() ? "" : " (" + opts + ")");
+    StderrCapture log(dir / "shared_drafts.log");
+    int together = 0;
+    {
+      auto e = load_engine(model, "cuda",
+                           {.speculative = true,
+                            .lookup = true,
+                            .prefill_chunk = 32,
+                            .width = kChosen,
+                            .drafter = "dspark",
+                            .drafter_files = {dspark},
+                            .backend_opts = opts,
+                            .verbose = 1});
+      auto width = [&](int w) -> flyx_plan* {
+        for (size_t i = 0; i < e->widths().size(); ++i)
+          if (e->widths()[i] == w) return e->round_plan(i);
+        throw std::runtime_error("no round of " + std::to_string(w) + " drafts");
+      };
+      std::vector<RoundMember> ones, threes;
+      for (int i = 0; i < 8; ++i)
+        ones.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), width(1), 0, i == 3 ? sampled : greedy, false,
+                        i == 0 || i == 6});
+      for (int i = 0; i < 4; ++i)
+        threes.push_back({seeded_prompt(9 + 3 * i, 30 + 7 * i, 3 + 2 * i), width(3), 0, i == 1 ? sampled : greedy,
+                          false, i == 2});
+      together += shared_rounds(e.get(), ones, what + ": eight sequences of one DSpark draft (16 rows)", 10);
+      together += shared_rounds(e.get(), threes, what + ": four sequences of three DSpark drafts (16 rows)", 10);
+      together += shared_rounds(e.get(),
+                                {{seeded_prompt(20, 10, 7), width(1), 0, greedy, false, true},
+                                 {seeded_prompt(16, 30, 11), width(2), 0, sampled},
+                                 {seeded_prompt(9, 50, 13), width(0), 0, greedy},
+                                 {seeded_prompt(14, 70, 17), width(1), 0, greedy},
+                                 {seeded_prompt(18, 90, 19), width(3), 0, greedy, false, true},
+                                 {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
+                                what + ": DSpark 1, 2, 1, 3 and 1 beside plain (14 rows)", 10, 5, 2, 8);
+    }
+    const std::string report = log.finish();
+    const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
+    check(ran == together, what + ": every one of those rounds ran its sequences' rows together (" +
+                               std::to_string(ran) + " of " + std::to_string(together) + ")");
+    check(by_seq == (opts == "fusion=0" ? together : 0),
+          what + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a launch a " +
+              "sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
+  }
+}
+
 // Requests through the scheduler, whose sessions share rounds: four at once, one of them sampling with a seed, each
 // give the reply they give alone, plain decoding and with DSpark.
 void test_scheduler_shared(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
@@ -6217,6 +6279,7 @@ int main(int argc, char** argv) {
           const auto greedy = fresh_gen(*plain, prompt, 40, false);
           const auto sampled = fresh_gen(*plain, prompt, 40, true);
           check(same_tokens(fresh_gen(*pick, prompt, 40, false), greedy), tag + ": two-stage DSpark greedy == plain");
+          test_shared_drafts(dir, target.string(), drafter.string(), tag);
           check(same_tokens(fresh_gen(*pick, prompt, 40, true), sampled),
                 tag + ": two-stage DSpark sampled+penalties == plain");
           check(same_tokens(fresh_gen(*pick_unfused, prompt, 40, false), greedy),
