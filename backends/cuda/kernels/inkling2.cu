@@ -15,8 +15,16 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "flyx/gemm_tables.inc"
 
 namespace flyx::cuda {
+
+int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd) {
+  for (const tables::RelFlashRule& r : tables::kRelFlash)
+    if (r.sku == tuning && r.fp8 == int(fp8) && r.nh == nh && r.nkv == nkv && r.hd == hd) return r.heads;
+  return 0;
+}
+
 namespace {
 
 // ---- softcap_rows -------------------------------------------------------------------------
@@ -3358,7 +3366,10 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv) {
+    // Option attn_gqa_block: a KV head's query group in one block, unless this GPU's table gives the shape a head a
+    // block ([[rel_flash]]).
+    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv &&
+        rel_flash_heads(opts(L).tuning, FP8, nh, nkv, HD) != 1) {
       const size_t smem = rel_flash_gqa3_smem(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8>, rel_flash_gqa3_smem(64));
       (void)ready_gqa3;

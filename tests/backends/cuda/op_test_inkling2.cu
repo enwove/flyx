@@ -987,6 +987,9 @@ void test_inkling2_rel_attn() {
       // shorter than the span, a window that starts inside the tiles
       {"global fp8 G3 hd128 R=150", 6, 2, 128, 16, 64, 0, 0, 200, 150, true},
       {"swa ring fp8 G3 hd128 R=150", 6, 2, 128, 16, 96, 96, 256, 230, 150, true},
+      // The head shape the tuning tables name ([[rel_flash]]: 24 query heads over 8 KV heads), both cache types
+      {"swa ring f16 hd128 24/8 R=40", 24, 8, 128, 16, 32, 32, 96, 110, 40, false},
+      {"swa ring fp8 hd128 24/8 R=40", 24, 8, 128, 16, 32, 32, 96, 110, 40, true},
   };
   // Two KV heads exercise the cache/scales' head stride while keeping the long float64 checks inexpensive.
   for (bool fp8 : {false, true}) {
@@ -1310,6 +1313,25 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
+      // The query heads a block takes are a tuning table's to choose for a head shape ([[rel_flash]]: a head, or the
+      // KV head's group): under every table that names this shape, with every option on, the same bits.
+      staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_gqa_block = staged.attn_full_tiles = true;
+      for (int tuning = 0; tuning < tables::kSkuCount; ++tuning) {
+        const int heads = rel_flash_heads(tuning, c.fp8, c.nh, c.nkv, c.hd);
+        if (heads == 0) continue;
+        if (heads != 1 && heads != c.nh / c.nkv) {
+          std::printf("  FAIL table %s gives %s %d query heads a block\n", tables::kSkus[tuning].name, c.name, heads);
+          ++g_fail;
+          continue;
+        }
+        staged.tuning = tuning;
+        rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
+                      c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
+        expect_bits(std::string("rel_attn table ") + tables::kSkus[tuning].name + " (" + std::to_string(heads) +
+                        " heads a block) == generic " + c.name,
+                    down(d_os, size_t(c.rows) * q_dim), got_o);
+      }
+      staged.tuning = opts(TL).tuning;
       // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer, FP8 caches):
       // blocks_stage's bits of the generic kernel's float32 rows (d_out), with no options and with every attention
       // option; binary16 caches refuse them (the layer does not ask)

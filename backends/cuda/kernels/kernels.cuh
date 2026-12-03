@@ -2377,6 +2377,11 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
+// The query heads a block of rel_attention's prompt-pass kernel takes at a head shape, over binary16 caches or FP8
+// ones, on the GPU of tuning table `tuning`, where that table names the shape ([[rel_flash]]: 1, or a KV head's whole
+// group); 0: it does not, and the kernel takes the group where option attn_gqa_block is on.  Every choice gives the
+// same bits.
+int rel_flash_heads(int tuning, bool fp8, int nh, int nkv, int hd);
 // Prefill window state for windowed host-RAM staged rel_attention (mirrors FlashWindow).
 struct RelWindow {
   int k_lo = 0, k_hi = INT_MAX;

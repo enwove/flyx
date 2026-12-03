@@ -112,6 +112,21 @@ text, err = generate({"a": OWN + FLASH, "b": INHERITS})
 check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2}"],
       "a staged FP8 attention rule names one SKU and one shape", err)
 
+REL_FLASH = """
+[[rel_flash]]
+fp8 = false
+nh = 24
+nkv = 8
+hd = 128
+heads = 1
+"""
+REL_FLASH_FP8 = REL_FLASH.replace("fp8 = false", "fp8 = true").replace("heads = 1", "heads = 3")
+text, err = generate({"a": OWN + REL_FLASH + REL_FLASH_FP8, "b": INHERITS})
+check(text and entries(text, "kRelFlash") == ["{0, 0, 24, 8, 128, 1}", "{0, 1, 24, 8, 128, 3}"],
+      "a relative-position attention rule names one SKU, one cache type and one head shape", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and entries(text, "kRelFlash") == ["{-1, 0, 0, 0, 0, 0}"], "tables without such a rule leave none", err)
+
 PLACEMENT = """
 [[strata_placement]]
 copies = 16
@@ -584,6 +599,14 @@ refusals = {
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
     "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
+    "a relative-position attention block shape that is not compiled": (REL_FLASH.replace("heads = 1", "heads = 2"),
+                                                                       "rel_flash configuration is not compiled"),
+    "a relative-position attention rule for a head shape without its kernels": (
+        REL_FLASH.replace("nkv = 8", "nkv = 6"), "rel_flash configuration is not compiled"),
+    "two relative-position attention rules for one shape and cache type": (
+        REL_FLASH + REL_FLASH.replace("heads = 1", "heads = 3"), "duplicate rel_flash"),
+    "a relative-position attention rule without its cache type": (REL_FLASH.replace("fp8 = false\n", ""),
+                                                                  "rel_flash takes fp8"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),

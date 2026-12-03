@@ -10,7 +10,9 @@
 // MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
 // in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
-// window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
+// window), rel_flash (relative-position attention's prompt passes at Inkling-2-Mini's head shape: a KV head's query
+// group a block, or a head a block), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a
+// configuration by block type and rows).
 // FILE: GGUF files; the
 // block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
 // and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
@@ -875,6 +877,85 @@ void tune_flash_gqa() {
   for (int rows : {256, 1024}) tune_flash_gqa_rows(rows);
 }
 
+// ---- relative-position attention's prompt passes: the query heads a block (rel_flash) ------------------------------
+// Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128, d_rel 16, bias extent and window 1024): a
+// sliding-window pass of 4096 rows over a ring cache, a KV head's query group a block against a head a block (the
+// same bits), over binary16 caches and FP8 ones.
+void tune_rel_flash_cache(bool fp8) {
+  constexpr int nh = 24, nkv = 8, hd = 128, d_rel = 16, extent = 1024, window = 1024, rows = 4096;
+  constexpr int ring = window + rows, position = 65536;
+  const size_t q_n = size_t(rows) * nh * hd, kv_n = size_t(ring) * nkv * hd, cells = size_t(ring) * nkv;
+  float *q, *r, *sink, *bias, *out, *scales = nullptr;
+  void *K, *V;
+  DevParams* params;
+  CK(cudaMalloc(&q, q_n * sizeof(float)));
+  CK(cudaMalloc(&out, q_n * sizeof(float)));
+  CK(cudaMalloc(&r, size_t(rows) * nh * d_rel * sizeof(float)));
+  CK(cudaMalloc(&sink, size_t(rows) * nh * sizeof(float)));
+  CK(cudaMalloc(&bias, size_t(extent) * d_rel * sizeof(float)));
+  CK(cudaMalloc(&K, kv_n * (fp8 ? 1 : 2)));
+  CK(cudaMalloc(&V, kv_n * (fp8 ? 1 : 2)));
+  CK(cudaMalloc(&params, sizeof(DevParams)));
+  DevParams host{};
+  host.position = position;
+  CK(cudaMemcpy(params, &host, sizeof(host), cudaMemcpyHostToDevice));
+  k_fill_f<<<1024, 256>>>(q, q_n, 17u, -1.f, 2.f);
+  k_fill_f<<<256, 256>>>(r, size_t(rows) * nh * d_rel, 19u, -1.f, 2.f);
+  k_fill_f<<<64, 256>>>(sink, size_t(rows) * nh, 23u, -0.5f, 1.f);
+  k_fill_f<<<64, 256>>>(bias, size_t(extent) * d_rel, 29u, -0.3f, 0.6f);
+  KvRef kv{K, V, nullptr, nullptr};
+  kv.ring = ring;
+  if (fp8) {
+    CK(cudaMalloc(&scales, 2 * cells * sizeof(float)));
+    k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), kv_n, 91u, 8, 104);  // finite e4m3
+    k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), kv_n, 93u, 8, 104);
+    k_fill_f<<<64, 256>>>(scales, 2 * cells, 37u, 0.002f, 0.004f);
+    kv.ks = scales;
+    kv.vs = scales + cells;
+  } else {
+    k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
+    k_fill_f16<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
+  }
+  // The group block as a GPU without a rule takes it (no table), and a head a block (option attn_gqa_block=0).
+  KernelOptions group = g_bench_opts, head = g_bench_opts;
+  group.tuning = -1;
+  group.attn_gqa_block = true;
+  head.attn_gqa_block = false;
+  Launch launches[2] = {BL(0), BL(0)};
+  launches[0].opt = &group;
+  launches[1].opt = &head;
+  constexpr int heads[2] = {3, 1};
+  std::array<std::array<double, 6>, 2> samples{};
+  for (int pass = 0; pass < 6; ++pass)
+    for (int i = 0; i < 2; ++i) {
+      const int c = (pass + i) & 1;  // the two in turn, each first in half the passes
+      samples[c][pass] = time_ms([&] {
+        rel_attention(q, r, kv, bias, sink, nh, nullptr, 0, nh, nkv, hd, d_rel, extent, window, rows, params, out,
+                      nh * hd, nullptr, 8, launches[c]);
+      }, 20);
+    }
+  int best = 0;
+  std::array<double, 2> median{};
+  std::printf("\n# Relative-position attention, %s caches, a sliding-window pass of %d rows (window %d): six samples "
+              "of 20 launches (ms).\n", fp8 ? "FP8" : "binary16", rows, window);
+  for (int c = 0; c < 2; ++c) {
+    std::printf("# %d head%s a block", heads[c], heads[c] > 1 ? "s" : "");
+    for (double ms : samples[c]) std::printf(" %.4f", ms);
+    std::sort(samples[c].begin(), samples[c].end());
+    median[c] = (samples[c][2] + samples[c][3]) / 2;
+    std::printf(" median %.4f\n", median[c]);
+    if (median[c] < median[best]) best = c;
+  }
+  std::printf("[[rel_flash]]\nfp8 = %s\nnh = %d\nnkv = %d\nhd = %d\nheads = %d\n", fp8 ? "true" : "false", nh, nkv, hd,
+              heads[best]);
+  for (void* p : {(void*)q, (void*)out, (void*)r, (void*)sink, (void*)bias, K, V, (void*)params, (void*)scales})
+    CK(cudaFree(p));
+}
+
+void tune_rel_flash() {
+  for (bool fp8 : {false, true}) tune_rel_flash_cache(fp8);
+}
+
 // ---- MoE layers' fused gate|up GEMMs on dp4a (moe_gate_up) ----------------------------------------------------------
 // A fused gate|up expert matrix the family is measured on: its type, experts, an expert's rows (gate and up), K and the
 // experts a token takes, and how many of it the files hold.
@@ -1067,8 +1148,8 @@ void tune_moe(const std::vector<MoeMat>& mats) {
   }
 }
 
-const char* const kFamilies[] = {"gemm",           "rows",         "blocks",    "blocks_q8",
-                                 "blocks_q8_runs", "blocks_round", "flash_gqa", "moe_gate_up"};
+const char* const kFamilies[] = {"gemm",         "rows",      "blocks",    "blocks_q8",  "blocks_q8_runs",
+                                 "blocks_round", "flash_gqa", "rel_flash", "moe_gate_up"};
 
 // Placement overlaps PCIe transfers with a particular model's verification and draft steps. Use whole
 // generations timed with that model. The file contains one shape and the warm decode times for each schedule.
@@ -1297,7 +1378,7 @@ int tune(int argc, char** argv) {
       const std::string f = a.substr(p, e - p);
       if (std::find(std::begin(kFamilies), std::end(kFamilies), f) == std::end(kFamilies)) {
         std::fprintf(stderr, "cuda_bench tune: unknown family %s (gemm, rows, blocks, blocks_q8, blocks_q8_runs, "
-                             "blocks_round, flash_gqa, moe_gate_up)\n", f.c_str());
+                             "blocks_round, flash_gqa, rel_flash, moe_gate_up)\n", f.c_str());
         return 2;
       }
       families.insert(f);
@@ -1331,6 +1412,7 @@ int tune(int argc, char** argv) {
     return 2;
   }
   if (want("flash_gqa")) tune_flash_gqa();
+  if (want("rel_flash")) tune_rel_flash();
   std::vector<std::vector<std::array<double, 4>>> gemm_ms;
   if (want("gemm") && !shapes.empty()) {
     for (size_t i = 0; i < shapes.size(); ++i) shapes[i].what = given[i].c_str();
