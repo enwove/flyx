@@ -209,11 +209,14 @@ with the first while it gets the context asked, else loads the next and keeps th
 order (`tiers_table.py --order`): the fastest drafter that matched plain decoding, then each slower one only where it
 held less peak VRAM than every one before it, since only that can give a card more context. So one file drafts with
 DFlash2 on a 24 GB card and with MTP on a 16 GB one, and `fit`'s choice of a tier's drafter (the longest context, then
-the fastest) is the one the file makes. A file holds one drafter that is a file of its own (a `--drafter-file`: DFlash2,
-DSpine; flyx takes one block drafter a model) beside MTP: `fit` gives each tier the one the fastest card that picks it
-drafts with (where no card picks one, the timing GPU's fastest), records it in `cards.json` (`"files"`), and picks every
-card's drafter among what the tier's file holds; `--order` keeps that one alone (Qwen3.8-27B UD-IQ4_XS: DSpine, the 32
-GB card's, and MTP; the 24 GB card then takes DSpine, 230 tok/s, not DFlash2's 235).
+the fastest) is the one the file makes. A file holds one block drafter (DFlash2, DSpine, ...: `run_tiers.sh
+file_drafters`, by the `--drafter` word, an MTP GGUF of its own not one; flyx takes one a model) beside MTP: `fit` gives
+each tier the one the fastest card that picks it drafts with (where no card picks one, the timing GPU's fastest),
+records it in `cards.json` (`"files"`), and picks every card's drafter among what the tier's file holds; `--order` keeps
+that one, whatever its speed and VRAM on the timing GPU, and refuses where it cannot (a `cards.json` it cannot read, a
+drafter not timed there); `--manifest` refuses a pick its tier's packed file does not hold (`pack/<tier>.json`).
+Qwen3.8-27B UD-IQ4_XS: DSpine, the 32 GB card's, and MTP; the 24 GB card then takes DSpine, 230 tok/s, not DFlash2's
+235.
 
 It writes `$OUT/pack/<tier>.json` (the drafters and the measurements behind them, from `tiers_table.py --recommended`)
 and `$OUT/pack/<file>.flyx` (`flyx pack`: the GGUF's blocks byte for byte, its MTP layer, every drafter of the list
@@ -267,9 +270,10 @@ bash bench/tiers/run_tiers.sh verify bench/tiers/models/<model>.sh [<tier>...]
 It loads each packed file as `fit` loaded the tiers (`--ctx max`, `VRAM_OTHERS` held as `fit` held it, half of
 `RANK_RAM` for flyx, no drafter named), on the card of `VRAM_SIZES` within 1 GiB of this GPU's memory (none: it stops),
 and prints `$OUT/verify/verify.md`: per tier the card table offers on that card, the drafter and context it offers it
-with (`cards.json`), and the ones the file got here, where the load must also log that it took the file's drafters and
-draft (as `pack` checks), or, for a pick of plain decoding, not draft. The file keeps its drafters by its own order and
-the context they get, the table by the card's speeds too (`MIN_TOK_S`), so they can differ. A tier the table does not
-offer there has nothing to check. A difference, a tier offered and not packed, or one the configuration does not name
-exits non-zero: report it with both logs (`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then
-promises what a user's card will not give. Give the table in `results.md` with the card, its driver and memory.total.
+with (`cards.json`: its configuration, as `pack/<tier>.json` records the file's), and the ones the file got here, where
+the load must also log that it took the file's drafters and draft (as `pack` checks), or, for a pick of plain decoding,
+not draft. The file keeps its drafters by its own order and the context they get, the table by the card's speeds too
+(`MIN_TOK_S`), so they can differ. A tier the table does not offer there has nothing to check. A difference, a tier
+offered and not packed, or one the configuration does not name exits non-zero: report it with both logs
+(`$OUT/fit/<card>G.<RAM>G/` and `$OUT/verify/`), since the card table then promises what a user's card will not give.
+Give the table in `results.md` with the card, its driver and memory.total.

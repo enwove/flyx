@@ -302,14 +302,31 @@ with tempfile.TemporaryDirectory() as out:
           "fit: a real card's differing text leaves the configuration out on every card", rows.get("12 headless"))
     os.remove(os.path.join(out, "speed.12G", "mismatches.txt"))
 
-    # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit
+    # --manifest: flyx-tiers.json from cards.json, the timing GPU's and each real card's commit; every drafted pick's
+    # configuration in its tier's packed file (pack/<tier>.json)
     picks()
+    for t in "AB":
+        write(os.path.join(out, "pack", f"{t}.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
+            "configurations": ["df", "mtp"]}}))
     write(os.path.join(out, "speed-header.txt"), "# 2026-11-29T10:00Z, flyx abc1234, config m.sh\nNVIDIA X\n")
     code, text, err = run("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--others",
                           "2.5", "--smaller", "S/small", "--words", "df=dflash2 mtp=mtp plain=none auto=auto", "--",
                           "A=M-A.flyx", "B=M-B.flyx")
     doc = json.loads(text) if code == 0 else {}
     by = {(c["vram_gb"], c["headless"]): c for c in doc.get("cards", [])}
+    manifest_args = ("--manifest", out, "--mib", "8=8151 12=12227 16=16303 20=20475 24=24564", "--words",
+                     "df=dflash2 mtp=mtp plain=none auto=auto", "--", "A=M-A.flyx", "B=M-B.flyx")
+    write(os.path.join(out, "pack", "B.json"), json.dumps({"drafter": ["dflash2"], "measured": {
+        "configurations": ["df"]}}))
+    code_held, _, err_held = run(*manifest_args)
+    os.remove(os.path.join(out, "pack", "B.json"))
+    code_unpacked, _, err_unpacked = run(*manifest_args)
+    write(os.path.join(out, "pack", "B.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
+        "configurations": ["df", "mtp"]}}))
+    check(code_held != 0 and "B: drafted with mtp, which its packed file does not hold (df)" in err_held
+          and code_unpacked != 0 and "B: not packed" in err_unpacked,
+          "--manifest: a pick drafted with what its tier's packed file does not hold, or not packed, refused",
+          (err_held, err_unpacked))
     check(code == 0 and doc["format"] == 1 and doc["smaller"] == "S/small" and doc["rams"] == [16, 32]
           and doc["measured"]["flyx"] == "abc1234, abc" and doc["measured"]["date"] == "2026-11-30"
           and by[(16, False)]["card_mib"] == 16303
@@ -455,6 +472,13 @@ with tempfile.TemporaryDirectory() as out:
           and "a tier's file holds one drafter of df, ds (T ds, U df)" in text,
           "fit --files: a tier's file holds the fastest card's; every card picks among what it holds; a tier no card "
           "picks the timing GPU's fastest", (drafted, files))
+    for x in (".err", ".ok"):  # T df on the 24 GB card not measured: a drafter T's file does not hold
+        os.remove(os.path.join(out, "fit", "24G.32G", "T.df" + x))
+    code, drafted, text = file_picks("--files", "df ds")
+    incomplete = json.load(open(os.path.join(out, "cards.json")))["incomplete"]
+    check(code == 0 and drafted.get("24") == "ds" and incomplete == [],
+          "fit --files: a load of a drafter the tier's file does not hold, not measured, leaves the card complete",
+          (drafted, incomplete))
 
 with tempfile.TemporaryDirectory() as out:
     # --order: of the named, matched, timed drafters, the fastest, then each slower one only on less VRAM
@@ -477,6 +501,20 @@ with tempfile.TemporaryDirectory() as out:
     write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": "dspine"}}))
     code, text, _ = run(*order_args)
     check(text.split() == ["dspine", "mtp", "lean"], "--order --files: the one cards.json names for the tier", text)
+    pruned_args = ("--order", out, "T", "--choosers", "auto", "--files", "dspine lean", "--", "plain", "df", "dspine",
+                   "mtp", "eagle", "bad", "auto", "lean")
+    code, text, _ = run(*pruned_args)
+    check(text.split() == ["df", "dspine", "eagle", "mtp"],
+          "--order --files: the cards' choice kept though slower and larger than one before it", text)
+    write(os.path.join(out, "cards.json"), json.dumps({"files": {"T": "bad"}}))
+    code, _, err = run(*order_args[:6], "df dspine bad", *order_args[7:])
+    check(code != 0 and "cards.json gives the file bad" in err,
+          "--order --files: a choice not timed here (its text differed) refused, not another packed", err)
+    os.remove(os.path.join(out, "cards.json"))
+    os.makedirs(os.path.join(out, "cards.json"))
+    code, _, err = run(*order_args)
+    check(code != 0 and "cards.json" in err, "--order --files: a cards.json there and unread refused", err)
+    os.rmdir(os.path.join(out, "cards.json"))
 
     # --verify: the card table's pick on the card (cards.json) against the packed file loaded on the real card
     write(os.path.join(out, "cards.json"), json.dumps({"incomplete": [], "cards": {"16": [
@@ -507,19 +545,19 @@ with tempfile.TemporaryDirectory() as out:
     loaded("P", "flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
            "262144)\n" + plain_run)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "T", "U", "V", "P", "Q", "X")
-    check(code != 0 and "| T | dflash2 mtp | mtp | 256K | mtp | 256K | yes |" in text
-          and "| U | dflash2 mtp | dflash2 | 256K | dflash2 | 192K | **no** |" in text
+    check(code != 0 and "| T | df mtp | mtp | 256K | mtp | 256K | yes |" in text
+          and "| U | df mtp | df | 256K | df | 192K | **no** |" in text
           and "| V | - | - | - | - | - | not offered on this card |" in text
           and "| Q | - | - | - | - | - | not offered on this card |" in text
           and "| P | none | none | 128K | none | 128K | yes |" in text
-          and "| X | - | dflash2 | - | - | - | **not packed** |" in text,
+          and "| X | - | df | - | - | - | **not packed** |" in text,
           "--verify: the table's drafter and context, the same or not; plain decoding's pick (none) loading without "
           "drafting; tiers not offered (a candidate, a no-drafter row) not checked; a pick not packed", text)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "T", "P", "V")
     check(code == 0, "--verify: exits 0 when every pick loads as the table says", text)
     loaded("T", took + own_ctx + drafted)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "T")
-    check(code != 0 and "| T | dflash2 mtp | mtp | 256K | dflash2 | 256K | **no** |" in text,
+    check(code != 0 and "| T | df mtp | mtp | 256K | df | 256K | **no** |" in text,
           "--verify: the file kept a drafter other than the table's pick (its own order, not the card's speeds)", text)
     loaded("T", own_ctx + drafted)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "T")
@@ -533,13 +571,22 @@ with tempfile.TemporaryDirectory() as out:
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "P")
     check(code != 0 and "| P | none | none | 128K | drafted | 128K | **no** |" in text,
           "--verify: plain decoding's pick that drafted", text)
+    # two configurations of one --drafter word (another DFlash2 file): the file's, not the table's
+    write(os.path.join(out, "pack", "T.json"), json.dumps({"drafter": ["dflash2", "mtp"], "measured": {
+        "configurations": ["df", "mtp"]}}))
+    write(os.path.join(out, "cards.json"), json.dumps({"incomplete": [], "cards": {"16": [
+        {"pick": "both", "tier": "T", "drafter": "df2", "ctx": {"32": 262144}}]}}))
+    loaded("T", took + own_ctx + drafted)
+    code, text, _ = run("--verify", out, "16", "32", "--words", words + " df2=dflash2", "T")
+    check(code != 0 and "| T | df mtp | df2 | 256K | df | 256K | **no** |" in text,
+          "--verify: the configuration compared, not its --drafter word", text)
     write(os.path.join(out, "pack", "W.json"), json.dumps({"drafter": [], "measured": {"configurations": []}}))
     write(os.path.join(out, "cards.json"), json.dumps({"incomplete": [], "cards": {"16": [
         {"pick": "both", "tier": "W", "drafter": "df", "ctx": {"32": 131072}}]}}))
     loaded("W", "flyx: --ctx max: context 131072 tokens, the longest the GPU and host memory hold (the model's own: "
            "262144)\n" + plain_run)
     code, text, _ = run("--verify", out, "16", "32", "--words", words, "W")
-    check(code != 0 and "| W | none | dflash2 | 128K | none | 128K | **no** |" in text,
+    check(code != 0 and "| W | none | df | 128K | none | 128K | **no** |" in text,
           "--verify: a file recording no drafter where the table offers one", text)
     write(os.path.join(out, "cards.json"), json.dumps({"incomplete": ["16"], "cards": {}}))
     code, _, err = run("--verify", out, "16", "32", "--words", words, "W")

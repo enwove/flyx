@@ -290,13 +290,25 @@ choosers() {
     esac
   done
 }
-# file_drafters: the configurations whose drafter is a file of its own (--drafter-file), of which a packed file holds
-# one (flyx takes one block drafter a model: DFlash2's, DSpine's, ...); tiers_table.py --files
+# file_drafters: the configurations drafting with a block drafter (DFlash2's, DSpine's, ...: their --drafter word is
+# none of mtp, none, auto, all; a --drafter-file with no word is taken as one), of which a packed file holds one, flyx
+# taking one block drafter a model beside its MTP layer (an MTP GGUF of its own included); tiers_table.py --files
 file_drafters() {
-  local d
+  local d w i kind has_file
   for d in "${DRAFTERS[@]}"; do
-    case " $(drafter_flags "$d") " in
-      *" --drafter-file "*) printf ' %s' "$d" ;;
+    read -r -a w <<<"$(drafter_flags "$d")"  # the flags as words, whatever spaces or tabs part them
+    kind="" has_file=0
+    for ((i = 0; i < ${#w[@]}; i++)); do
+      case ${w[i]} in
+        --drafter) kind=${w[i + 1]:-} ;;
+        --drafter=*) kind=${w[i]#--drafter=} ;;
+        --drafter-file | --drafter-file=*) has_file=1 ;;
+      esac
+    done
+    case $kind in
+      mtp | none | auto | all) ;;
+      "") if ((has_file)); then printf ' %s' "$d"; fi ;;
+      *) printf ' %s' "$d" ;;
     esac
   done
 }

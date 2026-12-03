@@ -31,18 +31,18 @@ that on the card (where flyx streams some of a tier's layers from RAM to hold th
 own speeds, OUT/speed.<V>G or speed.<V>hG, are timed as fit loads), but not the no-drafter row, which offers plain
 decoding's speed for its quality by design;
 --choosers names the configurations that choose a drafter as they run (auto), which a packed file cannot record and so
-are no candidates; --files names those whose drafter is a file of its own (--drafter-file), of which a packed file holds
-one beside MTP (flyx takes one block drafter a model): a tier's is the one the fastest card that picks the tier drafts
-with (where no card's pick has one, the timing GPU's fastest; cards.json's "files"), and every card picks its drafter
-among what the tier's file holds. A load fit did not measure (it skipped it, or left no record) is "not measured", not
-one that does not load; a card where one that could change its picks is not measured at --rank-ram (a candidate whose
-tier's KL is no higher than the long-context pick's, or any where there is none) offers nothing (cards.json's
-incomplete), which --cards and --manifest refuse. Then every load: its context at each RAM size, or why it
+are no candidates; --files names those drafting with a block drafter (run_tiers.sh file_drafters), of which a packed
+file holds one beside MTP (flyx takes one block drafter a model): a tier's is the one the fastest card that picks the
+tier drafts with (where no card's pick has one, the timing GPU's fastest; cards.json's "files"), and every card picks
+its drafter among what the tier's file holds. A load fit did not measure (it skipped it, or left no record) is "not
+measured", not one that does not load; a card where one that could change its picks is not measured at --rank-ram (a
+candidate whose tier's KL is no higher than the long-context pick's, or any where there is none) offers nothing
+(cards.json's incomplete), which --cards and --manifest refuse. Then every load: its context at each RAM size, or why it
 is not a candidate.
 
 --order prints the drafters a tier's packed file recommends, in order: the fastest named drafter that matched plain
 decoding, then each slower one only where it held less peak VRAM than every one before it; of --files, only the one
-cards.json gives the tier (else the fastest). --recommended prints the
+cards.json gives the tier (kept whatever its speed and VRAM; with no cards.json, the fastest). --recommended prints the
 JSON `flyx pack --recommended` puts in a tier's file: the drafters' --drafter words in that order (flyx drafts with
 the first, and tries the next where one costs context), and the measurements behind them (every drafter's headline
 tok/s and peak VRAM, KL and top-1 when measured, the commit and GPU).
@@ -135,22 +135,29 @@ def order(out, tier, drafters, choosers=(), files=()):
     """The drafters a tier's packed file recommends, in order: of the named drafters (not DRAFTERS' first, plain
     decoding, nor a chooser) whose text matched plain decoding and that were timed, the fastest first, then each slower
     one only where it held less VRAM than every one before it: flyx tries the next where the one before cost context
-    (#114), and a slower drafter holding as much would not give it more.  Of --files (a drafter file each, one of
-    which a file holds), only the tier's in OUT/cards.json (--fit's choice, the cards' picks among what it holds),
-    else the fastest."""
+    (#114), and a slower drafter holding as much would not give it more.  Of --files (block drafters, one of which a
+    file holds), only the tier's in OUT/cards.json (--fit's choice: the cards' picks are among what the file holds,
+    so it is kept whatever its speed and VRAM here), else, with no cards.json, the fastest."""
     bad = mismatches(out)
     timed = {d: config(out, tier, d) for d in drafters[1:] if d not in choosers and (tier, d) not in bad}
+    chosen = None
     if files:
+        path = os.path.join(out, "cards.json")
         try:
-            chosen = json.load(open(os.path.join(out, "cards.json")))["files"][tier]
-        except (OSError, KeyError):
+            chosen = json.load(open(path))["files"].get(tier)
+        except FileNotFoundError:
             fast = [d for d in files if timed.get(d)]
             chosen = max(fast, key=lambda d: timed[d]["tok_s"]) if fast else None
+        except (OSError, ValueError, KeyError) as e:  # a cards.json there and unread would pack another drafter
+            sys.exit(f"{path}: {e}")
+        if chosen is not None and not timed.get(chosen):
+            sys.exit(f"{tier}: cards.json gives the file {chosen}, which matched plain decoding and was timed on the "
+                     "timing GPU nowhere here (--order lists those alone)")
         timed = {d: v for d, v in timed.items() if d not in files or d == chosen}
     kept, least = [], math.inf
     for d in sorted((d for d in timed if timed[d]), key=lambda d: -timed[d]["tok_s"]):
         vram = peak_vram(out, tier, d)
-        if not kept or (vram is not None and vram < least):
+        if not kept or d == chosen or (vram is not None and vram < least):
             kept.append(d)
             least = min(least, vram if vram is not None else math.inf)
     return kept
@@ -299,11 +306,11 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     kl_key = lambda t: kl[t] if kl[t] is not None else math.inf  # noqa: E731
     plain = drafters[0]
 
-    def missing_of(c, long_):
-        """The loads at rank_ram fit did not measure that could change card c's picks: a candidate's tier whose KL is
-        no higher than long_'s (the long-context pick ranked without them; every pick's KL is at most its), or any
-        candidate's where there is none."""
-        return [f"{t} {d}" for t in tiers for d in drafters if (c, rank_ram, t, d) in unmeasured
+    def missing_of(c, long_, allow):
+        """The loads at rank_ram fit did not measure that could change card c's picks among the configurations
+        allow(tier, drafter) lets in: a candidate's tier whose KL is no higher than long_'s (the long-context pick
+        ranked without them; every pick's KL is at most its), or any candidate's where there is none."""
+        return [f"{t} {d}" for t in tiers for d in drafters if allow(t, d) and (c, rank_ram, t, d) in unmeasured
                 and why_not(c, t, d) in (None, "plain decoding") and (long_ is None or kl_key(t) <= kl_key(long_))]
 
     def fitted_on(c):
@@ -342,17 +349,17 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
             picks.append(("no drafter", no_drafter, plain))
         return best, quality, long_, no_drafter, picks
 
-    # A packed file holds one drafter of --files (each a drafter file of its own: flyx takes one block drafter a
+    # A packed file holds one drafter of --files (block drafters: DFlash2's, DSpine's, ...; flyx takes one a
     # model).  A tier's is the one the fastest card picking it with one drafts with, of every card's picks among all
     # the drafters; where no card's pick has one, the fastest on the timing GPU.  Every card then picks again among
     # what the tier's file holds.
-    files = [d for d in files if d in drafters]
+    files = [d for d in files if d in drafters and d not in choosers]  # a chooser is no drafter a file records
     block = {}
     if files:
         fastest = {}  # tier -> (tok/s on the card, drafter) of the fastest pick drafting with one of --files
         for c in cards:
             chosen = choose(c, lambda t, d: True)
-            if fitted_on(c) and not missing_of(c, chosen[2]):
+            if fitted_on(c) and not missing_of(c, chosen[2], lambda t, d: True):
                 for _, t, d in chosen[4]:
                     if d in files and (t not in fastest or tok_s(c, t, d)[0] > fastest[t][0]):
                         fastest[t] = (tok_s(c, t, d)[0], d)
@@ -386,7 +393,7 @@ def fit(out, tiers, drafters, cards, rams, rank_ram, min_ctx, max_kl, choosers, 
     for c in cards:
         fitted = fitted_on(c)
         best, quality, long_, no_drafter, picks = choose(c, packable)
-        missing = missing_of(c, long_)
+        missing = missing_of(c, long_, packable)  # a drafter the tier's file does not hold changes nothing
         if fitted and missing:  # a pick ranked without them could be the wrong one
             incomplete.append(str(c))
             print(f"| {card_label(c)} | - | - | - | " + " | ".join("-" for _ in rams) + " | - | "
@@ -579,8 +586,9 @@ def cards_table(paths):
 
 def verify(out, card, ram, tiers, words):
     """The packed files loaded on a real card (run_tiers.sh verify: OUT/verify/<tier>.err) against the card table's
-    pick of each on the card of that size (OUT/cards.json): the drafter it offers the tier with (words: each
-    configuration's --drafter word, none for plain decoding) and its context at RAM ram. The load must also say it took
+    pick of each on the card of that size (OUT/cards.json): the configuration it offers the tier with (the drafter
+    the load kept, as the file's pack/<tier>.json records its configuration: two configurations may share a --drafter
+    word; words: each one's word, none for plain decoding) and its context at RAM ram. The load must also say it took
     the file's drafters and draft with the one it kept, as pack checks; a pick of plain decoding (none: its file
     records no drafter) must load and not draft. A tier the table does not offer on this card has nothing to check.
     Exits 1 when a load differs."""
@@ -605,13 +613,15 @@ def verify(out, card, ram, tiers, words):
         if pick["drafter"] not in words:
             sys.exit(f"{pick['drafter']}: no --drafter word for it (--words NAME=WORD; plain decoding's is none)")
         expect, ctx = words[pick["drafter"]], pick["ctx"].get(str(ram))
+        expect_conf = "none" if expect == "none" else pick["drafter"]
         try:
             rec = json.load(open(os.path.join(out, "pack", f"{t}.json")))
             listed = rec["drafter"] if isinstance(rec["drafter"], list) else [rec["drafter"]]
+            confs = rec["measured"]["configurations"]  # in the order of listed
         except FileNotFoundError:  # pack writes none for a file recording no drafter
-            rec, listed = None, []
+            rec, listed, confs = None, [], []
         if rec is None and expect != "none":
-            print(f"| {t} | - | {expect} | - | - | - | **not packed** |")
+            print(f"| {t} | - | {expect_conf} | - | - | - | **not packed** |")
             differ += 1
             continue
         here = load(os.path.join(out, "verify", f"{t}.err"))
@@ -631,10 +641,11 @@ def verify(out, card, ram, tiers, words):
                 drafter = "did not draft"
             else:
                 switched = SWITCHED.findall(text)
-                drafter = switched[-1] if switched else listed[0]
-        same = bool(here) and drafter == expect and ctx is not None and here["ctx"] == ctx
+                word = switched[-1] if switched else listed[0]
+                drafter = confs[listed.index(word)] if word in listed and len(confs) == len(listed) else word
+        same = bool(here) and drafter == expect_conf and ctx is not None and here["ctx"] == ctx
         differ += not same
-        print(f"| {t} | {' '.join(listed) or 'none'} | {expect} | "
+        print(f"| {t} | {' '.join(confs or listed) or 'none'} | {expect_conf} | "
               f"{'not measured' if ctx is None else k(ctx) if ctx else 'no'} | {drafter} | "
               f"{k(here['ctx']) if here else 'does not load'} | {'yes' if same else '**no**'} |")
     return 1 if differ else 0
@@ -645,7 +656,8 @@ def manifest(out, mib, others, smaller, files, words):
     OUT/cards.json: per card its quality and long-context tiers, as the .flyx files flyx pack makes of them, their
     drafter as its --drafter word (words: every configuration's, none for plain decoding). The no-drafter row is the
     user's choice to make (--drafter none), not flyx's: it is left out. A card cards.json could not rank (incomplete),
-    a pick not measured at a RAM size, or one whose configuration has no word, is refused."""
+    a pick not measured at a RAM size, one whose configuration has no word, or one drafted with a configuration the
+    tier's packed file does not hold (pack/<tier>.json), is refused."""
     cards = json.load(open(os.path.join(out, "cards.json")))
     if cards["incomplete"]:
         sys.exit("--manifest: fit did not measure every load at the ranking RAM size of card "
@@ -677,6 +689,16 @@ def manifest(out, mib, others, smaller, files, words):
                 sys.exit(f"{p['tier']}: no .flyx file named for it")
             if p["drafter"] not in words:
                 sys.exit(f"{p['drafter']}: no --drafter word for it (--words NAME=WORD; plain decoding's is none)")
+            if words[p["drafter"]] != "none":  # the file packed for the tier holds it (pack/<tier>.json)
+                try:
+                    packed = json.load(open(os.path.join(out, "pack", f"{p['tier']}.json")))["measured"][
+                        "configurations"]
+                except FileNotFoundError:
+                    sys.exit(f"{p['tier']}: not packed (run_tiers.sh pack writes pack/{p['tier']}.json), and "
+                             f"{card_label(c)} GB drafts it with {p['drafter']}")
+                if p["drafter"] not in packed:
+                    sys.exit(f"{card_label(c)} GB, {p['tier']}: drafted with {p['drafter']}, which its packed file "
+                             f"does not hold ({', '.join(packed) or 'none'})")
             unmeasured = [r for r in rams if p["ctx"].get(str(r)) is None]  # skipped, or no record of it
             if unmeasured:  # 0 would say it does not load there
                 sys.exit(f"{card_label(c)} GB, {p['tier']}: not measured at RAM " + ", ".join(map(str, unmeasured))
