@@ -4658,6 +4658,8 @@ constexpr size_t rel_round_far_smem() {
   constexpr int HD = 128, LD = HD + 8;
   return size_t(4 * kRelRoundFarTile + 3 * kRelRoundFarRows) * LD * sizeof(kv16);
 }
+static_assert(rel_round_far_smem() <= 48 * 1024,
+              "the far kernel's dynamic shared memory is what every device gives a kernel that asks for no more");
 
 // The far tiles of a round's rows (option attn_round_far; head dim 128, three query heads a KV head, no sliding
 // window, a cache of a slot a position): a block's work for the rows [row0, row0 + nrows) of one sequence (16 at
@@ -5078,8 +5080,7 @@ template <bool FP8>
 RelRoundFar launch_rel_round_far(const float* q, const KvRef& kv, const float* sink, int ld_sink, int nh, int nkv,
                                  int rel_extent, int rows, float scale, const DevParams* P, int pos_add,
                                  float* partial, int slots, int least, const Launch& L) {
-  static const bool ready = set_dynamic_smem(k_rel_round_far<FP8>, rel_round_far_smem());
-  if (least <= 0 || !ready) return {nullptr, 0};
+  if (least <= 0) return {nullptr, 0};
   const RelRoundFar far{partial + attention_partial_floats(rows, nh, 128, slots), least};
   k_rel_round_far<FP8><<<dim3(ceil_div(rows, kRelRoundFarRows), nkv, kRelRoundFarSplits), rel_round_far_threads(FP8),
                          rel_round_far_smem(), L.st>>>(q, kv, sink, ld_sink, nh, nkv, rel_extent, scale, P, pos_add,
@@ -5090,8 +5091,7 @@ template <bool FP8>
 RelRoundFar launch_rel_round_far_seqs(const RelSeq* seqs, const float* q, const float* sink, int ld_sink, int nh,
                                       int nkv, int rel_extent, int rows, float scale, float* partial, int slots,
                                       int least, const Launch& L) {
-  static const bool ready = set_dynamic_smem(k_rel_round_far_seqs<FP8>, rel_round_far_smem());
-  if (least <= 0 || !ready) return {nullptr, 0};
+  if (least <= 0) return {nullptr, 0};
   const RelRoundFar far{partial + attention_partial_floats(rows, nh, 128, slots), least};
   k_rel_round_far_seqs<FP8><<<dim3(rows, nkv, kRelRoundFarSplits), rel_round_far_threads(FP8), rel_round_far_smem(),
                               L.st>>>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, scale, far);
