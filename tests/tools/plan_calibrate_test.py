@@ -1,8 +1,11 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Calibration text validation parity between tools/plan_calibrate.py and core/plan/chooser.cpp."""
 
+import argparse
 from pathlib import Path
+import re
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -117,6 +120,85 @@ class PlanCalibrateDecodeTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     pc.decode_calibration(bad)
+
+
+def _decode_corpus_payload(raw):
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] != "\\" or i + 1 >= n:
+            out.append(ord(raw[i]))
+            i += 1
+            continue
+        esc = raw[i + 1]
+        i += 2
+        if esc == "n":
+            out.append(0x0A)
+        elif esc == "r":
+            out.append(0x0D)
+        elif esc == "t":
+            out.append(0x09)
+        elif esc == "v":
+            out.append(0x0B)
+        elif esc == "f":
+            out.append(0x0C)
+        elif esc == "\\":
+            out.append(0x5C)
+        elif esc == "x":
+            out.append(int(raw[i:i + 2], 16))
+            i += 2
+        elif esc == "R":
+            m = re.match(r"([0-9]+):(.)", raw[i:])
+            if not m or i + m.end() >= n or raw[i + m.end()] != ";":
+                raise AssertionError(f"bad \\R escape at {raw[i:]!r}")
+            out.extend(bytes([ord(m.group(2))]) * int(m.group(1)))
+            i += m.end() + 1
+        else:
+            raise AssertionError(f"unknown escape \\{esc}")
+    return bytes(out)
+
+
+class PlanCalibrateSharedCorpusTest(unittest.TestCase):
+    def test_shared_file_corpus(self):
+        corpus_path = Path(__file__).resolve().parents[1] / "core" / "plan" / "calibration_corpus.txt"
+        cases = []
+        with open(corpus_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.rstrip("\r\n")
+                if not line or line.startswith("#"):
+                    continue
+                kind, name, payload = line.split(" ", 2)
+                self.assertIn(kind, ("ok", "bad"))
+                cases.append((kind == "ok", name, _decode_corpus_payload(payload)))
+        self.assertTrue(cases)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "case.calib"
+            for expect_ok, name, raw in cases:
+                p.write_bytes(raw)
+                with self.subTest(case=name):
+                    if expect_ok:
+                        d = pc.read_calibration_file(p)
+                        if name == "valid_basic":
+                            self.assertEqual(d["machine"], 0x1F)
+                            self.assertAlmostEqual(d["dedup"], 0.5)
+                        elif name == "valid_signed_exp":
+                            self.assertAlmostEqual(d["hybrid_rows"], -0.2)
+                            self.assertAlmostEqual(d["mapped_eff"], 0.15)
+                            self.assertAlmostEqual(d["dedup"], 0.25)
+                        elif name == "valid_underflow":
+                            self.assertEqual(d["dedup"], 0.0)
+                    else:
+                        with self.assertRaises(ValueError):
+                            pc.read_calibration_file(p)
+            # Confirm cmd_validate rejects bare CR and oversized files through the public CLI handler.
+            for bad_name in ("bare_cr", "over_max_size"):
+                raw = next(b for ok, n, b in cases if n == bad_name)
+                p.write_bytes(raw)
+                args = argparse.Namespace(records=[], calibration=str(p), holdout=False)
+                with self.subTest(cli_rejects=bad_name):
+                    with self.assertRaises(ValueError):
+                        pc.cmd_validate(args)
 
 
 if __name__ == "__main__":

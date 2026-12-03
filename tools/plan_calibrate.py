@@ -140,6 +140,20 @@ def decode_calibration(text):
     return c
 
 
+_CALIB_MAX_BYTES = 64 << 10
+
+
+def read_calibration_file(path):
+    with open(path, "rb") as fh:
+        raw = fh.read(_CALIB_MAX_BYTES + 1)
+    if not raw:
+        raise ValueError("not a plan calibration")
+    if len(raw) > _CALIB_MAX_BYTES:
+        raise ValueError("calibration file exceeds 64 KiB limit")
+    # Preserve raw bytes without universal-newline translation, matching core/interfaces/atomic_file.h read_small_file.
+    return decode_calibration(raw.decode("latin-1"))
+
+
 def encode_calibration(c):
     # The engine writes no machine line for 0, and refuses one that says 0.
     s = "flyx plan calibration 1\n" + ("machine %016x\n" % c["machine"] if c["machine"] else "")
@@ -819,8 +833,7 @@ def cmd_validate(args):
     runs = runs_of(args.records)
     calib = None
     if args.calibration:
-        with open(args.calibration, encoding="utf-8") as fh:
-            calib = decode_calibration(fh.read())
+        calib = read_calibration_file(args.calibration)
     if args.holdout:
         rows = []
         for ctx in sorted({r["ctx"] for r in runs}):

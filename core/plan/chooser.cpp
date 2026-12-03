@@ -2,6 +2,7 @@
 #include "core/plan/chooser.h"
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,9 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
+
+#include "core/interfaces/atomic_file.h"
+#include "core/os/path.h"
 
 namespace flyx::plan {
 namespace {
@@ -50,12 +54,60 @@ bool valid_ascii_float(std::string_view s) {
 
 bool parse_calib_double(std::string_view tok, double* out) {
   if (!valid_ascii_float(tok)) return false;
-  std::string s(tok);
-  char* end = nullptr;
-  const double v = std::strtod(s.c_str(), &end);
-  if (end != s.c_str() + s.size() || !std::isfinite(v)) return false;
-  *out = v;
-  return true;
+  const bool neg = !tok.empty() && tok.front() == '-';
+  // std::from_chars rejects a leading '+'; valid_ascii_float already validated the sign grammar.
+  const std::string_view body = (!tok.empty() && tok.front() == '+') ? tok.substr(1) : tok;
+  double v = 0.0;
+  const char* begin = body.data();
+  const char* end = body.data() + body.size();
+  const auto res = std::from_chars(begin, end, v);
+  if (res.ptr != end) return false;
+  if (res.ec == std::errc{}) {
+    if (!std::isfinite(v)) return false;
+    *out = v;
+    return true;
+  }
+  if (res.ec == std::errc::result_out_of_range) {
+    // Distinguish underflow (finite 0.0, matching Python float("1e-500")) from overflow (reject).
+    size_t i = (!body.empty() && body[0] == '-') ? 1 : 0;
+    int64_t sig_pos = 0;
+    bool seen_dot = false, seen_nz = false;
+    while (i < body.size() && body[i] != 'e' && body[i] != 'E') {
+      if (body[i] == '.') {
+        seen_dot = true;
+      } else if (!seen_nz) {
+        if (body[i] != '0') {
+          seen_nz = true;
+          if (seen_dot) --sig_pos;
+        } else if (seen_dot) {
+          --sig_pos;
+        }
+      } else if (!seen_dot) {
+        ++sig_pos;
+      }
+      ++i;
+    }
+    if (!seen_nz) {
+      *out = neg ? -0.0 : 0.0;
+      return true;
+    }
+    int64_t exp10 = 0;
+    if (i < body.size() && (body[i] == 'e' || body[i] == 'E')) {
+      ++i;
+      bool eneg = false;
+      if (i < body.size() && (body[i] == '+' || body[i] == '-')) eneg = body[i++] == '-';
+      while (i < body.size() && is_ascii_digit(body[i])) {
+        if (exp10 < 1000000) exp10 = exp10 * 10 + (body[i] - '0');
+        ++i;
+      }
+      if (eneg) exp10 = -exp10;
+    }
+    if (sig_pos + exp10 < 0) {
+      *out = neg ? -0.0 : 0.0;
+      return true;
+    }
+  }
+  return false;
 }
 
 bool parse_calib_int32(std::string_view tok, int* out) {
@@ -279,6 +331,12 @@ bool decode_calibration(const std::string& text, Calibration* out) {
   }
   *out = c;
   return true;
+}
+
+bool read_calibration_file(const std::string& path, Calibration* out) {
+  if (!out) return false;
+  const auto text = interfaces::read_small_file(os::to_path(path), kCalibrationMaxBytes);
+  return text.has_value() && decode_calibration(*text, out);
 }
 
 std::string encode_calibration(const Calibration& c) {

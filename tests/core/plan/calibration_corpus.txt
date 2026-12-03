@@ -1,0 +1,66 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+# Shared file-backed calibration parser corpus consumed by both:
+#   - tests/core/plan/chooser_test.cpp (C++ plan::read_calibration_file, under C and decimal-comma locales)
+#   - tests/tools/plan_calibrate_test.py (Python plan_calibrate.read_calibration_file and cmd_validate)
+# Format: <ok|bad> <name> <payload>
+# Escapes in <payload>: \n \r \t \v \f \\ \xHH and \R<count>:<char>;
+ok valid_basic flyx plan calibration 1\nmachine 0x1f\ndedup 0.5\n
+ok valid_crlf flyx plan calibration 1 \t\r\n# comment\r\n  \t \r\nmachine 0x1f\r\ndedup 0.5\r\n
+ok valid_zero_padded flyx plan calibration 1\nmachine 0x\R5000:0;1f\nmeasured_rounds 1 \R5000:0;7\n
+ok valid_signed_exp flyx plan calibration 1\nhybrid_rows -0.2\ngpu_rows_mpos -0.1\npass_ms 0 0 0 -40\npass_row_extra_ms 0 0 0 -0.05\nmapped_eff +1.5e-1\ndedup .25\n
+ok valid_underflow flyx plan calibration 1\ndedup 1e-500\n
+ok valid_exact_max_size flyx plan calibration 1\n#\R65510:a;\n
+bad empty 
+bad bare_cr flyx plan calibration 1\rdedup 0.5\r
+bad bare_cr_mid flyx plan calibration 1\ndedup 0.5\rmapped_eff 0.5\n
+bad over_max_size flyx plan calibration 1\n#\R65511:a;\n
+bad not_calib not a calibration\n
+bad header_version_10 flyx plan calibration 10\n
+bad header_garbage flyx plan calibration 1garbage\n
+bad header_extra flyx plan calibration 1 extra\n
+bad header_vtab flyx plan calibration 1\v\n
+bad indented_comment flyx plan calibration 1\n # indented comment\n
+bad vtab_sep flyx plan calibration 1\nmapped_eff 0.5\vmapped_eff 0.6\n
+bad ffeed_sep flyx plan calibration 1\nmapped_eff 0.5\fmapped_eff 0.6\n
+bad utf8_nbsp flyx plan calibration 1\nmapped_eff\xc2\xa00.5\n
+bad utf8_nel flyx plan calibration 1\nmapped_eff 0.5\xc2\x85mapped_eff 0.6\n
+bad utf8_lsep flyx plan calibration 1\nmapped_eff 0.5\xe2\x80\xa8mapped_eff 0.6\n
+bad utf8_psep flyx plan calibration 1\nmapped_eff 0.5\xe2\x80\xa9mapped_eff 0.6\n
+bad hex_float flyx plan calibration 1\nmapped_eff 0x1p0\n
+bad unknown_key flyx plan calibration 1\nunknown_key 3\n
+bad nan flyx plan calibration 1\nmapped_eff nan\n
+bad inf flyx plan calibration 1\nmapped_eff inf\n
+bad overflow flyx plan calibration 1\nmapped_eff 1e500\n
+bad neg_pos_domain flyx plan calibration 1\nmapped_eff -0.5\n
+bad underscore_int flyx plan calibration 1\nmapped_eff 1_0\n
+bad underscore_frac flyx plan calibration 1\nmapped_eff 1.5_0\n
+bad underscore_exp flyx plan calibration 1\nmapped_eff 1e1_0\n
+bad zero_pos_domain flyx plan calibration 1\ncpu_miss 0\n
+bad neg_nonneg_domain flyx plan calibration 1\npass_fixed_ms -2\n
+bad pass_ms_nan flyx plan calibration 1\npass_ms 0 nan 0 0\n
+bad pass_ms_under flyx plan calibration 1\npass_ms 0 1_0 0 0\n
+bad pass_row_under flyx plan calibration 1\npass_row_extra_ms 0 0 0 0.1_0\n
+bad switch_neg flyx plan calibration 1\nswitch_ms 1 3 -1\n
+bad switch_nan flyx plan calibration 1\nswitch_ms 1 3 nan\n
+bad switch_under flyx plan calibration 1\nswitch_ms 0_1 3 1.0\n
+bad switch_under_v flyx plan calibration 1\nswitch_ms 1 3 1_0.5\n
+bad switch_concat flyx plan calibration 1\nswitch_ms 1+2 3.0\n
+bad rounds_under_v flyx plan calibration 1\nmeasured_rounds 1 1_0\n
+bad rounds_under_p flyx plan calibration 1\nmeasured_rounds 0_1 1\n
+bad rounds_neg flyx plan calibration 1\nmeasured_rounds 1 -1\n
+bad rounds_i32_ovf flyx plan calibration 1\nmeasured_rounds 1 2147483648\n
+bad rounds_concat flyx plan calibration 1\nmeasured_rounds 1+2\n
+bad machine_missing flyx plan calibration 1\nmachine\n
+bad machine_xyz flyx plan calibration 1\nmachine xyz\n
+bad machine_zero flyx plan calibration 1\nmachine 0\n
+bad machine_0x0 flyx plan calibration 1\nmachine 0x0\n
+bad machine_0x flyx plan calibration 1\nmachine 0x\n
+bad machine_neg flyx plan calibration 1\nmachine -1\n
+bad machine_neg_hex flyx plan calibration 1\nmachine -0x1f\n
+bad machine_pos_hex flyx plan calibration 1\nmachine +0x1f\n
+bad machine_under flyx plan calibration 1\nmachine 1_f\n
+bad machine_0x_under flyx plan calibration 1\nmachine 0x1_f\n
+bad machine_ovf flyx plan calibration 1\nmachine 10000000000000000\n
+bad machine_extra flyx plan calibration 1\nmachine 1234 extra\n
+bad trailing_tok flyx plan calibration 1\nmapped_eff 0.8 trailing\n
+bad decimal_comma flyx plan calibration 1\ndedup 0,5\n

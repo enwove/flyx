@@ -6,11 +6,15 @@
 // prompt on the CPU path fails the TTFT guardrail while the per-phase plan (prompt mapped, decode on the CPU path)
 // keeps the prompt's time; hysteresis keeps the incumbent for small or switch-dominated gains; a calibration file
 // reads back what it wrote.
+#include <clocale>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "core/os/path.h"
 #include "core/plan/chooser.h"
 #include "core/plan/plans.h"
 #include "tests/common/check.h"
@@ -418,14 +422,136 @@ void expected_round_rows_cases() {
         "non-adaptive multi-drafter takes max of widths medians: max(3+1, 5+1) == 6");
 }
 
+std::string decode_corpus_payload(std::string_view raw) {
+  std::string out;
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+  };
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] != '\\' || i + 1 >= raw.size()) {
+      out.push_back(raw[i]);
+      continue;
+    }
+    const char esc = raw[++i];
+    if (esc == 'n') out.push_back('\n');
+    else if (esc == 'r') out.push_back('\r');
+    else if (esc == 't') out.push_back('\t');
+    else if (esc == 'v') out.push_back('\v');
+    else if (esc == 'f') out.push_back('\f');
+    else if (esc == '\\') out.push_back('\\');
+    else if (esc == 'x' && i + 2 < raw.size()) {
+      const int hi = hex_val(raw[i + 1]), lo = hex_val(raw[i + 2]);
+      check(hi >= 0 && lo >= 0, "valid \\xHH escape in calibration corpus");
+      out.push_back(char((hi << 4) | lo));
+      i += 2;
+    } else if (esc == 'R') {
+      const size_t colon = raw.find(':', i + 1);
+      const size_t semi = colon == std::string_view::npos ? std::string_view::npos : raw.find(';', colon + 1);
+      check(colon != std::string_view::npos && semi != std::string_view::npos && semi == colon + 2,
+            "valid \\R<count>:<char>; escape in calibration corpus");
+      const size_t count = size_t(std::stoull(std::string(raw.substr(i + 1, colon - (i + 1)))));
+      out.append(count, raw[colon + 1]);
+      i = semi;
+    } else {
+      check(false, std::string("unknown escape in calibration corpus: \\") + esc);
+    }
+  }
+  return out;
+}
+
+void calibration_file_corpus_and_locale(const std::filesystem::path& corpus_path) {
+  std::ifstream in(corpus_path, std::ios::binary);
+  check(in.good(), "open shared calibration corpus: " + os::from_path(corpus_path));
+  struct Case {
+    bool expect_ok = false;
+    std::string name;
+    std::string bytes;
+  };
+  std::vector<Case> cases;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    const size_t sp1 = line.find(' ');
+    const size_t sp2 = sp1 == std::string::npos ? std::string::npos : line.find(' ', sp1 + 1);
+    check(sp1 != std::string::npos && sp2 != std::string::npos, "corpus line format: " + line);
+    const std::string kind = line.substr(0, sp1);
+    check(kind == "ok" || kind == "bad", "corpus case kind: " + kind);
+    cases.push_back(
+        {kind == "ok", line.substr(sp1 + 1, sp2 - (sp1 + 1)), decode_corpus_payload(std::string_view(line).substr(sp2 + 1))});
+  }
+  check(!cases.empty(), "shared calibration corpus has cases");
+
+  const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "flyx_plan_calib_corpus_case.calib";
+  struct Cleanup {
+    std::filesystem::path p;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } cleanup{tmp};
+
+  auto run_all = [&](const std::string& tag) {
+    for (const Case& tc : cases) {
+      {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(tc.bytes.data(), std::streamsize(tc.bytes.size()));
+        check(out.good(), "write corpus case " + tc.name);
+      }
+      plan::Calibration got;
+      const bool ok = plan::read_calibration_file(os::from_path(tmp), &got);
+      check(ok == tc.expect_ok,
+            "[" + tag + "] corpus case '" + tc.name + "' expected " + (tc.expect_ok ? "ok" : "bad"));
+      if (ok && tc.name == "valid_basic")
+        check(got.machine == 0x1full && near(got.dedup, 0.5), "[" + tag + "] valid_basic parsed dedup=0.5");
+      if (ok && tc.name == "valid_signed_exp")
+        check(near(got.hybrid_rows, -0.2) && near(got.mapped_eff, 0.15) && near(got.dedup, 0.25),
+              "[" + tag + "] valid_signed_exp parsed signed/exp floats");
+      if (ok && tc.name == "valid_underflow")
+        check(got.dedup == 0.0, "[" + tag + "] valid_underflow parsed 1e-500 as 0");
+    }
+  };
+
+  run_all("C");
+
+  // Re-run the entire file-backed corpus under a decimal-comma numeric locale to prove locale-independent parsing.
+  const char* prev_loc_raw = std::setlocale(LC_ALL, nullptr);
+  const std::string prev_loc = prev_loc_raw ? prev_loc_raw : "C";
+  struct LocaleRestore {
+    std::string prev;
+    ~LocaleRestore() { std::setlocale(LC_ALL, prev.c_str()); }
+  } restore{prev_loc};
+
+  const char* active_comma_locale = nullptr;
+  for (const char* loc : {"German_Germany.1252", "de_DE.UTF-8", "de_DE.utf8", "de_DE", "fr_FR.UTF-8", "fr_FR"}) {
+    if (std::setlocale(LC_NUMERIC, loc)) {
+      const lconv* lc = std::localeconv();
+      if (lc && lc->decimal_point && lc->decimal_point[0] == ',') {
+        active_comma_locale = loc;
+        break;
+      }
+    }
+  }
+#ifdef _WIN32
+  check(active_comma_locale != nullptr, "Windows decimal-comma locale (German_Germany.1252) must be available");
+#endif
+  if (active_comma_locale) run_all(active_comma_locale);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   self_prediction();
   layout_decides();
   drafter_footprint();
   hysteresis();
   calibration_text();
   expected_round_rows_cases();
+  const std::filesystem::path corpus =
+      argc > 1 ? os::to_path(argv[1]) : (std::filesystem::path(__FILE__).parent_path() / "calibration_corpus.txt");
+  calibration_file_corpus_and_locale(corpus);
   return flyx::test::finish("plan_chooser_test");
 }

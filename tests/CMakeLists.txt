@@ -543,7 +543,7 @@ add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
-add_test(NAME plan_chooser COMMAND plan_chooser_test)
+add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/core/plan/calibration_corpus.txt)
 # The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
 # more link bytes than the experts they displace (no model, no GPU).
 add_test(NAME joint_fit COMMAND joint_fit_test)
