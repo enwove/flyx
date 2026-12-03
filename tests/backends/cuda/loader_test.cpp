@@ -6669,6 +6669,97 @@ void mapped_cold_bytes_curve() {
         api->close(mmm_perm);
         std::filesystem::remove_all(tmp_dir, ec);
 
+        // (3d) Round-8 Medium 3 drafted-only local profile:
+        //      Target A (E=32, top_k=4, size I, no prior) stays resident at cap=28 while larger draft D (E=32,
+        //      top_k=4, size 2*I, no prior) takes all 8 cold slots of the (32,4) group; independent target B (E=32,
+        //      top_k=2, size I, no prior) sits in its own (32,2) group and is mapped in both opens. When tmp_dir holds
+        //      ONLY the valid drafted B/D profile with concentrated heat on B's IDs 0..1 (resident pages at cap=28),
+        //      target_only=0 observes 0.0 cold bytes at cap=28 while target_only=1 must return unavailable (0) instead
+        //      of carrying B's drafted-only heat (G/8) into a fresh plain A/B open that falls back to uniform (3*G/16).
+        {
+          const std::vector<uint16_t> gu_b_m3(size_t(E) * 2 * I * H, 0);
+          const std::vector<uint16_t> dn_b_m3(size_t(E) * H * I, 0);
+          flyx_tensor_view tv_gub_m3{"gub_m3", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_b_m3.data(), gu_b_m3.size() * 2};
+          flyx_tensor_view tv_dnb_m3{"dnb_m3", FLYX_DT_BF16, 3, {E, H, I}, dn_b_m3.data(), dn_b_m3.size() * 2};
+          flyx_weight mw_m3[16];
+          std::copy(std::begin(mw), std::end(mw), mw_m3);
+          mw_m3[6] = {&tv_gub_m3};  // target B (size I)
+          mw_m3[7] = {&tv_dnb_m3};
+          mw_m3[8] = {&tv_gub};     // draft D (size 2*I)
+          mw_m3[9] = {&tv_dnb};
+          flyx_block mb_m3[10];
+          std::copy(std::begin(mb), std::end(mb), mb_m3);
+          mb_m3[1].moe.expert_prior = nullptr;  // target A: top_k=4, size I, no prior
+          mb_m3[2].moe.inter = I;               // target B: top_k=2, size I, no prior
+          mb_m3[2].moe.top_k = 2;
+          mb_m3[2].moe.expert_prior = nullptr;
+          mb_m3[5].moe.inter = I_b;             // draft D: top_k=4, size 2*I, no prior
+          mb_m3[5].moe.expert_prior = nullptr;
+
+          flyx_model_desc d_m3 = mmd;
+          d_m3.weights = mw_m3;
+          d_m3.blocks = mb_m3;
+          flyx_model_desc p_m3 = mpd;
+          p_m3.weights = mw_m3;
+          p_m3.blocks = mb_m3;
+
+          uint64_t drafted_print = kFingerprintSeed;
+          for (int bi : {2, 5}) {
+            const auto& f = d_m3.blocks[bi].moe;
+            const flyx_tensor_view* vs[4] = {d_m3.weights[f.router].t, nullptr, d_m3.weights[f.gate_up].t,
+                                             d_m3.weights[f.down].t};
+            for (int v = 0; v < 4; ++v) drafted_print = fingerprint_tensor(drafted_print, vs[v], v < 2);
+            drafted_print = fingerprint_tensor(drafted_print, nullptr, false);
+          }
+
+          std::filesystem::remove_all(tmp_dir, ec);
+          std::filesystem::create_directories(tmp_dir, ec);
+          std::vector<uint64_t> heat_b(E, 0);
+          heat_b[0] = 1000;
+          heat_b[1] = 1000;
+          std::vector<ProfileLayer> prof_layers = {
+              {{6, 7}, heat_b},
+              {{8, 9}, std::vector<uint64_t>(E, 0)},
+          };
+          require(merge_expert_profile(expert_profile_file(tmp_dir, drafted_print), drafted_print, &prof_layers),
+                  "M2(c) drafted-only profile: write valid drafted B/D profile");
+
+          const std::string opt_m3_str =
+              "head_cert=0,blocks=bf16,expert_hybrid=0,expert_profile=" + tmp_dir.string();
+          flyx_open_options oo_m3{};
+          oo_m3.options = opt_m3_str.c_str();
+          oo_m3.gpu_experts_plus_one = flyx_encode_cap(28);
+
+          flyx_bmodel* mm_m3 = nullptr;
+          require(api->open(&d_m3, &oo_m3, &mm_m3) == 0 && mm_m3 != nullptr,
+                  "M2(c) drafted-only profile: open drafted model at cap=28");
+          require(std::get<MoeBlock>(mm_m3->blocks[1]).mapped == nullptr &&
+                      std::get<MoeBlock>(mm_m3->blocks[2]).mapped != nullptr &&
+                      std::get<MoeBlock>(mm_m3->blocks[5]).mapped != nullptr,
+                  "M2(c) drafted-only profile: target A stays resident while independent B and draft D are mapped");
+          std::vector<flyx_cold_bytes_point> c0_m3(size_t(E) + 1), c1_m3(size_t(E) + 1);
+          require(api->expert_cold_bytes(mm_m3, 0, c0_m3.data(), E + 1) == E + 1 && c0_m3[28].total == 0.0,
+                  "M2(c) drafted-only profile: target_only=0 reflects loaded B heat on resident IDs 0..1 (0 bytes/tok)");
+          require(api->expert_cold_bytes(mm_m3, 1, c1_m3.data(), E + 1) == 0,
+                  "M2(c) drafted-only profile: target_only=1 returns unavailable (0) when drafted-only heat diverges");
+          api->close(mm_m3);
+
+          // Open fresh plain A+B against the exact same tmp_dir (which contains only the drafted B/D profile):
+          // A contributes G/8 and B falls back to uniform G/16 -> 3*G/16 total (strictly > naive G/8).
+          flyx_bmodel* pm_m3 = nullptr;
+          require(api->open(&p_m3, &oo_m3, &pm_m3) == 0 && pm_m3 != nullptr,
+                  "M2(c) drafted-only profile: open fresh plain A+B model at cap=28");
+          std::vector<flyx_cold_bytes_point> p_curve_m3(size_t(E) + 1);
+          require(api->expert_cold_bytes(pm_m3, 0, p_curve_m3.data(), E + 1) == E + 1,
+                  "M2(c) drafted-only profile: fresh plain A+B curve");
+          api->close(pm_m3);
+          std::filesystem::remove_all(tmp_dir, ec);
+
+          const double expect_plain = 3.0 * double(gran) / 16.0;
+          require(std::abs(p_curve_m3[28].total - expect_plain) <= 1.0,
+                  "M2(c) drafted-only profile: fresh plain A+B curve[28] equals uniform 3*G/16 (not naive G/8)");
+        }
+
         // (4) L9/L2: retained resident-bank plane-list entries (2 * sizeof(std::pair<int, size_t>) for BF16 gate|up +
         //     down) are charged once per distinct resident target bank regardless of profile settings, while prior
         //     storage (E * sizeof(uint16_t)) is skipped when expert_profile=0 or expert_adapt=0 and charged once per

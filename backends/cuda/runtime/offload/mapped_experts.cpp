@@ -1244,8 +1244,12 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   // Per-bank normalized slot share (sums to 1.0) for target banks; draft-only banks are excluded.
   std::map<std::pair<int, int>, std::vector<double>> bank_slot_share;
   bool any_target_bank = false;
+  bool any_draft_attached = false;
   for (const auto& [pair, h] : histograms_) {
-    if (h.target_top_ks.empty()) continue;
+    if (h.target_top_ks.empty()) {
+      any_draft_attached = true;
+      continue;
+    }
     any_target_bank = true;
     const size_t e = h.order.id.size();
     if (e == 0) continue;
@@ -1284,7 +1288,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
       }
       synthetic_banks.push_back(sb);
     }
-    if (!synthetic_banks.empty() && profiles_enabled_ && !profile_.empty()) {
+    if ((any_draft_attached || !synthetic_banks.empty()) && profiles_enabled_ && !profile_.empty()) {
       std::error_code ec;
       const bool exists = std::filesystem::exists(profile_, ec);
       if (ec) {
@@ -1321,6 +1325,10 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
         }
       }
     }
+    // Removing an attached draft bank changes the model fingerprint on a fresh plain-target reopen, so local profile
+    // heat loaded under the drafted fingerprint (or another profile file matching the plain fingerprint) cannot be
+    // assumed to match.
+    if (any_draft_attached && (has_local_profile_ || has_other_profile)) return 0;
   }
 
   const int cur = count_ >= 0 ? count_ : (cur_cap >= 0 ? cur_cap : most);
@@ -1664,8 +1672,9 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
     }
     if (any_synthetic_cold) {
       // Under hybrid execution a newly cold formerly-resident bank has no calibrated hybrid metadata/eligibility;
-      // under a readable external plain profile (or unreadable profile directory), local heat cannot be reconstructed.
-      if (hybrid_ != nullptr || has_other_profile) return 0;
+      // adding a newly cold bank also changes the model fingerprint, so local heat loaded from the active open's
+      // profile or a readable external plain profile (or unreadable profile directory) cannot be assumed to match.
+      if (hybrid_ != nullptr || has_local_profile_ || has_other_profile) return 0;
       // Match load_profile()'s plain-open rule: file priors are admitted only when every cold target bank at this cap
       // has a nonzero prior. Report unavailable (0) whenever exact fresh-open placement cannot be guaranteed:
       //  - an attached cold target bank changes prior-admission state (has_prior_ != plain_has_prior, e.g. newly cold
@@ -2189,6 +2198,7 @@ void ExpertAddressSpace::save_profile() {
     const auto& saved = taken[i].scores;
     const auto& total = totals[i++].scores;
     for (size_t e = 0; e < h.unsaved.size(); ++e) {
+      if (total[e] > 0) has_local_profile_ = true;
       h.unsaved[e] -= std::min(h.unsaved[e], saved[e]);
       h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]),
                              (has_prior_ && e < h.prior.size()) ? h.prior[e] * kPriorWeight : 0);
@@ -2209,6 +2219,7 @@ void ExpertAddressSpace::load_profile() {
   uint64_t local_slots = 0;
   for (const auto& layer : layers)
     for (const auto n : layer.scores) local_slots = add_routes(local_slots, n);
+  has_local_profile_ = local_slots > 0;
   const bool any_prior = std::any_of(histograms_.begin(), histograms_.end(),
                                      [](const auto& entry) { return !entry.second.prior.empty(); });
   has_prior_ = any_prior && std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {

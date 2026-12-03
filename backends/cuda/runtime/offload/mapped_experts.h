@@ -349,8 +349,8 @@ private:
   uint64_t fingerprint_ = kFingerprintSeed;
   size_t requests_ = 0;
   std::atomic<bool> prefill_barrier_{false};
-  bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
-       user_started_ = false;
+  bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, has_local_profile_ = false,
+       warm_start_ = false, user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
   mutable std::mutex mutex_;
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
