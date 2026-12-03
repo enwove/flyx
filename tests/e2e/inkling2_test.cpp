@@ -4452,6 +4452,133 @@ long shared_rounds_by_sequence(const std::string& log) {
   return total;
 }
 
+// Rounds of several sequences whose members change from round to round (launch_batch): each round a seeded choice
+// of the sequences that run it together (two of them to all), their order, the plan each runs it by (plain decoding
+// or a drafter's width, FLYX_MAX_ROWS rows in all at most), and of the others the ones that run a round alone
+// meanwhile.  Every sequence gets, round after round, the ring entry the same rounds give its twin, whose rounds all
+// run alone, and ends in its twin's state (a checkpoint's bytes).  widths: the plans to choose among, by their
+// drafts (Engine::widths), plain decoding (0) among them.  Returns the rounds launched together.
+int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& widths,
+                 const std::string& what, int rounds, uint32_t seed) {
+  const auto* api = e->api();
+  const size_t n = prompts.size();
+  auto must = [&](bool ok, const char* at) {
+    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
+  };
+  std::vector<flyx_plan*> plan_of;
+  for (const int w : widths) {
+    flyx_plan* p = nullptr;
+    for (size_t i = 0; i < e->widths().size(); ++i)
+      if (e->widths()[i] == w) p = e->round_plan(i);
+    if (!p) throw std::runtime_error(what + ": no round of " + std::to_string(w) + " drafts");
+    plan_of.push_back(p);
+  }
+  flyx_gen_params seeded = greedy_params();
+  seeded.temperature = 1.f;
+  seeded.seed = 11;
+  struct Seq {
+    std::unique_ptr<Session> s;
+    int position = 0;
+    int32_t next = 0;
+    flyx_gen_params g{};
+  };
+  std::vector<Seq> alone(n), together(n);
+  for (size_t i = 0; i < n; ++i)
+    for (Seq* q : {&alone[i], &together[i]}) {
+      q->g = i % 3 == 2 ? seeded : greedy_params();  // every third sequence samples, with its seed
+      q->s = std::make_unique<Session>(e);
+      std::string err;
+      if (!q->s->init(&err)) throw std::runtime_error(what + ": session: " + err);
+      const int P = int(prompts[i].size());
+      for (int done = 0; done < P;) {
+        const int k = std::min(32, P - done);
+        must(api->prefill(e->prefill_plan(), q->s->seq(), prompts[i].data() + done, k,
+                          done + k == P ? &q->g : nullptr) == 0,
+             "prefill");
+        done += k;
+      }
+      flyx_round_result r{};
+      must(api->read(q->s->seq(), &r) == 0, "the first token");
+      q->position = r.position;
+      q->next = r.tokens[0];
+    }
+  std::mt19937 rng(seed);
+  auto pick = [&](uint32_t below) { return uint32_t(rng() % below); };
+  int launched = 0, same = 0, total = 0;
+  for (int r = 0; r < rounds; ++r) {
+    // The round's sequences, in the order they are given: the first `shared` of a shuffle together, of the rest
+    // every other one alone.
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    for (size_t i = n; i > 1; --i) std::swap(order[i - 1], order[pick(uint32_t(i))]);
+    const size_t shared = 2 + pick(uint32_t(n - 1));
+    std::vector<size_t> who;       // the sequences that run this round
+    std::vector<flyx_plan*> plan;  // each one's plan
+    int rows = 0;
+    for (size_t k = 0; k < n; ++k) {
+      if (k >= shared && pick(2) == 0) continue;  // (idle this round)
+      size_t w = pick(uint32_t(widths.size()));
+      // Together: FLYX_MAX_ROWS rows at most, a row for each of the sequences still to come.
+      while (k < shared && rows + widths[w] + 1 + int(shared - k - 1) > FLYX_MAX_ROWS)
+        w = pick(uint32_t(widths.size()));  // (plain decoding, among the widths, always fits)
+      if (k < shared) rows += widths[w] + 1;
+      who.push_back(order[k]);
+      plan.push_back(plan_of[w]);
+    }
+    std::vector<flyx_round_result> a(who.size()), b(who.size());
+    for (size_t k = 0; k < who.size(); ++k)
+      must(api->launch(plan[k], alone[who[k]].s->seq(), &alone[who[k]].g) == 0 &&
+               api->read(alone[who[k]].s->seq(), &a[k]) == 0,
+           "a round alone");
+    std::vector<flyx_seq*> seqs;
+    std::vector<const flyx_gen_params*> gens;
+    for (size_t k = 0; k < shared; ++k) {
+      seqs.push_back(together[who[k]].s->seq());
+      gens.push_back(&together[who[k]].g);
+    }
+    must(api->launch_batch(plan.data(), seqs.data(), gens.data(), int32_t(shared)) == 0, "launch_batch");
+    ++launched;
+    for (size_t k = shared; k < who.size(); ++k)
+      must(api->launch(plan[k], together[who[k]].s->seq(), &together[who[k]].g) == 0, "a round alone, meanwhile");
+    for (size_t k = 0; k < who.size(); ++k) must(api->read(together[who[k]].s->seq(), &b[k]) == 0, "a round's entry");
+    for (size_t k = 0; k < who.size(); ++k, ++total) {
+      const flyx_round_result &x = a[k], &y = b[k];
+      same += x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
+              x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
+              std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
+              std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+      const std::pair<Seq*, const flyx_round_result*> ends[2] = {{&alone[who[k]], &x}, {&together[who[k]], &y}};
+      for (const auto& [q, res] : ends) {
+        q->position = res->position;
+        if (res->n_tokens > 0) q->next = res->tokens[res->n_tokens - 1];
+      }
+    }
+  }
+  auto saved = [&](Seq& q, std::vector<uint8_t>* out) {
+    flyx_seq* s = q.s->seq();
+    const int pos = api->checkpoint(s, 0);
+    uint64_t bytes = 0;
+    if (pos < 0 || api->snapshot_bytes(s, 0, 0, &bytes) != 0) return -1;
+    out->resize(size_t(bytes));
+    void* at = out->data();
+    const flyx_host_pieces pieces{&at, 1, 0, std::max<uint64_t>(4096, bytes)};
+    return api->snapshot_save(s, 0, 0, &pieces, bytes) == pos ? pos : -1;
+  };
+  int states = 0;
+  for (size_t i = 0; i < n; ++i) {
+    std::vector<uint8_t> x, y;
+    const int px = saved(alone[i], &x), py = saved(together[i], &y);
+    must(px >= 0 && py >= 0, "a checkpoint's bytes");
+    states += px == py && x == y;
+  }
+  check(total > 0 && same == total,
+        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
+            " ring entries over " + std::to_string(launched) + " rounds)");
+  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
+                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
+  return launched;
+}
+
 // Sequences of an Inkling-2 target share rounds (regions/batch_rel.cpp): plain decoding, DSpark's rounds of every
 // width and lookup rounds together; requests that sample, with penalties, under a mask; past the sliding windows'
 // rings; after a rewind and a restored checkpoint; one sequence stopping while the others go on; sequences whose
@@ -4513,6 +4640,10 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                                    {seeded_prompt(16, 30, 11), plain, 0, limited},
                                    {seeded_prompt(9, 50, 13), plain, 0, seeded}},
                                   "a plain sequence stopping among others" + tag, rounds);
+        together += mixed_rounds(e.get(),
+                                 {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                                  seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19)},
+                                 {0}, "plain sequences that come and go from round to round" + tag, 40, 20261203u);
       }
       const std::string report = log.finish();
       const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
@@ -4598,6 +4729,11 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
                                   "sequences whose drafts are accepted in runs beside ones whose drafts are " +
                                       std::string("rejected (15 rows), and after a rewind") + tag,
                                   rounds + 2, 7);
+        together += mixed_rounds(e.get(),
+                                 {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                                  seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23)},
+                                 {0, 1, 2, 3, 5},
+                                 "sequences that come and go, by another plan each round" + tag, 40, 20261204u);
         // An adaptive plan's round stops drafting on the device: its sequence's rows are not known at the launch, so
         // such a round's sequences run one after the other (as they do alone).
         if (flyx_plan* adaptive = e->adaptive_plan(0))
@@ -4678,6 +4814,12 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
                                  {seeded_prompt(18, 90, 19), width(3), 0, greedy, false, true},
                                  {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
                                 what + ": DSpark 1, 2, 1, 3 and 1 beside plain (14 rows)", 10, 5, 2, 8);
+      together += mixed_rounds(e.get(),
+                               {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
+                                seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
+                                seeded_prompt(10, 60, 29)},
+                               {0, 1, 2, 3}, what + ": sequences that come and go, by another plan each round", 30,
+                               20261205u);
     }
     const std::string report = log.finish();
     const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
