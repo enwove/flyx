@@ -110,6 +110,8 @@ public:
   bool request_boundary(int begin, cudaStream_t stream);
   // The load's groups of layers (OffloadPlan::groups), whose split set_resident moves the pages to.
   void set_split(std::vector<ExpertGroup> groups) { split_ = std::move(groups); }
+  // Immutable model descriptor captured at bind() for dry-run fresh-open placement in cold_bytes(mode=1,2).
+  void set_spec(MappedModelSpec spec) { spec_ = std::move(spec); }
   // The device keeps `experts` a layer: each plane changes by what the load's formula changes between the count its
   // pages were last set to and this one (mapped_cold_split: each layer's cold experts, and each plane covering the
   // layer's aligned resident slots mapped_layer_resident_slots / mapped_plane_device_pages, a layer the load gave no
@@ -126,11 +128,11 @@ public:
   // layer's scores, summed over a token's visits of the mapped layers (rows 1: its cold routes).  Entries written (0:
   // no mapped layer).
   int cold_routes(int rows, double* out, int n_out);
-  // Reads only (ABI 78, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token
-  // under set_resident(n)'s actual page placement (split_at, page quantization, per-plane host-page overlap, target
-  // visits weighted by sum(top_k), excluding permanently resident planes and draft-only banks).  When target_only is
-  // true, draft-only MoE banks are removed from split_ groups so the curve prices a fresh plain-target reopen.
-  int cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const;
+  // Reads only (ABI 78, expert_cold_bytes): for n = 0 .. n_out - 1, byte-weighted cold host traffic per decoded token.
+  // mode == FLYX_COLD_BYTES_IN_PLACE (0): in-place set_resident(n) page placement on the live model.
+  // mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry-run fresh plain-target open at cap n (plan_mapped_open + price).
+  // mode == FLYX_COLD_BYTES_FRESH_FULL (2): dry-run fresh full-descriptor open at cap n (plan_mapped_open + price).
+  int cold_bytes(int cur_cap, int mode, flyx_cold_bytes_point* out, int n_out) const;
   std::shared_lock<std::shared_mutex> reading();
   size_t gather_bytes(int pairs) const;
   void note_rows(int rows, bool drafted = true);
@@ -228,9 +230,9 @@ private:
   bool holds(std::pair<int, int> layer, int weight) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
-  // When target_only is true, runs fresh mapped_cold_split over all target layers (excluding draft-only banks).
-  std::map<int, std::pair<int, int>> split_at(int experts, bool target_only = false) const;
+  std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
+  MappedModelSpec spec_;
   // set_resident: the split the pages were last set to (-1: the load's, the open's gpu_experts), each plane's pages a
   // change that stopped part way moved since, and what the plane's range cut off its last target (signed): the
   // formula's change applies from there.  At the ends of the range a split's device bytes are then not split_at's

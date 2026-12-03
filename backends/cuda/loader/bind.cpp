@@ -1970,6 +1970,89 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
+static HybridMatDesc hybrid_mat_desc_of(const flyx_model_desc& desc, int w, bool packed_blocks) {
+  if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
+  const flyx_weight& wt = desc.weights[w];
+  const flyx_tensor_view& t = *wt.t;
+  if (t.ndim != 3) return {};
+  const int N = int(t.shape[1]), K = int(t.shape[2]);
+  if (t.dtype == FLYX_DT_GGML_NVFP4 && K % 64 == 0) return {false, false, true, t.dtype, N};
+  if (t.dtype == FLYX_DT_NVFP4 && wt.scale != nullptr && wt.scale2 != nullptr && K % 16 == 0)
+    return {false, false, true, t.dtype, N};
+  if (packed_blocks && blocks_supported(t.dtype, K))
+    return {true, wt.activations == FLYX_ACT_Q8, false, t.dtype, N};
+  return {};
+}
+
+static MappedModelSpec build_mapped_model_spec(const flyx_model_desc& d, const BackendOptions& o,
+                                               const std::vector<char>& is_draft) {
+  MappedModelSpec spec;
+  spec.n_weights = d.n_weights;
+  spec.profiles_enabled = o.expert_adapt && o.expert_profile != "0";
+  if (spec.profiles_enabled) spec.profile_dir = expert_profile_folder(o.expert_profile);
+  spec.expert_hybrid = o.expert_hybrid;
+  spec.expert_hybrid_share = o.expert_hybrid_share;
+  const int rounds = nvfp4_rounds_of(o.kernels);
+  spec.nvfp4_vec = rounds == kNvfp4RoundsVec;
+  spec.nvfp4_q8 = rounds == kNvfp4RoundsQ8;
+  spec.situ_exact = o.kernels.moe_situ == kSituExact;
+
+  std::vector<const flyx_moe_block*> visit_blocks;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& f = d.blocks[i].moe;
+    MappedMoeVisitSpec v;
+    v.block_index = i;
+    v.n_experts = f.n_experts;
+    v.top_k = f.top_k;
+    v.hidden = f.hidden;
+    v.inter = f.inter;
+    v.separate = f.separate_gate_up != 0;
+    v.gate = v.separate ? f.gate : f.gate_up;
+    v.up = v.separate ? f.up : -1;
+    v.down = f.down;
+    v.is_draft = size_t(i) < is_draft.size() && is_draft[size_t(i)] != 0;
+    if (f.expert_prior && f.n_experts > 0 &&
+        std::any_of(f.expert_prior, f.expert_prior + f.n_experts, [](uint16_t val) { return val != 0; })) {
+      v.prior.assign(f.expert_prior, f.expert_prior + f.n_experts);
+    }
+    const std::vector<int> ws = v.separate ? std::vector<int>{v.gate, v.up, v.down} : std::vector<int>{v.gate, v.down};
+    for (int w : ws) {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t || spec.weights.count(w) != 0) continue;
+      const auto layout = expert_layout(d.weights[w], o.packed_blocks);
+      MappedWeightSpec mws;
+      mws.total_bytes = layout.bytes();
+      mws.hybrid = hybrid_mat_desc_of(d, w, o.packed_blocks);
+      if (const size_t pb = layout.payload_bytes()) mws.planes.push_back({MappedPlaneRole::kPayload, pb});
+      if (const size_t sb = layout.scale_bytes()) mws.planes.push_back({MappedPlaneRole::kBlockScales, sb});
+      if (const size_t eb = layout.expert_scales * sizeof(float))
+        mws.planes.push_back({MappedPlaneRole::kExpertScales, eb});
+      spec.weights.emplace(w, std::move(mws));
+    }
+    spec.visits.push_back(std::move(v));
+    visit_blocks.push_back(&f);
+  }
+
+  if (spec.profiles_enabled && !spec.profile_dir.empty()) {
+    precompute_mapped_fingerprints(spec, [&](uint64_t h, int vi) -> uint64_t {
+      const flyx_moe_block& f = *visit_blocks[size_t(vi)];
+      const int g = f.separate_gate_up ? f.gate : f.gate_up;
+      const flyx_tensor_view* views[4] = {
+          (f.router >= 0 && f.router < d.n_weights) ? d.weights[f.router].t : nullptr,
+          (f.router_bias >= 0 && f.router_bias < d.n_weights) ? d.weights[f.router_bias].t : nullptr,
+          (g >= 0 && g < d.n_weights) ? d.weights[g].t : nullptr,
+          (f.down >= 0 && f.down < d.n_weights) ? d.weights[f.down].t : nullptr,
+      };
+      for (int k = 0; k < 4; ++k) h = fingerprint_tensor(h, views[k], k < 2);
+      const flyx_tensor_view* up_view =
+          (f.separate_gate_up && f.up >= 0 && f.up < d.n_weights) ? d.weights[f.up].t : nullptr;
+      h = fingerprint_tensor(h, up_view, false);
+      return h;
+    });
+  }
+  return spec;
+}
+
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -2353,6 +2436,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);
   if (m->offload && m->offload->maps_experts()) {
     m->offload->mapped_experts().set_split(std::move(offload.groups));
+    m->offload->mapped_experts().set_spec(build_mapped_model_spec(d, m->opt, is_draft));
     m->offload->mapped_experts().load_profile();
     m->offload->mapped_experts().start_hybrid(m);
     m->offload->mapped_experts().measure_reads(m);
@@ -2528,35 +2612,20 @@ HybridLayerAnalysis analyze_hybrid_layers(const flyx_model_desc& desc, const Bac
     const size_t payload_bytes = layout.payload_bytes();
     const size_t scale_bytes = layout.scale_bytes();
     if (!payload_bytes || !scale_bytes) return {false, false};
-    if (gran > 0 && payload_bytes < gran && hot > 0) return {false, false};
     if (gran == 0) return {true, true};
     const size_t max_stride =
         (size_t(w) < offload->layer_max_stride.size() && offload->layer_max_stride[size_t(w)] > 0)
             ? offload->layer_max_stride[size_t(w)]
             : (payload_bytes / experts);
-    const size_t slots = mapped_layer_resident_slots(max_stride, experts, hot, gran);
-    auto plane_has_host_pages = [&](size_t bytes, bool is_scales) -> bool {
-      if (is_scales && bytes < gran && hot > 0) return false;  // copied from device memory; no VMM grant needed
-      const size_t total_pages = size_add(bytes, gran - 1) / gran;
-      const size_t dev_pages = mapped_plane_device_pages(total_pages, bytes / experts, experts, slots, gran);
-      return dev_pages < total_pages;
-    };
-    const bool needs_grant = plane_has_host_pages(payload_bytes, false) || plane_has_host_pages(scale_bytes, true);
+    const MappedPlanePlan pp_pay = plan_mapped_plane(payload_bytes, experts, hot, max_stride, gran);
+    if (pp_pay.in_model_memory) return {false, false};
+    const MappedPlanePlan pp_scl = plan_mapped_plane(scale_bytes, experts, hot, max_stride, gran);
+    // Small scale planes in model memory are copied to host by start_hybrid(); no VMM grant needed.
+    const bool needs_grant =
+        (pp_pay.device_pages < pp_pay.total_pages) || (!pp_scl.in_model_memory && pp_scl.device_pages < pp_scl.total_pages);
     return {true, needs_grant};
   };
-  auto mat_desc = [&](int w) -> HybridMatDesc {
-    if (w < 0 || w >= desc.n_weights || !desc.weights[w].t) return {};
-    const flyx_weight& wt = desc.weights[w];
-    const flyx_tensor_view& t = *wt.t;
-    if (t.ndim != 3) return {};
-    const int N = int(t.shape[1]), K = int(t.shape[2]);
-    if (t.dtype == FLYX_DT_GGML_NVFP4 && K % 64 == 0) return {false, false, true, t.dtype, N};
-    if (t.dtype == FLYX_DT_NVFP4 && wt.scale != nullptr && wt.scale2 != nullptr && K % 16 == 0)
-      return {false, false, true, t.dtype, N};
-    if (bo.packed_blocks && blocks_supported(t.dtype, K))
-      return {true, wt.activations == FLYX_ACT_Q8, false, t.dtype, N};
-    return {};
-  };
+  auto mat_desc = [&](int w) -> HybridMatDesc { return hybrid_mat_desc_of(desc, w, bo.packed_blocks); };
   HybridLayerAnalysis out;
   for (int i = 0; i < desc.n_blocks; ++i) {
     const flyx_block& b = desc.blocks[i];

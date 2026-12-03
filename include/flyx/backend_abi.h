@@ -1567,6 +1567,13 @@ typedef struct {
   int32_t snap_rope_delta;     /* model-provided decode rope_delta at the intra-pass checkpoint position */
 } flyx_prefill_input;
 
+/* Query modes for flyx_backend_api::expert_cold_bytes (ABI 78). */
+enum {
+  FLYX_COLD_BYTES_IN_PLACE     = 0, /* active open adjusted in place via set_expert_residency(n) */
+  FLYX_COLD_BYTES_FRESH_TARGET = 1, /* dry-run fresh plain-target reopen at cap n (draft MoE banks removed) */
+  FLYX_COLD_BYTES_FRESH_FULL   = 2  /* dry-run fresh full-descriptor reopen at cap n (retaining drafter) */
+};
+
 /* Per-cap expected target cold host bytes per decoded token, split by cold execution class (ABI 78).
  * total == mapped_only + hybrid_gu + hybrid_gu_down + hybrid_whole. */
 typedef struct {
@@ -1845,18 +1852,20 @@ typedef struct flyx_backend_api {
    * error.  NULL: memory is freed and taken as pages move. */
   int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
   /* ABI 78: optional.  Byte-weighted cold-expert host traffic per decoded token at each candidate expert cap
-   * n = 0 .. n_out - 1 under the placement owner's actual page layout (mapped split_at, page quantization via
-   * mapped_layer_resident_slots / mapped_plane_device_pages, per-plane host-page overlap, target-only visits weighted
-   * by sum(top_k), excluding permanently resident planes and draft-only MoE banks), split into mapped_only,
-   * hybrid_gu, hybrid_gu_down, and hybrid_whole buckets so hybrid pricing separates gate|up from down and whole-pair
-   * from pure-mapped layers.  When target_only != 0, caps where every target expert fits on GPU report all zeros,
-   * caps whose fresh plain reopen preserves the active open's executable target state (same mounted target bank set
-   * with no mounted draft banks or draft visits, same per-bank planned page layout, and therefore the same fingerprint
-   * and prior/profile sources) report the target-only curve, and any other cap reports negative sentinel values
-   * (total < 0.0) so callers withhold mapped/hybrid reclaim credit rather than extrapolating across a state change.
-   * Caps on a page plateau that move no host pages onto the device report identical values (zero byte delta).
+   * n = 0 .. n_out - 1, split into mapped_only, hybrid_gu, hybrid_gu_down, and hybrid_whole buckets so hybrid pricing
+   * separates gate|up from down and whole-pair from pure-mapped layers.
+   *   mode == FLYX_COLD_BYTES_IN_PLACE (0): active open adjusted in place via set_expert_residency(n) (honors current
+   *     page placement, lent_pages LIFO return, and live route scores).
+   *   mode == FLYX_COLD_BYTES_FRESH_TARGET (1): dry run of a fresh plain-target reopen at cap n (draft MoE banks
+   *     removed) using the open's exact bank split, allocation class, attach order, fingerprint, prior/profile
+   *     resolution, load-time promote(Load), and hybrid eligibility / host-read grant rules.
+   *   mode == FLYX_COLD_BYTES_FRESH_FULL (2): same dry run for a fresh full-descriptor reopen at cap n (retaining the
+   *     active descriptor's draft MoE banks, still pricing target decode traffic only).
+   * Caps where every target expert fits on GPU report all zeros; caps on a page plateau that move no host pages onto
+   * the device report identical values.  A backend that cannot price a cap reports negative sentinel values
+   * (total < 0.0) so callers withhold mapped/hybrid reclaim credit.
    * Returns entries written (at most n_out; 0 when no mapped expert space is active).  Reads only: no page moves. */
-  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t target_only, flyx_cold_bytes_point* out, int32_t n_out);
+  int32_t (*expert_cold_bytes)(flyx_bmodel* m, int32_t mode, flyx_cold_bytes_point* out, int32_t n_out);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

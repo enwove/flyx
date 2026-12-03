@@ -5289,11 +5289,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             return e.weights_bytes + rt;
           };
           // Candidate cold-expert pricing matches the planned operation:
-          // - kInPlace: true in-place residency migration without reopening (uses target_only=0).
-          // - kFreshTargetOnly: tear_down() + restart_fit() opening a drafter-free target (uses target_only=1).
-          // - kFreshFullUnpriced: tear_down() + restart_fit() retaining drafter(s), where no backend curve prices a
-          //   fresh full-descriptor reopen (withholds cold-expert credit while still pricing dense-layer savings).
-          enum class ReclaimPricing { kInPlace, kFreshTargetOnly, kFreshFullUnpriced };
+          // - kInPlace: true in-place residency migration without reopening (FLYX_COLD_BYTES_IN_PLACE).
+          // - kFreshTargetOnly: tear_down() + restart_fit() opening a drafter-free target (FLYX_COLD_BYTES_FRESH_TARGET).
+          // - kFreshFull: tear_down() + restart_fit() retaining drafter(s) (FLYX_COLD_BYTES_FRESH_FULL).
+          enum class ReclaimPricing { kInPlace, kFreshTargetOnly, kFreshFull };
           // Estimate plain decoding latency on `target_m` after reclaiming VRAM down to `cand_gather_rows` and
           // `cand_lookup` relative to `target_fp` (symmetric footprint comparison without one-sided extra).
           auto estimate_reclaimed_plain = [&](const interfaces::Model& target_m, uint64_t target_fp,
@@ -5353,12 +5352,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }
             if (out_exp) *out_exp = cand_exp;
             if (out_lay) *out_lay = cand_lay;
-            const bool cand_fresh_target = (pricing == ReclaimPricing::kFreshTargetOnly);
-            const bool cand_expert_credit_allowed = (pricing != ReclaimPricing::kFreshFullUnpriced);
-            const bool may_deconcentrate = cand_fresh_target && (&target_m != model_.get()) && off_exp &&
-                                           !cur_est.cpu_experts && cand_exp >= resident_experts &&
+            const int cand_mode = (pricing == ReclaimPricing::kFreshTargetOnly)
+                                      ? FLYX_COLD_BYTES_FRESH_TARGET
+                                      : (pricing == ReclaimPricing::kFreshFull ? FLYX_COLD_BYTES_FRESH_FULL
+                                                                               : FLYX_COLD_BYTES_IN_PLACE);
+            const bool may_deconcentrate = (pricing == ReclaimPricing::kFreshTargetOnly) && (&target_m != model_.get()) &&
+                                           off_exp && !cur_est.cpu_experts && cand_exp >= resident_experts &&
                                            api_->expert_cold_bytes != nullptr;
-            if (!cand_expert_credit_allowed && cand_lay <= resident_layers) return plain_ms;
             if (cand_exp <= resident_experts && cand_lay <= resident_layers && !may_deconcentrate) return plain_ms;
             double mapped_rate = 0.0;
             double cold_host_share = -1.0;
@@ -5398,8 +5398,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
             }();
             const bool need_dma =
                 cand_lay > resident_layers ||
-                (cand_expert_credit_allowed && !path_mismatch && (cand_exp > resident_experts || may_deconcentrate) &&
-                 cold_path == 1 && mapped_rate <= 0.0);
+                (!path_mismatch && (cand_exp > resident_experts || may_deconcentrate) && cold_path == 1 &&
+                 mapped_rate <= 0.0);
             if (need_dma) measure_link_rate();
             const double dma_rate = link_bytes_per_ms_ > 0.0 ? link_bytes_per_ms_ : plan::kDefaultLinkBytesPerMs;
             const plan::JointShape shape = joint_shape(target_m, cur_est, attempt_tiers.method, attempt_tiers.method_arg,
@@ -5477,8 +5477,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 measured_floor_ms > 0.0 ? std::max(0.0, plain_ms - measured_floor_ms)
                                         : kFallbackReclaimShare * plain_ms;
             double saved_ms = 0.0;
-            if (cand_expert_credit_allowed && !path_mismatch &&
-                (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) && exp_rate > 0.0) {
+            if (!path_mismatch && (cand_exp > resident_experts || (may_deconcentrate && cold_path != 3)) &&
+                exp_rate > 0.0) {
               double exp_saved_ms = 0.0;
               double exp_cold_frac = 1.0;
               if (shape.moe_visits > 0 && shape.experts > 0 && shape.expert_bytes > 0) {
@@ -5500,13 +5500,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                 } else if (cold_path == 1 || cold_path == 2) {
                   if (api_->expert_cold_bytes && cand_exp <= shape.experts && resident_experts >= 0) {
                     std::vector<flyx_cold_bytes_point> cur_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
-                    const int nb_cur = api_->expert_cold_bytes(bm_, /*target_only=*/0, cur_curve.data(),
+                    const int nb_cur = api_->expert_cold_bytes(bm_, FLYX_COLD_BYTES_IN_PLACE, cur_curve.data(),
                                                                int(cur_curve.size()));
                     bool have_both = false;
                     flyx_cold_bytes_point cur_pt{}, cand_pt{};
-                    if (cand_fresh_target) {
+                    if (cand_mode != FLYX_COLD_BYTES_IN_PLACE) {
                       std::vector<flyx_cold_bytes_point> cand_curve(size_t(shape.experts) + 1, flyx_cold_bytes_point{});
-                      const int nb_cand = api_->expert_cold_bytes(bm_, /*target_only=*/1, cand_curve.data(),
+                      const int nb_cand = api_->expert_cold_bytes(bm_, cand_mode, cand_curve.data(),
                                                                   int(cand_curve.size()));
                       if (nb_cur > resident_experts && nb_cand > cand_exp && cand_exp >= 0) {
                         cur_pt = cur_curve[size_t(resident_experts)];
@@ -5889,10 +5889,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
               if (prev_drafter_adj_before_prune) load_adjustments_.push_back(*prev_drafter_adj_before_prune);
             };
             // Lookup refits that reclaim VRAM call tear_down() + restart_fit(): price drafter-free reopens with the
-            // verified fresh-target curve (target_only=1), and withhold cold-expert credit when retaining a drafter
-            // because no curve prices a fresh full-descriptor reopen.
+            // dry-run fresh-target curve (mode 1) and drafter-retaining reopens with the dry-run fresh-full curve (mode 2).
             const ReclaimPricing lookup_pricing =
-                model_->drafters() == 0 ? ReclaimPricing::kFreshTargetOnly : ReclaimPricing::kFreshFullUnpriced;
+                model_->drafters() == 0 ? ReclaimPricing::kFreshTargetOnly : ReclaimPricing::kFreshFull;
             const int no_lookup_rows = needed_gather_rows(*model_, false, 0);
             int no_lookup_exp = resident_experts, no_lookup_lay = resident_layers;
             const double plain_ms_no_lookup = estimate_reclaimed_plain(*model_, target_fp, no_lookup_rows, {-1, 0},

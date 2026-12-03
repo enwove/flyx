@@ -5035,8 +5035,8 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
-void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::vector<int32_t>& plain_ref,
-                                 flyx_backend_api* delegated) {
+void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::string& packed_moe_ds,
+                                 const std::vector<int32_t>& plain_ref, flyx_backend_api* delegated) {
   static int s_path = 3;
   static int s_hybrid_mode = 0;
   static int s_rounds = 1;
@@ -5445,29 +5445,30 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
               "all-resident cap=4 (0.0) still drops drafter when partial cap=3 carries negative sentinel");
 
   // (t) Round-10 M4: lookup refits that reclaim VRAM call tear_down() + restart_fit() and must price by the planned
-  //     operation rather than using the in-place curve (target_only=0):
-  //     (i) Drafter-free lookup reopen uses target_only=1: when in-place cap=3 is 0.0 (full credit) but target_only=1
-  //         cap=3 is -1.0 (fresh topology/profile mismatch), credit is withheld and lookup stays enabled at 2 experts.
-  //     (ii) Drafter-free lookup reopen positive control: when target_only=1 cap=3 is 0.0, lookup is disabled and
-  //          reopen reclaims to 3 experts.
-  //     (iii) Drafter-retaining lookup reopen (fast dflash2 kept): even when both target_only=0 and target_only=1
-  //           report 0.0 at cap=3, no backend curve prices a fresh full-descriptor reopen, so cold-expert credit is
-  //           withheld and lookup stays enabled alongside dflash2 at 2 experts.
-  static bool s_lk_t1_neg = false;
-  static int s_lk_t1_calls = 0;
-  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t target_only, flyx_cold_bytes_point* out, int n) -> int {
+  //     operation rather than using the in-place curve (mode 0):
+  //     (i) Drafter-free lookup reopen uses FLYX_COLD_BYTES_FRESH_TARGET (1): when mode 0 and mode 2 cap=3 are 0.0
+  //         but mode 1 cap=3 is -1.0, credit is withheld and lookup stays enabled at 2 experts.
+  //     (ii) Drafter-free lookup reopen positive control: when mode 1 cap=3 is 0.0, lookup is disabled and reopen
+  //          reclaims to 3 experts.
+  //     (iii) Drafter-retaining lookup reopen (fast dflash2 kept) uses FLYX_COLD_BYTES_FRESH_FULL (2): when mode 0 and
+  //           mode 1 cap=3 are 0.0 but mode 2 cap=3 is -1.0, credit is withheld and lookup stays enabled at 2 experts.
+  //     (iv) Drafter-retaining lookup reopen positive control: when mode 2 cap=3 is 0.0, lookup is disabled, dflash2
+  //          stays enabled, and reopen reclaims to 3 experts.
+  static int s_lk_neg_mode = -1;
+  static int s_lk_mode_calls[3] = {0, 0, 0};
+  delegated->expert_cold_bytes = [](flyx_bmodel*, int32_t mode, flyx_cold_bytes_point* out, int n) -> int {
     if (!out || n < 5) return 0;
-    if (target_only != 0) ++s_lk_t1_calls;
+    if (mode >= 0 && mode <= 2) ++s_lk_mode_calls[mode];
     out[0] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
     out[1] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
     out[2] = {40000.0, 40000.0, 0.0, 0.0, 0.0};
-    out[3] = (target_only != 0 && s_lk_t1_neg) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
-                                              : flyx_cold_bytes_point{0.0, 0.0, 0.0, 0.0, 0.0};
+    out[3] = (mode == s_lk_neg_mode) ? flyx_cold_bytes_point{-1.0, -1.0, -1.0, -1.0, -1.0}
+                                     : flyx_cold_bytes_point{0.0, 0.0, 0.0, 0.0, 0.0};
     out[4] = {0.0, 0.0, 0.0, 0.0, 0.0};
     return 5;
   };
-  auto run_r10_lookup = [&](const char* drafter_opt, bool t1_neg, bool want_lookup, int want_kept,
-                            const char* want_drafter, bool want_t1_queried, const char* label) {
+  auto run_r10_lookup = [&](const std::string& fixture, const char* drafter_opt, int neg_mode, bool want_lookup,
+                            int want_kept, const char* want_drafter, int want_mode, const char* label) {
     reset_hooks();
     delegated->set_expert_residency = nullptr;
     s_path = plan::kMapped;
@@ -5476,8 +5477,8 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     s_cpu_dot_bps = 0.0;
     s_hybrid_dot_bps = 0.0;
     s_use_routes = false;
-    s_lk_t1_neg = t1_neg;
-    s_lk_t1_calls = 0;
+    s_lk_neg_mode = neg_mode;
+    s_lk_mode_calls[0] = s_lk_mode_calls[1] = s_lk_mode_calls[2] = 0;
     g_total_vram = 16ull << 30;
     g_expert_caps = true;
     g_mapped_experts = true;
@@ -5485,24 +5486,28 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     g_target_bytes = 2ull << 30;
     g_expert_bytes = 128ull << 20;
     g_dflash_bytes = 0;
+    g_dspark_bytes = 0;
     g_dflash_savings = 0;
     g_session_bytes = 128ull << 20;
     g_est_session = 128ull << 20;
-    g_est_gather_row = 12ull << 20;  // 16 lookup rows = 192 MiB; disabling frees >= 132 MiB (>= 1 expert = 128 MiB)
+    // 16 lookup rows; disabling lookup frees 15 rows (none: 180 MiB) or 8 rows (dspark: 136 MiB),
+    // which fits +1 expert (128 MiB) in both target_fp and the actual reopen (+32 MiB slack < 256 MiB).
+    g_est_gather_row = (std::string_view(drafter_opt) == "none") ? (12ull << 20) : (17ull << 20);
     g_size_add_gather = true;
     g_ws_per_row = 128ull << 10;
     g_est_runtime = true;
     g_mapped_read_bytes_per_ms = 1e3;  // slow cold reads: 40000 B -> 0 B would save > 15 ms if credited
     g_link_rate_bytes_per_ms = 20e6;
     // Fits 2 experts + 16 gather rows (+32 MiB slack), cannot fit 3 experts + 16 rows (+128 > 32),
-    // CAN fit 3 experts without lookup (<= 5 rows frees >= 132 MiB), cannot fit 4 experts (+256 - 180 > 32).
+    // CAN fit 3 experts without lookup, cannot fit 4 experts even with the +32 MiB slack.
     g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 2 * g_expert_bytes +
                   g_session_bytes + 16 * g_est_gather_row + 256 * g_ws_per_row + (32ull << 20);
-    // Plain = 20 ms; lookup blended ~19.5 ms/tok (beats 20 ms without reclaim, loses if +1 expert is credited);
-    // neural drafter (dk > 0) = 2 ms so dflash2 stays enabled in the drafter-retaining lookup case.
+    // Plain = 20 ms; lookup w=15 blended ~19.5 ms/tok (beats 20 ms without reclaim, loses if +1 expert is credited),
+    // while lookup w<15 is slow so capping is never chosen; neural drafter (dk > 0) = 2 ms so dspark stays enabled.
     g_round_delay_us_fn = [](int dk, int w, bool) {
       if (dk > 0) return 2000;
       if (w == 0) return 20000;
+      if (w < 15) return 50000 * (w + 1);
       return 10000 + (w + 1) * 14375;
     };
     EngineOptions eo;
@@ -5519,23 +5524,31 @@ void test_moe_offload_reclaim_m3(const std::string& packed_moe_df, const std::ve
     eo.backend_options = "cost_fit=off";
     Engine e;
     std::string err;
-    const bool loaded = e.load(packed_moe_df, eo, &err);
+    const bool loaded = e.load(fixture, eo, &err);
     const int kept = g_used_experts ? int(g_used_experts) - 1 : g_model_experts;
     const bool has_lookup = !e.lookup_widths().empty();
-    const bool t1_ok = !want_t1_queried || s_lk_t1_calls > 0;
+    const bool mode_ok = s_lk_mode_calls[want_mode] > 0;
     check(loaded && has_lookup == want_lookup && kept == want_kept && std::string_view(e.drafter()) == want_drafter &&
-              t1_ok && tokens(e) == plain_ref,
+              mode_ok && tokens(e) == plain_ref,
           std::string("r10-m4 ") + label + " (drafter=" + std::string(e.drafter()) +
               ", has_lookup=" + std::to_string(has_lookup) + ", kept=" + std::to_string(kept) +
-              ", t1_calls=" + std::to_string(s_lk_t1_calls) + "): " + err);
+              ", calls=[" + std::to_string(s_lk_mode_calls[0]) + "," + std::to_string(s_lk_mode_calls[1]) + "," +
+              std::to_string(s_lk_mode_calls[2]) + "]): " + err);
   };
-  run_r10_lookup("none", /*t1_neg=*/true, /*want_lookup=*/true, /*want_kept=*/2, "none", /*want_t1_queried=*/true,
-                 "drafter-free lookup reopen withholds when target_only=-1 despite in-place=0");
-  run_r10_lookup("none", /*t1_neg=*/false, /*want_lookup=*/false, /*want_kept=*/3, "none", /*want_t1_queried=*/true,
-                 "drafter-free lookup reopen credits valid target_only=0 and reclaims to 3 experts");
-  run_r10_lookup("dflash2", /*t1_neg=*/false, /*want_lookup=*/true, /*want_kept=*/2, "dflash2",
-                 /*want_t1_queried=*/false,
-                 "drafter-retaining lookup reopen withholds cold-expert credit despite 0.0 curves");
+  run_r10_lookup(packed_moe_df, "none", /*neg_mode=*/FLYX_COLD_BYTES_FRESH_TARGET, /*want_lookup=*/true,
+                 /*want_kept=*/2, "none", FLYX_COLD_BYTES_FRESH_TARGET,
+                 "drafter-free lookup reopen withholds when mode 1 is -1 despite mode 0/2 = 0");
+  run_r10_lookup(packed_moe_df, "none", /*neg_mode=*/-1, /*want_lookup=*/false, /*want_kept=*/3, "none",
+                 FLYX_COLD_BYTES_FRESH_TARGET,
+                 "drafter-free lookup reopen credits valid mode 1 = 0 and reclaims to 3 experts");
+  if (!packed_moe_ds.empty()) {
+    run_r10_lookup(packed_moe_ds, "dspark", /*neg_mode=*/FLYX_COLD_BYTES_FRESH_FULL, /*want_lookup=*/true,
+                   /*want_kept=*/2, "dspark", FLYX_COLD_BYTES_FRESH_FULL,
+                   "drafter-retaining lookup reopen withholds when mode 2 is -1 despite mode 0/1 = 0");
+    run_r10_lookup(packed_moe_ds, "dspark", /*neg_mode=*/-1, /*want_lookup=*/false, /*want_kept=*/3, "dspark",
+                   FLYX_COLD_BYTES_FRESH_FULL,
+                   "drafter-retaining lookup reopen credits valid mode 2 = 0, keeps dspark, and reclaims to 3 experts");
+  }
 
   delegated->expert_cold_bytes = orig_bytes;
   delegated->plan_facts = orig_pf;
@@ -5753,24 +5766,25 @@ void moe_offload_reclamation(const std::string& model, flyx_backend_api* delegat
               std::string(e.drafter()) + ", kept=" + std::to_string(kept) + "): " + err);
   }
   delegated->expert_cold_bytes = orig_moe_cold_bytes;
-  test_moe_offload_reclaim_m3(packed_moe_df, plain_ref, delegated);
   const std::filesystem::path dspark_path = std::filesystem::path(model).parent_path() / "dspark-tiny-q8.gguf";
+  std::string packed_moe_ds;
   if (std::filesystem::exists(dspark_path)) {
+    packed_moe_ds =
+        (std::filesystem::temp_directory_path() /
+         ("elastic_load_moe_ds-" + std::to_string(os::process_id()) + ".flyx"))
+            .string();
+    ModelFile two;
+    std::string werr;
+    check(two.open(model, &werr) && two.add(dspark_path.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
+              modelfile::write_packed(two, {{"recommended", {{"drafter", {"dspark"}}}}}, packed_moe_ds, &werr),
+          "moe_offload_reclamation: write packed dspark fixture: " + werr);
+  }
+  test_moe_offload_reclaim_m3(packed_moe_df, packed_moe_ds, plain_ref, delegated);
+  if (!packed_moe_ds.empty()) {
     // Issue #1 regression: DSpark (block=8 -> max_drafts=7 -> 8 gather rows) vs uncapped lookup (16 gather rows).
     // Pass 1 prunes slow DSpark widths (w > 1) and frees its adaptive plan; then check_lookup disables (or caps)
     // lookup and reopens to reclaim 8 gather rows (kept: 4 -> 6 of 8, still offloaded). Pass 2 must re-run
     // check_drafter at the new residency so slow DSpark widths and its adaptive plan are NOT resurrected.
-    const std::string packed_moe_ds =
-        (std::filesystem::temp_directory_path() /
-         ("elastic_load_moe_ds-" + std::to_string(os::process_id()) + ".flyx"))
-            .string();
-    {
-      ModelFile two;
-      std::string werr;
-      check(two.open(model, &werr) && two.add(dspark_path.string(), &werr, {}, ModelFile::CompanionRole::Drafter) &&
-                modelfile::write_packed(two, {{"recommended", {{"drafter", {"dspark"}}}}}, packed_moe_ds, &werr),
-            "moe_offload_reclamation: write packed dspark fixture: " + werr);
-    }
     auto run_dspark_reopen = [&](bool cap_lookup, const std::string& label) {
       reset_hooks();
       delegated->set_expert_residency = nullptr;

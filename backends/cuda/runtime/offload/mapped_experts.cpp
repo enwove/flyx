@@ -21,7 +21,8 @@
 namespace flyx::cuda {
 
 // Each embedded training slot contributes two pseudo-slots. The file contains only local observations.
-constexpr uint64_t kPriorWeight = 2;
+constexpr uint64_t kPriorWeight = kMappedPriorWeight;
+static_assert(kMappedHybridPublishPairs == kHybridPublishPairs);
 
 std::atomic<int> g_forced_pairs{0};
 void expert_move_pairs_for_test(int pairs) { g_forced_pairs.store(std::max(pairs, 0), std::memory_order_relaxed); }
@@ -214,17 +215,16 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
   plane.experts = experts;
   plane.stride = bytes / experts;
   plane.layer_max_stride = layer_max_stride ? layer_max_stride : plane.stride;
-  if (bytes < granule_ && hot) {
+  const MappedPlanePlan pp = plan_mapped_plane(bytes, experts, hot, plane.layer_max_stride, granule_);
+  if (pp.in_model_memory) {
     plane.data = model->alloc<uint8_t>(bytes);
     return plane.data;
   }
-  const size_t total = size_add(bytes, granule_ - 1) / granule_ * granule_;
-  const size_t slots = mapped_layer_resident_slots(plane.layer_max_stride, experts, hot, granule_);
-  const size_t device = mapped_plane_device_pages(total / granule_, plane.stride, experts, slots, granule_) * granule_;
+  const size_t device = pp.device_pages * granule_;
   auto* address = expert_pages(bytes, device, &plane.memory);
   if (!address) throw std::runtime_error("mapped expert pages unavailable");
   plane.hot.resize(plane.memory.bytes / granule_);
-  std::fill_n(plane.hot.begin(), device / granule_, 1);
+  std::fill_n(plane.hot.begin(), pp.device_pages, 1);
   model->bytes = size_add(model->bytes, device);
   const size_t pinned = plane.memory.bytes - device;
   model->pinned_bytes = size_add(model->pinned_bytes, pinned);
@@ -600,82 +600,42 @@ void ExpertAddressSpace::observe(bool between_requests) {
 }
 
 void ExpertAddressSpace::rank_experts(bool all) {
-  struct Candidate {
-    Histogram* layer;
-    size_t bytes;
-    double density;
-  };
-  std::vector<Candidate> candidates;
-  std::map<int, int> uses;
-  size_t budget = 0;
-  for (const auto& plane : planes_) budget += std::count(plane.hot.begin(), plane.hot.end(), uint8_t(1)) * granule_;
+  std::vector<MappedPlaneStateView> plane_views;
+  plane_views.reserve(planes_.size());
+  for (const auto& plane : planes_) plane_views.push_back({plane.weight, plane.stride, plane.is_scale, &plane.hot});
+
+  std::vector<MappedRankBankRef> bank_refs;
+  std::vector<Histogram*> bank_hists;
+  bank_refs.reserve(histograms_.size());
+  bank_hists.reserve(histograms_.size());
   for (auto& [pair, h] : histograms_) {
-    ++uses[pair.first];
-    ++uses[pair.second];
-    if (const auto up = ups_.find(pair.first); up != ups_.end()) ++uses[up->second];
-    h.desired = 0;
-    size_t bytes = 0;
-    for (const auto& plane : planes_)
-      if (!plane.hot.empty() && holds(pair, plane.weight)) bytes += plane.stride;
-    if (bytes)
-      for (const auto score : h.order.scores) candidates.push_back({&h, bytes, double(score) / bytes});
+    const auto up = ups_.find(pair.first);
+    bank_refs.push_back({pair, up != ups_.end() ? up->second : -1, &h.order, &h.desired});
+    bank_hists.push_back(&h);
   }
-  std::stable_sort(candidates.begin(), candidates.end(),
-                   [](const auto& a, const auto& b) { return a.density > b.density; });
-  for (const auto& c : candidates)
-    if (c.bytes <= budget) {
-      ++c.layer->desired;
-      budget -= c.bytes;
-    }
 
   // Group a layer's hot experts before moving pages. Neighbours then share device pages even
   // when an expert or its scale plane is smaller than the driver's mapping granularity.
-  for (auto& [pair, h] : histograms_) {
-    const auto up = ups_.find(pair.first);
-    if (uses[pair.first] != 1 || uses[pair.second] != 1 || (up != ups_.end() && uses[up->second] != 1)) continue;
-    const int desired = int(h.desired);
-    size_t changed = h.order.update(desired, h.order.scores.data(), [&](int a, int b) {
-      // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
-      for (const auto& plane : planes_) {
-        if (!holds(pair, plane.weight)) continue;
-        for (size_t i = 0; i < plane.stride; i += granule_) {
-          const size_t n = std::min(granule_, plane.stride - i);
-          auto* x = plane.data + size_t(a) * plane.stride + i;
-          auto* y = plane.data + size_t(b) * plane.stride + i;
-          copy_page_bytes(scratch_, x, n, nullptr);
-          copy_page_bytes(x, y, n, nullptr);
-          copy_page_bytes(y, scratch_, n, nullptr);
-        }
+  const auto changed = plan_rank_experts(plane_views, bank_refs, granule_, all, [&](size_t bi, int a, int b) {
+    const auto pair = bank_refs[bi].pair;
+    // Every projection of the layer, its separately stored up included: the slots the routes map to move whole.
+    for (const auto& plane : planes_) {
+      if (!holds(pair, plane.weight)) continue;
+      for (size_t i = 0; i < plane.stride; i += granule_) {
+        const size_t n = std::min(granule_, plane.stride - i);
+        auto* x = plane.data + size_t(a) * plane.stride + i;
+        auto* y = plane.data + size_t(b) * plane.stride + i;
+        copy_page_bytes(scratch_, x, n, nullptr);
+        copy_page_bytes(x, y, n, nullptr);
+        copy_page_bytes(y, scratch_, n, nullptr);
       }
-    }, all);
-    if (all && desired > 0) {
-      // A multi-expert payload page straddling slot `desired - 1` shares its page score with the slots right after
-      // `desired`.  Pack the next highest-scoring experts into that boundary page so promote(Load) never evicts a
-      // payload page backing slot `desired - 1` in favor of a later unsorted host page.
-      size_t padded = size_t(desired);
-      for (const auto& plane : planes_) {
-        if (plane.hot.empty() || plane.is_scale || !plane.stride || !holds(pair, plane.weight)) continue;
-        const size_t last_pg = (size_t(desired) * plane.stride - 1) / granule_;
-        const size_t pg_end_slots = std::min(h.order.id.size(), ((last_pg + 1) * granule_ + plane.stride - 1) / plane.stride);
-        padded = std::max(padded, pg_end_slots);
-      }
-      if (padded > size_t(desired))
-        changed += h.order.update(int(padded), h.order.scores.data(), [&](int a, int b) {
-          for (const auto& plane : planes_) {
-            if (!holds(pair, plane.weight)) continue;
-            for (size_t i = 0; i < plane.stride; i += granule_) {
-              const size_t n = std::min(granule_, plane.stride - i);
-              auto* x = plane.data + size_t(a) * plane.stride + i;
-              auto* y = plane.data + size_t(b) * plane.stride + i;
-              copy_page_bytes(scratch_, x, n, nullptr);
-              copy_page_bytes(x, y, n, nullptr);
-              copy_page_bytes(y, scratch_, n, nullptr);
-            }
-          }
-        }, true);
     }
-    if (changed)
+  });
+  for (size_t bi = 0; bi < bank_hists.size(); ++bi) {
+    if (changed[bi]) {
+      auto& h = *bank_hists[bi];
       CK(cudaMemcpy(h.slots, h.order.slot.data(), h.order.slot.size() * sizeof(int), cudaMemcpyHostToDevice));
+    }
   }
   CK(cudaStreamSynchronize(nullptr));
 }
@@ -712,48 +672,58 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
     size_t index;
   };
   std::vector<Page> device, host;
-  size_t order = 0;
-  auto payload_hot = [&](int weight, size_t slot) {
-    bool found = false;
-    for (const auto& p : planes_) {
-      if (p.weight != weight || p.is_scale || p.hot.empty()) continue;
-      found = true;
-      const size_t first = slot * p.stride / granule_, last = ((slot + 1) * p.stride - 1) / granule_;
-      for (size_t pg = first; pg <= last; ++pg)
-        if (!p.hot[pg]) return false;
+  size_t limit = 0;
+  size_t forced = 0;
+  if (!priced) {
+    std::vector<MappedPlaneStateView> plane_views;
+    plane_views.reserve(planes_.size());
+    for (const auto& plane : planes_) plane_views.push_back({plane.weight, plane.stride, plane.is_scale, &plane.hot});
+    std::vector<MappedLoadBankView> load_refs;
+    load_refs.reserve(histograms_.size());
+    for (const auto& [pair, h] : histograms_) {
+      const auto up = ups_.find(pair.first);
+      load_refs.push_back({pair, up != ups_.end() ? up->second : -1, &h.order});
     }
-    return found;
-  };
-  for (auto& plane : planes_) {
-    std::vector<uint64_t> scores;
-    // A priced page's demand in the decode's terms: each expert's share of its layer's routes by the bytes of it the
-    // page holds, by the routes a token takes there: the page's bytes a decoded row reads.
-    double total = 0, read = 0;
-    int routes = 1;  // a token's routes through the plane's layer: top_k at each of the program's visits to it
-    for (const auto& [pair, h] : histograms_)
-      if (holds(pair, plane.weight)) {
-        scores.resize(h.order.id.size());
-        for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
-        for (const auto s : h.order.scores) total += double(s);
-        routes = h.top_k * h.visits;
-        read = read_ms_per_byte(h);
+    const auto swaps = plan_load_page_swaps(plane_views, load_refs, granule_);
+    device.reserve(swaps.size());
+    host.reserve(swaps.size());
+    for (const auto& sw : swaps) {
+      device.push_back({0.0, 0, &planes_[sw.device_plane], sw.device_page});
+      host.push_back({0.0, 0, &planes_[sw.host_plane], sw.host_page});
+    }
+    limit = swaps.size();
+  } else {
+    size_t order = 0;
+    auto payload_hot = [&](int weight, size_t slot) {
+      bool found = false;
+      for (const auto& p : planes_) {
+        if (p.weight != weight || p.is_scale || p.hot.empty()) continue;
+        found = true;
+        const size_t first = slot * p.stride / granule_, last = ((slot + 1) * p.stride - 1) / granule_;
+        for (size_t pg = first; pg <= last; ++pg)
+          if (!p.hot[pg]) return false;
       }
-    // Priced: the ms a decoded row spends reading the page from host memory.
-    const double per_route = !priced ? 1 : total > 0 ? routes * read / total : 0;
-    for (size_t p = 0; p < plane.hot.size(); ++p) {
-      const size_t start = p * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
-      double demand = 0;
-      if (plane.is_scale && !priced) {
-        // Unpriced (Load): a scale page packs many experts per granule; keep it on device whenever its hottest expert
-        // clears the global payload cutoff so resident payloads remain whole across all planes.
-        double peak = 0;
-        for (size_t offset = start; offset < end;) {
-          const size_t e = offset / plane.stride;
-          peak = std::max(peak, double(scores[e]));
-          offset = std::min(end, (e + 1) * plane.stride);
+      return found;
+    };
+    for (auto& plane : planes_) {
+      std::vector<uint64_t> scores;
+      // A priced page's demand in the decode's terms: each expert's share of its layer's routes by the bytes of it the
+      // page holds, by the routes a token takes there: the page's bytes a decoded row reads.
+      double total = 0, read = 0;
+      int routes = 1;  // a token's routes through the plane's layer: top_k at each of the program's visits to it
+      for (const auto& [pair, h] : histograms_)
+        if (holds(pair, plane.weight)) {
+          scores.resize(h.order.id.size());
+          for (size_t slot = 0; slot < scores.size(); ++slot) scores[slot] += h.order.scores[h.order.id[slot]];
+          for (const auto s : h.order.scores) total += double(s);
+          routes = h.top_k * h.visits;
+          read = read_ms_per_byte(h);
         }
-        demand = peak * double(granule_);
-      } else {
+      // Priced: the ms a decoded row spends reading the page from host memory.
+      const double per_route = total > 0 ? routes * read / total : 0;
+      for (size_t p = 0; p < plane.hot.size(); ++p) {
+        const size_t start = p * granule_, end = std::min(start + granule_, scores.size() * plane.stride);
+        double demand = 0;
         for (size_t offset = start; offset < end;) {
           const size_t e = offset / plane.stride;
           const size_t next = std::min(end, (e + 1) * plane.stride);
@@ -765,33 +735,34 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
           demand += double(scores[e]) * double(eff);
           offset = next;
         }
+        (plane.hot[p] ? device : host).push_back({demand * per_route, order++, &plane, p});
       }
-      (plane.hot[p] ? device : host).push_back({demand * per_route, order++, &plane, p});
     }
+    auto less = [](const Page& a, const Page& b) {
+      return a.frequency != b.frequency ? a.frequency < b.frequency : a.order < b.order;
+    };
+    std::sort(device.begin(), device.end(), less);
+    std::sort(host.rbegin(), host.rend(), less);
+    // A tie retains the existing backing.
+    while (limit < std::min(device.size(), host.size()) && host[limit].frequency > device[limit].frequency) ++limit;
+    auto gains = [&](size_t from, size_t to) {  // ms a row each pair saves
+      std::vector<double> g;
+      for (size_t i = from; i < to; ++i) g.push_back(host[i].frequency - device[i].frequency);
+      return g;
+    };
+    // Before a pair's cost is measured, its copies' bytes: two pages over the link; the first pair then measures it.
+    limit = pays ? moves_that_pay(gains(0, limit), rows, pair_ms_ > 0 ? pair_ms_ : 2 * double(granule_) *
+                                                                                       copy_ms_per_byte_)
+                 : 0;
+    // Testing (expert_move_pairs_for_test): at least that many pairs, the best by their saving even where it is none.
+    forced = std::min({size_t(g_forced_pairs.load(std::memory_order_relaxed)), device.size(), host.size()});
+    limit = std::max(limit, forced);
   }
-  auto less = [](const Page& a, const Page& b) {
-    return a.frequency != b.frequency ? a.frequency < b.frequency : a.order < b.order;
-  };
-  std::sort(device.begin(), device.end(), less);
-  std::sort(host.rbegin(), host.rend(), less);
-  // A tie retains the existing backing.
-  size_t limit = 0;
-  while (limit < std::min(device.size(), host.size()) && host[limit].frequency > device[limit].frequency) ++limit;
   auto gains = [&](size_t from, size_t to) {  // ms a row each pair saves
     std::vector<double> g;
     for (size_t i = from; i < to; ++i) g.push_back(host[i].frequency - device[i].frequency);
     return g;
   };
-  // Before a pair's cost is measured, its copies' bytes: two pages over the link; the first pair then measures it.
-  if (priced) limit = pays ? moves_that_pay(gains(0, limit), rows, pair_ms_ > 0 ? pair_ms_ : 2 * double(granule_) *
-                                                                                                copy_ms_per_byte_)
-                           : 0;
-  // Testing (expert_move_pairs_for_test): at least that many pairs, the best by their saving even where it is none.
-  const size_t forced =
-      mode == Placement::Load
-          ? 0
-          : std::min({size_t(g_forced_pairs.load(std::memory_order_relaxed)), device.size(), host.size()});
-  limit = std::max(limit, forced);
   size_t exchanged = 0;  // the pairs whose backings changed places: device[k] and host[k], k < exchanged
   std::string refusal;
   // The pairs from `exchanged` to `to`; false where the driver refused a remap part way: the pair it refused and the
@@ -1070,28 +1041,13 @@ void ExpertAddressSpace::save_learned() noexcept {
   }
 }
 
-std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts, bool target_only) const {
+std::map<int, std::pair<int, int>> ExpertAddressSpace::split_at(int experts) const {
   std::map<int, std::pair<int, int>> hot;
   auto paged = [&](int weight) {
     return std::any_of(planes_.begin(), planes_.end(),
                        [&](const Plane& p) { return p.weight == weight && !p.hot.empty(); });
   };
   for (const auto& g : split_) {
-    if (target_only) {
-      // Fresh plain-target reopen: run mapped_cold_split over all target layers in the group (excluding draft-only
-      // banks and without constraining to the active open's paged subset).
-      std::vector<std::pair<int, int>> target_layers;
-      target_layers.reserve(g.layers.size());
-      for (size_t i = 0; i < g.layers.size(); ++i)
-        if (i >= g.draft_only.size() || !g.draft_only[i]) target_layers.push_back(g.layers[i]);
-      const auto cold = mapped_cold_split(g.experts, g.routed, target_layers.size(), experts);
-      for (size_t i = 0; i < target_layers.size(); ++i) {
-        hot[target_layers[i].first] = hot[target_layers[i].second] = {g.experts - cold[i], g.experts};
-        if (const auto up = ups_.find(target_layers[i].first); up != ups_.end())
-          hot[up->second] = hot[target_layers[i].first];
-      }
-      continue;
-    }
     auto cold = mapped_cold_split(g.experts, g.routed, g.layers.size(), experts);
     std::vector<size_t> with;
     size_t spare = 0, held = 0;
@@ -1217,11 +1173,165 @@ static std::vector<std::pair<size_t, bool>> order_plane_pages(const std::vector<
   return order;
 }
 
-int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_bytes_point* out, int n_out) const {
+int ExpertAddressSpace::cold_bytes(int cur_cap, int mode, flyx_cold_bytes_point* out, int n_out) const {
+  if (!out || n_out <= 0) return 0;
+
+  if (mode == FLYX_COLD_BYTES_FRESH_TARGET || mode == FLYX_COLD_BYTES_FRESH_FULL) {
+    const bool target_only = (mode == FLYX_COLD_BYTES_FRESH_TARGET);
+    struct ActiveHybridPair {
+      std::pair<int, int> weights{-1, -1};
+      MoeShapeKey shape{};
+      bool has_pays = false;
+      HybridTake take_1{};
+      HybridValue value_0{};
+      int share_1 = 255;
+    };
+    size_t gran = 0;
+    bool hybrid_active_1 = false;
+    bool hybrid_down_1 = false;
+    std::vector<ActiveHybridPair> active_hybrid;
+    {
+      std::shared_lock pages(pages_mu_);
+      std::lock_guard lock(mutex_);
+      gran = granule_ ? granule_ : vmm_granularity();
+      const HybridPool::ArmSnapshot arm_1 = hybrid_ ? hybrid_->arm_snapshot(1) : HybridPool::ArmSnapshot{};
+      hybrid_active_1 = hybrid_ != nullptr && !HybridPool::plain_arm(arm_1.revision);
+      hybrid_down_1 = hybrid_active_1 && HybridPool::down_arm(arm_1.revision);
+      if (hybrid_active_1) {
+        active_hybrid.reserve(pairs_.size());
+        for (const auto& p : pairs_) {
+          if (p.is_draft || !p.cpu_ok) continue;
+          ActiveHybridPair ah;
+          ah.weights = p.weights;
+          ah.shape = shape_of(p);
+          ah.has_pays = (p.hybrid_pays != nullptr);
+          ah.take_1 = p.hybrid_take_for(1);
+          ah.value_0 = p.hybrid_value[0];
+          ah.share_1 = p.hybrid_share ? arm_1.share(p.hybrid_slot(1)) : 255;
+          active_hybrid.push_back(ah);
+        }
+      }
+    }
+    if (gran == 0 || spec_.visits.empty()) return 0;
+    int most = 0;
+    bool has_target = false;
+    for (const auto& v : spec_.visits) {
+      if (!v.is_draft) has_target = true;
+      if (!target_only || !v.is_draft) most = std::max(most, v.n_experts);
+    }
+    if (!has_target || most <= 0) return 0;
+    const int n = std::min(n_out, most + 1);
+    if (n <= 0) return 0;
+
+    // Probe host-read capability only when one-row hybrid is active on the live model.
+    const bool host_reads_supported =
+        hybrid_active_1 && (expert_host_reads_capability() == HostReadsCap::supported);
+
+    // Cache profile disk loads across caps that share the same attached bank set and fingerprint.
+    struct ProfileCacheKey {
+      uint64_t fp = 0;
+      std::vector<std::tuple<int, int, size_t>> shape;
+      bool operator<(const ProfileCacheKey& o) const {
+        if (fp != o.fp) return fp < o.fp;
+        return shape < o.shape;
+      }
+    };
+    std::map<ProfileCacheKey, std::pair<bool, std::vector<std::vector<uint64_t>>>> profile_cache;
+    MappedProfileLoader profile_loader;
+    if (spec_.profiles_enabled && !spec_.profile_dir.empty()) {
+      profile_loader = [&](uint64_t fp, std::vector<ProfileLayer>* layers) -> bool {
+        ProfileCacheKey key;
+        key.fp = fp;
+        key.shape.reserve(layers->size());
+        for (const auto& l : *layers) key.shape.emplace_back(l.weights.first, l.weights.second, l.scores.size());
+        if (const auto it = profile_cache.find(key); it != profile_cache.end()) {
+          if (it->second.first) {
+            for (size_t i = 0; i < layers->size(); ++i) (*layers)[i].scores = it->second.second[i];
+          }
+          return it->second.first;
+        }
+        const bool ok = load_expert_profile(expert_profile_file(spec_.profile_dir, fp), fp, layers);
+        std::vector<std::vector<uint64_t>> scores;
+        if (ok) {
+          scores.reserve(layers->size());
+          for (const auto& l : *layers) scores.push_back(l.scores);
+        }
+        profile_cache.emplace(std::move(key), std::make_pair(ok, std::move(scores)));
+        return ok;
+      };
+    }
+
+    auto pair_shape = [&](const PlannedMappedPair& p) -> MoeShapeKey {
+      auto mat_kind = [&](int w) -> int {
+        const auto it = spec_.weights.find(w);
+        if (it == spec_.weights.end()) return 0;
+        const auto& m = it->second.hybrid;
+        return m.packed ? 2 + m.dtype : (m.nvfp4_planes ? 1 : 0);
+      };
+      return {p.hidden, p.inter, p.top_k, mat_kind(p.weights.first), mat_kind(p.weights.second), p.separate};
+    };
+    HybridPolicyLookup hybrid_policy = [&](const PlannedMappedPair& p, const PlannedMappedBank& bank,
+                                           double host_route_share) -> PlannedHybridPolicy {
+      const ActiveHybridPair* matched = nullptr;
+      for (const auto& ah : active_hybrid) {
+        if (ah.weights == p.weights) {
+          matched = &ah;
+          break;
+        }
+      }
+      if (!matched) {
+        const MoeShapeKey sk = pair_shape(p);
+        for (const auto& ah : active_hybrid) {
+          if (ah.shape == sk) {
+            matched = &ah;
+            break;
+          }
+        }
+      }
+      PlannedHybridPolicy pol;
+      if (matched) {
+        pol.take_1 = matched->take_1;
+        pol.share_1 = matched->share_1;
+        pol.whole_mode = p.hybrid_down && hybrid_down_1;
+        if (!matched->has_pays) {
+          pol.eligible = true;
+        } else {
+          uint64_t total_scores = 0;
+          for (uint64_t s : bank.order.scores) total_scores += s;
+          if (total_scores > 0) {
+            const int pairs_1 = std::min(std::max(1, p.top_k), p.n_experts);
+            pol.eligible = hybrid_visit_gain(matched->take_1, matched->value_0, pairs_1, host_route_share) > 0.0;
+          } else {
+            pol.eligible = true;
+          }
+        }
+        return pol;
+      }
+      if (spec_.expert_hybrid_share != -2) {
+        const int sh = std::min(spec_.expert_hybrid_share, 100);
+        pol.eligible = true;
+        pol.whole_mode = p.hybrid_down && hybrid_down_1;
+        pol.take_1 = hybrid_share_take(sh >= 0 ? sh * 10 : 1000);
+        pol.share_1 = sh >= 0 ? 255 : 128;
+        return pol;
+      }
+      return pol;
+    };
+
+    for (int cap = 0; cap < n; ++cap) {
+      const PlannedMappedOpen plan =
+          plan_mapped_open(spec_, cap, target_only, gran, host_reads_supported, profile_loader);
+      out[cap] = price_mapped_open(plan, hybrid_active_1, hybrid_policy);
+    }
+    return n;
+  }
+
+  if (mode != FLYX_COLD_BYTES_IN_PLACE) return 0;
+
   std::shared_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   const size_t gran = granule_ ? granule_ : vmm_granularity();
-  if ((histograms_.empty() && resident_banks_.empty()) || !out || n_out <= 0 || gran == 0) return 0;
+  if ((histograms_.empty() && resident_banks_.empty()) || gran == 0) return 0;
   int most = 0;
   for (const auto& g : split_) most = std::max(most, g.experts);
   for (const auto& [pair, h] : histograms_) most = std::max(most, int(h.order.id.size()));
@@ -1234,15 +1344,9 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   // Per-bank normalized slot share (sums to 1.0) for target banks; draft-only banks are excluded.
   std::map<std::pair<int, int>, std::vector<double>> bank_slot_share;
   bool any_target_bank = false;
-  bool any_draft_attached = false;
-  bool any_target_has_draft_visits = false;
   for (const auto& [pair, h] : histograms_) {
-    if (h.target_top_ks.empty()) {
-      any_draft_attached = true;
-      continue;
-    }
+    if (h.target_top_ks.empty()) continue;
     any_target_bank = true;
-    if (h.visits != int(h.target_top_ks.size())) any_target_has_draft_visits = true;
     const size_t e = h.order.id.size();
     if (e == 0) continue;
     double total = 0.0;
@@ -1257,8 +1361,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   if (!any_target_bank && resident_routed_slots_ == 0) return 0;
 
   const int cur = count_ >= 0 ? count_ : (cur_cap >= 0 ? cur_cap : most);
-  const auto was = split_at(cur, /*target_only=*/false);
-  const auto was_plain = target_only ? split_at(cur, /*target_only=*/true) : std::map<int, std::pair<int, int>>{};
+  const auto was = split_at(cur);
   auto split_of = [](const std::map<int, std::pair<int, int>>& split, int weight, int cap, int fallback_all) {
     const auto it = split.find(weight);
     return it != split.end() ? it->second : std::pair<int, int>{cap, fallback_all};
@@ -1271,44 +1374,6 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
         mapped_layer_resident_slots(plane.layer_max_stride, size_t(all), size_t(std::max(hot, 0)), gran);
     return mapped_plane_device_pages(plane.hot.size(), plane.stride, size_t(all), slots, gran);
   };
-
-  // General rule for target_only=true: a cap with cold target experts is priced only when a fresh plain reopen's
-  // executable target state equals what the active open measured (same mounted target bank set with no mounted draft
-  // banks or draft visits, same per-bank planned page layout, and therefore the same fingerprint and prior/profile
-  // sources). Caps where every target expert fits on GPU provably report 0 cold bytes; any other cap reports negative
-  // sentinels (total < 0.0) so callers withhold mapped/hybrid reclaim credit.
-  bool base_plain_matches_active = !target_only;
-  if (target_only) {
-    base_plain_matches_active = !any_draft_attached && !any_target_has_draft_visits && any_target_bank;
-    if (base_plain_matches_active) {
-      for (const auto& [pair, h] : histograms_) {
-        const int all = int(h.order.id.size());
-        if (split_of(was_plain, pair.first, cur, all) != split_of(was, pair.first, cur, all) ||
-            split_of(was_plain, pair.second, cur, all) != split_of(was, pair.second, cur, all)) {
-          base_plain_matches_active = false;
-          break;
-        }
-        if (const auto uit = ups_.find(pair.first); uit != ups_.end()) {
-          if (split_of(was_plain, uit->second, cur, all) != split_of(was, uit->second, cur, all)) {
-            base_plain_matches_active = false;
-            break;
-          }
-        }
-      }
-    }
-    if (base_plain_matches_active) {
-      for (size_t i = 0; i < planes_.size(); ++i) {
-        const Plane& plane = planes_[i];
-        if (plane.hot.empty() || plane.stride == 0) continue;
-        const int64_t clamped = i < clamped_pages_.size() ? clamped_pages_[i] : 0;
-        const int64_t stopped = i < stopped_pages_.size() ? stopped_pages_[i] : 0;
-        if (clamped != 0 || stopped != 0 || formula(was_plain, cur, plane) != formula(was, cur, plane)) {
-          base_plain_matches_active = false;
-          break;
-        }
-      }
-    }
-  }
 
   // Precompute per-plane page-move order (identical to set_resident(), including LIFO lent_pages return). When one-row
   // hybrid execution is inactive or running plain rounds, all cold bytes land in mapped_only and 1-bucket prefix sums
@@ -1504,75 +1569,7 @@ int ExpertAddressSpace::cold_bytes(int cur_cap, bool target_only, flyx_cold_byte
   if (hybrid_active_1) hot_at_cap.resize(planes_.size());
 
   for (int cap = 0; cap < n; ++cap) {
-    std::map<int, std::pair<int, int>> split;
-    if (target_only) {
-      const auto plain_split = split_at(cap, /*target_only=*/true);
-      bool any_plain_cold_mounted = false;
-      bool all_cur_mounted_still_cold = true;
-      for (const auto& [pair, h] : histograms_) {
-        if (h.target_top_ks.empty()) continue;
-        const auto [hot, all] = split_of(plain_split, pair.first, cap, int(h.order.id.size()));
-        if (hot < all)
-          any_plain_cold_mounted = true;
-        else
-          all_cur_mounted_still_cold = false;
-      }
-      bool any_resident_turns_cold = false;
-      for (const auto& [pair, rb] : resident_banks_) {
-        if (histograms_.count(pair) != 0 || rb.experts == 0) continue;
-        const auto [hot, all] = split_of(plain_split, pair.first, cap, int(rb.experts));
-        if (hot < all) {
-          any_resident_turns_cold = true;
-          break;
-        }
-      }
-      if (!any_plain_cold_mounted && !any_resident_turns_cold) {
-        out[cap] = {0.0, 0.0, 0.0, 0.0, 0.0};
-        continue;
-      }
-      bool cap_matches = base_plain_matches_active && all_cur_mounted_still_cold && !any_resident_turns_cold;
-      if (cap_matches) {
-        split = split_at(cap, /*target_only=*/false);
-        for (const auto& [pair, h] : histograms_) {
-          const int all = int(h.order.id.size());
-          if (split_of(plain_split, pair.first, cap, all) != split_of(split, pair.first, cap, all) ||
-              split_of(plain_split, pair.second, cap, all) != split_of(split, pair.second, cap, all)) {
-            cap_matches = false;
-            break;
-          }
-          if (const auto uit = ups_.find(pair.first); uit != ups_.end()) {
-            if (split_of(plain_split, uit->second, cap, all) != split_of(split, uit->second, cap, all)) {
-              cap_matches = false;
-              break;
-            }
-          }
-        }
-      }
-      if (cap_matches) {
-        for (const auto& plane : planes_) {
-          if (plane.stride == 0) continue;
-          if (plane.hot.empty()) {
-            const int fallback_all = plane.experts > 0 ? int(plane.experts) : INT_MAX;
-            if (split_of(plain_split, plane.weight, cap, fallback_all).first == 0) {
-              cap_matches = false;
-              break;
-            }
-            continue;
-          }
-          if (formula(plain_split, cap, plane) != formula(split, cap, plane)) {
-            cap_matches = false;
-            break;
-          }
-        }
-      }
-      if (!cap_matches) {
-        out[cap] = {-1.0, -1.0, -1.0, -1.0, -1.0};
-        continue;
-      }
-    } else {
-      split = split_at(cap, /*target_only=*/false);
-    }
-
+    const auto split = split_at(cap);
     Buckets sums{};
     if (!hybrid_active_1) {
       for (const auto& pc : curves) {
@@ -2163,23 +2160,13 @@ void ExpertAddressSpace::load_profile() {
         std::fprintf(stderr, "flyx-cuda: this machine's earlier requests: %.0f decode rows a reply\n", learned_.rows);
     }
   }
-  uint64_t local_slots = 0;
-  for (const auto& layer : layers)
-    for (const auto n : layer.scores) local_slots = add_routes(local_slots, n);
-  const bool any_prior = std::any_of(histograms_.begin(), histograms_.end(),
-                                     [](const auto& entry) { return !entry.second.prior.empty(); });
-  has_prior_ = any_prior && std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {
-                 return entry.second.target_top_ks.empty() || !entry.second.prior.empty();
-               });
-  if (!has_prior_ && !local_slots) return;
-  size_t i = 0;
-  for (auto& [_, h] : histograms_) {
-    h.heat = std::move(layers[i++].scores);
-    if (has_prior_ && !h.prior.empty())
-      for (size_t e = 0; e < h.heat.size() && e < h.prior.size(); ++e)
-        h.heat[e] = add_routes(h.heat[e], h.prior[e] * kPriorWeight);
-    h.order.scores = h.heat;
-  }
+  std::vector<MappedBankHeatRef> heat_refs;
+  heat_refs.reserve(histograms_.size());
+  for (auto& [_, h] : histograms_)
+    heat_refs.push_back({h.target_top_ks.empty(), &h.prior, &h.heat, &h.order.scores});
+  const MappedHeatResult hr = resolve_mapped_heat(layers, heat_refs);
+  has_prior_ = hr.has_prior;
+  if (!hr.warm_start) return;
   warm_start_ = true;
   CK(cudaDeviceSynchronize());
   try {
@@ -2190,8 +2177,8 @@ void ExpertAddressSpace::load_profile() {
   }
   if (verbose_)
     std::fprintf(stderr, "flyx-cuda: loaded %s decode expert profile (%llu local routed slots)\n",
-                 has_prior_ ? (local_slots ? "blended" : "default") : "local",
-                 static_cast<unsigned long long>(local_slots));
+                 has_prior_ ? (hr.local_slots ? "blended" : "default") : "local",
+                 static_cast<unsigned long long>(hr.local_slots));
 }
 
 void ExpertAddressSpace::refresh_scale_copies() noexcept {
