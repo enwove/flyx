@@ -25,7 +25,10 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string_view>
 #include <vector>
+
+#include "flyx/backend_abi.h"
 
 namespace flyx::plan {
 
@@ -37,11 +40,29 @@ struct JointShape {
   uint64_t copy_bytes = 0;  // one state's low-bit copy, a position (0: no copy, --kv-method exact)
   int states = 0;           // full-attention states with a copy
   uint64_t kv_bytes = 0;    // the exact target K/V a position on the device, every full-attention state
+  int capacity_padding = 2 * FLYX_MAX_ROWS;  // speculative positions known before the open
   int qsa_states = 0;       // QSA layers (full-attention states with an indexer)
   int qsa_keep = 0;         // groups a QSA row keeps (budget / group)
   int qsa_group = 0;        // positions per QSA group
   uint64_t qsa_kv_bytes = 0;  // one QSA layer's K/V (+ FP8 scales) bytes per position
   int qsa_tile_rows = 0;      // a prompt pass's rows a host fetch serves (flyx_load_estimate; 0: one a row)
+  enum class QsaHost { automatic, off, on };
+  QsaHost qsa_host = QsaHost::automatic;
+  bool qsa_stage = false;    // the opened backend stages history during wide passes
+  int qsa_sink() const { return qsa_keep > 0 && qsa_group > 0 ? (qsa_keep + 1) * qsa_group : 0; }
+  bool hosts_qsa(int device_positions, int ctx) const {
+    return qsa_host != QsaHost::off && qsa_sink() > 0 && ctx > qsa_sink() &&
+           (qsa_host == QsaHost::on || device_positions < ctx);
+  }
+  struct QsaArena {
+    int sink = 0;
+    uint64_t key_row = 0, value_row = 0, scale_row = 0, checkpoints = 0;
+  };
+  struct CopyRows {
+    uint64_t codes = 0, scales = 0;  // one plane of a low-bit copy
+  };
+  std::vector<QsaArena> qsa_arenas;
+  std::vector<CopyRows> copy_rows;
   // Of kv_bytes, the QSA layers' K/V and index keys: never read over the link a position at a time (the K/V a
   // layout puts in host memory comes to a device cache by selection: PlanPoint::qsa_round, the index keys stay).
   uint64_t qsa_bytes = 0;
@@ -65,6 +86,8 @@ struct JointRequest {
   uint64_t room = 0;      // the device's free memory less its reserve
   int min_positions = 0;  // the least device positions a session keeps
   int exact_floor = 0;    // positions AUTO reads exactly however few the device holds (kExactFloor)
+  int max_positions = -1; // an explicit cap on device positions
+  int max_device_copies = -1;  // an explicit cap on device copies
 };
 
 // One split: its weights and the minimum runtime beside them (the backend's estimate at that split).
@@ -80,6 +103,15 @@ struct JointCandidate {
   double bytes[3] = {};  // a round's link bytes at the start, middle and end of the context
   double mean_bytes = 0;
 };
+
+// The cache part of the pre-open shape and its host bill, beside the candidate's offloaded weights.
+JointShape joint_cache_shape(const flyx_model_desc& model, const flyx_load_estimate& est, int method, int bits,
+                             bool kv_fp8, std::string_view options);
+struct JointHostBill {
+  uint64_t ordinary = 0, qsa = 0, copies = 0;
+};
+JointHostBill joint_host_bill(const JointShape& shape, const flyx_load_estimate& est, int ctx,
+                             const JointCandidate& candidate);
 
 // Pre-request heuristics for the load-time link-byte model (docs/design/weight-offload.md, "The joint fit"):
 // - kJointMinContext: shortest reference conversation length (matches the 4K minimum session tier / AUTO's exact floor).
@@ -102,6 +134,11 @@ double joint_bytes(const JointShape& shape, const JointRequest& req, int experts
 
 // Where one session would sit beside `w` (account()'s rule, from the shape's bytes a position) and what its rounds move.
 JointCandidate joint_candidate(const JointShape& shape, const JointRequest& req, int experts, const JointWeights& w);
+
+// Select from already placed candidates, so the caller can check host room against each placement.
+std::optional<JointCandidate> joint_fit(int low, int high,
+                                       const std::function<std::optional<JointCandidate>(int)>& candidate_at,
+                                       std::vector<JointCandidate>* all = nullptr);
 
 // The split, from `low` to `high` resident experts a layer, whose rounds move the least (kJointGain, kJointTie): the
 // candidates in *all when given (high first); nullopt where none fits.  `weights_at(n)` gives a split's estimate, nullopt where it has none.

@@ -206,7 +206,7 @@ flyx: 16 GB card (16303 MiB, a display on it), 32 GB RAM: UD-IQ3_XXS, 262144 tok
 | Field | Meaning |
 |---|---|
 | `format` | `1`. Any other number is refused: a newer manifest needs a newer flyx. |
-| `model`, `measured` | What was measured, with which flyx commits (the timing GPU's and every real card's), when, and how (the context asked for at least, the GPU memory other programs held, the GPU each card size was timed on and the timing GPU). For the reader; not used to choose. |
+| `model`, `measured` | What was measured, with which flyx commits (the timing GPU's and every real card's), when, and how (the context asked for at least, the GPU memory other programs held, the GPU each card size was timed on, `16h` a headless one, and the timing GPU). For the reader; not used to choose. |
 | `rams` | The host RAM sizes measured, in GB (whole numbers). |
 | `smaller` | Optional: a repository of a smaller model, named when no entry suits this card (it is smaller than every card measured, has a display where only headless cards were, or loads none with its RAM). |
 | `cards[]` | One entry a card measured: `vram_gb` (its size class), `card_mib` (its whole memory as `nvidia-smi` reports `memory.total`), `headless` (no display was active on it), and up to two picks, `quality` and `long_context`. |

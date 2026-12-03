@@ -5,8 +5,8 @@
 // prompt in half the passes reads half as many; a decode round reads the cold experts its token routes to, so each
 // expert fewer costs every round a little.  The load prices both on the reference requests (reference_spans) at the link's rate
 // (request_cost), and takes the cheapest.  The candidates' sessions take the same room (each fills what the device
-// leaves with its weights and passes), so their K/V and copies are priced alike and the difference is the experts' and
-// the passes'.  Expert residency and pass width change no token on the mapped path (numerics.md: K for the passes).
+// leaves with its weights and passes). QSA reads depend on which candidates host QSA. Expert residency and pass width
+// change no token on the mapped path (numerics.md: K for the passes).
 #pragma once
 
 #include <vector>
@@ -50,7 +50,8 @@ struct PassWidth {
   int experts = 0;         // resident experts a layer
   int rows = 0;            // a prefill pass's rows
   bool qsa_stage = false;  // stage QSA layers' host K/V on the device during wide prefill passes
-  bool qsa_hosted = false; // QSA layers' K/V live in host memory (staging cost applies)
+  bool qsa_hosted = false; // QSA layers' K/V live in host memory
+  int qsa_device_positions = 0;  // device position budget for the hosted QSA caches
 };
 
 // The reference requests' cost on `w` (reference_cost: its passes' cold expert reads, QSA host K/V prefill reads when

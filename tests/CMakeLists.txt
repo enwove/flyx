@@ -617,6 +617,9 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 # bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
 # model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
+# bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
+# ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
+flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
 flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
@@ -681,6 +684,8 @@ set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
 # expert for 512-row passes at 4,096 tokens and at 32K, one open, the tokens of the least passes'.
 add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
 set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/qwen4_moe.gguf)
+set_tests_properties(qsa_load_plans PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 # The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.

@@ -60,6 +60,60 @@ int main() {
   const plan::JointShape shape = nvfp4();
   const int fit = most_fit();  // the elastic fit's split: 108 here
 
+  {
+    plan::JointShape qsa;
+    qsa.qsa_layers = 1;
+    qsa.qsa_keep = 8;
+    qsa.qsa_group = 128;
+    qsa.qsa_group_bytes = 32768;
+    qsa.qsa_host = plan::JointShape::QsaHost::on;
+    check(plan::qsa_prior_row_bytes(qsa, 2048, 2048) == 4 * qsa.qsa_group_bytes,
+          "forced QSA hosting with full device positions retains eight of sixteen groups");
+    qsa.qsa_host = plan::JointShape::QsaHost::off;
+    check(plan::qsa_prior_row_bytes(qsa, 1024, 8192) == 0,
+          "disabled QSA hosting fetches no groups at a partial ordinary K/V split");
+  }
+
+  {
+    flyx_state state{};
+    state.kind = FLYX_STATE_KV;
+    state.layers = 1;
+    state.n_kv = 2;
+    state.head_dim = 64;
+    flyx_block block{};
+    block.kind = FLYX_BLOCK_ATTN;
+    block.attn.has_indexer = 1;
+    block.attn.index_state = -1;
+    block.attn.group_size = 4;
+    block.attn.token_budget = 8;
+    block.attn.n_kv = 2;
+    block.attn.head_dim = 64;
+    flyx_model_desc desc{};
+    desc.n_states = desc.n_blocks = 1;
+    desc.states = &state;
+    desc.blocks = &block;
+    flyx_load_estimate estimate{};
+    estimate.target_kv_bytes_per_position = estimate.qsa_host_bytes_per_position = 512;
+    auto req = request(128, 1);
+    req.max_device_copies = 0;
+    const auto sparse = plan::joint_cache_shape(desc, estimate, FLYX_KV_STRATA, 2, false, "qsa_host=0");
+    const auto candidate = plan::joint_candidate(sparse, req, 0, {});
+    check(candidate.fits && candidate.copies_gpu == 0 && candidate.copies_host == 0 &&
+              plan::joint_host_bill(sparse, estimate, req.ctx, candidate).copies == 0,
+          "a sparse target cache has no Strata copy, even with all copies forced to host");
+
+    const auto hosted = plan::joint_cache_shape(desc, estimate, FLYX_KV_READ_ALL, 0, false,
+                                                 "qsa_host=1,qsa_host_store=exact");
+    const auto full = plan::joint_candidate(hosted, req, 0, {});
+    check(full.fits && plan::joint_host_bill(hosted, estimate, req.ctx, full).qsa == 80 * 1024,
+          "binary16 QSA bills the two host planes at the padded minimum capacity");
+
+    const auto wide = plan::joint_cache_shape(desc, estimate, FLYX_KV_READ_ALL, 0, false,
+                                               "wide=1,qsa_host=1,qsa_host_store=exact");
+    check(full.fits && plan::joint_host_bill(wide, estimate, req.ctx, full).qsa == 96 * 1024,
+          "wide binary16 QSA bills both host planes for 192 positions at context 128");
+  }
+
   // Short contexts: every copy fits beside the most experts (4K), or hosting a few saves less than a tenth (32K): the
   // joint fit keeps the most experts (no regression).
   for (int ctx : {4096, 32768}) {
