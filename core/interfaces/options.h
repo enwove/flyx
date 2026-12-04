@@ -84,8 +84,13 @@ inline bool parse_kv_method(std::string_view value, KvMethodSpec* out, std::stri
   return true;
 }
 
-inline int host_ple_placement(uint64_t bytes, bool file_backed, uint64_t room, uint64_t hot_bytes) {
-  if (!file_backed || bytes <= room) return FLYX_PLE_HOST;
+// Where auto keeps a PLE table off the GPU: whole on the host where it fits the host room and the page-locked room
+// (`pinned_room`: what a backend that pins a host table, so the kernels read its rows in place, can still pin once
+// the plan's other pinned memory is counted; UINT64_MAX where none bounds it), else its rows read from the file on
+// demand, through a row cache of `hot_bytes` where there is one.  A table with no file to read stays whole on the host.
+inline int host_ple_placement(uint64_t bytes, bool file_backed, uint64_t room, uint64_t hot_bytes,
+                              uint64_t pinned_room = UINT64_MAX) {
+  if (!file_backed || (bytes <= room && bytes <= pinned_room)) return FLYX_PLE_HOST;
   return hot_bytes ? FLYX_PLE_HYBRID : FLYX_PLE_DISK;
 }
 

@@ -663,6 +663,11 @@ const flyx_tensor_view* ple_table(const ModelFile& file) {
   return entry && entry->ple_table ? file.tensor(entry->ple_table) : nullptr;
 }
 
+std::string ple_table_name(std::string_view arch) {
+  const models::ArchEntry* entry = models::find_architecture(arch);
+  return entry && entry->ple_table ? entry->ple_table : "";
+}
+
 std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, std::string* err) {
   return models::open(file, o, err);
 }

@@ -16,6 +16,7 @@
 #include "apps/flyx-server/request_log.h"
 #include "apps/flyx-server/system_log.h"
 #include "core/exec/scheduler.h"
+#include "core/plan/file_fit.h"
 #include "httplib/httplib.h"
 
 namespace flyx::server {
@@ -166,6 +167,10 @@ void add_openai_chat_routes(httplib::Server& http, Server* s);
 void add_anthropic_messages_routes(httplib::Server& http, Server* s);
 void add_openai_responses_routes(httplib::Server& http, Server* s);
 void add_telemetry_routes(httplib::Server& http, Server* s);
+// What the model library counts a file not yet loaded against (plan::fit_file), in telemetry.cpp: the GPU budget the
+// dashboard's memory figures give (the served model's ledger budget, else the device's free memory less the planner's
+// reserve; 0 where the server has no reading) and the host memory a load may take.
+plan::FitRoom fit_room(const Server& s);
 void add_manage_routes(httplib::Server& http, Server* s);  // manage.cpp: the dashboard's model panel
 ListenConfig make_listen_config(const std::string& bound_host, int port,
                                 std::string_view requested_host = {});  // network.cpp

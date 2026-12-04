@@ -1293,6 +1293,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
+    m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     m->kv_fp8 = opts && opts->kv_fp8;

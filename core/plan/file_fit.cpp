@@ -1,0 +1,65 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/file_fit.h"
+
+#include <algorithm>
+
+#include "core/interfaces/options.h"
+#include "core/plan/residency_fitter.h"
+
+namespace flyx::plan {
+
+FileFit fit_file(const FileBytes& file, const FitRoom& room) {
+  FileFit out;
+  const uint64_t table = std::min(file.table, file.total);
+  const uint64_t weights = file.total - table;
+  // The weights on the GPU as far as its budget goes, the rest offloaded to host memory (the elastic load's split).
+  out.gpu_bytes = std::min(weights, room.gpu);
+  const uint64_t offloaded = weights - out.gpu_bytes;
+  if (offloaded > room.host) {
+    out.host_bytes = offloaded;
+    out.kind = FileFitKind::kTooBig;
+    return out;
+  }
+  out.host_bytes = offloaded;
+  out.kind = offloaded ? FileFitKind::kHost : FileFitKind::kGpu;
+  if (!table) return out;
+  if (!offloaded && table <= room.gpu - out.gpu_bytes) {  // the whole file on the GPU
+    out.ple_placement = FLYX_PLE_GPU;
+    out.gpu_bytes += table;
+    return out;
+  }
+  // The table takes the host memory the offloaded weights leave (the backends' order), else stays mapped from the
+  // file; read from the file, it always has the disk.
+  out.ple_placement = interfaces::host_ple_placement(table, /*file_backed=*/true, room.host - offloaded,
+                                                     room.ple_hot_bytes);
+  const uint64_t on_host = interfaces::ple_host_bytes(out.ple_placement, table, room.ple_hot_bytes);
+  out.host_bytes += on_host;
+  out.disk_bytes = table - on_host;
+  return out;
+}
+
+uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64_t reserved, int64_t ram_reserve,
+                                const HostKeepProfile& profile) {
+  auto give_back = [served_host](uint64_t* available, uint64_t limit) {
+    if (*available != UINT64_MAX) *available = std::min(limit, *available + std::min(served_host, limit));
+  };
+  give_back(&mem.available, mem.total);
+  give_back(&mem.host_available, mem.host_total ? mem.host_total : mem.total);
+  if (mem.cgroup_limited()) {
+    give_back(&mem.cgroup_available, mem.cgroup_limit);
+    give_back(&mem.cgroup_non_file_available, mem.cgroup_limit);
+    give_back(&mem.cgroup_pinnable_available, mem.cgroup_limit);
+  }
+  return ResidencyFitter::ple_host_room(mem, reserved, ram_reserve, profile);
+}
+
+const char* fit_name(FileFitKind kind) {
+  switch (kind) {
+    case FileFitKind::kGpu: return "gpu";
+    case FileFitKind::kHost: return "host";
+    case FileFitKind::kTooBig: break;
+  }
+  return "too_big";
+}
+
+}  // namespace flyx::plan

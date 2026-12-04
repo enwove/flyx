@@ -358,6 +358,7 @@ export default {
     "+ MTP file": "+ MTP 파일",
     "older revision": "이전 리비전",
     "fits": "들어감",
+    "fits with RAM": "RAM과 함께 들어감",
     "file fits": "파일 들어감",
     "file too big": "파일이 너무 큼",
     "The server has not said how much GPU memory a model may take.": "모델이 쓸 수 있는 GPU 메모리를 서버가 알려 주지 않았습니다.",

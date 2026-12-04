@@ -452,6 +452,9 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
+  // table kept there included), and what a switch to another model gives back with the sessions' host leases.
+  uint64_t host_weight_bytes() const { return host_weight_bytes_; }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
@@ -878,6 +881,7 @@ class Engine {
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
+  uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   std::unique_ptr<PlanShadow> plan_shadow_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;

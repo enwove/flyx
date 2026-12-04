@@ -4048,6 +4048,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           "The placement beside speculation could not preserve the cold experts' CPU arithmetic." + split_for_drafter(-1);
       continue;
     }
+    if (ok) host_weight_bytes_ = open_pinned + open_pageable;
     if (ok && plan::observe_open(&host_keep_profile_, before_open, os::host_memory(), open_pinned, open_pageable) &&
         host_keep_cache_on_ && host_keep_profile_.has_measurement)
       plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);

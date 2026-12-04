@@ -891,6 +891,7 @@ struct ModelAllocations {
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
   int ple_placement = FLYX_PLE_AUTO;
+  bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
   uint64_t ple_hot_bytes = 0;
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;

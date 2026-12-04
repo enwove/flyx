@@ -30,6 +30,7 @@
 #include "core/document/document.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
+#include "core/plan/residency_fitter.h"
 
 namespace flyx::server {
 
@@ -320,6 +321,51 @@ ojson snapshot_json(const Server& s, int recent) {
 }
 
 }  // namespace
+
+plan::FitRoom fit_room(const Server& s) {
+  plan::FitRoom room;
+  room.ple_hot_bytes = s.base.ple_hot_bytes;
+  const ModelHost::Served served = s.host->served();
+  if (served.sched) {
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    served.sched->telemetry(&t, &d, &device_ok);
+    // Both rooms count the served model as gone, as a switch retires it before the next load opens: the ledger's
+    // budget for the GPU, host memory with what it holds there given back, under the profile its load measured.
+    room.gpu = t.model.ledger_budget;
+    room.host = plan::host_room_after_switch(os::host_memory(), t.model.host_held, s.base.host_reserved,
+                                             s.base.ram_reserve, t.model.host_keep_profile);
+    return room;
+  }
+  // No model: the host memory as a load reads it, its working set sampled as Engine's constructor does.
+  {
+    const os::HostMemory mem = os::host_memory();
+    plan::HostKeepProfile profile;
+    profile.exec_working_set = plan::sample_exec_working_set(mem);
+    room.host = plan::ResidencyFitter::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
+  }
+  // No model: the device's free memory less the planner's reserve, from NVML alone as snapshot_json reads it.
+  uint64_t total = 0, used = 0;
+  bool used_known = false;
+  std::string hint;
+  if (s.device_probe.is_object()) {
+    const auto mem_total = s.device_probe.find("mem_total");
+    if (mem_total != s.device_probe.end() && mem_total->is_number_unsigned()) total = mem_total->get<uint64_t>();
+    const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);
+    if (fresh >= 0) used = uint64_t(fresh), used_known = true;
+    const auto name = s.device_probe.find("name");
+    if (name != s.device_probe.end() && name->is_string()) hint = name->get<std::string>();
+  }
+  flyx_device_stats d{};
+  if (nvml_device_stats(hint, &d) && d.mem_total) total = d.mem_total, used = d.mem_used, used_known = true;
+  if (!total || !used_known) return room;  // gpu 0: unknown
+  const uint64_t reserve =
+      plan::effective_device_reserve(total, os::gpu_memory_paged(), s.base.vram_reserve, s.device_reserve_floor);
+  const uint64_t taken = std::min(total, used + reserve);
+  room.gpu = total - taken;
+  return room;
+}
 
 void add_telemetry_routes(httplib::Server& http, Server* s) {
   http.Get("/v1/telemetry", [s](const httplib::Request& q, httplib::Response& r) {
