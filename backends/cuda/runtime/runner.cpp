@@ -2378,6 +2378,28 @@ bool shares_rel_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx
   return rows <= FLYX_MAX_ROWS;
 }
 
+// Whether these sequences' round on a stack of hyper-connections runs as one (regions/batch_hc.cpp):
+// FLYX_MAX_ROWS rows at most, the plans' targets the same nodes, each sequence's a chain of a fixed width (or given
+// drafts) under the plain acceptance rule, whose attention reads its K/V on the device and exactly this round (no
+// cache in tiers, in pageable memory or behind a QSA cache in host memory, no pool shared with the prefill buffers,
+// no row past the switch to a low-bit copy).  It runs before the sequences are validated, as shares_rel_round does.
+bool shares_hc_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_plan* p = plans[i];
+    const flyx_seq* s = seqs[i];
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (i > 0 && !same_target(plans[0], p)) return false;
+    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill() ||
+        !s->qsa_layers.empty())
+      return false;
+    for (const KvBuf& kb : s->kv)
+      if (kb.vk || kb.pageable || kb.qsa_host()) return false;
+    rows += p->width + 1;
+  }
+  return rows <= FLYX_MAX_ROWS;
+}
+
 // Whether a round's rows run apart from what each sequence launches itself (run_batch's parts): the plan's target is
 // the rows' nodes (rows_node: blocks, taps, the AttnRes bank's and the loop's) up to the head, then the sequences'
 // own nodes, and its blocks between the embedding and the head are relative attention and MoE blocks that run
@@ -2485,6 +2507,11 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         [&](int i) { seqs[i]->failed_launch = g_error; });
   // A stack of relative-position attention: the rounds that do not share one (shares_rel_round) one after the other.
   if (m->need.max_bank > 0 && !shares_rel_round(plans, seqs, gens, n))
+    return launch_serial_batch(
+        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
+        [&](int i) { seqs[i]->failed_launch = g_error; });
+  // A stack of hyper-connections: likewise (shares_hc_round).
+  if (m->need.hc_streams > 0 && !shares_hc_round(plans, seqs, gens, n))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
