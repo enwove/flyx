@@ -1947,9 +1947,6 @@ struct Pass {
                          // kStrataAll, kStrataBoth
   int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width);
                          // a whole pass of an adaptive plan with it drafts that many (a flat round at a checkpoint)
-  // The pass's PLE rows were gathered and decoded ahead, for these rows and more (ple_round_rows: an adaptive round's
-  // root graph, whose verify branches may hold no host calls): its PLE block reads them where they are.
-  bool ple_ready = false;
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2023,9 +2020,6 @@ void forward(const Pass& ps, int copy_prefix = 0);
 void forward_target(const Pass& ps, int copy_prefix = 0);
 void draft_step_range(const Pass& ps, int start, int end);
 bool sequential_draft(const flyx_plan* p);
-// The plan's one PLE block read from a store in host memory or on disk (its rows gathered by host calls); null where
-// it has none, or more than one.
-const PleBlock* ple_store_block(const flyx_plan* p);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);

@@ -96,11 +96,6 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_prefetch_begin(const Pass& ps, const PleBlock& b);
 void ple_prefetch_discard(const Pass& ps);
 void ple_layer(const Pass& ps, const PleBlock& b);
-// An adaptive round's PLE rows ahead of its verify branches (capture_adaptive_graph), for its widest branch's rows
-// (ps.rows): the rows from the drafts as they stand after the drafter stopped, hashed, gathered by the store's host
-// calls (none of which a conditional body may hold) and decoded.  A row's hash reads only the rows before it, so each
-// branch's rows (Pass::ple_ready) are the ones its own gather would give.
-void ple_round_rows(const Pass& ps, const PleBlock& b);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);

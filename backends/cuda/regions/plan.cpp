@@ -422,7 +422,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   s->qsa_stage_begin(std::move(qsa_staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
-  if (!ps.split && !ps.ple_ready) {
+  if (!ps.split) {
     for (size_t i = begin; i < end; ++i) {
       if (ps.p->nodes[i].kind == FLYX_NODE_RUN && ps.p->block[i]) {
         if (const auto* pb = std::get_if<PleBlock>(ps.p->block[i]); pb && !pb->table && pb->store) {
@@ -735,18 +735,6 @@ bool sequential_draft(const flyx_plan* p) {
       return std::holds_alternative<MtpBlock>(*p->block[i]) || std::holds_alternative<DSparkBlock>(*p->block[i]) ||
              std::holds_alternative<Eagle4Block>(*p->block[i]);
   return false;
-}
-
-const PleBlock* ple_store_block(const flyx_plan* p) {
-  const PleBlock* found = nullptr;
-  for (size_t i = 0; i < p->nodes.size(); ++i) {
-    if (p->nodes[i].kind != FLYX_NODE_RUN || !p->block[i]) continue;
-    const auto* b = std::get_if<PleBlock>(p->block[i]);
-    if (!b || b->table || !b->store) continue;
-    if (found) return nullptr;
-    found = b;
-  }
-  return found;
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {

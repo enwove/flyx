@@ -504,9 +504,9 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
-      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy stops at.  Where the
+      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
       // table is a store (disk, hybrid), host calls gather its rows, and no conditional graph body may hold one: the
-      // rows are gathered in the graph's root ahead of the verify branches.  Before, such a round drafted and verified
+      // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
       // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
       // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
       // past the first checkpoint above what it can give stops there; one at 0, at the last.  Either way the tokens
