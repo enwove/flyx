@@ -2638,7 +2638,8 @@ struct ExpertMat {
 struct MoeTask {
   int expert;  // expert index in [0, n_experts)
   int p0;      // starting index in pairs[]
-  int nb;      // count of pairs in this tile (1..BM)
+  int nb;      // count of pairs in this tile (1..BM); a whole-expert task's (moe_blocks_ops.h: kMoeTaskPartShift) holds
+               // its pairs in the low byte and, above it, which of the tile's task slots it is and how many they are
 };
 // How a GEMM's (row, expert) pairs go into tasks: the experts in n classes by the rows each has, class k the experts of
 // more than hi[k - 1] rows and at most hi[k] (the last: the rest), in tasks of tok[k] rows, at off[k] of

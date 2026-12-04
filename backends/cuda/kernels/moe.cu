@@ -2359,14 +2359,15 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   }
 }
 
-// The rows of a tensor-core task for a chunk of rc rows and M pairs of a pass of `pass` rows.  The prompt kernel follows
-// the pass, never the chunks the scratch splits it into: every prompt pass of more than FLYX_MAX_ROWS rows on a block
-// type the prompt kernel is compiled for (mmq: moe_mmq_type) takes its 64-row tasks in every chunk, its last one of
-// 16 rows or fewer too, whatever their density, so a row's sums depend neither on the pass nor on where the chunks
-// fall (numerics class K).  Everything else keeps the rounds' bits: a dense chunk of more than FLYX_MAX_ROWS rows (2 or
-// more rows an expert on average) the 16-row kernel, the rest the low-register dp4a kernels (4-row tasks); so do a
-// round's rows (Launch::round_rows, a wide round's up to FLYX_MAX_WIDE_ROWS: numerics class R), the passes of 16 rows
-// or fewer, and every pass with option moe_mmq=0.
+// The rows of a tensor-core task for a chunk of rc rows and M pairs of a pass of `pass` rows.  The prompt kernel
+// follows the pass, never the chunks the scratch splits it into: every prompt pass of more than FLYX_MAX_ROWS rows on
+// a block type the prompt kernel is compiled for (mmq: moe_mmq_type) takes its 64-row tasks in every chunk, its last
+// one of 16 rows or fewer too, whatever their density, so a row's sums depend neither on the pass nor on where the
+// chunks fall (numerics class K).  Everything else keeps the rounds' bits: a dense chunk of more than FLYX_MAX_ROWS
+// rows (2 or more rows an expert on average) the 16-row kernel unless it takes whole experts (moe_task_rows), the
+// rest the low-register dp4a kernels (tasks of four pairs, or whole experts); so do a round's rows
+// (Launch::round_rows, a wide round's up to FLYX_MAX_WIDE_ROWS: numerics class R), the passes of 16 rows or fewer,
+// and every pass with option moe_mmq=0.
 bool moe_prompt_mmq(const Launch& L, int pass, bool mmq) {
   return !L.round_rows && pass > FLYX_MAX_ROWS && opts(L).moe_mmq && mmq;
 }

@@ -6,6 +6,8 @@
 //   accumulating each group in ascending K order with exact integer products and identical float32 fmaf order,
 //   then combines the 32 streams via the fixed balanced binary tree (xor 1, 2, 4, 8, 16):
 //     * k_moe_blocks_q8_dp4a: 8 warps/block, C=1,2,4 columns/warp, U=1,2 prefetched units, pre-staged q8.
+//     * k_moe_blocks_q8_expert: the dp4a kernel with a whole expert a task (moe.cu's moe_expert_tasks): 8
+//       warps/block, a lane's units of the block's weight rows loaded and decoded once for every pair of the expert.
 //     * k_moe_blocks_q8_mma:  INT8 tensor cores (mma.m16n8k32), 16 rows x 8 cols per 4-warp tile, 2-buffer
 //       cp.async span pipeline, compacted per-expert 16-row work tiles in sufficiently dense prefill.
 //     * k_moe_blocks_q8_nostage: fallback when sc==nullptr (unit tests), same 32-stream dp4a + xor tree.
@@ -553,10 +555,9 @@ __device__ __forceinline__ void moe_expert_task(
 
 // The grid: (task slots, column blocks) where the block type has no local table, else (column blocks, task slots);
 // a slot of an expert that takes several (moe_blocks_ops.h: kMoeExpertParts) takes its share of the column blocks
-// in the grid's first rows of them and none after.  MINB: the
-// blocks an SM the kernel is compiled to fit (its registers a thread at most 65536 / (256 MINB); 0: as they come):
-// what an SM gets through goes with the warps it holds, and the units a lane keeps decoded are most of a thread's
-// registers.
+// in the grid's first rows of them and none after.  MINB: the blocks an SM the kernel is compiled to fit (its
+// registers a thread at most 65536 / (256 MINB); 0: as they come): what an SM gets through goes with the warps it
+// holds, and the units a lane keeps decoded are most of a thread's registers.
 template <class F, bool FUSE_ACT, bool IS_DOWN, int UL, int NCP, int MINB>
 __global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
     k_moe_blocks_q8_expert(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
