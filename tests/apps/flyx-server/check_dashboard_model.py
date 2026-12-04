@@ -1420,6 +1420,54 @@ def check_settings_before_load(open_page, remembered):
     assert (body["drafter"], body["drafters"], body["mmproj"]) == ("mtp", [REPO + ":mtp.gguf"], REPO + ":mmproj-F16.gguf"), body
     page.close()
 
+    # Like the list's picks, those companions go with that model's load only: another model chosen (another
+    # quantization, another model on this machine), they leave the settings and its load takes the defaults again; a
+    # drafter typed in the settings since is a setting, and stays.
+    page, server = open_page(telemetry(None, remembered))
+    gear_on = re.compile(r"\bon\b")
+    other = "acme/Tiny-4B-GGUF:Q8_0"
+
+    def move_companions():
+        row = page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]')
+        if row.get_attribute("aria-selected") != "true":  # a click on the row chosen unchooses it
+            row.click()
+        expect(row).to_have_attribute("aria-selected", "true")
+        page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+        page.locator('#hf-companions .mrow[data-comp$=":mmproj-F16.gguf"]').click()
+        page.locator("#mf-gear").click()
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        expect(page.locator("#sd-file")).to_have_value(REPO + ":mtp.gguf")
+        page.locator("#mf-gear-done").click()
+        expect(page.locator("#mf-gear")).to_have_class(gear_on)
+
+    move_companions()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()  # back: they went, as from the list's own
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=REPO + ":Q5_K_M"), server.posted[-1]
+    view(page, "library")
+    move_companions()
+    page.locator("#mf-gear").click()
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    page.locator("#sd-file").fill("./another.gguf")
+    page.locator("#mf-gear-done").click()
+    page.locator('#mf-files .mrow[data-name$=":Q4_K_M"]').click()
+    posting(page, "#mf-load")
+    body = server.posted[-1]
+    assert (body["model"], body["drafters"], body["mmproj"]) == (REPO + ":Q4_K_M", ["./another.gguf"], None), body
+    page.close()
+    page, server = open_page(telemetry(None, remembered))
+    move_companions()
+    page.locator('#src-seg [data-src="local"]').click()
+    page.locator('#lc-list .prow.model[data-model="' + other + '"]').click()
+    expect(page.locator("#mf-chosen")).to_have_text(other)
+    expect(page.locator("#mf-gear")).not_to_have_class(gear_on)
+    posting(page, "#mf-load")
+    assert server.posted[-1] == dict(DEFAULT_LOAD, model=other), server.posted[-1]
+    page.close()
+
 
 def check_settings_over_library(open_page, want):
     """A model served: the gear opens the same panel over the library, a change counted from what is loaded, and the

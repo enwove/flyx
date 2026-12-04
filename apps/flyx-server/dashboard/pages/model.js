@@ -250,6 +250,10 @@ const standalone = (m) => m.kind !== "drafter" && m.kind !== "mmproj" && m.kind 
 // The drafter kinds one drafter file can be (--drafter's words for them).  A drafter's kind is the server's word for
 // it (its file's own fields, GET /v1/hub/drafter), never its name's; unknown, the loader reads it.
 const kFileDrafterKinds = ["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
+// The settings a drafter or a vision projector picked in a list sets (pickedDrafter, the projector's below).
+const kDraftKeys = ["spec", "draftSource", "savedDraft", "drafter", "drafterKind", "draftPicked"];
+const kMmprojKeys = ["vision", "visionSource", "mmproj", "mmprojPicked"];
+const only = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 const pickedDrafter = (path, kind) => ({
   spec: true, draftSource: "custom", savedDraft: null, drafter: path, drafterKind: kFileDrafterKinds.includes(kind) ? kind : "", draftPicked: true,
 });
@@ -512,6 +516,10 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   // the server remembers; the settings start from it and go back to what they were when it closes without loading).
   const [gear, setGear] = useState("");
   const stash = useRef(null);
+  // Companions picked in a list that the gear moved into the settings: the model they were picked with, the drafter and
+  // projector moved, and the settings they replaced.  Like the list's picks they go with that model's load only: when
+  // another one is chosen, the settings they replaced come back (unless they were changed since).
+  const moved = useRef(null);
   // LoRA adapters on the Hub for the model's base (GET /v1/hub/loras): the base asked for ("": the model card's), the
   // list, and one repository opened (GET /v1/hub/lora: its adapters, each loadable or why not)
   const [loraBase, setLoraBase] = useState("");
@@ -893,6 +901,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     lastAttempt.current = reqBody;
     const r = await call("POST", "/v1/load", reqBody);
     if (!r.ok) { setMsg(r.error); return false; }
+    moved.current = null;  // they went with the load they were picked for
     dispatchHub({ type: "clearCompanions" });
     setLocalDraft("");
     setLocalMmproj("");
@@ -949,16 +958,23 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   // The load settings over the library, before a load.  From the load box: its companions picked in the list go into
   // them, so that the settings show what the load takes.  Beside "Load the last model again": from that load, the
   // settings as they were coming back when they close without loading it.
-  function openGear(mode, overrides) {
+  function openGear(mode, overrides, name = "") {
     setMsg("");
     if (mode === "again") {
       if (!L.remembered) return;
       stash.current = f;
       setF(formOf(L.remembered));
     } else if (overrides && (overrides.drafter || overrides.mmproj)) {
-      setF((current) => Object.assign({}, current,
+      const next = Object.assign({}, f,
         overrides.drafter ? pickedDrafter(overrides.drafter, overrides.drafterKind) : {},
-        overrides.mmproj ? { vision: true, visionSource: "custom", mmproj: overrides.mmproj, mmprojPicked: true } : {}));
+        overrides.mmproj ? { vision: true, visionSource: "custom", mmproj: overrides.mmproj, mmprojPicked: true } : {});
+      const was = moved.current && moved.current.name === name ? moved.current : null;
+      const replaced = Object.assign({}, overrides.drafter ? only(f, kDraftKeys) : {}, overrides.mmproj ? only(f, kMmprojKeys) : {},
+                                     was ? was.replaced : {});  // what the first move replaced stays what comes back
+      moved.current = { name, replaced,
+                        drafter: overrides.drafter ? next.drafter : was ? was.drafter : null,
+                        mmproj: overrides.mmproj ? next.mmproj : was ? was.mmproj : null };
+      setF(next);
       if (overrides.clear) overrides.clear();
     }
     setGear(mode);
@@ -1453,7 +1469,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
         </div>
         <button class=${"btn gearbtn" + (changed.length ? " on" : "")} id="mf-gear" aria-haspopup="dialog"
-                title=${t("Load settings")} aria-label=${t("Load settings")} onClick=${() => openGear("library", overrides)}>
+                title=${t("Load settings")} aria-label=${t("Load settings")} onClick=${() => openGear("library", overrides, name)}>
           <${Icon} name="gear"/>${changed.length ? html`<span class="n">${changed.length}</span>` : ""}</button>
         <button class="btn primary" id="mf-load" disabled=${disabled} onClick=${run}>${t(label)}</button>
       </div>`;
@@ -1930,6 +1946,19 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const stateWord = L.state === "fetching" ? t("Fetching") + (L.progress && L.progress.total ? " " + fmt(100 * L.progress.done / L.progress.total) + "%" : "") :
                     L.state === "loading" ? t("Loading") : L.state === "failed" ? t("Failed") : model.id ? model.id : "";
   const libraryDetail = hubTab ? hubDetail() : pickedModel ? modelDetail(pickedModel) : localDetail();  // sets loadGo
+  // Another model chosen: the companions the gear moved in for the one before leave the settings.
+  const chosenName = loadGo ? loadGo.name : "";
+  useEffect(() => {
+    const m = moved.current;
+    if (!m || m.name === chosenName) return;
+    moved.current = null;
+    setF((current) => {
+      const back = Object.assign({},
+        m.drafter !== null && current.draftPicked && current.drafter === m.drafter ? only(m.replaced, kDraftKeys) : {},
+        m.mmproj !== null && current.mmprojPicked && current.mmproj === m.mmproj ? only(m.replaced, kMmprojKeys) : {});
+      return Object.keys(back).length ? Object.assign({}, current, back) : current;
+    });
+  }, [chosenName]);
 
   // The load settings over the page, by a load's gear: the same panel as the Current model view's (that view leaves
   // it out meanwhile, the page holding one of each of its fields), the model they are for and what is known of it
