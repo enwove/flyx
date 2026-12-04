@@ -1756,6 +1756,14 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
+      // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
+      // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
+      // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
+      // 0.81 GB, opened short and loaded again.
+      case FLYX_BLOCK_VISION_STEM: put_block(m, i, VisionStemBlock{}); break;
+      case FLYX_BLOCK_VIT_ATTN: put_block(m, i, VitAttnBlock{}); break;
+      case FLYX_BLOCK_VIT_MLP: put_block(m, i, VitMlpBlock{}); break;
+      case FLYX_BLOCK_VISION_MERGE: put_block(m, i, VisionMergeBlock{}); break;
       default:
         return false;
     }
@@ -2993,7 +3001,11 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
-  if (plan.direct || plan.cpu_profile.empty()) return 0;
+  // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
+  // CPU, use the CPU placement's profile.
+  if (plan.direct || (bo.expert_direct && !plan.cold.pairs))
+    return mapped_profile_routes(*desc, bo, rows, out, n_out);
+  if (plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
   // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
   // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count

@@ -178,7 +178,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   }
 
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
+  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
   // Only embedded DV requires exact reads independently of selection. Optional trees use the target's AUTO switch.
   file_drafts_trees_ = has_dv;

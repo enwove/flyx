@@ -202,7 +202,9 @@ void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, boo
 
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16) {
   const int H = h.hidden;
-  if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
+  // A head with no norm of its own (a companion MTP file's, models/qwen4exp) reads the rows as they are.
+  if (!h.norm.w && x16) tap_copy(x16_of(v) + size_t(r0) * H, H, dst, H, 0, n, v.L.st);
+  else if (!h.norm.w) CK(cudaMemcpyAsync(dst, v.b.x + size_t(r0) * H, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, v.L.st));
   else if (x16) rmsnorm(x16_of(v) + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
   else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
 }
@@ -778,8 +780,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     mtp_attn_prep();
     return;
   }
-  if (residual16(ps)) rmsnorm(x16_of(rv), H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
-  else rmsnorm(rv.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, rv.b.mhn, H, R, H, st);
+  head_norm(head, rv, 0, R, rv.b.mhn, residual16(ps));
   if (E.blk.data) {
     embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free until the layer's norm
     if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);

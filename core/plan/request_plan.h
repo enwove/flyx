@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "core/plan/joint_fit.h"
@@ -117,7 +118,9 @@ struct RoundSample {
 // towards the prices themselves (cold 1, other 1) of one weight for both (0.3 of a sample at the larger part's size,
 // and 0.3 toward zero compute), so that a residual goes mostly to the part that dominates the rounds: rounds at a short
 // position teach the cold cost, rounds past the switch with copies hosted the other.  A compute below 0 is refitted at
-// 0, the costs within their bounds.
+// 0, the costs within their bounds.  Samples that all read the same priced bytes (one split and row count) cannot
+// separate their reads from their compute: the reads keep their prices and the remainder is compute, where it is not
+// below 0.
 struct RoundFit {
   double cold = 1, other = 1, compute_ms = 0;
 };
@@ -139,6 +142,12 @@ struct SwitchPolicy {
 // its other reads' by other_cost.
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
                         double other_cost = 1);
+// Whether plan `p`'s decode rounds of `rows` rows read no more than `now`'s at every position of [begin, end]: a
+// reply of unknown length's (unbounded: whatever its length, no round of it on `p` slower).  A round's bytes are
+// linear in the position between either plan's switch, device part and QSA start, so the ends and each side of those
+// decide.
+bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+                      double cold_cost = 1, double other_cost = 1);
 // Of those, the cold experts' alone (the backend's routing profile where it reports one, else uniform routing).
 double round_cold_bytes(const JointShape& shape, int rows, int experts);
 // The link bytes of prefilling positions [from, to) in passes of `chunk` rows.
@@ -157,6 +166,9 @@ RequestCost request_cost(const JointShape& shape, const PlanPoint& p, const Requ
 // 0 where there are none.
 double expected_gain(const JointShape& shape, const PlanPoint& now, const PlanPoint& next, const RequestSpan* recent,
                      int n, const LinkModel& link, double ewma, double back_ms = 1e300);
+// The same with each request's gain priced by `gain(span)` (the prompt passes timed where they were: plan_estimate).
+double expected_gain(const RequestSpan* recent, int n, double ewma, double back_ms,
+                     const std::function<double(const RequestSpan&)>& gain);
 
 struct SwitchVerdict {
   bool go = false;
@@ -166,6 +178,9 @@ struct SwitchVerdict {
   double request_ms = 0;  // this request's predicted link time on the current plan
   std::string why;
 };
+SwitchVerdict judge_switch(RequestCost current, RequestCost candidate, uint64_t switch_bytes, PageWay way,
+                           double later_ms, const LinkModel& link, const SwitchPolicy& policy, bool reverses,
+                           uint64_t state_bytes = 0);
 // Whether moving from `now` to `next` for this request pays: `switch_bytes` the bytes the move copies (the way from
 // now's experts to next's), `later_ms` what each of the requests after it is expected to gain (expected_gain),
 // `reverses` whether it undoes a switch made within the policy's dwell.

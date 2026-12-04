@@ -1707,15 +1707,105 @@ size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_
   return std::max(staging_bytes, need);
 }
 
-bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes) {
-  return positions_bytes < std::min(whole_more, copy_bytes);
+namespace {
+
+CopyRingTiming measure_copy_graphs(int chunks) {
+  constexpr size_t bytes = 16ull << 20;  // the host link probe's smaller transfer
+  void *host = nullptr, *device = nullptr;
+  cudaStream_t stream = nullptr;
+  cudaEvent_t begin = nullptr, end = nullptr;
+  CopyRingTiming out;
+  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
+      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
+      cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
+      cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
+    std::memset(host, 0, bytes);
+    auto time_graph = [&](int copies, bool compute) {
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      double best = 0;
+      if (cudaGraphCreate(&graph, 0) != cudaSuccess) return best;
+      bool ok = true;
+      cudaGraphNode_t tail = nullptr;
+      for (int i = 0; ok && i < copies; ++i) {
+        cudaGraphNode_t node = nullptr;
+        const size_t part = bytes / copies, offset = part * i;
+        ok = cudaGraphAddMemcpyNode1D(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0,
+                                      static_cast<char*>(device) + offset, static_cast<char*>(host) + offset,
+                                      part, cudaMemcpyHostToDevice) == cudaSuccess;
+        tail = node;
+      }
+      // Repeated device writes provide a second lane with work between copies. Compare the same lane alone and
+      // running independently of the copy, so neither its launch overhead nor its bandwidth is assumed.
+      tail = nullptr;
+      for (int i = 0; ok && compute && i < chunks; ++i) {
+        cudaGraphNode_t node = nullptr;
+        cudaMemsetParams fill{};
+        fill.dst = static_cast<char*>(device) + bytes;
+        fill.elementSize = 4;
+        fill.width = bytes / 4;
+        fill.height = 1;
+        ok = cudaGraphAddMemsetNode(&node, graph, tail ? &tail : nullptr, tail ? 1 : 0, &fill) == cudaSuccess;
+        tail = node;
+      }
+      ok = ok && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess &&
+           cudaGraphLaunch(exec, stream) == cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess;
+      for (int i = 0; ok && i < 3; ++i) {
+        float ms = 0;
+        ok = cudaEventRecord(begin, stream) == cudaSuccess && cudaGraphLaunch(exec, stream) == cudaSuccess &&
+             cudaEventRecord(end, stream) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+             cudaEventElapsedTime(&ms, begin, end) == cudaSuccess;
+        if (ok && ms > 0 && (best == 0 || ms < best)) best = ms;
+      }
+      cudaStreamSynchronize(stream);
+      if (exec) cudaGraphExecDestroy(exec);
+      cudaGraphDestroy(graph);
+      return best;
+    };
+    const double whole = time_graph(1, false), split = time_graph(chunks, false);
+    const double device_only = time_graph(0, true), overlapped = time_graph(1, true);
+    if (whole > 0 && split > 0 && device_only > 0 && overlapped > 0)
+      out = {bytes / whole, std::max(0.0, (split - whole) / (chunks - 1)),
+             std::clamp((whole + device_only - overlapped) / std::min(whole, device_only), 0.0, 1.0)};
+  }
+  if (end) cudaEventDestroy(end);
+  if (begin) cudaEventDestroy(begin);
+  if (stream) cudaStreamDestroy(stream);
+  if (device) cudaFree(device);
+  if (host) cudaFreeHost(host);
+  cudaGetLastError();
+  return out;
+}
+
+}  // namespace
+
+CopyRingTiming flyx::cuda::copy_ring_timing(int chunks) {
+  static const CopyRingTiming timing = measure_copy_graphs(chunks);
+  return timing;
+}
+
+bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted, int copies,
+                                int chunks, bool stage_ahead, CopyRingTiming timing) {
+  if (positions_bytes >= std::min(whole_more, copy_bytes)) return false;
+  if (timing.bytes_per_ms <= 0 || hosted >= copies) return true;  // no timing, or no more copies can move to the host
+  const size_t short_bytes = whole_more - positions_bytes;
+  const int additional = int(std::min<size_t>(copies - hosted, 1 + (short_bytes - 1) / copy_bytes));
+  const int whole_copies = hosted + additional;
+  const double dma_ms = double(copy_bytes) / timing.bytes_per_ms;
+  const double overlap = stage_ahead ? timing.overlap : 0;
+  const double whole_ms = (whole_copies - (whole_copies - 1) * overlap) * dma_ms;
+  // K/V codes and their two grids each add one copy node per chunk. Only whole copies can start on the stage
+  // lane between layers; the chunked path must hand back space as chunks are consumed.
+  const double ring_ms = hosted * (dma_ms + 4 * (chunks - 1) * timing.extra_node_ms);
+  return ring_ms < whole_ms;
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
-  int hosted = 0;
+  int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
+    copies += b.q_bytes > 0;
     if (b.copy_hosted) {
       ++hosted;
       copy_bytes = std::max(copy_bytes, 2 * b.q_span() + 2 * b.grid_span());
@@ -1760,7 +1850,14 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
-  if (!copy_ring_buys(positions_bytes, all > ring ? all - ring : 0, copy_bytes)) whole();
+  const size_t whole_more = all > ring ? all - ring : 0;
+  if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes)) return whole();
+  if (m->opt.strata_copy_timing && hosted < copies) {
+    const auto timing = copy_ring_timing(kCopyChunksAuto);
+    if (!copy_ring_buys(positions_bytes, whole_more, copy_bytes, hosted, copies, chunks,
+                       m->opt.kernels.stage_ahead, timing))
+      whole();
+  }
 }
 
 void flyx_seq::plan_copies(int anchor) {

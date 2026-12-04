@@ -764,6 +764,8 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
+      flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
+      flag_opt("wddm_budget", &BackendOptions::wddm_budget),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
@@ -974,19 +976,20 @@ const std::vector<OptionSpec>& option_specs() {
 struct EnvAlias {
   const char* env;
   const char* option;
-  void (*set)(KernelOptions* k, int v);
+  void (*set)(BackendOptions* o, int v);
 };
 const EnvAlias kEnvAliases[] = {
-    {"FLYX_SC_CLUSTER", "sc_cluster", [](KernelOptions* k, int v) { k->sc_cluster = v == 4 || v == 8 ? v : 1; }},
-    {"FLYX_MOE_VEC", "moe_vec", [](KernelOptions* k, int v) { k->moe_vec = v != 0; }},
-    {"FLYX_WARM", "warm", [](KernelOptions* k, int v) { k->warm = v & kWarmAll; }},
+    {"FLYX_SC_CLUSTER", "sc_cluster", [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 4 || v == 8 ? v : 1; }},
+    {"FLYX_MOE_VEC", "moe_vec", [](BackendOptions* o, int v) { o->kernels.moe_vec = v != 0; }},
+    {"FLYX_WARM", "warm", [](BackendOptions* o, int v) { o->kernels.warm = v & kWarmAll; }},
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
-     [](KernelOptions* k, int v) { k->expert_prefetch = v == 0 || v == 2 ? v : 1; }},
-    {"FLYX_GUESS", "guess", [](KernelOptions* k, int v) { k->guess = v > 0 ? v & 15 : 0; }},
-    {"FLYX_GUESS_K", "guess_k", [](KernelOptions* k, int v) { k->guess_k = std::max(v, 0); }},
-    {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](KernelOptions* k, int v) { k->side_loop_msg = v != 0; }},
-    {"FLYX_SIDE_COMPANION", "side_companion", [](KernelOptions* k, int v) { k->side_companion = v != 0; }},
-    {"FLYX_SIDE_KV", "side_kv", [](KernelOptions* k, int v) { k->side_kv = v != 0; }},
+     [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
+    {"FLYX_GUESS", "guess", [](BackendOptions* o, int v) { o->kernels.guess = v > 0 ? v & 15 : 0; }},
+    {"FLYX_GUESS_K", "guess_k", [](BackendOptions* o, int v) { o->kernels.guess_k = std::max(v, 0); }},
+    {"FLYX_SIDE_LOOP_MSG", "side_loop_msg", [](BackendOptions* o, int v) { o->kernels.side_loop_msg = v != 0; }},
+    {"FLYX_SIDE_COMPANION", "side_companion", [](BackendOptions* o, int v) { o->kernels.side_companion = v != 0; }},
+    {"FLYX_SIDE_KV", "side_kv", [](BackendOptions* o, int v) { o->kernels.side_kv = v != 0; }},
+    {"FLYX_WDDM_BUDGET", "wddm_budget", [](BackendOptions* o, int v) { o->wddm_budget = v != 0; }},
 };
 
 }  // namespace
@@ -1003,7 +1006,7 @@ void apply_env_aliases(BackendOptions* o, EnvLookup lookup) {
                    text, a.option);
       continue;
     }
-    a.set(&o->kernels, v);
+    a.set(o, v);
   }
 }
 
@@ -1122,6 +1125,16 @@ int probe(flyx_device_info* out) {
   out->mem_free = fr;
   out->mem_total = tot;
   out->reserve_floor = device_reserve_floor();
+#if defined(_WIN32)
+  BackendOptions probe_options;
+  apply_env_aliases(&probe_options, nullptr);
+  if (probe_options.wddm_budget) {
+    const uint64_t floor = out->reserve_floor;
+    out->reserve_floor = wddm_budget_reserve(fr, floor);
+    std::fprintf(stderr, "flyx-cuda: WDDM budget reserve %.0f MiB with %.0f MiB free (allocator floor %.0f MiB)\n",
+                 double(out->reserve_floor) / (1 << 20), double(fr) / (1 << 20), double(floor) / (1 << 20));
+  }
+#endif
   // A pass's rows (kMaxPrefillRows, 16,384): within CUDA's 65,535 on grid.y / grid.z, where per-row prefill kernels
   // put rows (k_round_rows_bf16, k_attention_combine, k_hc_rows, write_index/selected_attention,
   // k_rel_attention_combine/k_rel_bias_table/k_softcap_rows, ple, k_moe_weighted_sum; MoE tile groups keep
@@ -1322,6 +1335,12 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   LoadTimes load_times{};
   try {
     CK(cudaSetDevice(kBackendDevice));
+    if (m->opt.strata_copy_timing && !m->opt.strata_copy_chunks) {
+      const auto timing = copy_ring_timing(kCopyChunksAuto);
+      if (m->verbose && timing.bytes_per_ms > 0)
+        std::fprintf(stderr, "flyx-cuda: copy timing %.1f GB/s, %.2f us per added node, %.0f%% overlap\n",
+                     timing.bytes_per_ms / 1e6, 1000 * timing.extra_node_ms, 100 * timing.overlap);
+    }
     CK(cudaFree(nullptr));  // the context, here rather than in the first upload
     if (m->opt.ddr_probe || (m->opt.expert_hybrid && m->opt.expert_hybrid_share == -3))
       m->ddr = machine_ddr_envelope(m->opt, m->verbose);

@@ -373,7 +373,7 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
   const int H = a.hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
   cudaStream_t st = v.L.st;
   const Launch& L = v.L;
-  rmsnorm(v.b.x, H, head.norm.w, head.norm.offset, head.norm.eps, v.b.mhn, H, R, H, st);
+  head_norm(head, v, 0, R, v.b.mhn);
   if (E.blk.data) embed_blocks(v.b.tokens, E.blk, H, v.b.h, R, st);
   for (const Pass& ps : bp.seq) {
     const RowView& rv = ps.v;

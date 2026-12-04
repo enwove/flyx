@@ -17,15 +17,15 @@ double lower_median(std::vector<double> v) {
   return v.empty() ? 0.0 : v[(v.size() - 1) / 2];
 }
 
-// The passes of [req.from, req.to) in `chunk` rows at split `p`, each priced by `pass(rows, extra_ms)` (extra_ms: its
-// K/V reads in host memory at the link's rate).  nullopt where a pass is not priced.
+// The passes of [from, to) in `chunk` rows at split `p`, each priced by `pass(rows, extra_ms)` (extra_ms: its K/V
+// reads in host memory at the link's rate).  nullopt where a pass is not priced.
 template <class Pass>
-std::optional<double> prefill_time_ms(const LoanRequest& req, int chunk, const PlanPoint& p, double link_rate,
-                                      Pass pass) {
+std::optional<double> prefill_time_ms(const LoanRequest& req, int from, int to, int chunk, const PlanPoint& p,
+                                      double link_rate, Pass pass) {
   const int c = std::max(1, chunk);
   double ms = 0;
-  for (int at = req.from; at < req.to;) {
-    const int end = std::min(req.to, at + c);
+  for (int at = from; at < to;) {
+    const int end = std::min(to, at + c);
     const double kv = prefill_link_bytes(req.shape, c, p, at, end) - round_cold_bytes(req.shape, end - at, p.experts);
     const std::optional<double> t = pass(end - at, std::max(0.0, kv) / link_rate);
     if (!t) return std::nullopt;
@@ -154,6 +154,25 @@ double loan_return_ms(uint64_t bytes, const LinkModel& link) {
   return bytes ? pages_ms(bytes, link, PageWay::grow) * std::max(1.0, link.switch_scale) : 0.0;
 }
 
+double loan_request_ms(const LoanRequest& req, const LoanChoice& choice, const RequestSpan& span) {
+  return choice.loan_ms + request_cost(req.shape, req.base_point, span, req.link).decode_ms;
+}
+
+std::optional<RequestCost> measured_request_cost(const LoanRequest& req, const PlanPoint& point, const RequestSpan& span) {
+  if (!req.pass_times || req.pass_times->empty()) return std::nullopt;
+  const double rate = link_rate_of(req.link);
+  const PassPrice price(*req.pass_times, [&](int rows, int experts) {
+    return (round_cold_bytes(req.shape, rows, experts) + std::max(0.0, req.streamed_bytes)) / rate;
+  });
+  const int chunk = point.rows > 0 ? point.rows : span.chunk;
+  // The span's own prompt (a recent request's too, priced on the same passes).
+  const auto prompt = prefill_time_ms(req, span.reused, span.begin, chunk, point, rate, [&](int rows, double extra) {
+    return price.upper(rows, point.experts, extra);
+  });
+  if (!prompt) return std::nullopt;
+  return RequestCost{*prompt, request_cost(req.shape, point, span, req.link).decode_ms};
+}
+
 std::vector<int> loan_widths(int rem, int base_chunk, int align, int max_rows) {
   std::vector<int> widths;
   if (rem <= 0 || base_chunk <= 0 || max_rows <= base_chunk) return widths;
@@ -198,9 +217,10 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     return (round_cold_bytes(req.shape, rows, experts) + std::max(0.0, req.streamed_bytes)) / link_rate;
   });
   const int base_experts = std::max(0, req.base_point.experts);
-  out.base_ms = *prefill_time_ms(req, req.base_chunk, req.base_point, link_rate, [&](int rows, double extra) {
-    return std::optional<double>(price.lower(rows, base_experts, extra));
-  });
+  out.base_ms = *prefill_time_ms(req, req.from, req.to, req.base_chunk, req.base_point, link_rate,
+                                 [&](int rows, double extra) {
+                                   return std::optional<double>(price.lower(rows, base_experts, extra));
+                                 });
 
   const std::vector<int> widths = loan_widths(rem, req.base_chunk, req.align, std::min(req.max_rows, price.widest()));
   if (widths.empty()) {
@@ -263,9 +283,9 @@ LoanChoice plan_prefill_loan(const LoanRequest& req) {
     c.lend_bytes = lend_bytes;
     c.host_bytes = host_bytes;
     c.ws_bytes = ws_bytes;
-    const std::optional<double> wide = prefill_time_ms(req, w, loan_point, link_rate, [&](int rows, double extra) {
-      return price.upper(rows, loan_experts, extra);
-    });
+    const std::optional<double> wide =
+        prefill_time_ms(req, req.from, req.to, w, loan_point, link_rate,
+                        [&](int rows, double extra) { return price.upper(rows, loan_experts, extra); });
     if (!wide) continue;
     c.prefill_ms = *wide;
     c.lend_ms = loan_lend_ms(lend_bytes, req.link);
