@@ -2058,6 +2058,26 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob = nullptr,
             const float* draft_margin = nullptr);
+// accept of several sequences in one launch (a round of several sequences on a stack of relative-position attention,
+// regions/batch_rel.cpp, whose sequences hold no gated delta net): an entry a sequence, accept's operands for it,
+// which a launch takes by value; each sequence's parameters, ring entry and reply counts what accept gives it.
+// kAcceptSeqs sequences a launch (more: launches in turn).
+struct AcceptSeq {
+  DevParams* P;
+  const DevGen* G;
+  const int* drafts;
+  const int* choice;
+  flyx_round_result* ring;
+  Reply reply;
+  const float* draft_prob;  // null: not kept
+  const float* draft_margin;
+  int width;
+};
+constexpr int kAcceptSeqs = 8;
+struct AcceptSeqs {
+  AcceptSeq e[kAcceptSeqs];
+};
+void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st);
 // A round's accept by ops::accept_tree: the rows of a tree (tree non-null; writes tree->taken), else a chain; with
 // the request's relaxed rules when logits and stats (row_stats) are given, else exact matching.  The same ring entry
 // and position bookkeeping as accept().  ld 0: logits holds each draft's logit in its parent's row (child_logits: a

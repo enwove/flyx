@@ -477,6 +477,41 @@ void rel_before(SharedRows& sr, const flyx_plan* p, size_t k) {
   if (!takes_pending(p->nodes[k], p->block[k])) flush_pending_post_conv(sr.all, true);
 }
 
+// Whether every draft node of a round's plan is DSpark's block.  Its drafts have their probability and margin in a
+// round of several sequences as alone: the block's draft steps write them, in a group of the round's (rel_draft) and
+// by the sequence's own node.  A group of run_batch's own (MTP's steps in lockstep, DFlash's blocks together) leaves
+// its drafts without; no round with such a drafter shares on this stack (rel_round_target).
+bool dspark_drafts(const flyx_plan* p) {
+  for (size_t k = 0; k < target_start(p); ++k)
+    if (p->nodes[k].kind == FLYX_NODE_DRAFT && !(p->block[k] && std::holds_alternative<DSparkBlock>(*p->block[k])))
+      return false;
+  return true;
+}
+
+// The sequences' accepts in one launch (accept_seqs), each sequence's parameters, ring entry and reply what its own
+// node gives them (accept): a chain's by exact matching (rel_shares), by its own plan's width, with its drafts'
+// probability and margin where its plan drafts (dspark_drafts).  False, and each sequence accepts by its own plan's
+// node: a sequence with a gated delta net's state.
+bool rel_accept(SharedRows& sr) {
+  const BatchPass& bp = sr.bp;
+  std::vector<AcceptSeq> seqs(bp.seq.size());
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& q = bp.seq[i];
+    const flyx_seq* s = q.s;
+    if (q.p->tree || q.p->adaptive() || q.relaxed)
+      throw std::logic_error("rel_accept: a tree, an adaptive or a relaxed round among a shared round's");
+    if (q.p->has_draft && !dspark_drafts(q.p))
+      throw std::logic_error("rel_accept: a shared round's drafts of a drafter other than DSpark's block");
+    if (!s->gdn.empty()) return false;
+    const bool kept = q.p->has_draft;
+    seqs[i] = {s->P, s->G, s->drafts, q.v.b.choice, s->ring_dev, s->reply, kept ? s->draft_prob : nullptr,
+               kept ? s->draft_margin : nullptr, q.width()};
+  }
+  bp.own_launch();  // (each sequence's parameters, ring entry and reply)
+  accept_seqs(seqs.data(), int(seqs.size()), bp.v.L.st);
+  return true;
+}
+
 // The sequences' commits in one launch (shortconv_fold_seqs for the sequences that drafted: a plain round wrote its
 // windows in the pass), each sequence's windows what its own node gives them (commit).  False, and each sequence
 // commits by its own plan's node: recurrent state other than ShortConv layers laid out alike, in a sequence and
@@ -502,11 +537,13 @@ bool rel_commit(SharedRows& sr) {
   return true;
 }
 
-// The AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row, and the sequences' commit
-// (the plans' targets are the same nodes: rel_shares) in one launch for all of them where the model's layers run
-// fused (the option: the node has no fused override), a launch a sequence by each one's own node with the generic
-// ones (fusion=0); the stack's blocks are run_batch's own (rel_attn_layer and moe_layer on SharedRows::all).
+// The AttnRes and loop nodes (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row, and the sequences' accepts
+// and commit (the plans' targets are the same nodes: rel_shares) in one launch each for all of them where the
+// model's layers run fused (the option: these nodes have no fused override), a launch a sequence by each one's own
+// node with the generic ones (fusion=0); the stack's blocks are run_batch's own (rel_attn_layer and moe_layer on
+// SharedRows::all).
 bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
+  if (n.kind == FLYX_NODE_ACCEPT) return sr.bp.seq[0].s->m->opt.fusion && rel_accept(sr);
   if (n.kind == FLYX_NODE_COMMIT) return sr.bp.seq[0].s->m->opt.fusion && rel_commit(sr);
   if (n.kind != FLYX_NODE_RES_RESET && n.kind != FLYX_NODE_LOOP_PRELUDE && n.kind != FLYX_NODE_LOOP_NEXT &&
       n.kind != FLYX_NODE_RES_MIX)

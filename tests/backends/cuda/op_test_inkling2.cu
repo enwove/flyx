@@ -8557,6 +8557,159 @@ T* up_raw(const std::vector<T>& v) {
 
 }  // namespace
 
+// accept_seqs: the accepts of a round's sequences in one launch against accept a sequence, byte for byte: each
+// sequence's parameters, its ring's entries and its reply's counts.  Chain rounds of 0 to 15 drafts (a plain round's
+// accept too), all, some and none of them accepted, a stop token among the choices, a reply at its limit, a
+// sequence that had stopped (its round does nothing), with and without penalties (the reply counted) and the drafts'
+// confidence; 1, 8 and 11 sequences (more than a launch takes: launches in turn).  And each sequence's entry and
+// parameters against ops::accepted_drafts and ops::reply_ends on the host.
+void test_inkling2_accept_seqs() {
+  std::printf("inkling2 accept_seqs\n");
+  constexpr int kVocab = 97, kStopA = 90, kStopB = 91;
+  struct Spec {
+    DevParams p{};
+    DevGen g{};
+    std::vector<int> drafts, choice;
+    int width = 0;
+    bool conf = false;
+  };
+  struct State {
+    DevParams* P;
+    DevGen* G;
+    int *drafts, *choice, *count, *seen, *n_seen;
+    flyx_round_result* ring;
+    float *prob, *margin;
+  };
+  for (int n : {1, 8, 11}) {
+    seed("inkling2_accept_seqs", n);
+    std::vector<Spec> specs(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      Spec& q = specs[size_t(i)];
+      q.width = (i * 5 + n) % FLYX_MAX_ROWS;
+      q.p.position = 100 + 37 * i;
+      q.p.anchor = 3 + i;
+      q.p.round = 2 + i;
+      q.p.last_n = i % 3;
+      q.p.last_slot = flyx_round_slot(q.p.round - 1);
+      q.p.last_round = q.p.round - 1;
+      q.p.start = q.p.position - 1 - q.p.last_n;
+      q.p.seq_no = 5ull + 3ull * static_cast<unsigned long long>(i);
+      q.p.stopped = i % 7 == 5;
+      q.g.n_stop = 2;
+      q.g.stop[0] = kStopA;
+      q.g.stop[1] = kStopB;
+      q.g.limit = i % 4 == 3 ? q.p.position + 2 : 0;
+      q.g.max_ctx = 4096;
+      q.g.presence = i % 2 ? 0.5f : 0.f;
+      q.g.frequency = i % 3 == 1 ? 0.25f : 0.f;
+      q.conf = i % 2 == 0;
+      const int w = q.width, taken = (i * 3) % (w + 1);  // the drafts that match their rows' choices
+      q.choice.resize(size_t(w) + 1);
+      q.drafts.resize(size_t(std::max(w, 1)));
+      for (int r = 0; r <= w; ++r) q.choice[size_t(r)] = int(rng() % 89);
+      if (i % 5 == 2 && w >= 2) q.choice[1] = kStopA;  // a stop token among the rows' choices
+      if (i % 5 == 4) q.choice[size_t(w)] = kStopB;    // and as the last row's
+      for (int r = 0; r < w; ++r)
+        q.drafts[size_t(r)] = r < taken ? q.choice[size_t(r)] : (q.choice[size_t(r)] + 1 + int(rng() % 80)) % 89;
+    }
+    std::vector<uint8_t> ring0(sizeof(flyx_round_result) * kRing);
+    for (size_t b = 0; b < ring0.size(); ++b) ring0[b] = static_cast<unsigned char>(b * 37 + 11);
+    const std::vector<float> conf0 = as_f32(randv(FLYX_MAX_ROWS, 1.0));
+    State st[2][11];
+    for (int copy : {0, 1})
+      for (int i = 0; i < n; ++i) {
+        const Spec& q = specs[size_t(i)];
+        State& d = st[copy][i];
+        d.P = up_raw(std::vector<DevParams>{q.p});
+        d.G = up_raw(std::vector<DevGen>{q.g});
+        d.drafts = up_raw(q.drafts);
+        d.choice = up_raw(q.choice);
+        std::vector<int> count(kVocab, 0), seen(kVocab, -1), n_seen{2};
+        count[size_t(q.choice[0])] = 2;  // a reply that has two tokens already
+        seen[0] = q.choice[0];
+        count[88] = 1;
+        seen[1] = 88;
+        if (q.choice[0] == 88) count[88] = 3, n_seen[0] = 1;
+        d.count = up_raw(count);
+        d.seen = up_raw(seen);
+        d.n_seen = up_raw(n_seen);
+        d.ring = dev<flyx_round_result>(kRing);
+        CK(cudaMemcpy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
+        d.prob = up_raw(conf0);
+        d.margin = up_raw(conf0);
+      }
+    std::vector<AcceptSeq> table(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      const Spec& q = specs[size_t(i)];
+      const State& a = st[0][i];
+      const State& b = st[1][i];
+      accept(a.P, a.G, a.drafts, a.choice, q.width, a.ring, Reply{a.count, a.seen, a.n_seen}, 0,
+             q.conf ? a.prob : nullptr, q.conf ? a.margin : nullptr);
+      table[size_t(i)] = {b.P, b.G, b.drafts, b.choice, b.ring, Reply{b.count, b.seen, b.n_seen},
+                          q.conf ? b.prob : nullptr, q.conf ? b.margin : nullptr, q.width};
+    }
+    accept_seqs(table.data(), n, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> got[2];
+    for (int copy : {0, 1})
+      for (int i = 0; i < n; ++i) {
+        const State& d = st[copy][i];
+        for (const auto& part : {device_bytes(d.P, sizeof(DevParams)), device_bytes(d.ring, ring0.size()),
+                                 device_bytes(d.count, kVocab * sizeof(int)),
+                                 device_bytes(d.seen, kVocab * sizeof(int)), device_bytes(d.n_seen, sizeof(int))})
+          got[copy].insert(got[copy].end(), part.begin(), part.end());
+      }
+    const std::string tag = std::to_string(n) + " sequences";
+    seqs_expect("accept_seqs == a launch a sequence, " + tag, got[1] == got[0]);
+    bool model = true;
+    for (int i = 0; i < n; ++i) {
+      const Spec& q = specs[size_t(i)];
+      const State& d = st[1][i];
+      DevParams p{};
+      CK(cudaMemcpy(&p, d.P, sizeof p, cudaMemcpyDeviceToHost));
+      std::vector<flyx_round_result> ring(kRing);
+      CK(cudaMemcpy(ring.data(), d.ring, ring0.size(), cudaMemcpyDeviceToHost));
+      const flyx_round_result& e = ring[size_t((q.p.seq_no + 1) % kRing)];
+      const std::vector<int> count = down_i(d.count, kVocab);
+      model = model && p.seq_no == q.p.seq_no + 1 && e.seq_no == p.seq_no;
+      if (q.p.stopped) {
+        model = model && p.noop == 1 && e.stopped == 1 && p.position == q.p.position && e.position == q.p.position &&
+                e.n_tokens == 0;
+        continue;
+      }
+      const int w = q.width, a = ops::accepted_drafts(q.drafts.data(), q.choice.data(), w, q.g.stop, q.g.n_stop);
+      const int ends = ops::reply_ends(q.choice[size_t(a)], q.p.position + a + 1, q.g.limit, q.g.max_ctx, q.g.stop,
+                                       q.g.n_stop);
+      model = model && p.noop == 0 && e.n_tokens == a + 1 && e.n_accepted == a && e.n_drafts == w &&
+              p.last_n == a && p.start == q.p.position && p.position == q.p.position + a + 1 &&
+              p.anchor == q.choice[size_t(a)] && p.round == q.p.round + 1 && p.last_round == q.p.round &&
+              p.last_slot == flyx_round_slot(q.p.round) && p.stopped == ends && e.stopped == ends &&
+              e.position == p.position;
+      const bool counted = q.g.presence != 0.f || q.g.frequency != 0.f;
+      std::vector<int> want(kVocab, 0);
+      want[size_t(q.choice[0])] = 2;
+      want[88] = q.choice[0] == 88 ? 3 : 1;
+      for (int r = 0; r <= a; ++r) {
+        model = model && e.tokens[r] == q.choice[size_t(r)];
+        if (counted) ++want[size_t(q.choice[size_t(r)])];
+      }
+      for (int r = 0; r < w; ++r) model = model && e.drafts[r] == q.drafts[size_t(r)] && e.parents[r] == r - 1;
+      for (int r = 0; r < w && q.conf; ++r)
+        model = model && e.draft_prob[r] == conf0[size_t(r)] && e.draft_margin[r] == conf0[size_t(r)];
+      model = model && count == want;
+    }
+    seqs_expect("accept_seqs: each sequence's entry, parameters and counts as ops::accepted_drafts and "
+                "ops::reply_ends give them, " + tag, model);
+    for (int copy : {0, 1})
+      for (int i = 0; i < n; ++i) {
+        const State& d = st[copy][i];
+        for (void* p : std::initializer_list<void*>{d.P, d.G, d.drafts, d.choice, d.count, d.seen, d.n_seen, d.ring,
+                                                    d.prob, d.margin})
+          CK(cudaFree(p));
+      }
+  }
+}
+
 // shortconv_fold_seqs: a round's commit of several sequences in one launch against shortconv_fold a sequence, byte
 // for byte: every window slot of every layer of every sequence.  1, 5, 16 and 19 sequences (more than a launch
 // takes: launches in turn) of 3 layers of 448 channels, their last rounds from different slots, 1 to 16 accepted rows
