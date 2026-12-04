@@ -813,6 +813,7 @@ HostMemory host_memory() {
         pm2.WorkingSetSize > pm2.PrivateWorkingSetSize ? pm2.WorkingSetSize - pm2.PrivateWorkingSetSize : 0;
     m.process_shmem = std::min<uint64_t>(pm2.SharedCommitUsage, shared_ws);
     m.process_file = shared_ws - m.process_shmem;
+    m.process_commit = pm2.PrivateUsage;
   } else {
     PROCESS_MEMORY_COUNTERS_EX pm{};
     pm.cb = sizeof(pm);
@@ -820,6 +821,7 @@ HostMemory host_memory() {
       m.process_rss = pm.WorkingSetSize;
       m.process_anon = std::min<uint64_t>(pm.PrivateUsage, pm.WorkingSetSize);
       m.process_file = pm.WorkingSetSize - m.process_anon;
+      m.process_commit = pm.PrivateUsage;
     }
   }
   return m;

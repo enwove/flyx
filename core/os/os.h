@@ -230,7 +230,11 @@ struct HostMemory {
   uint64_t process_rss = 0;                     // process resident set (Linux VmRSS / Windows WorkingSetSize)
   uint64_t process_anon = 0;                    // process private resident bytes (Linux RssAnon / Windows PrivateWorkingSetSize)
   uint64_t process_file = 0;                    // process file-backed resident bytes (Linux RssFile / Windows shared file WS)
-  uint64_t process_shmem = 0;                   // process shared resident bytes (Linux RssShmem / Windows SharedCommitUsage)
+  // process shared resident bytes (Linux RssShmem / Windows SharedCommitUsage, at most the shared working set, which also
+  // holds a mapped file's pages)
+  uint64_t process_shmem = 0;
+  // process commit charge (Windows PrivateUsage: private and page-locked memory, never a mapped file's pages; 0 unknown)
+  uint64_t process_commit = 0;
   bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
   uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
   uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)

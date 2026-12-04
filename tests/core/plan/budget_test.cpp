@@ -2077,38 +2077,44 @@ int main() {
             "Windows observe_first_session subtracts mapped K/V from process_anon instead of recording 10.2 GiB extra");
     }
 
-    // Windows showing a process's pinned pages in its shared working set only in part (Qwen4-35B UD-Q5_K_XL on an
-    // RTX 5070 Ti, driver 610.88: 4.58 of 13.77 GB pinned there, the private working set 95 MB down, the machine's
-    // available memory 14.76 GB down): under half the pinned bytes, so the counters cannot take all of them, and the
-    // open's runtime is what the machine lost past the weights (0.91 GB), not the 4.5 GB the shared part shows.
+    // Windows after an open that pinned 13.5 GB of expert pages and read a 27 GB model file through a mapping (Qwen4-35B
+    // UD-Q5_K_XL on an RTX 5070 Ti, driver 610.88, as measured): the shared commit holds the pins, the shared working
+    // set 5.7 GB of the file's pages, so process_shmem (the shared commit, at most the shared working set) grew by the
+    // file's pages, under half the pins.  The counters booked 5.6 GB as runtime; the process's commit grew by the
+    // weights and 1.2 GB, and a mapped file's pages are charged none.
     {
       os::HostMemory before;
       before.total = before.host_total = 32 * kGiB;
-      before.available = before.host_available = 15048 * kMiB;
-      before.process_anon = 320 * kMiB;
+      before.available = before.host_available = 15061 * kMiB;
+      before.process_anon = 319 * kMiB;
       before.process_shmem = 5 * kMiB;
-      before.process_rss = before.process_anon + before.process_shmem;
-      constexpr uint64_t kPinned = 13774 * kMiB, kPageable = 70 * kMiB;
+      before.process_file = 251 * kMiB;
+      before.process_rss = before.process_anon + before.process_shmem + before.process_file;
+      before.process_commit = 864 * kMiB;
+      constexpr uint64_t kPinned = 13522 * kMiB, kPageable = 70 * kMiB;
       os::HostMemory after = before;
-      after.available = after.host_available = 293 * kMiB;
+      after.available = after.host_available = 355 * kMiB;
       after.process_anon = 225 * kMiB;
-      after.process_shmem = 4579 * kMiB;
+      after.process_shmem = 5695 * kMiB;
+      after.process_file = 0;
       after.process_rss = after.process_anon + after.process_shmem;
+      after.process_commit = 15674 * kMiB;
       plan::HostKeepProfile prof;
       plan::observe_open(&prof, before, after, kPinned, kPageable);
-      const uint64_t lost_past_weights = (15048 - 293 - 13774 - 70) * kMiB;
-      check(prof.load_runtime_growth == lost_past_weights && prof.attempt_open_growth == lost_past_weights,
-            "Windows observe_open with pinned pages partly in the shared working set: runtime growth no more than the "
-            "machine lost past the weights (0.91 GB, not the 4.5 GB in the counters)");
-      // A later open whose counters hold no part of its pins keeps its own runtime as before.
+      const uint64_t commit_past_weights = (15674 - 864 - 13522 - 70) * kMiB;
+      check(prof.load_runtime_growth == commit_past_weights && prof.attempt_open_growth == commit_past_weights,
+            "Windows observe_open with a mapped file's pages in the shared working set: runtime growth is the commit "
+            "past the weights (1.2 GB), not the 5.6 GB the working set counters show");
+      // A commit that does not hold the pins says nothing about them: the counters' runtime as before.
       os::HostMemory after2 = before;
       after2.process_anon += 300 * kMiB;
       after2.process_rss += 300 * kMiB;
-      after2.available = after2.host_available = before.host_available - kPinned - kPageable - 300 * kMiB;
+      after2.process_commit += 300 * kMiB;
       plan::HostKeepProfile prof2;
       plan::observe_open(&prof2, before, after2, kPinned, kPageable);
       check(prof2.load_runtime_growth == 230 * kMiB,
-            "observe_open whose counters hold no pins keeps the counters' runtime (300 MiB less the 70 MiB pageable)");
+            "observe_open whose commit does not hold the pins keeps the counters' runtime (300 MiB less the 70 MiB "
+            "pageable)");
     }
 
     // Linux < 5.18 cgroup v2 (e.g. Linux 5.15) omits `kernel` from memory.stat, yet still charges cuMemCreate(HOST)
