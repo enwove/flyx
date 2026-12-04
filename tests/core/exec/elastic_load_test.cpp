@@ -115,6 +115,8 @@ uint64_t g_session_host_bytes = 0;  // host memory every session keeps (its chec
 // A QSA model's session (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes): a round's reads into the QSA layers'
 // device caches and a prompt row's (0: the backend's).
 uint64_t g_seq_qsa_round_bytes = 0, g_seq_qsa_prompt_bytes = 0;
+int g_est_ple_placement = 0;  // when set, the estimate's PLE placement (FLYX_PLE_*)
+int g_open_ple = -1;          // the PLE placement the last open was given
 uint64_t g_qsa_host_row = 0;
 int g_mock_cpu_expert_token = 0;  // positive only while checking the tokens of a particular CPU split
 std::vector<int32_t> g_seen_dw;
@@ -478,6 +480,7 @@ int hook_estimate_load(const flyx_model_desc* desc, const flyx_open_options* opt
     out->session_row_bytes = g_seq_row_bytes;
   }
   out->comfort_margin_bytes = total_vram > 0 ? (1536ull << 20) : 0;
+  if (g_est_ple_placement) out->ple_placement = g_est_ple_placement;
   return 0;
 }
 
@@ -496,6 +499,7 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_used_experts = opts->gpu_experts_plus_one;
   g_used_layers = opts->gpu_layers_plus_one;
   g_open_round_rows = opts->round_rows;
+  g_open_ple = opts->ple_placement;
   g_open_mapped = !g_q8x_cpu_path && g_used_experts != 0 && int(g_used_experts) - 1 < g_model_experts;
   g_layer_experts.assign(4, g_used_experts ? std::min(int(g_used_experts) - 1, g_model_experts) : g_model_experts);
   if (g_warm_open && g_open_mapped && g_layer_experts[0] > 0) --g_layer_experts[0], ++g_layer_experts[1];
@@ -1145,6 +1149,8 @@ void reset_hooks() {
   g_session_host_bytes = 0;
   g_seq_qsa_round_bytes = g_seq_qsa_prompt_bytes = 0;
   g_qsa_host_row = 0;
+  g_est_ple_placement = 0;
+  g_open_ple = -1;
   g_session_bytes = 0;
   g_est_runtime = false;
   g_est_ctx.clear();
@@ -2553,6 +2559,23 @@ void qsa_drafter_arithmetic(const std::string& model, flyx_backend_api& delegate
 // fit again) shed further with it kept.  It goes, reported skipped at the split prompt lookup alone loads at, only
 // where no split holds it, or where the caller fixed the split (--gpu-experts: no expert moves for it, step_down's step
 // 4 as before).
+// An automatic PLE placement stays the backend's to resolve (bug hunt A, 6): where the estimate puts the table in host
+// memory, the open still says auto, so a bind that cannot pin it reads it from its file (the backend's fallback for
+// auto's choice) instead of copying the whole table into pageable memory.  A placement the caller names goes as named.
+void qsa_ple_auto(const std::string& model) {
+  for (const int asked : {int(FLYX_PLE_AUTO), int(FLYX_PLE_HOST)}) {
+    auto eo = pass_width_setup(4096);
+    eo.ple_placement = asked;
+    g_est_ple_placement = FLYX_PLE_HOST;
+    std::string err;
+    Engine e;
+    const bool loaded = e.load(model, eo, &err);
+    check(loaded && g_open_ple == asked,
+          "a PLE table the estimate puts in host memory opens as " + std::string(asked ? "named" : "auto") +
+              " (asked " + std::to_string(asked) + ", opened " + std::to_string(g_open_ple) + "): " + err);
+  }
+}
+
 void qsa_default_mtp(const std::string& model) {
   enum class Case { kept, oom, refit, no_split, pinned };
   for (const auto scenario : {Case::kept, Case::oom, Case::refit, Case::no_split, Case::pinned}) {
@@ -7299,6 +7322,7 @@ int main(int argc, char** argv) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
     qsa_default_mtp(model);
+    qsa_ple_auto(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);

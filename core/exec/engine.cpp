@@ -3971,16 +3971,21 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     plan::KvTiers attempt_tiers = tiers;
     auto oo = make_open_options(*model_);
     if (ple) {
+      int placed = oo.ple_placement;
       if (oo.ple_placement == FLYX_PLE_AUTO) {
         flyx_load_estimate est{};
         uint64_t free = 0, total = 0;
         query_vram(&free, &total);
         if (api_->estimate_load && api_->estimate_load(&model_->desc(), &oo, free, total, &est) != 0)
           return *err = std::string("PLE placement: ") + api_->last_error(), false;
-        oo.ple_placement = est.ple_placement ? est.ple_placement :
+        placed = est.ple_placement ? est.ple_placement :
             interfaces::host_ple_placement(ple->nbytes, ple->read_at != nullptr, oo.ple_host_room, oo.ple_hot_bytes);
+        // Auto's host placement stays auto's for the open (the backend resolves it from the same estimate): a bind
+        // that cannot pin the table then reads it from its file, where a named HOST copies it whole into pageable
+        // memory (its size again in commit, or a failed load).
+        if (placed != FLYX_PLE_HOST) oo.ple_placement = placed;
       }
-      if (oo.ple_placement == FLYX_PLE_GPU || oo.ple_placement == FLYX_PLE_HOST) ahead.start(file_);
+      if (placed == FLYX_PLE_GPU || placed == FLYX_PLE_HOST) ahead.start(file_);
     }
 
     std::string attempt_err;
