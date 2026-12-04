@@ -2822,10 +2822,13 @@ void free_experts(const ExpertMat& w) {
 // Whole-expert tasks (option moe_expert_tasks: k_moe_blocks_q8_expert) against each row alone, the one-row kernel's
 // bits: NVFP4's planes in 8 bits and Q8_0, K of one to four units a lane (96: lanes without a unit; 1152 and 2304:
 // lanes of one unit more than the others; 4096), rounds of 2 to 48 rows whose experts have from one pair to one in
-// every row (33 and 48 rows: more than the 32 pairs of a task), raw gate|up, fused SiTU in float32 and bf16, each
-// pair's down row and the weighted sum; odd widths, so the last warp and column group are partly filled (and a task
-// in two slots has an odd count of column blocks to share), and padding after every output row, which no kernel may
-// write.
+// every row (33 and 48 rows: more than the 32 pairs of a task), raw gate|up, the fused activation in float32 and
+// bf16 (SiTU and SwiGLU, each as tanhf and __expf give it and as situ_exact.h does: moe_situ=exact, an NVFP4 expert
+// file's rounds; from stacked gate|up rows and from gate and up stored apart), each pair's down row and the weighted
+// sum; odd widths, so the last warp and column group are partly filled (and a task in two slots has an odd count of
+// column blocks to share), and padding after every output row, which no kernel may write.  Then a bank that leaves
+// pairs out against the dp4a tile, more experts than the grouping kernels' threads in rounds of 64 rows, and the
+// tables' rules.
 void test_moe_expert_tasks() {
   constexpr int R = 48, E = 15, top_k = 4, I = 35, H = 37;
   constexpr int ld_down = H + 5;
@@ -2844,6 +2847,8 @@ void test_moe_expert_tasks() {
   float* weights = up(randv(ids.size(), 0.5));
   float* scales =
       up({0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875, 1.125, 0.375, 2.0, 0.0625, 1.75, 0.3125, 0.9375});
+  float* up_scales =
+      up({1.375, 0.5, 0.1875, 0.75, 2.5, 1.0, 0.625, 0.4375, 1.625, 0.875, 0.25, 1.125, 0.5625, 3.0, 0.6875});
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
     const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
     const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
@@ -2866,6 +2871,8 @@ void test_moe_expert_tasks() {
       float* pairs_out = dev<float>(ids.size() * H);
       float* sum_out = dev<float>(size_t(R) * ld_down);
       const ExpertMat gu = random_experts(dtype, E, 2 * I, K, scales), dn = random_experts(dtype, E, H, K, scales);
+      seed("inkling2_moe_expert_tasks_apart", dtype * 8192 + K);
+      const ExpertMat gate = random_experts(dtype, E, I, K, scales), up_w = random_experts(dtype, E, I, K, up_scales);
       KernelOptions base_opts{};
       if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       base_opts.moe_expert_tasks = 0;
@@ -2880,13 +2887,15 @@ void test_moe_expert_tasks() {
       {
         const ExpertMat view = nvfp4 ? nvfp4_q8_view(gu) : gu;
         const bool takes = moe_expert_tasks(launch, view, 2, K) && !moe_expert_tasks(launch, view, 1, K) &&
+                           moe_expert_tasks(launch, view, FLYX_MAX_WIDE_ROWS, K) &&
+                           !moe_expert_tasks(launch, view, FLYX_MAX_WIDE_ROWS + 1, K) &&
                            !moe_expert_tasks(base_launch, view, 16, K) && !moe_expert_tasks(launch, view, 2, 4128);
-        std::printf("  %-4s MoE %s K=%d: whole-expert tasks from two rows on, K up to 4096\n", takes ? "ok" : "FAIL",
-                    name, K);
+        std::printf("  %-4s MoE %s K=%d: whole-expert tasks from two rows to %d, K up to 4096\n", takes ? "ok" : "FAIL",
+                    name, K, FLYX_MAX_WIDE_ROWS);
         g_fail += !takes;
       }
       // Each with every task in one slot, and with the tasks of 2 and of 5 pairs or more in two (moe_expert_spread).
-      auto check = [&](const char* op, int words_per_row, int max_rows, auto run) {
+      auto check = [&](const std::string& op, int words_per_row, int max_rows, auto run) {
         float* alone = dev<float>(R * words_per_row);
         float* got = dev<float>(R * words_per_row);
         CK(cudaMemset(alone, 0xff, R * words_per_row * sizeof(float)));
@@ -2909,20 +2918,39 @@ void test_moe_expert_tasks() {
         CK(cudaFree(alone));
         CK(cudaFree(got));
       };
-      for (bool fused : {false, true}) {
-        const int ld = (fused ? I : 2 * I) + 5;
-        check(fused ? "SiTU" : "gate|up", top_k * ld, R, [&](int r, int rows, const Launch& L, float* out) {
-          moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, fused,
-                      out, ld, &sc, L);
+      check("gate|up", top_k * (2 * I + 5), R, [&](int r, int rows, const Launch& L, float* out) {
+        moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, false,
+                    out, 2 * I + 5, &sc, L);
+      });
+      struct Act {
+        int situ;
+        float beta, linear_beta;
+        const char* name;
+      };
+      for (const Act& a : {Act{kSituFast, 6.f, 8.f, "SiTU"}, Act{kSituExact, 6.f, 8.f, "exact SiTU"},
+                           Act{kSituFast, 0.f, 0.f, "SwiGLU"}, Act{kSituExact, 0.f, 0.f, "exact SwiGLU"}}) {
+        base_opts.moe_situ = options.moe_situ = a.situ;
+        check(a.name, top_k * (I + 5), R, [&](int r, int rows, const Launch& L, float* out) {
+          moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K,
+                      MoeAct{FLYX_MOE_SITU, a.beta, a.linear_beta}, true, out, I + 5, &sc, L);
+        });
+        // Gate and up stored apart (Qwen4Exp's experts): fused in rounds of 16 rows or fewer.
+        check(std::string(a.name) + ", gate and up apart", top_k * (I + 5), FLYX_MAX_ROWS,
+              [&](int r, int rows, const Launch& L, float* out) {
+                moe_gate_up(x + r * ldx, ldx, gate, eidx + r * top_k, rows, top_k, I, K,
+                            MoeAct{FLYX_MOE_SITU, a.beta, a.linear_beta}, true, out, I + 5, &sc, L, false, nullptr,
+                            nullptr, &up_w);
+              });
+        // Four bf16 slots of I values a row are 2 I 32-bit words: the stored bf16 bits.  (A round's staged rows: 16
+        // rows or fewer.)
+        check(std::string("BF16 ") + a.name, 2 * I, FLYX_MAX_ROWS, [&](int r, int rows, const Launch& L, float* out) {
+          moe_stage_q8(x + r * ldx, ldx, K, rows, sc, moe_q8_mins(gu), L.st);
+          moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K,
+                      MoeAct{FLYX_MOE_SITU, a.beta, a.linear_beta}, true, nullptr, I, &sc, L, true,
+                      reinterpret_cast<bf16*>(out));
         });
       }
-      // Four bf16 slots of I values a row are 2 I 32-bit words: the stored bf16 bits.  (A round's staged rows: 16
-      // rows or fewer.)
-      check("BF16 SiTU", 2 * I, FLYX_MAX_ROWS, [&](int r, int rows, const Launch& L, float* out) {
-        moe_stage_q8(x + r * ldx, ldx, K, rows, sc, moe_q8_mins(gu), L.st);
-        moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true,
-                    nullptr, I, &sc, L, true, reinterpret_cast<bf16*>(out));
-      });
+      base_opts.moe_situ = options.moe_situ = kSituFast;
       for (bool per_expert : {true, false}) {
         check(per_expert ? "down experts" : "down sum", per_expert ? top_k * H : ld_down, R,
               [&](int r, int rows, const Launch& L, float* out) {
@@ -2931,6 +2959,45 @@ void test_moe_expert_tasks() {
                 moe_down(down_x + r * top_k * ldx, ldx, dn, eidx + r * top_k, weights + r * top_k, rows, top_k, H, K,
                          per_expert ? sum_out : out, ld_down, false, &down_sc, L);
               });
+      }
+      // A bank of every expert that leaves pairs out (ids of -1: the hybrid cold experts' pairs, the CPU's), the down
+      // GEMM over the gate|up GEMM's tiles and its pairs left for a later reduction: the dp4a tile's bits pair for
+      // pair, the pairs left out and everything past the rows untouched.
+      {
+        std::vector<int> some = ids;
+        for (size_t p = 1; p < some.size(); p += 3) some[p] = -1;
+        int* bank_ids = dev<int>(some.size());
+        CK(cudaMemcpy(bank_ids, some.data(), some.size() * sizeof(int), cudaMemcpyHostToDevice));
+        const BankRange every{0, E};
+        const size_t act_words = size_t(R) * top_k * (I + 5), pair_words = size_t(R) * top_k * H;
+        float* acts[2] = {dev<float>(act_words), dev<float>(act_words)};
+        float* pairs[2] = {dev<float>(pair_words), dev<float>(pair_words)};
+        for (int spread : {0, 2, 5}) {
+          options.moe_expert_spread = spread;
+          for (int rows : {2, 5, 16, 33, R}) {
+            for (int whole = 0; whole < 2; ++whole) {  // the dp4a tile's tasks, then whole experts
+              const Launch& L = whole ? launch : base_launch;
+              CK(cudaMemset(acts[whole], 0xff, act_words * sizeof(float)));
+              CK(cudaMemset(pairs[whole], 0xff, pair_words * sizeof(float)));
+              MoeScratch down_sc = sc;
+              down_sc.down_buf = pairs[whole];
+              const int grouped = moe_bank_gate_up(x, ldx, gu, bank_ids, rows, top_k, I, K,
+                                                   MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, acts[whole], I + 5, &sc, L,
+                                                   false, nullptr, every);
+              moe_bank_down(down_x, ldx, dn, bank_ids, weights, rows, top_k, H, K, sum_out, ld_down, false, &down_sc,
+                            L, nullptr, grouped, BankDispatch{every, true});
+            }
+            const std::string at = std::string("MoE ") + name + " K=" + std::to_string(K) + " a bank's pairs, R=" +
+                                   std::to_string(rows) +
+                                   (spread ? ", two slots from " + std::to_string(spread) + " pairs" : std::string());
+            expect_device_bits(at + ": SiTU, whole-expert tasks vs the tile", acts[1], acts[0],
+                               size_t(rows) * top_k * (I + 5));
+            expect_device_bits(at + ": down pairs over the gate|up tiles, whole-expert tasks vs the tile", pairs[1],
+                               pairs[0], size_t(rows) * top_k * H);
+          }
+        }
+        options.moe_expert_spread = 0;
+        for (void* p : std::initializer_list<void*>{bank_ids, acts[0], acts[1], pairs[0], pairs[1]}) CK(cudaFree(p));
       }
       // The gate|up GEMM's tiles handed to a down GEMM of another format (moe_gate_up's return as moe_down's
       // `grouped`): bf16 experts' and, after Q8_0 gate|up, NVFP4's on the tensor cores, in rounds of 16 rows or fewer.
@@ -2987,13 +3054,156 @@ void test_moe_expert_tasks() {
         free_experts(dn16);
         free_experts(dn4);
       }
-      for (const ExpertMat& w : {gu, dn}) free_experts(w);
+      for (const ExpertMat& w : {gu, dn, gate, up_w}) free_experts(w);
       for (void* p : std::initializer_list<void*>{x, down_x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                                   pairs_out, sum_out})
         CK(cudaFree(p));
     }
   }
-  for (void* p : std::initializer_list<void*>{eidx, weights, scales}) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{eidx, weights, scales, up_scales}) CK(cudaFree(p));
+
+  // More experts than the rounds' grouping kernel has threads (300: two a thread) in a round of 64 rows, where an
+  // expert in every row makes two full tasks; and with 17 experts a row more pairs than that kernel takes (1,088:
+  // the prompt passes' grouping kernel, option moe_group_wide).  Each row's bits alone, and task slots in parts
+  // exactly where a spread asks for them.
+  {
+    constexpr int E2 = 300, R2 = 64, K2 = 96, I2 = 19, H2 = 21, ldx = K2 + 3, ld_down2 = H2 + 5;
+    std::vector<float> gains(E2);
+    for (int e = 0; e < E2; ++e) gains[size_t(e)] = 0.25f + float(e % 13) / 8.f;
+    float* scales2 = dev<float>(E2);
+    CK(cudaMemcpy(scales2, gains.data(), gains.size() * sizeof(float), cudaMemcpyHostToDevice));
+    for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+      const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+      const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
+      for (int top2 : {4, 17}) {
+        seed("inkling2_moe_expert_tasks_many", dtype, top2);
+        const size_t M2 = size_t(R2) * top2;
+        // Expert 0 in every row; experts 1..4 sixteen rows each; the others one to a few rows.
+        std::vector<int> ids2(M2);
+        for (int r = 0; r < R2; ++r) {
+          ids2[size_t(r) * top2] = 0;
+          ids2[size_t(r) * top2 + 1] = 1 + r % 4;
+          for (int k = 2; k < top2; ++k) ids2[size_t(r) * top2 + k] = 5 + (r * 7 + k * 13) % 295;
+        }
+        int* eidx2 = dev<int>(M2);
+        CK(cudaMemcpy(eidx2, ids2.data(), M2 * sizeof(int), cudaMemcpyHostToDevice));
+        float* weights2 = up(randv(M2, 0.5));
+        float* x2 = up(randv(size_t(R2) * ldx, 0.125));
+        float* down_x2 = up(randv(M2 * ldx, 0.125));
+        MoeScratch sc{};
+        sc.chunk_rows = R2;
+        sc.max_experts = E2;
+        sc.max_top_k = top2;
+        sc.pairs = dev<int>(M2);
+        sc.tasks = dev<MoeTask>(M2);
+        sc.n_tasks = dev<int>(1);
+        sc.stage_elems = M2 * K2;
+        sc.q8_a = dev<int8_t>(sc.stage_elems);
+        sc.q8_d = dev<float>(sc.stage_elems / 32);
+        sc.q8_s = dev<float>(sc.stage_elems / 16);
+        float* pairs_out = dev<float>(M2 * H2);
+        const ExpertMat gu = random_experts(dtype, E2, 2 * I2, K2, scales2);
+        const ExpertMat dn = random_experts(dtype, E2, H2, K2, scales2);
+        KernelOptions base_opts{};
+        if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+        base_opts.moe_expert_tasks = 0;
+        base_opts.moe_group_wide = true;
+        Launch base_launch = TL;
+        base_launch.opt = &base_opts;
+        base_launch.round_rows = true;
+        KernelOptions options = base_opts;
+        options.moe_expert_tasks = 2;
+        Launch launch = base_launch;
+        launch.opt = &options;
+        auto check = [&](const std::string& op, int words_per_row, auto run) {
+          float* alone = dev<float>(size_t(R2) * words_per_row);
+          float* got = dev<float>(size_t(R2) * words_per_row);
+          const size_t words = size_t(R2) * words_per_row;
+          CK(cudaMemset(alone, 0xff, words * sizeof(float)));
+          for (int r = 0; r < R2; ++r) run(r, 1, base_launch, alone + size_t(r) * words_per_row);
+          for (int spread : {0, 2, 5}) {
+            options.moe_expert_spread = spread;
+            CK(cudaMemset(got, 0xff, words * sizeof(float)));
+            run(0, R2, launch, got);
+            const std::string at = std::string("MoE ") + name + " " + std::to_string(E2) + " experts, " +
+                                   std::to_string(top2) + " a row, " + op + " whole-expert tasks R=" +
+                                   std::to_string(R2) +
+                                   (spread ? ", two slots from " + std::to_string(spread) + " pairs" : std::string());
+            expect_device_bits(at + " vs default R=1", got, alone, words);
+            int n = 0;
+            CK(cudaMemcpy(&n, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+            const int held = std::clamp(n, 0, int(M2));  // the scratch's room
+            std::vector<MoeTask> tasks(static_cast<size_t>(held) + 1);
+            CK(cudaMemcpy(tasks.data(), sc.tasks, size_t(held) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+            int in_parts = 0;
+            for (int t = 0; t < held; ++t) in_parts += (tasks[size_t(t)].nb >> kMoeTaskPartsShift) != 0;
+            const bool slots = n > 0 && n <= int(M2) && (spread ? in_parts > 0 : in_parts == 0);
+            std::printf("  %-4s %s: %d task slots, %d of tasks in two\n", slots ? "ok" : "FAIL", at.c_str(), n,
+                        in_parts);
+            g_fail += !slots;
+          }
+          options.moe_expert_spread = 0;
+          CK(cudaFree(alone));
+          CK(cudaFree(got));
+        };
+        check("gate|up", top2 * (2 * I2 + 5), [&](int r, int rows, const Launch& L, float* out) {
+          moe_gate_up(x2 + r * ldx, ldx, gu, eidx2 + r * top2, rows, top2, I2, K2, MoeAct{FLYX_MOE_SITU, 6.f, 8.f},
+                      false, out, 2 * I2 + 5, &sc, L);
+        });
+        check("SiTU", top2 * (I2 + 5), [&](int r, int rows, const Launch& L, float* out) {
+          moe_gate_up(x2 + r * ldx, ldx, gu, eidx2 + r * top2, rows, top2, I2, K2, MoeAct{FLYX_MOE_SITU, 6.f, 8.f},
+                      true, out, I2 + 5, &sc, L);
+        });
+        check("down sum", ld_down2, [&](int r, int rows, const Launch& L, float* out) {
+          MoeScratch down_sc = sc;
+          down_sc.down_buf = pairs_out;
+          moe_down(down_x2 + size_t(r) * top2 * ldx, ldx, dn, eidx2 + r * top2, weights2 + r * top2, rows, top2, H2,
+                   K2, out, ld_down2, false, &down_sc, L);
+        });
+        for (const ExpertMat& w : {gu, dn}) free_experts(w);
+        for (void* p : std::initializer_list<void*>{eidx2, weights2, x2, down_x2, sc.pairs, sc.tasks, sc.n_tasks,
+                                                    sc.q8_a, sc.q8_d, sc.q8_s, pairs_out})
+          CK(cudaFree(p));
+      }
+    }
+    CK(cudaFree(scales2));
+  }
+
+  // The tables' rules: only for the block types the kernel is compiled for and within what the options take; and a
+  // GPU whose table names a rule takes whole experts from exactly its rows on.
+  {
+    namespace t = tables;
+    int bad = 0, rules = 0;
+    auto check_type = [&](int tuning, int dtype, const char* type) {
+      const int di = t::ggml_type_index(dtype);
+      if (di < 0) return;
+      const int from = t::kMoeExpertTasks[tuning][di], spread = t::kMoeExpertSpread[tuning][di];
+      rules += from != 0;
+      const bool in_range = (from == 0 || (moe_expert_tasks_type(dtype) && from >= 2 && from <= FLYX_MAX_WIDE_ROWS)) &&
+                            (spread == 0 || (from != 0 && spread >= kMoeExpertParts && spread <= kMoeExpertRows));
+      ExpertMat w{};
+      w.blk.data = reinterpret_cast<const uint8_t*>(&w);  // a packed 8-bit matrix of the type: never read
+      w.blk.dtype = dtype;
+      w.blk.q8 = true;
+      KernelOptions by_table{};
+      by_table.tuning = tuning;
+      Launch L = TL;
+      L.opt = &by_table;
+      bool answers = true;
+      for (int rows = 1; rows <= FLYX_MAX_WIDE_ROWS + 1; ++rows)
+        answers = answers && moe_expert_tasks(L, w, rows, 2304) ==
+                                 (from > 0 && rows >= from && rows <= FLYX_MAX_WIDE_ROWS);
+      if (!(in_range && answers) && bad++ < 4)
+        std::printf("  FAIL table %s, %s: whole-expert tasks from %d rows, two slots from %d pairs\n",
+                    t::kSkus[tuning].name, type, from, spread);
+    };
+    for (int tuning = 0; tuning < t::kSkuCount; ++tuning) {
+      for (const BlockType& bt : kBlockTypes) check_type(tuning, bt.dtype, bt.name);
+      check_type(tuning, FLYX_DT_GGML_NVFP4, "NVFP4");
+    }
+    std::printf("  %-4s MoE whole-expert tasks: the tables' rules (%d of them)\n", bad ? "FAIL" : "ok", rules);
+    if (bad) ++g_fail;
+  }
 }
 
 }  // namespace
@@ -4519,10 +4729,14 @@ void test_inkling2_moe() {
 
       // The CPU path in the GPU's order (expert_cpu_order=gpu) on the same rows: its quantizer gives the staged rows,
       // its dots over the file's blocks (the planes repacked as GGUF NVFP4) times the gains the raw gate|up and each
-      // pair's down rows, and with moe_situ=exact its activation the fused kernel's and situ_rows', all bit for bit.
-      {
+      // pair's down rows, and with moe_situ=exact its activation the fused kernel's and situ_rows', all bit for bit:
+      // on the dp4a tile's tasks, and on whole experts with two task slots from 3 pairs.
+      for (int whole : {0, 2}) {
+        const std::string by = whole ? ", whole-expert tasks" : "";
         KernelOptions exact_opts = q8_opts;
         exact_opts.moe_situ = kSituExact;
+        exact_opts.moe_expert_tasks = whole;
+        exact_opts.moe_expert_spread = whole ? 3 : 0;
         Launch le = TL;
         le.opt = &exact_opts;
         le.round_rows = true;
@@ -4561,7 +4775,8 @@ void test_inkling2_moe() {
         for (size_t g = 0; g < xq.size(); ++g)
           quant = quant && std::memcmp(xq[g].q, staged.data() + 32 * g, 32) == 0 &&
                   std::memcmp(&xq[g].d, &staged_d[g], 4) == 0;
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's 8-bit rows the GPU's staged ones\n", quant ? "ok" : "FAIL");
+        std::printf("  %-4s nvfp4 q8 rounds%s: the CPU path's 8-bit rows the GPU's staged ones\n",
+                    quant ? "ok" : "FAIL", by.c_str());
         if (!quant) ++g_fail;
         // Gate|up raw and SiTU (exact), and the down GEMM's rows a pair, as a wide round of all 37 rows.
         float* raw = dev<float>(M * 2 * I);
@@ -4600,13 +4815,13 @@ void test_inkling2_moe() {
                                                                                dn_file.data() + (size_t(e) * H + c) * dn_row,
                                                                                aq.data(), I);
         }
-        expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives the raw gate|up bit for bit\n",
-                    same_gu ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
-                    same_act ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's GPU order gives each pair's down rows bit for bit\n",
-                    same_dn ? "ok" : "FAIL");
+        expect_bits("nvfp4 q8 rounds, exact SiTU" + by + ": fused == situ_rows", g_act, g_act_u);
+        std::printf("  %-4s nvfp4 q8 rounds%s: the CPU path's GPU order gives the raw gate|up bit for bit\n",
+                    same_gu ? "ok" : "FAIL", by.c_str());
+        std::printf("  %-4s nvfp4 q8 rounds%s: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
+                    same_act ? "ok" : "FAIL", by.c_str());
+        std::printf("  %-4s nvfp4 q8 rounds%s: the CPU path's GPU order gives each pair's down rows bit for bit\n",
+                    same_dn ? "ok" : "FAIL", by.c_str());
         g_fail += !same_gu + !same_act + !same_dn;
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
       }
