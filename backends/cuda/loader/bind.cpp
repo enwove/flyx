@@ -34,6 +34,15 @@ void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
 }
 
+// The readers a PLE store off the device may grow to: every page one decode round's rows can miss read at once
+// (ple_io_depth=N: at most N, for measurement).  Each holds a page of host memory (PackedRows::storage_bytes), which
+// the load and its estimate both count.
+size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, const BackendOptions& opt) {
+  if (opt.ple_io_depth > 0) return size_t(opt.ple_io_depth);
+  const size_t pages_per_row = (stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
+  return size_t(FLYX_MAX_ROWS) * size_t((ple.ngram - 1) * ple.heads_per_order) * pages_per_row;
+}
+
 // Whether cold experts on the CPU make the tokens depend on the split: not under q8x on an NVFP4 expert file
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
@@ -2148,11 +2157,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
     if (!p.table) {
       if (placement == FLYX_PLE_HOST && m->ple_auto)
         placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
-      // Every page one decode round's rows can miss read at once (ple_io_depth=N: at most N readers, for measurement).
       backends::PackedRows::Options io;
-      const size_t pages_per_row = (p.stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
-      io.io_depth = m->opt.ple_io_depth > 0 ? size_t(m->opt.ple_io_depth)
-                                            : size_t(FLYX_MAX_ROWS) * size_t(p.heads()) * pages_per_row;
+      io.io_depth = ple_io_depth(d.blocks[i].ple, p.stride, m->opt);
       io.io_threads = std::min(io.io_threads, io.io_depth);
       p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
       m->ple_stores.push_back(p.store);
@@ -2549,7 +2555,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   }
 
   const auto& is_expert = offload.experts;
-  uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0;
+  uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0, ple_reader_pages = 0;
   bool file_backed = true;
   std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
   for (int i = 0; i < desc->n_blocks; ++i) {
@@ -2561,6 +2567,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
       ple_tables = size_add(ple_tables, table.nbytes);
+      ple_reader_pages += ple_io_depth(b.ple, size_t(table.nbytes / uint64_t(std::max<int64_t>(1, table.shape[0]))), bo);
       file_backed = file_backed && table.read_at;
       ple_bytes += sizeof(uint64_t) * (b.ple.ngram + 2ull * (b.ple.ngram - 1) * b.ple.heads_per_order);
     } else if (b.kind == FLYX_BLOCK_MTP) {
@@ -2893,6 +2900,10 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     // And beside them, it is host storage the load needs: the caller's host check counts both.
     out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
+    // A table read from its file: its readers' pages (ple_io_depth), as the load counts them.
+    if (out->ple_placement == FLYX_PLE_DISK || out->ple_placement == FLYX_PLE_HYBRID)
+      out->offload_pageable_bytes =
+          size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
   }
   out->min_runtime_bytes = min_runtime(out->weights_bytes);
   std::optional<uint64_t> free_after_weights;
