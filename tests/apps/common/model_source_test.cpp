@@ -915,6 +915,20 @@ int main(int argc, char** argv) {
       check(flyx::apps::engine_flag("--shard", [] { return std::string("~/a.gguf,~/sub/b.gguf"); }, &eo) &&
                 eo.shards == std::vector<std::string>{"~/a.gguf", "~/sub/b.gguf"},
             "engine_flag splits comma-separated --shard entries");
+      // A file in a folder whose name has a comma: the value names it, so it is that one path, not a list.
+      const fs::path comma_dir = fake_home / "local, tables", comma_shard = comma_dir / "ple.gguf";
+      write_gguf(comma_shard, "qwen4moe");
+      for (const char* flag : {"--shard", "--ple-file"}) {
+        flyx::EngineOptions one;
+        const std::string literal = from_path(comma_shard);
+        check(flyx::apps::engine_flag(flag, [&] { return literal; }, &one) &&
+                  one.shards == std::vector<std::string>{literal},
+              std::string(flag) + " takes a path with a comma that names a file whole: " + literal);
+        one.shards.clear();
+        check(flyx::apps::engine_flag(flag, [] { return std::string("~/local, tables/ple.gguf"); }, &one) &&
+                  one.shards == std::vector<std::string>{"~/local, tables/ple.gguf"},
+              std::string(flag) + " takes it whole with its \"~\" too");
+      }
       flyx::apps::Fetched sf;
       std::string serr;
       const bool s_ok =

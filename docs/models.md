@@ -35,7 +35,7 @@ Qwen4 models with separate expert gate and up tensors support CUDA mapped, CPU a
 
 ### A GGUF's files in other places (`--shard`)
 
-`--shard` (also `--ple-file`; repeatable, comma-separated) takes more files of a GGUF model the way llama.cpp's `--shard` does (llama.cpp's `--ple` alias is `--ple-file` here, as flyx's `--ple` is the n-gram table's placement):
+`--shard` (also `--ple-file`; repeatable, comma-separated, though a value that names a file is that one file, commas in its path and all) takes more files of a GGUF model the way llama.cpp's `--shard` does (llama.cpp's `--ple` alias is `--ple-file` here, as flyx's `--ple` is the n-gram table's placement):
 
 - A file named like one of the model's numbered split files (`model-00002-of-00003.gguf`) is that file, wherever it is. A split whose first file is not named so takes its other files from `--shard`, in order.
 - Any other file is an extra shard: its tensors join the model's, its own split numbering ignored. A tensor the model already has is refused, except that an extra file of one tensor replaces the model's tensor of that name (a second extra file cannot replace the same tensor again).
