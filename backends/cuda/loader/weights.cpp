@@ -527,7 +527,7 @@ void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
   auto* out = static_cast<uint8_t*>(dst);
   constexpr size_t kStripe = size_t(1) << 20;  // 1 MiB stripes keep page faults and memory channels busy
   for (size_t off = 0; off < bytes; off += LoadStaging::kBytes)
-    reads_.ahead(in + off, std::min(LoadStaging::kBytes, bytes - off));
+    reads_.ahead(in, in + off, std::min(LoadStaging::kBytes, bytes - off));
   for (size_t off = 0; off < bytes; off += LoadStaging::kBytes) {
     const size_t n = std::min(LoadStaging::kBytes, bytes - off);
     const int b = S.next;
@@ -559,7 +559,8 @@ void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) 
       constexpr size_t kStripe = size_t(1) << 20;
       // In pieces of a staging slot's size where the core reads the file (one read each), whole otherwise.
       const size_t piece_bytes = reads_.active() ? LoadStaging::kBytes : bytes;
-      for (size_t off = 0; off < bytes; off += piece_bytes) reads_.ahead(in + off, std::min(piece_bytes, bytes - off));
+      for (size_t off = 0; off < bytes; off += piece_bytes)
+        reads_.ahead(in, in + off, std::min(piece_bytes, bytes - off));
       for (size_t off = 0; off < bytes; off += piece_bytes) {
         const size_t n = std::min(piece_bytes, bytes - off);
         auto piece = reads_.get(in + off, n);
@@ -841,7 +842,8 @@ void WeightLoader::expert_ahead(int w, int hot, bool mapped) {
     return;
   }
   const auto* file = static_cast<const uint8_t*>(v->data);
-  for (size_t r0 = 0; r0 < rows; r0 += chunk) reads_.ahead(file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
+  for (size_t r0 = 0; r0 < rows; r0 += chunk)
+    reads_.ahead(file, file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
 }
 
 ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
@@ -921,7 +923,7 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     LoadStaging& S = *staging_;
     const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (q_row + s_row));
     for (size_t r0 = 0; r0 < total_rows && order.empty(); r0 += chunk)
-      reads_.ahead(file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
+      reads_.ahead(file, file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
     for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
       const size_t nr = std::min(chunk, total_rows - r0);
       const int b = S.next;
@@ -975,7 +977,7 @@ ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<
     const size_t chunk = std::max<size_t>(1, (LoadStaging::kBytes - 16) / (row_bytes + scale_bytes));
     const int dtype = v->dtype;
     for (size_t r0 = 0; r0 < total_rows && order.empty(); r0 += chunk)
-      reads_.ahead(file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
+      reads_.ahead(file, file + r0 * file_row, std::min(chunk, total_rows - r0) * file_row);
     for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
       const size_t nr = std::min(chunk, total_rows - r0);
       const int b = S.next;
@@ -1834,7 +1836,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
     const size_t piece_rows =
         reads_.active() && !order ? std::max<size_t>(1, LoadStaging::kBytes / std::max<size_t>(1, file_row)) : rows;
     for (size_t r0 = 0; r0 < rows && !order; r0 += piece_rows)
-      reads_.ahead(file + r0 * file_row, std::min(piece_rows, rows - r0) * file_row);
+      reads_.ahead(file, file + r0 * file_row, std::min(piece_rows, rows - r0) * file_row);
     for (size_t r0 = 0; r0 < rows; r0 += piece_rows) {
       const size_t n = std::min(piece_rows, rows - r0);
       auto piece = rows_of(r0, n);
@@ -1853,7 +1855,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
   if (row_bytes + scale_bytes + 16 > LoadStaging::kBytes)
     throw std::runtime_error(std::string(v->name) + ": a row larger than the load's staging buffer");
   for (size_t r0 = 0; r0 < rows && !order; r0 += chunk)
-    reads_.ahead(file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
+    reads_.ahead(file, file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
   for (size_t r0 = 0; r0 < rows; r0 += chunk) {
     const size_t n = std::min(chunk, rows - r0);
     const int b = S.next;

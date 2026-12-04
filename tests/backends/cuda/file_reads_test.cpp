@@ -65,8 +65,8 @@ void test_bookkeeping() {
     FileReads reads;
     reads.reset(&fake.abi);
     check(reads.active(), "with the core's reads FileReads is active");
-    for (int i = 0; i < 4; ++i) reads.ahead(f + i * 1000, 1000);
-    reads.ahead(f + 1000, 1000);  // queued already: not again
+    for (int i = 0; i < 4; ++i) reads.ahead(f, f + i * 1000, 1000);
+    reads.ahead(f, f + 1000, 1000);  // queued already: not again
     check(fake.begun == 4, "a range queued twice is begun once");
     {
       auto r = reads.get(f, 1000);
@@ -83,7 +83,7 @@ void test_bookkeeping() {
       check(fake.begun == 5 && std::memcmp(r.data(), f + 5000, 777) == 0, "a range not queued is begun at once");
     }
     fake.declined = f + 9000;
-    reads.ahead(f + 9000, 10);
+    reads.ahead(f + 9000, f + 9000, 10);
     {
       auto r = reads.get(f + 9000, 10);
       check(r.data() == f + 9000, "a declined range is the mapping's");
@@ -93,11 +93,43 @@ void test_bookkeeping() {
       auto b = std::move(a);
       check(std::memcmp(b.data(), f + 100, 100) == 0, "a range moved keeps its bytes");
     }
-    reads.ahead(f + 20000, 10);
-    reads.ahead(f + 30000, 10);
+    {
+      // bind's order: every block's experts queued first (tensors A and B), then right after them, no get between, a
+      // weight between the blocks queues and takes its own chunks (tensor C) without giving the experts back.
+      const int begun = fake.begun, ended = fake.ended;
+      const uint8_t *A = f + 10000, *B = f + 11000, *C = f + 12000;
+      for (int i = 0; i < 3; ++i) reads.ahead(A, A + i * 100, 100);
+      reads.ahead(B, B, 100);
+      reads.ahead(C, C, 50);
+      reads.ahead(C, C + 50, 50);
+      {
+        auto r = reads.get(C, 50);
+        check(std::memcmp(r.data(), C, 50) == 0 && r.data() != C, "another tensor's chunk, from the reader");
+      }
+      check(fake.ended == ended + 1 && fake.live.size() == 5, "taking it gives back none of the experts queued before");
+      {
+        auto r = reads.get(A, 100);
+        check(std::memcmp(r.data(), A, 100) == 0 && r.data() != A, "the first expert chunk, from the reader");
+      }
+      {
+        auto r = reads.get(A + 200, 100);  // passes over A + 100, its tensor's
+        check(std::memcmp(r.data(), A + 200, 100) == 0 && r.data() != A + 200, "a later chunk of the same tensor");
+      }
+      check(fake.begun == begun + 6 && fake.ended == ended + 4 && fake.live.size() == 2,
+            "a chunk is given back when a later chunk of its own tensor is taken, and the others stay queued");
+      {
+        auto r = reads.get(C + 50, 50);
+        auto q = reads.get(B, 100);
+        check(std::memcmp(r.data(), C + 50, 50) == 0 && r.data() != C + 50 && std::memcmp(q.data(), B, 100) == 0 &&
+                  q.data() != B && fake.begun == begun + 6,
+              "the other tensors' chunks still queued");
+      }
+    }
+    reads.ahead(f, f + 20000, 10);
+    reads.ahead(f, f + 30000, 10);
     reads.clear();
     check(fake.live.empty(), "clear gives back the ranges queued and not taken");
-    reads.ahead(f + 40000, 10);
+    reads.ahead(f, f + 40000, 10);
   }  // destroyed with one queued
   check(fake.live.empty() && fake.bad_ends == 0 && fake.begun == fake.ended,
         "every ticket begun is ended exactly once");
@@ -123,7 +155,7 @@ void test_over_load_reads(const std::filesystem::path& path) {
   reads.reset(core.abi());
   // As the loader's chunk loops take them: queued in order, a range of another weight between them.
   const size_t chunk = 700001;
-  for (size_t off = 0; off < size; off += chunk) reads.ahead(mf.data() + off, std::min(chunk, size - off));
+  for (size_t off = 0; off < size; off += chunk) reads.ahead(mf.data(), mf.data() + off, std::min(chunk, size - off));
   bool same = true;
   for (size_t off = 0; off < size; off += chunk) {
     const size_t n = std::min(chunk, size - off);

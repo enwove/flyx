@@ -2040,11 +2040,13 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
   uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (an embedding in host memory)
   // Where the core reads the file (flyx_file_reads), the target's experts, most of a MoE model's bytes, are queued in
-  // the order pass 1 copies them, so that the disk reads them while it binds everything else: the core reads them in
-  // turn, as far ahead of their copies as its few buffers allow, and a read the loader waits for goes first.
+  // the order pass 1 copies them, on the loader that copies them, so that the disk reads them while it binds
+  // everything else: the core reads them in turn, as far ahead of their copies as its few buffers allow, and a read
+  // the loader waits for goes first.
   if (L.reads_file())
     for (int i = 0; i < d.n_blocks; ++i)
-      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE) moe_ahead(L, d.blocks[i].moe, offload);
+      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE)
+        moe_ahead(streaming && streamed[size_t(i)] ? *streaming : L, d.blocks[i].moe, offload);
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;

@@ -53,25 +53,32 @@ class FileReads {
   }
   bool active() const { return r_ != nullptr; }
 
-  // Queues the read of src .. src + bytes for a get of the same range later, so that the disk reads it while the
-  // loader works on what comes before it.  A range queued already is not queued again.
-  void ahead(const void* src, size_t bytes) {
+  // Queues the read of src .. src + bytes, a chunk of the tensor whose bytes start at `tensor`, for a get of the same
+  // range later, so that the disk reads it while the loader works on what comes before it.  A range queued already
+  // is not queued again.  A tensor's chunks are taken in the order queued; other tensors' may come between them (bind
+  // queues every block's experts before the weights between them).
+  void ahead(const void* tensor, const void* src, size_t bytes) {
     if (!r_ || !bytes) return;
     for (const Ahead& a : ahead_)
       if (a.src == src && a.bytes == bytes) return;
-    if (const int64_t ticket = r_->begin(r_->ctx, src, bytes)) ahead_.push_back({src, bytes, ticket});
+    if (const int64_t ticket = r_->begin(r_->ctx, src, bytes)) ahead_.push_back({tensor, src, bytes, ticket});
   }
 
   // src .. src + bytes: the read ahead() queued for it, or one begun now (the core reads a range waited for first).
-  // Ranges queued before the one taken were passed over: their reads are given back.
+  // The chunks of its tensor queued before it were passed over: their reads are given back.  Other tensors' stay.
   Range get(const void* src, size_t bytes) {
     if (!r_ || !bytes) return Range(r_, 0, src);
     for (size_t k = 0; k < ahead_.size(); ++k) {
       if (ahead_[k].src != src || ahead_[k].bytes != bytes) continue;
-      const int64_t ticket = ahead_[k].ticket;
-      for (size_t j = 0; j < k; ++j) r_->end(r_->ctx, ahead_[j].ticket);
-      ahead_.erase(ahead_.begin(), ahead_.begin() + std::ptrdiff_t(k + 1));
-      return Range(r_, ticket, src);
+      const Ahead taken = ahead_[k];
+      size_t kept = 0;
+      for (size_t j = 0; j < ahead_.size(); ++j) {
+        if (j == k) continue;
+        if (j < k && ahead_[j].tensor == taken.tensor) r_->end(r_->ctx, ahead_[j].ticket);
+        else ahead_[kept++] = ahead_[j];
+      }
+      ahead_.resize(kept);
+      return Range(r_, taken.ticket, src);
     }
     return Range(r_, r_->begin(r_->ctx, src, bytes), src);
   }
@@ -85,6 +92,7 @@ class FileReads {
 
  private:
   struct Ahead {
+    const void* tensor;  // the bytes of the tensor src is a chunk of
     const void* src;
     size_t bytes;
     int64_t ticket;
