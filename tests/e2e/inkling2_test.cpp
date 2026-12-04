@@ -4991,8 +4991,11 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // rows as one-row launches do), four of three drafts (two groups of two), one and more drafts in a group, beside
 // plain rounds; greedy and sampled, drafts accepted in runs (an oracle's) and rejected; fusion=0.  The groups of a
 // round run side by side on two streams; side_drafts=0: one after the other (the two-group rounds again).
+// in_flight: also with two of every sequence's rounds in flight (rounds_in_flight: a round's second group goes to
+// the side stream while the round before it runs), eight sequences of one draft (two groups of four) and two of
+// seven drafts (each a block of its own, the second on the side stream).
 void test_shared_drafts(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
-                        const std::string& tag) {
+                        const std::string& tag, bool in_flight) {
   flyx_gen_params sampled = greedy_params();
   sampled.temperature = 0.8f;
   sampled.top_p = 0.9f;
@@ -5043,6 +5046,22 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
                                   seeded_prompt(10, 60, 29)},
                                  {0, 1, 2, 3}, what + ": sequences that come and go, by another plan each round", 30,
                                  20261205u);
+      }
+      if (!in_turn && in_flight) {
+        // Two of every sequence's rounds in flight: a round's second group (four sequences of one draft; a sequence
+        // of seven, a block of its own) is launched on the side stream while the round before it still runs.
+        flyx_gen_params seeded = greedy;
+        seeded.temperature = 1.f;
+        seeded.seed = 7;
+        std::vector<RoundMember> eight, two;
+        for (int i = 0; i < 8; ++i)
+          eight.push_back({seeded_prompt(7 + 2 * i, 25 + 8 * i, 3 + 2 * i), width(1), 0, i == 5 ? seeded : greedy});
+        for (int i = 0; i < 2; ++i)
+          two.push_back({seeded_prompt(10 + 3 * i, 35 + 6 * i, 5 + 2 * i), width(7), 0, i == 1 ? seeded : greedy});
+        together += rounds_in_flight(e.get(), eight, 8, 2,
+                                     what + ": eight sequences of one DSpark draft, two rounds in flight", 4);
+        together += rounds_in_flight(e.get(), two, 2, 2,
+                                     what + ": two sequences of seven DSpark drafts, two rounds in flight", 4);
       }
     }
     const std::string report = log.finish();
@@ -7125,7 +7144,7 @@ int main(int argc, char** argv) {
           const auto greedy = fresh_gen(*plain, prompt, 40, false);
           const auto sampled = fresh_gen(*plain, prompt, 40, true);
           check(same_tokens(fresh_gen(*pick, prompt, 40, false), greedy), tag + ": two-stage DSpark greedy == plain");
-          test_shared_drafts(dir, target.string(), drafter.string(), tag);
+          test_shared_drafts(dir, target.string(), drafter.string(), tag, /*in_flight=*/!packed);
           check(same_tokens(fresh_gen(*pick, prompt, 40, true), sampled),
                 tag + ": two-stage DSpark sampled+penalties == plain");
           check(same_tokens(fresh_gen(*pick_unfused, prompt, 40, false), greedy),
