@@ -62,6 +62,7 @@ const flyx_backend_api* g_backend = nullptr;
 std::string g_err;
 uint64_t g_total_vram = 0;
 uint64_t g_free_vram = 0;
+uint64_t g_probe_free_vram = 0;  // nonzero: the device's probe reports this (another program's memory, freed by the open)
 uint64_t g_reserve_floor = 0;
 uint64_t g_target_bytes = 8ull << 30;
 uint64_t g_dflash_bytes = 3800ull << 20;
@@ -347,7 +348,7 @@ int hook_probe(flyx_device_info* out) {
   const int rc = g_backend->probe(out);
   if (rc != 0) return rc;
   out->mem_total = g_total_vram;
-  out->mem_free = g_free_vram;
+  out->mem_free = g_probe_free_vram ? g_probe_free_vram : g_free_vram;
   out->reserve_floor = g_reserve_floor;
   if (g_max_prefill_rows > 0) out->max_prefill_rows = g_max_prefill_rows;
   return 0;
@@ -1111,6 +1112,7 @@ void reset_hooks() {
   g_seq_new_calls = 0;
   g_total_vram = 0;
   g_free_vram = 0;
+  g_probe_free_vram = 0;
   g_reserve_floor = 0;
   g_target_bytes = 8ull << 30;
   g_dflash_bytes = 3800ull << 20;
@@ -2783,6 +2785,28 @@ void qsa_probe_cache(const std::string& model) {
               what(step.c_str(), d));
       }
     }
+  }
+  // A probe that another program's memory left stale (freed before the opens): the record's bounds follow the free
+  // memory the placement was made at, which the opens report, not the probe.
+  {
+    std::filesystem::remove_all(dir, ec);
+    setup();
+    const uint64_t base = g_free_vram;
+    const Drafted fresh = drafted(setup());
+    const Kept at_open = kept();
+    std::filesystem::remove_all(dir, ec);
+    auto stale = [&] {
+      auto o = setup();
+      g_probe_free_vram = base - 2 * g_expert_bytes;
+      return o;
+    };
+    const Drafted probed = drafted(stale());
+    const Kept rec = kept();
+    g_probe_free_vram = 0;
+    check(fresh.loaded && at_open.ok && probed.loaded && probed.out == want && rec.ok && rec.lo == at_open.lo &&
+              rec.hi == at_open.hi,
+          what("a stale probe", probed) + " [" + std::to_string(rec.lo) + ", " + std::to_string(rec.hi) +
+              "], at the open's free memory [" + std::to_string(at_open.lo) + ", " + std::to_string(at_open.hi) + "]");
   }
   // A drafted load that fails for a reason of its own (the backend refuses MTP) leaves no record: the next load loads
   // the target alone first and fails as the first did, no open more.

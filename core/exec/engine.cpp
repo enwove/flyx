@@ -2056,7 +2056,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           const uint64_t vram_slack = past(b.sessions_room, times(planned, b.session_bytes));
           const uint64_t host_held = target_engine.host_in_use() + times(planned, target_engine.full_session_.size.host);
           const uint64_t ram_slack = past(target_engine.host_room(), host_held);
-          const uint64_t vram_then = target_engine.device_.mem_free;
+          // The free GPU memory the placement was made at: the open's own report (its budget and the reserve beside
+          // it, init_device_budget), not the device's probe before it, which another program's memory freed in between
+          // leaves stale (Qwen4-35B UD-IQ4_XS: a probe at 1.6 GB, 163 experts placed at 15 GB, bounds from 1.34 GB).
+          const uint64_t vram_then = target_engine.ledger_.budget()
+                                         ? target_engine.ledger_.budget() + b.device_reserve
+                                         : target_engine.device_.mem_free;
           PlainProbeRecord r;
           r.rounded_qsa = plain_load.rounded_qsa;
           r.experts = plain_load.experts ? plain_load.experts->experts : -1;
