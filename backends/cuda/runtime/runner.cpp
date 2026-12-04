@@ -2161,12 +2161,13 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // launch: the round's wake of the hybrid's workers is a launch (HybridPool::wake): every round of launch()'s, the
 // first of a batch whose rounds run one after the other (the batch one launch).
 // went_out: set once the round's work is queued (its graph launched, a split round's launch or record() under way);
-// a failure before it queued none of it (launch_batch's serial path: flyx_seq::failed_launch).
+// a failure before it queued none of it (launch_batch's serial path: flyx_seq::failed_launch, or the batch refused at
+// its first member) and leaves what checkpoint() keeps as it was (snap_pos, fold_unread: set only once it went out).
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool launch = true,
                         bool* went_out = nullptr) {
-  s->snap_pos = -1;  // rounds write the round slots
-  s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
-  auto out = [went_out] {
+  auto out = [s, went_out] {
+    s->snap_pos = -1;  // rounds write the round slots
+    s->fold_unread = true;  // its commit may leave the gated delta nets' fold pending
     if (went_out) *went_out = true;
   };
   return guarded([&] {

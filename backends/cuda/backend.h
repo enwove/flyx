@@ -1602,7 +1602,8 @@ struct flyx_seq {
   bool head_captured = false;         // set by prefill head node during forward(ps)
   // The GDN state and conv window at the last multiple of prefill_align the
   // last prefill pass crossed (pass_snap: where the pass in progress puts it),
-  // in round slot snap_slot; -1: none.  Valid until the next pass or round.
+  // in round slot snap_slot; -1: none.  Valid until the next pass or the next
+  // round that goes out (submit_round, launch_batch: a refused one leaves it).
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   // prefill_snapshot's position for the next prefill call (-1: the last multiple its pass crosses), and prefill_reads's
   // (-1: anywhere): that call takes them whether it runs a pass or fails, and set_params (a reset, a rewind, a restore,

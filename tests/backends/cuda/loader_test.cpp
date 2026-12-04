@@ -2315,6 +2315,95 @@ struct TinyDense {
   TinyDense& operator=(const TinyDense&) = delete;
 };
 
+// The tiny MoE model's layers with a gated delta net (TinyDense's, at the MoE layer's width) before its MoE layer: its
+// rounds of several sessions run one after the other (serial_batch_model: routed experts), and where the delta net's
+// chunked prefill runs (gdn_chunk_takes) its passes keep the state at a multiple of prefill_align() (32) inside them
+// for checkpoint().
+struct TinyMoeGdn {
+  static constexpr int H = TinyMoe::H, kDk = 128, kDv = 128, kConv = 4;
+  static constexpr int kMixed = 2 * kDk + kDv;  // the delta net's q|k|v channels (nk = nv = 1)
+  const TinyMoe moe;  // the embedding, MoE layer and head, their weights views 0..5
+  std::vector<uint16_t> qkv_w, z_w, b_w, a_w, out_w;
+  std::vector<float> ones = std::vector<float>(H, 1.f), conv_w, a_log = {-1.f}, dt_bias = {0.f};
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_state states[1]{};
+  flyx_block blocks[4]{};
+  flyx_model_desc d{};
+  const flyx_node pf_nodes[4] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 1, 0}};
+  const flyx_program pf_prog{FLYX_PHASE_PREFILL, 0, 32, 4, pf_nodes, 0, nullptr, 0};
+  const flyx_node rd_nodes[6] = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},    {FLYX_NODE_RUN, 2, 0, 0},
+                                 {FLYX_NODE_RUN, 3, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
+  const flyx_program rd_prog{FLYX_PHASE_ROUND, 0, 1, 6, rd_nodes, 0, nullptr, 0};
+
+  TinyMoeGdn() {
+    views = moe.views;
+    auto view = [&](int dtype, int64_t rows, int64_t cols, const void* data, size_t bytes) {
+      flyx_tensor_view v{};
+      v.name = "w";
+      v.dtype = dtype;
+      v.ndim = cols ? 2 : 1;
+      v.shape[0] = rows;
+      v.shape[1] = cols;
+      v.data = data;
+      v.nbytes = bytes;
+      views.push_back(v);
+      return int32_t(views.size() - 1);
+    };
+    auto matrix = [&](std::vector<uint16_t>* w, int64_t rows, int64_t cols, uint32_t seed) {
+      *w = random_bf16(size_t(rows * cols), seed);
+      return view(FLYX_DT_BF16, rows, cols, w->data(), w->size() * 2);
+    };
+    blocks[0] = moe.blocks[0];
+    blocks[1].kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = blocks[1].gdn;
+    g.hidden = H;
+    g.nk = g.nv = 1;
+    g.dk = kDk;
+    g.dv = kDv;
+    g.conv = kConv;
+    g.norm = {view(FLYX_DT_F32, H, 0, ones.data(), ones.size() * 4), 0, 0.0, 1e-6};
+    g.out_norm = {view(FLYX_DT_F32, kDv, 0, ones.data(), size_t(kDv) * 4), 0, 0.0, 1e-6};
+    g.qkv = matrix(&qkv_w, kMixed, H, 1717u);
+    g.z = matrix(&z_w, kDv, H, 1818u);
+    g.b = matrix(&b_w, 1, H, 1919u);
+    g.a = matrix(&a_w, 1, H, 2020u);
+    g.out = matrix(&out_w, H, kDv, 2121u);
+    conv_w.resize(size_t(kMixed) * kConv);
+    for (size_t i = 0; i < conv_w.size(); ++i) conv_w[i] = 0.05f * float(int(i * 7 % 11) - 5) / 5.f;
+    g.conv_w = view(FLYX_DT_F32, kMixed, kConv, conv_w.data(), conv_w.size() * 4);
+    g.A_log = view(FLYX_DT_F32, 1, 0, a_log.data(), 4);
+    g.dt_bias = view(FLYX_DT_F32, 1, 0, dt_bias.data(), 4);
+    g.state = 0;
+    g.head_order = FLYX_GDN_HEADS_GROUPED;
+    g.decay = FLYX_GDN_DECAY_LOG;
+    for (flyx_lora& l : g.lora) l = {-1, -1, 0, 0.f};
+    blocks[2] = moe.blocks[1];
+    blocks[3] = moe.blocks[2];
+    weights.resize(views.size());
+    for (size_t i = 0; i < views.size(); ++i) {
+      if (i < moe.weights.size()) weights[i] = moe.weights[i];
+      weights[i].t = &views[i];
+    }
+    states[0].kind = FLYX_STATE_GDN;
+    states[0].nk = states[0].nv = 1;
+    states[0].dk = kDk;
+    states[0].dv = kDv;
+    states[0].conv = kConv;
+    states[0].head_order = FLYX_GDN_HEADS_GROUPED;
+    d = moe.d;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.states = states;
+    d.n_states = 1;
+    d.blocks = blocks;
+    d.n_blocks = 4;
+  }
+  TinyMoeGdn(const TinyMoeGdn&) = delete;
+  TinyMoeGdn& operator=(const TinyMoeGdn&) = delete;
+};
+
 // A round that fails once its batch has passed launch_batch's checks: the error its launches left, asked once its work
 // is queued (round_launch_error, here kLaunchError injected), or the event of a member's ring entry, the last step of
 // queueing its round (ring_event_record, here kRingEventError injected, every member idle before it).  On the serial
@@ -2624,6 +2713,136 @@ void batch_failure_past_checks() {
   failure_past_checks("serial", moe.d, moe.pf_prog, moe.rd_prog, "head_cert=0,blocks=packed,expert_profile=0", true);
   const TinyDense dense;
   failure_past_checks("batched", dense.d, dense.pf_prog, dense.rd_prog, "head_cert=0", false);
+}
+
+// A serial batch whose first member's submission fails before its round went out (its round's graph launch refused:
+// round_graph_launch, injected, nothing of the round queued) is refused (launch_serial_batch): launch_batch returns the
+// error and no round goes out (each member's read() finds none in flight).  The first member is as it was (submit_round
+// sets what checkpoint() keeps only once a round went out): its state just before the batch from a pass past a
+// multiple of prefill_align() (the tiny MoE model with a gated delta net, whose chunked prefill keeps the state there),
+// a checkpoint right after the refusal is the one checkpoint() kept before it (that multiple where the alignment is
+// more than 1, not the pass's end; the same bytes), and a restore of it gives the round a restore of the checkpoint
+// before the refusal gives.  Each member's round then goes out alone (the scheduler's way with a refused batch), the
+// one it gets without the refused batch.  The checks are made, every one that fails named, before the test fails.
+void serial_refused_checkpoint() {
+  constexpr int kPrompt = 32, kCtx = 128, kRounds = 8;
+  const TinyMoeGdn t;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  std::string failed;  // the checks that do not hold
+  auto check = [&](bool ok, const std::string& what) {
+    if (ok) return;
+    std::printf("  FAIL serial_refused_checkpoint: %s\n", what.c_str());
+    failed += "\n  " + what;
+  };
+  flyx_open_options opts{};
+  opts.options = "head_cert=0,blocks=packed,expert_profile=0";
+  flyx_bmodel* m = nullptr;
+  require(api->open(&t.d, &opts, &m) == 0 && m != nullptr, "open the tiny MoE model with a gated delta net");
+  flyx_plan *pf = nullptr, *rd = nullptr;
+  flyx_seq* seqs[2] = {};
+  auto cleanup = [&]() {
+    for (flyx_seq* s : seqs)
+      if (s) api->seq_free(s);
+    if (rd) api->plan_free(rd);
+    if (pf) api->plan_free(pf);
+    api->close(m);
+  };
+  try {
+    require(!m->batch || serial_batch_model(m), "the model's batches take the serial path");
+    require(api->lower(m, &t.pf_prog, &pf) == 0 && api->lower(m, &t.rd_prog, &rd) == 0,
+            "lower prefill and round plans");
+    for (flyx_seq*& s : seqs) require(api->seq_new(m, kCtx, &s) == 0 && s != nullptr, "allocate a sequence");
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = kCtx;
+    flyx_round_result r{};
+    auto same = [](const flyx_round_result& a, const flyx_round_result& b) {
+      return a.position == b.position && a.n_tokens == b.n_tokens && a.n_tokens > 0 && a.tokens[0] == b.tokens[0];
+    };
+    auto alone = [&](int k, flyx_round_result* out, const char* what) {
+      require(api->launch(rd, seqs[k], &gen) == 0 && api->read(seqs[k], out) == 0 && out->n_tokens > 0, what);
+    };
+    // A checkpoint's whole snapshot (its bytes).
+    auto snapshot_of = [&](int k, int slot) {
+      uint64_t bytes = 0;
+      require(api->snapshot_bytes(seqs[k], slot, 0, &bytes) == 0, "a checkpoint's snapshot size");
+      std::vector<uint8_t> out(static_cast<size_t>(bytes));
+      void* piece = out.data();
+      const flyx_host_pieces pieces{&piece, 1, 0, bytes};
+      require(api->snapshot_save(seqs[k], slot, 0, &pieces, bytes) >= 0, "save a checkpoint's snapshot");
+      return out;
+    };
+    // Each sequence's prompt and its rounds alone (graphs captured): the first's position past a multiple of 32.
+    flyx_round_result last[2]{};  // each sequence's last round
+    for (int k = 0; k < 2; ++k) {
+      std::vector<int32_t> prompt(kPrompt);
+      for (int i = 0; i < kPrompt; ++i) prompt[size_t(i)] = (i * (5 + 6 * k) + 3 + 4 * k) % t.d.vocab;
+      require(api->prefill(pf, seqs[k], prompt.data(), kPrompt, &gen) == 0 && api->read(seqs[k], &r) == 0,
+              "prefill a prompt and read its token");
+      for (int round = 0; round < kRounds; ++round) alone(k, &last[k], "a round alone");
+    }
+    auto next_input = [](const flyx_round_result& x) { return x.tokens[x.n_tokens - 1]; };
+    // The first sequence's position in checkpoint 1, then a pass past a multiple of the alignment, whose state there
+    // checkpoint() keeps (checkpoint 2); each sequence's next round, the ones the refused batch's are held to: the
+    // first's from that state, the second's from its position (checkpoint 1), each restored after.
+    const int at = api->checkpoint(seqs[0], 1), align = int(api->prefill_align(m));
+    require(at == last[0].position && (align == 1 || at % align != 0),
+            "checkpoint the first sequence's position, past a multiple of the alignment");
+    const int next = (at / align + 1) * align, n = std::min(t.pf_prog.max_rows, next - at + 8);
+    std::vector<int32_t> pass(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) pass[size_t(i)] = (7 * i + 5) % t.d.vocab;
+    require(api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0, "a pass past a multiple of the alignment");
+    const int kept_at = api->checkpoint(seqs[0], 2);
+    require(kept_at == (align > 1 ? next : at + n), "checkpoint() keeps the multiple the pass crossed");
+    const std::vector<uint8_t> kept_state = snapshot_of(0, 2);
+    const int32_t anchor = pass[size_t(std::min(kept_at - at, n - 1))];  // the next input there: the pass's
+    flyx_round_result want_kept{}, want_second{};
+    require(api->restore(seqs[0], 2, anchor) == kept_at, "restore the state the pass kept");
+    alone(0, &want_kept, "the first sequence's round from the state the pass kept");
+    require(api->checkpoint(seqs[1], 1) == last[1].position, "checkpoint the second sequence's position");
+    alone(1, &want_second, "the second sequence's next round");
+    require(api->restore(seqs[1], 1, next_input(last[1])) == last[1].position, "the second sequence back where it was");
+    // The pass again from the first sequence's position: its state just before the batch a pass's past the multiple.
+    require(api->restore(seqs[0], 1, next_input(last[0])) == at &&
+                api->prefill(pf, seqs[0], pass.data(), n, nullptr) == 0,
+            "the first sequence's pass again from its position");
+    flyx_plan* const plans[] = {rd, rd};
+    const flyx_gen_params* const gens[] = {&gen, &gen};
+    const std::string why = cudaGetErrorString(kRoundGraphError);
+    round_graph_fail_on = seqs[0]->st;
+    const int rc = api->launch_batch(plans, seqs, gens, 2);
+    const bool refused = round_graph_fail_on == nullptr;
+    round_graph_fail_on = nullptr;
+    require(refused, "the first member's round graph launch is refused");
+    check(rc < 0 && std::strstr(api->last_error(), why.c_str()) != nullptr,
+          "the batch is refused, naming the failure (" + std::to_string(rc) + ")");
+    for (int k = 0; k < 2; ++k)
+      check(api->read(seqs[k], &r) < 0 && std::strstr(api->last_error(), "no round in flight") != nullptr,
+            "sequence " + std::to_string(k) + "'s read() finds no round in flight: no round of the batch went out");
+    const int after_at = api->checkpoint(seqs[0], 3);
+    check(after_at == kept_at && snapshot_of(0, 3) == kept_state,
+          "a checkpoint right after the refused batch is the one before it, at " + std::to_string(kept_at) + " (at " +
+              std::to_string(after_at) + "; the pass ended at " + std::to_string(at + n) + ")");
+    const int restored = api->restore(seqs[0], 3, anchor);
+    check(restored == kept_at, "a restore of it puts the first sequence at " + std::to_string(kept_at) + " (at " +
+                                   std::to_string(restored) + ")");
+    if (restored == kept_at) {
+      flyx_round_result got{};
+      alone(0, &got, "the first sequence's round after the restore");
+      check(same(got, want_kept), "the round after a restore of the checkpoint after the refusal is the one after a "
+                                  "restore of the checkpoint before it (position " + std::to_string(got.position) +
+                                      ", " + std::to_string(want_kept.position) + " without the refusal)");
+    }
+    flyx_round_result second{};
+    alone(1, &second, "the second sequence's round alone after the refused batch");
+    check(same(second, want_second), "the second member's round alone after the refused batch is the one it gets "
+                                     "without it");
+    require(failed.empty(), ("serial_refused_checkpoint: the checks that fail:" + failed).c_str());
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
 }
 
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
@@ -8813,6 +9032,7 @@ int main(int argc, char** argv) {
     serial_batch_failure();
     serial_submit_order();
     batch_failure_past_checks();
+    serial_refused_checkpoint();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
