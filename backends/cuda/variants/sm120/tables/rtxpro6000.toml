@@ -86,6 +86,21 @@ moe_expert_spread = { NVFP4 = 2 }
 # Q6_K 45.6 against 80.9, IQ3_XXS 33.5 against 55.8.  A table's own rows, which no table inherits: the Workstation
 # Edition's says none.
 blocks_round_wide = 32
+# The relative attention's blocks a row and KV head in a wide round: as many as three waves of the 376 blocks that
+# run at once hold, 4 at least (5 at 24 rows, 4 from 30 rows on), and no block of the grid beyond them.  `cuda_bench
+# relround POSITION 12 100 L1C4,L1C5,L1C8 all KV 8` (8 sequences) against the same with `FLYX_BENCH_TUNING=rtxpro6000ws`
+# (this table without the two keys: the rule of a round of 16 rows), us a visit of a sliding-window layer / of a
+# global layer, 2026-12-04, driver 620.70.06, CUDA 13.0.  Binary16 K/V, position 500: 24 rows 38.5 / 39.7 against
+# 39.4 / 42.5, 32 rows 46.5 / 48.1 against 51.0 / 55.4, 40 rows 54.7 / 58.4 against 62.4 / 67.0, 48 rows 68.8 / 73.9
+# against 75.3 / 79.4; position 2000 (1,024 / 2,001 keys): 24 rows 60.1 / 95.9 against 59.9 / 95.9, 32 rows 73.5 /
+# 116.4 against 76.3 / 116.3, 40 rows 88.6 / 147.3 against 94.2 / 147.4, 48 rows 113.4 / 180.5 against 127.9 / 205.9;
+# positions 8000 and 37000: within 0.5% at 24 rows, 4 to 11% faster on a sliding-window layer from 32 rows, a global
+# layer within 1% up to 40 rows and 1 to 4% faster at 48 (the far key tiles' kernel takes most of those keys).  FP8
+# K/V, position 500: 24 rows 38.8 / 43.5 against 41.4 / 46.3, 32 rows 47.0 / 53.1 against 53.9 / 60.1, 48 rows 72.4 /
+# 80.2 against 80.3 / 88.0.  At 32 rows 5 blocks give 46.8 / 50.6 and 8 give 47.8 / 51.7 (position 500, binary16); at
+# 24 rows 4 give 42.4 / 43.1.  A table's own values, which no table inherits: the Workstation Edition's says none.
+rel_round_wide_waves = 3
+rel_round_wide_least = 4
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,

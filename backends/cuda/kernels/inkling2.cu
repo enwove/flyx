@@ -5265,6 +5265,20 @@ RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int 
       {resident_blocks(k_rel_round_gqa<true, false>, 32 * kRelRoundWarps),
        resident_blocks(k_rel_round_gqa<true, true>, 32 * kRelRoundWarps)}};
   const long long at_once = resident[fp8][lean], per_cta = (long long)rows * nkv;
+  // A wide round's rows (more than FLYX_MAX_ROWS) where the GPU's table says how many waves of blocks its launch
+  // takes (rel_round_wide_waves) and the least it gives a row and KV head (rel_round_wide_least): both kinds of row
+  // as many blocks a row and KV head as so many waves hold, and no block of the grid beyond them (with the short
+  // rows' count as the grid's z, the grid of a block a split leaves most of its blocks with nothing to do; a long
+  // row's splits go several to a block, whose work bounds such a launch whatever their number).  The tables' heads
+  // say how each GPU's values were measured.
+  if (rows > FLYX_MAX_ROWS) {
+    const int tuning = opts(L).tuning;
+    if (const int waves = gemm_tuning_rel_round_wide_waves(tuning); waves > 0) {
+      const int least = std::min(gemm_tuning_rel_round_wide_least(tuning), slots);
+      const int n = int(std::clamp<long long>(waves * at_once / per_cta, least, slots));
+      return {n, n};
+    }
+  }
   RelRoundCtas dealt{int(std::clamp<long long>(kRelRoundWaves * at_once / per_cta, 1, slots)), slots};
   if (!fp8 && rows <= kRelRoundStreamRows && per_cta * slots > at_once)
     for (int n = slots; n >= 1; --n)

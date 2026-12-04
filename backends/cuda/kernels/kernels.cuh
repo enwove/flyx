@@ -810,6 +810,12 @@ int round_parts(int rows, const Launch& L, RoundPart* parts);
 bool gemm_blocks_round_q8_wide(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                                const Launch& L);
 int gemm_tuning_round_wide(int tuning);
+// The waves of blocks a wide round's relative attention launch takes on a GPU of tuning table `tuning` (the table's
+// own rel_round_wide_waves, which no table inherits: rel_round_ctas in kernels/inkling2.cu); 0 without a table or
+// where it says none: the rule of a round of 16 rows or fewer.  _least: the least blocks such a launch gives a row and
+// KV head (the table's own rel_round_wide_least; 1 where it says none).
+int gemm_tuning_rel_round_wide_waves(int tuning);
+int gemm_tuning_rel_round_wide_least(int tuning);
 // Rounds (1..16 rows) with inputs in 8 bits on rows staged by blocks_stage(..., true): kernel 0 dp4a, 1 the integer
 // tensor cores with the rows in the MMA's first operand, 2 with the columns there (8 rows; more: kernel 1), 3 and 4
 // the streams split among blocks of threads (rows, columns there), 5 among a block's warps (the types

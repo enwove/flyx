@@ -277,6 +277,18 @@ text, err = generate({"a": 'sku = "a"\n'})
 if text:
     check(not any(wide_split(text)), "blocks_round_wide: no wide split kernel where no table says so")
 
+# The waves of blocks a wide round's relative attention launch takes and the least blocks it gives a row and KV
+# head: a table's own, else none (0 waves: the rule of 16 rows or fewer): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nrel_round_wide_waves = 5\nrel_round_wide_least = 4\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nrel_round_wide_waves = 2\n'})
+check(text is not None, "tables that say rel_round_wide_waves generate", err)
+if text:
+    waves = entries(text, "kRelRoundWideWaves")[0].split(", ")
+    least = entries(text, "kRelRoundWideLeast")[0].split(", ")
+    check(waves == ["5", "0", "2"] and least == ["4", "0", "0"],
+          "rel_round_wide_waves and rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
+          (waves, least))
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -720,6 +732,10 @@ refusals = {
                                                               "blocks_round_wide takes the rows"),
     "blocks_round_wide of no rows": ('blocks_round_wide = 0\n', "blocks_round_wide takes the rows"),
     "blocks_round_wide past a launch's rows": ('blocks_round_wide = 48\n', "blocks_round_wide takes a count"),
+    "rel_round_wide_waves past a launch's waves": ('rel_round_wide_waves = 17\n',
+                                                   "rel_round_wide_waves takes a count"),
+    "rel_round_wide_least without the waves": ('rel_round_wide_least = 4\n',
+                                               "rel_round_wide_least goes with rel_round_wide_waves"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

@@ -72,8 +72,13 @@ parts (kernels/moe.cu: moe_expert_spread), ``moe_expert_spread = { NVFP4 = 2
 wide round (17 and more) one launch of a GEMM on packed weights with 8-bit
 inputs takes, ``blocks_round_wide = 32`` (the split kernel's launch, a slice of
 16 rows an MMA: kernels/gemm_blocks_round.cu): a table's own, which no table
-inherits (a GPU whose table says none takes 16 rows a launch).  None of them
-changes a bit.
+inherits (a GPU whose table says none takes 16 rows a launch).  And how many
+blocks of threads a wide round's relative attention gives a row and KV head
+(rel_round_ctas in kernels/inkling2.cu), ``rel_round_wide_waves = 3``: as many
+as that many waves of the blocks the GPU runs at once hold, and
+``rel_round_wide_least = 4``, that many at least; a table's own as well (a GPU
+whose table names no waves takes the rule of a round of 16 rows or fewer).
+None of them changes a bit.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -175,11 +180,15 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
 # A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
 # its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
 # experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it; the
-# rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch).
+# rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves of blocks a wide
+# round's relative attention launch takes and the least blocks it gives a row and KV head (0 waves: the rule of a
+# round of 16 rows or fewer).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
-              ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"))
+              ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"),
+              ("rel_round_wide_waves", "kRelRoundWideWaves", 16, "waves"),
+              ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"))
 # The rows blocks_round_wide takes: those a launch of the split kernel holds, 16 a slice (kernels.cuh:
 # kRoundWideRows).
 ROUND_WIDE_ROWS = (32,)
@@ -949,7 +958,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
                "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
-               "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch).")
+               "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the waves "
+               "of blocks a wide round's relative attention launch takes (0: the rule of 16 rows) and the least blocks "
+               "it gives a row and KV head.")
     for key, array, *_ in SKU_COUNTS:
         counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1226,6 +1237,8 @@ def main(argv=None) -> int:
             if key == "blocks_round_wide" and n is not None and n not in ROUND_WIDE_ROWS:
                 raise SystemExit(f"{path}: blocks_round_wide takes the rows a launch of the split kernel holds "
                                  f"({', '.join(map(str, ROUND_WIDE_ROWS))}), not {n!r}")
+            if key == "rel_round_wide_least" and n and not t.get("rel_round_wide_waves"):
+                raise SystemExit(f"{path}: rel_round_wide_least goes with rel_round_wide_waves")
             sku_counts[key].append(n)
         for key, _, lo, hi, what in EXPERT_BY_TYPE:
             by_type = t.get(key)

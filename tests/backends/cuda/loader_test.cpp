@@ -2237,8 +2237,8 @@ void scratch_group_room() {
 // The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
 // names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
 // count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
-// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide): its
-// table's.
+// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the
+// blocks of its wide rounds' relative attention: its table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
   require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
@@ -2263,6 +2263,14 @@ void tuning_ahead_blocks() {
               gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
+  // The waves of blocks a wide round's relative attention launch takes and the least it gives a row and KV head.
+  require(gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtxpro6000")) == 3 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 4 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 1 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_rel_round_wide_waves(-1) == 0 && gemm_tuning_rel_round_wide_least(-1) == 1,
+          "the tables' blocks of a wide round's relative attention");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
