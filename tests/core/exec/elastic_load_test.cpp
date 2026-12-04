@@ -186,6 +186,10 @@ int g_wide_lower_refusals = 0;  // the next 1,024-row prefill lowerings the devi
 int g_widest_routes = 0;
 // A device that cannot run the load's prompt: every prefill fails with this status (0: off), as a CUDA fault does.
 int g_prefill_rc = 0;
+// A device whose context fails at this round launch (1: the load's first; 0: never) and says so only to memory(), as
+// the backend's latch answers FLYX_ERR_DEVICE from then on: the launch, its read and the passes after it succeed.
+int g_lose_context_at_launch = 0, g_launches = 0;
+bool g_context_lost = false;
 // On the device as memory: the bytes the calibration's scratch sequence (seq_new) holds while it lives, and a device
 // whose kernels fault once less than the engine's reserve is free when they run (the driver's own allocations find no
 // room), every prefill failing after, as a CUDA context does.
@@ -787,6 +791,11 @@ int hook_prepare(flyx_bmodel*, const flyx_seq_layout* layout, const flyx_strata_
 }
 
 int hook_memory(flyx_bmodel* m, flyx_memory_info* out) {
+  if (g_context_lost) {
+    g_err = "the GPU's CUDA context failed (cudaErrorIllegalAddress, injected); every later call on the GPU fails the "
+            "same way: restart flyx";
+    return FLYX_ERR_DEVICE;
+  }
   if (g_ws_per_row) {
     *out = {};
     out->total = g_total_vram;
@@ -1045,6 +1054,11 @@ int hook_read(flyx_seq* s, flyx_round_result* out) {
 
 const char* hook_last_error() { return g_err.c_str(); }
 
+int hook_launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (g_lose_context_at_launch > 0 && ++g_launches == g_lose_context_at_launch) g_context_lost = true;
+  return g_backend->launch(p, s, g);
+}
+
 // Sequences that take no snapshot of the state, the next this many (as a layout adding or dropping a copy takes none
 // of another's; the layout the snapshot came from takes it).
 int g_refuse_snapshots = 0;
@@ -1216,6 +1230,8 @@ void reset_hooks() {
   g_scratch_refuse = false;
   g_ws_rows = 0;
   g_prefill_rc = 0;
+  g_lose_context_at_launch = g_launches = 0;
+  g_context_lost = false;
   g_fail_seqs_on_move = g_seq_failures = 0;
   g_sticky_bytes = g_weights_extra = 0;
   g_wide_lower_refusals = 0;
@@ -7177,6 +7193,7 @@ int main(int argc, char** argv) {
   delegated.prefill_align = hook_align;
   delegated.prefill = hook_prefill;
   delegated.read = hook_read;
+  delegated.launch = hook_launch;
   delegated.seq_new = hook_seq_new;
   delegated.seq_free = hook_seq_free;
   delegated.last_error = hook_last_error;
@@ -9166,6 +9183,27 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(!loaded && g_open_calls == 1 && err.find("plain decoding's round at load") != std::string::npos &&
               err.find("unknown error") != std::string::npos,
           std::string("a load whose prompt fails on the device fails (") + (drafted ? "mtp" : "plain") + "): " + err);
+  }
+
+  // A device whose context fails in a round of the load's calibration, with no status the calibration stops on (a
+  // round whose failure keeps its stand-in; the longer context's timings, which keep no status): the load fails with
+  // the backend's message once its rounds are timed, in both of the calibration's branches (the rounds timed, and
+  // plain decoding's alone warmed).  Before: the load went on, every later call on the device failing.
+  for (const bool drafted : {false, true}) {
+    reset_hooks();
+    g_lose_context_at_launch = 1;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 256;
+    eo.speculative = drafted;
+    eo.drafter = drafted ? "mtp" : "none";
+    Engine e;
+    err.clear();
+    const bool loaded = e.load(model, eo, &err);
+    check(!loaded && g_context_lost && g_open_calls == 1 &&
+              err.rfind("timing the rounds at load: the GPU's CUDA context failed (cudaErrorIllegalAddress", 0) == 0,
+          std::string("a load whose device's context fails in its calibration fails (") + (drafted ? "mtp" : "plain") +
+              ", " + std::to_string(g_open_calls) + " opens): " + err);
   }
 
   // The retry ladder on a device as memory (g_ws_per_row): 4 GiB of weights besides mapped experts of 256 MiB a

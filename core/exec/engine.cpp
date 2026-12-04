@@ -819,6 +819,10 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                                               &calib_times_)) {
     return round_refused(rc, err);
   }
+  // A round can find the device's context failed with no status saying so here: the timings at a longer context
+  // (time_at, and their retimings) keep none, and a round whose failure keeps its stand-in passes on its own status.
+  // Nothing more runs on such a device.
+  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
   // less than its next narrower one; so does a lookup round of more drafts (given_widths ascend).
