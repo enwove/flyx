@@ -130,7 +130,10 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, size
   at.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &at;
   cfg.numAttrs = opts(L).pdl && sm90_or_newer() ? 1 : 0;
+  if (g_fault_soft && g_fault_fired.load(std::memory_order_relaxed))  // a graph capture swallows the first
+    throw CudaContextFatal("cudaLaunchKernelEx: out of memory (injected; the context stays alive)");
   if (g_fault_countdown.load(std::memory_order_relaxed) >= 0 && g_fault_countdown.fetch_sub(1) == 0) {
+    g_fault_fired.store(true);
     if (g_fault_soft) throw CudaContextFatal("cudaLaunchKernelEx: out of memory (injected; the context stays alive)");
     k_injected_fault<<<1, 1, 0, g_fault_stream>>>();
     throw std::runtime_error("cudaLaunchKernelEx: out of memory (injected)");
