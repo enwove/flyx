@@ -145,13 +145,21 @@ struct NormInputs {
 };
 __global__ void __launch_bounds__(512) k_rmsnorm_q8_inputs(NormInputs in, Out o, int n) {
   pdl_trigger();
+  // The block's input, its members picked in registers: an index into the by-value argument would have every thread
+  // copy the inputs to its stack first.
+  static_assert(kRoundGroupInputs == 3);
   const int g = blockIdx.z;
-  const float* xr = in.x[g] + size_t(blockIdx.x) * in.ldx[g];
+  const float *x = in.x[0], *w = in.w[0];
+  int ldx = in.ldx[0];
+  float offset = in.offset[0], eps = in.eps[0];
+  if (g == 1) x = in.x[1], w = in.w[1], ldx = in.ldx[1], offset = in.offset[1], eps = in.eps[1];
+  if (g == 2) x = in.x[2], w = in.w[2], ldx = in.ldx[2], offset = in.offset[2], eps = in.eps[2];
+  const float* xr = x + size_t(blockIdx.x) * ldx;
   const int grp = int(blockIdx.y) * 16 + int(threadIdx.x >> 5), i = 32 * grp + (threadIdx.x & 31);
-  const float wi = i < n ? in.w[g][i] : 0.f;
+  const float wi = i < n ? w[i] : 0.f;
   float xi = 0.f;
-  const float inv = rms_inv_spread(xr, n, in.eps[g], int(blockIdx.y), i, &xi);
-  if (i < n) put_q8<false, true>(o, g * int(gridDim.x) + int(blockIdx.x), grp, rms_value(xi, inv, in.offset[g], wi));
+  const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
+  if (i < n) put_q8<false, true>(o, g * int(gridDim.x) + int(blockIdx.x), grp, rms_value(xi, inv, offset, wi));
 }
 
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
