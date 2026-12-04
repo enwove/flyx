@@ -54,6 +54,14 @@ cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int prior
 }
 
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags) { return cudaEventCreateWithFlags(out, flags); }
+
+// A session's host arena as in production (flyx_seq::host_arena_alloc): the runtime's own calls.
+cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags) { return cudaHostAlloc(out, bytes, flags); }
+cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags) { return cudaHostRegister(p, bytes, flags); }
+cudaError_t test_cuda_host_device_pointer(void** out, void* p) { return cudaHostGetDevicePointer(out, p, 0); }
+cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {
+  return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
+}
 }  // namespace flyx::cuda
 
 namespace {
