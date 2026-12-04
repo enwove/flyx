@@ -16,6 +16,7 @@
 // Scale operands (PTX ISA, block scaling for mma.sync, scale_vec::1X): thread-id-a 0, the scale of A's row g from lane
 // 4 g, of row g + 8 from lane 4 g + 1; thread-id-b 0, the scale of B's column g from lane 4 g; byte-id the byte of the
 // 32-bit operand (the rounds' kernel: 0, the low byte; the passes': the unit's of 4 units' exponents).
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -568,13 +569,26 @@ void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N
 }  // namespace
 
 bool moe_mxfp4_mxfp8_supported() {
-  static const bool ok = [] {
-    int dev = 0, major = 0, minor = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    return major == 12 && minor == 0;  // the kernels are sm_120a machine code (strictly sm_120)
-  }();
+  // The current device's answer, kept per device: on a host with an sm_120 card beside another architecture's, each
+  // answers for itself.  0 not asked yet, 1 no, 2 yes; threads asking at once store the same answer.  A device past
+  // the cache is asked every time.
+  constexpr int kDevices = 64;
+  static std::atomic<int8_t> known[kDevices] = {};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    cudaGetLastError();
+    return false;
+  }
+  if (dev < kDevices)
+    if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
+  int major = 0, minor = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  const bool ok = major == 12 && minor == 0;  // the kernels are sm_120a machine code (strictly sm_120)
+  if (dev < kDevices) known[dev].store(ok ? 2 : 1, std::memory_order_release);
   return ok;
 }
 

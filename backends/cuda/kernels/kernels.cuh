@@ -2562,10 +2562,11 @@ int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, in
                 bool q8_ready = false, bf16* act_bf16 = nullptr, uint8_t* act8 = nullptr,
                 const ExpertMat* W_up = nullptr);
 // MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8) on sm_120a's block-scaled tensor cores (moe_mxfp4_mxfp8.cu; a stub
-// where sm_120 is not built): whether this device runs them, and the expert GEMM over the tasks sc holds (grouped by
-// moe_gate_up / moe_down, bm rows a task: moe_mxfp4_bm) of the inputs xa (e4m3 [rows][K]) with their scales xs (ue8m0
-// [rows][K/32]): is_down the down projection (to sc's down_buf), else gate | up, fuse_act its activation.  The
-// weights' exponents from W.blk.e8 (this kernel's and the passes' below).
+// where sm_120 is not built): whether the current device runs them (each device's own answer, kept per device), and
+// the expert GEMM over the tasks sc holds (grouped by moe_gate_up / moe_down, bm rows a task: moe_mxfp4_bm) of the
+// inputs xa (e4m3 [rows][K]) with their scales xs (ue8m0 [rows][K/32]): is_down the down projection (to sc's
+// down_buf), else gate | up, fuse_act its activation.  The weights' exponents from W.blk.e8 (this kernel's and the
+// passes' below).
 bool moe_mxfp4_mxfp8_supported();
 void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa, const uint8_t* xs, const ExpertMat& W,
                          int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
