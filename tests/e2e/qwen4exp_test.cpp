@@ -9,22 +9,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <memory>
-#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 #include "backends/common/snapshot_format.h"
 #include "core/exec/generation.h"
@@ -39,6 +29,7 @@
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/e2e/shared_rounds.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -3467,442 +3458,8 @@ void test_load_reads(const std::string& dir) {
 
 // ---- rounds of several sequences on a stack of hyper-connections (regions/batch_hc.cpp) ---------------------------
 
-// stderr into a file while it lives (the backend's report as a model closes).
-class StderrCapture {
- public:
-  explicit StderrCapture(const std::filesystem::path& file) : file_(file) {
-    std::fflush(stderr);
-#ifdef _WIN32
-    saved_ = _dup(2);
-    const int fd = _open(file.string().c_str(), _O_CREAT | _O_TRUNC | _O_WRONLY, 0644);
-    _dup2(fd, 2);
-    _close(fd);
-#else
-    saved_ = dup(2);
-    const int fd = open(file.string().c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    dup2(fd, 2);
-    close(fd);
-#endif
-  }
-  ~StderrCapture() { finish(); }
-  std::string finish() {
-    if (saved_ >= 0) {
-      std::fflush(stderr);
-#ifdef _WIN32
-      _dup2(saved_, 2);
-      _close(saved_);
-#else
-      dup2(saved_, 2);
-      close(saved_);
-#endif
-      saved_ = -1;
-    }
-    std::ifstream in(file_);
-    return std::string(std::istreambuf_iterator<char>(in), {});
-  }
-
- private:
-  std::filesystem::path file_;
-  int saved_ = -1;
-};
-
-// The rounds of several sequences a model ran with their rows together, by the backend's own report as its model
-// closes (verbose), summed over the report's lines: 0 where it says none.
-long shared_rounds_reported(const std::string& log) {
-  const std::string key = " rounds of several sequences";
-  long total = 0;
-  for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
-    size_t b = at;
-    while (b > 0 && log[b - 1] >= '0' && log[b - 1] <= '9') --b;
-    if (b < at) total += std::stol(log.substr(b, at - b));
-  }
-  return total;
-}
-
-// A sequence of a round several sequences run together: its prompt, its rounds' plan (plain decoding, the MTP
-// layer's width, or a lookup plan with the drafts each round is given) and its request.
-struct RoundMember {
-  std::vector<int32_t> prompt;
-  flyx_plan* plan = nullptr;
-  int given = 0;        // a lookup plan's drafts a round
-  flyx_gen_params g{};  // sampling, penalties, limit
-  bool masked = false;  // each round's first row chooses among the even tokens only
-  bool oracle = false;  // its drafter drafts the tokens plain greedy decoding gives it, one in seven of them changed
-};
-
-flyx_gen_params greedy_params() {
-  flyx_gen_params g{};
-  g.top_p = 1.f;
-  return g;
-}
-
-std::vector<int32_t> seeded_prompt(int n, int first, int step) {
-  std::vector<int32_t> p(static_cast<size_t>(n));
-  for (int i = 0; i < n; ++i) p[size_t(i)] = first + (i * step) % 150;
-  return p;
-}
-
-flyx_plan* round_plan_of(Engine& e, int drafts) {
-  for (size_t i = 0; i < e.widths().size(); ++i)
-    if (e.widths()[i] == drafts) return e.round_plan(i);
-  throw std::runtime_error("no round of " + std::to_string(drafts) + " drafts");
-}
-
-flyx_plan* lookup_plan_of(Engine& e, int drafts) {
-  for (size_t i = 0; i < e.lookup_widths().size(); ++i)
-    if (e.lookup_widths()[i] == drafts) return e.lookup_plan(i);
-  throw std::runtime_error("no lookup round of " + std::to_string(drafts) + " drafts");
-}
-
-// Two ring entries of one round: the same tokens, drafts, accepted count, position and stop.
-bool same_entry(const flyx_round_result& x, const flyx_round_result& y) {
-  return x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
-         x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
-         std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
-         std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
-}
-
-// A sequence's state as a checkpoint of it saves it (its K/V, index keys and groups, gated delta nets, PLE window,
-// the MTP layer's cache and ring): the bytes into `out`; the checkpoint's position, or -1.
-int saved_state(const flyx_backend_api* api, flyx_seq* s, std::vector<uint8_t>* out) {
-  const int pos = api->checkpoint(s, 0);
-  uint64_t bytes = 0;
-  if (pos < 0 || api->snapshot_bytes(s, 0, 0, &bytes) != 0) return -1;
-  out->resize(size_t(bytes));
-  void* at = out->data();
-  const flyx_host_pieces pieces{&at, 1, 0, std::max<uint64_t>(4096, bytes)};
-  return api->snapshot_save(s, 0, 0, &pieces, bytes) == pos ? pos : -1;
-}
-
-// A session at the end of `prompt` (passes of 32 rows at most, the last one choosing the first token by g): its
-// position and that token into *position and *next.
-std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<int32_t>& prompt, const flyx_gen_params& g,
-                                          const std::string& what, int* position, int32_t* next) {
-  const auto* api = e->api();
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  auto s = std::make_unique<Session>(e);
-  std::string err;
-  if (!s->init(&err)) throw std::runtime_error(what + ": session: " + err);
-  if (g.presence_penalty != 0.f || g.frequency_penalty != 0.f)
-    must(api->set_reply(s->seq(), nullptr, 0) == 0, "set_reply");
-  const int P = int(prompt.size());
-  for (int done = 0; done < P;) {
-    const int k = std::min(32, P - done);
-    must(api->prefill(e->prefill_plan(), s->seq(), prompt.data() + done, k, done + k == P ? &g : nullptr) == 0,
-         "prefill");
-    done += k;
-  }
-  flyx_round_result r{};
-  must(api->read(s->seq(), &r) == 0, "the first token");
-  *position = r.position;
-  *next = r.tokens[0];
-  return s;
-}
-
-// Rounds of several sequences (launch_batch): the sequences, each at the end of its own prompt, run `rounds` rounds
-// together, each by its own plan and request, and each gets, round after round, the ring entry (tokens, drafts, how
-// many accepted, position, stopped) the same rounds give it alone, and is left in the state they leave it in alone:
-// the bytes a checkpoint of it saves.  rewind_at: before that round every sequence goes back to where its last
-// round started, with another anchor; checkpoint_at and restore_at: the state every sequence keeps before the one
-// round, it takes back before the other.  Returns the rounds launched together.
-int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
-                  int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1) {
-  const auto* api = e->api();
-  const size_t n = members.size();
-  const int vocab = e->model().desc().vocab;
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0, before = 0;  // the tokens in its state, and before its last round
-    int32_t next = 0, anchor = 0;  // its next input, and its last round's
-    int kept = -1;                 // its checkpoint's position and next input
-    int32_t kept_next = 0;
-    std::vector<int32_t> drafts;   // a lookup round's
-  };
-  auto start = [&](Seq& q, const RoundMember& m, const flyx_gen_params& g) {
-    q.s = prompted_session(e, m.prompt, g, what, &q.position, &q.next);
-  };
-  // A lookup sequence's reply by plain greedy rounds: its rounds are given those tokens as drafts, one in five of
-  // them changed, so that a round accepts some of its drafts and rejects the rest.  A sequence with an oracle: its
-  // drafter's drafts are that reply's tokens, one in seven changed.
-  std::vector<std::vector<int32_t>> reply(n), oracle(n);
-  std::vector<std::vector<uint32_t>> mask(n);
-  for (size_t i = 0; i < n; ++i) {
-    if (members[i].masked) mask[i].assign(size_t(vocab + 31) / 32, 0x55555555u);
-    if (members[i].given <= 0 && !members[i].oracle) continue;
-    must(e->widths()[0] == 0, "the engine's first round is plain decoding");
-    const flyx_gen_params g = greedy_params();
-    Seq q;
-    start(q, members[i], g);
-    reply[i].push_back(q.next);
-    const int each = members[i].oracle ? 8 : members[i].given + 1;  // a round's tokens at most
-    for (int t = 0; t < (rounds + 2) * each; ++t) {
-      flyx_round_result r{};
-      must(api->launch(e->round_plan(0), q.s->seq(), &g) == 0 && api->read(q.s->seq(), &r) == 0, "a plain round");
-      reply[i].push_back(r.tokens[0]);
-    }
-    if (!members[i].oracle) continue;
-    oracle[i] = members[i].prompt;  // a draft for position p is oracle[p]
-    for (const int32_t t : reply[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
-  }
-  auto params = [&](Seq& q, size_t i) {
-    flyx_gen_params g = members[i].g;
-    if (members[i].masked) g.mask = mask[i].data();
-    if (members[i].given > 0) {
-      const int P = int(members[i].prompt.size());
-      q.drafts.assign(size_t(members[i].given), 0);
-      for (int j = 0; j < members[i].given; ++j) {
-        const int at = q.position + 1 + j;  // the position the draft is for
-        const size_t k = size_t(at - P);
-        int32_t d = k < reply[i].size() ? reply[i][k] : 0;
-        if (at % 5 == 2) d = (d + 1) % 240;
-        q.drafts[size_t(j)] = d;
-      }
-      g.drafts = q.drafts.data();
-      g.n_drafts = members[i].given;
-      g.drafts_at = q.position + 1;
-    }
-    return g;
-  };
-  std::vector<Seq> alone(n), together(n);
-  std::vector<flyx_plan*> plans(n);
-  std::vector<flyx_seq*> seqs(n);
-  for (size_t i = 0; i < n; ++i) {
-    start(alone[i], members[i], members[i].g);
-    start(together[i], members[i], members[i].g);
-    plans[i] = members[i].plan;
-    seqs[i] = together[i].s->seq();
-    if (members[i].oracle)
-      for (Seq* q : {&alone[i], &together[i]})
-        must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
-  }
-  int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0;
-  for (int r = 0; r < rounds; ++r) {
-    for (auto* set : {&alone, &together})
-      for (Seq& q : *set) {
-        flyx_seq* s = q.s->seq();
-        if (r == rewind_at) {
-          const int32_t anchor = (q.anchor + 1) % 240;
-          must(api->rewind(s, q.before, anchor) == 1, "a rewind into the last round");
-          q.position = q.before;
-          q.next = anchor;
-        }
-        if (r == checkpoint_at) {
-          q.kept = api->checkpoint(s, 0);
-          must(q.kept == q.position, "a checkpoint between rounds");
-          q.kept_next = q.next;
-        }
-        if (r == restore_at) {
-          must(api->restore(s, 0, q.kept_next) == q.kept, "the checkpoint restored");
-          q.position = q.kept;
-          q.next = q.kept_next;
-        }
-      }
-    std::vector<flyx_gen_params> ga(n), gb(n);
-    std::vector<const flyx_gen_params*> gens(n);
-    std::vector<flyx_round_result> a(n), b(n);
-    for (size_t i = 0; i < n; ++i) {
-      ga[i] = params(alone[i], i);
-      must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
-           "a round alone");
-      gb[i] = params(together[i], i);
-      gens[i] = &gb[i];
-    }
-    must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
-    ++launched;
-    for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
-    for (size_t i = 0; i < n; ++i, ++total) {
-      const flyx_round_result &x = a[i], &y = b[i];
-      same += same_entry(x, y);
-      accepted += x.n_accepted;
-      stopped += x.stopped;
-      const std::pair<Seq*, const flyx_round_result*> ends[2] = {{&alone[i], &x}, {&together[i], &y}};
-      for (const auto& [q, res] : ends) {
-        q->before = q->position;
-        q->anchor = q->next;
-        q->position = res->position;
-        if (res->n_tokens > 0) q->next = res->tokens[res->n_tokens - 1];
-      }
-    }
-  }
-  bool rooms = true;
-  for (size_t i = 0; i < n; ++i) {
-    flyx_graph_stats st{};
-    if (api->graph_stats && api->graph_stats(seqs[i], &st) == 0) rooms = rooms && st.held <= st.room;
-  }
-  // Each sequence's state after its rounds: a checkpoint of it saved, byte for byte the one of the sequence that ran
-  // the rounds alone (equal tokens alone would not show a cache row, a state or a window written amiss).
-  int states = 0;
-  for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = saved_state(api, alone[i].s->seq(), &x), py = saved_state(api, together[i].s->seq(), &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
-  }
-  check(total > 0 && same == total && rooms,
-        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
-            " ring entries, " + std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) +
-            " stopped), its graphs within its room");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
-                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
-  return launched;
-}
-
-// Rounds of several sequences whose members change from round to round (launch_batch): each round a seeded choice
-// of the sequences that run it together (two of them to all), their order, the plan each runs it by (FLYX_MAX_ROWS
-// rows in all at most), and of the others the ones that run a round alone meanwhile.  Every sequence gets, round
-// after round, the ring entry the same rounds give its twin, whose rounds all run alone, and ends in its twin's
-// state (a checkpoint's bytes).  widths: the plans to choose among, by their drafts (Engine::widths), plain
-// decoding (0) among them.  Returns the rounds launched together.
-int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& widths,
-                 const std::string& what, int rounds, uint32_t seed) {
-  const auto* api = e->api();
-  const size_t n = prompts.size();
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  std::vector<flyx_plan*> plan_of;
-  for (const int w : widths) plan_of.push_back(round_plan_of(*e, w));
-  flyx_gen_params seeded = greedy_params();
-  seeded.temperature = 1.f;
-  seeded.seed = 11;
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0;
-    int32_t next = 0;
-    flyx_gen_params g{};
-  };
-  std::vector<Seq> alone(n), together(n);
-  for (size_t i = 0; i < n; ++i)
-    for (Seq* q : {&alone[i], &together[i]}) {
-      q->g = i % 3 == 2 ? seeded : greedy_params();  // every third sequence samples, with its seed
-      q->s = prompted_session(e, prompts[i], q->g, what, &q->position, &q->next);
-    }
-  std::mt19937 rng(seed);
-  auto pick = [&](uint32_t below) { return uint32_t(rng() % below); };
-  int launched = 0, same = 0, total = 0;
-  for (int r = 0; r < rounds; ++r) {
-    std::vector<size_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = i;
-    for (size_t i = n; i > 1; --i) std::swap(order[i - 1], order[pick(uint32_t(i))]);
-    const size_t shared = 2 + pick(uint32_t(n - 1));
-    std::vector<size_t> who;       // the sequences that run this round
-    std::vector<flyx_plan*> plan;  // each one's plan
-    int rows = 0;
-    for (size_t k = 0; k < n; ++k) {
-      if (k >= shared && pick(2) == 0) continue;  // (idle this round)
-      size_t w = pick(uint32_t(widths.size()));
-      // Together: FLYX_MAX_ROWS rows at most, a row for each of the sequences still to come.
-      while (k < shared && rows + widths[w] + 1 + int(shared - k - 1) > FLYX_MAX_ROWS)
-        w = pick(uint32_t(widths.size()));  // (plain decoding, among the widths, always fits)
-      if (k < shared) rows += widths[w] + 1;
-      who.push_back(order[k]);
-      plan.push_back(plan_of[w]);
-    }
-    std::vector<flyx_round_result> a(who.size()), b(who.size());
-    for (size_t k = 0; k < who.size(); ++k)
-      must(api->launch(plan[k], alone[who[k]].s->seq(), &alone[who[k]].g) == 0 &&
-               api->read(alone[who[k]].s->seq(), &a[k]) == 0,
-           "a round alone");
-    std::vector<flyx_seq*> seqs;
-    std::vector<const flyx_gen_params*> gens;
-    for (size_t k = 0; k < shared; ++k) {
-      seqs.push_back(together[who[k]].s->seq());
-      gens.push_back(&together[who[k]].g);
-    }
-    must(api->launch_batch(plan.data(), seqs.data(), gens.data(), int32_t(shared)) == 0, "launch_batch");
-    ++launched;
-    for (size_t k = shared; k < who.size(); ++k)
-      must(api->launch(plan[k], together[who[k]].s->seq(), &together[who[k]].g) == 0, "a round alone, meanwhile");
-    for (size_t k = 0; k < who.size(); ++k) must(api->read(together[who[k]].s->seq(), &b[k]) == 0, "a round's entry");
-    for (size_t k = 0; k < who.size(); ++k, ++total) {
-      const flyx_round_result &x = a[k], &y = b[k];
-      same += same_entry(x, y);
-      const std::pair<Seq*, const flyx_round_result*> ends[2] = {{&alone[who[k]], &x}, {&together[who[k]], &y}};
-      for (const auto& [q, res] : ends) {
-        q->position = res->position;
-        if (res->n_tokens > 0) q->next = res->tokens[res->n_tokens - 1];
-      }
-    }
-  }
-  int states = 0;
-  for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = saved_state(api, alone[i].s->seq(), &x), py = saved_state(api, together[i].s->seq(), &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
-  }
-  check(total > 0 && same == total,
-        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
-            " ring entries over " + std::to_string(launched) + " rounds)");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
-                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
-  return launched;
-}
-
-// Rounds of several sequences in flight together, as a scheduler keeps two rounds of a session in flight: every
-// group's round launched `depth` times over before an entry is read, then each sequence's entries read in the order
-// its rounds were launched.  Each sequence gets the entries the same rounds give its twin, launched alone as many at
-// a time, and ends in its twin's state.  Returns the rounds launched together.
-int rounds_in_flight(Engine* e, const std::vector<RoundMember>& members, size_t group, int depth,
-                     const std::string& what, int steps) {
-  const auto* api = e->api();
-  const size_t n = members.size();
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0;
-    int32_t next = 0;
-  };
-  std::vector<Seq> alone(n), together(n);
-  for (size_t i = 0; i < n; ++i)
-    for (Seq* q : {&alone[i], &together[i]})
-      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &q->next);
-  int launched = 0, same = 0, total = 0;
-  for (int step = 0; step < steps; ++step) {
-    for (size_t i = 0; i < n; ++i)
-      for (int d = 0; d < depth; ++d)
-        must(api->launch(members[i].plan, alone[i].s->seq(), &members[i].g) == 0, "a round alone");
-    for (int d = 0; d < depth; ++d)
-      for (size_t at = 0; at < n; at += group) {
-        std::vector<flyx_plan*> plans;
-        std::vector<flyx_seq*> seqs;
-        std::vector<const flyx_gen_params*> gens;
-        for (size_t i = at; i < std::min(n, at + group); ++i) {
-          plans.push_back(members[i].plan);
-          seqs.push_back(together[i].s->seq());
-          gens.push_back(&members[i].g);
-        }
-        must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) == 0, "launch_batch");
-        ++launched;
-      }
-    for (int d = 0; d < depth; ++d)
-      for (size_t i = 0; i < n; ++i, ++total) {
-        flyx_round_result x{}, y{};
-        must(api->read(alone[i].s->seq(), &x) == 0 && api->read(together[i].s->seq(), &y) == 0, "a round's entry");
-        same += same_entry(x, y);
-      }
-  }
-  int states = 0;
-  for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = saved_state(api, alone[i].s->seq(), &x), py = saved_state(api, together[i].s->seq(), &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
-  }
-  check(total > 0 && same == total,
-        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
-            " ring entries, " + std::to_string(launched) + " rounds of several sequences)");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
-                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
-  return launched;
-}
+// A prompt of the fixtures' byte tokens (below their markers): n of them from `first` on, `step` apart.
+std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_prompt(n, first, step, 150); }
 
 // Sequences of a stack of hyper-connections share rounds (regions/batch_hc.cpp).  Qwen4-35B-A3B's shape (routed
 // experts and a shared one, gated delta nets, a QSA layer, PLE, an MTP layer of the same experts) and
@@ -3952,53 +3509,53 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
           load_or_throw(e, model, options(how, false, FLYX_PLE_GPU), tag + " plain");
           flyx_plan* plain = e.round_plan(0);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), plain, 0, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, greedy},
-                                     {seeded_prompt(9, 50, 13), plain, 0, greedy}},
+                                    {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, greedy},
+                                     {byte_prompt(9, 50, 13), plain, 0, greedy}},
                                     tag + ": three plain sequences", rounds);
           std::vector<RoundMember> eight;
           for (int i = 0; i < 8; ++i)
-            eight.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), plain, 0, greedy});
+            eight.push_back({byte_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), plain, 0, greedy});
           together += shared_rounds(&e, eight, tag + ": eight plain sequences", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), plain, 0, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, sampled},
-                                     {seeded_prompt(12, 50, 13), plain, 0, greedy, true},
-                                     {seeded_prompt(18, 70, 17), plain, 0, seeded}},
+                                    {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, sampled},
+                                     {byte_prompt(12, 50, 13), plain, 0, greedy, true},
+                                     {byte_prompt(18, 70, 17), plain, 0, seeded}},
                                     tag + ": plain sequences that sample, with penalties, under a mask", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), plain, 0, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, seeded},
-                                     {seeded_prompt(9, 50, 13), plain, 0, greedy}},
+                                    {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, seeded},
+                                     {byte_prompt(9, 50, 13), plain, 0, greedy}},
                                     tag + ": plain sequences after a rewind and a restored checkpoint", rounds + 2, 5,
                                     2, 8);
           flyx_gen_params limited = greedy;
           limited.limit = 16 + 4;  // its prompt's 16 tokens and 4 more
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), plain, 0, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, limited},
-                                     {seeded_prompt(9, 50, 13), plain, 0, seeded}},
+                                    {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, limited},
+                                     {byte_prompt(9, 50, 13), plain, 0, seeded}},
                                     tag + ": a plain sequence stopping among others", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), lookup_plan_of(e, 7), 7, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, greedy},
-                                     {seeded_prompt(9, 50, 13), lookup_plan_of(e, 3), 3, seeded},
-                                     {seeded_prompt(14, 70, 17), plain, 0, greedy, true}},
+                                    {{byte_prompt(20, 10, 7), lookup_plan_of(e, 7), 7, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, greedy},
+                                     {byte_prompt(9, 50, 13), lookup_plan_of(e, 3), 3, seeded},
+                                     {byte_prompt(14, 70, 17), plain, 0, greedy, true}},
                                     tag + ": lookup rounds of 7 and 3 beside plain ones (14 rows)",
                                     std::min(rounds, 10));  // (the context holds 128 tokens)
           together += mixed_rounds(&e,
-                                   {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                                    seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19)},
+                                   {byte_prompt(20, 10, 7), byte_prompt(16, 30, 11), byte_prompt(9, 50, 13),
+                                    byte_prompt(14, 70, 17), byte_prompt(18, 90, 19)},
                                    {0}, tag + ": plain sequences that come and go from round to round", 40,
                                    20261204u);
           std::vector<RoundMember> six;
           for (int i = 0; i < 6; ++i)
-            six.push_back({seeded_prompt(8 + 3 * i, 15 + 11 * i, 7 + 2 * i), plain, 0, i % 2 ? seeded : greedy});
+            six.push_back({byte_prompt(8 + 3 * i, 15 + 11 * i, 7 + 2 * i), plain, 0, i % 2 ? seeded : greedy});
           together += rounds_in_flight(&e, six, 6, 2, tag + ": six plain sequences, two rounds in flight", 6);
           // More rows than a round of several sequences holds: one after the other, each what it is alone.
           (void)shared_rounds(&e,
-                              {{seeded_prompt(20, 10, 7), lookup_plan_of(e, 15), 15, greedy},
-                               {seeded_prompt(16, 30, 11), plain, 0, greedy}},
+                              {{byte_prompt(20, 10, 7), lookup_plan_of(e, 15), 15, greedy},
+                               {byte_prompt(16, 30, 11), plain, 0, greedy}},
                               tag + ": a lookup round of 15 beside a plain one (17 rows), one after the other", 4);
         }
         const long ran = shared_rounds_reported(log.finish());
@@ -4013,55 +3570,55 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
           load_or_throw(e, model, options(how, true, FLYX_PLE_GPU), tag + " MTP");
           auto width = [&](int w) { return round_plan_of(e, w); };
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), width(0), 0, greedy},
-                                     {seeded_prompt(16, 30, 11), width(1), 0, greedy},
-                                     {seeded_prompt(9, 50, 13), width(3), 0, greedy},
-                                     {seeded_prompt(14, 70, 17), width(1), 0, greedy},
-                                     {seeded_prompt(18, 90, 19), lookup_plan_of(e, 3), 3, greedy}},
+                                    {{byte_prompt(20, 10, 7), width(0), 0, greedy},
+                                     {byte_prompt(16, 30, 11), width(1), 0, greedy},
+                                     {byte_prompt(9, 50, 13), width(3), 0, greedy},
+                                     {byte_prompt(14, 70, 17), width(1), 0, greedy},
+                                     {byte_prompt(18, 90, 19), lookup_plan_of(e, 3), 3, greedy}},
                                     tag + ": plain, MTP 1, 3 and 1 and a lookup round of 3 (13 rows)", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), width(3), 0, sampled},
-                                     {seeded_prompt(16, 30, 11), width(1), 0, greedy, true},
-                                     {seeded_prompt(12, 50, 13), width(0), 0, seeded},
-                                     {seeded_prompt(18, 70, 17), width(1), 0, seeded}},
+                                    {{byte_prompt(20, 10, 7), width(3), 0, sampled},
+                                     {byte_prompt(16, 30, 11), width(1), 0, greedy, true},
+                                     {byte_prompt(12, 50, 13), width(0), 0, seeded},
+                                     {byte_prompt(18, 70, 17), width(1), 0, seeded}},
                                     tag + ": drafted sequences that sample, with penalties, under a mask", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), width(1), 0, greedy},
-                                     {seeded_prompt(16, 30, 11), width(3), 0, seeded},
-                                     {seeded_prompt(9, 50, 13), width(0), 0, greedy}},
+                                    {{byte_prompt(20, 10, 7), width(1), 0, greedy},
+                                     {byte_prompt(16, 30, 11), width(3), 0, seeded},
+                                     {byte_prompt(9, 50, 13), width(0), 0, greedy}},
                                     tag + ": drafted sequences after a rewind and a restored checkpoint", rounds + 2,
                                     5, 2, 8);
           flyx_gen_params limited = greedy;
           limited.limit = 16 + 6;
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), width(1), 0, greedy},
-                                     {seeded_prompt(16, 30, 11), width(3), 0, limited},
-                                     {seeded_prompt(9, 50, 13), width(0), 0, seeded}},
+                                    {{byte_prompt(20, 10, 7), width(1), 0, greedy},
+                                     {byte_prompt(16, 30, 11), width(3), 0, limited},
+                                     {byte_prompt(9, 50, 13), width(0), 0, seeded}},
                                     tag + ": a drafted sequence stopping among others", rounds);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), width(5), 0, greedy, false, true},
-                                     {seeded_prompt(16, 30, 11), width(1), 0, greedy},
-                                     {seeded_prompt(9, 50, 13), width(3), 0, greedy, false, true},
-                                     {seeded_prompt(14, 70, 17), width(1), 0, seeded}},
+                                    {{byte_prompt(20, 10, 7), width(5), 0, greedy, false, true},
+                                     {byte_prompt(16, 30, 11), width(1), 0, greedy},
+                                     {byte_prompt(9, 50, 13), width(3), 0, greedy, false, true},
+                                     {byte_prompt(14, 70, 17), width(1), 0, seeded}},
                                     tag + ": sequences whose drafts are accepted in runs beside ones whose drafts " +
                                         "are rejected (14 rows), and after a rewind",
                                     std::min(rounds, 10), 5);
           together += mixed_rounds(&e,
-                                   {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                                    seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23)},
+                                   {byte_prompt(20, 10, 7), byte_prompt(16, 30, 11), byte_prompt(9, 50, 13),
+                                    byte_prompt(14, 70, 17), byte_prompt(18, 90, 19), byte_prompt(12, 40, 23)},
                                    {0, 1, 3}, tag + ": sequences that come and go, by another plan each round", 24,
                                    20261205u);
           std::vector<RoundMember> four;
           for (int i = 0; i < 4; ++i)
-            four.push_back({seeded_prompt(8 + 3 * i, 15 + 11 * i, 7 + 2 * i), width(i % 3 == 2 ? 3 : i % 3), 0,
+            four.push_back({byte_prompt(8 + 3 * i, 15 + 11 * i, 7 + 2 * i), width(i % 3 == 2 ? 3 : i % 3), 0,
                             i % 2 ? seeded : greedy});
           together += rounds_in_flight(&e, four, 4, 2, tag + ": four drafted sequences, two rounds in flight", 6);
           // An adaptive plan's round stops drafting on the device: its sequence's rows are not known at the launch,
           // so such a round's sequences run one after the other (as they do alone).
           if (flyx_plan* adaptive = e.adaptive_plan(0))
             (void)shared_rounds(&e,
-                                {{seeded_prompt(20, 10, 7), adaptive, 0, greedy},
-                                 {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
+                                {{byte_prompt(20, 10, 7), adaptive, 0, greedy},
+                                 {byte_prompt(16, 30, 11), width(0), 0, greedy}},
                                 tag + ": an adaptive round beside a plain one, one after the other", 4);
         }
         const long ran = shared_rounds_reported(log.finish());
@@ -4083,9 +3640,9 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
           load_or_throw(e, model, options("", false, placement), where);
           flyx_plan* plain = e.round_plan(0);
           together += shared_rounds(&e,
-                                    {{seeded_prompt(20, 10, 7), plain, 0, greedy},
-                                     {seeded_prompt(16, 30, 11), plain, 0, seeded},
-                                     {seeded_prompt(9, 50, 13), plain, 0, greedy}},
+                                    {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                     {byte_prompt(16, 30, 11), plain, 0, seeded},
+                                     {byte_prompt(9, 50, 13), plain, 0, greedy}},
                                     where + ": three plain sequences", 6);
         }
         const long ran = shared_rounds_reported(log.finish());
@@ -4100,7 +3657,6 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
 }
 
 }  // namespace
-
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
