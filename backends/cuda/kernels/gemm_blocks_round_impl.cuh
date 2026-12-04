@@ -236,6 +236,9 @@ struct RoundMore {
 // columns go to, which of the launch's inputs its rows are, and its first turn (the dp4a kernel: a warp's columns a
 // turn; the split kernel: a tile), a run's turns after those of the run before it.  The staged rows hold the inputs
 // one after the other: input g's row r is row g rows + r of a round of inputs x rows rows.
+// early: the kernel sends its first weights before it waits for the kernel before it (as a launch of one run does);
+// 0 where the weights were asked of L2 ahead (blocks_ahead): they are there or on their way, and loads of bytes on
+// their way hold up the memory traffic of the SMs they come from, the kernel before's with it.
 struct GroupRun {
   const uint8_t* W = nullptr;
   const uint16_t* D = nullptr;
@@ -244,7 +247,7 @@ struct GroupRun {
 };
 struct GroupRuns {
   GroupRun run[kRoundGroupRuns];
-  int n = 0, turns = 0, inputs = 1;
+  int n = 0, turns = 0, inputs = 1, early = 1;
 };
 struct NoRuns {};  // a launch of one run: its weights and its rows are the kernel's own parameters
 // The inputs a launch reads and the tiles of TW columns it takes: one run's of N columns, or a group's.
@@ -556,7 +559,8 @@ __global__ void __launch_bounds__(32 * NW) k_round_group_q8(Tables T, const int8
   int s = 0;  // the run of the warp's turn: its turns go up
   RoundColumns<F, RP, C, U> cols;
   constexpr bool EARLY = R <= 4;  // (as k_round_blocks_q8: the first weights on their way before the wait)
-  if (EARLY && first < runs.turns) {
+  const bool early = EARLY && runs.early;
+  if (early && first < runs.turns) {
     while (s + 1 < runs.n && first >= runs.run[s + 1].turn0) ++s;
     cols.start(runs.run[s].W, runs.run[s].D, runs.run[s].N, units, (first - runs.run[s].turn0) * C);
   }
@@ -583,7 +587,7 @@ __global__ void __launch_bounds__(32 * NW) k_round_group_q8(Tables T, const int8
     while (s + 1 < runs.n && t >= runs.run[s + 1].turn0) ++s;
     const GroupRun run = runs.run[s];
     const int n0 = (t - run.turn0) * C;
-    if (!EARLY || t != first) cols.start(run.W, run.D, run.N, units, n0);
+    if (!early || t != first) cols.start(run.W, run.D, run.N, units, n0);
     const size_t at = size_t(run.input) * rows + row0;  // the warp's first row among the staged ones
     cols.finish(T, local, a + at * K, da + at * units, sa + at * units * 2, K, units, my_rows, n0, run.N,
                 run.y + size_t(row0) * run.ldy, run.ldy, 0);
@@ -1130,12 +1134,22 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
       }
     }
   };
-  // The weights do not depend on the kernel before: the first ones on their way before the wait.
+  // The weights do not depend on the kernel before: the first ones on their way before the wait (a group asked
+  // ahead: after it, GroupRuns::early).
+  bool early = true;
+  if constexpr (GROUP) early = runs.early != 0;
+  if (early) {
 #pragma unroll
-  for (int k = 0; k + 1 < SLOTS; ++k)
-    if (k < items) load(k / spans, k % spans, raw[k], rs[k]);
+    for (int k = 0; k + 1 < SLOTS; ++k)
+      if (k < items) load(k / spans, k % spans, raw[k], rs[k]);
+  }
   SplitTables<F, BIG>::fill(T, local);
   pdl_wait();  // the rows come from the kernel before
+  if (!early) {
+#pragma unroll
+    for (int k = 0; k + 1 < SLOTS; ++k)
+      if (k < items) load(k / spans, k % spans, raw[k], rs[k]);
+  }
   // The set's rows, once: span j's groups 8 q .. 8 q + 7 (their first halves, then their second, as k_stage_q8_round
   // lays a span out: round_q8_at); absent rows and groups past K: zeros (their sums are never written).  A group's:
   // every input's (held row r: row r % R of input r / R, the staged row (r / R) rows + r % R).
@@ -2087,10 +2101,11 @@ bool launch_round_stack(int cfg, const BlockMat* W, int K, float* y, int ldy, in
 }
 // ---- a group's runs in one launch (gemm_blocks_round_group) ---------------------------------------------------------
 // The runs as the kernels take them, each run's first turn where a turn takes `per` columns of it.
-inline GroupRuns group_runs(const RoundGroupRun* runs, int n, int inputs, int per) {
+inline GroupRuns group_runs(const RoundGroupRun* runs, int n, int inputs, int per, bool asked) {
   GroupRuns g;
   g.n = n;
   g.inputs = inputs;
+  g.early = !asked;
   for (int i = 0; i < n; ++i) {
     g.run[i] = {runs[i].W.data, runs[i].W.scales, runs[i].y, runs[i].W.rows, runs[i].ldy, runs[i].input, g.turns};
     g.turns += ceil_div(runs[i].W.rows, per);
@@ -2101,10 +2116,10 @@ inline GroupRuns group_runs(const RoundGroupRun* runs, int n, int inputs, int pe
 // A configuration of the dp4a kernel over the runs (launch_round's choices: S, the inputs' rows staged in shared
 // memory where they fit, else the same configuration on 8 warps reading them from global memory).
 template <class F, int R, int CC, int CU, int NW, int S, int P = 1>
-void launch_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+void launch_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
   static constexpr int C = kRoundColumns<F, CC>, U = kUnitsAhead<F, CC, CU>;
   const Scratch& sc = scratch(L);
-  const GroupRuns g = group_runs(runs, n, inputs, C);
+  const GroupRuns g = group_runs(runs, n, inputs, C, asked);
   if constexpr (S != 0) {
     static const int limit = optin_dynamic_smem(k_round_group_q8<F, R, C, U, NW, 1, P>);
     const size_t smem = size_t(inputs) * round_rows_bytes<F, R>(K);
@@ -2126,7 +2141,8 @@ void launch_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows,
 
 // The runs in dp4a configuration cfg; false, nothing run: a configuration in windows, or one not compiled for F.
 template <class F>
-bool launch_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+bool launch_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
+                      bool asked) {
   constexpr int di = tables::ggml_type_index(F::kDtype);
   switch (cfg) {
 #define X(i, R, C, U, NW, S, P)                                                                                 \
@@ -2134,7 +2150,7 @@ bool launch_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int
     if constexpr (S != 2 &&                                                                                     \
                   (FLYX_TUNE_CANDIDATES ||                                                                      \
                    (di >= 0 && (tables::kReachRoundDp4a[tables::kArchBucketAny][di] & (1u << i))))) {           \
-      launch_group<F, R, C, U, NW, S, P>(runs, n, inputs, K, rows, L);                                          \
+      launch_group<F, R, C, U, NW, S, P>(runs, n, inputs, K, rows, L, asked);                                   \
       return true;                                                                                              \
     }                                                                                                           \
     return false;
@@ -2149,10 +2165,11 @@ bool launch_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int
 // the scratch has no partial sums for every tile, or a block's share of the inputs' rows does not fit its shared
 // memory.
 template <class F, int R, int NW, bool BIG, bool COLS = false>
-bool launch_group_split_as(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+bool launch_group_split_as(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
+                           bool asked) {
   constexpr int E = COLS ? 4 : R / 4, TW = COLS ? 16 : 8;  // a lane's sums a stream; a tile's columns
   const Scratch& sc = scratch(L);
-  const GroupRuns g = group_runs(runs, n, inputs, TW);
+  const GroupRuns g = group_runs(runs, n, inputs, TW, asked);
   if (!sc.round_parts || size_t(g.turns) > std::min(sc.round_parts_cap / (kSplitSets * 32 * E), sc.round_count_cap))
     return false;
   static const int limit = optin_dynamic_smem(k_round_blocks_split<F, R, NW, BIG, COLS, true>);
@@ -2167,9 +2184,11 @@ bool launch_group_split_as(const RoundGroupRun* runs, int n, int inputs, int K, 
   return true;
 }
 template <class F, int R, int NW, bool COLS = false>
-bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
-  if (launch_group_split_as<F, R, NW, true, COLS>(runs, n, inputs, K, rows, L)) return true;
-  if constexpr (kHasMmaLocal<F>) return launch_group_split_as<F, R, NW, false, COLS>(runs, n, inputs, K, rows, L);
+bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
+  if (launch_group_split_as<F, R, NW, true, COLS>(runs, n, inputs, K, rows, L, asked)) return true;
+  if constexpr (kHasMmaLocal<F>) {
+    return launch_group_split_as<F, R, NW, false, COLS>(runs, n, inputs, K, rows, L, asked);
+  }
   return false;
 }
 
@@ -2177,18 +2196,22 @@ bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int
 // the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3).  false: nothing run.
 template <class F>
 bool launch_group_kernel(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                         const Launch& L) {
-  if (kernel == 0) return launch_group_cfg<F>(cfg, runs, n, inputs, K, rows, L);
+                         const Launch& L, bool asked) {
+  if (kernel == 0) return launch_group_cfg<F>(cfg, runs, n, inputs, K, rows, L, asked);
   if (kernel != 3 && kernel != 4) return false;
   if (kernel == 4 && rows <= 8) {
     if constexpr (round_tc_active<F, 5>(0)) {
-      if (launch_group_split<F, 8, kSplitWarps, true>(runs, n, inputs, K, rows, L)) return true;
+      if (launch_group_split<F, 8, kSplitWarps, true>(runs, n, inputs, K, rows, L, asked)) return true;
     }
   }
   if (rows <= 8) {
-    if constexpr (round_tc_active<F, 3>(0)) return launch_group_split<F, 8, kSplitWarps>(runs, n, inputs, K, rows, L);
+    if constexpr (round_tc_active<F, 3>(0)) {
+      return launch_group_split<F, 8, kSplitWarps>(runs, n, inputs, K, rows, L, asked);
+    }
   } else {
-    if constexpr (round_tc_active<F, 4>(0)) return launch_group_split<F, 16, kSplitWarps>(runs, n, inputs, K, rows, L);
+    if constexpr (round_tc_active<F, 4>(0)) {
+      return launch_group_split<F, 16, kSplitWarps>(runs, n, inputs, K, rows, L, asked);
+    }
   }
   return false;
 }

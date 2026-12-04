@@ -200,6 +200,17 @@ if text:
     experts = entries(text, "kGuessExperts")[0].split(", ")
     check(experts == ["6", "6", "6", "0"], "guess_experts: the table's own, inherited twice, none", experts)
 
+# From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
+# no table inherits one.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 11\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nahead_blocks = 6\n', "d": 'sku = "d"\n',
+                      "e": 'sku = "e"\ninherit = "a"\nahead_blocks = 0\n'})
+check(text is not None, "tables that say ahead_blocks generate", err)
+if text:
+    blocks = entries(text, "kAheadBlocks")[0].split(", ")
+    check(blocks == ["11", "0", "6", "0", "0"],
+          "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
+
 # A table that also serves the GPUs of its architectures without one of their own.
 text, err = generate({"a": 'sku = "a"\narchitectures = ["8.6", "8.0"]\n', "b": 'sku = "b"\narchitectures = ["12.0"]\n',
                       "c": 'sku = "c"\n'})
@@ -628,6 +639,8 @@ refusals = {
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
+    "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
+    "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
     "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",

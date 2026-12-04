@@ -3,6 +3,7 @@
 // which kernel, which configuration of the dp4a one (variants/candidates.toml, blocks_round), and
 // the dispatch to the kernels of the weights' group of block types (gemm_blocks_round_impl.cuh: the kernels and
 // how they add up a column, the same bits whatever the kernel, configuration or rows).
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -293,16 +294,73 @@ void check_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows) 
 
 bool gemm_blocks_round_group_compiled(int dtype) { return round_group_ops(dtype) != nullptr; }
 
+namespace {
+
+// blocks_ahead: the ranges laid end to end in pieces of 16 KB; block b's thread j asks L2 for pieces b + blocks j,
+// and on by the grid's threads (whole 16 bytes of a piece, from a 16-byte boundary: what the instruction takes; the
+// few bytes left come with the launch that reads them).  A block's requests reach L2 one after another, so the
+// blocks set the rate the bytes are asked at: at the bus's rate L2 brings them all, at several times it only part of
+// them.  How many blocks that is on a GPU is its tuning table's (ahead_blocks: the head of
+// variants/sm120/tables/rtxpro6000.toml says how it was measured).
+constexpr size_t kAheadPiece = 16384;
+constexpr int kAheadThreads = 128;
+__global__ void k_blocks_ahead(AheadRanges r) {
+  size_t total = 0;
+  for (int i = 0; i < r.count; ++i) total += (r.n[i] + kAheadPiece - 1) / kAheadPiece;
+  const size_t blocks = gridDim.x;
+  for (size_t p = blockIdx.x + blocks * threadIdx.x; p < total; p += blocks * blockDim.x) {
+    size_t t = p;
+    for (int i = 0; i < r.count; ++i) {
+      const size_t pieces = (r.n[i] + kAheadPiece - 1) / kAheadPiece;
+      if (t < pieces) {
+        const size_t off = t * kAheadPiece;
+        const uint32_t bytes = uint32_t(min(kAheadPiece, r.n[i] - off)) & ~15u;
+        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (bytes && (reinterpret_cast<uintptr_t>(a) & 15u) == 0)
+          asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(bytes) : "memory");
+#else
+        (void)a;
+        (void)bytes;
+#endif
+        break;
+      }
+      t -= pieces;
+    }
+  }
+}
+
+}  // namespace
+
+void AheadRanges::add(const BlockMat& W, int K) {
+  const BlockLayout lo = blocks_layout(W.dtype);
+  if (!W.data || lo.values <= 0 || K % lo.values) return;
+  const size_t blocks = size_t(W.rows) * size_t(K / lo.values);
+  add(W.data, blocks * size_t(lo.stride));
+  add(W.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+}
+
+bool blocks_ahead(const AheadRanges& r, const Launch& L) {
+  const int blocks = opts(L).ahead_blocks;
+  if (blocks <= 0 || !sm90_or_newer()) return false;
+  size_t pieces = 0;
+  for (int i = 0; i < r.count; ++i) pieces += (r.n[i] + kAheadPiece - 1) / kAheadPiece;
+  if (!pieces) return false;
+  k_blocks_ahead<<<unsigned(std::min(pieces, size_t(blocks))), kAheadThreads, 0, L.st>>>(r);
+  return true;
+}
+
 bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
   int kernel = 0, cfg = -1;
   return group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg);
 }
 
-void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
+                             bool asked) {
   check_group(runs, n, inputs, K, rows);
   int kernel = 0, cfg = -1;
   if (group_kernel(runs, n, inputs, K, rows, L, &kernel, &cfg) &&
-      round_group_ops(runs[0].W.dtype)(kernel, cfg, runs, n, inputs, K, rows, L))
+      round_group_ops(runs[0].W.dtype)(kernel, cfg, runs, n, inputs, K, rows, L, asked))
     return;
   // A launch a run, on its input's rows.
   for (int i = 0; i < n; ++i) {
@@ -314,7 +372,7 @@ void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K
 }
 
 bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                                 const Launch& L) {
+                                 const Launch& L, bool asked) {
   check_group(runs, n, inputs, K, rows);
   const RoundGroupFn launch = round_group_ops(runs[0].W.dtype);
   if (!launch || cfg < 0 || cfg >= FLYX_BLOCKS_ROUND_COUNT || rows > kRoundRows[cfg] || kRoundWindows[cfg] ||
@@ -322,11 +380,11 @@ bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int 
     return false;
   for (int i = 1; i < n; ++i)
     if (runs[i].W.dtype != runs[0].W.dtype) return false;
-  return launch(0, cfg, runs, n, inputs, K, rows, L);
+  return launch(0, cfg, runs, n, inputs, K, rows, L, asked);
 }
 
 bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                                   const Launch& L) {
+                                   const Launch& L, bool asked) {
   check_group(runs, n, inputs, K, rows);
   const RoundGroupFn launch = round_group_ops(runs[0].W.dtype);
   const int kernel = columns ? 4 : 3;
@@ -334,7 +392,7 @@ bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int 
     return false;
   for (int i = 1; i < n; ++i)
     if (runs[i].W.dtype != runs[0].W.dtype) return false;
-  return launch(kernel, -1, runs, n, inputs, K, rows, L);
+  return launch(kernel, -1, runs, n, inputs, K, rows, L, asked);
 }
 
 bool gemm_blocks_round_stack_compiled(const int* dtype, int n) {

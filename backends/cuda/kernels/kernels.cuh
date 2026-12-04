@@ -248,6 +248,10 @@ struct KernelOptions {
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
+  int ahead_blocks = 0;       // the blocks weights are asked of L2 from ahead of a launch (blocks_ahead: such a
+                              // block's input projections', as the block starts), 0: none are asked; the backend: the
+                              // GPU table's where it says (gemm_tuning_ahead_blocks) unless option ahead_blocks does.
+                              // Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
@@ -571,6 +575,9 @@ size_t gemm_tuning_nvfp4_planes_at(int tuning);
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
+// The blocks a launch's weights are asked of L2 from at once on the GPU of this table (blocks_ahead; the table's own
+// ahead_blocks, which no table inherits); 0 without a table or where it says none: none are asked.
+int gemm_tuning_ahead_blocks(int tuning);
 int gemm_tuning_expert_prefill(int tuning);
 // Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
 // GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
@@ -789,8 +796,27 @@ struct RoundGroupRun {
   float* y = nullptr;  // its columns [rows][ldy]
   int ldy = 0;
 };
-void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+// asked: the runs' weights were asked of L2 ahead (blocks_ahead), so the launch sends none of them before it waits
+// for the kernel before it: loads of bytes still on their way would hold up that kernel's (the same bits either way).
+void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
+                             bool asked = false);
 bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+// Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
+// launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
+// The ranges go in pieces of 16 KB from KernelOptions::ahead_blocks blocks, as many as the GPU's bus keeps up with;
+// the kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched:
+// no blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
+struct AheadRanges {
+  static constexpr int kMax = 2 * kRoundGroupRuns;
+  const void* p[kMax] = {};
+  size_t n[kMax] = {};
+  int count = 0;
+  void add(const void* ptr, size_t bytes) {
+    if (ptr && bytes && count < kMax) p[count] = ptr, n[count++] = bytes;
+  }
+  void add(const BlockMat& W, int K);  // a packed [W.rows][K]: its payloads, then its scales
+};
+bool blocks_ahead(const AheadRanges& r, const Launch& L);
 // The block types whose runs one launch takes.
 bool gemm_blocks_round_group_compiled(int dtype);
 // Benchmarks and tests: the runs in one launch of the dp4a kernel in configuration cfg (rows: at most its own), or of
@@ -798,9 +824,9 @@ bool gemm_blocks_round_group_compiled(int dtype);
 // False, and nothing run: the type or the configuration is not compiled for groups (a configuration in windows is
 // not), or the launch has no room (the split kernel's shared memory and partial sums).  The same bits.
 bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                                 const Launch& L);
+                                 const Launch& L, bool asked = false);
 bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                                   const Launch& L);
+                                   const Launch& L, bool asked = false);
 struct BlocksConfig {
   int nt, nw, kw;  // tiles of 8 columns a warp; warps that share a window; runs of K at once
 };

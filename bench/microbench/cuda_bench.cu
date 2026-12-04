@@ -2684,8 +2684,9 @@ void bench_stack(int argc, char** argv) {
 // of weights: a launch a run by each run's own rules (in turn, on one stream), the group as the rules run it (the
 // kernel they name for the runs' columns together), every dp4a configuration that holds the rows and the split
 // kernels either way round; and what the weights' bytes take at `bus` GB/s (FLYX_BENCH_BUS, 1530 unless given)
-// plus a microsecond.  The sets of weights rotate through more than L2 holds; every launch's outputs are checked
-// against a launch a run's on the first set (the same bits).
+// plus a microsecond.  The sets of weights rotate through more than L2 holds (FLYX_BENCH_L2 set: one set, read from
+// L2, and the group launched as one whose weights were asked ahead, blocks_ahead); every launch's outputs are
+// checked against a launch a run's on the first set (the same bits).
 void bench_group(int argc, char** argv) {
   const BlockType* t = nullptr;
   for (const BlockType& b : kBlockTypes)
@@ -2723,7 +2724,8 @@ void bench_group(int argc, char** argv) {
   const Launch L{0, &g_bench_scratch, &g_bench_opts};
   const BlockLayout l = blocks_layout(t->dtype);
   const size_t bytes = size_t(columns) * K / l.values * (l.stride + 2 * l.scales);
-  const size_t sets = (512ull << 20) / bytes + 1;  // more than L2 holds
+  const bool in_l2 = std::getenv("FLYX_BENCH_L2") != nullptr;
+  const size_t sets = in_l2 ? 1 : (512ull << 20) / bytes + 1;  // more than L2 holds
   std::vector<std::vector<BlockMat>> w(n);
   for (int i = 0; i < n; ++i) {
     const size_t blocks = size_t(widths[i]) * K / l.values;
@@ -2812,7 +2814,7 @@ void bench_group(int argc, char** argv) {
     std::snprintf(name, sizeof name, "the rules' (kernel %d, configuration %d): %s", kernel, rule,
                   gemm_blocks_round_group_takes(runs, n, inputs, K, rows, L) ? "one launch" : "a launch a run");
     line(name, timed([&] {
-      gemm_blocks_round_group(runs, n, inputs, K, rows, L);
+      gemm_blocks_round_group(runs, n, inputs, K, rows, L, in_l2);
       return true;
     }));
     for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
@@ -2820,11 +2822,11 @@ void bench_group(int argc, char** argv) {
       if (rows > cfg.rows) continue;
       std::snprintf(name, sizeof name, "dp4a %2d: rows %d columns %d ahead %d warps %d staged %d parts %d", c, cfg.rows,
                     cfg.columns, cfg.ahead, cfg.warps, cfg.staged, cfg.parts);
-      line(name, timed([&] { return gemm_blocks_round_group_cfg(c, runs, n, inputs, K, rows, L); }));
+      line(name, timed([&] { return gemm_blocks_round_group_cfg(c, runs, n, inputs, K, rows, L, in_l2); }));
     }
-    line("split", timed([&] { return gemm_blocks_round_group_split(false, runs, n, inputs, K, rows, L); }));
+    line("split", timed([&] { return gemm_blocks_round_group_split(false, runs, n, inputs, K, rows, L, in_l2); }));
     line("split, the columns in the MMA's first operand",
-         timed([&] { return gemm_blocks_round_group_split(true, runs, n, inputs, K, rows, L); }));
+         timed([&] { return gemm_blocks_round_group_split(true, runs, n, inputs, K, rows, L, in_l2); }));
     std::printf("  %2d rows  %s bits as a launch a run\n", rows, same ? "the same" : "OTHER");
     if (!same) std::exit(1);
   }

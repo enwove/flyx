@@ -1102,8 +1102,13 @@ void test_blocks_round_group() {
         for (int g = 0; g < inputs; ++g)
           on_input(g, rows, [&](const Launch& L) { blocks_stage(dx[g], K, K, rows, L, true); });
       };
-      bool same_cfg = true, same_split = true, same_rules = true, rows_of_16 = true;
+      bool same_cfg = true, same_split = true, same_rules = true, rows_of_16 = true, asks = true;
       int ran_cfg = 0, ran_split = 0, one_launch = 0;
+      // blocks_ahead asks from the blocks its options name (a GPU's table's count in the backend): 8 here.
+      KernelOptions ahead_opts = opts(TL);
+      ahead_opts.ahead_blocks = 8;
+      Launch AL = TL;
+      AL.opt = &ahead_opts;
       for (int rows : {16, 1, 2, 3, 4, 5, 8, 9}) {
         fresh(rows);
         for (int i = 0; i < n; ++i)
@@ -1116,31 +1121,59 @@ void test_blocks_round_group() {
           for (int i = 0; i < n; ++i)
             rows_of_16 = rows_of_16 && std::equal(want.begin() + at[i], want.begin() + at[i] + rows * ld[i],
                                                   full.begin() + at[i]);
-        for (int cfg = 0; cfg < kBlocksRoundConfigCount; ++cfg) {
+        // Each way as a launch of its own and as one whose weights were asked of L2 ahead (blocks_ahead: the
+        // runs' payloads and scales, and ranges it asks nothing or less of: off a 16-byte boundary, a ragged end).
+        for (bool asked : {false, true}) {
+          auto ask = [&] {
+            if (!asked) return;
+            AheadRanges r;
+            for (int i = 0; i < n && i < 4; ++i) r.add(runs[i].W, K);
+            r.add(runs[0].W.data + 4, 1000);
+            r.add(runs[0].W.data, 16390);
+            r.add(nullptr, 64);
+            asks = asks && blocks_ahead(r, AL) == sm90_or_newer();
+          };
+          for (int cfg = 0; cfg < kBlocksRoundConfigCount; ++cfg) {
+            fresh(rows);
+            ask();
+            if (!gemm_blocks_round_group_cfg(cfg, runs, n, inputs, K, rows, TL, asked)) continue;
+            ++ran_cfg;
+            same_cfg = same_cfg && bits() == want;
+          }
+          for (bool columns : {false, true}) {
+            fresh(rows);
+            ask();
+            if (!gemm_blocks_round_group_split(columns, runs, n, inputs, K, rows, TL, asked)) continue;
+            ++ran_split;
+            same_split = same_split && bits() == want;
+          }
           fresh(rows);
-          if (!gemm_blocks_round_group_cfg(cfg, runs, n, inputs, K, rows, TL)) continue;
-          ++ran_cfg;
-          same_cfg = same_cfg && bits() == want;
+          ask();
+          one_launch += !asked && gemm_blocks_round_group_takes(runs, n, inputs, K, rows, TL);
+          gemm_blocks_round_group(runs, n, inputs, K, rows, TL, asked);
+          same_rules = same_rules && bits() == want;
         }
-        for (bool columns : {false, true}) {
-          fresh(rows);
-          if (!gemm_blocks_round_group_split(columns, runs, n, inputs, K, rows, TL)) continue;
-          ++ran_split;
-          same_split = same_split && bits() == want;
-        }
-        fresh(rows);
-        one_launch += gemm_blocks_round_group_takes(runs, n, inputs, K, rows, TL);
-        gemm_blocks_round_group(runs, n, inputs, K, rows, TL);
-        same_rules = same_rules && bits() == want;
       }
       const std::string what = tag + std::to_string(n) + " runs on " + std::to_string(inputs) + " inputs: ";
-      std::printf("  %-4s %severy dp4a configuration compiled for groups (%d launches) gives the bits of a launch a "
-                  "run\n", same_cfg && ran_cfg ? "ok" : "FAIL", what.c_str(), ran_cfg);
-      std::printf("  %-4s %sthe split kernels (%d launches) give the bits of a launch a run\n",
-                  same_split && ran_split ? "ok" : "FAIL", what.c_str(), ran_split);
-      std::printf("  %-4s %sas the rules run it (one launch at %d of 8 row counts): the bits of a launch a run\n",
-                  same_rules ? "ok" : "FAIL", what.c_str(), one_launch);
-      g_fail += !(same_cfg && ran_cfg) + !(same_split && ran_split) + !same_rules;
+      std::printf("  %-4s %severy dp4a configuration compiled for groups (%d launches, half of them asked ahead) "
+                  "gives the bits of a launch a run\n", same_cfg && ran_cfg ? "ok" : "FAIL", what.c_str(), ran_cfg);
+      std::printf("  %-4s %sthe split kernels (%d launches, half of them asked ahead) give the bits of a launch a "
+                  "run\n", same_split && ran_split ? "ok" : "FAIL", what.c_str(), ran_split);
+      std::printf("  %-4s %sas the rules run it (one launch at %d of 8 row counts), asked ahead or not: the bits of "
+                  "a launch a run\n", same_rules ? "ok" : "FAIL", what.c_str(), one_launch);
+      {  // with no blocks to ask from (the options' default) or no bytes, nothing is launched
+        AheadRanges some, none;
+        some.add(runs[0].W, K);
+        KernelOptions no_opts = opts(TL);
+        no_opts.ahead_blocks = 0;
+        Launch NL = TL;
+        NL.opt = &no_opts;
+        asks = asks && !blocks_ahead(some, NL) && !blocks_ahead(none, AL);
+        CK(cudaGetLastError());
+      }
+      std::printf("  %-4s %sblocks_ahead asks where it has blocks to ask from and bytes (sm_90 on), else launches "
+                  "nothing\n", asks ? "ok" : "FAIL", what.c_str());
+      g_fail += !(same_cfg && ran_cfg) + !(same_split && ran_split) + !same_rules + !asks;
       if (n == 6 && inputs == 3) {
         std::printf("  %-4s %sa round's rows are the first rows of a round of 16\n", rows_of_16 ? "ok" : "FAIL",
                     what.c_str());

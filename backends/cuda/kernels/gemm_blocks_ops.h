@@ -71,7 +71,7 @@ RoundStackFn round_stack_ops_iq_high(const int* dtype, int n);
 // one launch streams.  Compiled for Q8_0, which the files whose experts alone are quantized lower keep for every
 // dense projection (ggml-org's Inkling-2-Mini NVFP4).
 using RoundGroupFn = bool (*)(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
-                              const Launch& L);
+                              const Launch& L, bool asked);
 RoundGroupFn round_group_ops(int dtype);
 
 }  // namespace flyx::cuda
