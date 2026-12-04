@@ -1019,7 +1019,7 @@ struct flyx_bmodel : ModelAllocations {
   bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
-  std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views and blocks (draft_experts.h)
+  std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
   std::unique_ptr<flyx::cuda::BatchRounds> batch;  // rounds of several sequences
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).

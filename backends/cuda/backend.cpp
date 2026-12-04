@@ -1212,6 +1212,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   *out = nullptr;
   if (device_lost()) return fail_device_lost();
   std::shared_ptr<DraftExperts> held_draft_experts;  // the model keeps them (flyx_bmodel::draft_experts)
+  DraftExperts* draft_blocks = nullptr;               // theirs, released once bind has copied them
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
@@ -1248,6 +1249,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
                        "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n",
                        de->tensors, double(de->file_bytes) / (1 << 20), double(de->held_bytes) / (1 << 20),
                        de->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", load_clock() - t0);
+        draft_blocks = de.get();
         held_draft_experts = std::move(de);
       }
     } catch (const std::exception& e) {
@@ -1421,6 +1423,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   } catch (const std::exception& e) {
     m.reset();
     return fail_exception(e, "uploading weights: ");
+  }
+  // Bind copied the draft-only experts' blocks to the GPU and to the offload's own host pages (which the estimate's
+  // host bytes count) and reads none of them later: their heap copy goes, so the model holds no host memory the
+  // estimate leaves out.
+  if (draft_blocks) {
+    const uint64_t freed = draft_blocks->release_blocks();
+    if (m->verbose)
+      std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
+                   double(freed) / (1 << 20));
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);

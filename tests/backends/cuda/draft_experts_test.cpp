@@ -2,11 +2,14 @@
 // Draft-only experts (backends/cuda/loader/draft_experts.h) on a description made here, no GPU: an MTP layer's routed
 // experts (Q5_K) beside a target MoE layer's.  Only the MTP layer's are chosen, at the asked type and only where it
 // is fewer bits; an estimate's views size them (the file's data, the new type's bytes), an open's hold blocks that
-// decode near the file's values, the same bits each time; auto holds them so only where the load sheds experts.
+// decode near the file's values, the same bits on any number of threads, released after bind with the views kept;
+// auto holds them so only where the load sheds experts.
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 #include "backends/cuda/loader/draft_experts.h"
@@ -172,6 +175,60 @@ int main() {
           "an estimate's and an open's views fingerprint as the file's");
     const flyx_tensor_view copy = *held.desc.weights[3].t;
     check(fingerprint_tensor(kFingerprintSeed, &copy, false) != want, "another view of the new type does not");
+
+    // After bind the open releases the blocks (open_model): the views lose their data, keep their type and size,
+    // and still fingerprint as the file's.
+    const uint64_t freed = held.release_blocks();
+    bool released = freed == held.held_bytes;
+    for (int w = 3; w < 6; ++w) {
+      const flyx_tensor_view& v = *held.desc.weights[w].t;
+      released = released && !v.data && v.dtype == FLYX_DT_GGML_IQ4_XS && v.nbytes > 0;
+    }
+    for (const auto& b : held.bytes) released = released && b.empty() && b.capacity() == 0;
+    check(released, "release_blocks frees every block (" + std::to_string(freed) + " bytes) and clears the views");
+    check(fingerprint_tensor(kFingerprintSeed, held.desc.weights[3].t, false) == want,
+          "a released view still fingerprints as the file's");
+    check(held.release_blocks() == 0, "a second release frees nothing");
+  }
+
+  // The rows on any number of threads (shared out by a counter, so a thread that never starts leaves its rows to the
+  // others): the same bits; an error in a row comes back as an exception once every thread has joined.
+  {
+    const flyx_tensor_view& src = *d.weights[3].t;
+    const size_t bytes = size_t(src.shape[0] * src.shape[1] * src.shape[2]) / 256 * 144;
+    std::vector<uint8_t> one(bytes), three(bytes), many(bytes);
+    requantize(src, FLYX_DT_GGML_Q4_K, one.data(), 1);
+    requantize(src, FLYX_DT_GGML_Q4_K, three.data(), 3);
+    requantize(src, FLYX_DT_GGML_Q4_K, many.data(), 64);  // 1024 rows: 3 threads split them unevenly, 64 finely
+    check(one == three && one == many, "requantize: the same bits on 1, 3 and 64 threads");
+    bool threw = false;
+    try {
+      requantize(src, FLYX_DT_GGML_Q5_K, one.data(), 4);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "requantize: a type it does not write is refused");
+    flyx_tensor_view f32 = src;
+    f32.dtype = FLYX_DT_F32;
+    threw = false;
+    try {
+      requantize(f32, FLYX_DT_GGML_Q4_K, one.data(), 4);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "requantize: rows not of a GGML block type are refused");
+    // Rows too wide for a worker's float buffer (2^50 values): every thread's allocation fails, none reads a byte.
+    flyx_tensor_view wide = src;
+    wide.shape[0] = 1, wide.shape[1] = 4, wide.shape[2] = int64_t(1) << 50;
+    threw = false;
+    try {
+      requantize(wide, FLYX_DT_GGML_Q4_K, one.data(), 4);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    } catch (const std::length_error&) {
+      threw = true;
+    }
+    check(threw, "requantize: a worker's error is rethrown after the threads join, not std::terminate");
   }
 
   // The rows' decode a block at a time is the float64 reference's value rounded once to float.

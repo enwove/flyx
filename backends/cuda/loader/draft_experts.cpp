@@ -2,7 +2,10 @@
 #include "backends/cuda/loader/draft_experts.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -93,6 +96,55 @@ DraftExperts::~DraftExperts() {
   for (int i = 0; i < tensors; ++i) hold_view_source(&views[size_t(i)], nullptr);
 }
 
+uint64_t DraftExperts::release_blocks() {
+  uint64_t freed = 0;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    freed += bytes[i].size();
+    std::vector<uint8_t>().swap(bytes[i]);
+    views[i].data = nullptr;
+  }
+  return freed;
+}
+
+void requantize(const flyx_tensor_view& src, int dtype, uint8_t* out, size_t threads) {
+  if (!ops::quantize_supported(dtype)) throw std::invalid_argument("requantize: not a type quantize_block writes");
+  const size_t rows = size_t(src.shape[0]) * size_t(src.shape[1]), K = size_t(src.shape[2]);
+  const int per_src = flyx_block_values(src.dtype);
+  if (per_src <= 0 || K % size_t(per_src) || K % ops::kQuantBlockValues || !src.data)
+    throw std::invalid_argument("requantize: rows of a GGML block type, a multiple of 256 values each");
+  const size_t per_row = K / ops::kQuantBlockValues, row_bytes = per_row * size_t(flyx_block_bytes(dtype));
+  const size_t src_row = K / size_t(flyx_block_values(src.dtype)) * size_t(flyx_block_bytes(src.dtype));
+  const auto* in = static_cast<const uint8_t*>(src.data);
+  std::atomic<size_t> next{0};
+  std::mutex failed_mu;
+  std::exception_ptr failed;
+  auto run = [&] {
+    try {
+      std::vector<float> x(K);
+      for (size_t r; (r = next.fetch_add(1)) < rows;) {
+        decode_row(src.dtype, in + r * src_row, K, x.data());
+        for (size_t b = 0; b < per_row; ++b)
+          ops::quantize_block(dtype, x.data() + b * ops::kQuantBlockValues,
+                              out + r * row_bytes + b * size_t(flyx_block_bytes(dtype)));
+      }
+    } catch (...) {
+      next.store(rows);  // the others stop at their next row
+      std::lock_guard lock(failed_mu);
+      if (!failed) failed = std::current_exception();
+    }
+  };
+  std::vector<std::thread> pool;
+  try {
+    pool.reserve(threads > 1 ? threads - 1 : 0);
+    for (size_t t = 1; t < threads; ++t) pool.emplace_back(run);
+  } catch (...) {
+    // No more threads (std::system_error under resource pressure): those started and this one share the rest.
+  }
+  run();
+  for (auto& th : pool) th.join();
+  if (failed) std::rethrow_exception(failed);
+}
+
 int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o) {
   if (o.draft_experts >= 0) return o.draft_experts;
   // auto: only a load that sheds target experts for the drafter gains from a smaller one; where every expert stays on
@@ -142,7 +194,7 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
   for (size_t i = 0; i < ws.size(); ++i) {
     const flyx_tensor_view& src = *d.weights[ws[i]].t;
     const size_t rows = size_t(src.shape[0]) * size_t(src.shape[1]), K = size_t(src.shape[2]);
-    const size_t per_row = K / ops::kQuantBlockValues, row_bytes = per_row * size_t(flyx_block_bytes(dtype));
+    const size_t row_bytes = K / ops::kQuantBlockValues * size_t(flyx_block_bytes(dtype));
     flyx_tensor_view& v = de.views[i];
     v = src;
     v.dtype = dtype;
@@ -155,24 +207,7 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
     if (fill) {
       auto& held = de.bytes[i];
       held.resize(v.nbytes);
-      const auto* in = static_cast<const uint8_t*>(src.data);
-      const size_t src_row = K / size_t(flyx_block_values(src.dtype)) * size_t(flyx_block_bytes(src.dtype));
-      // Rows on every core: a row's blocks depend on its values alone, so the split does not change a bit.
-      const size_t threads = std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), 32));
-      auto run = [&](size_t t) {
-        std::vector<float> x(K);
-        for (size_t r = t; r < rows; r += threads) {
-          const uint8_t* row = in + r * src_row;
-          decode_row(src.dtype, row, K, x.data());
-          for (size_t b = 0; b < per_row; ++b)
-            ops::quantize_block(dtype, x.data() + b * ops::kQuantBlockValues,
-                                held.data() + r * row_bytes + b * size_t(flyx_block_bytes(dtype)));
-        }
-      };
-      std::vector<std::thread> pool;
-      for (size_t t = 1; t < threads; ++t) pool.emplace_back(run, t);
-      run(0);
-      for (auto& th : pool) th.join();
+      requantize(src, dtype, held.data(), std::max<size_t>(1, std::min<size_t>(std::thread::hardware_concurrency(), 32)));
       v.data = held.data();
     }
     de.weights[size_t(ws[i])].t = &v;
