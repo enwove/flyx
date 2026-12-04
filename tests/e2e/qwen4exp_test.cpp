@@ -774,6 +774,7 @@ struct VisionRoomMock {
 };
 VisionRoomMock g_vroom;
 flyx_backend_api g_vroom_api;
+void (*g_vroom_refuse_hook)() = nullptr;  // run at each refusal: memory taken meanwhile
 
 int vroom_room(flyx_plan*, int32_t* out_patches) {
   *out_patches = g_vroom.room;
@@ -784,6 +785,7 @@ int vroom_encode(flyx_plan* p, const flyx_vision_input* in, float* out, int32_t 
   ++g_vroom.encodes;
   if (in->n_patches > g_vroom.refuse_above) {
     ++g_vroom.refused;
+    if (g_vroom_refuse_hook) g_vroom_refuse_hook();
     return FLYX_ERR_OOM;
   }
   return g_vroom.cpu->encode_vision(p, in, out, cap_rows, out_rows);
@@ -850,8 +852,30 @@ void test_vision_room(const std::string& dir) {
         "the capped image is encoded as at a budget of its tokens");
   check(same(encode(roomy, *img_room, budget), capped) && g_vroom.encodes == 1,
         "the capped image is cached under the budget asked");
+  check(capped->full_embeds == full->n_embeds && full->full_embeds == full->n_embeds,
+        "a capped image records the tokens it takes uncapped");
 
-  // Room said, the encode refused for memory all the same: half the patches until one is not refused.
+  // Evicted from the cache and encoded again where the encoder holds every patch: the budget it got, not more, so a
+  // conversation holding it keeps its tokens.  Another budget asked for the same image is its own.
+  g_vroom = {g_vroom.cpu, int32_t(full_patches), INT32_MAX, 0, 0};
+  roomy.drop_encoded_images_for_test();
+  const Cached again = encode(roomy, *img_room, budget);
+  check(same(again, capped) && again->full_embeds == full->n_embeds && g_vroom.encodes == 1,
+        "an image capped before is encoded again, after the cache evicts it, at the tokens it got (" +
+            std::to_string(again->n_embeds) + ")");
+  check(encode(roomy, *img_room, budget - 8)->n_embeds > capped->n_embeds,
+        "another budget for the capped image is not held to its grant");
+
+  // Room said, the encode refused for memory all the same: measured again, and 7/8 of the patches refused at most
+  // until one is not refused.  Refused only above the image's own patches less one, it loses one step, not half.
+  const auto img_once = make_test_ppm(256, 256, 63);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  const Cached once = encode(roomy, *img_once, budget);
+  check(g_vroom.refused == 1 && g_vroom.encodes == 2 && patches(once) < full_patches &&
+            patches(once) > full_patches / 2,
+        "an encode refused once for memory is encoded again at 7/8 of its patches at most, not half (" +
+            std::to_string(patches(once)) + " of " + std::to_string(full_patches) + ")");
+  check(same(once, encode(ref, *img_once, once->n_embeds)), "and as at a budget of its tokens");
   const auto img_refused = make_test_ppm(256, 256, 87);
   g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches / 3), 0, 0};
   const Cached after = encode(roomy, *img_refused, budget);
@@ -861,6 +885,15 @@ void test_vision_room(const std::string& dir) {
             " after " + std::to_string(g_vroom.refused) + " refused)");
   check(same(after, encode(ref, *img_refused, after->n_embeds)),
         "the image encoded after a refusal is as at a budget of its tokens");
+  // A room measured after the refusal that is below 7/8 of the patches refused is taken.
+  const auto img_measured = make_test_ppm(256, 256, 101);
+  g_vroom = {g_vroom.cpu, INT32_MAX, int32_t(full_patches - 1), 0, 0};
+  g_vroom_refuse_hook = [] { g_vroom.room = g_vroom.refuse_above / 4; };
+  const Cached measured = encode(roomy, *img_measured, budget);
+  g_vroom_refuse_hook = nullptr;
+  check(g_vroom.refused == 1 && patches(measured) <= (full_patches - 1) / 4,
+        "an encode refused for memory takes the room measured after it (" + std::to_string(patches(measured)) +
+            " patches)");
 
   // No room at all: one token, not a refused request.
   const auto img_none = make_test_ppm(256, 256, 129);

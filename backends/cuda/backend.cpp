@@ -54,6 +54,7 @@ static std::string asked(size_t bytes) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
 // Only the loader test executable supplies these. The production module always calls the driver.
 void test_device_room(size_t bytes);
+size_t test_device_spare(size_t spare);  // what device_spare reports, given what the device says
 cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
@@ -109,11 +110,16 @@ size_t device_spare(size_t floor) {
   size_t free = 0, total = 0;
 #if defined(_WIN32)
   if (!gpu_memory(&free, &total)) CK(cudaMemGetInfo(&free, &total));
-  return free > floor ? free - floor : 0;
+  const size_t spare = free > floor ? free - floor : 0;
 #else
   (void)floor;
   CK(cudaMemGetInfo(&free, &total));
-  return free;
+  const size_t spare = free;
+#endif
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_device_spare(spare);
+#else
+  return spare;
 #endif
 }
 

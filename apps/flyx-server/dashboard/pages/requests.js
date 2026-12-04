@@ -37,7 +37,10 @@ function Reader({ e, tab, setTab, wide, setWide, close, step }) {
         <div class="ttl"><b id="rd-title">${apiName(e.api) + "  ·  " + clock(e.finished_at)}</b></div>
         <dl class="facts" id="rd-facts">
           ${[["TTFT", secs(f.ttft)], ["Speed", f.tps ? fmt(f.tps, 1) + " tok/s" : "-"],
-             ["Tokens", fmt(f.u.prompt_tokens) + " → " + fmt(f.u.output_tokens)]].map(([k, v]) => html`<div><dt>${t(k)}</dt><dd>${v}</dd></div>`)}
+             ["Tokens", fmt(f.u.prompt_tokens) + " → " + fmt(f.u.output_tokens)],
+             // An image the GPU's memory capped took fewer tokens than its budget gives: the tokens it took / those.
+             ...(f.u.images ? [["Image tokens", fmt(f.u.images.tokens) +
+               (f.u.images.capped ? " / " + fmt(f.u.images.tokens_uncapped) : "")]] : [])].map(([k, v]) => html`<div><dt>${t(k)}</dt><dd>${v}</dd></div>`)}
         </dl>
         <button class=${"iconbtn" + (linked ? " on" : "")} id="rd-link" title=${t("Copy a link to this request")} aria-label=${t("Copy a link")}
                 onClick=${copyLink}><${Icon} name="link"/></button>

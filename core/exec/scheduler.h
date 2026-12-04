@@ -52,6 +52,7 @@ struct JobEvent {
   GenerateResult result;             // kDone
   int tool_calls = 0;                // kDone
   double queue_ms = 0, tokens_per_round = 0;  // kDone: this job's scheduler figures
+  ImageRows images;                  // kDone: its images (RequestRecord::images)
   // kError for a prompt longer than the context (the request's fault, not the server's): its tokens, and the most
   // the context takes; 0 for any other error.
   int prompt_tokens = 0, prompt_limit = 0;
@@ -149,7 +150,8 @@ class Scheduler {
   // request is invalid (400) or the queue is full (503).  Any thread.
   // arrived_at is the caller's monotonic receipt time in ms, or submit time when omitted.
   std::shared_ptr<Job> submit(Request in, std::string* err, int* status, double arrived_at = -1);
-  // Tokens of a request's prompt (Anthropic count_tokens; works while unloaded).
+  // Tokens of a request's prompt (Anthropic count_tokens; works while unloaded), each image at its token budget: an
+  // upper bound where the GPU's memory caps an image at encode (Engine::encode_image).
   int count_tokens(const Request& in, std::string* err);
   // Tokens of a piece of text, e.g. a reply's thinking (any thread).
   int count_text_tokens(const std::string& text) const { return static_cast<int>(tok_.encode(text).size()); }

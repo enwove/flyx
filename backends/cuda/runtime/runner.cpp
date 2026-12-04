@@ -1582,6 +1582,10 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
 // The most patches of one image encode_vision encodes now without an allocation the device refuses: its arena in the
 // prefill workspace where that holds it (as encode_vision borrows it), else in free memory past the paging floor, and a
 // staging slot for its offloaded linears in what the workspace leaves past the arena, else in that free memory.
+// An allocation of its own takes whole pages of the device's allocation granularity (the driver maps no less, and on
+// Windows device_malloc's check of the slot sees the free memory the arena's pages left), so free memory is counted in
+// those pages.  Every adapter gives an image one attention segment (cu_seqlens {0, n}): one of more segments asks a few
+// bytes more, and one refused for them is measured again and encoded smaller (Engine::encode_image).
 int vision_room(flyx_plan* p, int32_t* out_patches) {
   if (!p || p->phase != FLYX_PHASE_VISION) return fail("vision_room: not a vision plan");
   if (!out_patches) return fail("vision_room: null output");
@@ -1594,13 +1598,14 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
       std::lock_guard<std::mutex> lock(m->prefill_mu);
       if (m->prefill_va || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
-    const size_t spare = device_spare(kPagedFloor);
+    const size_t spare = device_spare(kPagedFloor), gran = vmm_granularity();
+    auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
     auto fits = [&](int patches) {
       const int N = patches + class_rows;
       const VisionArena arena = size_vision_arena(p, N, patches);
-      const size_t base = arena.base_bytes(N, N), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
-      if (workspace >= base) return workspace >= base + slot || slot <= spare;
-      return base + slot <= spare;
+      const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
+      if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
+      return pages(base) + pages(slot) <= spare;
     };
     int lo = 0, hi = p->max_rows;  // fits(lo); 0: none
     while (lo < hi) {

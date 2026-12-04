@@ -85,6 +85,9 @@ struct PreparedRequest {
   // prepare_request failed and the fault is the request's: its images, or the grammar its tool_choice, tools or schema
   // need.
   bool invalid = false;
+  // Its images, the rows they took in the prompt, and the rows they take at their budgets: more where the GPU's memory
+  // capped one (Engine::encode_image).
+  ImageRows images;
 };
 
 // The tokens of `rc` for session `s`, the prompt positions worth a checkpoint,

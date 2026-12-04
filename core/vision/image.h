@@ -51,9 +51,19 @@ struct CachedVision {
   std::vector<int32_t> tokens;         // expanded placeholder token IDs
   std::vector<int32_t> embed_offsets;  // offsets in `tokens` receiving embeddings (empty = all 0..n_embeds-1)
   int32_t n_embeds = 0;                // embedding rows emitted by the vision encoder
+  // The rows the image takes at the budget asked: n_embeds, or more where the GPU's memory capped the image
+  // (Engine::encode_image).
+  int32_t full_embeds = 0;
   std::vector<int32_t> grid_thw;       // [3] = {T, H_patches, W_patches}
   std::vector<float> embeds;           // [n_embeds * out_hidden]
   int out_hidden = 0;
+};
+
+// What an image got where the GPU's memory capped it (Engine::encode_image): the budget the capped encode was
+// preprocessed at, and the rows it takes at the budget asked.
+struct VisionGrant {
+  int budget = 0;
+  int32_t full_embeds = 0;
 };
 
 struct VisionCacheKey {
@@ -87,8 +97,15 @@ class VisionCache {
 
   bool get(const VisionCacheKey& key, std::shared_ptr<const CachedVision>* out);
   void put(const VisionCacheKey& key, std::shared_ptr<const CachedVision> val);
+  // The budgets capped images got, kept apart from their embeddings: an image the cache evicts is encoded again at no
+  // more than its budget, so while the GPU's memory holds that many patches it gets the same tokens as before (a
+  // conversation keeps its prefix).  Kept within the cache's byte limit of their own, least recently used first out.
+  bool granted(const VisionCacheKey& key, VisionGrant* out);
+  void grant(const VisionCacheKey& key, VisionGrant g);
   void clear();
+  void clear_embeddings();  // every embedding entry, as eviction drops them; the grants kept
   size_t bytes() const;
+  size_t grants() const;
 
  private:
   struct Entry {
@@ -96,11 +113,19 @@ class VisionCache {
     std::shared_ptr<const CachedVision> val;
     size_t bytes = 0;
   };
+  struct GrantEntry {
+    VisionCacheKey key;
+    VisionGrant grant;
+    size_t bytes = 0;
+  };
   mutable std::mutex mu_;
   size_t max_bytes_ = 0;
   size_t cur_bytes_ = 0;
   std::list<Entry> lru_;
   std::unordered_map<VisionCacheKey, std::list<Entry>::iterator, VisionCacheKeyHash> index_;
+  size_t grant_bytes_ = 0;
+  std::list<GrantEntry> grant_lru_;
+  std::unordered_map<VisionCacheKey, std::list<GrantEntry>::iterator, VisionCacheKeyHash> grant_index_;
 };
 
 }  // namespace flyx::vision

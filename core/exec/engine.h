@@ -343,10 +343,15 @@ class Engine {
   static int image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail);
   int image_token_budget(const std::string& detail, size_t n_images) const;
   // Decode, preprocess, and encode one image into projected embeddings (cached by SHA-256 + detail + max_tokens).
-  // When client_error is non-null, sets *client_error = true for malformed input / missing vision encoder and
-  // false for internal backend failures.
+  // An image takes no more patches than the encoder's buffers hold at the time (the backend's vision_room): where
+  // they hold fewer than max_tokens' patches it is encoded at fewer tokens (CachedVision::n_embeds below full_embeds),
+  // with a warning, and an encode after the cache evicts it asks no more than that budget.  When client_error is
+  // non-null, sets *client_error = true for malformed input / missing vision encoder and false for internal backend
+  // failures.
   bool encode_image(const interfaces::ImageInput& img, int max_tokens, std::shared_ptr<const vision::CachedVision>* out,
                     std::string* err, bool* client_error = nullptr) const;
+  // Tests: the cache's eviction of every encoded image, the budgets capped images got kept.
+  void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
