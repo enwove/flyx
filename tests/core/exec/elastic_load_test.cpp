@@ -70,6 +70,7 @@ uint64_t g_mtp_bytes = 300ull << 20;
 bool g_oom_non_nvfp4_dflash = false;
 bool g_oom_any_dflash = false;
 bool g_oom_any_drafter = false;
+bool g_oom_any_mtp = false;  // a model with an MTP layer refused for memory
 bool g_oom_always = false;
 bool g_oom_eagle4 = false;
 bool g_refuse_dflash = false;  // a model with DFlash2 refused (not for memory: a drafter the backend does not run)
@@ -545,6 +546,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   }
   if (g_oom_mtp_past && has_mtp && g_open_calls > g_oom_mtp_past) {
     g_err = "Not enough VRAM while loading weights: 5.00 / 16.00 GB used by other apps. Close other apps.";
+    return refused();
+  }
+  if (g_oom_any_mtp && has_mtp) {
+    g_err = "Not enough VRAM while loading weights: 4.50 / 16.00 GB used by other apps. Close other apps.";
     return refused();
   }
   if (g_oom_any_drafter && (has_df || has_mtp)) {
@@ -1114,6 +1119,7 @@ void reset_hooks() {
   g_oom_non_nvfp4_dflash = false;
   g_oom_any_dflash = false;
   g_oom_any_drafter = false;
+  g_oom_any_mtp = false;
   g_oom_always = g_oom_eagle4 = false;
   g_refuse_dflash = false;
   g_oom_mtp_past = g_shrink_at_close = g_closes = g_exact_path_opens = 0;
@@ -8310,6 +8316,39 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               e.load_adjustments()[0].detail.find("prompt lookup") != std::string::npos,
           "single coalesced drafter -> none adjustment mentions prompt lookup");
     check(tokens(e) == ref_tokens, "lookup-only fallback matches plain greedy tokens");
+  }
+
+  // 5b. Automatic drafters on a file with an MTP layer and DFlash2 of its own: the load keeps the MTP layer
+  // (choose_drafters); where it does not fit, the file's DFlash2 is tried before speculation goes
+  // (Model::drafter_fallbacks), as it loads when named, and where that does not fit either the load goes on with none,
+  // neither tried again (DFlash2's own fallback is the MTP layer).
+  {
+    reset_hooks();
+    g_total_vram = 24ull << 30;
+    g_free_vram = 20ull << 30;
+    g_oom_any_mtp = true;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 128;
+    Engine named;
+    eo.drafter = "dflash2";
+    check(named.load(model, eo, &err) && std::string(named.drafter()) == "dflash2",
+          "DFlash2 named loads where the MTP layer does not fit: " + err);
+    eo.drafter = "";
+    Engine e;
+    check(e.load(model, eo, &err), "automatic drafters where the MTP layer does not fit: " + err);
+    check(std::string(e.drafter()) == "dflash2" && !e.load_adjustments().empty() &&
+              e.load_adjustments().back().kind == "drafter" && e.load_adjustments().back().from == "mtp" &&
+              e.load_adjustments().back().to == "dflash2",
+          std::string("the MTP layer does not fit: the file's own DFlash2 drafts (") + e.drafter() + ")");
+    check(tokens(e) == ref_tokens, "the file's DFlash2 in place of its MTP layer matches plain greedy tokens");
+    reset_hooks();
+    g_total_vram = 24ull << 30;
+    g_free_vram = 20ull << 30;
+    g_oom_any_drafter = true;
+    Engine none;
+    check(none.load(model, eo, &err) && std::string(none.drafter()) == "none",
+          "neither fits: no drafter, neither tried again (" + std::to_string(g_open_calls) + " opens): " + err);
   }
 
   // 6. Strict mode (elastic_load=false, used by flyx bench): fails immediately without silently degrading.

@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2202,6 +2203,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   //   3) try the least expensive single-drafter alternative offered by the model
   //   4) drop remaining neural drafters, keeping zero-VRAM prompt lookup (or plain decoding if lookup is off)
   // Steps 3 and 4 only for drafters the load chose (drafter_named: none; a kept MTP counts as named, mtp_kept).
+  std::set<std::string> drafters_left;  // the drafters step_down left, as model_->drafter() names them
   auto step_down = [&](bool comfort_only, const flyx_load_estimate* est, uint64_t free_vram, uint64_t total_vram) -> bool {
     if (!comfort_only && orig_has_vision && vdev == interfaces::VisionDeviceMode::kGpu) {
       vdev = interfaces::VisionDeviceMode::kDisk;
@@ -2216,7 +2218,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       return true;
     }
     if (comfort_only || drafter_named) return false;
-    // Price the model's single-drafter alternatives before giving up speculation.
+    // Price the model's single-drafter alternatives before giving up speculation: none the load already left (a
+    // fallback's own fallbacks may name the drafters it replaced).
+    drafters_left.insert(model_->drafter());
     std::unique_ptr<interfaces::Model> best;
     uint64_t best_bytes = UINT64_MAX;
     for (const auto& mode : model_->drafter_fallbacks()) {
@@ -2224,7 +2228,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       subset.drafter = mode;
       std::string why;
       auto candidate = interfaces::open_model(file_, subset, &why);
-      if (!candidate) continue;
+      if (!candidate || drafters_left.count(candidate->drafter())) continue;
       flyx_load_estimate estimate{};
       auto oo = make_open_options(*candidate);
       if (req_dw == interfaces::DraftWeightsMode::kAuto) oo.draft_weights = FLYX_DRAFT_WEIGHTS_AUTO;

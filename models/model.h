@@ -71,8 +71,10 @@ struct DrafterSources {
 // choosing between them is measured there); its DV drafter only when named
 // ("dv", "all"); none when the options say so.  DV drafts alone:
 // beside another drafter it is refused; EAGLE-4 and a DSpark GGUF both given
-// are refused unless one is named.
-bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
+// are refused unless one is named.  passed_over: the model file's own drafter
+// none named passed over for its MTP layer (Model::drafter_fallbacks).
+bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
+                     std::vector<Drafter>* passed_over = nullptr);
 
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().
 struct AttnBlockSpec {
@@ -211,6 +213,7 @@ class Model : public interfaces::Model {
   };
   Tables tables_;
   std::vector<DrafterBlock> drafters_;
+  std::vector<Drafter> passed_over_;  // choose_drafters': fallbacks past drafters_ (drafter_fallbacks)
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
   bool kv_fp8_by_default_ = true;         // FP8 where a real model of the family showed no visible drop

@@ -637,7 +637,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
+  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
   drafters_reg_.validate_selected(file, requested, target);
   draft_trees_by_default_ = std::any_of(requested.begin(), requested.end(),
                                         [](Drafter d) { return drafts_trees_by_default(d, true); });
