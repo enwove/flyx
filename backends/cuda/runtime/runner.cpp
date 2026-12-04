@@ -2236,6 +2236,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     static std::once_flag once;
     std::call_once(once, [&] {
       cudaStreamCreateWithFlags(&g_fault_stream, cudaStreamNonBlocking);
+      g_fault_soft = std::getenv("FLYX_CUDA_FAULT_SOFT") != nullptr;
       g_fault_countdown.store(std::atoi(e));
       std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of the first lookup round%c", std::atoi(e), 10);
     });

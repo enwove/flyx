@@ -11,6 +11,7 @@
 #include <string>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/errors.h"
 #include "backends/cuda/runtime/fault_repro.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
@@ -130,6 +131,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, dim3 block, size
   cfg.attrs = &at;
   cfg.numAttrs = opts(L).pdl && sm90_or_newer() ? 1 : 0;
   if (g_fault_countdown.load(std::memory_order_relaxed) >= 0 && g_fault_countdown.fetch_sub(1) == 0) {
+    if (g_fault_soft) throw CudaContextFatal("cudaLaunchKernelEx: out of memory (injected; the context stays alive)");
     k_injected_fault<<<1, 1, 0, g_fault_stream>>>();
     throw std::runtime_error("cudaLaunchKernelEx: out of memory (injected)");
   }
