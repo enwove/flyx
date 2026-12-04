@@ -363,6 +363,7 @@ export default {
     "file fits": "le fichier tient",
     "file too big": "fichier trop grand",
     "The server has not said how much GPU memory a model may take.": "Le serveur n'a pas indiqué la mémoire GPU qu'un modèle peut prendre.",
+    "Not known: a header of the file's other parts could not be read, and whether one holds a table the load keeps off the GPU decides whether it fits.": "Inconnu : l'en-tête d'une autre partie du fichier n'a pas pu être lu, et c'est la présence d'une table que le chargement garde hors du GPU qui décide s'il tient.",
     "Drafters": "Drafters",
     "folder": "dossier",
     "Nothing matches.": "Aucun résultat.",

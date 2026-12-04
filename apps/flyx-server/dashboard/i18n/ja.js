@@ -362,6 +362,7 @@ export default {
     "file fits": "ファイルは収まる",
     "file too big": "ファイルが収まらない",
     "The server has not said how much GPU memory a model may take.": "モデルが使える GPU メモリをサーバーがまだ示していません。",
+    "Not known: a header of the file's other parts could not be read, and whether one holds a table the load keeps off the GPU decides whether it fits.": "不明: ファイルの他の分割部分のヘッダーを読めませんでした。そのどれかが、読み込み時に GPU の外に置くテーブルを持つかどうかで、収まるかが決まります。",
     "Drafters": "Drafters",
     "folder": "フォルダー",
     "Nothing matches.": "一致するものがありません。",

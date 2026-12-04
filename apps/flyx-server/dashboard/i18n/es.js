@@ -363,6 +363,7 @@ export default {
     "file fits": "el archivo cabe",
     "file too big": "archivo demasiado grande",
     "The server has not said how much GPU memory a model may take.": "El servidor no ha dicho cuánta memoria de GPU puede usar un modelo.",
+    "Not known: a header of the file's other parts could not be read, and whether one holds a table the load keeps off the GPU decides whether it fits.": "Desconocido: no se pudo leer la cabecera de otra parte del archivo, y que una de ellas contenga una tabla que la carga deja fuera de la GPU decide si cabe.",
     "Drafters": "Drafters",
     "folder": "carpeta",
     "Nothing matches.": "No hay coincidencias.",

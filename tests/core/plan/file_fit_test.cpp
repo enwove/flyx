@@ -135,6 +135,29 @@ int main() {
   const plan::FileFit plain = plan::fit_file({30 * kGiB, 0}, ram32);
   check(plain.kind == plan::FileFitKind::kHost && plain.ple_placement == FLYX_PLE_AUTO && plain.disk_bytes == 0,
         "a file without a table: weights alone");
+  // The table file's header not read (a range request that failed, the architecture not known): as weights UD-Q4_K_XL
+  // is too big for 15 GiB of host memory (21.1 GB past the GPU), with its table read from the file it fits (9.6 GB).
+  // Which it is, the missing header decides: no verdict.  Where either reading gives one, that one.
+  {
+    const uint64_t total = kQ4kXl.first + kQ4kXl.table_file;
+    plan::FitRoom mid = ram32;
+    mid.host = 15 * kGiB;
+    check(plan::fit_file({total, 0}, mid).kind == plan::FileFitKind::kTooBig &&
+              fit(kQ4kXl, mid).kind == plan::FileFitKind::kHost,
+          "15 GiB of host memory: too big as weights, fits with its table read from the file");
+    const plan::FileFit unread = plan::fit_file({total, 0, kQ4kXl.table_file}, mid);
+    check(unread.kind == plan::FileFitKind::kUnknown && std::string(plan::fit_name(unread.kind)) == "unknown" &&
+              unread.host_bytes == plan::fit_file({total, 0}, mid).host_bytes,
+          "its table file's header not read: unknown (the figures as weights), not too big");
+    check(plan::fit_file({total, 0, kQ4kXl.table_file}, ram32).kind == plan::FileFitKind::kHost,
+          "32 GB: fits with RAM either way");
+    plan::FitRoom small = ram32;
+    small.host = 4 * kGiB;
+    check(plan::fit_file({total, 0, kQ4kXl.table_file}, small).kind == plan::FileFitKind::kTooBig,
+          "4 GiB: too big either way");
+    check(plan::fit_file({total, table_of(kQ4kXl), kQ4kXl.first}, mid).kind == plan::FileFitKind::kHost,
+          "a part read holds the table: another not read is weights (a file holds one table)");
+  }
   // The table too large for what host memory has left keeps its hot rows there, the rest mapped from the disk.
   plan::FitRoom tight = ram32;
   tight.host = 2 * kGiB;
