@@ -2233,13 +2233,21 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (const int rc = validate_round(p, s, g)) return rc;
   if (const char* e = std::getenv("FLYX_CUDA_FAULT_LOOKUP"); e && !p->nodes.empty() && p->nodes[0].kind == FLYX_NODE_GIVEN) {
-    static std::once_flag once;
-    std::call_once(once, [&] {
-      cudaStreamCreateWithFlags(&g_fault_stream, cudaStreamNonBlocking);
-      g_fault_soft = std::getenv("FLYX_CUDA_FAULT_SOFT") != nullptr;
-      g_fault_countdown.store(std::atoi(e));
-      std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of the first lookup round%c", std::atoi(e), 10);
-    });
+    // Armed at the first lookup round of the FLYX_CUDA_FAULT_NTH-th sequence that launches one (default 1): a load's
+    // later attempt in the same process (the tight-VRAM ladder) times them again on a new scratch sequence.
+    static flyx_seq* seen = nullptr;
+    static int nth = 0;
+    const char* want = std::getenv("FLYX_CUDA_FAULT_NTH");
+    if (s != seen) {
+      seen = s;
+      if (++nth == (want ? std::atoi(want) : 1)) {
+        if (!g_fault_stream) cudaStreamCreateWithFlags(&g_fault_stream, cudaStreamNonBlocking);
+        g_fault_soft = std::getenv("FLYX_CUDA_FAULT_SOFT") != nullptr;
+        g_fault_countdown.store(std::atoi(e));
+        std::fprintf(stderr, "flyx-cuda: REPRO fault armed at dependent launch %d of lookup sequence %d%c", std::atoi(e),
+                     nth, 10);
+      }
+    }
   }
   return submit_round(p, s, g);
 }
