@@ -1015,14 +1015,16 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // place): residency and passes alone move, the round graphs valid at the pages' addresses, the state not copied.
   // Else its state goes to host memory and comes back in a new sequence; a state that cannot go (no host memory for
   // it, its latest exact position inside an image) is the move's refusal too: each try overwrote a checkpoint and took
-  // the state's host memory and gave it back.  It goes first only where the experts coming back need its room; else
-  // it goes once the pages and the passes have moved and the room they left holds the new sequence (read then).
+  // the state's host memory and gave it back.  It goes first only where the experts coming back need its room, or
+  // narrower passes give theirs back (a session's pool keeps the buffers' pages it maps until its sequence goes);
+  // else it goes once the pages and the passes have moved and the room they left holds the new sequence (read then).
   const double t0 = os::now_ms();
   std::string err;
   const int seq_rows_before = s.seq_rows();
   const bool in_place = target.in_place && target.device_positions == now.device_positions &&
                         target.copies_host == now.hosted && (target.rows <= 0 || target.rows <= seq_rows_before);
-  const bool park_first = !in_place && target.experts > before_experts;
+  const bool park_first =
+      !in_place && (target.experts > before_experts || (target.rows > 0 && target.rows < prefill_chunk_));
   Session::Parked parked;
   double state_ms = 0;  // the state's legs: out at the detach, back at the attach that holds
   auto park = [&] {
@@ -1132,7 +1134,16 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   // The session in the room left now, its context and switch kept, where that prices as the plan did (within the
   // planner's tie): a residency that took more room than its estimate undoes the move, never leaves the session on
   // less than was chosen.
-  if (rows_ok && residency_ok && !narrower) rows_ok = set_rows(target.rows);
+  if (rows_ok && residency_ok && !narrower) {
+    const std::string note = residency_note;
+    rows_ok = set_rows(target.rows);
+    // Refused beside a session still holding its sequence: its room can be what the wider buffers take (the plan
+    // counted it free).  Its state goes, and the passes are asked again.
+    if (!rows_ok && !in_place && s.seq() && prefill_chunk_ < target.rows && park()) {
+      residency_note = note;
+      rows_ok = set_rows(target.rows);
+    }
+  }
   if (rows_ok && residency_ok && in_place && (moved_to > before_experts || prefill_chunk_ > rows_before)) {
     plan::PlanPoint p;
     plan::SessionPlan placed;
@@ -1171,9 +1182,11 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       plan::SessionPlan bill;
       std::string why;
       if (!session_plan(from.layout, &bill, &why)) break;
+      // The new sequence, and the load's full session the slot can grow to (plan_candidate keeps that room too).
+      const uint64_t need = std::max(bill.size.device, dyn_.planned ? full_session_.size.device : 0);
       const uint64_t room = ledger_.available() + (own_held ? from.size.device : 0);
-      if (bill.size.device <= room) break;  // refused for the room the other sessions keep, or the host's
-      const uint64_t short_by = bill.size.device - room;
+      if (need <= room) break;  // refused for the room the other sessions keep, or the host's
+      const uint64_t short_by = need - room;
       const auto at = plan_weights_at(moved_to);
       int e = moved_to - 1;
       for (; e > 0; --e)
