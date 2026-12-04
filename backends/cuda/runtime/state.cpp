@@ -3110,6 +3110,10 @@ void alloc_batch(flyx_bmodel* m) {
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
+  if (hc_round_model(m)) {  // a stack of hyper-connections: its sequences' own launches abreast (regions/batch_hc.cpp)
+    B->seq_sides.resize(FLYX_MAX_ROWS - 1);
+    for (SideStream& s : B->seq_sides) create_side(&s);
+  }
   CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }

@@ -125,6 +125,31 @@ void sublayer_seqs(const Pass& ps, int sconv, const SublayerPostConv& sc, const 
                    float* norm_y, const MoeScratch* msc, bool moe_mins);
 bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, const float* v_dyn, bool kv_conv,
                    bool one_launch, bool q8_rows, bool split_rows);
+// regions/batch_hc.cpp: a round of several sequences through a stack of hyper-connections.  Its layers run once on
+// every row of the round (hc_layer, gdn_layer, attn_layer, ple_layer, mlp_layer and moe_layer on SharedRows::all, a
+// pass with Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that
+// pass, a launch a sequence, with the launchers of a round of its own; the fused layers' on a stream a sequence
+// (BatchRounds::seq_sides: forked from the round's stream and joined back, so the round's graph runs the sequences
+// abreast), the generic layers' one after the other on the round's stream:
+// gdn_seqs: each sequence's gated delta net on its rows of the round's in-projection (proj): gdn_round into its rows
+// of the out projection's staged input where every sequence's rows take it (true), else its convolution, gates and
+// recurrence into its rows of the round's gdn_o (false: the gated norm and the out projection as gdn_out_project
+// runs them);
+// attn_seqs: rotary and the K/V append of each sequence's rows of the round's projections at its positions, then its
+// attention over its own cache into its float32 rows of the round's act: through its own index keys, group scores
+// and selection where the block has a QSA indexer (the round's index_proj), else over every position;
+// ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
+// its rows of the wide residual, through its own token window (plain decoding writes the next window).
+// abreast: the launches of n of the round's sequences on their own state (each(j, st): the j-th one's, on st),
+// between a fork from the round's stream and a join back to it: the first one's on the round's stream, each
+// other's on a stream of its own, so that the round's graph runs them side by side.  They read and write nothing
+// of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or a
+// model without those streams (any other stack): one after the other on the round's stream.
+void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
+bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
+void ple_hash_seqs(const Pass& ps, const PleBlock& b);
+void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
 // The round's tables for those launches, an entry a row for each ShortConv state (the state of a relative attention
 // block's visit: its K/V cache too): written for this round's sequences and sent to the device on the batch's stream
 // ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.

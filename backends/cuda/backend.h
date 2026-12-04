@@ -753,6 +753,10 @@ struct BatchRounds {
   // pass of this model's rounds is kept as a graph of its own (false once such a pass launched a sequence's own).
   std::vector<signed char> seq_kernels;
   bool rows_graphs = true;
+  // A stack of hyper-connections (regions/batch_hc.cpp): a stream a sequence past the round's first, on which that
+  // sequence's launches on its own state run beside the other sequences' (forked from the round's stream and joined
+  // back to it: seq_sides[0].fork, each one's join).  Empty: none.
+  std::vector<SideStream> seq_sides;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
   // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences, and the lead's
   // seq_no after it: the rows are that round's until the lead launches again (read_logits).  Null: none, or freed.
@@ -771,6 +775,7 @@ struct BatchRounds {
       if (e) cudaEventDestroy(e);
     if (done) cudaEventDestroy(done);
     destroy_side(side);
+    for (SideStream& s : seq_sides) destroy_side(s);
     if (st) cudaStreamDestroy(st);
   }
 };
@@ -1327,6 +1332,19 @@ struct flyx_plan {
 };
 
 namespace flyx::cuda {
+
+// A stack of hyper-connections whose sequences share a round (regions/batch_hc.cpp): its mixes, bodies' projections,
+// routed experts and head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups
+// included) and PLE window on its own rows.  Every layer and expert resident on the device (no offload runtime), a
+// PLE table the kernels read where it is (on the device, or in mapped host memory: not one fetched through a
+// sequence's stage), no adapters, and no drafter but the stack's own MTP layer.
+inline bool hc_round_model(const flyx_bmodel* m) {
+  if (m->need.hc_streams == 0 || m->offload || m->need.lora > 0) return false;
+  if (m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0 || m->dspark_block >= 0) return false;
+  for (const Block& b : m->blocks)
+    if (const auto* p = std::get_if<PleBlock>(&b); p && !p->table) return false;
+  return true;
+}
 
 // A model whose rounds of several sessions run one after the other (launch_batch's launch_serial_batch): run_batch's
 // row-by-row blocks have no hyper-connections, QSA indexer (nor its cache of a K/V in host memory) or PLE.  A stack

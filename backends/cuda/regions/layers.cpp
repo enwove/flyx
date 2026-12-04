@@ -877,6 +877,11 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
   }
+  if (ps.batch) {  // a round of several sequences: each one's mixer on its own rows and state (regions/batch_hc.cpp)
+    if (gdn_seqs(ps, g, fused_mixer)) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
+    else gdn_out_project(rv, g, R, fused, false);
+    return;
+  }
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
@@ -1138,6 +1143,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (a.index_state >= 0 && !a.body_only) {
     const int width = (a.index_heads + 1) * a.index_dim;
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
+  }
+  if (ps.batch) {  // a round of several sequences: each one's rows at its positions over its own cache (batch_hc.cpp)
+    if (a.index_state >= 0 && a.body_only && !index_proj_done) {
+      const int width = (a.index_heads + 1) * a.index_dim;
+      gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
+    }
+    attn_seqs(ps, a, fused);
+    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+    return;
   }
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
@@ -2339,7 +2353,9 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   const auto* tree = tree_of(ps);
   cudaStream_t st = rv.L.st;
   if (b.table) {
-    ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
+    // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
+    if (ps.batch) ple_hash_seqs(ps, b);
+    else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
   } else if (ps.res && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
@@ -2401,6 +2417,10 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
   hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
+  if (ps.batch) {
+    ple_convolve_seqs(ps, b);
+    return;
+  }
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   const int next = !ps.round ? kSlotCur : ps.width() == 0 ? kSlotNext : -1;
   ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
