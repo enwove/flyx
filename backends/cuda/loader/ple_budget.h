@@ -4,11 +4,12 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "core/interfaces/options.h"
+
 namespace flyx::cuda {
 
-inline uint64_t min_runtime(uint64_t weights) {
-  return std::clamp<uint64_t>(weights / 20, 384ull << 20, 1ull << 30);
-}
+// The estimate's min_runtime_bytes (interfaces::device_runtime_floor, which the model library's fit counts too).
+inline uint64_t min_runtime(uint64_t weights) { return interfaces::device_runtime_floor(weights); }
 
 // Test by subtraction so a huge checkpoint or requested context cannot wrap the requirement.
 inline bool ple_fits_gpu(uint64_t free, uint64_t total, uint64_t weights, uint64_t kv_per_pos, uint64_t context) {

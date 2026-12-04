@@ -466,7 +466,9 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
       if (room && room->gpu && c.complete) {
         const plan::FileFit f = plan::fit_file({c.total_size, table_size}, *room);
         fit = {{"kind", plan::fit_name(f.kind)}, {"gpu_bytes", f.gpu_bytes}, {"host_bytes", f.host_bytes},
-               {"disk_bytes", f.disk_bytes}, {"gpu_room", room->gpu}, {"host_room", room->host}};
+               {"disk_bytes", f.disk_bytes}, {"gpu_room", room->gpu}, {"host_room", room->host},
+               {"pinned_room", room->pinned == UINT64_MAX ? ojson(nullptr) : ojson(room->pinned)},
+               {"past_pinned", f.past_pinned}};
       }
       ggufs.push_back({{"name", r.id + ":" + item.selector + rev_suffix}, {"quant", c.quant}, {"size", c.total_size},
                        {"split", c.split}, {"parts", int(c.parts.size())}, {"complete", c.complete},

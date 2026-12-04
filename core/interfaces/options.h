@@ -84,6 +84,23 @@ inline bool parse_kv_method(std::string_view value, KvMethodSpec* out, std::stri
   return true;
 }
 
+// The least device memory the CUDA backend's load keeps beside `weights` bytes of weights on the device (its estimate's
+// min_runtime_bytes: the CUDA context, the kernels' modules, workspace, a minimal K/V and graphs).  The engine fits the
+// weights it keeps on the GPU under the budget less at least this; the model library's fit counts it the same way.
+inline uint64_t device_runtime_floor(uint64_t weights) {
+  return std::clamp<uint64_t>(weights / 20, 384ull << 20, 1ull << 30);
+}
+
+// The page-locked host memory a load may still pin on Windows: the WDDM non-local segment's budget (Windows' lend to
+// the process, about half the RAM) less the process's usage of it and a reserve of max(512 MiB, budget / 16), so DWM,
+// driver pools and lazy checkpoints stay inside the cap.  The CUDA backend's pinned budget (host_pinned_budget) and the
+// model library's fit (plan::fit_file through the server's DXGI reading) both count it so.
+inline uint64_t pinned_left(uint64_t budget, uint64_t usage) {
+  const uint64_t reserve = std::max<uint64_t>(512ull << 20, budget / 16);
+  const uint64_t used = usage + std::min(reserve, UINT64_MAX - usage);
+  return budget > used ? budget - used : 0;
+}
+
 // Where auto keeps a PLE table off the GPU: whole on the host where it fits the host room and the page-locked room
 // (`pinned_room`: what a backend that pins a host table, so the kernels read its rows in place, can still pin once
 // the plan's other pinned memory is counted; UINT64_MAX where none bounds it), else its rows read from the file on

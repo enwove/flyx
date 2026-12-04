@@ -12,26 +12,34 @@ FileFit fit_file(const FileBytes& file, const FitRoom& room) {
   FileFit out;
   const uint64_t table = std::min(file.table, file.total);
   const uint64_t weights = file.total - table;
-  // The weights on the GPU as far as its budget goes, the rest offloaded to host memory (the elastic load's split).
-  out.gpu_bytes = std::min(weights, room.gpu);
+  // The weights on the GPU as far as its budget goes beside the least runtime the load keeps there (a floor that grows
+  // with the weights: taken at the whole budget's, it holds for any part of it), the rest offloaded to host memory (the
+  // elastic load's split).
+  const uint64_t gpu_weights = weights <= room.gpu - std::min(room.gpu, interfaces::device_runtime_floor(weights))
+                                   ? weights
+                                   : room.gpu - std::min(room.gpu, interfaces::device_runtime_floor(room.gpu));
+  out.gpu_bytes = std::min(weights, gpu_weights);
   const uint64_t offloaded = weights - out.gpu_bytes;
-  if (offloaded > room.host) {
+  if (offloaded > room.host || offloaded > room.pinned) {
     out.host_bytes = offloaded;
     out.kind = FileFitKind::kTooBig;
+    out.past_pinned = offloaded <= room.host;
     return out;
   }
   out.host_bytes = offloaded;
   out.kind = offloaded ? FileFitKind::kHost : FileFitKind::kGpu;
   if (!table) return out;
-  if (!offloaded && table <= room.gpu - out.gpu_bytes) {  // the whole file on the GPU
+  const uint64_t whole = weights + table;
+  if (!offloaded && whole <= room.gpu - std::min(room.gpu, interfaces::device_runtime_floor(whole))) {  // all of it
     out.ple_placement = FLYX_PLE_GPU;
     out.gpu_bytes += table;
     return out;
   }
-  // The table takes the host memory the offloaded weights leave (the backends' order), else stays mapped from the
-  // file; read from the file, it always has the disk.
+  // The table takes the host memory and the page-locked memory the offloaded weights leave (the backends' order),
+  // else stays mapped from the file; read from the file, it always has the disk.
+  const uint64_t pinned_left = room.pinned == UINT64_MAX ? UINT64_MAX : room.pinned - offloaded;
   out.ple_placement = interfaces::host_ple_placement(table, /*file_backed=*/true, room.host - offloaded,
-                                                     room.ple_hot_bytes);
+                                                     room.ple_hot_bytes, pinned_left);
   const uint64_t on_host = interfaces::ple_host_bytes(out.ple_placement, table, room.ple_hot_bytes);
   out.host_bytes += on_host;
   out.disk_bytes = table - on_host;

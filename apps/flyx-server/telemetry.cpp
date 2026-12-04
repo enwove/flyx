@@ -28,6 +28,7 @@
 #include "apps/flyx-server/gpu_apps.h"
 #include "apps/flyx-server/server.h"
 #include "core/document/document.h"
+#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
 #include "core/plan/residency_fitter.h"
@@ -322,6 +323,18 @@ ojson snapshot_json(const Server& s, int recent) {
 
 }  // namespace
 
+namespace {
+// The page-locked memory the next load may pin on the GPU `hint` names (Windows: what DXGI's non-local segment lends,
+// as the CUDA backend's pinned budget counts it, interfaces::pinned_left), with the served model's pins (of
+// `served_host`, what it holds in host memory) given back as a switch does (plan_offload's held_pinned).  UINT64_MAX
+// where no cap applies or none is read.
+uint64_t page_locked_room(const std::string& hint, uint64_t served_host) {
+  uint64_t budget = 0, usage = 0;
+  if (!page_locked_memory(hint, &budget, &usage)) return UINT64_MAX;
+  return interfaces::pinned_left(budget, usage - std::min(usage, served_host));
+}
+}  // namespace
+
 plan::FitRoom fit_room(const Server& s) {
   plan::FitRoom room;
   room.ple_hot_bytes = s.base.ple_hot_bytes;
@@ -336,6 +349,7 @@ plan::FitRoom fit_room(const Server& s) {
     room.gpu = t.model.ledger_budget;
     room.host = plan::host_room_after_switch(os::host_memory(), t.model.host_held, s.base.host_reserved,
                                              s.base.ram_reserve, t.model.host_keep_profile);
+    room.pinned = page_locked_room(t.model.device, t.model.host_held);
     return room;
   }
   // No model: the host memory as a load reads it, its working set sampled as Engine's constructor does.
@@ -357,6 +371,7 @@ plan::FitRoom fit_room(const Server& s) {
     const auto name = s.device_probe.find("name");
     if (name != s.device_probe.end() && name->is_string()) hint = name->get<std::string>();
   }
+  room.pinned = page_locked_room(hint, 0);
   flyx_device_stats d{};
   if (nvml_device_stats(hint, &d) && d.mem_total) total = d.mem_total, used = d.mem_used, used_known = true;
   if (!total || !used_known) return room;  // gpu 0: unknown
