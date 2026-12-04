@@ -791,6 +791,10 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  # A session's host arena in registered pages (the driver's mapped allocation refused), read by kernels in place: every
+  # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
+  flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
+  set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
   # Draft-only experts' description (no device): the weights chosen, their views' sizes, their blocks.
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)

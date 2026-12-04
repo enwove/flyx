@@ -72,13 +72,12 @@ class PrefixCache {
   // held from then on, not left for another program to take before the first request.  The first new conversation
   // takes it as its own: as it is where the request fits in it, else grown into a larger one as a conversation's own
   // session is (acquire: the new one made first, then this one released).  Null where it could not be made (*err):
-  // none reserved, the requests make theirs as before; *failure (if given) says what refused it (Session::init).
-  Session* reserve(const plan::SessionPlan& plan, std::string* err, Session::InitFailure* failure = nullptr);
+  // none reserved, the requests make theirs as before.
+  Session* reserve(const plan::SessionPlan& plan, std::string* err);
   // GPU memory held before any request for the first one's session where that session cannot be made then without
   // pinning host memory (a long context's K/V past the GPU's part): a session of `plan` that no request runs in, in no
-  // slot, given back as acquire begins so that the session it makes has that memory.  Null where it could not be made
-  // (*failure as reserve's).
-  Session* hold(const plan::SessionPlan& plan, std::string* err, Session::InitFailure* failure = nullptr);
+  // slot, given back as acquire begins so that the session it makes has that memory.  Null where it could not be made.
+  Session* hold(const plan::SessionPlan& plan, std::string* err);
   bool holds() const { return held_ != nullptr; }  // hold()'s memory is still held (clear() frees it with the slots)
   int size() const { return static_cast<int>(slots_.size()); }
   // The resident sessions (id, tokens in the state), most recently used first.

@@ -1068,7 +1068,8 @@ void free_own_pages(void* p, size_t bytes) {
 }
 
 // Pages at an address the driver would not map: their memory given back, the addresses kept for the process, so
-// that no later allocation lands there.
+// that no later allocation lands there.  The addresses stay reserved for the life of the process, as intended: no
+// memory behind them, and at most kOwnPageAddresses arena sizes of addresses for each refused arena.
 void set_aside(void* p, size_t bytes) {
 #if defined(_WIN32)
   VirtualFree(p, bytes, MEM_DECOMMIT);
@@ -1089,7 +1090,8 @@ constexpr int kOwnPageAddresses = 2;
 // allocation the driver can refuse the next one at the address it picks again ("resource already mapped": Windows,
 // v0.3.0's re-release, the session the load could not reserve and then the first request's), which a retry of the same
 // call would meet again; so pages of the process's own, registered, at an address it chooses, one the driver will not
-// map set aside while the next is tried.
+// map set aside while the next is tried.  Only where the device reads registered pages at the host's address: on
+// Windows' WDDM driver it does not, and the refused call is cleaned up and refused, the next request trying again.
 void* flyx_seq::host_arena_alloc(size_t bytes) {
   using namespace flyx::cuda;
   host_allocs.reserve(host_allocs.size() + 1);
@@ -1104,13 +1106,32 @@ void* flyx_seq::host_arena_alloc(size_t bytes) {
   if (p) (void)cudaFreeHost(p);
   (void)cudaGetLastError();
   std::string own = "the system gave none";
-  for (int at = 0; at < kOwnPageAddresses; ++at) {
+  int at_host = 0;  // the device reads registered pages at the host's address (not on Windows' WDDM driver)
+  if (registered_at_host_address(&at_host) != cudaSuccess || !at_host) {
+    (void)cudaGetLastError();
+    own = "not tried: the device reads registered pages at another address than the host's";
+  }
+  for (int at = 0; at_host && at < kOwnPageAddresses; ++at) {
     void* pages = own_pages(bytes);
     if (!pages) break;
     const cudaError_t r = host_register_mapped(pages, bytes);
     if (r == cudaSuccess) {
-      host_pages.push_back({pages, bytes});
-      return pages;
+      // Kernels read the arena at its host address (a copy kept in host memory, positions past the device's part).
+      // The driver's mapped allocation is there under UVA; registered pages are only where the device can use the
+      // host's pointer for registered memory (the attribute asked above), else at another address: refused then, as no
+      // arena, rather than faulted at the first round that reads it.
+      void* at_device = nullptr;
+      const cudaError_t d = host_device_pointer(&at_device, pages);
+      if (d == cudaSuccess && at_device == pages) {
+        host_pages.push_back({pages, bytes});
+        return pages;
+      }
+      (void)cudaHostUnregister(pages);
+      (void)cudaGetLastError();
+      free_own_pages(pages, bytes);
+      own = d == cudaSuccess ? "the device reads registered pages at another address than the host's"
+                             : "its device address refused, " + refusal(d);
+      break;
     }
     (void)cudaGetLastError();
     own = refusal(r);

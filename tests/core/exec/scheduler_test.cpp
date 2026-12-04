@@ -1053,9 +1053,9 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
 
 // A backend that refuses sessions' memory for a while: Windows' driver refused the 6.52 GB of page-locked host memory a
 // 1M context's session takes at the load of v0.3.0's re-release (another program's build held the machine's memory),
-// and the first request's after it.  The load tries again after a pause (Scheduler::reserve_session): refused once, its
-// session is reserved all the same and the first request runs in it; refused at every try, the load says so
-// (ModelInfo::unreserved), a request refused then fails saying why, and the next one runs once the memory is back.
+// and the first request's after it.  A session the load could not reserve (Scheduler::reserve_session: one try, the
+// backend's own retry inside it) is said plainly (ModelInfo::unreserved), and the first request makes its own: run where
+// the memory is back by then; refused again, that request fails saying why, and the next one runs once it is back.
 std::atomic<int> seq_in_calls{0};
 std::atomic<int> refuse_from{0}, refuse_count{0};  // seq_new_in's calls [from, from + count) refused (1-indexed)
 std::atomic<bool> refused_last{false};
@@ -1109,21 +1109,21 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
           "the load reserves a session and the first request runs in it " + first->error);
   }
   {
-    auto sched = load(load_calls, 1);
-    if (!sched->ok(&err)) return check(false, err);
-    const int made = seq_in_calls;
-    auto first = ask(*sched, "once");
-    check(made == load_calls + 1 && unreserved(*sched).empty() && first->done && seq_in_calls == made &&
-              finished_as(*sched, "once").record.session == 1,
-          "the session refused once at the load: tried again and reserved, the first request runs in it " +
-              first->error);
-  }
-  {
-    auto sched = load(load_calls, 4);  // the load's three tries and the first request's
+    auto sched = load(load_calls, 1);  // the load's session only
     if (!sched->ok(&err)) return check(false, err);
     const std::string why = unreserved(*sched);
-    check(seq_in_calls == load_calls + 2 && why.find(kSessionRefused) != std::string::npos,
-          "the session refused at every try of the load: the load says why (" + why + ")");
+    check(seq_in_calls == load_calls && why.find(kSessionRefused) != std::string::npos,
+          "the session refused at the load: tried once, the load says why (" + why + ")");
+    auto first = ask(*sched, "once");
+    check(first->done && seq_in_calls == load_calls + 1 && finished_as(*sched, "once").after == 0,
+          "the memory back by the first request: it makes its own session and runs " + first->error);
+  }
+  {
+    auto sched = load(load_calls, 2);  // the load's session and the first request's
+    if (!sched->ok(&err)) return check(false, err);
+    const std::string why = unreserved(*sched);
+    check(seq_in_calls == load_calls && why.find(kSessionRefused) != std::string::npos,
+          "the session refused at the load: the load says why (" + why + ")");
     auto refused = ask(*sched, "refused");
     check(!refused->done && refused->error.find("no session") != std::string::npos &&
               refused->error.find(kSessionRefused) != std::string::npos,
