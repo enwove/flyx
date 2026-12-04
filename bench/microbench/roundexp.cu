@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench roundexp ROUTES [KEY=VALUE ...]: the expert GEMMs of a round of several sequences as the round's graph
 // launches them, at Inkling-2-Mini's shape (128 experts, 8 a row, hidden 2304, intermediate 1152).  A graph of VISITS
-// MoE visits, each: a filler kernel (the visit's other kernels: it reads no weights), the router (linear_f32),
+// MoE visits, each: a filler kernel (the visit's other kernels: it reads no weights), the router (router_f32),
 // moe_route and the experts' pair, every launch as the round makes it (the dependent launches of option pdl).  The
 // pair of a round of 16 rows or fewer is the fused layer's (fuse=1): the rows staged in 8 bits (the boundary
 // kernel's part), moe_gate_up on them (its grouping, the fused gate|up GEMM), moe_down (its staging, the down GEMM,
@@ -342,7 +342,8 @@ void bench_roundexp(int argc, char** argv) {
       if (filler_us > 0) launch_dependent(k_roundexp_filler, fill_grid, dim3(64), launch, cycles);
       if (part == 0) continue;
       if (staged_round) moe_stage_q8(x, kH, kH, R, sc, mins, st);
-      linear_f32(x, kH, RoundWeight{routers + size_t(v) * kE * kH, nullptr}, kE, kH, proj, kE, R, false, launch);
+      // (the router as a round launches it: its kE = 128 outputs are linear_f32's, gemm_router's are more)
+      linear_f32(x, kH, RoundWeight{routers + size_t(v) * kE * kH, nullptr}, kE, kH, proj, kE, R, false, launch.st);
       moe_route(proj, nullptr, R, kE, kTop, false, true, 1e-6f, 1.f, route_idx, route_w, launch);
       if (part == 1) continue;
       const int* ev = eidx + size_t(v) * P;

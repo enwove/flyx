@@ -508,6 +508,11 @@ bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch
 // A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
 // one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked = false);
+// A sparse MoE's router logits y = x W^T where gemm reads W's exact float32 values (a round's rows, a pass of 16 or
+// fewer) and the router has more than 128 outputs: gemm's bits from a launch that asks for the weights ahead of the
+// rows (router_f32).  False where gemm reads W otherwise and for 128 outputs or fewer (linear_f32's kernel of eight
+// warps an output, whose order of sums is not router_f32's): nothing is launched.
+bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);

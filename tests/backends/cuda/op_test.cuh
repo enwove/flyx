@@ -408,6 +408,7 @@ void test_inkling2_softcap();
 void test_inkling2_attn_res();
 void test_inkling2_loop_ctrl();
 void test_inkling2_loop_control();
+void test_inkling2_router_f32();
 void test_inkling2_linear_f32();
 void test_linear_f32_pass();
 void test_inkling2_shortconv();

@@ -66,7 +66,7 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   // linear_f32_pass).
   if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows)) {
     log_shape(L.opt, "f32", N, K, rows);
-    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L);
+    linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);
     return add_b();
   }
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
@@ -112,6 +112,18 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
     gemm_blocks(x, ldx, h.wb, h.hidden, y, h.vocab, rows, false, L);
   else
     gemm(x, ldx, h.w, h.vocab, h.hidden, y, h.vocab, rows, false, L);
+}
+
+// A sparse MoE's router of more than 128 outputs where gemm reads its exact float32 weights (linear_f32: a round's
+// rows, a pass of 16 or fewer): the same sums from router_f32, whose kernel asks for its weights before it waits for
+// the rows.  False, and nothing launched, for any other weight or pass and for a router of 128 outputs or fewer:
+// the router is gemm's then (128 or fewer: linear_f32's k_linear_f32_split, eight warps an output and another order
+// of sums than router_f32's).
+bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L) {
+  if (N <= 128 || !(W.round.f32 || W.round.b16) || !(rows <= 16 || L.round_rows)) return false;
+  log_shape(L.opt, "f32", N, K, rows);
+  router_f32(x, ldx, W.round, N, K, y, ldy, rows, L);
+  return true;
 }
 
 }  // namespace flyx::cuda

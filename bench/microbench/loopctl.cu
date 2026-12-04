@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]: a round's cross-pass loop gate controllers (loop_control)
-// and its float32 router (linear_f32) at Inkling-2-Mini's shape (hidden 2304, rank 64, 128 experts; every matrix in
+// and its float32 router (router_f32) at Inkling-2-Mini's shape (hidden 2304, rank 64, 128 experts; every matrix in
 // bf16 values, 16 bits a value), as a round's graph replays them: the launches of 24 visits one after the other,
 // each visit its own weights, for rounds of 1, 2, 4, 8, 16, 24, 32 and 48 rows:
 //   an attention block's three controllers and a MoE block's one, the gate's blocks taking 1, 2 and 4 outputs
@@ -116,7 +116,7 @@ struct Bench {
     loop_control(g, n, rows, kH, kRank, scratch, BL(st));
   }
   void route(const Visit& v, int rows) {
-    linear_f32(cur, kH, {nullptr, v.router}, kExperts, kH, logits, kExperts, rows, false, BL(st));
+    router_f32(cur, kH, {nullptr, v.router}, kExperts, kH, logits, kExperts, rows, BL(st));
   }
   // us a replay of the graph `body` captures: three replays first, then the mean of `reps` in a row.
   template <class F>

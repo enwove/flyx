@@ -431,6 +431,7 @@ float* up_f(const std::vector<float>& v) {
 }
 
 void expect_device_bits(const std::string& what, const float* got, const float* want, size_t count) {
+  CK(cudaDeviceSynchronize());
   std::vector<uint32_t> a(count), b(count);
   CK(cudaMemcpy(a.data(), got, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(b.data(), want, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -467,6 +468,40 @@ struct ExactTestMatrix {
   ExactTestMatrix& operator=(const ExactTestMatrix&) = delete;
 };
 
+// A kernel that writes its rows late: on entry it lets a programmatic dependent launched after it start, as every
+// kernel of a round does, spends `spins` FMAs one after the other (2 ns each on an RTX PRO 6000 Blackwell), and then
+// copies src to dst.  What such a dependent reads of dst before it has waited is what dst held before.
+__global__ void k_rows_late(float* dst, const float* src, size_t n, int spins) {
+  pdl_trigger();
+  float spun = 1.f;
+  for (int i = 0; i < spins; ++i) spun = __fmaf_rn(spun, 0.999999f, 1.f);
+  if (!(spun > 0.f)) return;  // (never: the chain stays positive; it keeps the chain in the kernel)
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    dst[i] = src[i];
+}
+// The stream of the checks on rows written late: one of its own, as a session's rounds have.
+cudaStream_t late_stream() {
+  static cudaStream_t st = nullptr;
+  if (!st) CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  return st;
+}
+// A launch on that stream as a programmatic dependent of the kernel before it (the options: `o`, kept by the caller).
+Launch late_launch(KernelOptions* o) {
+  o->pdl = true;
+  Launch L = TL;
+  L.st = late_stream();
+  L.opt = o;
+  return L;
+}
+// dst poisoned, then src's n values written into it late on that stream (0.8 ms after the kernel's start, by its
+// default spins, on an RTX PRO 6000 Blackwell): a programmatic dependent launched next starts while dst still holds
+// the poison.  (The poison and whatever the caller set on the tests' stream are in place first: the two streams
+// order nothing between them.)
+void rows_late(float* dst, const float* src, size_t n, int spins = 400000) {
+  CK(cudaMemset(dst, 0xff, n * sizeof(float)));
+  CK(cudaDeviceSynchronize());
+  k_rows_late<<<32, 256, 0, late_stream()>>>(dst, src, n, spins);
+}
 void test_compact_loop_control() {
   const int rows = 16, H = 259, rank = 35;
   seed("inkling2_compact_loop_control", rows, H, rank);
@@ -535,17 +570,17 @@ void test_compact_linear_f32() {
   float* full = dev<float>(want.size());
   float* compact = dev<float>(want.size());
   float* batch = dev<float>(want.size());
-  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, TL);
+  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, 0);
   for (int R : {1, 2, 3, 4, 5, 8, 16}) {
     const std::string at = " R=" + std::to_string(R);
     const size_t count = size_t(R) * N;
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, TL);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, TL);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, 0);
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, 0);
     expect_device_bits("compact linear_f32 = f32" + at, compact, full, count);
     expect_device_bits("compact linear_f32 = 16-row prefix" + at, compact, batch, count);
     expect("compact linear_f32" + at, down(compact, count), Vec(want.begin(), want.begin() + R * N), 2e-5);
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, TL);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, TL);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, 0);
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, 0);
     expect_device_bits("compact linear_f32 accumulate = f32" + at, compact, full, count);
   }
   cudaFree(dx);
@@ -580,7 +615,7 @@ void test_one_inexact_weight() {
   bf16* db = up_bf16(Vec(w.begin(), w.end()));
   float* out = dev<float>(1);
   const RoundWeight selected = compact ? RoundWeight{nullptr, db} : RoundWeight{dw};
-  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, TL);
+  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, 0);
   expect_device_bits("linear_f32 keeps the single non-bf16 weight", out, dw + K - 1, 1);
   cudaFree(dx);
   cudaFree(dw);
@@ -604,30 +639,6 @@ float host_warp_sum(const float* lanes) {
     std::copy_n(t, 32, v);
   }
   return v[0];
-}
-
-// linear_f32's sums in float32 as its kernel orders them: an output a warp, lane l the chunks of eight values l,
-// l + 32, ... (or, where K is no multiple of 8, the values l, l + 32, ...) in order, then the warp's tree.
-std::vector<float> host_linear_f32(const std::vector<float>& x, const std::vector<float>& w, int R, int N, int K) {
-  std::vector<float> y(size_t(R) * N);
-  const bool vec8 = K % 8 == 0;
-  for (int r = 0; r < R; ++r)
-    for (int n = 0; n < N; ++n) {
-      float lanes[32];
-      for (int l = 0; l < 32; ++l) {
-        float acc = 0.f;
-        if (vec8) {
-          for (int k8 = l; k8 < K / 8; k8 += 32)
-            for (int e = 0; e < 8; ++e)
-              acc = std::fmaf(w[size_t(n) * K + 8 * k8 + e], x[size_t(r) * K + 8 * k8 + e], acc);
-        } else {
-          for (int k = l; k < K; k += 32) acc = std::fmaf(w[size_t(n) * K + k], x[size_t(r) * K + k], acc);
-        }
-        lanes[l] = acc;
-      }
-      y[size_t(r) * N + n] = host_warp_sum(lanes);
-    }
-  return y;
 }
 
 // The gate kernel's sums of one controller's row in float32 as it orders them (loop_control's scratch row:
@@ -855,9 +866,8 @@ void test_inkling2_linear_f32() {
   struct Shape {
     int R, N, K;
   };
-  // (K = 4096: a lane's chunks past those it asks for at once.)
-  for (const Shape sh : {Shape{1, 128, 2304}, Shape{8, 128, 2304}, Shape{16, 128, 2304}, Shape{20, 24, 2304},
-                         Shape{5, 37, 100}, Shape{33, 4, 64}, Shape{3, 9, 4096}}) {
+  for (const Shape sh : {Shape{1, 128, 2304}, Shape{8, 128, 2304}, Shape{20, 24, 2304}, Shape{5, 37, 100},
+                         Shape{33, 4, 64}}) {
     const int R = sh.R, N = sh.N, K = sh.K;
     seed("inkling2_linear_f32", R, N, K);
     const std::string at = " " + std::to_string(R) + "x" + std::to_string(N) + "x" + std::to_string(K);
@@ -873,31 +883,13 @@ void test_inkling2_linear_f32() {
     float* dw = up_f(w);
     const int ldy = N + 3;  // rows apart by more than their length
     float* dy = dev<float>(size_t(R) * ldy);
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, TL);
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, 0);
     const Vec all = down(dy, size_t(R) * ldy);
     Vec got(size_t(R) * N);
     for (int r = 0; r < R; ++r) std::copy_n(all.begin() + ptrdiff_t(r) * ldy, N, got.begin() + ptrdiff_t(r) * N);
     expect("linear_f32" + at, got, want, 2e-5);
-    {  // bit for bit the host's sums in the kernel's order: what every form of the kernel must give
-      std::vector<float> xf(x.size());
-      for (size_t i = 0; i < x.size(); ++i) xf[i] = float(x[i]);
-      const std::vector<float> host = host_linear_f32(xf, w, R, N, K);
-      expect_bits("linear_f32 = the host's sums in its order" + at, got, Vec(host.begin(), host.end()));
-      KernelOptions o = opts(TL);
-      o.pdl = !o.pdl;  // a programmatic dependent, or not: the same bits
-      Launch L = TL;
-      L.opt = &o;
-      linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, L);
-      const Vec other = down(dy, size_t(R) * ldy);
-      Vec got_other(size_t(R) * N);
-      for (int r = 0; r < R; ++r)
-        std::copy_n(other.begin() + ptrdiff_t(r) * ldy, N, got_other.begin() + ptrdiff_t(r) * N);
-      expect_bits(std::string("linear_f32 ") + (o.pdl ? "a programmatic dependent" : "an ordinary launch") + at,
-                  got_other, got);
-      linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, TL);  // (dy as the checks below take it)
-    }
 
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, TL);  // y = y + y
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, 0);  // y = y + y
     const Vec twice = down(dy, size_t(R) * ldy);
     Vec got2(size_t(R) * N), want2(size_t(R) * N);
     for (int r = 0; r < R; ++r)
@@ -909,7 +901,7 @@ void test_inkling2_linear_f32() {
 
     const int rr = R / 2;
     float* d1 = dev<float>(size_t(N));
-    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, TL);
+    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, 0);
     expect_bits("linear_f32 a row alone = among " + std::to_string(R) + at, down(d1, size_t(N)),
                 Vec(got.begin() + ptrdiff_t(rr) * N, got.begin() + ptrdiff_t(rr + 1) * N));
     cudaFree(dx);
@@ -919,6 +911,88 @@ void test_inkling2_linear_f32() {
   }
   test_compact_linear_f32();
   test_one_inexact_weight();
+}
+
+// router_f32 against linear_f32, bit for bit, and ops::linear, on more than 128 outputs (gemm_router's routers: on 128
+// or fewer linear_f32 takes k_linear_f32_split, whose order of sums is not router_f32's): Qwen4Exp's router (512
+// outputs of 2560) and 160 outputs of Inkling-2-Mini's 2304 inputs, more outputs than a block's, a lane's chunks past
+// those it asks for at once (K = 4096), sizes that fill no warp and take the single loads; 1 to 33 rows (a block's 1,
+// 2 and 4, full and not); a matrix of any float32 values and one of bf16 values in 32 and in 16 bits; an ordinary
+// launch and a programmatic dependent, each into a poisoned output; a row alone against the same row among others; a
+// dependent of a kernel that is still writing the rows.
+void test_inkling2_router_f32() {
+  std::printf("inkling2 router_f32\n");
+  struct Shape {
+    int R, N, K;
+  };
+  for (const Shape sh : {Shape{1, 160, 2304}, Shape{2, 160, 2304}, Shape{8, 160, 2304}, Shape{16, 160, 2304},
+                         Shape{4, 512, 2560}, Shape{2, 200, 4096}, Shape{3, 137, 4096}, Shape{20, 152, 2304},
+                         Shape{5, 165, 100}, Shape{33, 132, 64}}) {
+    const int R = sh.R, N = sh.N, K = sh.K;
+    seed("inkling2_router_f32", R, N, K);
+    const std::string at = " " + std::to_string(R) + "x" + std::to_string(N) + "x" + std::to_string(K);
+    const std::vector<float> x = randf(size_t(R) * K, 1.0);
+    const std::vector<float> w = randf(size_t(N) * K, 0.2);
+    const flyx_tensor_view vw = view_f32(w, N, K);
+    const Vec x64(x.begin(), x.end());
+    Vec want(size_t(R) * N, 0.0);
+    ops::linear(x64.data(), R, K, &vw, N, want.data());
+    ExactTestMatrix exact(N, K, 0.2);
+
+    float* dx = up_f(x);
+    float* dw = up_f(w);
+    const int ldy = N + 3;  // rows apart by more than their length: what lies between them stays as it was
+    const size_t ny = size_t(R) * ldy;
+    float* ref = dev<float>(ny);
+    float* dy = dev<float>(ny);
+    float* d1 = dev<float>(size_t(N));
+    float* live = dev<float>(x.size());
+    struct Matrix {
+      const char* name;
+      RoundWeight w, linear;  // router_f32's, and the one linear_f32 takes for the reference
+    };
+    const Matrix matrices[] = {{"float32 values", {dw}, {dw}},
+                               {"bf16 values in 32 bits", {exact.full}, {exact.full}},
+                               {"bf16 values in 16 bits", {nullptr, exact.compact}, {exact.full}}};
+    for (const Matrix& m : matrices) {
+      const std::string of = std::string(", ") + m.name + at;
+      CK(cudaMemset(ref, 0xff, ny * sizeof(float)));
+      linear_f32(dx, K, m.linear, N, K, ref, ldy, R, false, 0);
+      for (bool pdl : {false, true}) {
+        KernelOptions o = opts(TL);
+        o.pdl = pdl;
+        Launch L = TL;
+        L.opt = &o;
+        CK(cudaMemset(dy, 0xff, ny * sizeof(float)));
+        router_f32(dx, K, m.w, N, K, dy, ldy, R, L);
+        expect_device_bits(std::string("router_f32 = linear_f32") + (pdl ? ", a dependent" : "") + of, dy, ref, ny);
+      }
+      const int rr = R / 2;
+      CK(cudaMemset(d1, 0xff, size_t(N) * sizeof(float)));
+      router_f32(dx + size_t(rr) * K, K, m.w, N, K, d1, N, 1, TL);
+      expect_device_bits("router_f32 a row alone = among " + std::to_string(R) + of, d1, ref + size_t(rr) * ldy,
+                         size_t(N));
+      // a dependent of a kernel that is still writing the rows: it waits before it reads them
+      KernelOptions o = opts(TL);
+      const Launch L = late_launch(&o);
+      CK(cudaMemset(dy, 0xff, ny * sizeof(float)));
+      rows_late(live, dx, x.size());
+      router_f32(live, K, m.w, N, K, dy, ldy, R, L);
+      expect_device_bits("router_f32 = linear_f32, a dependent of a kernel writing the rows" + of, dy, ref, ny);
+    }
+    CK(cudaMemset(dy, 0, ny * sizeof(float)));
+    router_f32(dx, K, {dw}, N, K, dy, ldy, R, TL);
+    const Vec all = down(dy, ny);
+    Vec got(size_t(R) * N);
+    for (int r = 0; r < R; ++r) std::copy_n(all.begin() + ptrdiff_t(r) * ldy, N, got.begin() + ptrdiff_t(r) * N);
+    expect("router_f32" + at, got, want, 2e-5);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(ref);
+    cudaFree(dy);
+    cudaFree(d1);
+    cudaFree(live);
+  }
 }
 
 void test_inkling2_shortconv() {

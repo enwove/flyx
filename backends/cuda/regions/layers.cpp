@@ -3103,7 +3103,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else {
     if (route_pass) linear_f32_pass(moe_in, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
     else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
-    else gemm(moe_in, H, f.router, E, H, rv.b.proj, E, R, false, L);
+    else if (!gemm_router(moe_in, H, f.router, E, H, rv.b.proj, E, R, L))
+    gemm(moe_in, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
               rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
   }

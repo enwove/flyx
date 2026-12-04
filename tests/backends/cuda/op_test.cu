@@ -299,6 +299,7 @@ int main(int argc, char** argv) {
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
   test_inkling2_loop_control();
+  test_inkling2_router_f32();
   test_inkling2_linear_f32();
   test_linear_f32_pass();
   test_shortconv();
