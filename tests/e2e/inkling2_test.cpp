@@ -7621,6 +7621,86 @@ int main(int argc, char** argv) {
           }
         }
 
+        // Option loop_ctrl_stack (prompt passes: a block's loop gate controllers' inputs normed once and their down
+        // projections in one launch) on files whose gate rank the fused up projection takes (32; the files above
+        // have 16, whose controllers keep their own launches): one of bf16 projections, and one on the layout of
+        // ggml-org's Inkling-2-Mini NVFP4 file (every attention projection, sink and tap Q8_0 beside NVFP4 and Q8_0
+        // experts), where the stack leaves q's applied rows to the projections' norm, which writes them in 8 bits
+        // for both its GEMMs (proj_norm_q8).  The same bits with the option off, a pass's rows whatever its width,
+        // and the generic layers' tokens; and by the backend's own report (verbose, as a model closes) the looped
+        // attention blocks ran their controllers as the option says: together, or a controller a launch.
+        {
+          TinySpec ranked = spec;
+          ranked.gate_rank = 32;
+          TinySpec ranked_q8 = ranked;
+          ranked_q8.gguf_experts = true, ranked_q8.q8_attn = true;
+          const auto ranked_gguf = dir / "tiny_inkling2_rank32.gguf";
+          const auto ranked_q8_gguf = dir / "tiny_inkling2_rank32_q8_proj.gguf";
+          write_tiny_inkling2(ranked_gguf, ranked, false, 1001);
+          write_tiny_inkling2(ranked_q8_gguf, ranked_q8, true, 2009);
+          struct Case {
+            int w;
+            const char* opt;
+            bool logits, tokens;    // held to the file's first case: the prefill logits' bits, the greedy tokens
+            bool together;          // the report: the blocks' controllers together
+          };
+          struct File {
+            std::filesystem::path path;
+            const char* what;
+            std::vector<Case> cases;
+          };
+          const std::vector<File> files = {
+              {ranked_gguf,
+               "bf16 projections",
+               {Case{256, "", true, true, true}, Case{256, "loop_ctrl_stack=0", true, false, false},
+                Case{256, "fusion=0", false, true, false}, Case{1024, "", true, false, true}}},
+              {ranked_q8_gguf,
+               "Q8_0 projections",
+               {Case{256, "", true, false, true}, Case{256, "loop_ctrl_stack=0", true, false, false}}}};
+          for (const File& f : files) {
+            std::vector<float> ref_logits;
+            std::vector<int32_t> ref_tokens;
+            for (const Case& c : f.cases) {
+              std::vector<float> logits(spec.vocab_unpadded);
+              std::vector<int32_t> tokens;
+              StderrCapture log(dir / "loop_controllers.log");
+              {
+                auto eng = load_engine(f.path.string(), "cuda",
+                                       {.max_ctx = 5120, .prefill_chunk = c.w, .backend_opts = c.opt, .verbose = 1});
+                if (c.logits) {
+                  Session s1(eng.get());
+                  std::string err;
+                  if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
+                  (void)run_gen(s1, k_prompt, 1, false);
+                  if (eng->api()->logits(s1.seq(), 0, logits.data()) != 0)
+                    throw std::runtime_error("logits(prefill) failed");
+                }
+                if (c.tokens) tokens = fresh_gen(*eng, k_prompt, 16, false);
+              }
+              const std::string report = log.finish();
+              const long together =
+                  std::max(0L, reported_before(report, " looped attention blocks' controllers together"));
+              const long each = std::max(0L, reported_before(report, " a controller a launch"));
+              const std::string label = std::string("loop controllers, gate rank 32, ") + f.what + ", w=" +
+                                        std::to_string(c.w) + " " + (*c.opt ? c.opt : "stacked");
+              check(c.together ? together > 0 && each == 0 : together == 0 && each > 0,
+                    label + ": the looped attention blocks' controllers ran " +
+                        (c.together ? "together" : "a controller a launch") + " (" + std::to_string(together) +
+                        " together, " + std::to_string(each) + " a controller a launch)");
+              if (ref_logits.empty()) {
+                ref_logits = logits;
+                ref_tokens = tokens;
+                continue;
+              }
+              if (c.tokens)
+                check(same_tokens(tokens, ref_tokens), label + " vs w=256 stacked: identical greedy tokens");
+              if (c.logits)
+                check(std::memcmp(logits.data(), ref_logits.data(), ref_logits.size() * sizeof(float)) == 0,
+                      label + " vs w=256 stacked: bit-identical prefill logits");
+            }
+          }
+        }
+
         // Wide Class K sweep up to backend-reported max_prefill_rows (16,384 on CUDA).
         check(reported_max_rows >= 16384,
               "CUDA reports max_prefill_rows >= 16384 (got " + std::to_string(reported_max_rows) + ")");

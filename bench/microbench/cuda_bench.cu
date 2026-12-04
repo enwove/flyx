@@ -8,6 +8,8 @@
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
 //   cuda_bench tc          the prefill GEMM's configurations by shape and rows
+//   cuda_bench loopstack [ROWS]  Inkling-2-Mini's loop gate controllers in a prompt pass: a controller a launch
+//                          each step against a block's controllers together (loopstack.cu)
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench relflash [ROWS [CTX [probe]]]  Inkling-2-Mini's relative-position attention in a prompt pass: a
@@ -3813,6 +3815,7 @@ int main(int argc, char** argv) {
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
                                        argc > 4 ? std::atoi(argv[4]) : 0);
   else if (what == "mlp") bench_mlp();
+  else if (what == "loopstack") bench_loopstack(argc, argv);
   else if (what == "w4a4") bench_w4a4();
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "relflash") bench_relflash(argc, argv);
@@ -3844,7 +3847,7 @@ int main(int argc, char** argv) {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|relflash|relround|strata|mlp|w4a4|w12|"
                 "pick|dots|blocks|q8runs|rounds|sublayer|roundexp|loopctl|round|moe|moepf|cold_dot|moe_pass|route|glu|"
-                "pass|stack|group|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+                "pass|stack|group|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4|loopstack\n");
     return 2;
   }
   return 0;

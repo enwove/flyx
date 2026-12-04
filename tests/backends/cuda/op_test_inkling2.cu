@@ -237,6 +237,111 @@ void test_inkling2_attn_res() {
   check_attn_res_mix(2304, 10, 5, 20, 0, 1, false, true);
 }
 
+namespace {
+
+// Option loop_ctrl_stack: n controllers of a prompt pass together (shared: they read one input, as a sliding-window
+// block's q, k and v; else each its own).  The inputs' planes are loop_ctrl_prep_bf16's halves; the stacked down
+// projection's gates gemm_presplit's on those rows.  Against float64: the gates
+// from the planes' bf16 values, loop_ctrl_up_apply's outputs from the gates rounded to bf16 (what the kernels
+// multiply).
+void check_loop_ctrl_stack(int H, int rank, int R, int n, bool shared) {
+  seed("inkling2_loop_ctrl_stack", H, rank, R, n, int(shared));
+  const size_t RH = size_t(R) * H, RK = size_t(R) * rank;
+  const std::string label = "loop_ctrl_stack H=" + std::to_string(H) + " rank=" + std::to_string(rank) + " R=" +
+                            std::to_string(R) + " n=" + std::to_string(n) + (shared ? " shared input" : "");
+  std::vector<Vec> cur(n), msg(n), wd(n), wgf(n), cat(n);
+  std::vector<float*> dcur(n), dmsg(n), gate_ref(n), out_ref(n), gate(n), out(n);
+  std::vector<bf16*> dwd(n), dwgf(n);
+  LoopPlanes planes;
+  LoopDown dn;
+  int np = 0;
+  bf16* dplanes = dev<bf16>(size_t(2 * n) * RH);
+  auto plane_of = [&](const float* src) -> const bf16* {
+    for (int i = 0; i < np; ++i)
+      if (planes.src[i] == src) return planes.dst[i];
+    planes.src[np] = src;
+    planes.dst[np] = dplanes + size_t(np) * RH;
+    return planes.dst[np++];
+  };
+  for (int c = 0; c < n; ++c) {
+    cur[c] = c > 0 && shared ? cur[0] : randv(RH);
+    msg[c] = randv(RH);
+    wd[c] = randv(size_t(rank) * 2 * H, 0.05);
+    wgf[c] = randv(size_t(2 * H) * rank, 0.1);
+    round_bf16(wd[c]);
+    round_bf16(wgf[c]);
+    dcur[c] = c > 0 && shared ? dcur[0] : up(cur[c]);
+    dmsg[c] = up(msg[c]);
+    dwd[c] = up_bf16(wd[c]);
+    dwgf[c] = up_bf16(wgf[c]);
+    // the controller's own launches
+    loop_ctrl_prep_bf16(dcur[c], dmsg[c], R, H, TL.scratch->abuf, 0);
+    cat[c] = down_bf16(TL.scratch->abuf, 2 * RH);
+    gate_ref[c] = dev<float>(RK);
+    gemm_presplit(dwd[c], rank, 2 * H, gate_ref[c], rank, R, false, TL);
+    out_ref[c] = dev<float>(RH);
+    loop_ctrl_up_apply(gate_ref[c], dwgf[c], rank, dcur[c], dmsg[c], R, H, out_ref[c], 0);
+    gate[c] = dev<float>(RK);
+    out[c] = dev<float>(RH);
+    dn.cur[c] = plane_of(dcur[c]);
+    dn.msg[c] = plane_of(dmsg[c]);
+    dn.w[c] = dwd[c];
+    dn.gate[c] = gate[c];
+  }
+  CK(cudaGetLastError());
+  const bool planes_ok = np == (shared ? n + 1 : 2 * n);
+  const bool takes = loop_ctrl_down_takes(dn, n, rank, R, H, TL);
+  std::printf("  %-4s %s: %d planes, loop_ctrl_down takes it\n", planes_ok && takes ? "ok" : "FAIL", label.c_str(), np);
+  g_fail += !(planes_ok && takes);
+  loop_ctrl_prep_planes(planes, np, R, H, 0);
+  for (int c = 0; c < n; ++c) {
+    Vec want_cur(RH), want_msg(RH);
+    for (int r = 0; r < R; ++r) {
+      std::copy_n(cat[c].data() + size_t(r) * 2 * H, H, want_cur.data() + size_t(r) * H);
+      std::copy_n(cat[c].data() + size_t(r) * 2 * H + H, H, want_msg.data() + size_t(r) * H);
+    }
+    expect_bits(label + " plane of cur " + std::to_string(c), down_bf16(dn.cur[c], RH), want_cur);
+    expect_bits(label + " plane of msg " + std::to_string(c), down_bf16(dn.msg[c], RH), want_msg);
+  }
+  for (int c = 0; c < n; ++c) CK(cudaMemset(gate[c], 0xff, RK * sizeof(float)));
+  loop_ctrl_down(dn, n, rank, R, H, 0);
+  CK(cudaGetLastError());
+  for (int c = 0; c < n; ++c)
+    expect_bits(label + " down " + std::to_string(c) + " == gemm_presplit", down(gate[c], RK), down(gate_ref[c], RK));
+  for (int c = 0; c < n; ++c) {
+    loop_ctrl_up_apply(gate[c], dwgf[c], rank, dcur[c], dmsg[c], R, H, out[c], 0);
+    CK(cudaGetLastError());
+    expect_bits(label + " up + apply " + std::to_string(c) + " on the stacked gates", down(out[c], RH),
+                down(out_ref[c], RH));
+  }
+  // float64
+  for (int c = 0; c < n; ++c) {
+    std::vector<uint16_t> sd, sg, sf;
+    const Vec wg(wgf[c].begin(), wgf[c].begin() + size_t(H) * rank), wf(wgf[c].begin() + size_t(H) * rank, wgf[c].end());
+    const flyx_tensor_view vd = view_of(wd[c], &sd, rank, 2 * H);
+    const flyx_tensor_view vg = view_of(wg, &sg, H, rank), vf = view_of(wf, &sf, H, rank);
+    Vec g64(RK), gain(RH), forget(RH), want(RH);
+    ops::linear(cat[c].data(), R, 2 * H, &vd, rank, g64.data());
+    Vec g = down(gate[c], RK);
+    expect(label + " down " + std::to_string(c) + " f64", g, g64, 2e-5);
+    round_bf16(g);
+    ops::linear(g.data(), R, rank, &vg, H, gain.data());
+    ops::linear(g.data(), R, rank, &vf, H, forget.data());
+    for (size_t i = 0; i < RH; ++i)
+      want[i] = cur[c][i] - std::tanh(forget[i]) * cur[c][i] + std::tanh(gain[i]) * msg[c][i];
+    expect(label + " up + apply " + std::to_string(c) + " f64", down(out[c], RH), want, 2e-5);
+  }
+  for (int c = 0; c < n; ++c) {
+    if (c == 0 || !shared) cudaFree(dcur[c]);
+    for (void* q : {(void*)dmsg[c], (void*)gate_ref[c], (void*)out_ref[c], (void*)gate[c], (void*)out[c], (void*)dwd[c],
+                    (void*)dwgf[c]})
+      cudaFree(q);
+  }
+  cudaFree(dplanes);
+}
+
+}  // namespace
+
 void test_inkling2_loop_ctrl() {
   std::printf("inkling2 loop_ctrl\n");
   const int R = 9, H = 256, rank = 64;
@@ -394,6 +499,17 @@ void test_inkling2_loop_ctrl() {
                     (void*)dgot, (void*)dv, (void*)dab_want, (void*)dab_got, (void*)dcur_ip})
       cudaFree(q);
   }
+
+  // Option loop_ctrl_stack: a block's controllers in one launch a step (Inkling-2-Mini's shape, a small one whose
+  // rows fill part of one tile, the tiny model's with a rank the up projection's k-tiles take, and ranks of two
+  // 64-column blocks of the down projection, the second one whole and in part).
+  for (const auto& [Hs, rank_s, Rs] : {std::tuple{256, 64, 150}, std::tuple{2304, 64, 70}, std::tuple{64, 32, 40},
+                                       std::tuple{512, 128, 70}, std::tuple{256, 96, 40}}) {
+    check_loop_ctrl_stack(Hs, rank_s, Rs, 3, true);
+    check_loop_ctrl_stack(Hs, rank_s, Rs, 3, false);
+    check_loop_ctrl_stack(Hs, rank_s, Rs, 1, false);
+  }
+  check_loop_ctrl_stack(256, 64, 17, 2, true);
 
   cudaFree(d_cur);
   cudaFree(d_msg);

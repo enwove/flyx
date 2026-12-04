@@ -35,6 +35,7 @@ target_include_directories(dv_choice PRIVATE ${PROJECT_SOURCE_DIR}/include)
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
+                            microbench/loopstack.cu
                             microbench/relflash.cu
                             microbench/relround.cu
                             microbench/loopctl.cu

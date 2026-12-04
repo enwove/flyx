@@ -381,6 +381,16 @@ __global__ void __launch_bounds__(512, 2)
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
 constexpr int kLoopNormCache = 10;
 
+// Element i of an array in a kernel's parameters, its elements read by constant index and selected: an index known
+// only at run time makes every thread copy the parameter to its stack first.
+template <class T, int N>
+__device__ __forceinline__ T param_at(T const (&a)[N], int i) {
+  T v = a[0];
+#pragma unroll
+  for (int k = 1; k < N; ++k) v = i == k ? a[k] : v;
+  return v;
+}
+
 __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict__ cur, const float* __restrict__ msg,
                                                         int H, float* __restrict__ cat_out) {
   pdl_trigger();
@@ -396,13 +406,10 @@ __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict_
   for (int i = tid; i < H; i += 512) dst[i] = src[i] * inv;
 }
 
-__global__ void __launch_bounds__(512, 2)
-    k_loop_ctrl_prep_bf16(const float* __restrict__ cur, const float* __restrict__ msg, int H,
-                          bf16* __restrict__ cat_out) {
-  pdl_trigger();
-  const int r = blockIdx.x, which = blockIdx.y, tid = threadIdx.x;
-  const float* src = (which == 0 ? cur : msg) + size_t(r) * H;
-  bf16* dst = cat_out + size_t(r) * (2 * H) + (which == 0 ? 0 : H);
+// One input row's unit-RMS values (eps 1e-6) in bf16: each thread its values tid, tid + 512, ... in order, then
+// block512_sum (k_loop_ctrl_prep's sum), each product rounded once.
+__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H) {
+  const int tid = threadIdx.x;
   float xv[kLoopNormCache];
   float ss = 0.f;
 #pragma unroll
@@ -425,6 +432,22 @@ __global__ void __launch_bounds__(512, 2)
     if (i < H) dst[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
   }
   for (int i = tid + kLoopNormCache * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
+}
+
+__global__ void __launch_bounds__(512, 2)
+    k_loop_ctrl_prep_bf16(const float* __restrict__ cur, const float* __restrict__ msg, int H,
+                          bf16* __restrict__ cat_out) {
+  pdl_trigger();
+  const int r = blockIdx.x, which = blockIdx.y;
+  loop_prep_row_bf16((which == 0 ? cur : msg) + size_t(r) * H,
+                     cat_out + size_t(r) * (2 * H) + (which == 0 ? 0 : H), H);
+}
+
+// Option loop_ctrl_stack: a block's distinct controller inputs, each into a bf16 plane of its own (grid (rows, n)).
+__global__ void __launch_bounds__(512, 2) k_loop_ctrl_prep_planes(LoopPlanes p, int H) {
+  pdl_trigger();
+  const int r = blockIdx.x, i = blockIdx.y;
+  loop_prep_row_bf16(param_at(p.src, i) + size_t(r) * H, param_at(p.dst, i) + size_t(r) * H, H);
 }
 
 __global__ void k_loop_ctrl_apply(const float* __restrict__ cur, const float* __restrict__ msg,
@@ -5574,6 +5597,12 @@ void loop_ctrl_prep(const float* cur, const float* msg, int rows, int H, float* 
 void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf16* cat_out, cudaStream_t st) {
   if (rows <= 0 || H <= 0) return;
   k_loop_ctrl_prep_bf16<<<dim3(rows, 2), 512, 0, st>>>(cur, msg, H, cat_out);
+}
+
+void loop_ctrl_prep_planes(const LoopPlanes& p, int n, int rows, int H, cudaStream_t st) {
+  if (n < 1 || n > 2 * kLoopCtrls) throw std::invalid_argument("loop_ctrl_prep_planes: 1 to 2 kLoopCtrls inputs");
+  if (rows <= 0 || H <= 0) return;
+  k_loop_ctrl_prep_planes<<<dim3(rows, n), 512, 0, st>>>(p, H);
 }
 
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,

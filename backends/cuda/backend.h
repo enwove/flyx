@@ -1230,6 +1230,9 @@ struct flyx_bmodel : ModelAllocations {
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
   std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
   std::unique_ptr<flyx::cuda::BatchRounds> batch;  // rounds of several sequences
+  // Prompt passes' looped attention blocks by how their three loop gate controllers ran (the verbose report as the
+  // model closes): together (option loop_ctrl_stack), or a controller a launch.
+  std::atomic<long> loop_together{0}, loop_each{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;

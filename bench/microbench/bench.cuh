@@ -211,6 +211,7 @@ struct MoeBenchBuffers {
 // cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
+void bench_loopstack(int argc, char** argv);  // loopstack.cu
 int bench_paging(int argc, char** argv);   // paging.cu
 void bench_relflash(int argc, char** argv);  // relflash.cu
 void bench_relround(int argc, char** argv);  // relround.cu

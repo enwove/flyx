@@ -316,6 +316,8 @@ struct KernelOptions {
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
   bool loop_ctrl_up_fuse = true;   // Inkling-2 prompt passes: LoopCtrl's up projection and its apply in one kernel
+  bool loop_ctrl_stack = true;     // ... a block's controllers together: their inputs normed once into bf16 planes,
+                                   // their down projections in one launch
   bool proj_norm_q8 = true;        // ... its q (and global k, v) projections and their companions: the norm writes the
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
@@ -2454,6 +2456,28 @@ void loop_ctrl_up_apply(const float* gate, const bf16* W, int rank, const float*
 // loop_ctrl_apply_norm's norm on rows v [rows][H] the apply already wrote: its bits.
 void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
                          float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
+// Option loop_ctrl_stack (prompt passes): a block's controllers, up to kLoopCtrls over the same rows, together.
+constexpr int kLoopCtrls = 3;
+// The unit-RMS rows (eps 1e-6) of n inputs src[i] [rows][H] in bf16 planes dst[i] [rows][H], each
+// loop_ctrl_prep_bf16's half of its input: controllers that share an input share its plane.
+struct LoopPlanes {
+  const float* src[2 * kLoopCtrls] = {};
+  bf16* dst[2 * kLoopCtrls] = {};
+};
+void loop_ctrl_prep_planes(const LoopPlanes& p, int n, int rows, int H, cudaStream_t st);
+// The controllers' down projections in one launch: gate[c] [rows][rank] = [cur[c] | msg[c]] down[c]^T, cur[c] and
+// msg[c] those planes, down[c] [rank][2 H] in bf16.  An output adds its 32-wide tiles of the 2 H inputs in turn from
+// zero, 16 inputs an MMA: gemm_tc's sums, the bits of gemm_presplit on loop_ctrl_prep_bf16's rows.
+struct LoopDown {
+  const bf16* cur[kLoopCtrls] = {};
+  const bf16* msg[kLoopCtrls] = {};
+  const bf16* w[kLoopCtrls] = {};
+  float* gate[kLoopCtrls] = {};
+};
+// Whether loop_ctrl_down takes these controllers: where gemm_presplit takes k_gemm_tc for a down projection (more
+// than 16 rows, not a round's or a draft's), H % 32 == 0, every plane, weight and gate 16-byte aligned.
+bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L);
+void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStream_t st);
 // A row-major matrix for a float32 dot product. Exactly one pointer is set on a bound weight.
 // b16 holds the high words when every float32 value in the matrix has a zero low word.
 struct RoundWeight {

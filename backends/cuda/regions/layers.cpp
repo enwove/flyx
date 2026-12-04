@@ -1499,10 +1499,10 @@ namespace {
 
 // A block's loop gate controllers run in two ways (ops/attnres/ref.h loop_control).  Rounds, and the passes of
 // FLYX_MAX_ROWS rows or fewer that compute as rounds, read the exact weights, all of a block's
-// controllers in two launches (loop_control).  A prefill pass of more rows runs each as linears on tensor cores from
-// bf16 inputs (apply_loop_ctrl), as its other bf16 linears run there: the two agree within tolerance
-// (docs/design/numerics.md, "Not promised"), and in float32 such a pass took 15% longer (Inkling-2-Mini, 6,280
-// tokens in passes of 1,024, RTX 5070 Ti).
+// controllers in two launches (loop_control).  A prefill pass of more rows runs them as linears on tensor cores from
+// bf16 inputs, a block's together where apply_loop_ctrls takes them, else each by apply_loop_ctrl, as its other bf16
+// linears run there: the two agree within tolerance (docs/design/numerics.md, "Not promised"), and in float32 such a
+// pass took 15% longer (Inkling-2-Mini, 6,280 tokens in passes of 1,024, RTX 5070 Ti).
 bool loop_as_round(const Pass& ps) { return ps.round || ps.rows <= FLYX_MAX_ROWS; }
 
 // The same weights, offset and epsilon bit for bit: the same rows of the same input.
@@ -1552,6 +1552,55 @@ bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cu
          loop_ctrl_up_apply_takes(ctrl_gate, u.w, cur, msg, out, rank, rows, H, L);
 }
 
+// Option loop_ctrl_stack: a prompt pass's controllers of one block together (kernels.cuh LoopPlanes, LoopDown): their
+// distinct inputs normed once into bf16 planes and their down projections in one launch, then each controller's up
+// projection and apply in a launch of its own (loop_ctrl_up_apply), each controller the bits of its own launches
+// (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat (RowBufs: [rows][2 H] floats, the
+// bytes of four planes) and the scratch's bf16 rows (the rest); the first controller's gate in ctrl_gate, the others'
+// in ctrl_gf's second half, behind the rows the first may write there.  False (nothing launched) where a controller
+// does not take these kernels: the caller runs each one's own launches.
+struct LoopCtl {
+  const LoopWeights* w;
+  const float *cur, *msg;  // [rows][H]
+  float* out;              // [rows][H]: its own cur, or rows no controller reads
+};
+
+bool apply_loop_ctrls(const LoopCtl* ctl, int n, int rows, int H, int rank, float* ctrl_cat, float* ctrl_gate,
+                      float* ctrl_gf, const Launch& L) {
+  if (!opts(L).loop_ctrl_stack || !opts(L).prefill_proj_fuse || n < 1 || n > kLoopCtrls) return false;
+  if (n > 1 && (n - 1) * rank > H) return false;
+  const size_t plane = size_t(rows) * H;
+  LoopPlanes planes;
+  LoopDown down;
+  int np = 0;
+  auto plane_of = [&](const float* src) -> const bf16* {
+    for (int i = 0; i < np; ++i)
+      if (planes.src[i] == src) return planes.dst[i];
+    planes.src[np] = src;
+    planes.dst[np] = np < 4 ? reinterpret_cast<bf16*>(ctrl_cat) + size_t(np) * plane
+                            : L.scratch->abuf + size_t(np - 4) * plane;
+    return planes.dst[np++];
+  };
+  for (int c = 0; c < n; ++c) {
+    const LoopWeights& w = *ctl[c].w;
+    float* gate = c == 0 ? ctrl_gate : ctrl_gf + plane + size_t(c - 1) * rows * rank;
+    if (!can_bf16_presplit(w.down, rows, 2 * H, L) ||
+        !loop_up_fused(w, gate, ctl[c].cur, ctl[c].msg, ctl[c].out, rows, H, rank, true, L))
+      return false;
+    down.cur[c] = plane_of(ctl[c].cur);
+    down.msg[c] = plane_of(ctl[c].msg);
+    down.w[c] = w.down.w;
+    down.gate[c] = gate;
+  }
+  if (np > 4 && size_t(np - 4) * plane > L.scratch->abuf_cap) return false;
+  if (!loop_ctrl_down_takes(down, n, rank, rows, H, L)) return false;
+  loop_ctrl_prep_planes(planes, np, rows, H, L.st);
+  loop_ctrl_down(down, n, rank, rows, H, L.st);
+  for (int c = 0; c < n; ++c)
+    loop_ctrl_up_apply(down.gate[c], ctl[c].w->gain_forget.w, rank, ctl[c].cur, ctl[c].msg, rows, H, ctl[c].out, L.st);
+  return true;
+}
+
 void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                      float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
   if (loop_up_fused(w, ctrl_gate, cur, msg, out, rows, H, rank, fused, L)) {
@@ -1568,8 +1617,11 @@ void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, i
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr) {
   if (loop_up_fused(w, ctrl_gate, cur, msg, ctrl_gf, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
-    apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
-    loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
+    const LoopCtl one{&w, cur, msg, ctrl_gf};
+    if (!apply_loop_ctrls(&one, 1, rows, H, rank, ctrl_cat, ctrl_gate, ctrl_gf, L)) {
+      apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
+      loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
+    }
     loop_ctrl_norm_rows(ctrl_gf, n.w, n.offset, n.eps, rows, H, y, ldy, L.st, abuf);
     return;
   }
@@ -1928,18 +1980,30 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     loop_control(gates, 3, R, H, a.loop_rank, rv.b.ctrl_scratch, L);
     for (int j = 0; j < 3; ++j) in_raw[j] = gates[j].out;
   } else if (a.loop_rank > 0) {
-    // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
-    for (int j = 2; j >= 0; --j) {
-      const float* msg = rv.b.loop_msg + size_t(j) * R * H;
-      if (j == 0 && fused) {
-        apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
-                             rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
-        q_normed = true;
-      } else {
-        float* dst = rv.b.attn_in + size_t(j) * R * H;
-        apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf,
-                        dst, fused, L);
-        in_raw[j] = dst;
+    // Option loop_ctrl_stack: the three controllers together, q's applied rows in ctrl_gf (its norm below), k's and
+    // v's where their inputs were mixed.
+    LoopCtl ctl[3];
+    for (int j = 0; j < 3; ++j)
+      ctl[j] = {&a.loop_ctrl[j], in_raw[j], rv.b.loop_msg + size_t(j) * R * H,
+                j == 0 ? rv.b.ctrl_gf : rv.b.attn_in + size_t(j) * R * H};
+    if (fused && apply_loop_ctrls(ctl, 3, R, H, a.loop_rank, rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf, L)) {
+      for (int j = 0; j < 3; ++j) in_raw[j] = ctl[j].out;
+      s->m->loop_together.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      s->m->loop_each.fetch_add(1, std::memory_order_relaxed);
+      // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
+      for (int j = 2; j >= 0; --j) {
+        const float* msg = rv.b.loop_msg + size_t(j) * R * H;
+        if (j == 0 && fused) {
+          apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
+                               rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
+          q_normed = true;
+        } else {
+          float* dst = rv.b.attn_in + size_t(j) * R * H;
+          apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate,
+                          rv.b.ctrl_gf, dst, fused, L);
+          in_raw[j] = dst;
+        }
       }
     }
   }
