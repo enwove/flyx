@@ -2786,6 +2786,39 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
+// Experts of `cols` rows each over K inputs with random codes and scales: NVFP4's planes (every e4m3 byte), or GGML
+// blocks of `dtype` read in 8 bits; `gains`: the experts' scales.
+ExpertMat random_experts(int dtype, int experts, int cols, int K, const float* gains) {
+  ExpertMat w{};
+  w.n_experts = experts;
+  w.N = cols;
+  w.rs = gains;
+  if (dtype == FLYX_DT_GGML_NVFP4) {
+    const size_t n_q = size_t(experts) * cols * (K / 2), n_s = size_t(experts) * cols * (K / 16);
+    std::vector<uint8_t> hq(n_q), hs(n_s);
+    for (size_t i = 0; i < n_q; ++i) hq[i] = uint8_t(rng() & 0xFFu);
+    for (size_t i = 0; i < n_s; ++i) hs[i] = uint8_t(rng() & 0xFFu);
+    uint8_t* dq = dev<uint8_t>(n_q);
+    uint8_t* ds = dev<uint8_t>(n_s);
+    CK(cudaMemcpy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
+    w.q = dq;
+    w.s = ds;
+  } else {
+    const BlockType& bt = block_type(dtype);
+    const size_t blocks = size_t(experts) * cols * (K / flyx_block_values(dtype));
+    w.blk = up_blocks(dtype, random_blocks(bt, blocks), experts * cols);
+    w.blk.q8 = true;
+  }
+  return w;
+}
+
+void free_experts(const ExpertMat& w) {
+  for (const void* p : {static_cast<const void*>(w.w), static_cast<const void*>(w.q), static_cast<const void*>(w.s),
+                        static_cast<const void*>(w.blk.data), static_cast<const void*>(w.blk.scales)})
+    if (p) CK(cudaFree(const_cast<void*>(p)));
+}
+
 // Whole-expert tasks (option moe_expert_tasks: k_moe_blocks_q8_expert) against each row alone, the one-row kernel's
 // bits: NVFP4's planes in 8 bits and Q8_0, K of one to four units a lane (96: lanes without a unit; 1152 and 2304:
 // lanes of one unit more than the others; 4096), rounds of 2 to 48 rows whose experts have from one pair to one in
@@ -2809,7 +2842,8 @@ void test_moe_expert_tasks() {
   int* eidx = dev<int>(ids.size());
   CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
   float* weights = up(randv(ids.size(), 0.5));
-  float* scales = up({0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875, 1.125, 0.375, 2.0, 0.0625, 1.75, 0.3125, 0.9375});
+  float* scales =
+      up({0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875, 1.125, 0.375, 2.0, 0.0625, 1.75, 0.3125, 0.9375});
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
     const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
     const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
@@ -2831,30 +2865,7 @@ void test_moe_expert_tasks() {
       sc.q8_s = dev<float>(sc.stage_elems / 16);
       float* pairs_out = dev<float>(ids.size() * H);
       float* sum_out = dev<float>(size_t(R) * ld_down);
-      auto matrix = [&](int cols) {
-        ExpertMat w{};
-        w.n_experts = E;
-        w.N = cols;
-        w.rs = scales;
-        if (nvfp4) {
-          const size_t n_q = size_t(E) * cols * (K / 2), n_s = size_t(E) * cols * (K / 16);
-          std::vector<uint8_t> hq(n_q), hs(n_s);
-          for (size_t i = 0; i < n_q; ++i) hq[i] = uint8_t(rng() & 0xFFu);
-          for (size_t i = 0; i < n_s; ++i) hs[i] = uint8_t(rng() & 0xFFu);
-          uint8_t* dq = dev<uint8_t>(n_q);
-          uint8_t* ds = dev<uint8_t>(n_s);
-          CK(cudaMemcpy(dq, hq.data(), n_q, cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(ds, hs.data(), n_s, cudaMemcpyHostToDevice));
-          w.q = dq;
-          w.s = ds;
-        } else {
-          const BlockType& bt = block_type(dtype);
-          w.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * cols * (K / flyx_block_values(dtype))), E * cols);
-          w.blk.q8 = true;
-        }
-        return w;
-      };
-      const ExpertMat gu = matrix(2 * I), dn = matrix(H);
+      const ExpertMat gu = random_experts(dtype, E, 2 * I, K, scales), dn = random_experts(dtype, E, H, K, scales);
       KernelOptions base_opts{};
       if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       base_opts.moe_expert_tasks = 0;
@@ -2921,15 +2932,62 @@ void test_moe_expert_tasks() {
                          per_expert ? sum_out : out, ld_down, false, &down_sc, L);
               });
       }
-      for (const ExpertMat& w : {gu, dn}) {
-        if (nvfp4) {
-          CK(cudaFree(const_cast<uint8_t*>(w.q)));
-          CK(cudaFree(const_cast<uint8_t*>(w.s)));
-        } else {
-          CK(cudaFree(const_cast<uint8_t*>(w.blk.data)));
-          CK(cudaFree(const_cast<uint16_t*>(w.blk.scales)));
+      // The gate|up GEMM's tiles handed to a down GEMM of another format (moe_gate_up's return as moe_down's
+      // `grouped`): bf16 experts' and, after Q8_0 gate|up, NVFP4's on the tensor cores, in rounds of 16 rows or fewer.
+      // Those kernels take the tiles where they would group the same ones, never tiles with task slots in parts: the
+      // bits of their own grouping, and nothing written past the rows.
+      if (K == 2304) {
+        seed("inkling2_moe_expert_tasks_mixed", dtype);
+        ExpertMat dn16{};
+        dn16.n_experts = E;
+        dn16.N = H;
+        dn16.rs = scales;
+        dn16.w = up_bf16(randv(size_t(E) * H * K, 0.1));
+        const ExpertMat dn4 = random_experts(FLYX_DT_GGML_NVFP4, E, H, K, scales);
+        KernelOptions mma_opts = options;
+        mma_opts.moe_nvfp4_rounds = kNvfp4RoundsMma;
+        Launch mma_launch = launch;
+        mma_launch.opt = &mma_opts;
+        float* act = dev<float>(size_t(FLYX_MAX_ROWS) * top_k * (I + 5));
+        float* want = dev<float>(size_t(FLYX_MAX_ROWS) * ld_down);
+        float* got = dev<float>(size_t(FLYX_MAX_ROWS) * ld_down);
+        MoeScratch down_sc = sc;
+        down_sc.down_buf = pairs_out;
+        struct Down {
+          const char* name;
+          const ExpertMat* w;
+          KernelOptions* o;
+          const Launch* L;
+        };
+        // NVFP4 gate|up in 8 bits takes NVFP4 down in 8 bits too (one option): its tensor-core down GEMM is Q8_0's.
+        for (const Down& d :
+             {Down{"bf16", &dn16, &options, &launch}, Down{"NVFP4 mma", &dn4, &mma_opts, &mma_launch}}) {
+          if (nvfp4 && d.w == &dn4) continue;
+          for (int spread : {0, 2, 5}) {
+            d.o->moe_expert_spread = spread;
+            for (int rows : {2, 3, 5, 8, FLYX_MAX_ROWS}) {
+              const size_t words = size_t(rows) * ld_down;
+              CK(cudaMemset(want, 0xff, words * sizeof(float)));
+              CK(cudaMemset(got, 0xff, words * sizeof(float)));
+              moe_down(down_x, ldx, *d.w, eidx, weights, rows, top_k, H, K, want, ld_down, false, &down_sc, *d.L);
+              const int grouped =
+                  moe_gate_up(x, ldx, gu, eidx, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, act, I + 5,
+                              &sc, *d.L);
+              moe_down(down_x, ldx, *d.w, eidx, weights, rows, top_k, H, K, got, ld_down, false, &down_sc, *d.L,
+                       nullptr, grouped);
+              const std::string slots = spread ? ", two slots from " + std::to_string(spread) + " pairs," : "";
+              expect_device_bits(std::string("MoE ") + name + " whole-expert gate|up tiles" + slots + " to a " +
+                                     d.name + " down GEMM R=" + std::to_string(rows) + " vs its own tiles",
+                                 got, want, words);
+            }
+          }
+          d.o->moe_expert_spread = 0;
         }
+        for (void* p : std::initializer_list<void*>{act, want, got}) CK(cudaFree(p));
+        free_experts(dn16);
+        free_experts(dn4);
       }
+      for (const ExpertMat& w : {gu, dn}) free_experts(w);
       for (void* p : std::initializer_list<void*>{x, down_x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                                   pairs_out, sum_out})
         CK(cudaFree(p));

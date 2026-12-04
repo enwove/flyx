@@ -2856,8 +2856,9 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // span as the 4-byte words holding them, up to 19 bytes past the last row's last, so the storage holds 20 bytes past
 // the scales; and each chunk of sc's chunk_rows rows starts its scales on a 4-byte word (chunk_rows top_k I / 32 a
 // multiple of 4 where rows > chunk_rows: refused otherwise).
-// Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
-// what moe_down takes as `grouped` for the same eidx and rows.
+// Returns what moe_down takes as `grouped` for the same eidx and rows: 0, or the grouping by expert it leaves in sc
+// for all `rows` at once, the rows a work tile holds in the low byte and, above it, the pairs from which a whole-expert
+// tile took its task slots in parts (moe_expert_tasks; 0: every tile one slot).
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
@@ -2953,7 +2954,7 @@ int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // act8 (with moe_mxfp4_act8_staged): its input staged already, as moe_gate_up's act8 leaves it (its storage and
 // chunks, for this K), read in place of act.
 // grouped: moe_gate_up's return for these eidx and rows, sc untouched since; its work tiles are taken where they are
-// the ones this GEMM would group (0: group them here).
+// the ones this GEMM would group (0: group them here), those with task slots in parts by a whole-expert kernel alone.
 // q8_ready: sc->q8_a/q8_d/q8_s already holds the staged 8-bit activations (e.g. from swiglu_moe_q8).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 // pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
