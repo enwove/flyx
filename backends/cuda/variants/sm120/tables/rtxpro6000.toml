@@ -47,18 +47,34 @@ guess_experts = 5
 # of 1 row: 4.561 / 4.352 / 4.286 / 4.328; 2 rows: 5.908 / 5.750 / 5.675 / 5.735; 4 rows: 7.428 / 7.257 / 7.222 /
 # 7.265; 8 rows: 9.676 / 9.364 / 9.349 / 9.435.
 ahead_blocks = 8
-# The rows from which a staged expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks),
-# and the pairs from which such a task can take two task slots (moe_expert_spread).  `cuda_bench roundexp ROUTES
-# n=N w=W [layers=q8] [mix=1] expert=0,2 spread=0,2` (the expert GEMMs of a round of N sessions x W rows as its
-# graph launches them, over the recorded routes of decode rows; us a visit from the grouping to the weighted sum:
-# the dp4a tile's tasks / whole experts in one slot each / with two slots from 2 pairs), 2026-12-04, driver
-# 620.70.06.  NVFP4 planes in 8 bits: 1 x 2 rows 57.3 / 56.5 / 56.7, 1 x 4 82.4 / 79.5 / 78.1, 4 x 2 134.7 / 133.8 /
-# 129.0, 1 x 8 119.0 / 116.6 / 110.6, 4 x 3 169.2 / 167.7 / 159.5, 8 x 2 200.4 / 195.3 / 183.4, 4 x 4 197.5 / 191.1 /
-# 179.4, 8 x 3 258.3 / 236.5 / 220.1, 8 x 4 304.0 / 267.8 / 248.2, 8 x 6 417.1 / 315.1 / 304.1; sessions of
-# different prompt sets (mix=1): 4 x 3 176.7 / 176.2 / 169.6, 8 x 2 219.9 / 218.6 / 210.7, 8 x 4 313.3 / 286.5 /
-# 272.5.  Q8_0 (the tile / whole experts): 4 x 2 217.6 / 220.6, 4 x 3 270.6 / 271.1, 8 x 2 325.2 / 321.4, 4 x 4
-# 318.7 / 313.4, 8 x 3 405.5 / 381.0, 8 x 4 649.9 / 432.8, 8 x 6 750.9 / 516.6; two slots give its grid (a task's
-# column blocks one after another) nothing.
+# The rows from which a staged expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu: moe_expert_tasks), and
+# the pairs from which such a task takes a second task slot where the grid has one without a task (moe_expert_spread).
+# Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF: NVFP4 experts in its MoE layers 0 to 19, Q8_0 ones in 20 to 23),
+# 2026-12-04, driver 620.70.06, CUDA 13.0.  The routes of its decode rows, ROUTES: `flyx serve MODEL --no-spec
+# --sessions 1 --gpu-experts 71 --backend-opt expert_path=mapped --backend-opt expert_profile=DIR` and
+# `bench/microbench/round_routes.py --profile DIR --depths 64,128,256,384 --windows 1,2,3,4,5,6,8,16,32,48` over the six
+# prompt sets of docs/benchmarks.md section 3 (8 prompts of each).  `cuda_bench roundexp ROUTES n=N w=W [layers=q8]
+# [mix=2] expert=0,2 spread=0,2`: the expert GEMMs of a round of N sessions x W rows as the round launches them (the
+# fused layer's pair up to 16 rows, the generic layer's above), us a visit from the grouping to the weighted sum, each
+# number the median of three passes over all the rows: the dp4a tile's tasks / whole experts in a slot each / with a
+# second slot from 2 pairs.  NVFP4 planes in 8 bits: 1 x 2 rows 54.0 / 53.4 / 53.4, 1 x 3 69.3 / 67.4 / 66.7, 1 x 4 83.3
+# / 81.0 / 79.5, 1 x 8 123.0 / 121.0 / 115.8, 4 x 2 131.5 / 130.1 / 125.9, 4 x 3 166.8 / 164.6 / 157.1, 1 x 16 191.8 /
+# 185.6 / 173.1, 4 x 4 198.3 / 193.5 / 183.3, 8 x 2 200.5 / 196.5 / 185.9; more than 16 rows: 4 x 6 234.9 / 237.4 /
+# 222.6, 8 x 3 235.4 / 239.1 / 223.9, 1 x 32 258.7 / 246.8 / 231.1, 4 x 8 269.6 / 258.7 / 244.9, 8 x 4 273.7 / 262.8 /
+# 249.7, 8 x 5 310.3 / 291.1 / 278.8, 1 x 48 344.2 / 307.5 / 293.8, 8 x 6 352.7 / 318.9 / 309.7; the sessions of a visit
+# at different depths (mix=2): 4 x 3 172.1 / 170.8 / 164.1, 4 x 4 203.3 / 199.9 / 190.3, 8 x 2 201.8 / 198.3 / 188.2, 8
+# x 3 235.5 / 236.4 / 225.0, 8 x 4 274.2 / 264.1 / 251.8, 8 x 5 311.6 / 292.6 / 281.2, 8 x 6 354.4 / 320.0 / 312.1.
+# Q8_0 (the first number from 32 rows: the 16-row tensor-core tasks a dense round takes there, k_moe_blocks_q8_mma): 4 x
+# 3 258.9 / 257.9 / 256.1, 4 x 4 311.6 / 307.1 / 303.4, 8 x 2 329.4 / 326.7 / 323.2, 8 x 3 395.7 / 389.9 / 383.6, 1 x 32
+# 529.3 / 380.5 / 377.6, 8 x 4 637.2 / 445.8 / 441.6, 8 x 6 730.2 / 533.5 / 530.6; whole experts give its four visits of
+# a round 1.1 to 2.6% up to 16 rows and a second slot 0.5 to 1.6% past them: from 17 rows, one slot.  A round of 2 rows
+# gains 1.0 to 1.2% in the passes (`flyx bench` in fixed rounds of 2 rows: 291.5 tok/s on the tile, 294.5 on whole
+# experts), one of 3 rows 3.7 to 3.8%: the rule starts at 2 rows.  Verified end to end, the same replies with the rules
+# and without (`--backend-opt moe_expert_tasks=0`): `flyx serve MODEL --ctx 140000 --no-lookup --width W` with its
+# DSpark drafter, the six sets' 174 prompts (thinking on, 512 new tokens) N at a time, twice over, tok/s of all requests
+# together without / with the rules (NVFP4's from 3 rows in these runs).  N = 8, W = 1 (rounds of up to 16 rows): 815.9
+# / 843.6 greedy and 769.4 / 793.8 at temperature 1; N = 4, W = 2 (up to 12 rows): 629.1 / 646.7 greedy and 593.1 /
+# 609.1 at temperature 1; N = 4, W = 3 (up to 16 rows): 636.6 / 664.7 greedy and 594.8 / 620.0 at temperature 1.
 moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17 }
 moe_expert_spread = { NVFP4 = 2 }
 
