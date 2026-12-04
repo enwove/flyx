@@ -20,6 +20,9 @@
 //                          launch and in a launch each, and with the projections that read its rows (sublayer.cu)
 //   cuda_bench roundexp ROUTES [KEY=VALUE ...]  the expert GEMMs of a round of several sequences as its graph launches
 //                          them, over recorded routes and banks of experts taken in turn (roundexp.cu)
+//   cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS]]]  Inkling-2-Mini's loop gate controllers (three and one, a
+//                          gate block's outputs 1, 2, 4 and the option's) and its router in a graph of a round's
+//                          visits: us a visit by rows (loopctl.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
@@ -3679,6 +3682,7 @@ int main(int argc, char** argv) {
   else if (what == "group") bench_group(argc, argv);
   else if (what == "sublayer") bench_sublayer(argc, argv);
   else if (what == "roundexp") bench_roundexp(argc, argv);
+  else if (what == "loopctl") bench_loopctl(argc, argv);
   else if (what == "mma") bench_mma();
   else if (what == "host_read") bench_host_read();
   else if (what == "stream") bench_stream();
@@ -3688,8 +3692,8 @@ int main(int argc, char** argv) {
   else {
     std::printf("usage: cuda_bench "
                 "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|attn|flash|relflash|relround|strata|mlp|w4a4|w12|"
-                "pick|dots|blocks|q8runs|rounds|sublayer|roundexp|round|moe|moepf|cold_dot|moe_pass|route|glu|pass|"
-                "stack|group|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
+                "pick|dots|blocks|q8runs|rounds|sublayer|roundexp|loopctl|round|moe|moepf|cold_dot|moe_pass|route|glu|"
+                "pass|stack|group|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
   }
   return 0;

@@ -201,5 +201,6 @@ void bench_relflash(int argc, char** argv);  // relflash.cu
 void bench_relround(int argc, char** argv);  // relround.cu
 void bench_sublayer(int argc, char** argv);  // sublayer.cu
 void bench_roundexp(int argc, char** argv);  // roundexp.cu
+void bench_loopctl(int argc, char** argv);  // loopctl.cu
 
 }  // namespace flyx::bench

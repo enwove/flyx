@@ -37,6 +37,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
                             microbench/relflash.cu
                             microbench/relround.cu
+                            microbench/loopctl.cu
                             microbench/sublayer.cu
                             microbench/roundexp.cu
                             ${PROJECT_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
