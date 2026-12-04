@@ -1738,10 +1738,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       return;
     const MoeBlock& f = *ps.next_moe;
     const bf16* rb = f.router.round.b16 ? f.router.round.b16 : (f.router.round.f32 ? nullptr : f.router.w);
+    // The requests name an expert's planes by its index: a MoE whose experts lie by slot (route_slots: some of
+    // them in host memory, placed by how often they are routed to) is not guessed, nor one whose cold experts the
+    // CPU computes (cold_gu).
     if ((!rb && !f.router.round.f32) || f.n_experts < 1 || f.n_experts > 256 ||
         f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK) ||
-        f.cold_gu || !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() || f.down.packed() ||
-        (mix && !f.res_query)) return;
+        f.cold_gu || f.route_slots || !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() ||
+        f.down.packed() || (mix && !f.res_query))
+      return;
     const SideStream& es = s->expert_side;
     CK(cudaEventRecord(es.fork, st));
     CK(cudaStreamWaitEvent(es.st, es.fork, 0));
