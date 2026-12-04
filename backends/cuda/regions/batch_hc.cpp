@@ -285,34 +285,36 @@ void mtp_draft_seqs(const BatchPass& bp, const MtpBlock& b, const std::vector<si
   }
 }
 
-}  // namespace
-
-bool SharedRows::hc_drafts(size_t i) {
-  const Pass& q = bp.seq[i];
-  if (!hc_ || target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
+// The stack's MTP layer takes sequence i's drafting from its plan's own node.
+bool hc_drafts(SharedRows& sr, size_t i) {
+  const Pass& q = sr.bp.seq[i];
+  if (target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* t = std::get_if<MtpBlock>(q.p->block[0]);
-  if (!t || !t->has_hc || (mtp_ && mtp_ != t)) return false;
-  mtp_ = t;
-  mtp_drafting_.push_back(i);
+  if (!t || !t->has_hc || (sr.drafter && sr.drafter != q.p->block[0])) return false;
+  sr.drafter = q.p->block[0];
+  sr.drafting.push_back(i);
   return true;
 }
 
-void SharedRows::hc_draft(std::vector<bool>* conf) {
-  if (mtp_drafting_.empty()) return;
-  if (mtp_drafting_.size() == 1) {  // a draft of its own, as its plan runs it
-    const Pass& q = bp.seq[mtp_drafting_[0]];
+// The layer's steps for those sequences in lockstep (mtp_draft_seqs: the layer's weights and the head's 1-bit copy
+// read once a step), which leaves their drafts without a probability and margin; one sequence alone: its own node.
+void hc_draft(SharedRows& sr, std::vector<bool>* conf) {
+  const BatchPass& bp = sr.bp;
+  const std::vector<size_t>& drafting = sr.drafting;
+  if (drafting.empty()) return;
+  if (drafting.size() == 1) {  // a draft of its own, as its plan runs it
+    const Pass& q = bp.seq[drafting[0]];
     Pass own = q;
     own.v = rows_of(q.s);
     own.v.L.st = bp.v.L.st;
     q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
     return;
   }
-  mtp_draft_seqs(bp, *mtp_, mtp_drafting_, !generic_impl(bp.seq[mtp_drafting_[0]].p->impl[0]));
-  for (size_t i : mtp_drafting_) (*conf)[i] = false;  // (the group's pick keeps no draft's probability and margin)
+  mtp_draft_seqs(bp, std::get<MtpBlock>(*sr.drafter), drafting, !generic_impl(bp.seq[drafting[0]].p->impl[0]));
+  for (size_t i : drafting) (*conf)[i] = false;  // (the group's pick keeps no draft's probability and margin)
 }
 
-void SharedRows::before_hc(const flyx_plan* p, size_t k) {
-  if (!hc_) return;
+void hc_before(SharedRows& sr, const flyx_plan* p, size_t k) {
   // forward_nodes' steps ahead of a node: a scatter left for the next mix lands unless this node is that mix, the
   // rows a mix staged for its body are gone unless this node is that body, and a node knows the block after it.
   const flyx_node& n = p->nodes[k];
@@ -321,32 +323,36 @@ void SharedRows::before_hc(const flyx_plan* p, size_t k) {
   const auto* hc = run ? std::get_if<HcBlock>(b) : nullptr;
   const bool takes_scatter =
       hc && !generic_impl(p->impl[k]) && (hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
-  if (!takes_scatter) flush_pending_hc_scatter(all);
+  if (!takes_scatter) flush_pending_hc_scatter(sr.all);
   const bool takes_staged = run && (std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
                                     std::holds_alternative<MlpBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
   if (!takes_staged) {
-    res.x_staged = false;
-    res.x_staged_moe_q8 = false;
+    sr.res.x_staged = false;
+    sr.res.x_staged_moe_q8 = false;
   }
   const bool next_run = k + 1 < p->nodes.size() && p->nodes[k + 1].kind == FLYX_NODE_RUN && p->block[k + 1];
-  all.next_block = next_run ? p->block[k + 1] : nullptr;
-  all.next_fused = next_run && !generic_impl(p->impl[k + 1]);
-  all.next_moe = next_run ? std::get_if<MoeBlock>(p->block[k + 1]) : nullptr;
+  sr.all.next_block = next_run ? p->block[k + 1] : nullptr;
+  sr.all.next_fused = next_run && !generic_impl(p->impl[k + 1]);
+  sr.all.next_moe = next_run ? std::get_if<MoeBlock>(p->block[k + 1]) : nullptr;
 }
 
-bool SharedRows::hc_node(const flyx_node& n, const Block* b, bool fused) {
-  if (!hc_ || n.kind != FLYX_NODE_RUN || !b) return false;
-  if (const auto* hc = std::get_if<HcBlock>(b)) hc_layer(all, *hc, fused);
-  else if (const auto* p = std::get_if<PleBlock>(b)) ple_layer(all, *p);
-  else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_layer(all, *g, fused);
-  else if (const auto* a = std::get_if<AttnBlock>(b)) attn_layer(all, *a, fused);
-  else if (const auto* f = std::get_if<MlpBlock>(b)) mlp_layer(all, *f, fused);
+// A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention or a dense MLP on every row of the
+// round.
+bool hc_node(SharedRows& sr, const flyx_node& n, const Block* b, bool fused) {
+  if (n.kind != FLYX_NODE_RUN || !b) return false;
+  if (const auto* hc = std::get_if<HcBlock>(b)) hc_layer(sr.all, *hc, fused);
+  else if (const auto* p = std::get_if<PleBlock>(b)) ple_layer(sr.all, *p);
+  else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_layer(sr.all, *g, fused);
+  else if (const auto* a = std::get_if<AttnBlock>(b)) attn_layer(sr.all, *a, fused);
+  else if (const auto* f = std::get_if<MlpBlock>(b)) mlp_layer(sr.all, *f, fused);
   else return false;  // (the embedding, the routed experts and the head: run_batch's own)
   return true;
 }
 
-bool SharedRows::hc_context(const flyx_node& n, size_t at) {
-  if (!hc_ || n.kind != FLYX_NODE_CONTEXT) return false;
+// The MTP layer's context node: each sequence's own, on its rows of the round.
+bool hc_context(SharedRows& sr, const flyx_node& n, const Block*, size_t at) {
+  const BatchPass& bp = sr.bp;
+  if (n.kind != FLYX_NODE_CONTEXT) return false;
   for (const Pass& q : bp.seq) {
     const Block* b = q.p->block[target_start(q.p) + at];
     if (!b || !std::holds_alternative<MtpBlock>(*b)) return false;
@@ -362,5 +368,9 @@ bool SharedRows::hc_context(const flyx_node& n, size_t at) {
   }
   return true;
 }
+
+}  // namespace
+
+const SharedStack kHcStack = {hc_before, hc_node, hc_drafts, hc_draft, hc_context};
 
 }  // namespace flyx::cuda

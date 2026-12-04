@@ -6,7 +6,8 @@
 // bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
 // sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
 // attention writes its slice to act before the shared output GEMM (same bits as the generic path).  A model's
-// stack of a shared round (SharedStack, regions/layers.h) takes its own nodes on every row: regions/batch_rel.cpp.
+// stack of a shared round (SharedStack, regions/layers.h) takes its own nodes on every row: regions/batch_rel.cpp,
+// regions/batch_hc.cpp.
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -444,7 +445,11 @@ bool rows_node(const flyx_node& n) {
          n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
 }
 
-const SharedStack* shared_stack(const flyx_bmodel* m) { return m->need.max_bank > 0 ? &kRelStack : nullptr; }
+const SharedStack* shared_stack(const flyx_bmodel* m) {
+  if (m->need.max_bank > 0) return &kRelStack;
+  if (m->need.hc_streams > 0) return &kHcStack;
+  return nullptr;
+}
 
 SharedRows::SharedRows(const BatchPass& round)
     : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
@@ -453,8 +458,7 @@ SharedRows::SharedRows(const BatchPass& round)
   all.strata = kStrataNone;
   all.batch = &bp;
   res.x_cur = bp.v.b.x;
-  hc_ = bp.seq[0].s->m->need.hc_streams > 0;
-  if (stack || hc_) all.res = &res;
+  if (stack) all.res = &res;
 }
 
 void run_batch(const BatchPass& bp, BatchPart part) {
@@ -476,7 +480,6 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
     if (shared.drafts(idx)) continue;  // (the stack's drafter: its sequences are drafted for together below)
-    if (shared.hc_drafts(idx)) continue;  // (an MTP layer between hyper-connections: its sequences in lockstep)
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
           t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
@@ -523,7 +526,6 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
   }
   shared.draft(&has_conf);
-  shared.hc_draft(&has_conf);
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const size_t t0 = target_start(p0);
@@ -542,9 +544,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     shared.before(p0, k);
-    shared.before_hc(p0, k);
     if (shared.node(n, b, fused)) continue;  // (the stack's own node, on every row)
-    if (shared.hc_node(n, b, fused)) continue;  // (a stack of hyper-connections: its blocks on every row)
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e, before, true);
@@ -597,7 +597,6 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
-    if (shared.hc_context(n, k - t0)) continue;  // (an MTP layer between hyper-connections: each sequence's rows)
     // Share drafter context GEMMs across all batch rows; DV's canvas pass (a warm-up's: its trees run alone),
     // a DSpark context not shared above, HC MTP, and EAGLE-4's context run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT && !std::holds_alternative<DvBlock>(*b) &&

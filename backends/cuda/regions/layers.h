@@ -160,8 +160,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // The stack of a shared round: the layers a round of several sequences runs on every row at once where run_batch's
 // own row-by-row blocks do not take them, and the drafter beside them.  A stack is one of these, in a file of its
 // own: kRelStack (regions/batch_rel.cpp: relative-position attention and MoE blocks with their AttnRes bank, and
-// DSpark).  shared_stack chooses a model's by what the model needs; run_batch calls the hooks through SharedRows and
-// names no stack.
+// DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack chooses a model's
+// by what the model needs; run_batch calls the hooks through SharedRows and names no stack, so a further stack is
+// one more of these and its line in shared_stack.
 //   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
 //     lands, unless node k is the one that takes it.
 //   node: a node of the stack's on every row of the round (false for any other node: run_batch's own blocks, or
@@ -181,24 +182,15 @@ struct SharedStack {
   bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
 };
 extern const SharedStack kRelStack;
-// A model's stack of a shared round: the one of its AttnRes bank; null for a model without one.
+extern const SharedStack kHcStack;
+// A model's stack of a shared round: the one of its AttnRes bank, else the one of its hyper-connection streams;
+// null for a model with neither, whose rounds are run_batch's own row-by-row blocks from end to end.
 const SharedStack* shared_stack(const flyx_bmodel* m);
 // The round's rows all together, for run_batch: the pass its row-by-row layers take (all: every row, Pass::batch
 // set) and the model's stack with what it keeps through the round: the residual's state between the nodes as a
 // sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's drafting sequences share and
 // those sequences.  before, node, drafts, draft and context are the stack's hooks; without a stack each does
 // nothing, and says false.
-// A stack of hyper-connections (regions/batch_hc.cpp; each does nothing, and says false, for any other stack):
-// before_hc: forward_nodes' steps ahead of node k of the round's plan p (a scatter left for the next mix lands
-// unless the node is that mix, a body's staged rows are gone unless the node is that body, the node is told the
-// block after it); hc_node: a mix, scatter, expand or collapse, a gated delta net, an attention, a PLE block or a
-// dense MLP on every row of the round (false for any other node: the embedding, the routed experts and the head are
-// run_batch's own).
-// Its MTP layer: hc_drafts(i) takes sequence i's drafting from its plan's own node (false: the node runs as it is),
-// hc_draft then runs the layer's steps for those sequences in lockstep (the layer's weights and the head's 1-bit
-// copy read once a step; one sequence alone: its own node) and marks in conf the sequences whose drafts it leaves
-// without a probability and margin; hc_context: the layer's context node, `at` nodes past the plans' targets'
-// first, each sequence's own on its rows of the round (false for any other node).
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
@@ -212,22 +204,12 @@ struct SharedRows {
     if (stack) stack->draft(*this, conf);
   }
   bool context(const flyx_node& n, const Block* b, size_t at) { return stack && stack->context(*this, n, b, at); }
-  void before_hc(const flyx_plan* p, size_t k);
-  bool hc_node(const flyx_node& n, const Block* b, bool fused);
-  bool hc_context(const flyx_node& n, size_t at);
-  bool hc_drafts(size_t i);
-  void hc_draft(std::vector<bool>* conf);
   const BatchPass& bp;
   const SharedStack* const stack;
   ResState res{};
   Pass all;
   const Block* drafter = nullptr;  // the stack's drafter, where sequences of the round draft with it together
   std::vector<size_t> drafting;    // those sequences
-
- private:
-  bool hc_ = false;  // the round's stack has hyper-connections
-  const MtpBlock* mtp_ = nullptr;      // its MTP layer, where sequences of the round draft with it
-  std::vector<size_t> mtp_drafting_;   // those sequences
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);
