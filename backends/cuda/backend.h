@@ -904,11 +904,12 @@ struct flyx_bmodel : ModelAllocations {
       if (!st.batches) continue;
       std::fprintf(stderr,
                    "flyx-cuda: n-gram rows: %llu hits, %llu misses, %llu pages read (%.1f us each, at most %llu in "
-                   "flight, %llu readers); %llu of %llu gathers waited, %.3f ms each\n",
+                   "flight, %llu readers woken %llu times); %llu of %llu gathers waited, %.3f ms each\n",
                    (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.pages_read,
                    st.pages_read ? double(st.read_ns) / 1e3 / double(st.pages_read) : 0.0,
-                   (unsigned long long)st.in_flight_most, (unsigned long long)st.readers, (unsigned long long)st.waits,
-                   (unsigned long long)st.batches, st.waits ? double(st.wait_ns) / 1e6 / double(st.waits) : 0.0);
+                   (unsigned long long)st.in_flight_most, (unsigned long long)st.readers,
+                   (unsigned long long)st.wakeups, (unsigned long long)st.waits, (unsigned long long)st.batches,
+                   st.waits ? double(st.wait_ns) / 1e6 / double(st.waits) : 0.0);
     }
   }
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}

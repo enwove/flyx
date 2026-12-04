@@ -516,6 +516,16 @@ void all_misses_in_flight(const std::filesystem::path& path) {
         "the stats count the pages, the reads in flight and the readers");
   check(st.read_ns > 0 && st.waits == 1 && st.wait_ns > 0, "the stats time the reads and the gather's wait");
   check(store.storage_bytes() == size_t(kRows) * PackedRows::kPageSize, "each reader holds one page");
+  // The pool grown for that batch stays; a later batch of two pages wakes two of its readers, not all twelve (a
+  // spurious wake or two aside).  The readers settle into their wait first.
+  gate.want = 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const uint64_t woken = store.stats().wakeups;
+  std::vector<uint8_t> two(2 * kStride, 0);
+  store.gather(ids.data() + 3, 2, two.data());
+  const uint64_t woke = store.stats().wakeups - woken;
+  check(std::equal(two.begin(), two.end(), content.begin() + 3 * kStride), "a two-page batch gives its rows");
+  check(woke >= 1 && woke <= 4, "a two-page batch wakes about two readers of twelve: " + std::to_string(woke));
 
   PackedRows four(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: the four readers only
   gate.most = 0;

@@ -65,6 +65,7 @@ class PackedRows {
     uint64_t wait_ns = 0;          // time collect() waited for page reads, summed
     uint64_t waits = 0;            // collect() calls that waited
     uint64_t readers = 0;          // reader threads
+    uint64_t wakeups = 0;          // times a reader woke to look for pages
     uint64_t in_flight_most = 0;   // most page reads in flight at once
   };
 
@@ -253,6 +254,7 @@ class PackedRows {
     s.wait_ns = wait_ns_.load(std::memory_order_relaxed);
     s.waits = waits_.load(std::memory_order_relaxed);
     s.readers = readers_.load(std::memory_order_relaxed);
+    s.wakeups = wakeups_.load(std::memory_order_relaxed);
     s.in_flight_most = in_flight_most_.load(std::memory_order_relaxed);
     return s;
   }
@@ -266,6 +268,7 @@ class PackedRows {
     read_ns_.store(0, std::memory_order_relaxed);
     wait_ns_.store(0, std::memory_order_relaxed);
     waits_.store(0, std::memory_order_relaxed);
+    wakeups_.store(0, std::memory_order_relaxed);
     in_flight_most_.store(0, std::memory_order_relaxed);
   }
 
@@ -391,16 +394,18 @@ class PackedRows {
       return AsyncBatch(std::move(state));
     }
 
+    // One reader woken per page, not every idle reader: a pool grown for a prompt's batches would otherwise wake whole
+    // for each decode round's few pages, on the cores the CPU expert path runs on.  A reader still busy takes the
+    // queue's next page before it waits again, so a wake that finds no reader waiting loses no page.
     const size_t n_pages = state->pages.size();
+    size_t wake = 0;
     {
       std::lock_guard<std::mutex> lk(queue_mu_);
       queue_.push_back(state);
       if (workers_.size() < io_depth_) grow_readers(std::min(io_depth_, n_pages));
+      wake = std::min(n_pages, workers_.size());
     }
-    if (n_pages == 1)
-      queue_cv_.notify_one();
-    else
-      queue_cv_.notify_all();
+    for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
     return AsyncBatch(std::move(state));
   }
 
@@ -513,7 +518,8 @@ class PackedRows {
           }
           if (batch) break;
           if (stop_workers_) return;
-          queue_cv_.wait(lk, [&] { return stop_workers_ || !queue_.empty(); });
+          queue_cv_.wait(lk);
+          wakeups_.fetch_add(1, std::memory_order_relaxed);
         }
       }
       process_page(*batch, page_idx, page_buf);
@@ -640,6 +646,7 @@ class PackedRows {
   std::atomic<uint64_t> wait_ns_{0};
   std::atomic<uint64_t> waits_{0};
   std::atomic<uint64_t> readers_{0};
+  std::atomic<uint64_t> wakeups_{0};
   std::atomic<uint64_t> reading_{0};
   std::atomic<uint64_t> in_flight_most_{0};
 };
