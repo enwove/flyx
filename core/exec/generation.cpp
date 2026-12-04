@@ -508,6 +508,7 @@ bool Generation::prefill(bool wait) {
     if (api_->prefill_ex(e_->active_prefill_plan(*s_), s_->seq(), &in, sample ? &g_ : nullptr) != 0)
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }
+  const int pass_rows = end - pos_;
   s_->prefilled(pos_, end);
   pos_ = end;
   if (req_.on_prefill) req_.on_prefill(pos_, n_);
@@ -523,6 +524,10 @@ bool Generation::prefill(bool wait) {
   end_keep_ = (crossed >= 0 && crossed == keep_) || keep_ == n_;
   s_->advanced(prompt, n_, media);
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
+  // The prompt's n-grams go into the lookup drafter's index while the device runs this pass, so that the reply's
+  // first round does not wait for the index.  Not behind a pass of a round's rows, which is over sooner than a long
+  // prompt is indexed.
+  if (!req_.prefill_only && pass_rows > FLYX_MAX_ROWS) rounds_configured().index(s_->tokens(), lookup_rounds());
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
   phase_ = Phase::kFinishPrefill;
   return true;
@@ -628,6 +633,21 @@ bool Generation::checkpoint_prompt_end() {
                              false, media);
 }
 
+RoundChooser& Generation::rounds_configured() {
+  RoundChooser& rounds = s_->rounds();
+  if (!rounds.configured())
+    rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
+                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),
+                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs());
+  return rounds;
+}
+
+// Not for the reference of grammar tests (it masks every round's first token, one round at a time) nor in a
+// measurement's fixed cycle of rounds.
+bool Generation::lookup_rounds() const {
+  return e_->options().lookup && !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty();
+}
+
 bool Generation::finish_prefill() {
   if (req_.prefill_only) {
     // No ring entry was requested. Capturing the end checkpoint waits for the last prefill pass.
@@ -666,11 +686,7 @@ bool Generation::finish_prefill() {
 
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
-  RoundChooser& rounds = s_->rounds();
-  if (!rounds.configured())
-    rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
-                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),
-                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs());
+  RoundChooser& rounds = rounds_configured();
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;
   const std::vector<size_t>& cycle = e_->options().cycle;
@@ -679,7 +695,7 @@ bool Generation::finish_prefill() {
   const bool wide = !req_.grammar && g_.presence_penalty == 0.f && g_.frequency_penalty == 0.f &&
                     g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
   const bool adaptive = e_->options().adaptive && !every_ && g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
-  rounds.begin(e_->options().lookup && !every_ && cycle.empty(), wide, adaptive);
+  rounds.begin(lookup_rounds(), wide, adaptive);
   in_flight_ = 0;
   read_ms_ = 0;
   launching_ = more;
