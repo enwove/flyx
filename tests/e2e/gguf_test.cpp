@@ -841,7 +841,10 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
 // them in place: a layer with expert biases gathers none), a decode profile written by one load placing the next one's
 // experts (moved between slots at load, their biases with them), every expert resident and back again
 // (set_expert_residency), the attention layers streamed beside them (gpu_layers=1: their biases and sinks stay
-// resident), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at load).
+// resident) and beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a streamed
+// attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the tokens, not
+// which of the two ran), and expert_direct=0, whose CPU path keeps the layers whole (it computes no gate|up stacked at
+// load).
 void gpt_oss_mapped(const std::string& dir) {
   const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
   std::vector<std::vector<int32_t>> prompts;
@@ -868,6 +871,8 @@ void gpt_oss_mapped(const std::string& dir) {
     return est;
   };
   const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
+  check(tokens(*engine(path, "cuda", {.prefill_chunk = 64, .options = "gpu_layers=1"})) == want,
+        "tiny gpt_oss wide, its attention layers streamed and every expert on the GPU: full residency's tokens");
   const std::string split = "gpu_experts=8,expert_profile=0";
   {
     auto e = engine(path, "cuda", {.prefill_chunk = 64, .options = split});

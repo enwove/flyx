@@ -487,8 +487,12 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
-    cur.next_fused_attn = (i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] &&
-                           ps.p->impl[i + 1] != &kGeneric && std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
+    // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
+    // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
+    const bool next_streamed =
+        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
+    cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
+                           std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
                               ? &std::get<AttnBlock>(*ps.p->block[i + 1])
                               : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
