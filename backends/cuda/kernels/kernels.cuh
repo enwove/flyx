@@ -243,11 +243,12 @@ struct KernelOptions {
                               // guess below then stays out).  Same bits
   int prefetch = 3;           // ... the planes they ask for (low 4 bits: gate|up codes 1, scales 2, down codes 4,
                               // scales 8); 0: none.  Same bits
-  int prefetch_k = 0;         // ... of the best-scored this many experts (0: top_k); the backend: the GPU table's
-                              // where it says (gemm_tuning_prefetch_experts) unless option prefetch_k does.  Same bits
+  int prefetch_k = 0;         // ... of the best-scored this many experts (0: top_k); the backend: the GPU's own
+                              // table's where it says (gemm_tuning_prefetch_experts) unless option prefetch_k does.
+                              // Same bits
   int guess = 5;              // a one-row round's guess, requested as its attention ends: the planes it prefetches
                               // (low 4 bits as prefetch's); 0: none.  Same bits
-  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k); the backend: the GPU
+  int guess_k = 4;            // ... of the best-scored this many experts (0: all top_k); the backend: the GPU's own
                               // table's where it says (gemm_tuning_guess_experts) unless option guess_k does.  Same bits
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
@@ -604,7 +605,8 @@ bool gemm_tuning_bf16_pass_classes(int tuning, int rows);
 int gemm_tuning_q8_0_pass_rows(int tuning);
 // The guessed experts a round asks L2 for before a sparse MoE on the GPU of this table, a one-row round (its
 // guess_experts) and a round of more rows (its prefetch_experts): the table's own, 0 without a table or where it
-// says none.
+// says none.  They are for the GPUs the table names: one that runs it as its architecture's table takes none
+// (take_table_counts, backend.h).
 int gemm_tuning_guess_experts(int tuning);
 int gemm_tuning_prefetch_experts(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):

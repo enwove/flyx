@@ -387,9 +387,9 @@ Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_
 | `warm` | sum of `1`, `2`, `4`, `16` | `23` | L2 warming on the expert stream during a session's own rounds: the next MoE's router (`1`), loop controller (`2`), residual query and norm (`4`), and the next attention's small weights (`16`). `0`: none. A round several sessions run batched together has no expert stream: it runs none of this, nor `expert_prefetch` and `guess`. |
 | `expert_prefetch` | `0` \| `1` \| `2` | `2` | Guess the next MoE's experts from the first row's mixed residual and prefetch their weights once the attention's output projection is done: in a session's own rounds of 2 or more rows (`2`), in every round of its own (`1`, in place of a one-row round's `guess`) or never (`0`). |
 | `prefetch` | `0` to `15` | `3` | Those rounds prefetch these planes (bits: gate and up codes `1`, their scales `2`, down codes `4`, their scales `8`). `0`: none. |
-| `prefetch_k` | `N` (0 to 256) | GPU table, otherwise `0` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). |
+| `prefetch_k` | `N` (0 to 256) | The GPU's own table, otherwise `0` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). A table's count is for the GPUs it names: a GPU that runs another's table as its architecture's takes `0`. |
 | `guess` | `0` to `15` | `5` | A session's own one-row rounds: a guess from the mixed residual, prefetching these planes as the attention ends (bits as `prefetch`). `0`: none. |
-| `guess_k` | `N` (≥ 0) | GPU table, otherwise `4` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). |
+| `guess_k` | `N` (≥ 0) | The GPU's own table, otherwise `4` | ... of the `N` best-scored guessed experts (`0`: all `top_k`). |
 | `side_loop_msg` | `0` \| `1` | `1` | Loop messages on the side stream beside the sublayer's mix (needs `side_stream=1`). |
 | `side_companion` | `0` \| `1` | `1` | A sink or tap projection on the side stream beside the wide GEMM that shares its input (needs `side_stream=1`). |
 | `side_kv` | `0` \| `1` | `1` | A sliding-window round's K and V projections on the side stream beside the query path (needs `side_stream=1`). |

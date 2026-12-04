@@ -2354,6 +2354,10 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // architecture's (gemm_tuning_auto; *arch_cc where given).  open_model and estimate_load share it, so an estimate sizes
 // a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
 bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
+// The counts of guessed experts of the options' table (its guess_experts, prefetch_experts) into the options, where
+// the options name none: a count is the measurement of the GPUs the table names, so a GPU that runs the table as its
+// architecture's (arch_cc, as resolve_tuning gives it: no table of its own) keeps the options' own.
+void take_table_counts(BackendOptions* r, int arch_cc);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open, and the load estimate's sizing).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
                  std::optional<uint64_t> free_after_weights = std::nullopt);

@@ -1383,6 +1383,13 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
   return true;
 }
 
+void take_table_counts(BackendOptions* r, int arch_cc) {
+  if (arch_cc) return;
+  if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
+  if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
+    r->kernels.prefetch_k = n;
+}
+
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment and the rounds' widest rows.
@@ -1542,10 +1549,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
-    if (const int n = gemm_tuning_guess_experts(resolved.kernels.tuning); n > 0 && !resolved.guess_k_given)
-      resolved.kernels.guess_k = n;
-    if (const int n = gemm_tuning_prefetch_experts(resolved.kernels.tuning); n > 0 && !resolved.prefetch_k_given)
-      resolved.kernels.prefetch_k = n;
+    take_table_counts(&resolved, arch_cc);
     if (!resolved.ahead_blocks_given)
       resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));

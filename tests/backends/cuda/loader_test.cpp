@@ -4872,6 +4872,20 @@ void env_aliases() {
               resolved("guess_k=4", {}).guess_k_given && resolved(nullptr, {{"FLYX_GUESS_K", "4"}}).guess_k_given &&
               resolved("prefetch_k=0", {}).prefetch_k_given && !resolved("prefetch_k=0", {}).guess_k_given,
           "guess_k and prefetch_k given, by option or variable");
+  // The table's counts go to the GPUs it names (the RTX PRO 6000 Blackwell's: five guessed experts in a one-row
+  // round), not to a GPU that runs the table as its architecture's, nor past an option; a table that inherits
+  // another's rules has no count of its own.
+  const auto counts = [](const char* table, const char* text, int arch_cc) {
+    BackendOptions o = resolved(text, {});
+    o.kernels.tuning = gemm_tuning_named(table);
+    take_table_counts(&o, arch_cc);
+    return std::pair<int, int>(o.kernels.guess_k, o.kernels.prefetch_k);
+  };
+  const KernelOptions own;  // the options' defaults
+  require(counts("rtxpro6000", nullptr, 0).first == 5 && counts("rtxpro6000", nullptr, 120).first == own.guess_k &&
+              counts("rtxpro6000", "guess_k=3", 0).first == 3 &&
+              counts("rtxpro6000ws", nullptr, 0) == std::pair<int, int>(own.guess_k, own.prefetch_k),
+          "a table's counts of guessed experts: the GPUs it names, no option given");
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
