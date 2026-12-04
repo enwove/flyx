@@ -2289,6 +2289,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   Probe probe = Probe::none;
   bool probe_split = false;  // probe == Probe::drafter: fit_weights may leave plain decoding's split
   int plain_loaded = -1;     // the split plain decoding loaded at (-1: every expert)
+  bool plain_loaded_cpu = false;  // and whether that load left its cold experts to the CPU's arithmetic
   std::unique_ptr<interfaces::Model> drafter_model;  // the model with its drafter, while the target loads alone
   struct ProbeState {
     int resident_layers, prefill_cap, ple_placement;
@@ -2415,9 +2416,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   };
   std::optional<StartState> start;
   auto take_mapped_path = [&](const std::string& why) {
-    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start ||
-        (plain_probe_experts && plain_probe_experts->cpu_arithmetic))
-      return false;
+    // Plain decoding's own cold-expert arithmetic, as this load knows it: its own load's (the probe's), else the
+    // target-only QSA load's, else the estimate's.  Where that is the CPU's, the GPU's bits beside the drafter give
+    // other tokens than plain decoding with the same options (Gate 4): the load fails naming a split instead.
+    const bool plain_cpu = probe_split           ? plain_loaded_cpu
+                           : plain_probe_experts ? plain_probe_experts->cpu_arithmetic
+                                                 : plain_experts && plain_experts->cpu_arithmetic;
+    if (!cold_path_auto || cold_path_mapped || !drafter_named || !start || plain_cpu) return false;
     cold_path_mapped = true;
     if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
     resident_experts = start->resident_experts;
@@ -2431,6 +2436,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     probe = Probe::none;
     probe_split = kept_for_drafter = kept_split_for_drafter = false;
     plain_loaded = -1;
+    plain_loaded_cpu = false;
     before_probe.reset();
     plain_experts = plain_probe_experts;
     fitter = plan::ResidencyFitter{};
@@ -3894,6 +3900,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     probe = Probe::none;
     probe_split = false;
     plain_loaded = -1;
+    plain_loaded_cpu = false;
     drafter_model.reset();
     before_probe.reset();
     kept_for_drafter = false;
@@ -4891,6 +4898,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     if (ok && probe == Probe::plain) {
       // Plain decoding's split: given back, and the drafter's own fit next, from there.
       plain_loaded = resident_experts;
+      plain_loaded_cpu = plain_loaded >= 0 && opened_expert_fit && opened_expert_fit->cpu_arithmetic;
       plans_.free(api_);
       if (bm_) {
         api_->close(bm_);

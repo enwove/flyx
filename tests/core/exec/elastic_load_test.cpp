@@ -7685,8 +7685,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
   // gives with those options.  Scenario 0: the estimate finds no room for
   // plain decoding's split beside the drafter (as scenario 0 above), and no upload takes the CPU path; 1: the estimate
   // lets plain decoding's seven through beside a 30 MiB drafter, the device then takes six for plain decoding and five
-  // beside the drafter; 2: as 0 with expert_path=cpu named, which still fails, naming the splits; 3: as 0 with the
-  // tensor cores' rounds named (moe_nvfp4_rounds=mma), under which the backend takes the mapped path for exact.
+  // beside the drafter: plain decoding's own load keeps its six on the CPU path, so the GPU's bits would change the
+  // tokens and the load fails naming the split both fit (below: Gate 4 with the same options); 2: as 0 with
+  // expert_path=cpu named, which still fails, naming the splits; 3: as 0 with the tensor cores' rounds named
+  // (moe_nvfp4_rounds=mma), under which the backend takes the mapped path for exact.
   {
     const auto assets = std::filesystem::path(model).parent_path();
     for (const char* drafter : {"mtp", "dspark"})
@@ -7729,6 +7731,13 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
                   where + "a named expert_path=cpu keeps the CPU path and fails, naming the splits: " + err);
             continue;
           }
+          if (scenario == 1) {
+            check(!loaded && err.find("6 resident experts per layer here") != std::string::npos &&
+                      err.find("--gpu-experts 5 fits both") != std::string::npos,
+                  where + "plain decoding's own load on the CPU path keeps the GPU's bits away and names the split: " +
+                      err);
+            continue;
+          }
           // The engine names the path (expert_path=exact), the backend the kernels under it (loader_test).
           const std::string taken = "expert_path=exact";
           const bool adjusted = std::any_of(e.load_adjustments().begin(), e.load_adjustments().end(),
@@ -7736,7 +7745,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           check(loaded && std::string(e.drafter()) == drafter && adjusted &&
                     g_opaque_options.find(taken) != std::string::npos &&
                     int(g_used_experts) - 1 <= g_allocator_experts &&
-                    (scenario == 1 ? g_cpu_path_opens > 0 : g_cpu_path_opens == 0),
+                    g_cpu_path_opens == 0,
                 where + "auto's CPU path gives way to " + taken + " beside the named drafter, which loads (" +
                     std::to_string(g_cpu_path_opens) + " opens on the CPU path): " + err);
           if (!loaded) continue;
@@ -7750,6 +7759,67 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           check(plain.load(file, plain_eo, &err) && drafted.size() == 12 && tokens(plain) == drafted,
                 where + "plain decoding with " + taken + " gives the drafter's tokens: " + err);
         }
+  }
+
+  // The same options with and without the drafter (Gate 4): plain decoding loads six experts on auto's CPU path here
+  // (the device takes six for it, five beside the 30 MiB MTP drafter), so the GPU's bits beside the drafter would give
+  // other tokens.  Each load's tokens carry its own cold-expert arithmetic (the CPU path's split, else none): the
+  // drafted load decodes plain decoding's tokens, or refuses naming a split both fit.
+  for (int ctx : {128, 1024}) {
+    reset_hooks();
+    g_expert_caps = g_auto_cpu_path = true;
+    g_total_vram = 12ull << 30;
+    const uint64_t reserve = plan::device_reserve(g_total_vram, os::gpu_memory_paged());
+    g_dflash_savings = 0;
+    g_mtp_bytes = g_dspark_bytes = g_dflash_bytes = 30ull << 20;
+    g_allocator_experts = 5;
+    g_allocator_experts_plain = 6;
+    g_free_vram = g_target_bytes + (512ull << 20) + reserve + 7 * (64ull << 20) + (40ull << 20);
+    EngineOptions eo;
+    eo.prefill_chunk = 128;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = ctx;
+    eo.drafter = "mtp";
+    const std::string where = "MTP at " + std::to_string(ctx) + ", plain decoding on the CPU path: ";
+    // The last open's cold experts on the CPU path (hook_estimate_load's rule for g_auto_cpu_path), and its split.
+    auto opened_cpu = [] {
+      const int kept = int(g_used_experts) - 1;
+      return g_used_experts != 0 && kept < 8 && g_opaque_options.find("expert_path=mapped") == std::string::npos &&
+             g_opaque_options.find("expert_path=hybrid") == std::string::npos &&
+             g_opaque_options.find("expert_path=exact") == std::string::npos;
+    };
+    auto marked = [](Engine& e, bool cpu, int split) {
+      g_mock_cpu_expert_token = cpu ? split + 1 : 0;
+      auto out = tokens(e);
+      g_mock_cpu_expert_token = 0;
+      return out;
+    };
+    EngineOptions plain_eo = eo;
+    plain_eo.drafter = "none";
+    plain_eo.speculative = false;
+    Engine plain;
+    err.clear();
+    if (!plain.load(model, plain_eo, &err)) {
+      check(false, where + "plain decoding loads: " + err);
+      continue;
+    }
+    const bool plain_cpu = opened_cpu();
+    const int plain_split = int(g_used_experts) - 1;
+    const auto want = marked(plain, plain_cpu, plain_split);
+    check(plain_cpu && plain_split == 6, where + "plain decoding keeps six experts on the CPU path (" +
+                                             std::to_string(plain_split) + ")");
+    Engine drafted;
+    err.clear();
+    if (drafted.load(model, eo, &err)) {
+      const bool cpu = opened_cpu();
+      const int split = int(g_used_experts) - 1;
+      const auto got = marked(drafted, cpu, split);
+      check(got == want, where + "the drafted load decodes plain decoding's tokens (its split " + std::to_string(split) +
+                             (cpu ? " on the CPU path" : " in the GPU's bits") + ", options " + g_opaque_options + ")");
+    } else {
+      check(err.find("--gpu-experts ") != std::string::npos && err.find("would change the tokens") != std::string::npos,
+            where + "the drafted load refuses naming a split both fit: " + err);
+    }
   }
 
   // Where the drafter fits only at a split this load found by loading the target alone (its retries), the load fails
