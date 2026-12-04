@@ -4486,15 +4486,23 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // every such round ran its sequences' rows together, the fused layers' in one launch for all of them.  how: the
 // engine's options beside batch_rows=64 (the rows a launch of the packed GEMMs takes, fusion=0, graphs=0, pdl,
 // wide=1: the sessions laid out for one sequence's wide lookup rounds too); kv: the sequences' K/V caches; lean: the
-// eight sequences of three drafts and the sequences that come and go alone.
+// eight sequences of three drafts and the sequences that come and go alone (on FP8 caches also the sequences past
+// the sliding windows' rings); longer: every prompt that many tokens longer (on a file of Inkling-2-Mini's head
+// shape with option attn_round_far=1: every row past the first far key tile).
 // two_stage: the file's drafts take the two-stage head, so the sequences that draft draft together (regions/
 // batch_rel.cpp rel_draft), and the report says that every one of them did, in the fewest groups of kDraftGroupRows
 // block rows (16) that hold their rows, every other group on the side stream (tally_drafts: eight sequences of
 // three drafts two groups of four); a file whose drafts read the heads whole has no such sequence.
 void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
-                             const std::string& how, int kv = FLYX_KV_16, bool lean = false, bool two_stage = false) {
+                             const std::string& how, int kv = FLYX_KV_16, bool lean = false, bool two_stage = false,
+                             int longer = 0) {
   const std::string opts = "batch_rows=64," + how;
-  const std::string tag = " (" + opts + (kv == FLYX_KV_FP8 ? ", FP8 K/V)" : ")");
+  const std::string tag = " (" + opts + (kv == FLYX_KV_FP8 ? ", FP8 K/V" : "") +
+                          (longer ? ", prompts of " + std::to_string(longer) + " tokens more)" : ")");
+  // A prompt of n tokens, and `longer` more (within the tiny files' vocabulary).
+  auto prompt_of = [&](int n, int first, int step) {
+    return seeded_prompt(n + longer, first, step, longer ? 150 : 200);
+  };
   std::printf("Inkling-2 rounds of several sequences of more than %d rows%s\n", FLYX_MAX_ROWS, tag.c_str());
   flyx_gen_params sampled = greedy_params();
   sampled.temperature = 0.8f;
@@ -4536,9 +4544,9 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
     };
     std::vector<RoundMember> twos, threes;
     for (int i = 0; i < 8; ++i) {
-      twos.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), width(2), 0, i == 3 ? sampled : greedy,
+      twos.push_back({prompt_of(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), width(2), 0, i == 3 ? sampled : greedy,
                       i == 5, i == 0 || i == 6});
-      threes.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), width(3), 0, i == 1 ? sampled : greedy,
+      threes.push_back({prompt_of(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), width(3), 0, i == 1 ? sampled : greedy,
                         i == 4, i == 2 || i == 7});
     }
     together += shared_rounds(e.get(), threes, "eight sequences of three DSpark drafts (32 rows)" + tag, rounds);
@@ -4547,44 +4555,45 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
     if (!lean) {
       together += shared_rounds(e.get(), twos, "eight sequences of two DSpark drafts (24 rows)" + tag, rounds);
       together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                                 {seeded_prompt(16, 30, 11), width(0), 0, greedy}},
+                                {{prompt_of(20, 10, 7), lookup(15), 15, greedy},
+                                 {prompt_of(16, 30, 11), width(0), 0, greedy}},
                                 "a lookup round of 15 beside a plain one (17 rows)" + tag, rounds);
       together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                                 {seeded_prompt(16, 30, 11), lookup(7), 7, seeded},
-                                 {seeded_prompt(9, 50, 13), width(7), 0, greedy, false, true},
-                                 {seeded_prompt(14, 70, 17), width(5), 0, sampled},
-                                 {seeded_prompt(18, 90, 19), width(0), 0, greedy, true},
-                                 {seeded_prompt(12, 40, 23), width(1), 0, greedy}},
+                                {{prompt_of(20, 10, 7), lookup(15), 15, greedy},
+                                 {prompt_of(16, 30, 11), lookup(7), 7, seeded},
+                                 {prompt_of(9, 50, 13), width(7), 0, greedy, false, true},
+                                 {prompt_of(14, 70, 17), width(5), 0, sampled},
+                                 {prompt_of(18, 90, 19), width(0), 0, greedy, true},
+                                 {prompt_of(12, 40, 23), width(1), 0, greedy}},
                                 "lookup rounds of 15 and 7, DSpark 7, 5 and 1 and plain (40 rows)" + tag, rounds);
       together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                                 {seeded_prompt(16, 30, 11), lookup(15), 15, greedy},
-                                 {seeded_prompt(9, 50, 13), width(7), 0, greedy},
-                                 {seeded_prompt(14, 70, 17), width(5), 0, seeded},
-                                 {seeded_prompt(18, 90, 19), width(3), 0, greedy},
-                                 {seeded_prompt(12, 40, 23), width(0), 0, greedy}},
+                                {{prompt_of(20, 10, 7), lookup(15), 15, greedy},
+                                 {prompt_of(16, 30, 11), lookup(15), 15, greedy},
+                                 {prompt_of(9, 50, 13), width(7), 0, greedy},
+                                 {prompt_of(14, 70, 17), width(5), 0, seeded},
+                                 {prompt_of(18, 90, 19), width(3), 0, greedy},
+                                 {prompt_of(12, 40, 23), width(0), 0, greedy}},
                                 "two lookup rounds of 15, DSpark 7, 5 and 3 and plain (51 rows), after a rewind and a "
                                     "restored checkpoint" + tag,
                                 rounds + 2, 5, 2, 8);
       together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), lookup(15), 15, greedy},
-                                 {seeded_prompt(16, 30, 11), lookup(15), 15, greedy},
-                                 {seeded_prompt(9, 50, 13), lookup(15), 15, greedy},
-                                 {seeded_prompt(14, 70, 17), lookup(15), 15, greedy}},
+                                {{prompt_of(20, 10, 7), lookup(15), 15, greedy},
+                                 {prompt_of(16, 30, 11), lookup(15), 15, greedy},
+                                 {prompt_of(9, 50, 13), lookup(15), 15, greedy},
+                                 {prompt_of(14, 70, 17), lookup(15), 15, greedy}},
                                 "four lookup rounds of 15 (64 rows)" + tag, 5);
-      together += shared_rounds(e.get(),
-                                {{seeded_prompt(118, 10, 7), width(3), 0, greedy},
-                                 {seeded_prompt(124, 30, 11), width(5), 0, seeded},
-                                 {seeded_prompt(127, 50, 13), width(7), 0, greedy},
-                                 {seeded_prompt(121, 70, 17), width(2), 0, greedy}},
-                                "drafted sequences past the sliding windows' rings (21 rows)" + tag, rounds);
     }
+    if (!lean || kv == FLYX_KV_FP8)
+      together += shared_rounds(e.get(),
+                                {{prompt_of(118, 10, 7), width(3), 0, greedy},
+                                 {prompt_of(124, 30, 11), width(5), 0, seeded},
+                                 {prompt_of(127, 50, 13), width(7), 0, greedy},
+                                 {prompt_of(121, 70, 17), width(2), 0, greedy}},
+                                "drafted sequences past the sliding windows' rings (21 rows)" + tag, rounds);
     together += mixed_rounds(e.get(),
-                             {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                              seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
-                              seeded_prompt(10, 60, 29), seeded_prompt(15, 25, 31), seeded_prompt(11, 45, 37)},
+                             {prompt_of(20, 10, 7), prompt_of(16, 30, 11), prompt_of(9, 50, 13),
+                              prompt_of(14, 70, 17), prompt_of(18, 90, 19), prompt_of(12, 40, 23),
+                              prompt_of(10, 60, 29), prompt_of(15, 25, 31), prompt_of(11, 45, 37)},
                              {0, 1, 2, 3, 5, 7},
                              "sequences that come and go, by another plan each round (up to 40 rows)" + tag, 40,
                              20261207u, {}, nullptr, 40);
@@ -4683,12 +4692,20 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
 // the other; a call of more than FLYX_MAX_ROWS sequences (seventeen of a row, twenty of two) is refused with nothing
 // run, and its sequences in calls of sixteen and the rest get what they get alone.
 // batch_rows=16: 16 rows, whatever the GPU's table says, and a round of 17 runs a sequence after the other.
-// Without the option the engine's rows are the backend's answer, FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS.
+// Without the option the engine's rows are the backend's answer, FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS; with a table
+// named, that table's count (tuning=rtxpro6000: 32, a round of 17 rows together; tuning=defaults: 16, a sequence
+// after the other).
 // two_stage: the file's drafts take the two-stage head (test_wide_shared_rounds): batch_rows=32 alone, and the
 // backend's report says that every drafting sequence of those rounds, sixteen in a round too, drafted with the
-// others in the fewest groups of 16 block rows (tally_drafts).
+// others in the fewest groups of 16 block rows (tally_drafts).  more, kv, longer: batch_rows=32 alone with these
+// options beside it, on these K/V caches, every prompt that many tokens longer.
 void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
-                            bool two_stage = false) {
+                            bool two_stage = false, const std::string& more = "", int kv = FLYX_KV_16,
+                            int longer = 0) {
+  // A prompt of n tokens, and `longer` more (within the tiny files' vocabulary).
+  auto prompt_of = [&](int n, int first, int step) {
+    return seeded_prompt(n + longer, first, step, longer ? 150 : 200);
+  };
   const flyx_gen_params greedy = greedy_params();
   flyx_gen_params seeded = greedy_params();
   seeded.temperature = 1.f;
@@ -4699,6 +4716,7 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
                         .lookup = true,
                         .prefill_chunk = 32,
                         .width = kChosen,
+                        .kv = kv,
                         .drafter = "dspark",
                         .drafter_files = {dspark},
                         .backend_opts = opts,
@@ -4710,8 +4728,10 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
     throw std::runtime_error("no lookup round of " + std::to_string(w) + " drafts");
   };
   {
-    const std::string opts = "batch_rows=32,round_wide=32",
-                      tag = " (" + opts + (two_stage ? ", the two-stage draft head)" : ")");
+    const std::string opts = "batch_rows=32,round_wide=32" + (more.empty() ? "" : "," + more),
+                      tag = " (" + opts + (two_stage ? ", the two-stage draft head" : "") +
+                            (kv == FLYX_KV_FP8 ? ", FP8 K/V" : "") +
+                            (longer ? ", prompts of " + std::to_string(longer) + " tokens more)" : ")");
     std::printf("Inkling-2 rounds of several sequences by the backend's batch_rows%s\n", tag.c_str());
     StderrCapture log(dir / "batch_rows_rounds.log");
     DraftTally tally;
@@ -4727,17 +4747,17 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
             "batch_rows lowers no lookup round of more than 15 drafts (the widest: " + std::to_string(widest) + ")");
       std::vector<RoundMember> threes;
       for (int i = 0; i < 8; ++i)
-        threes.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0,
+        threes.push_back({prompt_of(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0,
                           i == 1 ? seeded : greedy, i == 4, i == 2 || i == 7});
       together += shared_rounds(e.get(), threes, "eight sequences of three DSpark drafts (32 rows)" + tag, 10);
       // As many sequences as a round takes (FLYX_MAX_ROWS of them), two rows each; and twelve of two and three rows.
       std::vector<RoundMember> ones, mixed;
       for (int i = 0; i < FLYX_MAX_ROWS; ++i)
-        ones.push_back({seeded_prompt(7 + i, 20 + 5 * i, 3 + 2 * i), round_plan_of(*e, 1), 0,
+        ones.push_back({prompt_of(7 + i, 20 + 5 * i, 3 + 2 * i), round_plan_of(*e, 1), 0,
                         i == 3 ? seeded : greedy, i == 9, i == 5 || i == 12});
       together += shared_rounds(e.get(), ones, "sixteen sequences of one DSpark draft (32 rows)" + tag, 10);
       for (int i = 0; i < 12; ++i)
-        mixed.push_back({seeded_prompt(8 + i, 25 + 6 * i, 5 + 2 * i), round_plan_of(*e, 1 + i % 2), 0,
+        mixed.push_back({prompt_of(8 + i, 25 + 6 * i, 5 + 2 * i), round_plan_of(*e, 1 + i % 2), 0,
                          i == 7 ? seeded : greedy, false, i % 5 == 0});
       together += shared_rounds(e.get(), mixed, "twelve sequences of one and two DSpark drafts (30 rows)" + tag, 10);
       // More sequences than a call takes (FLYX_MAX_ROWS of them), though their rows are within the model's 32: the
@@ -4745,32 +4765,32 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
       // rest: seventeen plain ones (sixteen and one alone), twenty of one draft (sixteen and four).
       std::vector<RoundMember> seventeen, twenty;
       for (int i = 0; i < FLYX_MAX_ROWS + 1; ++i)
-        seventeen.push_back({seeded_prompt(6 + i % 9, 10 + 3 * i, 3 + 2 * (i % 7)), round_plan_of(*e, 0), 0,
+        seventeen.push_back({prompt_of(6 + i % 9, 10 + 3 * i, 3 + 2 * (i % 7)), round_plan_of(*e, 0), 0,
                              i == 4 ? seeded : greedy, i == 11});
       together += shared_rounds(e.get(), seventeen,
                                 "seventeen plain sequences (17 rows): no call takes them, sixteen and one do" + tag, 6,
                                 -1, -1, -1, false, FLYX_MAX_ROWS);
       for (int i = 0; i < 20; ++i)
-        twenty.push_back({seeded_prompt(7 + i % 8, 12 + 3 * i, 5 + 2 * (i % 6)), round_plan_of(*e, 1), 0,
+        twenty.push_back({prompt_of(7 + i % 8, 12 + 3 * i, 5 + 2 * (i % 6)), round_plan_of(*e, 1), 0,
                           i == 6 ? seeded : greedy, false, i == 2 || i == 17});
       together += shared_rounds(e.get(), twenty,
                                 "twenty sequences of one DSpark draft (40 rows): sixteen and four" + tag, 6, -1, -1,
                                 -1, false, FLYX_MAX_ROWS);
       together += shared_rounds(e.get(),
-                                {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
-                                 {seeded_prompt(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
+                                {{prompt_of(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                                 {prompt_of(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
                                 "a lookup round of 15 beside a plain one (17 rows)" + tag, 10);
       // More rows than the model's rounds of several sequences take: a sequence after the other, each what it is
       // alone.
       (void)shared_rounds(e.get(),
-                          {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
-                           {seeded_prompt(16, 30, 11), lookup_of(*e, 15), 15, greedy},
-                           {seeded_prompt(9, 50, 13), round_plan_of(*e, 0), 0, greedy}},
+                          {{prompt_of(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                           {prompt_of(16, 30, 11), lookup_of(*e, 15), 15, greedy},
+                           {prompt_of(9, 50, 13), round_plan_of(*e, 0), 0, greedy}},
                           "two lookup rounds of 15 and a plain one (33 rows), a sequence after the other" + tag, 4);
       together += mixed_rounds(e.get(),
-                               {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11), seeded_prompt(9, 50, 13),
-                                seeded_prompt(14, 70, 17), seeded_prompt(18, 90, 19), seeded_prompt(12, 40, 23),
-                                seeded_prompt(10, 60, 29), seeded_prompt(15, 25, 31), seeded_prompt(11, 45, 37)},
+                               {prompt_of(20, 10, 7), prompt_of(16, 30, 11), prompt_of(9, 50, 13),
+                                prompt_of(14, 70, 17), prompt_of(18, 90, 19), prompt_of(12, 40, 23),
+                                prompt_of(10, 60, 29), prompt_of(15, 25, 31), prompt_of(11, 45, 37)},
                                {0, 1, 2, 3, 5, 7},
                                "sequences that come and go, by another plan each round (up to 32 rows)" + tag, 40,
                                20261207u, {}, nullptr, 32);
@@ -4795,6 +4815,7 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
                 std::to_string(tally.rounds) + " rounds launched)");
       return;
     }
+    if (!more.empty() || kv != FLYX_KV_16 || longer) return;  // (the rounds of 32 rows on another file or cache)
   }
   {
     const std::string tag = " (batch_rows=16)";
@@ -4806,11 +4827,11 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
             "batch_rows=16: the backend says its rounds of several sequences take FLYX_MAX_ROWS rows");
       std::vector<RoundMember> fours;
       for (int i = 0; i < 4; ++i)
-        fours.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0, greedy});
+        fours.push_back({prompt_of(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0, greedy});
       together += shared_rounds(e.get(), fours, "four sequences of three DSpark drafts (16 rows)" + tag, 6);
       (void)shared_rounds(e.get(),
-                          {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
-                           {seeded_prompt(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
+                          {{prompt_of(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                           {prompt_of(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
                           "a lookup round of 15 beside a plain one (17 rows), a sequence after the other" + tag, 4);
     }
     const std::string report = log.finish();
@@ -4825,6 +4846,40 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
     check(rows == e->api()->batch_rows(e->bmodel()) && rows >= FLYX_MAX_ROWS && rows <= FLYX_MAX_WIDE_ROWS,
           "without the option the engine plans by the backend's answer for this GPU (" + std::to_string(rows) +
               " rows a round of several sequences)");
+  }
+  // The table's count reaches the opened model: with the RTX PRO 6000 Blackwell Server Edition's table named
+  // (tuning=rtxpro6000, whose batch_rows is 32; a build without that table's kernels for the loaded code refuses the
+  // name) the backend says 32 and a round of 17 rows runs its rows together; without a table (tuning=defaults) it
+  // says FLYX_MAX_ROWS and the same round runs a sequence after the other.
+  for (const char* const table : {"rtxpro6000", "defaults"}) {
+    const bool named = std::string(table) != "defaults";
+    const std::string opts = std::string("tuning=") + table, tag = " (" + opts + ")";
+    StderrCapture log(dir / "batch_rows_table.log");
+    int launched = 0, limit = 0;
+    bool loaded = true;
+    try {
+      auto e = load(opts);
+      limit = e->batch_rows();
+      check(limit == e->api()->batch_rows(e->bmodel()), "the engine plans by the backend's answer" + tag);
+      launched = shared_rounds(e.get(),
+                               {{prompt_of(20, 10, 7), lookup_of(*e, 15), 15, greedy},
+                                {prompt_of(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
+                               "a lookup round of 15 beside a plain one (17 rows)" + tag, 6);
+    } catch (const std::runtime_error& err) {
+      if (!named || std::string(err.what()).find("is not compiled for") == std::string::npos) throw;
+      loaded = false;
+    }
+    const long ran = shared_rounds_reported(log.finish());
+    if (!loaded) {
+      std::printf("  (this build has no kernels of table %s for the loaded code: its count is not checked here)\n",
+                  table);
+      continue;
+    }
+    check(limit == (named ? 32 : FLYX_MAX_ROWS) && ran == (named ? launched : 0),
+          "the table's batch_rows reaches the opened model" + tag + ": " + std::to_string(limit) + " rows a round of "
+              "several sequences, the round of 17 rows " +
+              (named ? "with its rows together" : "a sequence after the other") + " (" + std::to_string(ran) + " of " +
+              std::to_string(launched) + ")");
   }
 }
 
@@ -4966,6 +5021,43 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
         "several sessions, none refused (" + says(plain));
 }
 
+// Wide rounds of sequences whose caches keep a low-bit copy for the rounds past a switch (kv_method auto, the switch
+// at 48 positions; test_shared_copy's, at 32 rows a round): eight sequences of three drafts share rounds of 32 rows
+// before the switch, which write each sequence's copy as they go, and run one after the other once their rows
+// reach it.  Each sequence gets the entries of its rounds alone throughout and ends in their state.
+void test_wide_shared_copy(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
+  const flyx_gen_params greedy = greedy_params();
+  for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
+    const std::string what = std::string("wide rounds, a low-bit copy past 48 positions, ") +
+                             (kv == FLYX_KV_FP8 ? "FP8" : "binary16") + " K/V (batch_rows=32)";
+    StderrCapture log(dir / "wide_shared_copy.log");
+    int launched = 0;
+    {
+      auto e = load_engine(model, "cuda",
+                           {.speculative = true,
+                            .lookup = true,
+                            .prefill_chunk = 32,
+                            .width = kChosen,
+                            .kv = kv,
+                            .kv_method = "auto",
+                            .drafter = "dspark",
+                            .drafter_files = {dspark},
+                            .backend_opts = "batch_rows=32,round_wide=32,strata_denom=8,strata_least=1,strata_from=48",
+                            .verbose = 1});
+      check(e->batch_rows() == 32, what + ": the backend says its rounds of several sequences take 32 rows");
+      std::vector<RoundMember> threes;
+      for (int i = 0; i < 8; ++i)
+        threes.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0, greedy, false,
+                          i == 2 || i == 7});
+      launched = shared_rounds(e.get(), threes, what + ": eight sequences of three DSpark drafts", 36);
+    }
+    const long ran = shared_rounds_reported(log.finish());
+    check(ran > 0 && ran < launched,
+          what + ": the rounds before the switch ran together, those that read the copy one after the other (" +
+              std::to_string(ran) + " of " + std::to_string(launched) + ")");
+  }
+}
+
 // The wide rounds' run (inkling2_test WORK_DIR cuda --wide-rounds; ctest's inkling2_cuda_wide), on the tiny file
 // whose every dense projection, sink and tap is Q8_0 beside NVFP4 and Q8_0 experts (ggml-org's Inkling-2-Mini NVFP4
 // layout), each row of a wide round through the fused layers (the group's parts, the boundaries and the norms in 8
@@ -4974,9 +5066,13 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
 // off, the experts' tasks of four pairs (their gate|up and its SiTU apart) and of whole experts (the fused gate|up)
 // whatever the GPU's table says, and FP8 K/V caches.  Rounds of several sequences of more than FLYX_MAX_ROWS rows:
 // the same options, FP8 caches, both launch modes and sessions also laid out for wide lookup rounds (wide=1) on the
-// eight sequences of three drafts and the sequences that come and go; a stack with experts in host memory, whose
-// batches run a sequence after the other; the rows such rounds take by the backend's batch_rows (the option, 16 and
-// 32; without it the GPU's own table); and requests through the scheduler, which plans its rounds within them.
+// eight sequences of three drafts and the sequences that come and go; caches with a low-bit copy; a stack with
+// experts in host memory, whose batches run a sequence after the other; the rows such rounds take by the backend's
+// batch_rows (the option, 16 and 32; without it the GPU's own table; a named table's); more sequences than a call
+// takes; and requests through the scheduler, which plans its rounds within them.  And the same rounds on a file of
+// Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16: k_rel_round_gqa_seqs and
+// k_rel_round_far_seqs, whose last kernel writes the output projection's 8-bit rows of a wide round), with far key
+// tiles from the first and without the far kernel, on binary16 and FP8 caches.
 void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, const std::vector<int32_t>& prompt) {
   TinySpec packed = spec;
   packed.gguf_experts = true;
@@ -5012,9 +5108,24 @@ void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, co
   test_wide_shared_rounds(dir, path.string(), dspark.string(), "round_wide=16", FLYX_KV_FP8, true);
   for (const std::string how : {"round_wide=32,pdl=0", "round_wide=32,pdl=1", "round_wide=32,wide=1"})
     test_wide_shared_rounds(dir, path.string(), dspark.string(), how, FLYX_KV_16, true);
+  test_wide_shared_copy(dir, path.string(), dspark.string());
   test_wide_rounds_host_experts(dir, path.string(), dspark.string());
   test_batch_rows_rounds(dir, path.string(), dspark.string());
   test_scheduler_wide(dir, path.string(), dspark.string());
+  // Inkling-2-Mini's head shape on the same layout: prompts past position 47, where this file's rows have far key
+  // tiles (its bias extent is 16), with them from the first tile on and without the far kernel.
+  {
+    TinySpec heads = packed;
+    heads.nh = 6, heads.nkv = 2, heads.hd = 128, heads.d_rel = 16;
+    const auto target = dir / "wide_inkling2_mini_heads_q8_proj.gguf", drafter = dir / "dspark-wide-mini-heads-q8.gguf";
+    write_tiny_inkling2(target, heads, true, 2008);
+    write_tiny_dspark(drafter, heads, true, 4005);
+    for (const int kv : {FLYX_KV_16, FLYX_KV_FP8})
+      for (const std::string far : {"attn_round_far=1", "attn_round_far=0"}) {
+        test_wide_shared_rounds(dir, target.string(), drafter.string(), "round_wide=32," + far, kv, true, false, 48);
+        test_batch_rows_rounds(dir, target.string(), drafter.string(), false, far, kv, 48);
+      }
+  }
 }
 
 // DSpark's two-stage draft head in shared rounds: the sequences that draft together run the drafter's block once a
