@@ -2344,10 +2344,10 @@ void tuning_ahead_blocks() {
               gemm_tuning_rel_round_wide_waves(-1) == 0 && gemm_tuning_rel_round_wide_least(-1) == 1,
           "the tables' blocks of a wide round's relative attention");
   // The rows a round of several sequences takes in all on the GPUs a table names: its own batch_rows, the limit
-  // its served rounds were timed with; FLYX_MAX_ROWS where the table says none (none of the tables does) and
-  // without a table.
+  // its served rounds were timed with; FLYX_MAX_ROWS where the table says none (though it inherits one that says)
+  // and without a table.
   const int pro6000 = gemm_tuning_named("rtxpro6000");
-  require(pro6000 >= 0 && gemm_tuning_batch_rows(pro6000) == FLYX_MAX_ROWS &&
+  require(pro6000 >= 0 && gemm_tuning_batch_rows(pro6000) == 32 &&
               gemm_tuning_batch_rows(gemm_tuning_named("rtxpro6000ws")) == FLYX_MAX_ROWS &&
               gemm_tuning_batch_rows(rtx5090) == FLYX_MAX_ROWS &&
               gemm_tuning_batch_rows(gemm_tuning_named("rtx5070")) == FLYX_MAX_ROWS &&
@@ -5075,18 +5075,24 @@ void env_aliases() {
               resolved("batch_rows=17", {}).batch_rows == 17 &&
               resolved("batch_rows=64", {}).batch_rows == FLYX_MAX_WIDE_ROWS,
           "batch_rows given: a round's rows up to a wide round's");
-  // take_table_counts: the table's batch_rows where the option names none (no table names one: FLYX_MAX_ROWS), for
-  // the GPUs the table names; a given option stands on any GPU.
+  // take_table_counts: the table's batch_rows where the option names none (the RTX PRO 6000 Blackwell Server
+  // Edition's: 32; the Workstation Edition's table, which inherits its rules, and the RTX 5090's name none), for the
+  // GPUs the table names, not for one that runs it as its architecture's; a given option stands on any GPU.
   const auto batch_rows_of = [](const char* table, const char* text, int arch_cc) {
     BackendOptions o = resolved(text, {});
     o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
     take_table_counts(&o, arch_cc);
     return o.batch_rows;
   };
-  require(batch_rows_of("rtxpro6000", nullptr, 0) == FLYX_MAX_ROWS &&
+  require(batch_rows_of("rtxpro6000", nullptr, 0) == 32 &&
+              batch_rows_of("rtxpro6000", nullptr, 120) == FLYX_MAX_ROWS &&
               batch_rows_of("rtxpro6000", "batch_rows=24", 0) == 24 &&
+              batch_rows_of("rtxpro6000", "batch_rows=16", 0) == FLYX_MAX_ROWS &&
               batch_rows_of("rtxpro6000", "batch_rows=24", 120) == 24 &&
-              batch_rows_of("rtx5090", nullptr, 120) == FLYX_MAX_ROWS && batch_rows_of(nullptr, nullptr, 0) == FLYX_MAX_ROWS,
+              batch_rows_of("rtxpro6000ws", nullptr, 0) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtx5090", nullptr, 0) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtx5090", nullptr, 120) == FLYX_MAX_ROWS &&
+              batch_rows_of(nullptr, nullptr, 0) == FLYX_MAX_ROWS,
           "batch_rows: the option's, else the table's on the GPUs it names");
 
   // The options given override the variables, whichever way.

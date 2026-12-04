@@ -150,6 +150,25 @@ attn_round_far = 128
 # 16,384), so a pass of fewer than 1,024 rows between 1,024 far keys and 2^20 pairs stays on one kernel where the far
 # kernel would gain.
 attn_far_pairs = 1048576
+# The rows a round of several sessions takes in all (16 of a session at most), where the model's shared rounds take
+# a wide round's rows: the sessions are laid out for them and the engine plans its batches within them (the ABI's
+# batch_rows).  Measured on Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark Q8_0 drafter, 2026-12-05, driver
+# 620.70.06, CUDA 13.0: `flyx serve MODEL --no-vision --top-k 0 --ctx 140000 [--backend-opt batch_rows=N]`, requests
+# of 512 new tokens with thinking on, eight or four at a time, greedy and at temperature 1 with a seed, the row
+# limits in turns, a server process each; tok/s of all requests together, the mean of a limit's processes.  The 24
+# prompts of bench/prompts/chat_short.jsonl and the 30 of each of the five sets bench/prompts/eval_sets.py writes,
+# twice (348 requests), two processes a limit, at 16 / 32 rows: eight at once 845 / 904 greedy and 791 / 823 at
+# temperature 1, the first token after 112 / 117 ms; four at once 655 / 655 greedy and 616 / 609 at temperature 1
+# (four sessions' rounds take up to 32 rows as well: there the same tokens a round, in rounds of more rows); a
+# session of 140,000 tokens 5.78 / 5.85 GB.  The gain is where drafts are accepted: eight at once greedy, the math
+# and code sets +10 to +15%, the two chat sets -2 to -1%.  32 rather than 24, on the sets' first 12 prompts (72
+# requests): the rounds the engine chooses do not tell the two apart (eight at once at 16 / 24 / 32 rows 814 / 857
+# / 865 greedy and 772 / 796 / 786 at temperature 1, two processes each; four at once 634 / 634 / 634 and 584 / 591
+# / 585, four each), but with every session at three drafts (`--width 3 --no-lookup`: eight sessions' 32 rows in one
+# round) 931 / 854 tok/s against 914 / 849 at two drafts in 24 rows, and sixteen sessions of two rows are one round
+# of 32.  The same replies at every limit.  A table's own value, which no table inherits: the Workstation Edition's
+# says none.
+batch_rows = 32
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
 # head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  `cuda_bench tune rel_flash`,
