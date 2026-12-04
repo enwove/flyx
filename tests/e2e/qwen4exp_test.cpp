@@ -1686,6 +1686,52 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
         "qwen4_wide MTP sampled == plain (Gate 4)");
 }
 
+// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
+// through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
+// last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
+// chunks too).
+void test_ple_long_passes(const std::string& dir, bool fused) {
+  const std::string file = dir + "/qwen4exp_parent.gguf";
+  std::vector<int32_t> prompt(320);
+  const std::vector<std::vector<int>> splits{{320}, {200, 120}, {97, 223}};
+  std::vector<std::vector<float>> want(splits.size());
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+    EngineOptions opt;
+    opt.backend = "cuda";
+    opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
+    opt.prefill_chunk = int(prompt.size());
+    opt.max_ctx = 512;
+    opt.ple_placement = tier;
+    opt.ple_hot_bytes = 1024;
+    opt.drafter = "none";
+    Engine engine;
+    load_or_throw(engine, file, opt, "qwen4exp_parent, PLE tier " + std::to_string(tier));
+    const auto* api = engine.api();
+    const int vocab = engine.model().desc().vocab;
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 7919 + 13) % size_t(vocab - 2));
+    for (size_t k = 0; k < splits.size(); ++k) {
+      const auto& passes = splits[k];
+      Session s(&engine);
+      std::string err;
+      require(s.init(&err), err);
+      flyx_gen_params gen{};
+      int at = 0;
+      for (int n : passes) {
+        require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data() + at, n, &gen) == 0, api->last_error());
+        flyx_round_result r{};
+        require(api->read(s.seq(), &r) == 0, api->last_error());
+        at += n;
+      }
+      std::vector<float> last(static_cast<size_t>(vocab));
+      require(api->logits(s.seq(), 0, last.data()) == 0, api->last_error());
+      if (tier == FLYX_PLE_GPU) want[k] = last;
+      else
+        check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
+                                            " passes: the device table's last logits bit for bit");
+    }
+  }
+}
+
 // Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
 // serialization path) produce the exact tokens single-session execution produces (Gate 4).
 void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
@@ -3217,6 +3263,7 @@ int main(int argc, char** argv) {
     if (backend == "cuda") {
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
+      test_ple_long_passes(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
