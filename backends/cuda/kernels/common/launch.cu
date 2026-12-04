@@ -135,9 +135,10 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   s->pairs = ca.take<uint16_t>(s->pairs_cap, 256);
   s->q8_sums = ca.take<float>(s->q8_round_cap / 16, 16);  // a round's: a sum each 16 values
   // a round's SwiGLU in 8 bits, beside the gate|up GEMM's input (Launch::glu)
-  s->q8_glu_scale = ca.take<float>(size_t(16) * k_max / 32, 256);
-  s->q8_glu_sums = ca.take<float>(size_t(k_max), 256);
-  s->q8_glu = ca.take<int8_t>(size_t(16) * k_max, 256);
+  s->q8_glu_cap = size_t(16) * k_max;
+  s->q8_glu_scale = ca.take<float>(s->q8_glu_cap / 32, 256);
+  s->q8_glu_sums = ca.take<float>(s->q8_glu_cap / 16, 256);
+  s->q8_glu = ca.take<int8_t>(s->q8_glu_cap, 256);
   if (q8_parts) {  // a round's split streams (k_round_blocks_split): 4 sets of 16 rows, kRoundPartsColumns a launch
     s->round_parts_cap = size_t(4) * 16 * kRoundPartsColumns;
     s->round_parts = ca.take<float>(s->round_parts_cap, 256);
@@ -215,6 +216,7 @@ Scratch glu_inputs(const Scratch& s) {
   g.q8 = s.q8_glu;
   g.q8_scale = s.q8_glu_scale;
   g.q8_sums = s.q8_glu_sums;
+  g.q8_round_cap = s.q8_glu_cap;
   return g;
 }
 

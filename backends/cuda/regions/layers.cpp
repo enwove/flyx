@@ -1924,10 +1924,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   if (kv_beside) {
     // The side's 8-bit rows in the SwiGLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
-    Scratch side_scr = side_scratch(*L.scratch);
-    side_scr.q8 = side_scr.q8_glu;
-    side_scr.q8_scale = side_scr.q8_glu_scale;
-    side_scr.q8_sums = side_scr.q8_glu_sums;
+    Scratch side_scr = glu_inputs(side_scratch(*L.scratch));
     Launch on = L;
     on.st = L.side->st;
     on.scratch = &side_scr;

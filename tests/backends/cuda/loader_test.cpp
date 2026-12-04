@@ -2204,6 +2204,36 @@ void scratch_planes() {
           }
 }
 
+// A round set with room for a group launch's inputs in 8 bits (ScratchRoom::round_q8: more than 16 rows of k_max):
+// q8 holds them, while the SwiGLU's rows stay 16 of k_max, and that is the room the views on them name (glu_inputs,
+// on the side stream's scratch too), inside the scratch.
+void scratch_group_room() {
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  for (int k_max : {4608, 17408})
+    for (size_t inputs : {size_t(0), size_t(3) * 16 * 2304, size_t(3) * 16 * 17408 + 5}) {
+      const ScratchRoom room{inputs};
+      const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+      const size_t glu = size_t(16) * k_max, q8 = std::max(glu, (inputs + 31) / 32 * 32);
+      require(s.q8_round_cap == q8 && s.q8_glu_cap == glu, "a round's 8-bit rows: the inputs' room, the SwiGLU's 16");
+      for (const Scratch& g : {glu_inputs(s), glu_inputs(side_scratch(s))})
+        require(g.q8 == s.q8_glu && g.q8_scale == s.q8_glu_scale && g.q8_sums == s.q8_glu_sums &&
+                    g.q8_round_cap == glu,
+                "glu_inputs: the SwiGLU's rows and their room, not the inputs'");
+      require(addr(s.q8_glu_scale) + glu / 32 * sizeof(float) <= addr(s.q8_glu_sums) &&
+                  addr(s.q8_glu_sums) + glu / 16 * sizeof(float) <= addr(s.q8_glu) &&
+                  addr(s.q8_glu) + glu <= addr(s.round_parts) && addr(s.q8) + q8 <= addr(s.q8_scale) &&
+                  addr(s.q8_scale) + q8 / 32 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.q8_sums) + q8 / 16 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.side_parts) + s.side_parts_cap * sizeof(float) <= addr(base) + bytes,
+              "the rows, their scales and sums each in room of their own");
+      const Scratch in = group_input(s, 2, 16, int(q8 / 48));
+      require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
+              "group_input: an input's rows after the inputs before it, the room left");
+    }
+}
+
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
 // planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
 // prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
@@ -8174,6 +8204,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_needs();
     residual_query_extent();
     scratch_planes();
+    scratch_group_room();
     drafter_dimensions();
     staging_width();
     staging_file_ranges();

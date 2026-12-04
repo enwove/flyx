@@ -1765,7 +1765,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   const bool gate = col0 == 0 && W.rows == u.I, both = col0 == 0 && W.rows == 2 * u.I,
              up = col0 == u.I && W.rows == u.I;
   if (ldy != u.ld || !(gate || both || up) || accumulate || u.I % 64 || rows < 1 || rows > kRoundGluRows ||
-      size_t(rows) * u.I > sc.q8_round_cap) {
+      size_t(rows) * u.I > sc.q8_glu_cap) {
     std::fprintf(stderr, "flyx-cuda: a round's SwiGLU in its GEMM takes 1..%d rows of the whole gate|up layer or of "
                          "its gate or up run, I %% 64 == 0, no accumulation (I %d, rows %d)\n", kRoundGluRows, u.I,
                  rows);

@@ -345,11 +345,13 @@ struct Scratch {
   size_t side_parts_cap = 0;
   int* side_count = nullptr;
   size_t side_count_cap = 0;
-  // A round's SwiGLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_round_cap
-  // values, their scales and sums), which the down GEMM reads (glu_inputs) while q8 is still the gate|up GEMM's input.
+  // A round's SwiGLU written by its gate|up GEMM (Launch::glu): 8-bit rows laid out as a round's q8 (q8_glu_cap
+  // values, 16 rows of the scratch's widest K whatever q8 holds; their scales and sums), which the down GEMM reads
+  // (glu_inputs) while q8 is still the gate|up GEMM's input.
   int8_t* q8_glu = nullptr;
   float* q8_glu_scale = nullptr;
   float* q8_glu_sums = nullptr;
+  size_t q8_glu_cap = 0;
   // The prefill rows in NVFP4 (gemm_w4a4): codes [rows][K/2], block scales [rows][K/16], row factors [rows].
   uint8_t *q4 = nullptr, *q4_scale = nullptr;
   float* q4_inv = nullptr;
@@ -423,7 +425,8 @@ struct Launch {
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
-// The scratch whose 8-bit rows are the SwiGLU a gate|up GEMM left (Launch::glu): the down GEMM's input.
+// The scratch whose 8-bit rows are the SwiGLU a gate|up GEMM left (Launch::glu): the down GEMM's input.  Its
+// q8_round_cap is those rows' room (Scratch::q8_glu_cap).
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);

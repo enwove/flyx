@@ -233,7 +233,7 @@ bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, cons
   // One row (decoding): a group a block lost to the GEMM and k_swiglu apart at 3 and 4 rows for most block types and
   // at 2 for some (Q6_K 2 rows 106.7 against 95.9 us), and drafted rounds of 2 to 4 rows lost 1-2.5% on the 27B;
   // the kernel takes up to kRoundGluRows.
-  if (!opts(L).round_glu || !L.scratch || n < 1 || rows != 1 || I % 64 || size_t(I) > L.scratch->q8_round_cap)
+  if (!opts(L).round_glu || !L.scratch || n < 1 || rows != 1 || I % 64 || size_t(I) > L.scratch->q8_glu_cap)
     return false;
   // Fused RoundGlu launches one CTA per 32-output group (I / 32 CTAs total).  When that leaves SMs idle, unfused
   // gemm_presplit + swiglu_split launches more CTAs while preserving bit-identical K reduction order and 8-bit rows.
