@@ -4662,7 +4662,8 @@ void test_wide_rounds_host_experts(const std::filesystem::path& dir, const std::
 // lowered); rounds of 17 to 32 rows of several sequences (eight of four rows, sixteen of two, twelve of two and
 // three, a lookup round beside a plain one, members that come and go) give each the ring entries and the state of
 // its rounds alone, their rows together in one launch of the fused layers; a round of 33 rows runs a sequence after
-// the other.
+// the other; a call of more than FLYX_MAX_ROWS sequences (seventeen of a row, twenty of two) is refused with nothing
+// run, and its sequences in calls of sixteen and the rest get what they get alone.
 // batch_rows=16: 16 rows, whatever the GPU's table says, and a round of 17 runs a sequence after the other.
 // Without the option the engine's rows are the backend's answer, FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS.
 // two_stage: the file's drafts take the two-stage head (test_wide_shared_rounds): batch_rows=32 alone, and the
@@ -4721,6 +4722,22 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
         mixed.push_back({seeded_prompt(8 + i, 25 + 6 * i, 5 + 2 * i), round_plan_of(*e, 1 + i % 2), 0,
                          i == 7 ? seeded : greedy, false, i % 5 == 0});
       together += shared_rounds(e.get(), mixed, "twelve sequences of one and two DSpark drafts (30 rows)" + tag, 10);
+      // More sequences than a call takes (FLYX_MAX_ROWS of them), though their rows are within the model's 32: the
+      // call of all of them is refused before anything runs, and the round goes out as sixteen sequences and the
+      // rest: seventeen plain ones (sixteen and one alone), twenty of one draft (sixteen and four).
+      std::vector<RoundMember> seventeen, twenty;
+      for (int i = 0; i < FLYX_MAX_ROWS + 1; ++i)
+        seventeen.push_back({seeded_prompt(6 + i % 9, 10 + 3 * i, 3 + 2 * (i % 7)), round_plan_of(*e, 0), 0,
+                             i == 4 ? seeded : greedy, i == 11});
+      together += shared_rounds(e.get(), seventeen,
+                                "seventeen plain sequences (17 rows): no call takes them, sixteen and one do" + tag, 6,
+                                -1, -1, -1, false, FLYX_MAX_ROWS);
+      for (int i = 0; i < 20; ++i)
+        twenty.push_back({seeded_prompt(7 + i % 8, 12 + 3 * i, 5 + 2 * (i % 6)), round_plan_of(*e, 1), 0,
+                          i == 6 ? seeded : greedy, false, i == 2 || i == 17});
+      together += shared_rounds(e.get(), twenty,
+                                "twenty sequences of one DSpark draft (40 rows): sixteen and four" + tag, 6, -1, -1,
+                                -1, false, FLYX_MAX_ROWS);
       together += shared_rounds(e.get(),
                                 {{seeded_prompt(20, 10, 7), lookup_of(*e, 15), 15, greedy},
                                  {seeded_prompt(16, 30, 11), round_plan_of(*e, 0), 0, greedy}},
@@ -4797,20 +4814,25 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
 // width of three drafts (four rows a session, 32 a round of all of them), one of them sampling with a seed.  With
 // batch_rows=32 the scheduler sends rounds of more than 16 rows (the backend's report: the rows a round of several
 // sequences took on average); with batch_rows=16 none; every request's reply is the one it gives alone either way.
+// And more sessions than a round takes sequences (FLYX_MAX_ROWS), twenty at once with batch_rows=32, at one draft
+// each (two rows a session: a batch's rows hold sixteen of them) and plain (a row a session: twenty are within a
+// batch's rows, sixteen sessions within a call's sequences): rounds of several sessions, none of them refused by the
+// backend (the scheduler's own count as it ends, -v), every request's reply the one it gives alone.
 void test_scheduler_wide(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
   constexpr int kRequests = 8, kNew = 160;
   struct Run {
     int limit = 0;
     double rows = 0;  // a round of several sequences' rows, on average
     long ran = 0;
+    long refused = -1;  // the rounds of several sessions the backend refused, by the scheduler's count as it ends
     std::vector<std::string> alone, at_once;
     bool done = true;
     std::string failed;  // the first request that did not run to its end, and why
   };
-  auto run = [&](const std::string& opts) {
+  auto run = [&](const std::string& opts, int requests, int width, int new_tokens) {
     Run r;
-    r.alone.resize(kRequests);
-    r.at_once.resize(kRequests);
+    r.alone.resize(size_t(requests));
+    r.at_once.resize(size_t(requests));
     StderrCapture log(dir / "scheduler_wide.log");
     {
       EngineOptions eo;
@@ -4820,15 +4842,19 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
       eo.prefill_chunk = 32;
       eo.lookup = false;
       eo.lookup_given = true;
-      eo.speculative = true;
-      eo.drafter = "dspark";
-      eo.drafter_files = {dspark};
-      eo.width = 3;
+      eo.speculative = width > 0;
+      if (width > 0) {
+        eo.drafter = "dspark";
+        eo.drafter_files = {dspark};
+        eo.width = width;
+      }
       eo.kv = FLYX_KV_16;
       eo.kv_method = "exact";
       eo.verbose = 1;
       SchedulerOptions so;
-      so.max_sessions = kRequests;
+      so.max_sessions = requests;
+      so.queue_limit = std::max(so.queue_limit, requests);
+      so.verbose = 1;
       Scheduler sched(model, eo, so);
       std::string err;
       if (!sched.ok(&err)) throw std::runtime_error("scheduler (" + opts + "): " + err);
@@ -4836,8 +4862,8 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
       auto submit = [&](int i) {
         Request q;
         q.chat = false;
-        q.tokens = seeded_prompt(12 + 4 * i, 10 + 7 * i, 7 + 2 * i);
-        q.gen.max_new_tokens = kNew;
+        q.tokens = seeded_prompt(12 + 4 * (i % 8), 10 + 7 * (i % 8) + i / 8, 7 + 2 * (i % 8));
+        q.gen.max_new_tokens = new_tokens;
         q.gen.ignore_eos = true;
         if (i == 1) q.gen.sampling = SamplingParams{0.9f, 0.9f, 40, 4242};
         q.label = "request " + std::to_string(i);
@@ -4854,7 +4880,7 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
           if (ev.kind == JobEvent::kContent || ev.kind == JobEvent::kReasoning) {
             *text += ev.text;
           } else if (ev.kind == JobEvent::kDone) {
-            if (ev.result.usage.new_tokens == kNew) return true;
+            if (ev.result.usage.new_tokens == new_tokens) return true;
             why = std::to_string(ev.result.usage.new_tokens) + " tokens";
             break;
           } else if (ev.kind == JobEvent::kError) {
@@ -4865,10 +4891,10 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
         if (r.failed.empty()) r.failed = why;
         return false;
       };
-      for (int i = 0; i < kRequests; ++i) r.done = collect(submit(i), &r.alone[size_t(i)]) && r.done;
+      for (int i = 0; i < requests; ++i) r.done = collect(submit(i), &r.alone[size_t(i)]) && r.done;
       std::vector<std::shared_ptr<Job>> jobs;
-      for (int i = 0; i < kRequests; ++i) jobs.push_back(submit(i));
-      for (int i = 0; i < kRequests; ++i) r.done = collect(jobs[size_t(i)], &r.at_once[size_t(i)]) && r.done;
+      for (int i = 0; i < requests; ++i) jobs.push_back(submit(i));
+      for (int i = 0; i < requests; ++i) r.done = collect(jobs[size_t(i)], &r.at_once[size_t(i)]) && r.done;
     }
     const std::string report = log.finish();
     r.ran = shared_rounds_reported(report);
@@ -4878,9 +4904,13 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
       while (b > 0 && (std::isdigit(static_cast<unsigned char>(report[b - 1])) || report[b - 1] == '.')) --b;
       r.rows = std::atof(report.substr(b, at - b).c_str());
     }
+    // "flyx: N rounds of several sessions, M of them refused by the backend ..."
+    static const std::string kSessions = " rounds of several sessions, ";
+    if (const size_t at = report.find(kSessions); at != std::string::npos)
+      r.refused = std::atol(report.c_str() + at + kSessions.size());
     return r;
   };
-  const Run wide = run("batch_rows=32"), narrow = run("batch_rows=16");
+  const Run wide = run("batch_rows=32", kRequests, 3, kNew), narrow = run("batch_rows=16", kRequests, 3, kNew);
   auto same = [](const Run& r) {
     int n = 0;
     for (size_t i = 0; i < r.alone.size(); ++i) n += r.at_once[i] == r.alone[i];
@@ -4903,6 +4933,19 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
             std::to_string(narrow.ran) + " rounds of several sessions, " + std::to_string(narrow.rows) + " rows each)");
   check(wide.alone == narrow.alone && wide.at_once == narrow.at_once,
         "the scheduler: every reply is the same under either limit");
+  constexpr int kMany = 20, kManyNew = 64;
+  const Run drafted = run("batch_rows=32", kMany, 1, kManyNew), plain = run("batch_rows=32", kMany, 0, kManyNew);
+  auto says = [&](const Run& r) {
+    return std::to_string(same(r)) + " of " + std::to_string(kMany) + "; " + std::to_string(r.ran) +
+           " rounds of several sequences, " + std::to_string(r.rows) + " rows each, " + std::to_string(r.refused) +
+           " refused" + (r.done ? ")" : "; a request did not run to its end: " + r.failed + ")");
+  };
+  check(drafted.done && same(drafted) == kMany && drafted.ran > 0 && drafted.refused == 0,
+        "the scheduler, batch_rows=32, twenty requests at once of one draft a round: each the reply it gives alone, "
+        "in rounds of several sessions, none refused (" + says(drafted));
+  check(plain.done && same(plain) == kMany && plain.ran > 0 && plain.refused == 0,
+        "the scheduler, batch_rows=32, twenty plain requests at once: each the reply it gives alone, in rounds of "
+        "several sessions, none refused (" + says(plain));
 }
 
 // The wide rounds' run (inkling2_test WORK_DIR cuda --wide-rounds; ctest's inkling2_cuda_wide), on the tiny file

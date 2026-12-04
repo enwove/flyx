@@ -2523,7 +2523,9 @@ void batch_fault_for_test(int point) { g_batch_fault.store(point, std::memory_or
 
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
-  if (!plans || !seqs || !gens || n < 1 || n > FLYX_MAX_ROWS) return fail("launch_batch: invalid batch");
+  if (!plans || !seqs || !gens || n < 1) return fail("launch_batch: invalid batch");
+  // (the round's tables and its graphs' keys hold that many sequences; the engine plans no batch of more)
+  if (n > FLYX_MAX_ROWS) return fail("launch_batch: more than FLYX_MAX_ROWS sequences");
   for (int i = 0; i < n; ++i) {
     if (!seqs[i]) return no_sequence("launch_batch");
     if (!plans[i] || seqs[i]->m != plans[i]->m) return fail("launch_batch: invalid plan");

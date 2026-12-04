@@ -234,9 +234,14 @@ inline void tally_drafts(Engine* e, flyx_plan* const* plans, flyx_seq* const* se
 // engine that scores every row, backend option head_cert=0, whose rounds here all run together): after each round
 // every sequence without drafts also reads its rows of the head's logits (the ABI's logits), the bits of its round
 // alone, and no row beyond its own; and once the round's lead sequence, whose buffers hold them, has run another
-// round, the other sequences' rows are refused.  Returns the rounds launched together.
+// round, the other sequences' rows are refused.  most (more sequences than one call takes: launch_batch's
+// FLYX_MAX_ROWS): every round the call of all the sequences is refused first, naming the sequences, with nothing of
+// it run (the sequences' entries and states afterwards are those of their rounds alone), and the round then goes out
+// in calls of `most` sequences at most, in order.  Returns the rounds launched together (calls of two sequences and
+// more).
 inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
-                         int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false) {
+                         int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false,
+                         size_t most = 0) {
   const auto* api = e->api();
   const size_t n = members.size();
   const int vocab = e->model().desc().vocab;
@@ -321,6 +326,7 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   };
   std::vector<float> beyond(static_cast<size_t>(vocab));
   int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0, past = 0;
+  int refused = 0;
   for (int r = 0; r < rounds; ++r) {
     for (auto* set : {&alone, &together})
       for (Seq& q : *set) {
@@ -354,9 +360,21 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       gb[i] = params(together[i], i);
       gens[i] = &gb[i];
     }
-    must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
-    tally_drafts(e, plans.data(), seqs.data(), n);
-    ++launched;
+    if (most > 0 && n > most) {
+      refused += api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) != 0 &&
+                 std::string(api->last_error()).find("sequences") != std::string::npos;
+      for (size_t at = 0; at < n; at += most) {
+        const size_t k = std::min(most, n - at);
+        must(api->launch_batch(plans.data() + at, seqs.data() + at, gens.data() + at, int32_t(k)) == 0,
+             "launch_batch of a part of the sequences");
+        tally_drafts(e, plans.data() + at, seqs.data() + at, k);
+        launched += k >= 2;
+      }
+    } else {
+      must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
+      tally_drafts(e, plans.data(), seqs.data(), n);
+      ++launched;
+    }
     for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
     for (size_t i = 0; logits && i < n; ++i) {
       if (b[i].n_drafts != 0) continue;
@@ -419,6 +437,10 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
             " stopped), its graphs within its room");
   check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
                               std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
+  if (most > 0 && n > most)
+    check(refused == rounds, what + ": a call of all " + std::to_string(n) + " sequences is refused, naming the " +
+                                 "sequences, before anything of it runs (" + std::to_string(refused) + " of " +
+                                 std::to_string(rounds) + " rounds)");
   if (logits) {
     check(scored > 0 && scored_same == scored && past == 0,
           what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
