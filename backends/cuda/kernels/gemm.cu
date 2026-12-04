@@ -201,8 +201,8 @@ int gemm_tuning_prefetch_experts(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kPrefetchExperts[tuning] : 0;
 }
 
-int gemm_tuning_ahead_blocks(int tuning) {
-  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
+int gemm_tuning_ahead_blocks(int tuning, int arch_cc) {
+  return !arch_cc && tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
 }
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {

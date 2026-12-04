@@ -59,8 +59,9 @@ one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 of it (blocks_ahead in kernels/gemm_blocks_round.cu: a block's requests reach L2
 one after another, so the blocks set the rate the bytes are asked at),
 ``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
-measurement: a table that inherits takes none), else 0 (the options' defaults
-of the experts; no blocks ahead).  And the rows from which a staged packed
+measurement: a table that inherits takes none, and no GPU that runs the table
+as its architecture's takes one), else 0 (the options' defaults of the experts;
+no blocks ahead).  And the rows from which a staged packed
 expert dp4a GEMM takes whole experts as its tasks (kernels/moe.cu:
 moe_expert_tasks), by block type, ``moe_expert_tasks = { NVFP4 = 2, Q8_0 = 17
 }``: a type the table does not name, or a GPU whose table (and the tables it

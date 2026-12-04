@@ -2206,7 +2206,7 @@ void scratch_planes() {
 
 // A round set with room for a group launch's inputs in 8 bits (ScratchRoom::round_q8: more than 16 rows of k_max):
 // q8 holds them, while the SwiGLU's rows stay 16 of k_max, and that is the room the views on them name (glu_inputs,
-// on the side stream's scratch too), inside the scratch.  And the blocks a GPU asks L2 ahead from: its table's.
+// on the side stream's scratch too), inside the scratch.
 void scratch_group_room() {
   auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
   for (int k_max : {4608, 17408})
@@ -2232,12 +2232,31 @@ void scratch_group_room() {
       require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
               "group_input: an input's rows after the inputs before it, the room left");
     }
-  require(gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
+}
+
+// The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
+// names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
+// count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
+// 5090's).
+void tuning_ahead_blocks() {
+  const int rtx5090 = gemm_tuning_named("rtx5090");
+  require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
-              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5090")) == 8 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
           "the tables' blocks that ask L2 ahead");
+  auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
+  const char* const unnamed = "An sm_120 GPU no table names";
+  bool by_arch = false;
+  int arch_cc = -1;
+  require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
+              gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
+              gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 0,
+          "a GPU that runs the RTX 5090's table as its architecture's asks none");
+  require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
+              gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 8,
+          "the RTX 5090 asks from its own table's blocks");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
@@ -8229,6 +8248,7 @@ int main(int argc, char** argv) {
     residual_query_extent();
     scratch_planes();
     scratch_group_room();
+    tuning_ahead_blocks();
     drafter_dimensions();
     staging_width();
     staging_file_ranges();

@@ -1552,7 +1552,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     take_table_counts(&resolved, arch_cc);
     if (!resolved.ahead_blocks_given)
-      resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning);
+      resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;

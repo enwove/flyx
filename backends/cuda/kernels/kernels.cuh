@@ -269,10 +269,10 @@ struct KernelOptions {
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
-  int ahead_blocks = 0;       // the blocks weights are asked of L2 from ahead of a launch (blocks_ahead: such a
-                              // block's input projections', as the block starts), 0: none are asked; the backend: the
-                              // GPU table's where it says (gemm_tuning_ahead_blocks) unless option ahead_blocks does.
-                              // Same bits
+  int ahead_blocks = 0;       // the blocks of threads weights are asked of L2 from ahead of a launch (blocks_ahead:
+                              // the input projections' of a block that attn_group takes, as the block starts), 0:
+                              // none are asked; the backend: the GPU's own table's (gemm_tuning_ahead_blocks) unless
+                              // option ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
@@ -596,9 +596,10 @@ size_t gemm_tuning_nvfp4_planes_at(int tuning);
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
 bool gemm_tuning_pdl(int tuning);
-// The blocks a launch's weights are asked of L2 from at once on the GPU of this table (blocks_ahead; the table's own
-// ahead_blocks, which no table inherits); 0 without a table or where it says none: none are asked.
-int gemm_tuning_ahead_blocks(int tuning);
+// The blocks a launch's weights are asked of L2 from at once on the GPU this table names (blocks_ahead; the table's
+// own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
+// table, where it says none, and on a GPU that runs the table as an architecture's (arch_cc: gemm_tuning_auto's).
+int gemm_tuning_ahead_blocks(int tuning, int arch_cc = 0);
 int gemm_tuning_expert_prefill(int tuning);
 // Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
 // GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
