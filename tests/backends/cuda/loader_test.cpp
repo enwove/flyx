@@ -861,6 +861,38 @@ void mapped_plane_alignment() {
     api->close(m);
   }
 
+  {  // A shrink stops at an explicit pinned budget (pinned_host_mb), the pages moved before it standing, as the open's
+     // plan fits its pages to the same budget.  Before, the shrink pinned host pages past it.
+    const std::string plain = "head_cert=0,blocks=packed,expert_profile=0,embed=gpu";
+    flyx_open_options opts{};
+    opts.options = plain.c_str();
+    opts.gpu_experts_plus_one = flyx_encode_cap(6);
+    flyx_bmodel* m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open a mapped model at 6 experts, no pinned cap");
+    const size_t pinned6 = m->pinned_bytes;
+    flyx_residency_cost cost{};
+    require(api->set_expert_residency(m, 3, &cost) == 0 && cost.pages > 1, "shrink 6 -> 3 with no pinned cap");
+    const size_t pinned3 = m->pinned_bytes;
+    const uint32_t pages = cost.pages;
+    api->close(m);
+    const size_t cap = (pinned6 + (pinned3 - pinned6) / 2) >> 20 << 20;
+    const std::string capped = plain + ",pinned_host_mb=" + std::to_string(cap >> 20);
+    opts.options = capped.c_str();
+    m = nullptr;
+    require(api->open(&d, &opts, &m) == 0 && m != nullptr && m->pinned_bytes == pinned6,
+            "open at 6 experts under a pinned cap between the two splits' pins");
+    cost = {};
+    const int rc = api->set_expert_residency(m, 3, &cost);
+    require(rc != 0 && m->pinned_bytes <= cap && cost.pages < pages && (cap - pinned6 < gran || cost.pages > 0),
+            ("a shrink past the pinned cap stops at it, the pages before it moved (" + std::to_string(cost.pages) +
+             " of " + std::to_string(pages) + ", " + std::to_string(m->pinned_bytes >> 20) + " MiB pinned, cap " +
+             std::to_string(cap >> 20) + " MiB)")
+                .c_str());
+    require(api->set_expert_residency(m, 6, &cost) == 0 && m->pinned_bytes == pinned6,
+            "the stopped shrink grows back to 6 experts");
+    api->close(m);
+  }
+
   {  // keep_lent_pages (ABI 75), as a prefill loan calls it: the lend's shrink keeps the device pages it frees, a
      // temporary plan's buffers map them and ask the device for no room, the rest is freed; its plan_free keeps them
      // again and the return's grow takes them back, asking room only for the pages the buffers did not hold.  Without
@@ -1494,8 +1526,10 @@ void refused_page_moves() {
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  A refusal for want of host memory is probed again at later calls, three refusals in all,
-// then kept.  The probe's answer is the process's: a run of its own (cuda_loader_test probe-refused).
+// the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands five seconds,
+// later calls answering it without the driver, and then a call probes again, the first with the host's room back mapping
+// expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
+// probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
   constexpr int e = 2, k = 256;
@@ -1555,19 +1589,29 @@ int probe_refused_main() {
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
-  // The host short every time: probed again at each later call up to three refusals in all, then kept: no mapped
-  // experts once the host has room again either.  (The reason asked does not probe again.)
-  require(!expert_pages_supported() && !expert_pages_supported(), "refused again at later calls");
-  require(!vmm_supported() || vmm_fault_calls_for_test() == 3,
-          "three probes: the cold estimate's and these two (none for the resident estimates or the reasons)");
+  // The refusal stands a while: later calls answer it without probing (an estimate asks at each split a fit tries,
+  // thousands in a load).  (The reason asked does not probe again.)  Before, each later call asked the driver again.
+  require(!expert_pages_supported() && !expert_pages_supported() && !expert_pages_supported(),
+          "refused again at later calls");
+  require(!vmm_supported() || vmm_fault_calls_for_test() == 1,
+          ("one probe: the cold estimate's, none for these three while the refusal stands (" +
+           std::to_string(vmm_fault_calls_for_test()) + ")")
+              .c_str());
+  // Its time past, the next call probes again, refused again while the host stays short.
+  expert_pages_retry_for_test(0);
+  require(!expert_pages_supported() && (!vmm_supported() || vmm_fault_calls_for_test() == 2),
+          "the refusal's time past: probed again, refused again");
+  // Before, three refusals for want of host memory were kept for the process's life: no mapped experts once the host
+  // had room again either.
   vmm_fault_for_test(0, 0, 0);
-  require(!expert_pages_supported(), "three refusals for want of host memory: kept, the host's room back or not");
+  require(expert_pages_supported() == vmm_supported() && (!vmm_supported() || expert_pages_refusal().empty()),
+          "the host's room back: the next call maps expert pages");
   std::printf("cuda_loader_test probe-refused: %s\n", why.c_str());
   return 0;
 }
 
 // The host-page probe refused once for want of host memory (another program's, for a moment): no mapped experts at that
-// call, the probe again at the next, which maps them.  Before, the first refusal was kept for the process's life: every
+// call or while the refusal stands, the probe again after it, which maps them.  Before, the first refusal was kept for the process's life: every
 // later load took the CPU path.  A run of its own (cuda_loader_test probe-retry).
 int probe_retry_main() {
   CK(cudaSetDevice(0));
@@ -1579,11 +1623,84 @@ int probe_retry_main() {
   const bool first = expert_pages_supported();
   const std::string why = expert_pages_refusal();
   vmm_fault_for_test(0, 0, 0);
+  const bool standing = expert_pages_supported();  // within the refusal's five seconds: no probe
+  expert_pages_retry_for_test(0);                    // and past them
   const bool second = expert_pages_supported();
-  require(!first && why.find("out of host memory") != std::string::npos && second && expert_pages_refusal().empty(),
-          ("a probe refused for host memory once: probed again at the next call, which maps expert pages (" + why +
-           ")").c_str());
+  expert_pages_retry_for_test(5000);
+  require(!first && why.find("out of host memory") != std::string::npos && !standing && second &&
+              expert_pages_refusal().empty(),
+          ("a probe refused for host memory once: the refusal stands its time, then the next call probes again and "
+           "maps expert pages (" + why + ")").c_str());
   return 0;
+}
+
+// A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
+// addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
+// mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
+// another slab's memory.
+void prefill_slab_zero_refused() {
+  if (!vmm_supported()) {
+    std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
+    return;
+  }
+  constexpr size_t bytes = size_t(64) << 20;
+  constexpr int tries = 4;
+  flyx_bmodel m;
+  size_t before = 0, after = 0, total = 0;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_alloc(&m, bytes, nullptr, 2 * bytes);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && !m.prefill_va && !m.prefill_slab, "a slab whose zeroing is refused: the call throws, none kept");
+  }
+  prefill_zero_fault_for_test(0);
+  CK(cudaMemGetInfo(&after, &total));
+  // One slab's bytes of slack for other programs' allocations meanwhile; the leak was all four.
+  require(after + bytes >= before,
+          ("refused slabs give their device memory back (free before " + std::to_string(before >> 20) + " MiB, after " +
+           std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
+           std::to_string(bytes >> 20) + " MiB)")
+              .c_str());
+
+  // A slab widened (prefill_vmm_resize) whose new pieces' zeroing the device refuses: the slab as it was, the new
+  // pieces unmapped and released.  Before, they were the slab's before the zeroing, mapped past prefill_va_bytes,
+  // which prefill_vmm_free unmaps to: the next widening found them there (no throw), and the slab's free left them
+  // mapped.
+  flyx_bmodel wide;
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&before, &total));
+  require(prefill_vmm_alloc(&wide, bytes, nullptr, 4 * bytes) != nullptr, "a slab of 64 MiB, 256 reserved");
+  const size_t pieces = wide.prefill_slab->handles.size(), held = wide.prefill_va_bytes;
+  for (int i = 0; i < tries; ++i) {
+    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
+    bool threw = false;
+    try {
+      prefill_vmm_resize(&wide, 3 * bytes, nullptr);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw && wide.prefill_slab->handles.size() == pieces && wide.prefill_va_bytes == held,
+            ("a wider slab whose zeroing is refused: the call throws, the slab as it was (" +
+             std::to_string(wide.prefill_slab->handles.size()) + " pieces, " + std::to_string(pieces) + " before)")
+                .c_str());
+  }
+  prefill_zero_fault_for_test(0);
+  size_t fresh = 0;
+  require(prefill_vmm_resize(&wide, 3 * bytes, &fresh) && fresh == held && wide.prefill_va_bytes == 3 * bytes,
+          "unrefused, the slab widens, its new bytes zeroed from where it ended");
+  prefill_vmm_free(&wide);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemGetInfo(&after, &total));
+  require(after + bytes >= before,
+          ("refused widenings give their device memory back (free before " + std::to_string(before >> 20) +
+           " MiB, after " + std::to_string(after >> 20) + " MiB)")
+              .c_str());
 }
 
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
@@ -1736,6 +1853,37 @@ void round_planes_placement() {
                       "the arena as the dry run sized it");
               seq_free(seq);
             }
+}
+
+// A session's page-locked shortfall (flyx_seq_size::pinned_short, ABI 81) is against the live pinned budget only: an
+// explicit pinned_host_mb caps the K/V's page-locked layers (the split puts them in pageable memory), not the
+// checkpoints and staging every session pins.  Before, pinned_host_mb=0 made every session short by its checkpoints
+// and the load refused every context off Windows.
+void explicit_pinned_cap_sessions() {
+  CK(cudaSetDevice(0));
+  for (const int cap_mb : {-1, 0}) {
+    BackendOptions options;
+    options.pinned_host_mb = cap_mb;
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 4096;
+    m.states.kv = {KvSpec{1, 2, 64}};
+    m.states.sconv = {ShortConvSpec{4, 64}};  // its checkpoints are page-locked host memory whatever the cap
+    for (const int device_positions : {INT32_MAX, 0}) {
+      const flyx_seq_layout layout{4096, device_positions, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      const std::string at = "pinned_host_mb=" + std::to_string(cap_mb) + ", " +
+                             (device_positions ? "K/V on the GPU" : "K/V in host memory");
+      require(seq_size(&m, &layout, &size) == 0 && size.host > 0,
+              ("a session with checkpoints in host memory (" + at + ")").c_str());
+      const uint64_t live = host_pinned_budget();
+      require(live == UINT64_MAX || live >= size.host,
+              ("the live pinned budget holds this session (" + std::to_string(live >> 20) + " MiB left)").c_str());
+      require(size.pinned_short == 0, ("no pinned shortfall beside the live budget (" + at + ": " +
+                                       std::to_string(size.pinned_short) + " bytes short)")
+                                          .c_str());
+    }
+  }
 }
 
 void residual_query_extent() {
@@ -2368,6 +2516,75 @@ void companion_estimates() {
   }
 }
 
+// Dense layers the GPU streams give up their pinned host copy (pageable, through a pinned ring) before cold experts
+// leave their mapped pages for the CPU path's arithmetic: a pinned budget that holds the expert pages beside the ring
+// keeps the mapped path.
+void dense_stream_before_cpu_path() {
+  constexpr int experts = 32, layers = 4, h = 256, inter = 4 * h;
+  std::vector<uint16_t> data(size_t(experts) * 2 * h * h);
+  flyx_tensor_view gate{"gate", FLYX_DT_BF16, 3, {experts, 2 * h, h}, data.data(), data.size() * 2};
+  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {experts, h, h}, data.data(), data.size()};
+  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {experts, h}, data.data(), experts * h * 2};
+  flyx_tensor_view square{"square", FLYX_DT_BF16, 2, {h, h}, data.data(), h * h * 2};
+  flyx_tensor_view wide{"wide", FLYX_DT_BF16, 2, {inter, h}, data.data(), inter * h * 2};
+  flyx_tensor_view narrow{"narrow", FLYX_DT_BF16, 2, {h, inter}, data.data(), inter * h * 2};
+  std::vector<flyx_weight> weights{{&router}};
+  auto add = [&](flyx_tensor_view* t) {
+    weights.push_back({t});
+    return int(weights.size()) - 1;
+  };
+  std::vector<flyx_block> blocks;
+  for (int l = 0; l < layers; ++l) {
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.q = add(&square);
+    a.attn.k = add(&square);
+    a.attn.v = add(&square);
+    a.attn.o = add(&square);
+    a.attn.hidden = a.attn.head_dim = h;
+    a.attn.n_heads = a.attn.n_kv = 1;
+    blocks.push_back(a);
+    flyx_block f{};
+    f.kind = FLYX_BLOCK_MLP;
+    f.mlp.gate = add(&wide);
+    f.mlp.up = add(&wide);
+    f.mlp.down = add(&narrow);
+    f.mlp.hidden = h;
+    f.mlp.inter = inter;
+    blocks.push_back(f);
+    flyx_block e{};
+    e.kind = FLYX_BLOCK_MOE;
+    auto& b = e.moe;
+    b.hidden = b.inter = h;
+    b.n_experts = experts;
+    b.top_k = 4;
+    b.router_bias = -1;
+    b.post_conv = b.res_query = b.sconv = -1;
+    b.gate_up = add(&gate);
+    b.down = add(&down);
+    blocks.push_back(e);
+  }
+  flyx_model_desc desc{};
+  desc.blocks = blocks.data();
+  desc.n_blocks = int(blocks.size());
+  desc.weights = weights.data();
+  desc.n_weights = int(weights.size());
+  BackendOptions options;
+  options.gpu_layers = 0;
+  options.gpu_experts = experts / 2;
+  const auto mapped = plan_offload(desc, options);
+  require(mapped.stream.host_bytes > mapped.stream.ring_bytes && mapped.stream.ring_bytes && !mapped.bounce_layers,
+          "the dense layers stream, their host copy pinned while the budget holds it");
+  if (!mapped.direct) return;  // no mapped pages here (VMM off): nothing to keep
+  const uint64_t ringed = mapped.pinned_bytes - mapped.stream.host_bytes + mapped.stream.ring_bytes;
+  options.pinned_host_mb = int((ringed + (1u << 20) - 1) >> 20);
+  require((uint64_t(options.pinned_host_mb) << 20) < mapped.pinned_bytes, "the budget holds the pages beside the ring only");
+  const auto tight = plan_offload(desc, options);
+  require(tight.direct && tight.cpu_why.empty() && tight.bounce_layers && tight.pinned_bytes == ringed &&
+              tight.resident_expert_bytes == mapped.resident_expert_bytes,
+          ("the dense stream goes pageable before the experts leave their mapped pages: " + tight.cpu_why).c_str());
+}
+
 void route_budget_and_ticket() {
   constexpr int experts = 32, layers = 4, h = 256;
   std::vector<uint16_t> data(experts * 2 * h * h);
@@ -2459,6 +2676,26 @@ void route_budget_and_ticket() {
   options.expert_direct = false;
   const auto cpu = plan_offload(desc, options);
   options.expert_direct = true;
+  // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the engine's
+  // next split, its model closed first) plans what the open will, whatever those pins.  Before, they were added to the
+  // cap: the estimate planned mapped pages past it, which the open then moved to the CPU path or refused.
+  if (mapped.direct && mapped.pinned_bytes > (2u << 20)) {
+    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) - 1);  // a MiB or more short of the mapped pages
+    auto planned = [&](uint64_t held) {
+      try {
+        const auto p = plan_offload(desc, options, held);
+        return std::string(p.direct ? "mapped" : "cpu") + " pinned " + std::to_string(p.pinned_bytes) + " " + p.cpu_why;
+      } catch (const std::exception& e) {
+        return std::string("refused: ") + e.what();
+      }
+    };
+    const std::string open = planned(0), held = planned(mapped.pinned_bytes);
+    require(open.rfind("mapped", 0) != 0 && held == open,
+            ("a fixed pinned budget plans the same with another model's pins held (open: " + open + "; held: " + held +
+             ")")
+                .c_str());
+    options.pinned_host_mb = -1;
+  }
   if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
     options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
     const auto tight = plan_offload(desc, options);
@@ -2466,11 +2703,12 @@ void route_budget_and_ticket() {
             "mapped experts past the pinned budget take the CPU path within it");
     require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
             ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
-    // An estimate taken while a model holds pins the open will not (the engine's next split, its model closed
-    // first): its pins back in the budget, the mapped path as the open will see it.
+    // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the
+    // engine's next split, its model closed first) plans what the open will, those pins not added to the cap.
     const uint64_t tight_budget = uint64_t(options.pinned_host_mb) << 20;
-    require(plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20)).direct,
-            "a budget less the pins of a model open now, added back: the mapped path");
+    const auto held = plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20));
+    require(!held.direct && held.pinned_bytes == tight.pinned_bytes,
+            "a fixed pinned budget is not raised by the pins of a model open now: the open's plan");
     options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
     require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
     options.pinned_host_mb = -1;
@@ -2680,6 +2918,28 @@ void router_f32_estimates() {
           ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
            " then " + std::to_string(bytes[1]) + " bytes)")
               .c_str());
+
+  // Estimate-only descriptions, no model opened or closed between them, one buffer recycled with one value changed
+  // (index 1): without the instance's promise each estimate reads the values again; with it, another instance's
+  // matrix at the same address is another key.  Before, the memo keyed on 64 sampled values beside the address, and
+  // index 1 is none of them: the second estimate reused the first's answer and missed the float copy.
+  for (const uint64_t second : {uint64_t(0), uint64_t(2)}) {
+    forget_f32_copies();
+    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
+    d.instance = second ? 1 : 0;
+    flyx_load_estimate first_est{};
+    require(estimate_load(&d, &opts, 0, 0, &first_est) == 0 && first_est.weights_bytes == bytes[0],
+            "an exact router: no float copy");
+    router[1] = 1.f / 3.f;
+    d.instance = second;
+    flyx_load_estimate second_est{};
+    require(estimate_load(&d, &opts, 0, 0, &second_est) == 0 && second_est.weights_bytes == bytes[1],
+            ("the same buffer, another description's values (instance " + std::to_string(second) +
+             "): the float copy counted (got " + std::to_string(second_est.weights_bytes) + ", want " +
+             std::to_string(bytes[1]) + ")")
+                .c_str());
+  }
+  d.instance = 0;
 
   // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
   // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
@@ -6301,6 +6561,7 @@ int main(int argc, char** argv) {
     vision_session_estimates();
     companion_estimates();
     route_budget_and_ticket();
+    dense_stream_before_cpu_path();
     kv_estimates();
     copy_layout();
     expert_estimates();
@@ -6311,6 +6572,7 @@ int main(int argc, char** argv) {
     ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
+    prefill_slab_zero_refused();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
@@ -6336,6 +6598,7 @@ int main(int argc, char** argv) {
     page_move_faults();
     refused_page_moves();
     round_planes_placement();
+    explicit_pinned_cap_sessions();
     quantized_bytes(DraftQuant::kQ8);
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);

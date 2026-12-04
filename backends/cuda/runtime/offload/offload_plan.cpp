@@ -19,13 +19,16 @@
 
 namespace flyx::cuda {
 
+void OffloadPlan::bounce_stream() {
+  if (!stream.host_bytes || bounce_layers) return;
+  pinned_bytes = size_add(pinned_bytes - stream.host_bytes, stream.ring_bytes);
+  pageable_bytes = size_add(pageable_bytes, stream.host_bytes);
+  bounce_layers = true;
+}
+
 void OffloadPlan::fit_pinned(uint64_t budget) {
   if (pinned_bytes <= budget) return;
-  if (stream.host_bytes && !bounce_layers) {
-    pinned_bytes = size_add(pinned_bytes - stream.host_bytes, stream.ring_bytes);
-    pageable_bytes = size_add(pageable_bytes, stream.host_bytes);
-    bounce_layers = true;
-  }
+  bounce_stream();
   if (pinned_bytes <= budget) return;
   const size_t bounce_bytes = size_mul(2, cold.bank_bytes);
   if (cold.archive_bytes > bounce_bytes && !cold.bounce) {
@@ -627,11 +630,18 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     said(plan, expert_pages_refusal());
     fell_back_to_cpu = true;
   }
+  // A budget the options fix (pinned_host_mb) is this model's alone: the pins other models hold neither take from it
+  // nor come back to it when they close.  The live one is what is left of the process's, so theirs return to it.
   const uint64_t live = query_pinned_budget(options);
-  const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);
+  const uint64_t budget = options.pinned_host_mb >= 0 || live == UINT64_MAX
+                              ? live
+                              : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
   // tokens as any split.  The CPU path's arithmetic makes the tokens depend on the split, so only a mapping that cannot
-  // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.
+  // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.  The dense
+  // layers the GPU streams give up their pinned copy first (fit_pinned's first step: pageable, through a pinned ring),
+  // so only expert pages that do not fit beside the ring leave the mapped path.
+  if (plan.direct && plan.pinned_bytes > budget) plan.bounce_stream();
   if (plan.direct && (!plan.pinned_bytes || plan.pinned_bytes > budget || plan.largest_plane < vmm_granularity())) {
     char why[192];
     if (plan.pinned_bytes > budget)

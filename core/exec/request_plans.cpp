@@ -1211,7 +1211,14 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   Session::Parked parked;
   double state_ms = 0;  // the state's legs: out at the save, back at the attach that holds
   if (!in_place) {
-    const bool saved = release_first ? s.detach(&parked, &err) : s.save_state(&parked, &err);
+    // The state's checkpoint against the host memory free now, by its own size (plan_estimate priced it at the
+    // target's K/V a reused position; the checkpoint also holds recurrent state, window K/V and positions past the
+    // prompt's reused prefix): HostBuffer pieces, bounded by pinned and pageable room as at admission.
+    const auto rooms = plan::ResidencyFitter::host_rooms(os::host_memory(), opt_.host_reserved, opt_.ram_reserve,
+                                                         host_keep_profile_);
+    const uint64_t host_room = std::min(rooms.pinned, rooms.pageable);
+    const bool saved =
+        release_first ? s.detach(&parked, &err, host_room) : s.save_state(&parked, &err, host_room);
     state_ms = os::now_ms() - t0;
     if (!saved) {
       plan_remember_refused(target, before_experts, rows_before, s.plan());
@@ -1308,7 +1315,9 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
       if (rc == 2) plans_off("the backend's residency stopped moving");
       residency_note = rc == 1              ? "; the backend refused the residency (a request open)"
                        : rc == 2            ? "; the backend's residency stopped moving: per-request plans off"
-                       : rc == FLYX_ERR_OOM ? "; the device was short part way"
+                       : rc == FLYX_ERR_OOM ? std::string("; short of room part way (") +
+                                                  (api_->last_error() ? api_->last_error() : "the device or the host") +
+                                                  ")"
                                             : std::string("; residency: ") +
                                                   (api_->last_error() ? api_->last_error() : "failed");
     }
@@ -1459,12 +1468,16 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
     }
   }
   bool undone = false;
+  // The residency's own refusal (no error past it): residency_note already says it, the change's why says it once.
+  const bool refused_by_residency = !ok && err.empty();
+  std::string after_note;  // what the way back said past the residency's refusal
   if (!ok) {
     // Back where it was: the split it left, the weights' bytes no more than before it, then the layout it left (the
     // session still in it where the new sequence was never made; else its state loaded there again), the request
     // served on the plan it had.
     undone = true;
-    const std::string refused = err.empty() ? residency_note : err;
+    const std::string refused =
+        !err.empty() ? err : residency_note.rfind("; ", 0) == 0 ? residency_note.substr(2) : residency_note;
     if (prefill_chunk_ > rows_before) set_rows(rows_before);  // narrower first: their room for the experts back
     bool split_known = true;  // the pages at a split a count names (else no residency moves from here)
     if (moved_to != before_experts || cost.pages) {
@@ -1576,6 +1589,7 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
                  back_err.c_str());
     }
     err = refused + (back_err.empty() ? "" : "; " + back_err);
+    if (refused_by_residency) after_note = back_err;
   }
   const double seconds = (os::now_ms() - t0) / 1000;
   // Where it is now, the move it went for: not chosen again from here (plan_refused).
@@ -1588,7 +1602,8 @@ bool Engine::plan_move(Session& s, const PlanEstimate& target, const std::vector
   c.seconds = seconds;
   c.pages = cost.pages;
   c.bytes = cost.bytes + 2 * r.bytes;
-  c.why = why + residency_note + (ok && !undone ? "" : "; " + err);
+  c.why = why + residency_note;
+  if (undone) c.why += refused_by_residency ? (after_note.empty() ? "" : "; " + after_note) : "; " + err;
   if (undone && s.seq() && c.to == c.from) {
     // Back on the plan it had: no change recorded (epoch 0), the request served there, its state prepared again.
     log::warn("flyx: request plan move undone in %.2f s (%u expert pages): %s", seconds, c.pages, c.why.c_str());
