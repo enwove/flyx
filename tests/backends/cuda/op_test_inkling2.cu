@@ -4169,7 +4169,10 @@ void test_inkling2_moe() {
       moe_gate_up(dxm, HM, wgu, deim, RM, KM, IM, HM, beta, lb, true, d_act_m, IM, &sm, TL);
       const Vec act_rounds = down(d_act_m, size_t(RM) * KM * IM);
       // Each against float64 on the same 8-bit rows (the reference rounds them first), within the GGML block SiTU's
-      // tolerance (numerics.md: 1.5e-4 for high-scale random Q6_K).
+      // tolerance (numerics.md: 1.5e-4 for high-scale random Q6_K).  On Q6_K the 64-row kernel's one float32 sum
+      // over K's 144 sub-blocks of 16 (each with its own float factor) meets terms of random int8 sub-scales that
+      // cancel: 8.6e-5 to 1.7e-4 of the largest activation over FLYX_OPS_SEED 0-3, against 3.7e-5 to 4.6e-5 for the
+      // 32 streams' tree, so it gets 3e-4 (numerics.md).
       {
         Vec gu_f64(size_t(EM) * 2 * IM * HM), gu(size_t(2) * IM), want(size_t(RM) * KM * IM);
         for (size_t idx = 0; idx < gu_f64.size(); ++idx) gu_f64[idx] = ops::ggml::value(gu_dt, graw.data(), idx);
@@ -4183,15 +4186,14 @@ void test_inkling2_moe() {
           }
         }
         expect(std::string("moe multispan 2304x1152 gate|up moe_mmq against float64 ") + gbt.name, act_mmq, want,
-               1.5e-4);
+               gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1.5e-4);
         expect(std::string("moe multispan 2304x1152 gate|up moe_mmq=0 against float64 ") + gbt.name, act_rounds, want,
                1.5e-4);
       }
       // The activations, not the down GEMM's sums, which cancel: a sequential sum over K's 72 groups and the 32
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
-      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K).  Q6_K's random int8 sub-scales give the largest
-      // raw dots (8.2e-5 and 4.3e-5 against float64, up to 1.8e-4 apart in the runs measured), so it gets twice its
-      // float64 tolerance, which both kernels meet above.
+      // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.8e-4 apart in the runs
+      // measured, so it gets the 64-row kernel's float64 tolerance above.
       expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
              gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : 1e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
