@@ -1608,7 +1608,13 @@ bool Engine::begin_prefill_loan_locked(Session& s, int from, int to, std::string
   // The device's pass cap and the session's own (CUDA: a pageable K/V layer's ring of slots holds a pass's rows
   // beside its recent window, some 2K at default options, where the device's is 16,384).
   const int max_rows = std::min({opt_.max_ctx, backend_max_prefill_rows(), pass_limits(s).max_rows});
-  if (max_rows <= base_rows) return false;
+  if (max_rows <= base_rows) {
+    if (opt_.verbose)
+      log::info("flyx: prefill loan skipped: passes of at most %d rows on this session (its own cap %d), no wider "
+                "than its %d-row passes",
+                max_rows, pass_limits(s).max_rows, base_rows);
+    return false;
+  }
 
   // Probe residency availability before planning.
   flyx_residency_cost probe{};
