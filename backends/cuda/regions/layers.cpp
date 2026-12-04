@@ -2129,18 +2129,36 @@ void ple_prefetch_begin(const Pass& ps, const PleBlock& b) {
   CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n0) * b.stride, cudaMemcpyHostToDevice, ple_st));
   CK(cudaEventRecord(b0.ready_ev, ple_st));
 
+  // Chunk 2 into bufs[0]'s host rows as soon as their copy to the device is done, so that two chunks' reads stay in
+  // flight while ple_layer waits for one (its device rows wait for chunk 0's decode there).
+  int rows2 = 0;
+  if (R > 2 * kPleStage) {
+    rows2 = std::min(kPleStage, R - 2 * kPleStage);
+    CK(cudaMemcpyAsync(b0.ids, buf.ple_ids + size_t(2 * kPleStage) * heads, size_t(rows2) * heads * sizeof(int),
+                       cudaMemcpyDeviceToHost, ple_st));
+    CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &b0.ops[rows2]));
+  }
+
   ps.res->ple_prefetched = true;
   ps.res->ple_prefetched_state = b.state;
   ps.res->ple_prefetched_rows1 = rows1;
+}
+
+// The rows of the third chunk ple_prefetch_begin issued onto bufs[0] (0 when the pass has two chunks or fewer).
+static int ple_prefetched_rows2(const Pass& ps) {
+  return ps.rows > 2 * kPleStage ? std::min(kPleStage, ps.rows - 2 * kPleStage) : 0;
 }
 
 void ple_prefetch_discard(const Pass& ps) {
   if (!ps.res || !ps.res->ple_prefetched) return;
   auto* s = ps.s;
   cudaStream_t ple_st = s->ple_side.st;
-  if (ps.res->ple_prefetched_rows1 > 0 && ps.res->ple_prefetched_state >= 0) {
-    auto& b1 = s->ple_stages.at(ps.res->ple_prefetched_state).bufs[1];
-    CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &b1.ops[ps.res->ple_prefetched_rows1]));
+  if (ps.res->ple_prefetched_state >= 0) {
+    auto& stage = s->ple_stages.at(ps.res->ple_prefetched_state);
+    if (ps.res->ple_prefetched_rows1 > 0)
+      CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &stage.bufs[1].ops[ps.res->ple_prefetched_rows1]));
+    if (const int rows2 = ple_prefetched_rows2(ps); rows2 > 0)
+      CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &stage.bufs[0].ops[rows2]));
   }
   CK(cudaEventRecord(s->ple_side.join, ple_st));
   CK(cudaStreamWaitEvent(ps.v.L.st, s->ple_side.join, 0));
@@ -2170,6 +2188,8 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
     auto& stage = s->ple_stages.at(b.state);
     cudaStream_t ple_st = s->ple_side.st;
     const int n_chunks = (R + kPleStage - 1) / kPleStage;
+    // Chunk c + 1's rows are collected while chunk c + 2's are read (issued once its buffer's host rows were copied
+    // to the device), and a buffer's device rows are overwritten only after the decode two chunks back read them.
     for (int c = 0; c < n_chunks; ++c) {
       const int r = c * kPleStage;
       const int rows = std::min(kPleStage, R - r), n = rows * heads;
@@ -2181,22 +2201,21 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
         const int rows_next = std::min(kPleStage, R - r_next), n_next = rows_next * heads;
         auto& nxt = stage.bufs[(c + 1) & 1];
         CK(cudaLaunchHostFunc(ple_st, ple_collect_cb, &nxt.ops[rows_next]));
+        if (c >= 1) CK(cudaStreamWaitEvent(ple_st, nxt.free_ev, 0));
         CK(cudaMemcpyAsync(nxt.device, nxt.host, size_t(n_next) * b.stride, cudaMemcpyHostToDevice, ple_st));
         CK(cudaEventRecord(nxt.ready_ev, ple_st));
+        if (c + 3 < n_chunks) {
+          const int r3 = (c + 3) * kPleStage;
+          const int rows3 = std::min(kPleStage, R - r3), n3 = rows3 * heads;
+          CK(cudaMemcpyAsync(nxt.ids, buf.ple_ids + size_t(r3) * heads, size_t(n3) * sizeof(int),
+                             cudaMemcpyDeviceToHost, ple_st));
+          CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &nxt.ops[rows3]));
+        }
       }
 
       CK(cudaStreamWaitEvent(st, cur.ready_ev, 0));
       ple_decode(cur.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
-
-      if (c + 2 < n_chunks) {
-        const int r2 = (c + 2) * kPleStage;
-        const int rows2 = std::min(kPleStage, R - r2), n2 = rows2 * heads;
-        CK(cudaEventRecord(cur.free_ev, st));
-        CK(cudaStreamWaitEvent(ple_st, cur.free_ev, 0));
-        CK(cudaMemcpyAsync(cur.ids, buf.ple_ids + size_t(r2) * heads, size_t(n2) * sizeof(int),
-                           cudaMemcpyDeviceToHost, ple_st));
-        CK(cudaLaunchHostFunc(ple_st, ple_issue_cb, &cur.ops[rows2]));
-      }
+      if (c + 2 < n_chunks) CK(cudaEventRecord(cur.free_ev, st));
     }
     CK(cudaEventRecord(s->ple_side.join, ple_st));
     CK(cudaStreamWaitEvent(st, s->ple_side.join, 0));
