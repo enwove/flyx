@@ -4727,7 +4727,8 @@ int main(int argc, char** argv) {
   const std::string& dir = args[1];
   const std::string& backend = args[2];
   // "_nvfp4": the NVFP4 copy of the model; "_qwen3": the tiny Qwen3; "_llama": the tiny Llama (no q/k norms);
-  // "_window": a drafter that attends a sliding window of 8 (shorter than its block)
+  // "_window": a drafter that attends a sliding window of 8 (shorter than its block); "_causal": the same window,
+  // causal attention within the block
   const std::string variant = args.size() > 3 ? "_" + args[3] : "";
   const std::string reference = dir + "/golden" + variant + ".json";
   std::ifstream f(os::to_path(reference), std::ios::binary);

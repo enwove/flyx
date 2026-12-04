@@ -276,8 +276,8 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         float* q_g = df.dq + g * B * nh * hd;
         attn_prep(df.dproj + g * B * df.ld_dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w,
                   l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q_g, kvr, st);
-        attention(q_g, kvr, nh, nkv, hd, B, false, B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-                  df.dact + g * B * df.ld_dact, df.ld_dact, v.b.part, kRoundSplits, L, 0, b.window);
+        attention(q_g, kvr, nh, nkv, hd, B, b.causal, b.causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr,
+                  0, df.dact + g * B * df.ld_dact, df.ld_dact, v.b.part, kRoundSplits, L, 0, b.window);
       }
       gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
       for (size_t g = 0; g < n; ++g)
@@ -432,7 +432,7 @@ void run_batch(const BatchPass& bp) {
         mtp_members.push_back(idx);
         continue;
       }
-      // A grouped chain must use the same block size it uses alone. Noncausal attention can see later rows.
+      // A grouped chain must use the same block size it uses alone: attention both ways sees later rows.
       if (const auto* d = std::get_if<DFlashBlock>(ps.p->block[0]);
           d && d->groups() && df.dx && ps.p->nodes[0].arg0 < d->block && (!dflash_blk || dflash_blk == d)) {
         dflash_blk = d;

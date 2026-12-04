@@ -734,6 +734,8 @@ flyx_add_golden_test(golden_cpu_ref_llama_lora ARGS cpu_ref llama_lora)
 flyx_add_golden_test(golden_cpu_ref_gdn128 ARGS cpu_ref gdn128)
 # A DFlash2 drafter whose layers attend a sliding window (z-lab's 27B drafter's), shorter than its block here.
 flyx_add_golden_test(golden_cpu_ref_window ARGS cpu_ref window)
+# The same window with causal attention within the block (RadixArk's Qwen4-35B-A3B drafter's).
+flyx_add_golden_test(golden_cpu_ref_causal ARGS cpu_ref causal)
 # A DSpine drafter in place of DFlash2's (the whole battery: its rounds, oracle runs, rollback, sampling, ...), and one
 # whose layers attend a causal sliding window of 8 (the 27B's drafter's), shorter than its block.
 flyx_add_golden_test(golden_cpu_ref_dspine ARGS cpu_ref dspine)
@@ -913,6 +915,8 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_gdn128 ARGS cuda gdn128)
   flyx_add_golden_test(golden_cuda_gdn128_unfused ARGS cuda gdn128 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_window ARGS cuda window)
+  flyx_add_golden_test(golden_cuda_causal ARGS cuda causal)
+  flyx_add_golden_test(golden_cuda_causal_unfused ARGS cuda causal ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine ARGS cuda dspine)
   flyx_add_golden_test(golden_cuda_dspine_unfused ARGS cuda dspine ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_dspine_window ARGS cuda dspine_window)

@@ -307,8 +307,6 @@ def canonical_draft_config(sc: dict, target: dict | None) -> dict:
         raise ValueError(f"draft layer types {sorted(set(types))}: all full or all sliding with one window")
     if causal is None:
         causal = window > 0
-    if causal:
-        raise ValueError("causal DFlash2 layers are not supported (the block attends both ways)")
     if target is not None:
         if vocab != target["vocab"]:
             raise ValueError("drafter vocabulary differs from the target's")
@@ -324,6 +322,8 @@ def canonical_draft_config(sc: dict, target: dict | None) -> dict:
         "sel_rank": 0 if dflash else dc.get("selector_rank", 256),
         "sel_topk": 1 if dflash else dc.get("selector_top_k", 16),
         "window": window, "draft_from": 1, "sel_gate": not dflash,
+        # causal (RadixArk's Qwen4-35B-A3B drafter): each row of the block attends to the rows up to its own only
+        "causal": bool(causal),
         "target": {"hidden": target_hidden, "vocab": vocab,
                    "layers": target["layers"] if target else sc.get("num_target_layers")},
     }

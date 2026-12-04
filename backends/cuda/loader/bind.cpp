@@ -601,6 +601,7 @@ DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2
          "unsupported DFlash2 softcap mode");
   f.softcap = b.softcap;
   f.softcap_mode = b.softcap_mode;
+  f.causal = b.causal != 0;  // ABI 80
   f.conv_taps = b.conv_taps;
   f.conv_group = b.conv_group;
   f.sel_rank = b.sel_rank;
@@ -653,6 +654,7 @@ DFlashBlock dspine(WeightLoader& L, const flyx_model_desc& d, const flyx_dspine_
   DFlashBlock f = block_common(L, d, b, sm, dq, FLYX_BLOCK_DSPINE_LAYER, "DSpine",
                                [&](int j) -> const auto& { return d.blocks[b.first_layer + j].dspine_layer; });
   f.sel_topk = b.topk;
+  f.causal = true;
   // the walk scales the candidates' head rows by the final norm's weight alone (k_dspine_heads)
   expect(f.norm.offset == 0.f, "a DSpine final norm with an offset");
   int rows = 0;
@@ -1671,6 +1673,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           f.kv = state_of(sm.kv, x.kv, "K/V");
           f.fc = shape_lin_quant(d, o, {x.fc}, q);
           f.sel_topk = x.topk;
+          f.causal = true;
           f.dspine.code = x.code;
           f.dspine.rank = x.rank;
           for (int j = 0; j < x.layers; ++j) {
@@ -1683,6 +1686,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           }
         } else {
           const flyx_dflash2_block& x = b.dflash2;
+          f.causal = x.causal != 0;
           f.hidden = x.hidden;
           f.nh = x.n_heads;
           f.nkv = x.n_kv;

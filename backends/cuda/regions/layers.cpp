@@ -313,7 +313,7 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-    block_layer(s, b, l, kv.draft_ref(j), B, true, L, fused);  // causal within the block
+    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused);  // causal within the block
     // The bridge's write; the last one's rows before it, their rms and gate projections are what the walk redoes.
     const bool last = j == b.layers() - 1;
     dspine_normalize(s->dx, H, br.eps, B, s->dh, d.rms, st);
@@ -351,8 +351,8 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const auto& head = block<HeadBlock>(m, b.head);
   const KvBuf& kv = s->kv[size_t(b.kv)];
   // A chain wider than the block drafts from a wider block: width + 1 mask rows in one pass (basalt's wide block;
-  // the drafter attends within its block both ways, at any count); from the anchor's row (draft_from 0) every row
-  // drafts, so width rows.  Trees keep the block they were made for.
+  // the drafter attends within its block both ways, or causally, at any count); from the anchor's row (draft_from 0)
+  // every row drafts, so width rows.  Trees keep the block they were made for.
   const int off = b.draft_from;
   const int B = tree ? b.block : std::min(FLYX_MAX_ROWS, std::max(b.block, width + off));
   const int H = b.hidden;
@@ -360,10 +360,10 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j)
-    block_layer(s, b, block<DFlashLayer>(m, b.first_layer + j), kv.draft_ref(j), B, false, L, fused);
+    block_layer(s, b, block<DFlashLayer>(m, b.first_layer + j), kv.draft_ref(j), B, b.causal, L, fused);
   // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
-  // selector walk (or tree).  The block's layers above need all B rows (attention inside
-  // the block is not causal), the head only the rows whose drafts are used.
+  // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
+  // used.
   const int nr = std::min(width, B - off);
   rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
   draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);

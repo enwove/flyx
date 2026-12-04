@@ -50,8 +50,9 @@ extern "C" {
  * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto).
  * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling.
  * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it).
- * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime). */
-#define FLYX_BACKEND_ABI_VERSION 79u
+ * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
+ * ABI 80: flyx_dflash2_block::causal (a DFlash2 block whose rows attend causally within it). */
+#define FLYX_BACKEND_ABI_VERSION 80u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -500,8 +501,8 @@ typedef enum {
 
 /* DFlash2 block drafter (python/reference/flyx_ref/draft.py): `block`
  * rows (the anchor, then mask_token) through its layers, attending to the
- * context K/V and to each other (not causal; with a window, only to the
- * positions less than `window` from their own), then per row norm, the head's
+ * context K/V and to each other (both ways unless causal; with a window, only
+ * to the positions less than `window` from their own), then per row norm, the head's
  * top sel_topk, and the selector walk (sel_hid, sel_pred, sel_succ).  Its
  * context: fc(the residual rows tapped at n_taps points, side by side) ->
  * hidden_norm -> each layer's k (k_norm, rope) and v into its cache.  The
@@ -513,7 +514,11 @@ typedef enum {
  * precision hint beside a target of float weights).  ABI 52: the
  * selector optional (sel_rank 0: sel_pred, sel_succ and sel_hid are -1, the
  * walk takes the head's top sel_topk by their logits alone; DFlash: one, each
- * row's best). */
+ * row's best).  ABI 80: causal (nonzero: each row of the block attends to the
+ * context and to the block's rows up to its own, never to a later one, within
+ * the window as above; its convolutions are causal either way, so no row then
+ * reads a row after it and a block of fewer rows drafts the same first
+ * drafts). */
 typedef struct {
   int32_t hidden, n_heads, n_kv, head_dim, inter;
   int32_t block, mask_token, n_taps, conv_taps, conv_group, sel_rank, sel_topk;
@@ -528,6 +533,7 @@ typedef struct {
   int32_t softcap_mode;                /* ABI 46: flyx_dflash2_softcap_mode */
   int32_t draft_from;                  /* ABI 49: the block's first row that drafts: 1, or 0 (the anchor's) */
   int32_t q8_weights;                  /* ABI 49: beside float target weights, 0: backend chooses, 1: request Q8_0 */
+  int32_t causal;                      /* ABI 80: nonzero, the block's rows attend causally (see above) */
 } flyx_dflash2_block;
 
 /* A DFlash2 layer: attention (q, k, v, o; q/k norms; rotary on all dims) and

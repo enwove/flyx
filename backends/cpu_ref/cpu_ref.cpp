@@ -1058,7 +1058,8 @@ void draft_block(RefSeq* s, const flyx_dflash2_block& d, int width) {
   Vec x;
   embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x);
   for (int j = 0; j < d.layers; ++j)
-    block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B, false, x);
+    block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B,
+                d.causal != 0, x);
   const auto& head = M->block(d.head).head;
   const int V = head.vocab_out > 0 ? head.vocab_out : head.vocab;  // the candidates: no padding row
   const int K = d.sel_topk, Rk = d.sel_rank;
