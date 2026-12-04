@@ -50,8 +50,9 @@ extern "C" {
  * ABI 76: flyx_open_options::round_rows (expected decode rows per round for drafter-aware expert_path=auto).
  * ABI 77: flyx_attn_block::yarn for rotary frequency and attention scaling.
  * ABI 78: flyx_device_info::display and mem_card (the card as a repository's flyx-tiers.json names it).
- * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime). */
-#define FLYX_BACKEND_ABI_VERSION 79u
+ * ABI 79: flyx_model_desc::instance (what a backend read from a model's weights is kept for its lifetime).
+ * ABI 80: optional flyx_backend_api::vision_room. */
+#define FLYX_BACKEND_ABI_VERSION 80u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1768,6 +1769,11 @@ typedef struct flyx_backend_api {
    * A prefill loan's lend, workspace and return then neither free nor take device memory.  Returns 0, negative on
    * error.  NULL: memory is freed and taken as pages move. */
   int (*keep_lent_pages)(flyx_bmodel* m, int32_t on);
+  /* ABI 80: optional.  The most patches of one image (one grid) encode_vision encodes on this vision plan now, by the
+   * device memory its buffers would take there and what it may take (CUDA: the prefill workspace it borrows, and free
+   * memory past the floor device_malloc keeps): 0 with *out_patches set (0: none fits).  A caller encodes an image at
+   * fewer patches rather than have it refused.  NULL: no bound but the plan's rows. */
+  int (*vision_room)(flyx_plan* vision_plan, int32_t* out_patches);
 } flyx_backend_api;
 
 typedef const flyx_backend_api* (*flyx_backend_entry_fn)(void);

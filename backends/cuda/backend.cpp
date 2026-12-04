@@ -105,6 +105,18 @@ void device_room(size_t bytes, size_t floor) {
 #endif
 }
 
+size_t device_spare(size_t floor) {
+  size_t free = 0, total = 0;
+#if defined(_WIN32)
+  if (!gpu_memory(&free, &total)) CK(cudaMemGetInfo(&free, &total));
+  return free > floor ? free - floor : 0;
+#else
+  (void)floor;
+  CK(cudaMemGetInfo(&free, &total));
+  return free;
+#endif
+}
+
 void* device_malloc(size_t bytes) {
   device_room(bytes, kPagedFloor);
   char m[240];
@@ -1650,7 +1662,7 @@ const flyx_backend_api kApi = {
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
-    keep_lent_pages,
+    keep_lent_pages, vision_room,
 };
 
 }  // namespace flyx::cuda

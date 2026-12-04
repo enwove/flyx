@@ -3240,6 +3240,7 @@ const flyx_backend_api kApi = {
     nullptr,  // qsa_fetch_rate: no host store
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     nullptr,  // keep_lent_pages: it moves no pages
+    nullptr,  // vision_room: its buffers are host memory
 };
 
 }  // namespace

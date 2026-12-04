@@ -5763,33 +5763,67 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   rgb.sha256 = img.sha256;
 
   interfaces::PreparedMedia pm;
-  if (!model_->vision()->preprocess(rgb, max_tokens, &pm, err)) {
+  auto prepare = [&](int budget) {
+    if (!model_->vision()->preprocess(rgb, budget, &pm, err)) return false;
+    if (pm.n_patches <= 0 || pm.patch_dim <= 0 || pm.tokens.empty() || pm.n_embeds <= 0) {
+      *err = "vision preprocess produced empty output";
+      return false;
+    }
+    return true;
+  };
+  if (!prepare(max_tokens)) {
     if (client_error) *client_error = true;
     return false;
   }
-  if (pm.n_patches <= 0 || pm.patch_dim <= 0 || pm.tokens.empty() || pm.n_embeds <= 0)
-    return fail_client("vision preprocess produced empty output");
+  const int asked_tokens = pm.n_embeds;
+  // The image takes no more patches than the encoder's buffers hold now (vision_room: the prefill workspace it borrows
+  // and the device's free memory), so a long context's load encodes it at fewer tokens instead of failing the request.
+  // The patches follow the tokens (the adapters keep both to the budget), so the budget that leaves `room` patches is
+  // the tokens in that proportion, one fewer at least: each pass takes fewer.
+  auto room_now = [&]() -> int64_t {
+    int32_t room = 0;
+    return api_->vision_room && api_->vision_room(plans_.vision, &room) == 0 ? room : INT64_MAX;
+  };
+  auto fit_to = [&](int64_t room) {
+    while (pm.n_patches > room && pm.n_embeds > 1) {
+      const int64_t budget = std::min<int64_t>(pm.n_embeds - 1, int64_t(pm.n_embeds) * room / pm.n_patches);
+      if (!prepare(int(std::max<int64_t>(1, budget)))) return false;
+    }
+    return true;
+  };
+  int64_t room = room_now();
+  if (!fit_to(room)) return fail_internal(*err);
   const double t_pre = os::now_ms();
 
-  flyx_vision_input vi{};
-  vi.patches = pm.patches.data();
-  vi.n_patches = pm.n_patches;
-  vi.patch_dim = pm.patch_dim;
-  vi.grid_thw = pm.grid_thw.empty() ? nullptr : pm.grid_thw.data();
-  vi.n_grids = static_cast<int32_t>(pm.grid_thw.size() / 3);
-  vi.cu_seqlens = pm.cu_seqlens.size() >= 2 ? pm.cu_seqlens.data() : nullptr;
-  vi.n_segs = pm.cu_seqlens.size() >= 2 ? static_cast<int32_t>(pm.cu_seqlens.size() - 1) : 0;
-
-  const int expected_rows = pm.n_embeds;
   const int out_h = model_->vision()->out_hidden() > 0 ? model_->vision()->out_hidden() : model_->desc().hidden;
   auto cv = std::make_shared<vision::CachedVision>();
-  cv->embeds.resize(size_t(expected_rows) * size_t(out_h));
   int32_t got_rows = 0;
-  if (api_->encode_vision(plans_.vision, &vi, cv->embeds.data(), expected_rows, &got_rows) != 0)
-    return fail_internal(std::string("encode_vision: ") + api_->last_error());
-  if (got_rows != expected_rows)
+  for (;;) {
+    flyx_vision_input vi{};
+    vi.patches = pm.patches.data();
+    vi.n_patches = pm.n_patches;
+    vi.patch_dim = pm.patch_dim;
+    vi.grid_thw = pm.grid_thw.empty() ? nullptr : pm.grid_thw.data();
+    vi.n_grids = static_cast<int32_t>(pm.grid_thw.size() / 3);
+    vi.cu_seqlens = pm.cu_seqlens.size() >= 2 ? pm.cu_seqlens.data() : nullptr;
+    vi.n_segs = pm.cu_seqlens.size() >= 2 ? static_cast<int32_t>(pm.cu_seqlens.size() - 1) : 0;
+    cv->embeds.assign(size_t(pm.n_embeds) * size_t(out_h), 0.0f);
+    const int rc = api_->encode_vision(plans_.vision, &vi, cv->embeds.data(), pm.n_embeds, &got_rows);
+    if (rc == 0) break;
+    // Short of memory all the same (taken since it was measured): measured again, and half the patches where that
+    // says they still fit.
+    if (rc != FLYX_ERR_OOM || pm.n_embeds <= 1)
+      return fail_internal(std::string("encode_vision: ") + api_->last_error());
+    room = std::min<int64_t>(room_now(), pm.n_patches / 2);
+    if (!fit_to(room)) return fail_internal(*err);
+  }
+  if (got_rows != pm.n_embeds)
     return fail_internal("encode_vision: produced " + std::to_string(got_rows) + " rows, expected " +
-                         std::to_string(expected_rows));
+                         std::to_string(pm.n_embeds));
+  if (pm.n_embeds < asked_tokens)
+    log::warn("flyx: image %dx%d encoded at %d of %d tokens: the vision encoder's buffers hold %lld patches now "
+              "(the prefill workspace and free GPU memory)",
+              rgb.width, rgb.height, pm.n_embeds, asked_tokens, static_cast<long long>(room));
   if (opt_.verbose) {
     const double t_end = os::now_ms();
     log::info("flyx: vision encode %dx%d -> %d patches -> %d tokens: %.1f ms (preprocess %.1f ms, ViT %.1f ms)",
