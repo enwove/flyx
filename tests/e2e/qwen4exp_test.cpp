@@ -1872,8 +1872,9 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   }
 }
 
-// Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
-// serialization path) produce the exact tokens single-session execution produces (Gate 4).
+// Two concurrent sessions launched together through api->launch_batch produce the exact tokens single-session
+// execution produces (Gate 4): on one residual stream through runner.cpp's serialization path (its MoE, QSA and PLE
+// layers), between hyper-connections in a round of both (regions/batch_hc.cpp).
 void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
   for (const char* name : {"qwen4_plain_moe", "qwen4_plain", "qwen4_moe"}) {
     const std::string stem = dir + "/" + name;

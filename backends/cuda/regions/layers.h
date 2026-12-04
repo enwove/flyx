@@ -154,10 +154,10 @@ bool gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
-// The round's tables for those launches, an entry a row for each ShortConv state (the state of a relative attention
-// block's visit: its K/V cache too): written for this round's sequences and sent to the device on the batch's stream
-// ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and seqs_dev name them.
-// Nothing where the model has none (BatchRounds::seq_dev).
+// The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a
+// relative attention block's visit: its K/V cache too): written for this round's sequences and sent to the device on
+// the batch's stream ahead of the round (launch_batch, before the round's kernels or its graph); bp->seqs and
+// seqs_dev name them.  Nothing where the model has none (BatchRounds::seq_dev).
 void seq_tables(BatchRounds& B, BatchPass* bp);
 // The stack of a shared round: the layers a round of several sequences runs on every row at once in one pass of
 // all its rows (SharedRows::all), and the drafter beside them.  A stack's hooks are one of these, in a file of its
