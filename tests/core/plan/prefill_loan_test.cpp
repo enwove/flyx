@@ -383,6 +383,25 @@ void test_pass_times_and_bounds() {
   }
 }
 
+void test_minimum_gain_precedes_tie_break() {
+  LoanRequest req = flash_next_request(1024);
+  req.shape.expert_bytes = 0;
+  req.free_vram = 512;
+  req.workspace_at = [](int rows) { return uint64_t(rows); };
+  req.link.shrink = {1e12, 0.0};
+  req.link.grow = {1e12, 0.0};
+  req.workspace.alloc = {};
+  req.workspace.free = {};
+  PassTimes times;
+  times.add({256, 140, 25.0}, true);
+  times.add({512, 140, 49.9}, true);
+  times.add({1024, 139, 99.4}, true);
+  req.pass_times = &times;
+  const LoanChoice c = plan_prefill_loan(req);
+  CHECK(c.go && c.rows == 1024 && c.candidates.size() == 1,
+        "a 0.2% saving cannot win the tie-break against a 0.6% saving");
+}
+
 // Qwen3.8 Flash-Next UD-IQ2_XS, 31,078-token prompt, RTX 5070 Ti on PCIe 5 (54.5 GB/s): the request plan's 4,096-row
 // passes at 86 experts a layer, measured from position 0 at 2,066 ms (compute: the link is 375 ms), an 8,192-row pass
 // at 40 experts at 4,505 ms.  A row costs more in the wider pass, so no loan, however cheap its moves (PR #142 round
@@ -503,6 +522,7 @@ int main() {
   test_alloc_free_overhead_rejects_unprofitable_loan();
   test_host_budget_and_vmm_plateau();
   test_k_joint_tie_boundary();
+  test_minimum_gain_precedes_tie_break();
   test_pass_times_and_bounds();
   test_compute_bound_base();
   test_link_bound_base();

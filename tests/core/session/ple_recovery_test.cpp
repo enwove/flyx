@@ -7,6 +7,7 @@
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "core/exec/generation.h"
+#include "core/interfaces/options.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -77,6 +78,28 @@ void budget_boundaries() {
     check(!cuda::ple_fits_gpu(required - 1, total, weights, 131072, 8192), "one byte short falls back");
   }
   check(!cuda::ple_fits_gpu(UINT64_MAX, UINT64_MAX, 1, UINT64_MAX, 2), "oversized K/V does not wrap");
+
+  // Off the GPU: a whole table on the host only where it fits the host room and the pinned memory the plan's pinned
+  // pages leave.  The owner's 16 GB card and 32 GB desktop with Qwen4-35B-A3B UD-IQ4_XS: an 11.52 GB table, 6.63 GB of
+  // pinned expert pages, Windows' page-locked budget 15.92 GB less its reserve; 12.4 GB of host room left.
+  constexpr uint64_t gb = 1000000000ull;
+  const uint64_t table = 11520 * (gb / 1000), experts = 6630 * (gb / 1000), budget = 14920 * (gb / 1000);
+  const uint64_t room = cuda::ple_pinned_room(budget, 0, experts);
+  check(room == budget - experts, "the experts' pinned pages come out of the table's pinned room");
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HYBRID,
+        "a table past the pinned room is read from its file, through its row cache");
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 0, room) == FLYX_PLE_DISK,
+        "and without a row cache, from its file alone");
+  check(interfaces::host_ple_placement(table, false, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HOST,
+        "a table with no file to read stays whole on the host");
+  check(interfaces::host_ple_placement(table, true, table, 0, cuda::ple_pinned_room(budget, 0, 0)) == FLYX_PLE_HOST,
+        "with no pinned experts it fits both rooms whole");
+  check(interfaces::host_ple_placement(table, true, table - 1, 0, UINT64_MAX) == FLYX_PLE_DISK,
+        "the host room still bounds it where no pinned budget does");
+  check(cuda::ple_pinned_room(UINT64_MAX, 0, experts) == UINT64_MAX, "no pinned budget: no pinned bound");
+  check(cuda::ple_pinned_room(budget, experts, experts) == budget, "pins the open releases come back first");
+  check(cuda::ple_pinned_room(budget, 0, UINT64_MAX) == 0, "owing more than the budget leaves none");
+  check(cuda::ple_pinned_room(UINT64_MAX - 1, UINT64_MAX, 0) == UINT64_MAX - 1, "released pins do not wrap");
 }
 
 bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {

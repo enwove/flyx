@@ -616,14 +616,10 @@ bool WeightLoader::packable(int w) const {
 bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   if (ws.empty()) return false;
   const int w0 = ws[0];
-  const bool p0 = packable(w0);
-  const auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool f0 = is_fp4(w0);
-  const int64_t K0 = t(w0)->shape[1];
+  t(w0);
   for (int w : ws) {
-    if (t(w)->ndim != 2 || t(w)->shape[1] != K0) return false;
-    if (packable(w) != p0 || is_fp4(w) != f0) return false;
-    if (p0 && weights_[w].activations != weights_[w0].activations) return false;
+    t(w);
+    if (!linear_stack_compatible(weights_[w0], weights_[w], m_->opt.packed_blocks)) return false;
   }
   return true;
 }
@@ -711,6 +707,9 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
   const bool fp4 = major == kFp4;
   if (!fp4) {
+    if (K0 <= 0 || K0 % 8 != 0)
+      throw std::runtime_error(std::string(t(ws[0])->name) + ": CUDA GEMM requires K (" + std::to_string(K0) +
+                               ") to be a positive multiple of 8");
     L.w = (!any_order && ws.size() == 1) ? mat(ws[0]) : stack(ws, rows_out, orders);
     if (rows_out && !any_order && ws.size() == 1) *rows_out = int(t(ws[0])->shape[0]);
     if (!any_order) lins_[ws] = L;

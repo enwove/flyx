@@ -83,7 +83,8 @@ void OffloadRuntime::init_experts(flyx_bmodel* m, const OffloadPlan& plan) {
   w->stats.profile = m->opt.profile;
   if (w->stats.profile)
     for (auto& event : w->timer) event.create(cudaEventDefault);
-  if (shape.bank_bytes) w->staging.allocate(m, {shape.slot_bytes(0), shape.slot_bytes(1)}, shape.bounce, &w->pool);
+  if (shape.bank_bytes)
+    w->staging.allocate(m, {shape.slot_bytes(0), shape.slot_bytes(1), shape.slot_bytes(2)}, shape.bounce, &w->pool);
   w->resident_ids = m->alloc<int>(shape.pairs);
   if (shape.bank_bytes && m->opt.expert_adapt) {
     // A layer's visits a token (expert_cold_routes): every MoE block on its weights, though only its first is placed
@@ -282,8 +283,9 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
     // Routes of the load's calibration passes only (raw API, before any request): an engine with a drafter times
     // other passes than plain decoding's, and on the CPU an expert's arithmetic depends on where it is, so they
     // must not move one (Gate 4).
-    for (auto& [_, p] : ws.placements)
-      CK(cudaMemset(p.counts, 0, p.order.counts.size() * sizeof(uint32_t)));
+    clear_calibration_routes(
+        ws.placements, [](auto& p) { CK(cudaMemset(p.counts, 0, p.order.counts.size() * sizeof(uint32_t))); },
+        [&] { CK(cudaEventRecord(ws.ready, nullptr)); });  // The next pass writes counts on a non-blocking stream.
     ws.pending_counts = false;
     return;
   }

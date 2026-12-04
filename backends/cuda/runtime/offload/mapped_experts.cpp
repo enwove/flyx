@@ -92,8 +92,8 @@ void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
   }
 }
 
-void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 2>& slots) {
-  std::array<uint8_t*, 2> backing{};
+void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots) {
+  std::array<uint8_t*, 3> backing{};
   for (size_t i = 0; i < slots.size(); ++i) {
     backing[i] = static_cast<uint8_t*>(expert_pages(slots[i], slots[i], &prefill_backing_[i]));
     if (backing[i]) model->bytes = size_add(model->bytes, slots[i]);
@@ -104,7 +104,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
     for (int k = 0; k < 3; ++k) {
       if (k == 1 && !pair.separate) continue;
       auto& projection = k == 0 ? pair.gate : k == 1 ? pair.up : pair.down;
-      const size_t i = size_t(prompt_slot(pair.separate, k));
+      const size_t i = size_t(prompt_slot(pair.separate, k, slots[2] != 0));
       auto& mat = projection.prompt = projection.mat;
       size_t first = 0;
       auto bind = [&](auto& ptr, size_t bytes, size_t index) {
@@ -143,20 +143,24 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
 
 void ExpertAddressSpace::hold_prefill(const MoeBlock& f, cudaStream_t stream) {
   release_prefill();
-  if (f.mapped->separate) return;
-  hold_.pipe = std::make_unique<StagingRing<2>::Pipeline>(prefill_ring_, stream);
-  hold_.pair = f.mapped;
-  for (int i = 0; i < 2; ++i) {
-    const auto& projection = i ? f.mapped->down : f.mapped->gate;
-    hold_.pipe->enqueue_with(size_t(i), [&](uint8_t*, size_t, cudaStream_t copy) {
+  const bool separate = f.mapped->separate;
+  if (separate && !prefill_ring_.capacity(2)) return;
+  PrefillHold hold;
+  hold.pipe = std::make_unique<StagingRing<3>::Pipeline>(prefill_ring_, stream);
+  hold.pair = f.mapped;
+  for (int k = 0; k < 3; ++k) {
+    if (k == 1 && !separate) continue;
+    const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
+    hold.pipe->enqueue_with(size_t(prompt_slot(separate, k, true)), [&](uint8_t*, size_t, cudaStream_t copy) {
       for (const auto& plane : projection.planes) plane.upload(copy);
     });
   }
+  hold_ = std::move(hold);
 }
 
 void ExpertAddressSpace::release_prefill() {
   if (hold_.pipe)
-    for (size_t i = 0; i < 2; ++i)
+    for (size_t i = 0; i < 3; ++i)
       if (hold_.pipe->pending(i)) hold_.pipe->release(i);
   hold_ = {};
 }
@@ -170,13 +174,13 @@ void ExpertAddressSpace::prefill(const Pass& ps, const MoeBlock& f, const MoeScr
   int grouped = 0;
   // A layer-major pass's sub-pass (hold_prefill): the projections already staged for the node, the slots released
   // after the last sub-pass's use.
-  const bool held = !separate && hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
+  const bool held = hold_.pair == f.mapped && hold_.pipe && ps.sub >= 0;
   for (int k = 0; k < 3; ++k) {
     if (k == 1 && !separate) continue;
     const auto& projection = k == 0 ? f.mapped->gate : k == 1 ? f.mapped->up : f.mapped->down;
-    const size_t slot = size_t(prompt_slot(separate, k));
+    const size_t slot = size_t(prompt_slot(separate, k, prefill_ring_.capacity(2) != 0));
     const auto& mat = projection.prompt;
-    std::optional<StagingRing<2>::Lease> lease;
+    std::optional<StagingRing<3>::Lease> lease;
     if (held) {
       if (!hold_.waited[slot]) hold_.pipe->wait(slot);
       hold_.waited[slot] = true;
@@ -1686,6 +1690,7 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     return;
   }
   const MappedExpertPair* widest_layer = nullptr;
+  int max_down_I = 0;
   {
     std::unique_lock pages(pages_mu_);
     std::lock_guard lock(mutex_);
@@ -1757,22 +1762,19 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
         const ExpertMat& d = layer.down.mat;
         const bool down_nvfp4 = !d.packed() && d.q && d.s && rounds == kNvfp4RoundsQ8;
         const int down_dtype = d.packed() ? d.blk.dtype : down_nvfp4 ? FLYX_DT_GGML_NVFP4 : 0;
+        const bool down_ok = down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0 ||
+                             down_dtype == FLYX_DT_GGML_Q4_K || down_dtype == FLYX_DT_GGML_IQ3_XXS;
+        const int down_align = (down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) ? 32 : 256;
         const int I = layer.separate ? g.N : g.N / 2;
-        if ((down_dtype == FLYX_DT_GGML_NVFP4 || down_dtype == FLYX_DT_GGML_Q8_0) &&
-            (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 && I % 32 == 0 &&
-            I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
+        if (down_ok && (down_nvfp4 || (d.packed() && d.blk.q8)) && (layer.separate || g.N == 2 * I) && I > 0 &&
+            I % down_align == 0 && I <= kCpuGateUpMaxK && grant_mat(d, &layer.down_cpu_scales)) {
           layer.hybrid_down = true;
-          hybrid_down_ = true;
-          hybrid_N_ = std::max(hybrid_N_, d.N);
+          max_down_I = std::max(max_down_I, I);
         }
       }
       auto& h = histograms_.at(layer.weights);
       if (!h.cpu_ok) h.cpu_ok = model->alloc<uint8_t>(h.order.slot.size());
       layer.cpu_ok = h.cpu_ok;
-      if (layer.hybrid_down) {
-        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
-        layer.cpu_ok_down = h.cpu_ok_down;
-      }
       publish_residency(layer.weights, h);
       const int gu_N = layer.separate ? 2 * g.N : g.N;
       hybrid_K_ = std::max(hybrid_K_, layer.hidden);
@@ -1786,6 +1788,26 @@ void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
     if (verbose_) std::fprintf(stderr, "flyx-cuda: hybrid cold experts: no layer the CPU computes\n");
     hybrid_.reset();
     return;
+  }
+  if (max_down_I > 0) {
+    if (hybrid_->reserve_whole(max_down_I)) {
+      hybrid_down_ = true;
+      model->host_bytes = size_add(model->host_bytes, hybrid_whole_scratch_bytes(max_down_I));
+      std::unique_lock pages(pages_mu_);
+      std::lock_guard lock(mutex_);
+      for (auto& layer : pairs_) {
+        if (!layer.hybrid_down) continue;
+        auto& h = histograms_.at(layer.weights);
+        if (!h.cpu_ok_down) h.cpu_ok_down = model->alloc<uint8_t>(h.order.slot.size());
+        layer.cpu_ok_down = h.cpu_ok_down;
+        publish_residency(layer.weights, h);
+        hybrid_N_ = std::max(hybrid_N_, layer.down.mat.N);
+      }
+    } else {
+      for (auto& layer : pairs_) layer.hybrid_down = false;
+      if (verbose_)
+        std::fprintf(stderr, "flyx-cuda: whole-expert hybrid scratch unavailable; keeping gate|up hand-off\n");
+    }
   }
   const char* isa_name = isa == CpuIsa::avx512 ? "AVX-512" : isa == CpuIsa::avx2 ? "AVX2" : "scalar";
   // The table a visit's take stays within, and the online share's start (of 255): by default every candidate within
@@ -1970,6 +1992,7 @@ const char* hybrid_type_name(int dtype) {
     case FLYX_DT_GGML_IQ2_XS: return "IQ2_XS";
     case FLYX_DT_GGML_IQ2_S: return "IQ2_S";
     case FLYX_DT_GGML_IQ3_XXS: return "IQ3_XXS";
+    case FLYX_DT_GGML_Q4_K: return "Q4_K";
     case FLYX_DT_GGML_Q8_0: return "Q8_0";
     case FLYX_DT_GGML_NVFP4: return "NVFP4";
     default: return "?";
@@ -2480,13 +2503,14 @@ HybridTake ExpertAddressSpace::calibrate_take(flyx_bmodel* model, const MappedEx
     void* mapped = nullptr;
     CK(cudaHostGetDevicePointer(&mapped, box, 0));
     if (mapped != box) throw std::runtime_error("hybrid calibration: mapped host memory at another device address");
-    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+    box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+    box->ld_out = layout.ld_out;
     box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
     box->doorbell = box->ticket = 0;
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Launch L{st, nullptr, &model->opt.kernels, nullptr, nullptr};
     L.round_rows = true;
-    moe_stage_q8(x, K, K, rows, sc, false, st);
+    moe_stage_q8(x, K, K, rows, sc, moe_q8_mins(g) || (up && moe_q8_mins(*up)), st);
     CK(cudaStreamSynchronize(st));
     hybrid_->add(box);
     registered = true;

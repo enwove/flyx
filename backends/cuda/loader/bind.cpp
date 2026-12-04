@@ -38,9 +38,7 @@ void expect(bool ok, const std::string& what) {
 // (resolve_nvfp4_decode: the q8 rounds, the exact SiTU and the CPU path in the GPU's order give the GPU's bits at every
 // placement), unless expert_split_strict asks for the report before q8x.
 bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const OffloadPlan& plan) {
-  if (bo.expert_split_strict || nvfp4_rounds_of(bo.kernels) != kNvfp4RoundsQ8 || bo.kernels.moe_situ != kSituExact ||
-      !bo.cpu_uses_gpu_order() || !nvfp4_expert_file(d))
-    return true;
+  if (bo.expert_split_strict || !cpu_path_bit_identical(d, bo)) return true;
   for (int i = 0; i < d.n_weights; ++i) {
     if (!plan.experts[i] || plan.hot[i] >= d.weights[i].t->shape[0]) continue;
     const auto& w = d.weights[i];
@@ -338,7 +336,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   a.mrope_section[1] = b.mrope_section[1];
   a.mrope_section[2] = b.mrope_section[2];
   a.mrope_interleaved = b.mrope_interleaved;
-  rope_register(a.theta, a.rot);  // attn_prep's rotary factors, once
+  a.yarn = RopeYaRN::from(b.yarn);
+  if (a.yarn.active())
+    expect(std::isfinite(a.yarn.factor) && a.yarn.orig_ctx > 0 && std::isfinite(a.yarn.beta_fast) &&
+               a.yarn.beta_fast > 0.0 && std::isfinite(a.yarn.beta_slow) && a.yarn.beta_slow > 0.0 &&
+               std::isfinite(a.yarn.attn_factor) && a.yarn.attn_factor > 0.0 &&
+               std::isfinite(a.yarn.ext_factor) && a.yarn.ext_factor >= 0.0,
+           "invalid YaRN rotary scaling parameters");
+  rope_register(a.theta, a.rot, a.yarn);  // attn_prep's rotary factors, once
   a.gate = b.gate != FLYX_GATE_NONE;
   a.body_only = b.body_only != 0;
   a.norm = a.body_only ? Norm{} : norm(L, b.norm);
@@ -1898,6 +1903,12 @@ const char* held_precision(const std::vector<const Lin*>& lins) {
 }
 
 
+DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options) {
+  return resolve_hc_quant(options, options.packed_blocks && options.hc_quant < 0
+                                       ? target_quant(d, draft, options.packed_blocks)
+                                       : TargetQuant::kFloat);
+}
+
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -1951,7 +1962,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
 
   auto offload = plan_offload(d, m->opt);
-  if (offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload)) say_cpu_path(offload.cpu_why);
+  m->layer_major_model_refusal = offload.layer_major_refusal;
+  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
+  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
   const auto& streamed = offload.stream.blocks;
   if (!streamed.empty() || offload.cold.pairs || offload.direct) m->offload = std::make_unique<OffloadRuntime>();
   std::unique_ptr<WeightLoader> streaming;
@@ -1972,6 +1985,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   }
   if (carve.left) carve.next = m->alloc<bf16>(carve.left);
 
+  std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
+  const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
+  uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (an embedding in host memory)
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
@@ -1989,6 +2005,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         // Every kernel that reads the table gathers the rows of a pass's tokens, a few kilobytes: a table no head
         // reads stays in host memory and frees its size on the GPU, unless the GPU has room (embed=auto, open_model).
         const bool host = m->opt.embed == 1 && !head_reads(d, b.embed.table);
+        const uint64_t pinned_before = m->pinned_bytes;
         try {
           if (L.packable(b.embed.table)) e.blk = host ? L.pack_host(b.embed.table) : L.pack(b.embed.table);
           else e.table = host ? L.mat_host(b.embed.table) : L.mat(b.embed.table);
@@ -1999,6 +2016,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
           throw std::runtime_error(std::string("the embedding in host memory: ") + err.what() +
                                    " (backend option embed=gpu keeps it on the GPU)");
         }
+        unplanned_pins += m->pinned_bytes - pinned_before;
         put_block(m, i, std::move(e));
         break;
       }
@@ -2012,7 +2030,8 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         p.stride = size_t(t.nbytes / t.shape[0]);
         expect(t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ||
                    t.dtype == FLYX_DT_F8E4M3 || t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 ||
-                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL,
+                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL ||
+                   t.dtype == FLYX_DT_GGML_Q5_1 || t.dtype == FLYX_DT_GGML_Q4_1,
                "unsupported packed PLE table dtype");
         auto upload = [&](const uint64_t* src, int count) {
           auto* dst = m->alloc<uint64_t>(count);
@@ -2027,23 +2046,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
           L.upload_staged(data, t.data, t.nbytes);
           p.table = data;
         } else {
-          const uint64_t limit = host_pinned_budget();
-          if (m->ple_placement == FLYX_PLE_HOST && m->host_bytes < limit && t.nbytes <= limit - m->host_bytes) {
-            void* host = nullptr;
-            if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
-              m->host_allocs.push_back(host);
-              void* mapped = nullptr;
-              CK(cudaHostGetDevicePointer(&mapped, host, 0));
-              std::memcpy(host, t.data, t.nbytes);
-              p.table = static_cast<uint8_t*>(mapped);
-              m->host_bytes += t.nbytes;
-            } else
-              cudaGetLastError();
-          }
-          if (!p.table) {
-            p.store = std::make_shared<backends::PackedRows>(t, m->ple_placement, m->ple_hot_bytes, 0);
-            m->host_bytes += p.store->storage_bytes();
-          }
+          host_ple.push_back(i);  // its storage once the target's expert pages hold their pinned memory (below)
         }
         p.key = L.lin(b.ple.key);
         p.value = L.lin(b.ple.value);
@@ -2055,7 +2058,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
         break;
       }
       case FLYX_BLOCK_HC:
-        put_block(m, i, bind_hc(L, b.hc, hc_dq));
+        put_block(m, i, bind_hc(layers, b.hc, hc_dq));
         break;
       case FLYX_BLOCK_HEAD: {
         HeadBlock h;
@@ -2113,6 +2116,51 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times) {
   if (streaming) {
     streaming->finish();
     m->offload->layers()->allocate(m);
+  }
+  // A PLE table off the GPU.  Whole on the host it is pinned for the kernels to read its rows in place, out of the
+  // page-locked memory the plan's pinned pages leave (ple_pinned_room, as the estimate chose): the experts' are taken
+  // above, a drafter's still owed.  Short of that, auto's table is read from its file on demand (host_ple_placement:
+  // rather than a pageable copy of its size); one the options keep on the host, or with no file, is copied whole.
+  for (const int i : host_ple) {
+    auto& p = block<PleBlock>(m, i);
+    const auto& t = *L.t(d.blocks[i].ple.table);
+    const uint64_t pinned_since = m->pinned_bytes - std::min<uint64_t>(m->pinned_bytes, pinned_before_bind);
+    const uint64_t taken = pinned_since - std::min(pinned_since, unplanned_pins);
+    const uint64_t owed = offload.pinned_bytes - std::min<uint64_t>(offload.pinned_bytes, taken);
+    // A budget the options fix (pinned_host_mb) is not net of what this model pinned; the live one is.
+    const uint64_t pinned_room = ple_pinned_room(
+        query_pinned_budget(m->opt), 0, m->opt.pinned_host_mb >= 0 ? size_add(m->pinned_bytes, owed) : owed);
+    int placement = m->ple_placement;
+    if (placement == FLYX_PLE_HOST && t.nbytes <= pinned_room) {
+      void* host = nullptr;
+      if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
+        m->host_allocs.push_back(host);
+        void* mapped = nullptr;
+        CK(cudaHostGetDevicePointer(&mapped, host, 0));
+        std::memcpy(host, t.data, t.nbytes);
+        p.table = static_cast<uint8_t*>(mapped);
+        m->host_bytes += t.nbytes;
+        m->pinned_bytes += t.nbytes;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (!p.table) {
+      if (placement == FLYX_PLE_HOST && m->ple_auto)
+        placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
+      p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0);
+      m->host_bytes += p.store->storage_bytes();
+    }
+    if (m->verbose) {
+      const char* where = p.table                         ? "pinned host memory, its rows read in place"
+                          : placement == FLYX_PLE_HOST    ? "a pageable copy in host memory"
+                          : placement == FLYX_PLE_HYBRID ? "its file, rows read on demand through a row cache"
+                                                          : "its file, rows read on demand";
+      const std::string room = pinned_room == UINT64_MAX ? "unbounded" : std::to_string(pinned_room / 1000000) + " MB";
+      std::fprintf(stderr, "flyx-cuda: n-gram table %.2f GB in %s (%.2f GB of host memory; pinned room left %s)\n",
+                   double(t.nbytes) / 1e9, where, double(p.table ? t.nbytes : p.store->storage_bytes()) / 1e9,
+                   room.c_str());
+    }
   }
 
   // Decide drafter quantization for Pass 2 from draft_weights policy, target precision, and remaining VRAM.
@@ -2403,7 +2451,9 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
     bo.cpu_quota_milli = opts->cpu_quota_milli;
     bo.host_room = opts->ple_host_room;
+    bo.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
   }
+  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
   resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
   return 0;
@@ -2452,10 +2502,9 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     }
   }
 
-  bo.keep_expert_archive = bo.expert_prefill_min != 0;
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned());
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
   const auto& streamed = offload.stream;
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
@@ -2816,12 +2865,22 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
     if (out->ple_placement == FLYX_PLE_AUTO) {
       const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
-      // On the host the table takes the room the split's offloaded weights leave.
+      // On the host the table takes the room the split's offloaded weights leave, and whole there it is pinned (bind):
+      // out of the page-locked memory the split's pinned pages leave, as the load gives it (ple_pinned_room).
       const uint64_t room = opts ? opts->ple_host_room : 0;
       const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
+      uint64_t pinned_left = ple_pinned_room(query_pinned_budget(bo), held_pinned, offload.pinned_bytes);
+      // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
+      // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
+      BackendOptions commit_only = bo;
+      commit_only.host_room = 0;
+      if (!check_cpu_path_host_commit(commit_only, size_add(size_add(offload.pinned_bytes, offload.pageable_bytes),
+                                                            ple_tables),
+                                      free_vram))
+        pinned_left = 0;
       out->ple_placement = ple_fits_gpu(free_vram, total_vram, resident, out->target_kv_bytes_per_position, ctx)
                                ? FLYX_PLE_GPU
-                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes);
+                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes, pinned_left);
     }
     if (out->ple_placement == FLYX_PLE_GPU) out->weights_bytes = resident;
     // And beside them, it is host storage the load needs: the caller's host check counts both.
@@ -2849,14 +2908,19 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     out->prefill_row_bytes = r->prefill_row;
     out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
   }
-  // The resolved plan may fall back to CPU archives even when the options requested mapped pages.
+  out->kv_mapping_granularity = uint32_t(vmm_granularity());
+  // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
+  // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
   out->cold_pad = FLYX_ESTIMATE_COLD_PATH_RESOLVED;
-  if (offload.cold.pairs)
-    out->cold_path = int32_t(ExpertPath::cpu);
-  else if (offload.direct)
-    out->cold_path = int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped);
+  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
+                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
+                                      : 0;
   if (bo.expert_path_chosen) {
-    const PathRates r = expert_path_rates(bo);
+    const bool drafter_free = cpu_path_bit_identical(*desc, bo);
+    const int round_rows = drafter_free ? std::max(1, bo.round_rows) : 1;
+    BackendOptions probe_o = bo;
+    if (!expert_path_ticket_eligible(*desc, bo, round_rows)) probe_o.expert_ticket = false;
+    const PathRates r = expert_path_rates(probe_o);
     out->link_rate = r.link * 1e9;
     out->cold_dot_rate = (bo.cpu_uses_gpu_order() ? r.cpu_gpu : r.cpu_ggml) * 1e9;
   }
@@ -2865,8 +2929,7 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
   return 0;
 } catch (const std::exception& error) {
-  g_error = error.what();
-  return -1;
+  return fail_exception(error, "");
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
@@ -2893,8 +2956,7 @@ int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, d
   const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
   return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
 } catch (const std::exception& error) {
-  g_error = std::string("qsa_fetch_rate: ") + error.what();
-  return -1;
+  return fail_exception(error, "qsa_fetch_rate: ");
 }
 
 int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
@@ -2902,7 +2964,7 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   if (!desc || !out || n_out <= 0 || rows <= 0) return 0;
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned) != 0 || bo.expert_direct) return 0;  // the CPU path only
+  if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
   if (plan.direct || plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after

@@ -180,9 +180,9 @@ void prep_head(const RefModel* M, const flyx_attn_block& B, const flyx_norm& n, 
   const double* w = n.w < 0 ? nullptr : M->vec(n.w).data();
   if (pos_3d && has_mrope(B)) {
     flyx::ops::prep_head_3d(x, w, B.head_dim, n.eps, n.offset, pos_3d[0], pos_3d[1], pos_3d[2], B.theta, B.rot_dim,
-                            B.mrope_section, B.mrope_interleaved != 0, y);
+                            B.mrope_section, B.mrope_interleaved != 0, y, B.yarn);
   } else {
-    flyx::ops::prep_head(x, w, B.head_dim, n.eps, n.offset, pos, B.theta, B.rot_dim, y);
+    flyx::ops::prep_head(x, w, B.head_dim, n.eps, n.offset, pos, B.theta, B.rot_dim, y, B.yarn);
   }
 }
 
@@ -1890,6 +1890,7 @@ int probe(flyx_device_info* out) {
   std::snprintf(out->name, sizeof(out->name), "cpu (float64 reference)");
   out->fp4_inputs = 1;  // round_nvfp4, in float64
   out->max_prefill_rows = 0;  // unlimited
+  out->display = -1;    // no card
   return 0;
 }
 

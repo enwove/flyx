@@ -138,6 +138,11 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     for (int i = t; i < xv; i += blockDim.x) xd[i] = xs[i];
     float* dd = box->dx();
     for (int i = t; i < dv; i += blockDim.x) dd[i] = a.q8_d[i];
+    if (a.down_dtype && a.q8_s) {
+      const int sv = a.rows * (a.K / 16);
+      float* sd = box->ds();
+      for (int i = t; i < sv; i += blockDim.x) sd[i] = a.q8_s[i];
+    }
   }
   if (t == 0) {
     box->dtype = a.dtype;

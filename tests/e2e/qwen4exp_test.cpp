@@ -1137,9 +1137,17 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
   fixture(moe, true, backend, fused, "", {}, "none");
   fixture(moe, true, backend, fused, dir + "/qwen4_exp.gguf", {}, "none");
   fixture(dir + "/qwen4_silu", true, backend, fused, "", {}, "none");
+  fixture(dir + "/qwen4_yarn", true, backend, fused, "", {}, "none");
+  fixture(dir + "/qwen4_yarn_notrunc", true, backend, fused, "", {}, "none");
 
   const auto prompt = nlohmann::json::parse(std::ifstream(moe + ".json")).at("prompt").get<std::vector<int32_t>>();
   const auto whole = trace_of(moe + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  const auto yarn_trunc = trace_of(dir + "/qwen4_yarn.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  const auto yarn_notrunc = trace_of(dir + "/qwen4_yarn_notrunc.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt);
+  check(!same_bits(yarn_trunc, whole),
+        "YaRN scaling changes the logits relative to unscaled RoPE (" + backend + ")");
+  check(!same_bits(yarn_notrunc, yarn_trunc),
+        "rope.scaling.yarn_truncate=false changes the logits relative to truncated YaRN (" + backend + ")");
   check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
         "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
   for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
@@ -1159,13 +1167,17 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
              {"qwen4_bad_both", "also holds its parts apart"},
              {"qwen4_bad_rows", "rows"},
-             {"qwen4_yarn", "rotary scaling"},
+             {"qwen4_bad_rope", "rotary scaling"},
+             {"qwen4_bad_yarn_factor", "YaRN requires"},
              {"qwen4_bad_gate", "ssm.output_gate_type"}}) {
       const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
       check(err.find(why) != std::string::npos, file + " is refused: " + err);
     }
     const std::string again = load_error(moe + "-no-ple.gguf", {table, table}, backend);
     check(again.find("is in") != std::string::npos, "an extra file's tensor another extra file holds: " + again);
+    const std::string twice_ple = load_error(moe + ".gguf", {table, table}, backend);
+    check(twice_ple.find("is in") != std::string::npos,
+          "a second extra PLE file overriding a built-in table is refused: " + twice_ple);
     {  // a split not named as one: its other files given in order
       const auto tmp =
           std::filesystem::temp_directory_path() / ("flyx-qwen4-split-" + std::to_string(os::process_id()));
@@ -1228,17 +1240,34 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
             fresh_generate(beside, make_text_req(prompt, 12, true)) == want_sampled,
         "... the tokens plain decoding gives (Gate 4)");
 
+  // Gate 4 with YaRN enabled on both target attention/QSA and MTP attention.
+  {
+    Engine yplain, ymtp;
+    auto yopt = base_opts(backend, fused);
+    load_or_throw(yplain, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn plain");
+    const auto ywant_g = fresh_generate(yplain, make_text_req(prompt, 12, false));
+    const auto ywant_s = fresh_generate(yplain, make_text_req(prompt, 12, true));
+    yopt.drafter = "mtp";
+    load_or_throw(ymtp, dir + "/qwen4_yarn.gguf", yopt, "qwen4_yarn mtp");
+    check(ymtp.model().drafters() == 1, "qwen4_yarn MTP layer drafts");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, false)) == ywant_g,
+          "qwen4_yarn MTP greedy == plain (Gate 4)");
+    check(fresh_generate(ymtp, make_text_req(prompt, 12, true)) == ywant_s,
+          "qwen4_yarn MTP sampled == plain (Gate 4)");
+  }
+
   // GGML blocks: the merged matrices' rows as views of Q8_0 blocks, the bits of the separate ones'.
   check(same_bits(trace_of(dir + "/qwen4_q8.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                   trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 
   // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
-  // first through VRAM, the GDN layers' qkv|gate and beta|alpha views among them (hyper-connection blocks never stream:
-  // their down|inject views stay resident), keeping the whole model's bits.  gpu_experts=2 asks experts off the device;
-  // planes this small take no mapped pages, so gate and up stored apart now run on the CPU cold-expert path
-  // (offloaded > 0, estimate matches bound weights, logits match full residency within CPU-order tolerance; F32 experts
-  // accumulate in host float order, while quantized NVFP4 bit-identity is verified in qwen4exp_nvfp4 below).
+  // first through VRAM, including the GDN layers' qkv|gate and beta|alpha views and HC down|inject views, keeping
+  // the whole model's bits.  gpu_experts=2 asks experts off the device;
+  // when the fixture's small expert planes (<= 64 KiB) are below the driver's VMM mapping granularity they fall back
+  // to the CPU cold-expert path (est.gather_row_bytes == 0, est.cpu_experts != 0, logits match within CPU-order
+  // tolerance), whereas on a driver with granularity <= plane size they map directly (est.gather_row_bytes > 0,
+  // est.cpu_experts == 0, exact bits).
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
       uint64_t whole = 0;
@@ -1247,13 +1276,14 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
       check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
             file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
                 std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, cpu_offload] : std::vector<std::pair<std::string, bool>>{
+      for (const auto& [place, expert_offload] : std::vector<std::pair<std::string, bool>>{
                {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
         uint64_t weights = 0;
         flyx_load_estimate est{};
         const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
-        if (!cpu_offload) {
-          check(same_bits(got, at), file + " with " + place + ": the whole model's bits");
+        const bool mapped_planes = expert_offload && est.gather_row_bytes > 0;
+        if (!expert_offload || mapped_planes) {
+          check(same_bits(got, at) && est.cpu_experts == 0, file + " with " + place + ": the whole model's bits");
         } else {
           double max_diff = 0.0;
           require(got.size() == at.size(), file + " with " + place + ": trace size");
@@ -1321,7 +1351,10 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       {"qwen4_35b", "qwen4_moe", true, true, false, true, 256, 1, "gate_up_exps"},
       {"qwen4_plain", "qwen4_dense", false, false, true, true, 0, 1, nullptr},
       {"qwen4_attn", "qwen4", false, false, false, false, 0, 0, nullptr},
+      {"qwen4_plain_moe", "qwen4moe", false, false, false, false, 16, 0, nullptr},
       {"qwen4_unnormed", "qwen4moe", true, false, false, false, 16, 1, nullptr},
+      {"qwen4_recurrent", "qwen4", true, true, false, false, 0, 1, nullptr},
+      {"qwen4_idx16", "qwen4", true, false, false, false, 0, 1, nullptr},
   };
   for (const Size& z : sizes) {
     const std::string stem = dir + "/" + z.stem, tag = std::string(z.stem) + " (" + backend + ")";
@@ -1334,6 +1367,15 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
                 bool(f.tensor("blk.0.ffn_gate.weight")) == (z.experts == 0) &&
                 bool(f.tensor("output_hc_down.weight")) == z.hc,
             tag + ": the fixture's architecture name and layout");
+      if (std::string_view(z.stem) == "qwen4_35b") {
+        const flyx_tensor_view* sr0 = f.tensor("blk.0.ffn_gate_inp_shexp.weight");
+        const flyx_tensor_view* sr_mtp = f.tensor("blk.4.ffn_gate_inp_shexp.weight");
+        check(sr0 && sr0->ndim == 2 && sr0->shape[0] == 1 && sr_mtp && sr_mtp->ndim == 2 && sr_mtp->shape[0] == 1,
+              tag + ": fixture writes 2D [1, H] ffn_gate_inp_shexp.weight on decoder and MTP blocks");
+      } else if (std::string_view(z.stem) == "qwen4_plain_moe") {
+        const flyx_tensor_view* sr0 = f.tensor("blk.0.ffn_gate_inp_shexp.weight");
+        check(sr0 && sr0->ndim == 1, tag + ": fixture writes 1D [H] ffn_gate_inp_shexp.weight");
+      }
     }
     fixture(stem, z.ple, backend, fused, "", {}, "none", z.index_states, z.hc || backend == "cuda");
 
@@ -1366,6 +1408,19 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(same_bits(trace_of(stem + "_" + z.variant + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt),
                       trace_of(stem + ".gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
             tag + ": gate and up as one matrix (" + z.variant + ") == apart, bit for bit");
+    if (backend == "cuda" && std::string_view(z.stem) == "qwen4_27b") {
+      const auto req = make_text_req(prompt, 12, false);
+      auto resident_opts = opt;
+      resident_opts.backend_options += ",qsa_host=0";
+      Engine resident;
+      load_or_throw(resident, stem + ".gguf", resident_opts, tag + " resident");
+      Engine streamed;
+      auto stream_opts = resident_opts;
+      stream_opts.gpu_layers = 0;
+      load_or_throw(streamed, stem + ".gguf", stream_opts, tag + " gpu_layers=0");
+      check(fresh_generate(streamed, req) == fresh_generate(resident, req),
+            tag + ": streaming HC and QSA projections preserves greedy tokens");
+    }
     if (z.mtp) {  // Gate 4: the file's MTP layer drafts what plain decoding gives
       const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
       const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
@@ -1377,22 +1432,34 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, tag + ": MTP sampled == plain");
     }
   }
-  if (backend == "cpu_ref")
+  if (backend == "cpu_ref") {
     for (const auto& [file, why] : std::vector<std::pair<std::string, std::string>>{
              {"qwen4_bad_ple", "without hyper-connections"},
              {"qwen4_bad_norms", "which norms the FFN's input"},
-             {"qwen4_bad_experts", "routed experts in a file without expert_count"}}) {
+             {"qwen4_bad_experts", "routed experts in a file without expert_count"},
+             {"qwen4_bad_dense_no_ffn", "feed_forward_length"},
+             {"qwen4_bad_shexp_gate", "shape 2x64, the config says 64"}}) {
       const std::string err = load_error(dir + "/" + file + ".gguf", {}, backend);
       check(err.find(why) != std::string::npos, file + " is refused: " + err);
+      if (file == "qwen4_bad_experts" || file == "qwen4_bad_dense_no_ffn")
+        check(err.find("'qwen4' is read as qwen4exp") != std::string::npos,
+              file + " explains the architecture alias: " + err);
     }
+    fixture(dir + "/qwen4_bad_hc_rank", false, backend, fused, "", {}, "none", 1, true);
+  } else {
+    const std::string err = load_error(dir + "/qwen4_bad_hc_rank.gguf", {}, backend);
+    check(err.find("multiples of 8") != std::string::npos,
+          "CUDA refuses hyper-connection rank not a multiple of 8 cleanly: " + err);
+  }
 }
 
 // A prompt across the boundary of a QSA layer's rows that attend to every position before them (qwen4_wide: 16 groups
-// kept, positions 0 to 66 dense) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56
-// rows: 3 dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's
-// result does not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, and those
-// against Transformers.  On CUDA the same with the QSA layer's K/V in host memory (qsa_host=1, its cache's slots read
-// at the smallest window): full residency's state byte for byte.
+// kept, positions 0 to 66 dense, interval=2 so layer 1's QSA outputs feed layer 2's GDN+PLE, layer 3's QSA, and the
+// loaded MTP draft head) in passes laid out two ways, every one longer than a round's rows: fresh (64 + 56 rows: 3
+// dense rows in the second pass) and resumed at 32 (32 + 64 + 24: 35 dense rows in the second).  A row's result does
+// not depend on its pass (numerics.md: K): the same state byte for byte, the same last logits, those against
+// Transformers, and MTP drafting matches plain decoding (Gate 4).
+// On CUDA, the QSA K/V in host memory must also reproduce full residency's state and logits.
 void test_qwen4_passes(const std::string& dir, const std::string& backend, bool fused) {
   const auto golden = nlohmann::json::parse(std::ifstream(dir + "/qwen4_wide.json"));
   const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
@@ -1401,8 +1468,11 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   opt.max_ctx = 256;
   opt.prefill_chunk = 64;
   if (backend == "cuda") opt.backend_options += ",qsa_host=0";
-  Engine engine, hosted;
-  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide");
+  Engine plain, engine, hosted;
+  load_or_throw(plain, dir + "/qwen4_wide.gguf", opt, "qwen4_wide plain");
+  opt.drafter = "mtp";
+  load_or_throw(engine, dir + "/qwen4_wide.gguf", opt, "qwen4_wide mtp");
+  check(engine.model().drafters() == 1, "qwen4_wide loads its MTP draft head");
   const auto* api = engine.api();
   const int vocab = engine.model().desc().vocab;
   auto state_of = [&](Engine& engine, const std::vector<int>& passes, std::vector<float>* last) {
@@ -1437,8 +1507,10 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
   check(same_bits(fresh_last, resumed_last), "... nor its last logits");
   if (backend == "cuda") {
     // An FP8 cache of a shape the causal kernels do not take (attention=head takes none): every row through the
-    // indexed path, in any pass, the same state across the two layouts.
+    // indexed path, in any pass, the same state across the two layouts.  The MTP draft block uses dense attention
+    // without a QSA indexer (index_state < 0), so attention=head with FP8 K/V applies to QSA layers only.
     EngineOptions head = opt;
+    head.drafter = "none";
     head.kv = FLYX_KV_FP8;
     head.backend_options += ",attention=head";
     Engine any_shape;
@@ -1447,8 +1519,9 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
     const auto a = state_of(any_shape, {64, 56}, &a_last), b = state_of(any_shape, {32, 64, 24}, &b_last);
     check(a == b && same_bits(a_last, b_last),
           "FP8 K/V the causal kernels do not take: a prompt's state does not depend on its passes");
-    opt.backend_options += ",qsa_host=1,qsa_window=4,qsa_host_store=exact";
-    load_or_throw(hosted, dir + "/qwen4_wide.gguf", opt, "qwen4_wide, K/V in host memory");
+    EngineOptions host_opts = opt;
+    host_opts.backend_options = base_opts(backend, fused).backend_options + ",qsa_host=1,qsa_window=4,qsa_host_store=exact";
+    load_or_throw(hosted, dir + "/qwen4_wide.gguf", host_opts, "qwen4_wide, K/V in host memory");
     for (const auto& passes : std::vector<std::vector<int>>{{64, 56}, {32, 64, 24}}) {
       std::vector<float> last;
       const auto host = state_of(hosted, passes, &last);
@@ -1462,6 +1535,82 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
     maximum = std::max(maximum, std::abs(double(fresh_last[size_t(j)]) - wanted[size_t(j)]));
   std::printf("qwen4_wide last logits max absolute error %.8g\n", maximum);
   check(maximum < (backend == "cpu_ref" ? 0.0002 : 0.04), "qwen4_wide against Transformers");
+  check(fresh_generate(engine, make_text_req(prompt, 12, false)) ==
+            fresh_generate(plain, make_text_req(prompt, 12, false)),
+        "qwen4_wide MTP greedy == plain (Gate 4)");
+  check(fresh_generate(engine, make_text_req(prompt, 12, true)) ==
+            fresh_generate(plain, make_text_req(prompt, 12, true)),
+        "qwen4_wide MTP sampled == plain (Gate 4)");
+}
+
+// Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
+// serialization path) produce the exact tokens single-session execution produces (Gate 4).
+void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
+  for (const char* name : {"qwen4_plain_moe", "qwen4_plain", "qwen4_moe"}) {
+    const std::string stem = dir + "/" + name;
+    const auto prompt_a = nlohmann::json::parse(std::ifstream(stem + ".json")).at("prompt").get<std::vector<int32_t>>();
+    std::vector<int32_t> prompt_b(prompt_a.rbegin(), prompt_a.rend());
+    if (prompt_b.size() > 16) prompt_b.resize(16);
+    EngineOptions opt = base_opts(backend, fused);
+    Engine engine;
+    load_or_throw(engine, stem + ".gguf", opt, std::string(name) + " batch");
+    for (bool sampled : {false, true}) {
+      GenerateRequest ra = make_text_req(prompt_a, 14, sampled);
+      GenerateRequest rb = make_text_req(prompt_b, 10, sampled);
+      if (sampled) rb.sampling.seed = 9001;
+      const auto want_a = fresh_generate(engine, ra);
+      const auto want_b = fresh_generate(engine, rb);
+
+      Session sa(&engine), sb(&engine);
+      std::string err;
+      require(sa.init(&err) && sb.init(&err), err);
+      std::vector<int32_t> out_a, out_b;
+      Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
+        out_a.insert(out_a.end(), ids, ids + cnt);
+        return true;
+      });
+      Generation gb(&sb, rb, [&](std::string_view, const int32_t* ids, int cnt) {
+        out_b.insert(out_b.end(), ids, ids + cnt);
+        return true;
+      });
+      ga.set_batched(true);
+      gb.set_batched(true);
+      int paired = 0;
+      while (!ga.done() || !gb.done()) {
+        if (!ga.done()) ga.advance(false);
+        if (!gb.done()) gb.advance(false);
+        std::vector<Generation*> ready;
+        std::vector<Generation::NextRound> nr;
+        for (Generation* g : {&ga, &gb}) {
+          Generation::NextRound r;
+          if (!g->done() && g->next_round(&r)) {
+            ready.push_back(g);
+            nr.push_back(r);
+          }
+        }
+        if (!ready.empty()) {
+          std::vector<flyx_plan*> plans(ready.size());
+          std::vector<flyx_seq*> seqs(ready.size());
+          std::vector<const flyx_gen_params*> gens(ready.size());
+          for (size_t i = 0; i < ready.size(); ++i) {
+            plans[i] = nr[i].plan;
+            seqs[i] = ready[i]->session()->seq();
+            gens[i] = &nr[i].g;
+          }
+          require(engine.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) == 0,
+                  engine.api()->last_error());
+          for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
+          if (ready.size() == 2) ++paired;
+        } else {
+          if (!ga.done()) ga.advance(true);
+          if (!gb.done()) gb.advance(true);
+        }
+      }
+      check(!ga.failed() && !gb.failed() && paired > 0 && out_a == want_a && out_b == want_b,
+            std::string(name) + " dual launch_batch (" + (sampled ? "sampled" : "greedy") + ", " + backend + ", " +
+                std::to_string(paired) + " paired rounds) == single-session (Gate 4)");
+    }
+  }
 }
 
 // Compare the pre-open layout charges with the allocator on the opened model.
@@ -2124,30 +2273,42 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
   }
   {
-    // qwen4_moe's separate gate/up BF16 expert planes (0.06 MiB) are below the 2 MiB VMM mapping granularity, so
-    // gpu_experts=1 forces the CPU cold-expert path (split-dependent BF16 CPU dots, non-GPU order). Compare
-    // qsa_host=1 + MTP against qsa_host=0 on the same fixed expert split (expert_adapt=0 so check_rounds on aliased
-    // does not promote a different hot expert between sessions) so post-round logits match bit for bit.
-    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0", "mtp");
+    // qwen4_moe's separate gate/up BF16 expert planes are 64 KiB (0.06 MiB): when the driver's VMM mapping granularity
+    // exceeds 64 KiB (e.g. 2 MiB), expert_path=mapped falls back to the CPU cold-expert path (split-dependent BF16 CPU
+    // dots: est.gather_row_bytes == 0, est.cpu_experts != 0); on a driver with granularity <= 64 KiB the planes map
+    // directly (est.gather_row_bytes > 0, est.cpu_experts == 0) and match full residency.  Pin expert_path=mapped on
+    // both aliased (MTP) and ref_logits (plain) so drafter-aware auto cannot split their paths on small-granularity
+    // drivers, and keep expert_adapt=0 so check_rounds does not promote a different hot expert between sessions.
+    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0,expert_path=mapped", "mtp");
     mo.gpu_experts = 1;
     Engine aliased;
-    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + CPU cold experts (<2 MiB fallback) + MTP");
-    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0");
+    load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + cold experts + MTP");
+    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0,expert_path=mapped");
     fo.gpu_experts = 1;
     Engine ref_logits;
-    load_or_throw(ref_logits, moe, fo, "qwen4_moe, CPU cold experts (<2 MiB fallback) head_cert=0");
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, cold experts head_cert=0");
+    bool mapped_planes = false;
     {
       flyx_open_options oo{};
+      oo.max_ctx = mo.max_ctx;
       oo.gpu_experts_plus_one = 2;
       oo.options = mo.backend_options.c_str();
       flyx_load_estimate est{};
       require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
-      check(est.cpu_experts != 0,
-            "QSA host + CPU cold experts (<2 MiB fallback) + MTP: estimate reports split-dependent CPU path");
+      const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
+      mapped_planes = est.gather_row_bytes > 0;
+      check(offloaded > 0 && (mapped_planes ? est.cpu_experts == 0 : est.cpu_experts != 0),
+            std::string("QSA host + cold experts + MTP: estimate matches driver granularity (") +
+                (mapped_planes ? "mapped" : "CPU fallback") + ")");
     }
-    check(fresh_generate(aliased, greedy) == fresh_generate(ref_logits, greedy) &&
-              fresh_generate(aliased, sampled) == fresh_generate(ref_logits, sampled),
-          "QSA host + CPU cold experts (<2 MiB fallback) + MTP: same-split greedy and sampled tokens");
+    const auto aliased_greedy = fresh_generate(aliased, greedy);
+    const auto aliased_sampled = fresh_generate(aliased, sampled);
+    check(aliased_greedy == fresh_generate(ref_logits, greedy) &&
+              aliased_sampled == fresh_generate(ref_logits, sampled),
+          "QSA host + cold experts + MTP: same-split greedy and sampled tokens");
+    if (mapped_planes)
+      check(aliased_greedy == want && aliased_sampled == want_sampled,
+            "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
     check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
@@ -2160,7 +2321,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     std::vector<float> lr(V), la(V);
     require(ref_logits.api()->logits(sr.seq(), 0, lr.data()) == 0, ref_logits.api()->last_error());
     require(aliased.api()->logits(sa.seq(), 0, la.data()) == 0, aliased.api()->last_error());
-    check(lr == la, "QSA host + CPU cold experts (<2 MiB fallback) + MTP: post-round logits intact bit for bit");
+    check(lr == la, "QSA host + cold experts + MTP: post-round logits intact bit for bit");
   }
   // QSA prefill staging (qsa_stage=1): bit-identical to full residency and unstaged across BF16 and FP8 K/V,
   // multi-turn prefill after decode rounds straddling base % group != 0 (dirty-round flush + partial group),
@@ -2351,6 +2512,484 @@ void test_qwen4_chat(const std::string& dir) {
   with_tokens.push_back(call_end);
   check(admits(with_tokens), "a forced call written with the special <tool_call> and </tool_call>");
   check(!admits(tok.encode("<tool_call>" + body + "</tool_call>", &client)), "never the tags spelled out in text");
+
+  // Official Qwen4-35B-A3B.jinja (ggml-org/llama.cpp PR #33626): strict reasoning_effort validation, compact
+  // <think></think> without blank lines, <|im_start|>tool\n results, adjacent </tool_call><tool_call>, and atomic
+  // special-token XGrammar across kAuto, kRequired, kForced, JSON schema, and JSON+tools.
+  static constexpr const char* kOfficialQwen4Template = R"QWEN4_JINJA({%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') == 'text' -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- elif item.get('type') in ('image', 'image_url') -%}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('video', 'video_url') -%}
+                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}
+            {%- elif item.get('type') in ('audio', 'audio_url') -%}
+                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+            {%- else -%}
+                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif content is not none -%}
+        {{- content | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_reasoning(reasoning) -%}
+    {%- if reasoning is string -%}
+        {{- reasoning -}}
+    {%- elif reasoning is iterable and reasoning is not mapping -%}
+        {%- for item in reasoning -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item.get('type') in (none, 'text') -%}
+                {{- item.get('text', '') | default('', true) -}}
+            {%- else -%}
+                {{- item | tojson -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- elif reasoning is not none -%}
+        {{- reasoning | tojson -}}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro render_tools(tools) -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n' -}}
+    {%- for tool in tools -%}
+        {%- if tool is not mapping -%}
+            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}
+        {%- elif tool.get('type') == 'function' and 'function' in tool -%}
+            {{- tool | tojson -}}
+        {%- elif 'function' in tool -%}
+            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}
+        {%- else -%}
+            {{- ({'type': 'function', 'function': tool}) | tojson -}}
+        {%- endif -%}
+        {{- '\n' -}}
+    {%- endfor -%}
+    {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
+    {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endmacro -%}
+{%- macro render_tool_calls(tool_calls) -%}
+    {%- for tool_call in tool_calls -%}
+        {%- if tool_call.function is mapping -%}
+            {%- set name = tool_call.function.get('name', '') -%}
+            {%- set arguments = tool_call.function.get('arguments') -%}
+        {%- else -%}
+            {%- set name = tool_call.get('name', '') -%}
+            {%- set arguments = tool_call.get('arguments') -%}
+        {%- endif -%}
+        {{- '<tool_call>\n<function=' ~ name ~ '>\n' -}}
+        {%- if arguments is mapping -%}
+            {%- for arg_name, arg_value in arguments | items -%}
+                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\n' -}}
+                {{- arg_value if arg_value is string else arg_value | tojson -}}
+                {{- '\n</parameter>\n' -}}
+            {%- endfor -%}
+        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}
+            {{- raise_exception('Unexpected argument types. Expected dict.') -}}
+        {%- endif -%}
+        {{- '</function>\n</tool_call>' -}}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- if enable_thinking is not none and enable_thinking is not boolean -%}
+    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}
+{%- if enable_thinking is none -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- elif enable_thinking -%}
+    {%- if reasoning_effort == 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}
+    {%- endif -%}
+    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}
+{%- else -%}
+    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}
+        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}
+    {%- endif -%}
+    {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
+{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}
+    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}
+{%- endif -%}
+{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}
+{{- '<|im_start|>system\n' + 'Reasoning effort is set to ' + effort + '.' -}}
+{%- if tools -%}
+    {{- '\n\n' -}}
+    {{- render_tools(tools) -}}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}
+{%- for message in messages + [none] -%}
+    {%- if message is none or message.get('role') != 'tool' -%}
+        {%- if not order.unresolved -%}
+            {%- set order.pending = order.pending | sort(attribute='position') -%}
+        {%- endif -%}
+        {%- for item in order.pending -%}
+            {%- set order.messages = order.messages + [item.message] -%}
+        {%- endfor -%}
+        {%- set order.pending = [] -%}
+        {%- set order.unresolved = false -%}
+        {%- if message is not none -%}
+            {%- if message.get('role') == 'assistant' -%}
+                {%- set order.call_ids = [] -%}
+                {%- for call in message.get('tool_calls') or [] -%}
+                    {%- if call is mapping and call.get('id') is not none -%}
+                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- set order.messages = order.messages + [message] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set content = message.get('content') -%}
+        {%- if content is iterable and content is not string and content is not mapping -%}
+            {%- for part in content -%}
+                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                    {%- set order.unresolved = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- elif content is not none and content is not string -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set cid = message.get('tool_call_id') -%}
+        {%- set match = namespace(position=none) -%}
+        {%- for call_id in order.call_ids -%}
+            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}
+                {%- set match.position = loop.index0 -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if match.position is none -%}
+            {%- set order.unresolved = true -%}
+        {%- endif -%}
+        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = order.messages -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}
+            {%- set ns.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}
+    {%- if role in ('system', 'user') -%}
+        {{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}
+    {%- elif role == 'assistant' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- elif 'reasoning_content' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}
+        {%- elif 'reasoning' in message -%}
+            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}
+        {%- else -%}
+            {%- set reasoning = '' -%}
+        {%- endif -%}
+        {%- set content = render_content(message.get('content')) | trim -%}
+        {{- '<|im_start|>assistant\n' -}}
+        {%- generation -%}
+        {{- '<think>' + reasoning + '</think>' + content -}}
+        {%- if message.get('tool_calls') -%}
+            {{- render_tool_calls(message['tool_calls']) -}}
+        {%- endif -%}
+        {{- '<|im_end|>' -}}
+        {%- endgeneration -%}
+        {{- '\n' -}}
+    {%- elif role == 'tool' -%}
+        {{- '<|im_start|>tool\n' + render_content(message.get('content')) + '\n<|im_end|>\n' -}}
+    {%- else -%}
+        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {{- '<think>' -}}
+    {%- if effort == 'off' -%}
+        {{- '</think>' -}}
+    {%- endif -%}
+{%- endif -%})QWEN4_JINJA";
+
+  EngineOptions q4_opt = base_opts("cpu_ref", true);
+  q4_opt.chat_template = kOfficialQwen4Template;
+  Engine q4;
+  load_or_throw(q4, file, q4_opt, "qwen4 with official Qwen4-35B-A3B.jinja");
+  const Tokenizer& q4_tok = q4.tokenizer();
+  check(q4.chat().ok() && std::string(q4.chat().format()) == "qwen3_coder",
+        "official Qwen4 template loads as qwen3_coder");
+
+  // Thinking on / off and reasoning_effort normalization against strict Qwen4 effort levels.
+  struct EffortCase {
+    bool enable_thinking;
+    const char* effort;
+    const char* want_effort;
+    bool want_in_reasoning;
+  };
+  const EffortCase cases[] = {
+      {true, nullptr, "high", true},
+      {false, nullptr, "off", false},
+      {false, "off", "off", false},
+      {false, "none", "off", false},
+      {true, "minimal", "low", true},
+      {true, "low", "low", true},
+      {true, "medium", "high", true},
+      {true, "high", "high", true},
+      {true, "xhigh", "xhigh", true},
+      {true, "max", "xhigh", true},
+      {false, "high", "off", false},
+      {true, "off", "high", true},
+  };
+  for (const EffortCase& tc : cases) {
+    ChatOptions co;
+    co.enable_thinking = tc.enable_thinking;
+    if (tc.effort) co.kwargs["reasoning_effort"] = tc.effort;
+    RenderedChat r;
+    err.clear();
+    const bool ok = q4.chat().render(user_says("hi"), {}, co, &r, &err);
+    const std::string want_sys = std::string("Reasoning effort is set to ") + tc.want_effort + ".";
+    const std::string want_tail = tc.want_in_reasoning ? "<|im_start|>assistant\n<think>"
+                                                       : "<|im_start|>assistant\n<think></think>";
+    check(ok && r.in_reasoning == tc.want_in_reasoning && r.text.find(want_sys) != std::string::npos &&
+              r.text.ends_with(want_tail),
+          std::string("official Qwen4 effort case (think=") + (tc.enable_thinking ? "1" : "0") +
+              ", effort=" + (tc.effort ? tc.effort : "<none>") + "): " + err);
+  }
+  {
+    ChatOptions bad;
+    bad.kwargs["reasoning_effort"] = "bogus";
+    RenderedChat r;
+    err.clear();
+    check(!q4.chat().render(user_says("hi"), {}, bad, &r, &err) && !err.empty(),
+          "official Qwen4 template still rejects unknown reasoning_effort strings");
+  }
+
+  // Tool-call and <|im_start|>tool\n round trip with tool_call_id reordering.
+  {
+    std::vector<ChatMessage> msgs = user_says("check");
+    ChatMessage asst;
+    asst.role = "assistant";
+    asst.reasoning = "plan";
+    asst.tool_calls = {{"c1", "get_time", {{"tz", "UTC"}}}, {"c2", "get_weather", {{"city", "Paris"}}}};
+    msgs.push_back(asst);
+    ChatMessage t2;
+    t2.role = "tool";
+    t2.tool_call_id = "c2";
+    t2.content = "sunny";
+    ChatMessage t1;
+    t1.role = "tool";
+    t1.tool_call_id = "c1";
+    t1.content = "12:00";
+    msgs.push_back(t2);
+    msgs.push_back(t1);
+    RenderedChat r;
+    err.clear();
+    require(q4.chat().render(msgs, tools, ChatOptions{}, &r, &err), err);
+    const size_t p1 = r.text.find("<|im_start|>tool\n12:00\n<|im_end|>\n");
+    const size_t p2 = r.text.find("<|im_start|>tool\nsunny\n<|im_end|>\n");
+    check(p1 != std::string::npos && p2 != std::string::npos && p1 < p2 &&
+              r.text.find("<think>plan</think><tool_call>\n<function=get_time>") != std::string::npos &&
+              r.text.find("</tool_call><tool_call>\n<function=get_weather>") != std::string::npos,
+          "official Qwen4 template renders compact think, adjacent calls, and reordered <|im_start|>tool\\n blocks");
+  }
+
+  // Compact reply parsing (0 newlines after </think>, adjacent </tool_call><tool_call>).
+  const std::vector<ojson> two_tools = {
+      tools[0],
+      ojson::parse(R"({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}})")};
+  {
+    RenderedChat r;
+    require(q4.chat().render(user_says("both?"), two_tools, ChatOptions{}, &r, &err), err);
+    check(r.in_reasoning, "official Qwen4 default prompt leaves <think> open");
+    auto p = q4.chat().parser(r, &two_tools);
+    const std::string reply_text =
+        "plan</think><tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    std::string got_r, got_c;
+    std::vector<std::string> got_calls;
+    for (const auto& evs : {p->feed(reply_text), p->finish()})
+      for (const auto& e : evs) {
+        if (e.kind == OutputEvent::kReasoning) got_r += e.text;
+        else if (e.kind == OutputEvent::kContent) got_c += e.text;
+        else if (e.kind == OutputEvent::kToolCall) got_calls.push_back(e.call.name);
+      }
+    check(got_r == "plan" && got_c.empty() && got_calls == std::vector<std::string>{"get_time", "get_weather"},
+          "compact </think> + adjacent </tool_call><tool_call> parse cleanly");
+  }
+
+  // Atomic special-token XGrammar across kAuto, kRequired (parallel on/off), kForced, JSON, and JSON+tools.
+  {
+    RenderedChat r;
+    require(q4.chat().render(user_says("go"), two_tools, ChatOptions{}, &r, &err), err);
+    Grammar& q4_g = q4.grammar();
+    auto append_text = [&](std::vector<int32_t>* dst, const std::string& s) {
+      for (int32_t id : q4_tok.encode(s, &client)) dst->push_back(id);
+    };
+    auto build_call = [&](const std::string& inner) {
+      std::vector<int32_t> v{call};
+      append_text(&v, inner);
+      v.push_back(call_end);
+      return v;
+    };
+    auto concat = [](std::initializer_list<std::vector<int32_t>> parts) {
+      std::vector<int32_t> out;
+      for (const auto& part : parts) out.insert(out.end(), part.begin(), part.end());
+      return out;
+    };
+    auto check_grammar = [&](const char* label, const ReplyRules& rr, const std::vector<ojson>& tlist,
+                             const std::vector<int32_t>& seq, bool want) {
+      const std::string gr = q4.chat().reply_grammar(tlist, rr, r);
+      require(!gr.empty(), std::string(label) + ": non-empty grammar");
+      std::string why;
+      auto m = q4_g.matcher(gr, &why);
+      require(m != nullptr, std::string(label) + ": compile failed: " + why);
+      bool ok = true;
+      for (int32_t id : seq) {
+        if (!m->accept(id)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) ok = m->can_end();
+      check(ok == want, std::string("official Qwen4 atomic grammar ") + label);
+    };
+    std::vector<int32_t> plan_end;
+    append_text(&plan_end, "plan");
+    plan_end.push_back(think_end);
+    const auto call_time = build_call("\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n");
+    const auto call_weather =
+        build_call("\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n");
+    const auto plain_hi = q4_tok.encode("hello", &client);
+    const auto nl = q4_tok.encode("\n", &client);
+    const auto json_ok = q4_tok.encode(R"({"tz":"UTC"})", &client);
+    const auto spelled_call =
+        q4_tok.encode("<tool_call>\n<function=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n</tool_call>",
+                      &client);
+
+    ReplyRules r_auto;
+    r_auto.tools = ReplyRules::kAuto;
+    check_grammar("kAuto: compact text", r_auto, two_tools, concat({plan_end, plain_hi}), true);
+    check_grammar("kAuto: compact atomic call", r_auto, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kAuto: adjacent atomic calls", r_auto, two_tools, concat({plan_end, call_time, call_weather}), true);
+    check_grammar("kAuto: rejects spelled-out <tool_call>", r_auto, two_tools, concat({plan_end, spelled_call}), false);
+
+    ReplyRules r_req;
+    r_req.tools = ReplyRules::kRequired;
+    check_grammar("kRequired: adjacent atomic calls", r_req, two_tools, concat({plan_end, call_time, call_weather}),
+                  true);
+    check_grammar("kRequired: rejects text only", r_req, two_tools, concat({plan_end, plain_hi}), false);
+
+    ReplyRules r_req_single = r_req;
+    r_req_single.parallel = false;
+    check_grammar("kRequired single: one atomic call", r_req_single, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kRequired single: rejects two adjacent calls", r_req_single, two_tools,
+                  concat({plan_end, call_time, call_weather}), false);
+
+    ReplyRules r_forced;
+    r_forced.tools = ReplyRules::kForced;
+    r_forced.forced = "get_time";
+    check_grammar("kForced: compact atomic call", r_forced, two_tools, concat({plan_end, call_time}), true);
+    check_grammar("kForced: rejects other tool", r_forced, two_tools, concat({plan_end, call_weather}), false);
+
+    ReplyRules r_json;
+    r_json.json = true;
+    r_json.schema = ojson::parse(
+        R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"],"additionalProperties":false})");
+    check_grammar("JSON: compact 0-newline after </think>", r_json, {}, concat({plan_end, json_ok}), true);
+    check_grammar("JSON: newline after </think>", r_json, {}, concat({plan_end, nl, json_ok}), true);
+
+    ReplyRules r_both = r_json;
+    r_both.tools = ReplyRules::kAuto;
+    r_both.parallel = true;
+    check_grammar("JSON+tools: compact JSON answer", r_both, two_tools, concat({plan_end, json_ok}), true);
+    check_grammar("JSON+tools: adjacent atomic calls", r_both, two_tools, concat({plan_end, call_time, call_weather}),
+                  true);
+    check_grammar("JSON+tools: newline atomic calls", r_both, two_tools,
+                  concat({plan_end, call_time, nl, call_weather}), true);
+    check_grammar("JSON+tools: rejects plain text", r_both, two_tools, concat({plan_end, plain_hi}), false);
+  }
+}
+
+void test_official_moe(const std::string& dir, const std::string& backend, bool fused) {
+  const std::string path = dir + "/qwen4exp_official_moe.gguf";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 24; ++i) prompt.push_back((i * 37 + 11) % 250);
+  struct Trace {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<int32_t>> drafts;
+    std::vector<int32_t> accepted;
+    bool operator==(const Trace&) const = default;
+  };
+  for (const bool sampled : {false, true}) {
+    auto run = [&](bool draft, bool graphs, bool adapt) {
+      auto options = base_opts(backend, fused);
+      options.drafter = draft ? "mtp" : "none";
+      options.width = draft ? 3 : 0;
+      options.kv_method = "exact";
+      options.lookup = options.adaptive = false;
+      options.lookup_given = options.adaptive_given = true;
+      if (backend == "cuda") {
+        options.gpu_experts = 128;
+        options.backend_options += ",expert_path=cpu,expert_profile=0,qsa_host=0";
+        if (!adapt) options.backend_options += ",expert_adapt=0";
+        if (!graphs) options.backend_options += ",graphs=0";
+      }
+      Engine engine;
+      load_or_throw(engine, path, options, "official Qwen4 MoE");
+      Session session(&engine);
+      std::string error;
+      require(session.init(&error), error);
+      const auto* api = engine.api();
+      flyx_gen_params gen{};
+      gen.temperature = sampled ? .8f : 0.f;
+      gen.top_p = 1.f;
+      gen.seed = 4242;
+      flyx_round_result result{};
+      require(api->prefill(engine.prefill_plan(), session.seq(), prompt.data(), int(prompt.size()), &gen) == 0,
+              api->last_error());
+      require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
+      Trace trace;
+      trace.tokens.push_back(result.tokens[0]);
+      for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
+        require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
+        require(api->read(session.seq(), &result) == 0, api->last_error());
+        require(!draft || result.n_drafts == 3, "the MoE MTP executed three draft steps");
+        trace.tokens.insert(trace.tokens.end(), result.tokens, result.tokens + result.n_tokens);
+        if (draft) {
+          trace.drafts.emplace_back(result.drafts, result.drafts + result.n_drafts);
+          trace.accepted.push_back(result.n_accepted);
+        }
+      }
+      if (backend == "cuda" && draft && graphs) {
+        flyx_graph_stats stats{};
+        require(api->graph_stats && api->graph_stats(session.seq(), &stats) == 0, "read SplitRound statistics");
+        check(stats.captured > 0 && stats.from_graph == 6 && stats.without_graph == 0,
+              "CPU cold experts in the Qwen4 MTP draft capture and replay split graphs");
+      }
+      return trace;
+    };
+    const auto plain = run(false, false, false).tokens;
+    for (bool adapt : {false, true}) {
+      if (adapt && backend != "cuda") continue;
+      const auto eager = run(true, false, adapt);
+      check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
+            "official Qwen4 MoE MTP reproduces plain decoding");
+      if (backend == "cuda")
+        check(run(true, true, adapt) == eager,
+              adapt ? "MTP split graphs with adaptation reproduce eager drafts, acceptance and output"
+                    : "MTP split graphs without adaptation reproduce eager drafts, acceptance and output");
+    }
+  }
 }
 
 void test_default_expert_prior(const std::string& dir) {
@@ -2425,6 +3064,8 @@ int main(int argc, char** argv) {
       test_qsa_host(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
+    test_qwen4_batch(dir, backend, fused);
+    test_official_moe(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);

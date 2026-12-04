@@ -110,8 +110,6 @@ class Decoder final : public Model {
   flyx_norm input_norm(const std::string& name, double eps);
   std::string ffn_norm_name(const std::string& prefix) const;
   int gdn_block(const std::string& prefix);
-  void split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
-                    const char* second, int64_t second_rows);
   int attn_block(const std::string& prefix, int ratio, bool draft, const GgufMeta& m, double eps);
   int ffn_block(const std::string& prefix, const GgufMeta& m, double eps);
   int mlp_block(const std::string& prefix, const GgufMeta& m, double eps);
@@ -125,40 +123,9 @@ class Decoder final : public Model {
   int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
   double eps_ = 0;
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
-  std::set<std::string> split_;  // merged matrices whose parts are views already
   std::vector<flyx_node> trunk_;
   drafters::DrafterRegistry drafters_reg_;
 };
-
-// llama.cpp's converter writes two matrices that read the same input as one, their rows one after the other
-// (ggml-org/llama.cpp#31028, #32102: [a | b] along the output rows), from an unquantized checkpoint: a GDN layer's
-// attn_qkv and attn_gate as attn_qkv_gate, ssm_beta and ssm_alpha as ssm_beta_alpha, and every layer's hyper-connection
-// down and inject as hc_{attn,ffn}_down_inject.  Its loader takes either.  Here each part is a view of its rows of the
-// merged matrix under the part's own name (rows are whole blocks in every GGUF type: a row range is a byte range), so
-// the blocks read the weights they read from a file with them apart; no tensor is rewritten.
-void Decoder::split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
-                           const char* second, int64_t second_rows) {
-  const flyx_tensor_view* m = tables_.tensor(prefix + merged);
-  if (!m || !split_.insert(prefix + merged).second) return;
-  require(!tables_.has(prefix + first) && !tables_.has(prefix + second),
-          prefix + merged + ": the file also holds its parts apart");
-  // A scale beside it (F8_E4M3, NVFP4: NAME.scale) would be its parts' to apply, which their views do not find.
-  const std::string stem = std::string(merged).substr(0, std::string(merged).size() - std::string(".weight").size());
-  require(!tables_.has(prefix + stem + ".scale"), prefix + merged + ": a merged matrix with a scale is not read");
-  require(m->ndim == 2 && m->shape[0] == first_rows + second_rows && m->nbytes % uint64_t(m->shape[0]) == 0,
-          prefix + merged + ": not " + std::to_string(first_rows) + " + " + std::to_string(second_rows) + " rows");
-  const uint64_t row_bytes = m->nbytes / uint64_t(m->shape[0]);
-  int64_t at = 0;
-  for (const auto& [name, rows] : {std::pair{first, first_rows}, std::pair{second, second_rows}}) {
-    flyx_tensor_view part = *m;
-    part.shape[0] = rows;
-    part.data = static_cast<const uint8_t*>(m->data) + uint64_t(at) * row_bytes;
-    part.nbytes = uint64_t(rows) * row_bytes;
-    part.file_offset = m->file_offset + uint64_t(at) * row_bytes;
-    tables_.add_view(prefix + name, part);
-    at += rows;
-  }
-}
 
 int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps) {
   flyx_block b{};
@@ -169,7 +136,8 @@ int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps
   c.streams = streams_;
   c.rank = rank;
   c.norm.w = c.down = c.up = c.inject = -1;
-  if (phase == FLYX_HC_MIX) split_merged(prefix, "down_inject.weight", "down.weight", rank, "inject.weight", streams_);
+  if (phase == FLYX_HC_MIX)
+    tables_.split_merged(prefix, "down_inject.weight", "down.weight", rank, "inject.weight", streams_);
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) {
     c.norm = tables_.norm(prefix + "norm.weight", wide_, 0, eps);
     c.down = tables_.weight(prefix + "down.weight", {rank, wide_});
@@ -209,8 +177,8 @@ int Decoder::gdn_block(const std::string& p) {
   const int v = product(g.nv, g.dv), q = product(2, product(g.nk, g.dk));
   require(g.nv % g.nk == 0 && q <= INT_MAX - v && v == meta_.count("ssm.inner_size"), "inconsistent GDN dimensions");
   const int channels = q + v;
-  split_merged(p, "attn_qkv_gate.weight", "attn_qkv.weight", channels, "attn_gate.weight", v);
-  split_merged(p, "ssm_beta_alpha.weight", "ssm_beta.weight", g.nv, "ssm_alpha.weight", g.nv);
+  tables_.split_merged(p, "attn_qkv_gate.weight", "attn_qkv.weight", channels, "attn_gate.weight", v);
+  tables_.split_merged(p, "ssm_beta_alpha.weight", "ssm_beta.weight", g.nv, "ssm_alpha.weight", g.nv);
   g.head_order = FLYX_GDN_HEADS_TILED;
   g.decay = FLYX_GDN_DECAY_NEG_EXP;
   g.qkv = tables_.weight(p + "attn_qkv.weight", {channels, h_});
@@ -256,12 +224,54 @@ int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufM
   require(sections[0] + sections[1] + sections[2] == uint64_t(a.rot_dim / 2) && sections[3] == 0,
           "invalid RoPE sections");
   a.mrope_interleaved = 1;
-  // Rotary scaling (llama.cpp's converter writes rope.scaling.type and .factor where the checkpoint's
-  // rope_parameters name a rope_type other than "default"): the rotary here is the plain one, which scaled
-  // positions would read as other positions.
-  require(m.text_or("rope.scaling.type", "none") == "none" && m.real_or("rope.scaling.factor", 1) == 1,
-          "rotary scaling (rope.scaling.type '" + m.text_or("rope.scaling.type", "none") + "') is not supported");
   a.theta = m.real_or("rope.freq_base", 10000000);
+  // Rotary scaling: plain RoPE ("none") or YaRN ("yarn", ABI 77). Other scaling types are refused rather than
+  // silently decoded as plain RoPE.
+  const std::string scale_type = m.text_or("rope.scaling.type", "none");
+  if (scale_type == "none") {
+    require(m.real_or("rope.scaling.factor", 1) == 1,
+            "rotary scaling (rope.scaling.type 'none' with rope.scaling.factor != 1) is not supported");
+  } else if (scale_type == "yarn") {
+    const double factor = m.real_or("rope.scaling.factor", 0);
+    require(std::isfinite(factor) && factor > 1.0, "YaRN requires rope.scaling.factor > 1");
+    const int orig_ctx = m.count("rope.scaling.original_context_length");
+    const double beta_fast = m.real_or("rope.scaling.yarn_beta_fast", 32.0);
+    const double beta_slow = m.real_or("rope.scaling.yarn_beta_slow", 1.0);
+    double ext_factor = 1.0;
+    if (m.has("rope.scaling.yarn_ext_factor")) {
+      const auto& v = m.at("rope.scaling.yarn_ext_factor");
+      require(v.is_number() && std::isfinite(v.get<double>()) && v.get<double>() >= 0.0,
+              "rope.scaling.yarn_ext_factor: expected finite number >= 0");
+      ext_factor = v.get<double>();
+    }
+    require(std::isfinite(beta_fast) && beta_fast > 0.0 && std::isfinite(beta_slow) && beta_slow > 0.0 &&
+                beta_fast >= beta_slow,
+            "invalid YaRN beta_fast/beta_slow parameters");
+    const bool has_af = m.has("rope.scaling.attn_factor"), has_yaf = m.has("rope.scaling.yarn_attn_factor");
+    double base_af = 0.0;
+    if (has_af) base_af = m.real_or("rope.scaling.attn_factor", 0.0);
+    if (has_yaf) {
+      const double yaf = m.real_or("rope.scaling.yarn_attn_factor", 0.0);
+      require(!has_af || base_af == yaf, "conflicting rope.scaling.attn_factor and rope.scaling.yarn_attn_factor");
+      base_af = yaf;
+    }
+    double mscale = base_af > 0.0 ? base_af : (0.1 * std::log(factor) + 1.0);
+    if (m.has("rope.scaling.yarn_log_multiplier")) {
+      const auto& v = m.at("rope.scaling.yarn_log_multiplier");
+      require(v.is_number() && std::isfinite(v.get<double>()), "rope.scaling.yarn_log_multiplier: not a finite number");
+      const double log_mul = v.get<double>();
+      if (log_mul != 0.0) mscale = (base_af > 0.0 ? base_af : 1.0) * (1.0 + log_mul * std::log(factor));
+    }
+    int truncate = 1;
+    if (m.has("rope.scaling.yarn_truncate")) {
+      require(m.at("rope.scaling.yarn_truncate").is_boolean(), "rope.scaling.yarn_truncate: not a boolean");
+      truncate = m.at("rope.scaling.yarn_truncate").get<bool>() ? 1 : 0;
+    }
+    require(std::isfinite(mscale) && mscale > 0.0, "invalid YaRN attention factor");
+    a.yarn = {factor, orig_ctx, truncate, beta_fast, beta_slow, mscale, ext_factor};
+  } else {
+    require(false, "rotary scaling (rope.scaling.type '" + scale_type + "') is not supported");
+  }
   a.gate = FLYX_GATE_PER_HEAD;
   const int q = product(a.n_heads, a.head_dim), kv = product(a.n_kv, a.head_dim);
   a.q = tables_.weight(p + "attn_q.weight", {product(2, q), h_});
@@ -313,6 +323,8 @@ int Decoder::mlp_block(const std::string& p, const GgufMeta& m, double eps) {
   for (const char* name : {"ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_gate_up_exps.weight",
                            "ffn_down_exps.weight"})
     require(!tables_.has(p + name), p + name + ": routed experts in a file without expert_count");
+  require(m.has("feed_forward_length"),
+          "missing feed_forward_length (required for a dense FFN when expert_count is absent)");
   flyx_block b{};
   b.kind = FLYX_BLOCK_MLP;
   auto& f = b.mlp;
@@ -321,7 +333,7 @@ int Decoder::mlp_block(const std::string& p, const GgufMeta& m, double eps) {
   f.body_only = hc_ ? 1 : 0;
   f.norm = hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm(ffn_norm_name(p), h_, 0, eps);
   // gate and up as one matrix of their rows, as llama.cpp's converters write some families' (ffn_gate_up)
-  split_merged(p, "ffn_gate_up.weight", "ffn_gate.weight", f.inter, "ffn_up.weight", f.inter);
+  tables_.split_merged(p, "ffn_gate_up.weight", "ffn_gate.weight", f.inter, "ffn_up.weight", f.inter);
   f.gate = tables_.weight(p + "ffn_gate.weight", {f.inter, h_});
   f.up = tables_.weight(p + "ffn_up.weight", {f.inter, h_});
   f.down = tables_.weight(p + "ffn_down.weight", {h_, f.inter});
@@ -381,7 +393,8 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
     }
   if (f.shared_inter) {
     // The backends weigh the shared expert by sigmoid(ffn_gate_inp_shexp . x): an ungated one is another model.
-    require(tables_.has(p + "ffn_gate_inp_shexp.weight"), p + "ffn_gate_inp_shexp.weight: a shared expert without its gate");
+    const std::string sr_name = p + "ffn_gate_inp_shexp.weight";
+    require(tables_.has(sr_name), sr_name + ": a shared expert without its gate");
     f.has_shared = 1;
     f.shared_gate =
         tables_.weight(p + "ffn_gate_shexp.weight", {f.shared_inter, h_});
@@ -389,7 +402,17 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
         tables_.weight(p + "ffn_up_shexp.weight", {f.shared_inter, h_});
     f.shared_down =
         tables_.weight(p + "ffn_down_shexp.weight", {h_, f.shared_inter});
-    f.shared_router = tables_.weight(p + "ffn_gate_inp_shexp.weight", {h_});
+    // Official Qwen4 MoE GGUFs (llama.cpp#33626) store ffn_gate_inp_shexp.weight as 2D [1, H] (nn.Linear(H, 1));
+    // normalize [1, H] to a zero-copy 1D [H] view so both 1D and 2D files work without backend changes.
+    if (const flyx_tensor_view* t = tables_.tensor(sr_name);
+        t && t->ndim == 2 && t->shape[0] == 1 && t->shape[1] == h_) {
+      flyx_tensor_view v = *t;
+      v.ndim = 1;
+      v.shape[0] = h_;
+      v.shape[1] = 0;
+      tables_.add_view(sr_name, v);
+    }
+    f.shared_router = tables_.weight(sr_name, {h_});
   } else {
     for (const char* name :
          {"ffn_gate_shexp.weight", "ffn_up_shexp.weight",
@@ -481,11 +504,23 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   require(nextn <= 1 && nextn < blocks, "invalid nextn_predict_layers");
   const int n = blocks - nextn;
   require(n <= kMaxLayers, "too many decoder layers");
-  // Every interval-th layer attends, the others are gated delta nets.  A file without the key has attention alone,
-  // and then no gated delta net's keys.
-  require(m.has("full_attention_interval") || !m.has("ssm.state_size"),
-          "ssm.* keys (gated delta nets) without full_attention_interval");
-  const int interval = m.count_or("full_attention_interval", 1);
+  std::vector<bool> is_attn(size_t(n), true);
+  if (m.has("attention.recurrent_layers")) {  // one flag per block, the MTP layer's too
+    const auto& flags = m.at("attention.recurrent_layers");
+    require(flags.is_array() && int(flags.size()) == blocks,
+            "attention.recurrent_layers does not match block_count");
+    for (int i = 0; i < blocks; ++i) {
+      require(flags[size_t(i)].is_boolean(), "attention.recurrent_layers: not a boolean");
+      if (i < n) is_attn[size_t(i)] = !flags[size_t(i)].get<bool>();
+    }
+  } else {
+    // Every interval-th layer attends, the others are gated delta nets.  A file without the key has attention alone,
+    // and then no gated delta net's keys.
+    require(m.has("full_attention_interval") || !m.has("ssm.state_size"),
+            "ssm.* keys (gated delta nets) without full_attention_interval");
+    const int interval = m.count_or("full_attention_interval", 1);
+    for (int i = 0; i < n; ++i) is_attn[size_t(i)] = (i + 1) % interval == 0;
+  }
   // QSA's compression ratio of each block (0: dense attention); a file without the key has none.
   const auto ratios = m.has("attention.compress_ratios") ? integers(m, "attention.compress_ratios", blocks)
                                                          : std::vector<uint64_t>(size_t(blocks), 0);
@@ -495,7 +530,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   int ple_layer = -1;
   if (m.has("ple.layers") && !m.at("ple.layers").empty()) {
     const auto layers = integers(m, "ple.layers", 1);
-    require(layers[0] < uint64_t(n) && (layers[0] + 1) % interval != 0, "invalid PLE layer");
+    require(layers[0] < uint64_t(n) && !is_attn[size_t(layers[0])], "invalid PLE layer");
     ple_layer = int(layers[0]);
   }
   require(ple_layer < 0 || tables_.has(kPleTable),
@@ -621,7 +656,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     LayerBlocks& L = layers[size_t(i)];
     if (i == ple_layer) L.ple = ple_block(p);
     if (hc_) L.hc_attn_mix = hc_block(FLYX_HC_MIX, p + "hc_attn_", rank_, eps_);
-    if ((i + 1) % interval == 0) {
+    if (is_attn[size_t(i)]) {
       require(ratios[size_t(i)] <= INT_MAX, "invalid QSA ratio");
       L.mixer = attn_block(p, int(ratios[size_t(i)]), /*draft=*/false, meta_, eps_);
     } else {

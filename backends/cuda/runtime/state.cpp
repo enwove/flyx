@@ -2,6 +2,7 @@
 // Sequence state and row buffers, sized from the blocks and the state table.
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/strata_probe.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
@@ -478,7 +479,6 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
 bool residual16_model(flyx_bmodel* m);  // regions/layers.cpp
 
 bool layer_major_takes(flyx_bmodel* m, std::string* why) {
-  const RowNeeds& n = m->need;
   auto no = [&](const char* reason) {
     if (why) *why = reason;
     return false;
@@ -488,11 +488,7 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
   // every weight resident it would only split the pass's launches.
   if (!m->offload || !(m->offload->experts() || m->offload->maps_experts() || m->offload->layers()))
     return no("every weight is resident: a pass stages nothing to share between sub-passes");
-  if (m->prefill_align > 1 || !m->states.gdn.empty())
-    return no("gated delta nets (a prefill alignment above 1: snapshots inside a pass)");
-  if (n.hc_streams || n.ple_heads || n.index_proj) return no("hyper-connections, PLE or an index projection");
-  if (n.mtp || m->eagle4_block >= 0 || m->dv_block >= 0) return no("an MTP, EAGLE-4 or DV drafter");
-  if (n.lora || n.lora_part) return no("adapters");
+  if (m->layer_major_model_refusal) return no(m->layer_major_model_refusal);
   if (residual16_model(m)) return no("a bf16 residual");
   return true;
 }
@@ -882,6 +878,7 @@ int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
 // share the same physical memory during decode.
 int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
+  if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   // Wider: always.  Narrower: only over VMM, in place at the slab's addresses (make_prefill_rows); without it the
   // buffers stay as wide as the widest plan lowered (one allocation).
@@ -890,12 +887,16 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
+  } catch (const InvalidDeviceMapping& e) {
+    return fail_exception(e);
   } catch (const std::exception& e) {
     release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
         make_prefill_rows(m, had);
+      } catch (const InvalidDeviceMapping& rollback) {
+        return fail_exception(rollback);
       } catch (const std::exception&) {
       }
     return fail_exception(e, "prefill buffers: ");
@@ -985,7 +986,7 @@ int keep_lent_pages(flyx_bmodel* m, int32_t on) {
   return 0;
 }
 
-void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);
+void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);  // under prefill_mu
 
 namespace {
 
@@ -1146,6 +1147,7 @@ bool resolve_placement(flyx_bmodel* m, const flyx_seq_layout& l, ResolvedPlaceme
   s.device_positions = std::max(0, l.device_positions);
   s.copy_host = std::max(0, l.copy_host);
   try {
+    std::lock_guard lock(m->prefill_mu);
     build_seq(m, l.max_ctx, &s);
   } catch (const std::exception& e) {
     return *why = e.what(), false;
@@ -1460,23 +1462,14 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.pinned_budget = pinned_budget;
   probe.device_positions = std::max(0, layout->device_positions);
   probe.copy_host = std::max(0, layout->copy_host);
-  try {
-    build_seq(m, layout->max_ctx, &probe);
-  } catch (const std::exception& e) {
-    return fail_exception(e, "seq_new: ");
-  }
-
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
   s->capture_only = capture_only;
   s->pinned_budget = pinned_budget;
   s->device_positions = std::max(0, layout->device_positions);
   s->copy_host = std::max(0, layout->copy_host);
-  s->own.gather_rows = probe.own.gather_rows;
-  s->arena_dev_bytes = probe.arena_dev_bytes;
-  s->arena_host_bytes = probe.arena_host_bytes;
   try {
-    build_seq(m, layout->max_ctx, s.get());
+    build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) { build_seq(m, layout->max_ctx, &seq); });
     if (m->offload && !capture_only) {
       if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
       else m->offload->on_session_open(m, s->st);
@@ -1578,7 +1571,10 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   s.copy_host = std::max(0, layout->copy_host);
   size_t room = 0;  // for its round graphs: the device memory the driver takes for them
   try {
-    build_seq(m, layout->max_ctx, &s);
+    {
+      std::lock_guard lock(m->prefill_mu);
+      build_seq(m, layout->max_ctx, &s);
+    }
     room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
   } catch (const std::exception& e) {
     return fail_exception(e);
@@ -1826,17 +1822,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   for (const KvSpec& k : m->states.kv)
     if (tiered_cache(m, k)) elem_most = std::max(elem_most, k.fp8 ? 1 : int(sizeof(kv16)));
   StrataSel page_how{};
-  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+  page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                 : kv_storage::strata_default_denom(s->kv_bits);
   page_how.least = m->opt.kernels.strata_least;
   page_how.recent = m->opt.kernels.strata_recent;
   page_how.most = m->opt.kernels.strata_most;
   const int page_sel_stride = std::max(1, page_how.groups(s->cap));
-  const size_t page_max_misses = size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride);
-  const size_t page_bounce_est =
-      page_max_misses * (4 * size_t(hd_most) * size_t(elem_most) + 4 * sizeof(float) + sizeof(PageGatherReq));
+  const uint64_t page_bounce_est =
+      kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, std::max(1, nkv_most), hd_most, elem_most, page_sel_stride);
   const bool page_eligible = strata && nh_most > 0 && s->copies > 0 && s->device_positions >= 0 &&
                              s->device_positions < s->cap && m->opt.pageable_kv != PageableKvMode::off &&
-                             page_bounce_est <= (64ull << 20);
+                             page_bounce_est <= kv_storage::kPageableBounceLimit;
   // Every cache in tiers keeps the same positions on the device, whole rows up to a boundary of the mapping's
   // granularity (tiered_device_positions): a layer's scales, its pageable buffers and its tail ring are split there
   // for K and V both, and the sizes below count on it.
@@ -2263,7 +2259,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   s->create_stage_stream();  // the copies to those caches' stagings
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
-    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : s->kv_bits == 2 ? 16 : 64;
+    st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                   : kv_storage::strata_default_denom(s->kv_bits);
     st.how.least = m->opt.kernels.strata_least;
     st.how.recent = m->opt.kernels.strata_recent;
     st.how.most = m->opt.kernels.strata_most;
@@ -2565,7 +2562,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const RowNeeds& n = m->need;
   // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
-  const int prefill_rows = std::max(m->prefill_rows > 0 ? m->prefill_rows : 256, FLYX_MAX_ROWS);
+  const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
+  const int sub_rows = m->layer_major.sub_rows;
+  const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;
   const DvBlock* dv = m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
@@ -2579,8 +2578,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
-  s->rows_cap = m->layer_major.sub_rows ? std::min(prefill_rows, std::max(m->layer_major.sub_rows, FLYX_MAX_ROWS))
-                                       : prefill_rows;
+  s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;
   s->profile = m->opt.profile;
   s->graphs = m->opt.graphs;
   if (!s->dry) {
@@ -2674,7 +2672,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       void* device = nullptr;
       CK(cudaHostGetDevicePointer(&device, box, 0));
       if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
-      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->out_at = layout.out_at, box->ld_out = layout.ld_out;
+      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+      box->ld_out = layout.ld_out;
       box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
       box->doorbell = box->ticket = 0;
       CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));

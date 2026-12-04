@@ -115,6 +115,10 @@ class Chat : public interfaces::Chat {
     return ojson::object();
   }
 
+  void observe_no_think_prompt(std::string_view gen) override {
+    if (!family_ && !inkling2_ && syntax_.thinking && gen.ends_with("<think></think>")) syntax_.compact_think = true;
+  }
+
   bool native() const override { return family_ != nullptr; }
   bool render(std::span<const ChatMessage> msgs, const std::vector<ojson>& tools, const ChatOptions& opt,
               bool generation_prompt, RenderedChat* out, std::string* err) const override {
