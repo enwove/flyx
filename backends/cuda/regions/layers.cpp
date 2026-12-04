@@ -1666,8 +1666,10 @@ static void warm_side(const Pass& ps, const L2Ranges& r) {
 
 // Weights asked of L2 ahead of the launch that reads them (blocks_ahead), on the ahead stream: from the end of
 // the kernels this pass has launched so far, beside the ones it launches next.  The ahead stream rejoins the main
-// stream at the end of this pass.  false: nothing asked (no ahead stream: a GPU with no blocks to ask from,
-// KernelOptions::ahead_blocks, or one before sm_90; a pass that is not on its sequence's own stream).
+// stream at the end of this pass, where the expert stream does (forward_nodes, forward_layer_major, a split round's
+// spans).  false: nothing asked (no ahead stream: a GPU with no blocks to ask from, KernelOptions::ahead_blocks, or
+// one before sm_90; a pass that is not on its sequence's own stream).  A sequence's own round asks whatever else
+// the device runs: beside other sequences' rounds the bus has less idle time for the requests.
 static bool ask_ahead(const Pass& ps, const AheadRanges& r) {
   auto* s = ps.s;
   const cudaStream_t st = ps.v.L.st;
