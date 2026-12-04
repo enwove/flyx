@@ -497,7 +497,7 @@ class Engine {
   struct PlanQuery {
     int prompt = 0;           // the request's prompt tokens
     int reused = 0;           // of them, already in its session's state
-    int expected_length = 0;  // its expected end position (prompt and reply); 0: the prompt and the expected reply
+    int expected_length = 0;  // its expected end position (prompt and reply); 0: the recorded replies', else unbounded
     enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
     bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
     int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)

@@ -71,6 +71,21 @@ int main() {
     const double exact = plan::round_link_bytes(shape, 1, {105, 4096, 0, 1 << 30}, 10000);
     check(near(exact - cold, (10000.0 - 4096) * 16896), "exact attention reads the positions past the device's part");
   }
+  {  // a reply of unknown length: a plan is a candidate only where no round of it, at any length, reads more
+    const int begin = 1000, end = 1048576;
+    check(!plan::decode_no_slower(shape, 1, kElastic, {80, 4096, 8, 1022}, begin, end) &&
+              plan::decode_no_slower(shape, 1, kElastic, kElastic, begin, end) &&
+              plan::decode_no_slower(shape, 1, kElastic, {110, 4096, 8, 1022}, begin, end),
+          "fewer experts where they are: every round slower; the same or more experts: none");
+    // Fewer exact positions on the device, the rest through a copy past 8,192: each end reads no more (below 2,048
+    // neither reads a position; at 1M the copy is cheaper than exact attention), between them the positions 2,048 to
+    // 4,096 are read over the link where the plan as it is has them on the device.
+    const plan::PlanPoint exact{105, 4096, 0, 1 << 30}, through_copy{105, 2048, 1, 8192};
+    check(plan::round_link_bytes(shape, 1, through_copy, begin) <= plan::round_link_bytes(shape, 1, exact, begin) &&
+              plan::round_link_bytes(shape, 1, through_copy, end) < plan::round_link_bytes(shape, 1, exact, end) &&
+              !plan::decode_no_slower(shape, 1, exact, through_copy, begin, end),
+          "rounds slower between the ends alone: slower");
+  }
   {  // QSA layers (qsa_bytes of kv_bytes): their positions past the device's part are not read whole each round, the
      // layout's cache reads (qsa_round) are, once the round is past the device's part
     plan::JointShape qsa = shape;

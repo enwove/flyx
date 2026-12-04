@@ -4204,7 +4204,12 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     e.end_prefill_loan(owner, false);
     e.generation_ended();
   }
-  {
+  // A prompt whose timed passes make 1,024 rows far cheaper than 512 (a long context's: Inkling-2-Mini at 128K), a loan
+  // too slow to take: a 1-token reply moves for good to fewer experts and the wider passes.  The same request with no
+  // max tokens on a fresh engine (an OpenAI chat request without max_tokens) has a reply of unknown length: unbounded,
+  // no plan whose rounds run slower.  Priced at its first token alone, it gave its experts up as the 1-token one does.
+  for (const int max_new : {1, 0}) {
+    const std::string tag = max_new ? "a 1-token reply" : "a reply of unknown length";
     setup();
     g_max_prefill_rows = 1024;
     g_temp_row_bytes = 256ull << 10;
@@ -4217,19 +4222,27 @@ void request_loan_admission(const std::string& model, flyx_backend_api* delegate
     Engine e;
     const bool loaded = e.load(model, measured_opts, &err, 2);
     delegated->lower = old_lower;
-    if (!loaded) return check(false, "measured switch fixture: " + err);
+    if (!loaded) return check(false, "measured switch fixture (" + tag + "): " + err);
     Session owner(&e);
-    if (!owner.init(&err)) return check(false, "measured switch session: " + err);
+    if (!owner.init(&err)) return check(false, "measured switch session (" + tag + "): " + err);
+    const int experts = e.plan_facts(owner.plan()).experts;
     check(e.prefill_chunk() == 512, "measured switch starts at 512 rows");
     GenerateRequest request;
     request.prompt.assign(4096, 7);
-    request.max_new_tokens = 1;
+    request.max_new_tokens = max_new;
     std::string note;
     e.generation_began();
     const bool moved = e.plan_boundary(owner, request, 0, &note);
     e.generation_ended();
-    check(moved && e.prefill_chunk() == 1024,
-          "the request boundary accepts the measured permanent winner (" + note + ")");
+    const int after = e.plan_facts(owner.plan()).experts;
+    if (max_new)
+      check(moved && e.prefill_chunk() == 1024 && after < experts,
+            "the request boundary accepts the measured permanent winner for " + tag + ": " +
+                std::to_string(after) + " of " + std::to_string(experts) + " experts (" + note + ")");
+    else
+      check(after == experts,
+            "the request boundary keeps the experts for " + tag + ": " + std::to_string(after) + " of " +
+                std::to_string(experts) + " (" + note + ")");
   }
   {  // The same request where the timed passes say wider ones save nothing (a row costs the same at 512 and 1,024):
      // the plan stays.  The link model's prompt (a pass's cold reads and fixed time) halves the passes' fixed time at

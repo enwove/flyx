@@ -64,6 +64,21 @@ int qsa_start(const JointShape& shape, const PlanPoint& p) {
 
 double round_cold_bytes(const JointShape& shape, int rows, int experts) { return cold_bytes(shape, rows, experts); }
 
+bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+                      double cold_cost, double other_cost) {
+  end = std::max(begin, end);
+  std::vector<int> at = {begin, end};
+  for (const PlanPoint* q : {&now, &p})
+    for (const int b : {q->strata_from, q->device_positions, qsa_start(shape, *q)})
+      for (const int d : {-1, 0, 1})
+        if (b + d > begin && b + d < end) at.push_back(b + d);
+  for (const int a : at)
+    if (round_link_bytes(shape, rows, p, a, cold_cost, other_cost) >
+        round_link_bytes(shape, rows, now, a, cold_cost, other_cost))
+      return false;
+  return true;
+}
+
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost,
                         double other_cost) {
   const double scan = at >= p.strata_from ? double(p.hosted) * double(shape.copy_bytes) * double(at) : 0.0;

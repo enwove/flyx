@@ -640,6 +640,7 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
   int experts = 0;
   plan::JointShape shape;
   const char* reply_from = "";
+  bool unbounded = false;
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     link = dyn_.link;
@@ -649,8 +650,11 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
     span.reused = std::clamp(q.reused, 0, q.prompt);
     span.begin = q.prompt;
     // The reply's length from what is known of it alone: the request's own max_new_tokens where it gives one, else
-    // the replies the recorded requests made (their EWMA), else none past its first token.  No length is assumed: a
-    // guessed 512-token reply priced a fresh server's first requests' decode at a length nothing said they had.
+    // the replies the recorded requests made (their EWMA).  No length is assumed: a guessed 512-token reply priced a
+    // fresh server's first requests' decode at a length nothing said they had.  Where neither is known (an OpenAI chat
+    // request without max_tokens on a fresh server) the reply is unbounded: priced at its first token, and no plan
+    // whose rounds run slower is a candidate.  Its first token alone let a 128K prompt's plan give up experts its reply
+    // needs (Inkling-2-Mini: 80 of 99 for 4,096-row passes, every round 11-20% slower).
     if (q.expected_length > 0) {
       span.end = q.expected_length;
       reply_from = "the request's max tokens";
@@ -659,7 +663,8 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
       reply_from = "the recorded replies' EWMA";
     } else {
       span.end = q.prompt;
-      reply_from = "no reply length known: its first token alone";
+      unbounded = true;
+      reply_from = "no reply length known: unbounded, no plan decoding slower";
     }
     span.end = std::min(std::max(span.end, span.begin), session.layout.max_ctx);
     span.chunk = prefill_chunk_;
@@ -752,6 +757,13 @@ Engine::PlanEstimate Engine::plan_estimate(const PlanQuery& q, const plan::Sessi
           continue;
         }
         if (n == experts && rows == prefill_chunk_) best_room = room_left;
+        if (unbounded && !plan::decode_no_slower(shape, span.rows, now, p, span.begin, session.layout.max_ctx,
+                                                 link.cold_cost, link.other_cost)) {
+          if (opt_.verbose)
+            log::info("flyx: request plan candidate %s: its rounds slower, for a reply of unknown length",
+                      plan_text(p).c_str());
+          continue;
+        }
         const auto priced = price(p, span);
         if (!priced) {  // passes wider than the widest timed (each row of which cost no less than the narrower's)
           if (opt_.verbose)

@@ -142,6 +142,12 @@ struct SwitchPolicy {
 // its other reads' by other_cost.
 double round_link_bytes(const JointShape& shape, int rows, const PlanPoint& p, int at, double cold_cost = 1,
                         double other_cost = 1);
+// Whether plan `p`'s decode rounds of `rows` rows read no more than `now`'s at every position of [begin, end]: a
+// reply of unknown length's (unbounded: whatever its length, no round of it on `p` slower).  A round's bytes are
+// linear in the position between either plan's switch, device part and QSA start, so the ends and each side of those
+// decide.
+bool decode_no_slower(const JointShape& shape, int rows, const PlanPoint& now, const PlanPoint& p, int begin, int end,
+                      double cold_cost = 1, double other_cost = 1);
 // Of those, the cold experts' alone (the backend's routing profile where it reports one, else uniform routing).
 double round_cold_bytes(const JointShape& shape, int rows, int experts);
 // The link bytes of prefilling positions [from, to) in passes of `chunk` rows.
