@@ -405,7 +405,7 @@ bool rel_context(SharedRows& sr, const flyx_node& n, const Block* b, size_t) {
 }
 
 // DSpark's drafting for the round's sequences that draft with it: of one block, with the two-stage head, while the
-// batch's row buffers hold their block rows (BatchDSpark: kDraftRoundRows; a sequence whose rows are past them, or
+// batch's row buffers hold their block rows (BatchDSpark: a round's rows; a sequence whose rows are past them, or
 // of a model without them, drafts as its plan's own node does).
 bool rel_drafts(SharedRows& sr, size_t i) {
   const Pass& q = sr.bp.seq[i];
@@ -418,7 +418,8 @@ bool rel_drafts(SharedRows& sr, size_t i) {
     return false;
   int rows = block_rows(q);
   for (const size_t j : sr.drafting) rows += block_rows(sr.bp.seq[j]);
-  if (!q.s->m->batch->dspark.prev || rows > kDraftRoundRows) return false;
+  const BatchDSpark& rb = q.s->m->batch->dspark;
+  if (!rb.prev || rows > rb.rows || int(sr.drafting.size()) >= rb.seqs) return false;
   sr.drafter = q.p->block[0];
   sr.drafting.push_back(i);
   return true;

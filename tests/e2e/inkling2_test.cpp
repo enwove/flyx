@@ -4479,8 +4479,12 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 // every such round ran its sequences' rows together, the fused layers' in one launch for all of them.  how: the
 // engine's options beside wide=1 (the rows a launch of the packed GEMMs takes, fusion=0, graphs=0, pdl); kv: the
 // sequences' K/V caches; lean: the eight sequences of three drafts and the sequences that come and go alone.
+// two_stage: the file's drafts take the two-stage head, so the sequences that draft draft together (regions/
+// batch_rel.cpp rel_draft), and the report says that every one of them did, in the fewest groups of kDraftGroupRows
+// block rows (16) that hold their rows, every other group on the side stream (tally_drafts: eight sequences of
+// three drafts two groups of four); a file whose drafts read the heads whole has no such sequence.
 void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
-                             const std::string& how, int kv = FLYX_KV_16, bool lean = false) {
+                             const std::string& how, int kv = FLYX_KV_16, bool lean = false, bool two_stage = false) {
   const std::string opts = "wide=1," + how;
   const std::string tag = " (" + opts + (kv == FLYX_KV_FP8 ? ", FP8 K/V)" : ")");
   std::printf("Inkling-2 rounds of several sequences of more than %d rows%s\n", FLYX_MAX_ROWS, tag.c_str());
@@ -4498,7 +4502,10 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
   const bool generic = how.find("fusion=0") != std::string::npos;
   const int rounds = generic ? 6 : 10;  // past the eighth, which captures the batch's graph
   StderrCapture log(dir / "wide_shared_rounds.log");
+  DraftTally tally;
+  g_draft_tally = &tally;
   int together = 0;
+  bool threes_grouped = false;
   {
     auto e = load_engine(model, "cuda",
                          {.speculative = true,
@@ -4524,6 +4531,8 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
                         i == 4, i == 2 || i == 7});
     }
     together += shared_rounds(e.get(), threes, "eight sequences of three DSpark drafts (32 rows)" + tag, rounds);
+    threes_grouped = tally.rounds == rounds && tally.seqs == 8L * rounds && tally.groups == 2L * rounds &&
+                     tally.on_side == rounds;
     if (!lean) {
       together += shared_rounds(e.get(), twos, "eight sequences of two DSpark drafts (24 rows)" + tag, rounds);
       together += shared_rounds(e.get(),
@@ -4569,6 +4578,7 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
                              "sequences that come and go, by another plan each round (up to 40 rows)" + tag, 40,
                              20261207u, {}, nullptr, 40);
   }
+  g_draft_tally = nullptr;
   const std::string report = log.finish();
   const long ran = shared_rounds_reported(report), by_seq = shared_rounds_by_sequence(report);
   check(ran == together, "wide rounds" + tag + ": every round of several sequences ran their rows together (" +
@@ -4576,6 +4586,21 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
   check(by_seq == (generic ? together : 0),
         "wide rounds" + tag + ": the fused layers' rounds one launch for every sequence's rows, the generic ones' a " +
             "launch a sequence (" + std::to_string(by_seq) + " of " + std::to_string(together) + ")");
+  const long drafted = reported_before(report, " drafting sequences in"),
+             groups = reported_before(report, " groups of them,"),
+             on_side = reported_before(report, " of those on the side stream");
+  const std::string counts = std::to_string(drafted) + " sequences in " + std::to_string(groups) + " groups, " +
+                             std::to_string(on_side) + " on the side stream; " + std::to_string(tally.seqs) + ", " +
+                             std::to_string(tally.groups) + " and " + std::to_string(tally.on_side) + " in " +
+                             std::to_string(tally.rounds) + " rounds launched";
+  if (two_stage)
+    check(tally.seqs > 0 && drafted == tally.seqs && groups == tally.groups && on_side == tally.on_side &&
+              threes_grouped,
+          "wide rounds" + tag + ": the sequences that draft drafted together, in the fewest groups of 16 rows (" +
+              counts + ")");
+  else
+    check(drafted == 0 && groups == 0, "wide rounds" + tag + ": drafts that read the heads whole, a sequence its " +
+                                           "own (" + counts + ")");
 }
 
 // Sessions laid out for wide rounds whose experts are not all on the GPU (gpu_experts: the rest in host memory):
@@ -4640,6 +4665,19 @@ void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, co
     test_wide_round_rows(path, "Q8_0 projections, FP8 K/V (" + o + ")", prompt, q8x + o, FLYX_KV_FP8);
   for (const std::string how : {"round_wide=16", "round_wide=32", "round_wide=16,fusion=0", "round_wide=32,graphs=0"})
     test_wide_shared_rounds(dir, path.string(), dspark.string(), how);
+  // The same layout wide enough for DSpark's two-stage draft head (a hidden width and a Markov rank of 128s, 1,025
+  // tokens or more): the sequences that draft together draft a group at a time, in the batch's rows of a wide round.
+  {
+    TinySpec heads = packed;
+    heads.H = 128;
+    heads.vocab_padded = 1344;
+    heads.vocab_unpadded = 1280;
+    const auto target = dir / "wide_inkling2_q8_proj.gguf", drafter = dir / "dspark-wide-q8-proj.gguf";
+    write_tiny_inkling2(target, heads, true, 6007);
+    write_tiny_dspark(drafter, heads, true, 8009, 128);
+    for (const std::string how : {"round_wide=32", "round_wide=16,fusion=0", "round_wide=32,graphs=0"})
+      test_wide_shared_rounds(dir, target.string(), drafter.string(), how, FLYX_KV_16, false, true);
+  }
   test_wide_shared_rounds(dir, path.string(), dspark.string(), "round_wide=32", FLYX_KV_FP8, true);
   test_wide_shared_rounds(dir, path.string(), dspark.string(), "round_wide=16", FLYX_KV_FP8, true);
   for (const std::string how : {"round_wide=32,pdl=0", "round_wide=32,pdl=1"})

@@ -3153,10 +3153,12 @@ void alloc_batch(flyx_bmodel* m) {
     // the block rows of a round's drafting sequences, and a row a sequence.
     for (const Block& blk : m->blocks)
       if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
-        const size_t S = size_t(kDraftRoundSeqs), R = size_t(kDraftRoundRows);
+        BatchDSpark& d = B->dspark;
+        d.rows = B->seq_rows;
+        d.seqs = std::min(B->seq_rows / 2, FLYX_MAX_ROWS);
+        const size_t S = size_t(d.seqs), R = size_t(d.rows);
         const size_t Rk = size_t(ds->markov_rank), DH = size_t(ds->hidden);
         auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
-        BatchDSpark& d = B->dspark;
         d.ld_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
         d.ld_act = std::max(ds->nh * ds->hd, ds->inter);
         d.x = af(R * DH);
@@ -3165,7 +3167,7 @@ void alloc_batch(flyx_bmodel* m) {
         d.act = af(R * size_t(d.ld_act));
         d.q = af(R * size_t(ds->nh) * ds->hd);
         d.hn = af(R * DH);
-        d.part = af(attention_partial_floats(kDraftRoundRows, ds->nh, ds->hd,
+        d.part = af(attention_partial_floats(d.rows, ds->nh, ds->hd,
                                              std::min(kRoundSplits, kAttnCoresSplits)));
         d.tok = static_cast<int*>(alloc(S * sizeof(int)));
         d.emb = af(S * size_t(block<EmbedBlock>(m, ds->embed).hidden));

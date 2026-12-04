@@ -738,18 +738,17 @@ struct BatchDFlash {
   int ld_dproj = 0, ld_dact = 0;
 };
 
-// The block rows of a round's sequences that draft with DSpark together (regions/batch_rel.cpp): the rows of a round
-// of several sequences.  A drafting sequence has two of them and more: kDraftRoundSeqs such sequences a round.
-constexpr int kDraftRoundRows = FLYX_MAX_ROWS;
-constexpr int kDraftRoundSeqs = kDraftRoundRows / 2;
-// Those sequences (the sequences of a group in one launch of each kernel).  Their block rows, kDraftRoundRows, a
-// group's after the rows of the groups before it: the residual, the normed rows, the projections (ld_proj a row),
-// the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed rows and the attention's partials.
-// kDraftRoundSeqs rows, a row a sequence: its anchor and the anchor's embedding (the target's hidden width); the
+// A round's sequences that draft with DSpark together (regions/batch_rel.cpp; the sequences of a group in one
+// launch of each kernel).  Their block rows, `rows` of them: the rows of a round of several sequences
+// (BatchRounds::seq_rows), a group's after the rows of the groups before it: the residual, the normed rows, the
+// projections (ld_proj a row), the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed rows and
+// the attention's partials.  `seqs` rows, a row a sequence (a drafting sequence has two block rows and more, and a
+// round FLYX_MAX_ROWS sequences at most): its anchor and the anchor's embedding (the target's hidden width); the
 // draft steps' state: its last token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2
 // hidden) and that row's projection (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov
 // embedding's row (rank).
 struct BatchDSpark {
+  int rows = 0, seqs = 0;
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *hn = nullptr, *part = nullptr;
   int ld_proj = 0, ld_act = 0;
   int *tok = nullptr, *prev = nullptr;
