@@ -329,6 +329,8 @@ void Scheduler::publish_model() {
   m.full_context_sessions = std::min(max_sessions_, engine_->sessions_that_fit());
   m.ledger_budget = engine_->ledger().budget();
   m.device_reserve = engine_->budget().device_reserve;
+  m.host_held = engine_->host_weight_bytes() + engine_->host_in_use();
+  m.host_keep_profile = engine_->host_keep_profile();
   m.load_s = load_s_;
   m.load_adjustments = engine_->load_adjustments();
   m.ctx_limit = engine_->budget().ctx_limit;

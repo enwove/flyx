@@ -101,7 +101,7 @@ GPU 4종에서 검증한 디코딩 속도(토큰/초, greedy)입니다. **기본
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** `flyx-0.2.3-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
+- **Windows:** `flyx-0.3.0-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.3.0-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh

@@ -359,6 +359,7 @@ export default {
     "+ MTP file": "+ archivo MTP",
     "older revision": "revisión anterior",
     "fits": "cabe",
+    "fits with RAM": "cabe con RAM",
     "file fits": "el archivo cabe",
     "file too big": "archivo demasiado grande",
     "The server has not said how much GPU memory a model may take.": "El servidor no ha dicho cuánta memoria de GPU puede usar un modelo.",

@@ -19,13 +19,16 @@ from make_gguf import F8_E4M3, _retype, e4m3_codes, nvfp4_blocks
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,
-                   experts=4, index_heads=2):
+                   experts=4, index_heads=2, index_dim=None, nvfp4=False, shared_gate_2d=False):
     p = f"blk.{block_idx}."
     W = C * H
 
     def add_mat(name, shape, scale=0.08):
         arr = (rng.standard_normal(shape) * scale).astype(np.float32)
-        w.add_tensor(name, arr)
+        if nvfp4 and len(shape) == 3:
+            _write_nvfp4(w, name, arr)
+        else:
+            w.add_tensor(name, arr)
 
     def add_norm(name, n, mean=1.0, sd=0.1):
         arr = (mean + rng.standard_normal((n,)) * sd).astype(np.float32)
@@ -52,10 +55,11 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
     add_norm(p + "attn_q_norm.weight", D)
     add_norm(p + "attn_k_norm.weight", D)
     if include_unused_indexer:
-        add_mat(p + "indexer.q_proj.weight", (index_heads * D, H), H ** -0.5)
-        add_mat(p + "indexer.k_proj.weight", (D, H), H ** -0.5)
-        add_norm(p + "indexer.q_norm.weight", D)
-        add_norm(p + "indexer.k_norm.weight", D)
+        dim = D if index_dim is None else index_dim
+        add_mat(p + "indexer.q_proj.weight", (index_heads * dim, H), H ** -0.5)
+        add_mat(p + "indexer.k_proj.weight", (dim, H), H ** -0.5)
+        add_norm(p + "indexer.q_norm.weight", dim)
+        add_norm(p + "indexer.k_norm.weight", dim)
 
     if not experts:  # a dense FFN's, which the caller adds
         return
@@ -66,14 +70,24 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
     add_mat(p + "ffn_gate_shexp.weight", (I, H), H ** -0.5)
     add_mat(p + "ffn_up_shexp.weight", (I, H), H ** -0.5)
     add_mat(p + "ffn_down_shexp.weight", (H, I), I ** -0.5)
-    add_norm(p + "ffn_gate_inp_shexp.weight", H, mean=0.0, sd=0.1)
+    if shared_gate_2d:
+        add_mat(p + "ffn_gate_inp_shexp.weight", (1, H), 0.1)
+    else:
+        add_norm(p + "ffn_gate_inp_shexp.weight", H, mean=0.0, sd=0.1)
 
 
-def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False):
+def _write_nvfp4(w, name, arr):
+    raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(*arr.shape[:-1], -1)
+    w.add_tensor(name, raw, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+
+
+def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False, official_moe=False):
     torch.manual_seed(31415)
     H, C, D, I, R = 64, 4, 32, 64, 16
     E, K = 4, 2
-    if wide:
+    if official_moe:
+        H, I, E, K = 256, 64, 512, 10
+    elif wide:
         # Mapped expert pages: every expert plane past the driver's 2 MiB mapping granularity (32 experts of 256 x 512,
         # Q8_0 gate and down 4.5 MB, Q4_0 up 2.4 MB; NVFP4 uses 64 experts so its 4 MiB payload spans 2 granules).
         # No logits oracle: the test compares placements of one engine.
@@ -143,7 +157,9 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         # The dedicated selection test exercises the engine's chronological tie policy.
         index_qk = model.model.layers[1].self_attn.indexer.index_qk_proj.weight
         index_qk[D : 2 * D].copy_(-index_qk[:D])
-    if embedded_mtp:
+    if official_moe:
+        stem = "qwen4exp_official_moe"
+    elif embedded_mtp:
         stem = "qwen4exp_embedded_mtp"
     elif wide:
         stem = "qwen4exp_nvfp4" if nvfp4 else "qwen4exp_wide"
@@ -194,9 +210,9 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
     if embedded_mtp:
         integer("nextn_predict_layers", 1)
     w.add_float32("qwen4exp.rope.freq_base", 10000.0)
-    ratios = [0, 4 if ple else 0]
+    ratios = [0, 4 if ple or official_moe else 0]
     if embedded_mtp:
-        ratios.append(0)
+        ratios.append(4 if official_moe else 0)
     array("attention.compress_ratios", ratios)
     array("rope.dimension_sections", [3, 3, 2, 0])
 
@@ -241,7 +257,10 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         f = layer.mlp
         tensor(p + "ffn_gate_inp.weight", f.gate.weight)
         gate, up = f.experts.gate_up_proj.chunk(2, dim=1)
-        if wide and nvfp4:
+        if official_moe:
+            for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
+                _write_nvfp4(w, p + name, val.detach().contiguous().numpy())
+        elif wide and nvfp4:
             if i == 0:
                 nv4 = gguf.GGMLQuantizationType.NVFP4
                 for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
@@ -272,6 +291,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
             # a scale applied before the bf16 rounding of the values or after it then gives other products.
             E = f.experts.down_proj.shape[0]
             fp8(p + "ffn_down_exps", f.experts.down_proj, [0.0137 * (1 + 0.11 * e) for e in range(E)])
+        elif official_moe:
+            _write_nvfp4(w, p + "ffn_down_exps.weight", f.experts.down_proj.detach().contiguous().numpy())
         elif wide and nvfp4 and i == 0:
             arr = f.experts.down_proj.detach().float().contiguous().numpy()
             raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(arr.shape[0], arr.shape[1], -1)
@@ -354,7 +375,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
                 tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
             tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
     if embedded_mtp:
-        _add_mtp_block(w, 2, H, C, R, D, I, len(tokens), np.random.default_rng(7001))
+        _add_mtp_block(w, 2, H, C, R, D, I, len(tokens), np.random.default_rng(7001), experts=E, nvfp4=official_moe)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -407,6 +428,8 @@ def _write_gguf(path, arch, keys, tensors, tokenizer=None, split=None):
                 w.add_string(name, v)
             elif kind == "bool":
                 w.add_bool(name, v)
+            elif kind == "bool_arr":
+                w.add_key_value(name, v, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.BOOL)
             else:
                 w.add_key_value(name, v, gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT64)
         if tokenizer:
@@ -475,9 +498,11 @@ def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer)
     _write_gguf(out / "qwen4_bad_both.gguf", "qwen4moe", keys, merged + extra, tokenizer)
     short = [(n, v[:-1] if n == "blk.0.attn_qkv_gate.weight" else v, r) for n, v, r in merged]
     _write_gguf(out / "qwen4_bad_rows.gguf", "qwen4moe", keys, short, tokenizer)
-    yarn = keys + [("str", "rope.scaling.type", "yarn"), ("f32", "rope.scaling.factor", 4.0),
-                   ("u32", "rope.scaling.original_context_length", 32)]
-    _write_gguf(out / "qwen4_yarn.gguf", "qwen4moe", yarn, merged, tokenizer)
+    bad_rope = keys + [("str", "rope.scaling.type", "linear"), ("f32", "rope.scaling.factor", 4.0)]
+    _write_gguf(out / "qwen4_bad_rope.gguf", "qwen4moe", bad_rope, merged, tokenizer)
+    bad_yarn = keys + [("str", "rope.scaling.type", "yarn"), ("f32", "rope.scaling.factor", 1.0),
+                       ("u32", "rope.scaling.original_context_length", 32)]
+    _write_gguf(out / "qwen4_bad_yarn_factor.gguf", "qwen4moe", bad_yarn, merged, tokenizer)
     _write_gguf(out / "qwen4_bad_gate.gguf", "qwen4moe", keys + [("str", "ssm.output_gate_type", "gelu")], merged,
                 tokenizer)
 
@@ -493,7 +518,7 @@ def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer)
     _write_gguf(out / ("mtp-" + stem + ".gguf"), "qwen4exp", mtp_keys, [x for x in apart if x[0].startswith("blk.4.")])
 
 
-def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
+def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yarn=None):
     """Qwen4-35B-A3B's shape scaled down (Qwen/Qwen4-35B-A3B-1118, served as qwen4_exp by sgl-project/sglang#54234;
     its dimensions from the SGLang and aiter PRs): three GDN layers to one QSA layer, 16 query heads over 2 K/V heads,
     partial rotary 0.25, a hyper-connection rank other than Flash-Next's, 8 of 16 routed experts and a shared one, PLE
@@ -504,16 +529,35 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
     as the PLE-less and PLE-only files of llama.cpp's --no-ple / --ple-only (#31185), whole and as a split in three
     whose third file holds the table alone (qwen4_split/, and qwen4_split_partial/ without that file).  budget: the
     indexer's tokens; past 8, a 120-token prompt (qwen4_wide: 16 groups kept, the first 67 positions attending to every
-    one before them, a boundary past a round's 16 rows)."""
+    one before them, a boundary past a round's 16 rows).  interval: full_attention_interval (2 puts a GDN+PLE layer
+    and a second QSA layer after the first QSA layer so its outputs flow into later layers' states)."""
     torch.manual_seed(27182)
-    ctx = 128 if budget <= 8 else 256
+    ctx = 1024 if yarn else (128 if budget <= 8 else 256)
+    theta = float(yarn["rope_theta"]) if yarn and "rope_theta" in yarn else 10000000.0
     H, C, R, D, I, E, DI = 64, 4, 32, 64, 32, 16, 32
     nk, nv, dk = 2, 4, 32
+    ple_idx = 1 if (1 + 1) % interval != 0 else 2
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
     tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
     img_tok = tokens.index("<|image_pad|>")
     first_special = tokens.index("<|vision_start|>")
     eos = len(tokens) - 1
+    rope_params = dict(
+        rope_type="yarn" if yarn else "default",
+        rope_theta=theta,
+        partial_rotary_factor=0.25,
+        mrope_section=[3, 3, 2],
+        mrope_interleaved=True,
+    )
+    if yarn:
+        rope_params.update(
+            factor=float(yarn["factor"]),
+            original_max_position_embeddings=int(yarn["original_max_position_embeddings"]),
+            beta_fast=float(yarn.get("beta_fast", 32.0)),
+            beta_slow=float(yarn.get("beta_slow", 1.0)),
+        )
+        if "truncate" in yarn:
+            rope_params["truncate"] = bool(yarn["truncate"])
     cfg = Qwen4ExpTextConfig(
         vocab_size=len(tokens),
         hidden_size=H,
@@ -521,7 +565,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
         hc_lowrank=R,
         head_dim=D,
         num_hidden_layers=4,
-        full_attention_interval=4,
+        full_attention_interval=interval,
         num_attention_heads=16,
         num_key_value_heads=2,
         linear_key_head_dim=dk,
@@ -535,14 +579,8 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
         max_position_embeddings=ctx,
         output_gate_type=gate,
         eos_token_id=eos,
-        rope_parameters=dict(
-            rope_type="default",
-            rope_theta=10000000.0,
-            partial_rotary_factor=0.25,
-            mrope_section=[3, 3, 2],
-            mrope_interleaved=True,
-        ),
-        ple_layer_ids=[2],
+        rope_parameters=rope_params,
+        ple_layer_ids=[ple_idx + 1],
         ple_embed_dim=16 * 128,
         ngram_size=3,
         heads_per_ngram=8,
@@ -565,16 +603,18 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
                 v.normal_(0.0, 0.13)
             v.copy_(v.bfloat16().float())
         # Opposite pairs of indexer heads: a group's score is |a| + |b|, no exact zero ties for the oracle.
-        index_qk = model.model.layers[3].self_attn.indexer.index_qk_proj.weight
-        index_qk[DI : 2 * DI].copy_(-index_qk[:DI])
-        index_qk[3 * DI : 4 * DI].copy_(-index_qk[2 * DI : 3 * DI])
+        for layer in model.model.layers:
+            if layer.layer_type != "linear_attention":
+                index_qk = layer.self_attn.indexer.index_qk_proj.weight
+                index_qk[DI : 2 * DI].copy_(-index_qk[:DI])
+                index_qk[3 * DI : 4 * DI].copy_(-index_qk[2 * DI : 3 * DI])
 
     keys = [("u32", k, v) for k, v in {
         "embedding_length": H,
         "context_length": ctx,
         "block_count": 5,
         "nextn_predict_layers": 1,
-        "full_attention_interval": 4,
+        "full_attention_interval": interval,
         "hyper_connection.count": C,
         "hyper_connection.low_rank": R,
         "ssm.group_count": nk,
@@ -595,8 +635,19 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
         "expert_feed_forward_length": I,
         "expert_shared_feed_forward_length": I,
     }.items()]
-    keys += [("f32", "rope.freq_base", 10000000.0), ("f32", "attention.layer_norm_rms_epsilon", 1e-6)]
-    keys += [("arr", "attention.compress_ratios", [0, 0, 0, 4, 4]), ("arr", "rope.dimension_sections", [3, 3, 2, 0])]
+    keys += [("f32", "rope.freq_base", theta), ("f32", "attention.layer_norm_rms_epsilon", 1e-6)]
+    ratios = [4 if (i + 1) % interval == 0 else 0 for i in range(4)] + [4]
+    keys += [("arr", "attention.compress_ratios", ratios), ("arr", "rope.dimension_sections", [3, 3, 2, 0])]
+    if yarn:
+        keys += [
+            ("str", "rope.scaling.type", "yarn"),
+            ("f32", "rope.scaling.factor", float(yarn["factor"])),
+            ("u32", "rope.scaling.original_context_length", int(yarn["original_max_position_embeddings"])),
+            ("f32", "rope.scaling.yarn_beta_fast", float(yarn.get("beta_fast", 32.0))),
+            ("f32", "rope.scaling.yarn_beta_slow", float(yarn.get("beta_slow", 1.0))),
+        ]
+        if "truncate" in yarn:
+            keys.append(("bool", "rope.scaling.yarn_truncate", bool(yarn["truncate"])))
     if gate != "sigmoid":
         keys.append(("str", "ssm.output_gate_type", gate))
 
@@ -685,13 +736,13 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8):
             for k in ("key", "query", "conv"):
                 tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
             tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
-    assert gdn_layers == [0, 1, 2] and keys and model.model.layers[1].ple is not None
+    assert gdn_layers == [i for i in range(4) if (i + 1) % interval != 0] and keys and model.model.layers[ple_idx].ple is not None
     _add_mtp_block(t, 4, H, C, R, D, I, len(tokens), np.random.default_rng(7401), heads=16, kv_heads=2, experts=E,
                    index_heads=4)
 
     merged = _merged(t.items, gdn_layers)
     _write_gguf(out / (stem + ".gguf"), "qwen4moe", keys, merged, tokenizer)
-    if gate == "sigmoid" and budget == 8:
+    if gate == "sigmoid" and budget == 8 and not yarn:
         _write_gguf(out / "qwen4_exp.gguf", "qwen4exp", keys, t.items, tokenizer)
         table = [x for x in merged if x[0] == "per_layer_token_embd.weight"]
         rest = [x for x in merged if x[0] != "per_layer_token_embd.weight"]
@@ -746,8 +797,9 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
     _add_dense_ffn(t, p, H, I, rng)
 
 
-def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, ple=False, mtp=False, qsa=True,
-                     gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=()):
+def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
+                     qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=(), layer_types=None,
+                     idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -757,26 +809,28 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     one attention (else attention alone and no full_attention_interval or ssm.* keys); mtp: an MTP layer in the file.
     variant: also as the same weights with a dense FFN's gate and up as one matrix (ffn_gate_up, "gate_up") or the
     routed experts' (ffn_gate_up_exps, "gate_up_exps"), stem + "_" + variant, which must give the same bits.
-    norm_topk: Transformers' norm_topk_prob; extra: more keys.  Returns the keys, the tensors as written (merged) and
-    the tokenizer's writer, for the files a load refuses."""
+    norm_topk: Transformers' norm_topk_prob; extra: more keys; layer_types: explicit per-layer attention layout
+    emitted via attention.recurrent_layers without full_attention_interval.  Returns the keys, the tensors as written
+    (merged) and the tokenizer's writer, for the files a load refuses."""
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
-    H, C, R, D, I, DI = 64, 4, 32, 64, 32, 32
+    H, C, R, D, I, DI = 64, 4, hc_rank, 64, 32, idx_dim
     nk, nv, dk = 2, 4, gdn_dim
-    layers, interval = 4, 4 if gdn else 1
+    layers = len(layer_types) if layer_types is not None else 4
+    interval = 4 if gdn else 1
+    ple_idx = 0 if (layer_types is not None and layer_types[1] != "linear_attention") else 1
     tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
     tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
     img_tok = tokens.index("<|image_pad|>")
     first_special = tokens.index("<|vision_start|>")
     eos = len(tokens) - 1
-    cfg = Qwen4ExpTextConfig(
+    cfg_kwargs = dict(
         vocab_size=len(tokens),
         hidden_size=H,
         hc_count=C if hc else 2,  # Transformers takes no model of one stream: plain_logits reads its layers alone
         hc_lowrank=R,
         head_dim=D,
         num_hidden_layers=layers,
-        full_attention_interval=interval,
         num_attention_heads=16,
         num_key_value_heads=2,
         linear_key_head_dim=dk,
@@ -798,20 +852,25 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
             mrope_section=[3, 3, 2],
             mrope_interleaved=True,
         ),
-        ple_layer_ids=[2] if ple else [],
+        ple_layer_ids=[ple_idx + 1] if ple else [],
         ple_embed_dim=16 * 128,
         ngram_size=3,
         heads_per_ngram=8,
         ngram_vocab_size_base=97,
         make_ngram_vocab_size_divisible_by=32,
         split_ngram_parts=1,
-        indexer_n_heads=4,
+        indexer_n_heads=idx_heads,
         indexer_kv_heads=1,
         indexer_head_dim=DI,
         indexer_compress_ratio=4,
         indexer_budget=8 if qsa else 1024,  # without QSA a budget no prompt here reaches: dense attention
         norm_topk_prob=norm_topk,
     )
+    if layer_types is not None:
+        cfg_kwargs["layer_types"] = list(layer_types)
+    else:
+        cfg_kwargs["full_attention_interval"] = interval
+    cfg = Qwen4ExpTextConfig(**cfg_kwargs)
     cfg._attn_implementation = "eager"
     model = Qwen4ExpForCausalLM(cfg).cpu().eval()
     if dense:
@@ -836,8 +895,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         attn = [i for i, layer in enumerate(model.model.layers) if layer.layer_type != "linear_attention"]
         for i in attn:  # opposite pairs of indexer heads: no exact zero-score ties for the oracle
             index_qk = model.model.layers[i].self_attn.indexer.index_qk_proj.weight
-            index_qk[DI : 2 * DI].copy_(-index_qk[:DI])
-            index_qk[3 * DI : 4 * DI].copy_(-index_qk[2 * DI : 3 * DI])
+            for h in range(0, idx_heads, 2):
+                index_qk[(h + 1) * DI : (h + 2) * DI].copy_(-index_qk[h * DI : (h + 1) * DI])
     blocks = layers + (1 if mtp else 0)
     keys = [("u32", k, v) for k, v in {
         "embedding_length": H,
@@ -853,15 +912,21 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         keys.append(("u32", "nextn_predict_layers", 1))
     if hc:
         keys += [("u32", "hyper_connection.count", C), ("u32", "hyper_connection.low_rank", R)]
+    if layer_types is not None:
+        keys.append(("bool_arr", "attention.recurrent_layers",
+                     [lt == "linear_attention" for lt in layer_types] + ([False] if mtp else [])))
     if gdn:
-        keys += [("u32", k, v) for k, v in {"full_attention_interval": interval, "ssm.group_count": nk,
-                                            "ssm.time_step_rank": nv, "ssm.state_size": dk,
-                                            "ssm.inner_size": nv * dk, "ssm.conv_kernel": 4}.items()]
+        ssm_keys = {"ssm.group_count": nk, "ssm.time_step_rank": nv, "ssm.state_size": dk,
+                    "ssm.inner_size": nv * dk, "ssm.conv_kernel": 4}
+        if layer_types is None:
+            ssm_keys["full_attention_interval"] = interval
+        keys += [("u32", k, v) for k, v in ssm_keys.items()]
     if qsa:
-        keys += [("u32", "attention.indexer.head_count", 4), ("u32", "attention.indexer.key_length", DI),
+        keys += [("u32", "attention.indexer.head_count", idx_heads), ("u32", "attention.indexer.key_length", DI),
                  ("u32", "attention.indexer.top_k", 8)]
         keys.append(("arr", "attention.compress_ratios",
-                     [4 if (i + 1) % interval == 0 else 0 for i in range(layers)] + ([0] if mtp else [])))
+                     [4 if model.model.layers[i].layer_type != "linear_attention" else 0 for i in range(layers)] +
+                     ([4 if hc and dense else 0] if mtp else [])))
     if dense:
         keys.append(("u32", "feed_forward_length", dense))
     else:
@@ -874,7 +939,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
 
     def tokenizer(w):
         w.add_string("tokenizer.ggml.model", "gpt2")
-        w.add_string("tokenizer.ggml.pre", "qwen35")
+        w.add_string("tokenizer.ggml.pre", pre)
         w.add_array("tokenizer.ggml.tokens", tokens)
         w.add_array("tokenizer.ggml.token_type", [1] * first_special + [3] * (len(tokens) - first_special))
         w.add_array("tokenizer.ggml.merges", ["a a"])
@@ -921,7 +986,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
             tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
             for k in ("gate", "up", "down"):
                 tensor(p + "ffn_" + k + "_shexp.weight", getattr(f.shared_expert, k + "_proj").weight)
-            tensor(p + "ffn_gate_inp_shexp.weight", f.shared_expert_gate.weight.flatten())
+            tensor(p + "ffn_gate_inp_shexp.weight",
+                   f.shared_expert_gate.weight if shared_gate_2d else f.shared_expert_gate.weight.flatten())
         if layer.layer_type == "linear_attention":
             gdn_layers.append(i)
             g = layer.linear_attn
@@ -950,7 +1016,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
             if qsa:
                 for k in ("q", "k"):
                     tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
-                q, k = a.indexer.index_qk_proj.weight.split([4 * DI, DI])
+                q, k = a.indexer.index_qk_proj.weight.split([idx_heads * DI, DI])
                 tensor(p + "indexer.q_proj.weight", q)
                 tensor(p + "indexer.k_proj.weight", k)
         if layer.ple is not None:
@@ -971,17 +1037,17 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
             for k in ("key", "query", "conv"):
                 tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
             tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
-    assert (model.model.layers[1].ple is not None) == ple
+    assert (model.model.layers[ple_idx].ple is not None) == ple
     if mtp:
         p = f"blk.{layers}."
         if not hc:
             _add_plain_mtp_block(t, p, H, D, dense, 16, 2, rng)
         elif dense:
-            _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, include_unused_indexer=False, heads=16,
-                           kv_heads=2, experts=0)
+            _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, heads=16, kv_heads=2, experts=0,
+                           index_heads=idx_heads, index_dim=DI)
         else:
             _add_mtp_block(t, layers, H, C, R, D, I, len(tokens), rng, heads=16, kv_heads=2, experts=experts,
-                           index_heads=4)
+                           index_heads=idx_heads, shared_gate_2d=shared_gate_2d)
         if hc and dense:
             _add_dense_ffn(t, p, H, dense, rng)
 
@@ -1032,9 +1098,14 @@ def write_qwen4_family(out):
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
     _write_gguf(out / "qwen4_bad_ple.gguf", "qwen4", [k for k in keys if not k[1].startswith("hyper_connection.")],
                 merged, tok)
+    _write_gguf(out / "qwen4_bad_dense_no_ffn.gguf", "qwen4",
+                [k for k in keys if k[1] != "feed_forward_length"], merged, tok)
     write_qwen4_size(out, "qwen4_27b", "qwen4dense", dense=128, mtp=True, variant="gate_up")
     keys, merged, tok = write_qwen4_size(out, "qwen4_35b", "qwen4_moe", experts=256, ple=True, mtp=True,
-                                         variant="gate_up_exps")
+                                         variant="gate_up_exps", shared_gate_2d=True)
+    _write_gguf(out / "qwen4_bad_shexp_gate.gguf", "qwen4_moe", keys,
+                [(n, np.zeros((2, 64), np.float32), None) if n == "blk.0.ffn_gate_inp_shexp.weight" else (n, v, r)
+                 for n, v, r in merged], tok)
     _write_gguf(out / "qwen4_bad_experts.gguf", "qwen4",
                 [k for k in keys if not k[1].startswith("expert_")] + [("u32", "feed_forward_length", 32)], merged, tok)
     keys, merged, tok = write_qwen4_size(out, "qwen4_plain", "qwen4_dense", dense=128, tied=True, hc=False, mtp=True)
@@ -1042,9 +1113,14 @@ def write_qwen4_family(out):
                 merged + [("blk.0.ffn_norm.weight", np.ones(64, np.float32), None)], tok)
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
+    write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)
+    write_qwen4_size(out, "qwen4_bad_hc_rank", "qwen4", dense=128, hc=True, hc_rank=12)
     write_qwen4_size(out, "qwen4_unnormed", "qwen4moe", experts=16, norm_topk=False,
                      extra=[("bool", "expert_weights_norm", False), ("u32", "expert_gating_func", 1),
                             ("f32", "expert_weights_scale", 0.0)])
+    write_qwen4_size(out, "qwen4_recurrent", "qwen4", dense=128, ple=True, pre="qwen4",
+                     layer_types=["linear_attention", "full_attention", "linear_attention", "linear_attention"])
+    write_qwen4_size(out, "qwen4_idx16", "qwen4", dense=128, idx_heads=16, idx_dim=256, pre="qwen4")
 
 
 def write_mmproj(out, proj_dim=64, stem="qwen4exp_mmproj"):
@@ -1581,9 +1657,22 @@ if __name__ == "__main__":
     write_fixture(target, True, embedded_mtp=True)
     write_fixture(target, False, wide=True)
     write_fixture(target, False, wide=True, nvfp4=True)
+    write_fixture(target, False, embedded_mtp=True, official_moe=True)
     write_qwen4(target)
     write_qwen4(target, gate="silu", stem="qwen4_silu")
-    write_qwen4(target, stem="qwen4_wide", budget=64)
+    write_qwen4(target, stem="qwen4_wide", budget=64, interval=2)
+    write_qwen4(
+        target,
+        stem="qwen4_yarn",
+        yarn={"factor": 4.0, "original_max_position_embeddings": 256, "beta_fast": 8.0, "beta_slow": 1.0,
+              "rope_theta": 10000.0},
+    )
+    write_qwen4(
+        target,
+        stem="qwen4_yarn_notrunc",
+        yarn={"factor": 4.0, "original_max_position_embeddings": 256, "beta_fast": 8.0, "beta_slow": 1.0,
+              "rope_theta": 10000.0, "truncate": False},
+    )
     write_qwen4_family(target)
     write_mmproj(target, proj_dim=64, stem="qwen4exp_mmproj")
     write_mmproj(target, proj_dim=32, stem="qwen4exp_mmproj_bad")

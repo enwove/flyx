@@ -135,6 +135,10 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                            : vm->in_hidden;
     if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8))
       return no("vision_merge dimensions must be multiples of 8");
+  } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
+    if (hc->rank <= 0 || hc->rank % 8 || hc->hidden <= 0 || hc->hidden % 8)
+      return no("hyper-connection dimensions must be positive multiples of 8 (rank " + std::to_string(hc->rank) +
+                ", hidden " + std::to_string(hc->hidden) + ")");
   }
   return true;
 }
@@ -172,6 +176,11 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
       if (e.post_conv >= 0 && (e.conv < 2 || e.conv > 64))
         return no("MoE block " + std::to_string(i) + ": ShortConv of " + std::to_string(e.conv) +
                   " taps, where the CUDA kernels take 2..64");
+    } else if (b.kind == FLYX_BLOCK_HC) {
+      const flyx_hc_block& hc = b.hc;
+      if (hc.rank <= 0 || hc.rank % 8 || hc.hidden <= 0 || hc.hidden % 8)
+        return no("HC block " + std::to_string(i) + ": rank (" + std::to_string(hc.rank) + ") and hidden (" +
+                  std::to_string(hc.hidden) + ") must be positive multiples of 8 for CUDA GEMM");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       const flyx_rel_attn_block& r = b.rel_attn;
       if (r.d_rel < 1 || r.d_rel > 1024) return no("CUDA relative attention width must be in 1..1024");
@@ -307,7 +316,7 @@ const RegionImpl kOverrides[] = {
      [](const Pass& ps, const flyx_node&, const Block* b) { hc_layer(ps, std::get<HcBlock>(*b), true); }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_mtp_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
-       mtp_draft(ps.s, std::get<MtpBlock>(*b), n.arg0, ps.v.L, true);
+       mtp_draft(ps, std::get<MtpBlock>(*b), n.arg0, true);
      }},
     {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_dflash_draft,
      [](const Pass& ps, const flyx_node& n, const Block* b) {
@@ -474,6 +483,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         ps.p->impl[i]->fn(cur, nd, blk);
         lease.release();
       }
+    } else if (nd.kind == FLYX_NODE_DRAFT && ps.round && ps.p->adaptive() && ps.accept_width >= 0) {
+      // A flat round of an adaptive plan at one of its checkpoints (runner.cpp: at_checkpoint): the drafts the
+      // adaptive graph's chunks draft before a stop there (a drafter of steps that many, a block drafter its block).
+      draft_step_range(ps, 0, sequential_draft(ps.p) ? ps.accept_width : ps.p->width);
     } else {
       ps.p->impl[i]->fn(cur, nd, blk);
     }
@@ -729,7 +742,7 @@ void draft_step_range(const Pass& ps, int start, int end) {
     if (ps.p->nodes[i].kind != FLYX_NODE_DRAFT || !ps.p->block[i]) continue;
     const bool fused = ps.p->impl[i] != &kGeneric;
     if (const auto* t = std::get_if<MtpBlock>(ps.p->block[i])) {
-      mtp_draft(ps.s, *t, end, ps.v.L, fused, start);
+      mtp_draft(ps, *t, end, fused, start);
     } else if (const auto* e = std::get_if<Eagle4Block>(ps.p->block[i])) {
       eagle4_draft(ps.s, *e, end, ps.v.L, fused, start);
     } else if (const auto* d = std::get_if<DFlashBlock>(ps.p->block[i])) {
@@ -836,7 +849,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       break;
     }
     case FLYX_NODE_DRAFT:
-      if (const auto* t = std::get_if<MtpBlock>(b)) mtp_draft(s, *t, n.arg0, rv.L);
+      if (const auto* t = std::get_if<MtpBlock>(b)) mtp_draft(ps, *t, n.arg0);
       else if (const auto* e = std::get_if<Eagle4Block>(b))
         n.arg1 == FLYX_DRAFT_TREE ? eagle4_draft_tree(s, *e, n.arg0, rv.L) : eagle4_draft(s, *e, n.arg0, rv.L);
       else if (const auto* v = std::get_if<DvBlock>(b)) dv_draft(s, *v, n.arg0, rv.L);

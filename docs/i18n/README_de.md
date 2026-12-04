@@ -101,7 +101,7 @@ Dekodiergeschwindigkeit in Token/s, auf vier GPUs verifiziert (greedy). **Normal
 
 Laden Sie das aktuelle Release von [GitHub Releases](https://github.com/enwove/flyx/releases) herunter — es wird lediglich ein NVIDIA-Treiber (≥ 580) benötigt:
 
-- **Windows:** Doppelklicken Sie auf `flyx-0.2.3-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.2.3-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
+- **Windows:** Doppelklicken Sie auf `flyx-0.3.0-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.3.0-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
 - **Linux / WSL2:** Archiv entpacken und starten:
 
 ```sh

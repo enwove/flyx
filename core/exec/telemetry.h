@@ -60,6 +60,10 @@ struct ModelInfo {
   int max_ctx = 0, max_sessions = 0, full_context_sessions = 0;
   uint64_t ledger_budget = 0;     // device bytes the engine may use (0 = unknown)
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
+  // Host memory the model holds that a switch to another gives back: its offloaded weights (Engine::host_weight_bytes)
+  // and its sessions' host leases; and the load's measured host keep profile (what the next load's room reads).
+  uint64_t host_held = 0;
+  plan::HostKeepProfile host_keep_profile;
   double load_s = 0;
   std::vector<LoadAdjustment> load_adjustments;
   // Where memory cut the context under the one wanted (Engine::budget): which memory, the context wanted, whether

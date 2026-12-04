@@ -77,8 +77,9 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $P $required) -PathType Leaf)) { throw "package is missing $required" }
   }
   # CUDA and the C/C++ runtimes are linked in. The backend loads the driver and NVML when it starts; DXGI tells it
-  # what the process holds of the GPU (backend ABI 37); USERENV supplies CreateEnvironmentBlock (os_windows.cpp).
-  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|api-ms-win-.*)\.dll$'
+  # what the process holds of the GPU (backend ABI 37); USERENV supplies CreateEnvironmentBlock (os_windows.cpp);
+  # VERSION is linked into flyx_core (CMakeLists.txt, since #70).
+  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-.*)\.dll$'
   foreach ($f in Get-ChildItem -LiteralPath $P -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
     $deps = dumpbin /nologo /dependents $f.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
     if ($LASTEXITCODE -or -not $deps) { throw "could not inspect imports of $($f.Name)" }

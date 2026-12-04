@@ -119,8 +119,8 @@ uint64_t query_u64(const httplib::Request& req, const char* name, uint64_t dflt)
 // Leave the caller's default in place when the field is missing or null.
 bool read_optional_bool(const ojson& body, const char* key, bool* value, std::string* err);
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err);
-// OpenAI reasoning effort ("none", "minimal", "low", "medium", "high", "xhigh"):
-// "none" disables thinking, other values enable it, and all reach the template as kwargs["reasoning_effort"].
+// OpenAI reasoning effort ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
+// "none" and "off" disable thinking, other values enable it, and all reach the template as kwargs["reasoning_effort"].
 bool read_reasoning_effort(const ojson& v, const char* field, ojson* effort, ojson* request_kwargs, std::string* err);
 // Request kwargs override structured fields and startup defaults.
 bool read_chat_options(const ojson& body, const ojson& defaults, ojson& request_kwargs, ChatOptions* out, std::string* err);

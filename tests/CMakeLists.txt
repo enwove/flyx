@@ -237,6 +237,7 @@ flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
+flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_loan_test core/plan/prefill_loan_test.cpp)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
@@ -276,6 +277,8 @@ endif()
 flyx_register_test(cpu_gate_up_bits cpu_gate_up_test)
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
+flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
+flyx_register_test(prefill_resources prefill_resources_test)
 flyx_add_unit_test(core_ledger_test core/resources/core_ledger_test.cpp)
 flyx_register_test(core_ledger core_ledger_test)
 flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
@@ -311,10 +314,14 @@ flyx_register_test(sampling_defaults sampling_defaults_test)
 
 add_executable(numbers_test apps/common/numbers_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp)
 target_include_directories(numbers_test PRIVATE ${CMAKE_SOURCE_DIR})
-add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
+add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
+               ${CMAKE_SOURCE_DIR}/apps/common/engine_flags.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp
+               ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)
 target_link_libraries(model_source_test PRIVATE flyx_core)
 add_executable(known_drafters_test apps/common/known_drafters_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
 target_link_libraries(known_drafters_test PRIVATE flyx_core)
+add_executable(pick_tier_test apps/common/pick_tier_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
+target_link_libraries(pick_tier_test PRIVATE flyx_core)
 add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
 target_link_libraries(drafter_speeds_test PRIVATE flyx_core)
 add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/hub_search.cpp)
@@ -332,6 +339,10 @@ add_executable(copy_calendar_test backends/cuda/copy_calendar_test.cpp)
 target_include_directories(copy_calendar_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
+add_executable(host_link_test backends/cuda/host_link_test.cpp
+                              ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/host_link.cpp)
+target_include_directories(host_link_test PRIVATE ${CMAKE_SOURCE_DIR} backends/cuda/host_link_mock)
+target_link_libraries(host_link_test PRIVATE Threads::Threads)
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -455,6 +466,9 @@ flyx_add_py_test(server_lan_access ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/
 flyx_add_py_test(lora_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/lora_load.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny_qwen3_gguf.gguf ${ASSETS}/peft_qwen3 FIXTURES gguf_assets
                  TIMEOUT 120)
+flyx_add_py_test(shard_load ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/shard_load.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${qwen4exp_assets} FIXTURES qwen4exp_models
+                 TIMEOUT 120)
 flyx_add_py_test(queued_request_ttft ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/queued_request_ttft.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets TIMEOUT 90)
 flyx_add_py_test(streaming_tool_calls ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/streaming_tool_calls.py
@@ -506,6 +520,8 @@ flyx_add_py_test(auto_dspark_fetch ${CMAKE_CURRENT_SOURCE_DIR}/apps/common/auto_
                  SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_test(NAME known_drafters COMMAND known_drafters_test)
 set_tests_properties(known_drafters PROPERTIES ENVIRONMENT "HF_HUB_OFFLINE=1")  # no network
+# A repository's flyx-tiers.json choosing its .flyx tier for a card, a display on it or none, and the host's RAM.
+add_test(NAME pick_tier COMMAND pick_tier_test)
 add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 # GET /v1/hub/search's pages for a query: GGUF repositories and safetensors drafters paged together (a stand-in Hub).
 add_test(NAME hub_search COMMAND hub_search_test)
@@ -525,6 +541,7 @@ flyx_register_test(window_ring window_ring_test)
 flyx_register_test(strata_profile strata_profile_test)
 flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
+flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
@@ -543,7 +560,7 @@ add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
-add_test(NAME plan_chooser COMMAND plan_chooser_test)
+add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/core/plan/calibration_corpus.txt)
 # The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
 # more link bytes than the experts they displace (no model, no GPU).
 add_test(NAME joint_fit COMMAND joint_fit_test)
@@ -556,6 +573,10 @@ add_test(NAME pass_width COMMAND pass_width_test)
 # The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
 # fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
 add_test(NAME load_fit COMMAND load_fit_test)
+# The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
+# file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
+# with 32 and 64 GB of RAM (no model, no GPU).
+add_test(NAME file_fit COMMAND file_fit_test)
 # Prefill loans: temporarily lending cold resident experts during prefill to widen passes, priced with separate lend
 # and return rates, workspace alloc/free overhead, host budget, and kJointTie (no model, no GPU).
 add_test(NAME prefill_loan COMMAND prefill_loan_test)
@@ -616,12 +637,12 @@ flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_t
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
-flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
+flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)
@@ -756,6 +777,12 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
+  set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
+  flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
+                     ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
+  set_tests_properties(cuda_official_moe_hold PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
   # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
@@ -930,6 +957,14 @@ if(TARGET flyx-cuda)
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
+  flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
+  foreach(check IN ITEMS hold prior local)
+    flyx_register_test(cuda_official_moe_${check}_plan cuda_loader_test official-moe-plan
+                       ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
+    set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  endforeach()
+  flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
+  flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
 endif()
 
 # On Windows these programs read their files by UTF-8 paths as flyx does (a build tree under a user folder named in
@@ -975,6 +1010,6 @@ if(TARGET flyx-cuda)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader elastic_load_cuda vision
-                    residual_decision APPEND PROPERTY LABELS smoke)
+                    residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

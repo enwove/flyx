@@ -97,6 +97,9 @@ struct EngineOptions {
   std::string lora_file;
   // Optional multimodal vision projector companion GGUF (mmproj-*.gguf). Empty: none.
   std::string mmproj_file;
+  // A Hub name without a tier, of a repository of .flyx tiers with a flyx-tiers.json (apps/common/model_source.h:
+  // pick_tier): its tier of the most quality that loads on this machine, not the one of the longest context (--prefer).
+  bool prefer_quality = false;
   // Disable loading any vision encoder even if mmproj weights are present (--no-vision).
   bool vision = true;
   // Where vision encoder weights live: "disk" (default: auto-deleted temp file on disk, 0 bytes VRAM & 0 bytes
@@ -449,6 +452,9 @@ class Engine {
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
+  // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
+  // table kept there included), and what a switch to another model gives back with the sessions' host leases.
+  uint64_t host_weight_bytes() const { return host_weight_bytes_; }
   uint64_t host_pageable_room() const {
     std::lock_guard lock(session_mu_);
     return host_pageable_budget_;
@@ -539,8 +545,9 @@ class Engine {
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
   PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
   // Whether a request plan of `experts` a layer and `rows`-row prefill passes fits the device for `session` (holding
-  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes.
-  bool plan_fits(const plan::SessionPlan& session, int experts, int rows) const;
+  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes, the session
+  // placed anew in the room left, or kept in its placement where `same_place` (a candidate at other rows).
+  bool plan_fits(const plan::SessionPlan& session, int experts, int rows, bool same_place = false) const;
   // Whether a request plan of `to` (a split, pass rows and the session's placement there) is one a move was undone
   // for, with the engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at
   // any other).
@@ -676,7 +683,9 @@ class Engine {
   std::vector<int32_t> probe_pass_tokens(int n) const;
   void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
   uint64_t loan_workspace_at(int rows) const;
-  // A split's device bytes and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // A split's weights on the device and the host bytes its offloaded weights take (the backend's estimate; cached).
+  // Only differences between two splits are read, as what a residency change moves (memory()'s weights): the load's
+  // runtime floor (min_runtime_bytes) is no part of it, since a running load's runtime does not follow its weights.
   std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
   // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
   // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
@@ -717,7 +726,7 @@ class Engine {
   // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
   // move's rate and fixed time each way, and the passes and temporary plans a prefill loan runs (time_loan_passes).
   // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, const flyx_open_options& opened, std::string* err);
+  bool plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err);
   std::string plan_text(const plan::PlanPoint& p) const;
   mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
   mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
@@ -725,10 +734,23 @@ class Engine {
   PrefillLoan loan_;
   mutable std::mutex loan_mu_;
 
-  // load()'s body; joint_lowered_: the joint fit kept fewer experts than the weights' fit (a retry without it follows
-  // where such a load fails).
+  struct ExpertArithmetic {
+    int experts;
+    bool cpu_arithmetic;
+    bool matches(const ExpertArithmetic& other) const {
+      return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
+    }
+  };
+  struct PlainLoad {
+    bool probed = false, rounded_qsa = false;
+    std::optional<ExpertArithmetic> experts;
+  };
+  // The target-only QSA probe also returns the expert arithmetic of the load it kept.
+  bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
+                            std::optional<ExpertArithmetic>* expert_fit);
+  // joint_lowered_: the joint fit kept fewer experts than the weights' fit (retry without the joint fit on failure).
   bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                 bool warn_deprecated = true);
+                 bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
@@ -862,6 +884,7 @@ class Engine {
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
   std::atomic<uint64_t> host_mapped_{0};
+  uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   std::unique_ptr<PlanShadow> plan_shadow_;
   mutable std::mutex host_keep_mu_;
   plan::HostKeepProfile host_keep_profile_;

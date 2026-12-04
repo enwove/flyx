@@ -346,11 +346,12 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   const auto& t = h["tokenizer"];
   const std::string pre = t.contains("pretokenizer") && t["pretokenizer"].is_string() ? t["pretokenizer"].get<std::string>() : "";
   const std::string normalizer = t.contains("normalizer") && t["normalizer"].is_string() ? t["normalizer"].get<std::string>() : "";
-  if ((pre != "qwen35" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" && pre != "gpt-4o") ||
+  if ((pre != "qwen35" && pre != "qwen4" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" &&
+       pre != "gpt-4o") ||
       (normalizer != "nfc" && normalizer != "none")) {
     // A pre-tokenizer splits text by its own expression: one read as another's would give other ids without a word.
     *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer +
-           "'; this build splits text as qwen35, qwen2, minicpm5, inkling2 or gpt-4o, with nfc or none)";
+           "'; this build splits text as qwen35, qwen4, qwen2, minicpm5, inkling2 or gpt-4o, with nfc or none)";
     return false;
   }
   ignore_merges_ = t.contains("ignore_merges") && t["ignore_merges"].is_boolean() && t["ignore_merges"].get<bool>();

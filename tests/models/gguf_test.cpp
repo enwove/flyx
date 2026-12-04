@@ -128,6 +128,9 @@ void same_model(const std::string& canonical, const std::string& gguf, double to
   if (!ma || !mb) return check(false, gguf + ": " + error);
   const auto& da = ma->desc();
   const auto& db = mb->desc();
+  // Two models of the same weights are still two instances: a backend keeps what it read under one (ABI 79).
+  check(da.instance != 0 && db.instance != 0 && da.instance != db.instance,
+        gguf + ": each model's description has an instance of its own");
   bool ok = da.hidden == db.hidden && da.vocab == db.vocab && da.n_blocks == db.n_blocks && da.n_states == db.n_states;
   for (int i = 0; ok && i < da.n_blocks; ++i) {
     const auto& x = da.blocks[i];
@@ -384,7 +387,17 @@ int main(int argc, char** argv) {
   activations_asked(dir);
   same_drafter(dir);
   same_model(dir + "/tiny.flyx", dir + "/tiny_gguf.gguf");
+  same_model(dir + "/tiny.flyx", dir + "/tiny_qwen35_merged.gguf");
   same_model(dir + "/tiny.flyx", dir + "/tiny_bf16.gguf");
+  {
+    ModelFile f;
+    std::string err;
+    check(f.open(dir + "/tiny_qwen35_merged.gguf", &err) && f.tensor("blk.0.attn_qkv_gate.weight") &&
+              !f.tensor("blk.0.attn_qkv.weight") && f.tensor("blk.0.ssm_beta_alpha.weight") &&
+              !f.tensor("blk.0.ssm_beta.weight") && f.tensor("blk.0.ffn_gate_up.weight") &&
+              !f.tensor("blk.0.ffn_gate.weight"),
+          "tiny_qwen35_merged.gguf stores merged GDN and MLP matrices");
+  }
   same_model(dir + "/tiny_explicit_hd.flyx", dir + "/tiny_explicit_hd.gguf");
   same_model(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_gguf.gguf");
   same_model(dir + "/tiny_qwen3.flyx", dir + "/tiny_qwen3_f16.gguf", 1e-3);
@@ -402,5 +415,13 @@ int main(int argc, char** argv) {
   check(lists("qwen35") && lists("qwen3") && !lists("llama"), "the architectures whose GGUFs open: qwen35, qwen3");
   refused(q3, dir, "a zero hidden size", "qwen3.embedding_length", [](char* p) { std::memset(p + 4, 0, 4); });
   refused(q3, dir, "a missing tensor", "blk.0.attn_k", [](char* p) { p[-1] = 'x'; });
+  refused(dir + "/tiny_qwen35_merged.gguf", dir, "qwen35 merged matrix with wrong row count",
+          "qwen35.feed_forward_length", [](char* p) {
+            uint32_t v = 0;
+            std::memcpy(&v, p + 4, 4);
+            v += 4;
+            std::memcpy(p + 4, &v, 4);
+          },
+          "rows");
   return flyx::test::finish("gguf_models_test");
 }

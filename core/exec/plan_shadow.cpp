@@ -106,11 +106,6 @@ nlohmann::ordered_json forecast_json(const plan::Forecast& f) {
   return j;
 }
 
-std::string read_text(const std::string& file) {
-  const auto text = interfaces::read_small_file(os::to_path(file), 64u << 10);
-  return text ? *text : std::string();
-}
-
 const char* access_path(int path) {
   // The Multi-GPU RFC's AccessPath names per owner: the mapped path and the hybrid read the GPU's bits over the link
   // (the hybrid an attribute of it); the CPU path computes them.
@@ -203,7 +198,7 @@ bool PlanShadow::init(const LoadState& s) {
   for (int k = 0; k < 3; ++k) in_.rates.hybrid[k] = f.hybrid_dot[k];
   if (!s.calibration_file.empty()) {
     plan::Calibration c;
-    if (!plan::decode_calibration(read_text(s.calibration_file), &c))
+    if (!plan::read_calibration_file(s.calibration_file, &c))
       log::warn("flyx: plan calibration %s: not a calibration file; the chooser predicts from the rates alone",
                 s.calibration_file.c_str());
     else if (c.machine && c.machine != f.machine)
