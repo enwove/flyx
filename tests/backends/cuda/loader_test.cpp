@@ -2289,11 +2289,12 @@ void route_budget_and_ticket() {
             "mapped experts past the pinned budget take the CPU path within it");
     require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
             ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
-    // An estimate taken while a model holds pins the open will not (the engine's next split, its model closed
-    // first): its pins back in the budget, the mapped path as the open will see it.
+    // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the
+    // engine's next split, its model closed first) plans what the open will, those pins not added to the cap.
     const uint64_t tight_budget = uint64_t(options.pinned_host_mb) << 20;
-    require(plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20)).direct,
-            "a budget less the pins of a model open now, added back: the mapped path");
+    const auto held = plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20));
+    require(!held.direct && held.pinned_bytes == tight.pinned_bytes,
+            "a fixed pinned budget is not raised by the pins of a model open now: the open's plan");
     options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
     require(plan_offload(desc, options).direct, "a pinned budget that holds the host pages keeps the mapped path");
     options.pinned_host_mb = -1;

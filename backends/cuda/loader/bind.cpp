@@ -2876,7 +2876,8 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
       // out of the page-locked memory the split's pinned pages leave, as the load gives it (ple_pinned_room).
       const uint64_t room = opts ? opts->ple_host_room : 0;
       const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
-      uint64_t pinned_left = ple_pinned_room(query_pinned_budget(bo), held_pinned, offload.pinned_bytes);
+      uint64_t pinned_left =
+          ple_pinned_room(query_pinned_budget(bo), bo.pinned_host_mb >= 0 ? 0 : held_pinned, offload.pinned_bytes);
       // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
       // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
       BackendOptions commit_only = bo;

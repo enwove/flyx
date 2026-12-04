@@ -627,8 +627,12 @@ OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& opti
     said(plan, expert_pages_refusal());
     fell_back_to_cpu = true;
   }
+  // A budget the options fix (pinned_host_mb) is this model's alone: the pins other models hold neither take from it
+  // nor come back to it when they close.  The live one is what is left of the process's, so theirs return to it.
   const uint64_t live = query_pinned_budget(options);
-  const uint64_t budget = live == UINT64_MAX ? live : live + std::min(held_pinned, UINT64_MAX - live);
+  const uint64_t budget = options.pinned_host_mb >= 0 || live == UINT64_MAX
+                              ? live
+                              : live + std::min(held_pinned, UINT64_MAX - live);
   // No expert resident (gpu_experts=0) stays mapped: every page in host memory, read by the GPU's kernels, the same
   // tokens as any split.  The CPU path's arithmetic makes the tokens depend on the split, so only a mapping that cannot
   // be made takes it: host pages past the pinned budget, or planes under the driver's mapping granularity.

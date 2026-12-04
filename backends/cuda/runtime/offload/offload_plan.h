@@ -73,7 +73,8 @@ struct OffloadPlan {
 };
 // held_pinned: pinned host bytes the models open in this process hold, where the open this plans comes after they
 // close (estimate_load's: an engine estimates its next split with its model open, then closes it, then opens), added
-// back to the pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
+// back to the live pinned budget, which Windows counts their pages against (DXGI's non-local usage); 0 for an open.
+// A budget pinned_host_mb fixes is the model's own and takes nothing back.
 // device_vram: hypothetical free VRAM budget for estimate_load (0 queries live free VRAM on Windows commit checks).
 OffloadPlan plan_offload(const flyx_model_desc& desc, const BackendOptions& options, uint64_t held_pinned = 0,
                          uint64_t device_vram = 0);
