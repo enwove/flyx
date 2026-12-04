@@ -2376,6 +2376,18 @@ int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool m
   return rc > FLYX_MAX_ROWS && M >= 2 * n_experts ? 16 : 0;
 }
 
+// The pairs from which a whole-expert task of W's block type takes kMoeExpertParts task slots, each its part of the
+// grid's column blocks (moe_blocks_ops.h; group_tasks' `spread`): KernelOptions::moe_expert_spread, else the GPU's
+// tuning table's for the block type (moe_expert_spread in variants/<arch>/tables/<sku>.toml); 0: every task one slot.
+int moe_expert_spread(const Launch& L, const ExpertMat& W) {
+  const KernelOptions& o = opts(L);
+  const int type = tables::ggml_type_index(W.blk.dtype);
+  const bool table = o.tuning >= 0 && o.tuning < tables::kSkuCount && type >= 0;
+  const int from =
+      o.moe_expert_spread >= 0 ? o.moe_expert_spread : table ? tables::kMoeExpertSpread[o.tuning][type] : 0;
+  return from >= kMoeExpertParts ? from : 0;  // never more slots than pairs
+}
+
 // The rows of a task of a packed expert GEMM's chunk of rc rows over W: the tensor cores' (moe_mma_rows: the prompt
 // kernel's 64 always; the 16-row kernel's unless the chunk takes whole experts), else every pair of an expert
 // (moe_expert_tasks), else the dp4a tile's four.  *mma: the tensor cores' rows, 0 on dp4a; *expert: whole experts.
@@ -2523,25 +2535,15 @@ bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up, int rows) {
 #endif
 }
 
-int moe_expert_spread(const Launch& L, const ExpertMat& W) {
-  const KernelOptions& o = opts(L);
-  const int type = tables::ggml_type_index(W.blk.dtype);
-  const int from = o.moe_expert_spread >= 0                                   ? o.moe_expert_spread
-                   : o.tuning >= 0 && o.tuning < tables::kSkuCount && type >= 0 ? tables::kMoeExpertSpread[o.tuning][type]
-                                                                              : 0;
-  return from >= kMoeExpertParts ? from : 0;  // never more slots than pairs
-}
-
 bool moe_expert_tasks(const Launch& L, const ExpertMat& W, int rows, int K) {
-  if (rows < 2 || !W.packed() || !W.blk.q8 || !moe_expert_tasks_type(W.blk.dtype) || K % 32 != 0 ||
-      K > 1024 * kMoeExpertUnits)
+  if (rows < 2 || rows > FLYX_MAX_WIDE_ROWS || !W.packed() || !W.blk.q8 || !moe_expert_tasks_type(W.blk.dtype) ||
+      K % 32 != 0 || K > 1024 * kMoeExpertUnits)
     return false;
   const KernelOptions& o = opts(L);
   // The rows from which: the option's, else the GPU's table's for the block type (0: never).
   const int type = tables::ggml_type_index(W.blk.dtype);
-  const int from = o.moe_expert_tasks >= 0                                   ? o.moe_expert_tasks
-                   : o.tuning >= 0 && o.tuning < tables::kSkuCount && type >= 0 ? tables::kMoeExpertTasks[o.tuning][type]
-                                                                             : 0;
+  const bool table = o.tuning >= 0 && o.tuning < tables::kSkuCount && type >= 0;
+  const int from = o.moe_expert_tasks >= 0 ? o.moe_expert_tasks : table ? tables::kMoeExpertTasks[o.tuning][type] : 0;
   return from > 0 && rows >= from;
 }
 
