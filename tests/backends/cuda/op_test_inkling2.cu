@@ -3065,7 +3065,7 @@ void test_moe_expert_tasks() {
   // More experts than the rounds' grouping kernel has threads (300: two a thread) in a round of 64 rows, where an
   // expert in every row makes two full tasks; and with 17 experts a row more pairs than that kernel takes (1,088:
   // the prompt passes' grouping kernel, option moe_group_wide).  Each row's bits alone, and task slots in parts
-  // exactly where a spread asks for them.
+  // exactly where a spread asks for them, within the grid of one slot a task.
   {
     constexpr int E2 = 300, R2 = 64, K2 = 96, I2 = 19, H2 = 21, ldx = K2 + 3, ld_down2 = H2 + 5;
     std::vector<float> gains(E2);
@@ -3137,9 +3137,11 @@ void test_moe_expert_tasks() {
             CK(cudaMemcpy(tasks.data(), sc.tasks, size_t(held) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
             int in_parts = 0;
             for (int t = 0; t < held; ++t) in_parts += (tasks[size_t(t)].nb >> kMoeTaskPartsShift) != 0;
-            const bool slots = n > 0 && n <= int(M2) && (spread ? in_parts > 0 : in_parts == 0);
-            std::printf("  %-4s %s: %d task slots, %d of tasks in two\n", slots ? "ok" : "FAIL", at.c_str(), n,
-                        in_parts);
+            // A tile's second slot is one the grid of one slot a tile leaves without a task: the grid is no larger.
+            const int grid = std::min(E2, int(M2)) + (int(M2) - std::min(E2, int(M2))) / kMoeExpertRows;
+            const bool slots = n > 0 && n <= grid && (spread ? in_parts > 0 : in_parts == 0);
+            std::printf("  %-4s %s: %d task slots of the grid's %d, %d of tasks in two\n", slots ? "ok" : "FAIL",
+                        at.c_str(), n, grid, in_parts);
             g_fail += !slots;
           }
           options.moe_expert_spread = 0;

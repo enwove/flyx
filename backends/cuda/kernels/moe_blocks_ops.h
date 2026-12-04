@@ -115,9 +115,10 @@ constexpr int kMoeDp4aExpertTasks = 1 << 8;
 // less one in bits 16 to 23, and the slot takes the column blocks j, j + m, ... of the grid's (the m slots every
 // column block once).  Such an expert's blocks last longer than the others' (a block takes all its pairs), and a
 // grid starts its blocks in order: in one slot the expert's last blocks start with the grid's last and the kernel
-// ends when they do; in m slots they are all started in the first m-th of the grid.  Only the whole-expert kernel
-// reads the parts (moe.cu's tiles_serve hands such tiles to no other); the dp4a tile's and the tensor-core kernels'
-// entries hold their pairs alone.
+// ends when they do; in m slots they are all started in the first m-th of the grid.  A tile's further slots are
+// ones the grid of one slot a tile leaves without a task (moe.cu's group_spread_from), so the grid is the same.
+// Only the whole-expert kernel reads the parts (moe.cu's tiles_serve hands such tiles to no other); the dp4a tile's
+// and the tensor-core kernels' entries hold their pairs alone.
 constexpr int kMoeExpertParts = 2;
 constexpr int kMoeTaskPartShift = 8, kMoeTaskPartsShift = 16;
 

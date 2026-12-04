@@ -41,8 +41,8 @@ __device__ __forceinline__ float warp_tree_sum(float v) {
   return v;
 }
 
-inline int max_work_tiles(int M, int E, int bm) {
-  const int k_max = std::min(E, M);
+__host__ __device__ inline int max_work_tiles(int M, int E, int bm) {
+  const int k_max = E < M ? E : M;
   return k_max + (M - k_max) / bm;
 }
 
@@ -663,18 +663,22 @@ __global__ void __launch_bounds__(256)
 // ascending expert order; an expert's pairs in the order the atomics give them, which no result depends on: each
 // pair's row is its own.
 // `spread` (whole-expert tasks, moe_blocks_ops.h: kMoeExpertParts): a tile takes kMoeExpertParts task slots, each its
-// part of the grid's column blocks, when its pairs are `spread` or more, twice the call's smallest tile's or more,
-// and the call's mean tile's (rounded) or more: the tiles that last longer than most start their blocks early.
-// Where every tile lasts alike none does, and never most of them: tiles all started early would leave the grid's
-// end to blocks without a task.  0: every tile one slot.
+// part of the grid's column blocks, so that the tiles that last longer than most start their blocks early.  The
+// largest tiles do, those of `spread` pairs or more, of twice the call's smallest tile's or more and of the call's
+// mean tile's (rounded) or more (where every tile lasts alike none does: tiles all started early would leave the
+// grid's end to blocks without a task), as many of them as the grid has slots without a task (max_work_tiles: a
+// tile's second slot takes the place of blocks that would end at once, and the grid is no larger for it).  0: every
+// tile one slot.
 constexpr int kGroupThreads = 256;
 
 // The pairs from which a tile takes its slots in parts (0: none does), every thread the same: the smallest tile's
 // pairs, the tiles and the pairs of the thread's experts [e0, e1), reduced over the block through s_spread
-// ([3 * warps]).
-__device__ __forceinline__ int group_spread_from(const int* cnt, int e0, int e1, int bm, int spread, int* s_spread,
-                                                 int warps) {
-  if (spread <= 0) return 0;
+// ([3 * warps]); `slots`: the task slots of the grid.  Where the grid may lack the room for every tile of that many
+// pairs, the tiles are counted by their pairs in s_hist ([kMoeExpertRows + 1], zero on entry) and the largest that
+// fit take the slots.
+__device__ __forceinline__ int group_spread_from(const int* cnt, int e0, int e1, int bm, int spread, int slots,
+                                                 int* s_hist, int* s_spread, int warps) {
+  if (spread <= 0 || bm > kMoeExpertRows) return 0;
   int lo = INT_MAX, tiles = 0, pairs = 0;
   for (int e = e0; e < e1; ++e) {
     const int c = cnt[e], rest = c % bm;
@@ -702,7 +706,24 @@ __device__ __forceinline__ int group_spread_from(const int* cnt, int e0, int e1,
     pairs += s_spread[2 * warps + w];
   }
   if (tiles == 0) return 0;
-  return max(spread, max(2 * lo, (pairs + tiles / 2) / tiles));
+  const int least = max(max(spread, kMoeExpertParts), max(2 * lo, (pairs + tiles / 2) / tiles));
+  const int room = slots - tiles;  // the grid's slots without a task: what the tiles' further slots can take
+  // Every tile of `least` pairs fits where the grid has a slot a pair (a tile in kMoeExpertParts slots has that many
+  // pairs or more), or room for as many tiles as can have `least` pairs.
+  if (pairs <= slots || (kMoeExpertParts - 1) * min(tiles, pairs / least) <= room) return least;
+  for (int e = e0; e < e1; ++e) {
+    const int c = cnt[e], rest = c % bm;
+    if (c >= bm) atomicAdd(&s_hist[bm], c / bm);
+    if (rest) atomicAdd(&s_hist[rest], 1);
+  }
+  __syncthreads();
+  int from = 0, larger = 0;
+  for (int t = bm; t >= least; --t) {
+    larger += s_hist[t];
+    if ((kMoeExpertParts - 1) * larger > room) break;
+    from = t;
+  }
+  return from;
 }
 __device__ __forceinline__ int group_parts(int nb, int from) { return from > 0 && nb >= from ? kMoeExpertParts : 1; }
 // The task slots of an expert of c pairs: its full tiles' and its last one's.
@@ -714,15 +735,16 @@ __device__ __forceinline__ int group_slots(int c, int bm, int from) {
 template <bool Filter>
 __global__ void __launch_bounds__(kGroupThreads)
     k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, int bm, int spread, int first,
-                      int* __restrict__ pairs,
-                      MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+                      int* __restrict__ pairs, MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
   pdl_trigger();
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
   __shared__ int s_warp_pairs[kGroupThreads / 32], s_warp_tiles[kGroupThreads / 32], s_spread[3 * kGroupThreads / 32];
+  __shared__ int s_hist[kMoeExpertRows + 1];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
+  if (tid <= kMoeExpertRows) s_hist[tid] = 0;
   __syncthreads();
   for (int i = tid; i < M; i += kGroupThreads) {
     int e = eidx[i] - (Filter ? first : 0);
@@ -731,7 +753,8 @@ __global__ void __launch_bounds__(kGroupThreads)
   __syncthreads();
   const int per = (E + kGroupThreads - 1) / kGroupThreads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  const int from = group_spread_from(cnt, e0, e1, bm, spread, s_spread, kGroupThreads / 32);
+  const int from =
+      group_spread_from(cnt, e0, e1, bm, spread, max_work_tiles(M, E, bm), s_hist, s_spread, kGroupThreads / 32);
   int my_pairs = 0, my_tiles = 0;
   for (int e = e0; e < e1; ++e) {
     my_pairs += cnt[e];
@@ -868,14 +891,13 @@ constexpr int kGroupWideThreads = 1024, kGroupWideOwn = 16;
 template <bool Filter>
 __global__ void __launch_bounds__(kGroupWideThreads)
     k_moe_group_tasks_wide(const int* __restrict__ eidx, int M, int E, int bm, int spread, int first,
-                           int* __restrict__ pairs,
-                           MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+                           int* __restrict__ pairs, MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
   pdl_trigger();
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
   __shared__ int s_warp_pairs[kGroupWideThreads / 32], s_warp_tiles[kGroupWideThreads / 32];
-  __shared__ int s_spread[3 * kGroupWideThreads / 32];
+  __shared__ int s_spread[3 * kGroupWideThreads / 32], s_hist[kMoeExpertRows + 1];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int shift = Filter ? first : 0;
   int own[kGroupWideOwn];  // the experts of pairs tid + u * kGroupWideThreads; out of [0, E): none of this bank's
@@ -885,6 +907,7 @@ __global__ void __launch_bounds__(kGroupWideThreads)
     own[u] = i < M ? eidx[i] - shift : -1;
   }
   for (int e = tid; e < E; e += kGroupWideThreads) cnt[e] = 0;
+  if (tid <= kMoeExpertRows) s_hist[tid] = 0;
   __syncthreads();
 #pragma unroll
   for (int u = 0; u < kGroupWideOwn; ++u)
@@ -896,7 +919,8 @@ __global__ void __launch_bounds__(kGroupWideThreads)
   __syncthreads();
   const int per = (E + kGroupWideThreads - 1) / kGroupWideThreads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  const int from = group_spread_from(cnt, e0, e1, bm, spread, s_spread, kGroupWideThreads / 32);
+  const int from =
+      group_spread_from(cnt, e0, e1, bm, spread, max_work_tiles(M, E, bm), s_hist, s_spread, kGroupWideThreads / 32);
   int my_pairs = 0, my_tiles = 0;
   for (int e = e0; e < e1; ++e) {
     my_pairs += cnt[e];
@@ -976,17 +1000,10 @@ void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const M
                                                                     sc->n_tasks);
 }
 
-// The task slots a grid of whole-expert tasks takes at most: an expert's tiles, and one more for each that `spread`
-// gives kMoeExpertParts (at most M / spread of them; never more slots than pairs).
-int expert_work_tiles(int M, int E, int bm, int spread) {
-  const int tiles = max_work_tiles(M, E, bm);
-  return spread > 0 ? std::min(M, tiles + (kMoeExpertParts - 1) * (M / spread)) : tiles;
-}
-
 // What moe_gate_up returns for the tiles it left (0: none; a plan of several classes: its code, negative,
 // moe_task_plan_code): the rows of a tile in the low byte, and above it the
-// pairs from which a whole-expert tile took its task slots in parts (group_tasks' spread; 0: every tile one slot).
-// Only tiles_serve reads it.
+// pairs from which a whole-expert tile could take its task slots in parts (group_tasks' spread; 0: every tile one
+// slot).  Only tiles_serve reads it.
 constexpr int kGroupedSpreadShift = 8;
 int grouped_tiles(int bm, int spread) { return bm | (spread << kGroupedSpreadShift); }
 int grouped_rows(int grouped) { return grouped & ((1 << kGroupedSpreadShift) - 1); }
@@ -994,8 +1011,9 @@ int grouped_spread(int grouped) { return grouped >> kGroupedSpreadShift; }
 
 // Whether the tiles moe_gate_up left (`grouped`: its return; every one of `rows` rows in one chunk) serve a kernel
 // that takes `bm` rows a tile over the same rows: they are its tiles where both hold all the rows an expert can have,
-// as a row picks an expert once.  Tiles with task slots in parts serve a whole-expert kernel alone (`expert`): its
-// grid holds their slots (grouped_spread), and no other kernel reads a slot's part of MoeTask::nb.
+// as a row picks an expert once.  Tiles with task slots in parts serve a whole-expert kernel alone (`expert`): no
+// other kernel reads a slot's part of MoeTask::nb.  (Its grid holds them: group_tasks fills only the slots the
+// grid of one slot a tile leaves without a task.)
 bool tiles_serve(int grouped, int bm, int rows, bool expert = false) {
   if (grouped == 0) return false;
   if (grouped < 0 || bm < 0) return grouped == bm;  // a plan of several classes: its own tiles alone
@@ -3382,7 +3400,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
           &mma, &expert, &spread);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
-        mt = expert_work_tiles(M, W.n_experts, bm, spread);
+        mt = max_work_tiles(M, W.n_experts, bm);
         group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide, spread);
         grouped = rc == rows ? grouped_tiles(bm, spread) : 0;
       }
@@ -3604,11 +3622,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           &mma, &expert, &spread);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
-        // The gate|up GEMM's tiles serve where they are this kernel's (tiles_serve): a whole-expert kernel's grid
-        // then holds the slots they took.
+        // The gate|up GEMM's tiles serve where they are this kernel's (tiles_serve).
         const bool serve = rc == rows && tiles_serve(grouped, bm, rc, expert);
-        if (serve && expert) spread = grouped_spread(grouped);
-        mt = expert_work_tiles(M, W.n_experts, bm, spread);
+        mt = max_work_tiles(M, W.n_experts, bm);
         if (!serve) group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide, spread);
       }
       // A deferred reduction reads every pair of the call's rows from down_buf: this chunk's at their own place.
