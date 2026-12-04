@@ -146,7 +146,12 @@ void test_main_file(const std::filesystem::path& path) {
   MappedFile mf;
   check(mf.open(path.string(), &err), "MappedFile opens same file: " + err);
 #ifdef _WIN32
-  check(mf.direct_active(), "MappedFile activates DirectFile beside active Windows file mapping");
+  // Through the file cache: NTFS serializes unbuffered reads of a mapped file (MappedFile::read_direct).
+  check(!mf.direct_active(), "MappedFile reads beside its Windows mapping through the file cache");
+#else
+  check(mf.direct_active() || !df.is_direct(), "MappedFile reads beside its mapping unbuffered where the file allows it");
+#endif
+#ifdef _WIN32
   {
     // FILE_SHARE_WRITE is not granted on MappedFile::open, so external writers cannot mutate a live mapping.
     std::fstream writer(path, std::ios::binary | std::ios::in | std::ios::out);
@@ -177,6 +182,28 @@ void test_main_file(const std::filesystem::path& path) {
       if (mf_batch[2 * align + i] != 0) mf_batch_ok = false;
     check(mf_batch_ok, "MappedFile::read_direct_batch matches bytes and zero-fills tail page");
     DirectFile::free_aligned(mf_batch);
+  }
+
+  // 6b. kCached: the same reads through the OS file cache.
+  {
+    DirectFile cached;
+    check(cached.open(path.string(), &err, DirectFile::kCached), "DirectFile opens cached: " + err);
+    check(!cached.is_direct() && cached.size() == kSize, "a cached DirectFile is not direct and has the file's size");
+    for (const auto& sp : spans) {
+      std::vector<uint8_t> buf(sp.len);
+      check(cached.read_at(sp.off, buf.data(), sp.len, &err), "cached read_at span succeeds: " + err);
+      check(std::memcmp(buf.data(), data.data() + sp.off, sp.len) == 0, "cached read_at span bytes match");
+    }
+    auto* page = static_cast<uint8_t*>(DirectFile::alloc_aligned(2 * align, align));
+    std::memset(page, 0xEE, 2 * align);
+    const DirectFile::PageRead reqs[2] = {{3 * align, page, align}, {last_page_off, page + align, align}};
+    check(cached.read_pages_batch(reqs, 2, &err), "cached read_pages_batch succeeds: " + err);
+    bool ok = std::memcmp(page, data.data() + 3 * align, align) == 0 &&
+              std::memcmp(page + align, data.data() + last_page_off, tail_valid) == 0;
+    for (size_t i = tail_valid; i < align; ++i)
+      if (page[align + i] != 0) ok = false;
+    check(ok, "cached read_pages_batch matches bytes and zero-fills the tail page");
+    DirectFile::free_aligned(page);
   }
 
   // 7. Concurrent multithreaded reads (exercises thread_local bounce buffer and Win32 EventPool).

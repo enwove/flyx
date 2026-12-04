@@ -154,17 +154,18 @@ bool DirectFile::same_file(intptr_t other) const {
          fa.nFileIndexLow == fb.nFileIndexLow;
 }
 
-bool DirectFile::open(const std::string& path, std::string* err) {
+bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
   close();
   path_ = path;
   alignment_ = kDefaultAlignment;
   const std::wstring wpath = wide(path);
   const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-  HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+  HANDLE h = mode == kCached ? INVALID_HANDLE_VALUE
+                             : CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
   if (h != INVALID_HANDLE_VALUE) {
     direct_ = true;
-  } else if (is_direct_unsupported(GetLastError())) {
+  } else if (mode == kCached || is_direct_unsupported(GetLastError())) {
     h = CreateFileW(wpath.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     direct_ = false;
   }
@@ -490,10 +491,12 @@ void MappedFile::read_ahead(size_t offset, size_t len) const {
 }
 
 const DirectFile* MappedFile::ensure_direct() const {
+  // Cached: this file is mapped for as long as it is open, and NTFS serializes unbuffered reads of a mapped file
+  // (read_direct).
   std::call_once(direct_once_, [this] {
     if (path_.empty()) return;
     auto df = std::make_unique<DirectFile>();
-    if (df->open(path_) && df->same_file(handle_)) direct_ = std::move(df);
+    if (df->open(path_, nullptr, DirectFile::kCached) && df->same_file(handle_)) direct_ = std::move(df);
   });
   return direct_.get();
 }

@@ -248,7 +248,8 @@ void direct_straddling_and_async(const std::filesystem::path& path, const std::f
   std::string err;
   if (!direct_src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
 #ifdef _WIN32
-  check(direct_src.mapping.direct_active(), "PackedRows direct test runs on real Windows NTFS unbuffered path");
+  // Through the file cache: NTFS serializes unbuffered reads of a mapped file (MappedFile::read_direct).
+  check(!direct_src.mapping.direct_active(), "PackedRows reads a mapped Windows file through the file cache");
 #endif
 
   flyx_tensor_view direct_table{};
