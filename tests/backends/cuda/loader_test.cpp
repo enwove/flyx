@@ -5115,6 +5115,38 @@ void env_aliases() {
               batch_rows_of("rtx5090", nullptr, 120) == FLYX_MAX_ROWS &&
               batch_rows_of(nullptr, nullptr, 0) == FLYX_MAX_ROWS,
           "batch_rows: the option's, else the table's on the GPUs it names");
+  // As open_model and estimate_load settle the options (resolve_tuning, then take_table_counts) with a table named:
+  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
+  // loaded code refuses its name: that table's cell is left out.
+  {
+    struct Settled {
+      const char* text;
+      int batch_rows;
+      bool given;
+      Wide wide;
+    };
+    int checked = 0, held = 0;
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", 32, false, {kRoundWideRows, 3, 4}},
+                             Settled{"tuning=rtxpro6000,batch_rows=24", 24, true, {kRoundWideRows, 3, 4}},
+                             Settled{"tuning=rtxpro6000,batch_rows=16,round_wide=16", 16, true, {16, 3, 4}},
+                             Settled{"tuning=rtxpro6000ws", FLYX_MAX_ROWS, false, {16, 0, 1}},
+                             Settled{"tuning=rtx5090", FLYX_MAX_ROWS, false, {kRoundWideRows, 3, 5}},
+                             Settled{"tuning=defaults", FLYX_MAX_ROWS, false, {16, 0, 1}}}) {
+      BackendOptions o = resolved(c.text, {});
+      std::string why;
+      int arch_cc = -1;
+      if (!resolve_tuning(&o, &why, &arch_cc)) {
+        require(why.find("is not compiled for") != std::string::npos, c.text);
+        continue;
+      }
+      take_table_counts(&o, arch_cc);
+      ++checked;
+      held += arch_cc == 0 && o.batch_rows == c.batch_rows && o.batch_rows_given == c.given &&
+              Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
+                   o.kernels.rel_wide_least} == c.wide;
+    }
+    require(checked > 0 && held == checked, "a named table's counts as the open settles them");
+  }
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
