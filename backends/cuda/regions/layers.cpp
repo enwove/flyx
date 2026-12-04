@@ -2149,6 +2149,32 @@ void ple_prefetch_discard(const Pass& ps) {
   ps.res->ple_prefetched_rows1 = 0;
 }
 
+// A store's rows for the pass's rows on its own stream: hashed, gathered by the store's host calls a chunk at a time,
+// and decoded into buf.ple_embed.
+static void ple_gather_inline(const Pass& ps, const PleBlock& b) {
+  auto* s = ps.s;
+  const auto& buf = ps.v.b;
+  const auto& sc = s->sconv.at(b.state);
+  const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
+  const int R = ps.rows, heads = b.heads(), D = b.dims.row_width, Z = heads * D;
+  cudaStream_t st = ps.v.L.st;
+  ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree_of(ps), st);
+  auto& b0 = s->ple_stages.at(b.state).bufs[0];
+  for (int r = 0; r < R; r += kPleStage) {
+    const int rows = std::min(kPleStage, R - r), n = rows * heads;
+    CK(cudaMemcpyAsync(b0.ids, buf.ple_ids + size_t(r) * heads, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st));
+    CK(cudaLaunchHostFunc(st, ple_issue_cb, &b0.ops[rows]));
+    CK(cudaLaunchHostFunc(st, ple_collect_cb, &b0.ops[rows]));
+    CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
+    ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
+  }
+}
+
+void ple_round_rows(const Pass& ps, const PleBlock& b) {
+  build_rows(ps.s->P, ps.s->drafts, -1, ps.v.b.tokens, ps.rows, ps.v.L.st);  // as the round's embedding does
+  ple_gather_inline(ps, b);
+}
+
 void ple_layer(const Pass& ps, const PleBlock& b) {
   auto* s = ps.s;
   const auto& rv = ps.v;
@@ -2162,7 +2188,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   if (b.table) {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
-  } else if (ps.res && s->ple_side.st && st == s->st) {
+  } else if (ps.res && !ps.ple_ready && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
       if (ps.res->ple_prefetched) ple_prefetch_discard(ps);
       ple_prefetch_begin(ps, b);
@@ -2203,18 +2229,8 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
     ps.res->ple_prefetched = false;
     ps.res->ple_prefetched_state = -1;
     ps.res->ple_prefetched_rows1 = 0;
-  } else {
-    ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
-    auto& stage = s->ple_stages.at(b.state);
-    auto& b0 = stage.bufs[0];
-    for (int r = 0; r < R; r += kPleStage) {
-      const int rows = std::min(kPleStage, R - r), n = rows * heads;
-      CK(cudaMemcpyAsync(b0.ids, buf.ple_ids + size_t(r) * heads, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, st));
-      CK(cudaLaunchHostFunc(st, ple_issue_cb, &b0.ops[rows]));
-      CK(cudaLaunchHostFunc(st, ple_collect_cb, &b0.ops[rows]));
-      CK(cudaMemcpyAsync(b0.device, b0.host, size_t(n) * b.stride, cudaMemcpyHostToDevice, st));
-      ple_decode(b0.device, b.stride, b.dtype, D, nullptr, n, buf.ple_embed + size_t(r) * Z, st, b.scale);
-    }
+  } else if (!ps.ple_ready) {
+    ple_gather_inline(ps, b);
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
