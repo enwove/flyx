@@ -1832,6 +1832,27 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
+  // A wide GEMM on the 8-bit rows a producer wrote (gemm_presplit) and its companion, a sink or dynamic-tap projection
+  // of the same input (the sink's 24 columns: a 3-block launch, ~3.5 us), on the side stream beside it: the companion
+  // reads only its rows, which nothing writes until the join after the wide GEMM, and writes only its own output.
+  // Option side_companion=0: in turn.  Same launches, same bits.
+  auto wide_beside = [&](const Lin& w, int cols, float* out, int ld_out, const auto& companion) {
+    if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
+      Launch on = L;
+      on.st = L.side->st;
+      on.side = nullptr;
+      CK(cudaEventRecord(L.side->fork, L.st));
+      CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+      companion(on);
+      CK(cudaEventRecord(L.side->join, on.st));
+      gemm_presplit(w, cols, H, out, ld_out, R, false, L);
+      CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+    } else {
+      gemm_presplit(w, cols, H, out, ld_out, R, false, L);
+      companion(L);
+    }
+  };
+
   // The norm of x for two projections that read it in different forms, w in 8 bits and its companion (a sink or
   // dynamic-tap projection) as bf16 rows, or as float32 rows in rv.b.h where its bf16 weights take those (parts3_rows:
   // Launch::parts2 or parts3): one launch writes both, which lie apart.
@@ -1843,27 +1864,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (dual) {
       if (split_rows) rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
       else rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true, rv.b.h);  // the 8-bit rows, rmsnorm's beside
-      auto project_companion = [&](const Launch& on) {
+      wide_beside(w, cols, out, ld_out, [&](const Launch& on) {
         if (split_rows) gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
         else gemm(rv.b.h, H, companion, companion_cols, H, companion_out, companion_cols, R, false, on);
-      };
-      // The companion (the sink's 24 columns: a 3-block launch, ~3.5 us) beside the wide GEMM on the side stream: it
-      // reads only its rows, which nothing writes until the join after the wide GEMM, and writes only its own
-      // output.  Option side_companion=0: in turn.  Same launches, same bits.
-      if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
-        Launch on = L;
-        on.st = L.side->st;
-        on.side = nullptr;
-        CK(cudaEventRecord(L.side->fork, L.st));
-        CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-        project_companion(on);
-        CK(cudaEventRecord(L.side->join, on.st));
-        gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-        CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-      } else {
-        gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-        project_companion(L);
-      }
+      });
     } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
                companion.q8_inputs()) {
       // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs): the norm writes the 8-bit rows
@@ -1909,10 +1913,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaEventRecord(L.side->join, on.st));
   }
 
-  if (q_staged) {
-    gemm_presplit(a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
-    if (sink_f32) gemm(rv.b.h, H, a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
-    else gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
+  if (q_staged) {  // the sublayer's launch wrote the packed q|gate|rel projection's rows and the sink's
+    wide_beside(a.w_qgr, 2 * q_dim + nh * dr, rv.b.proj, rv.ld_proj, [&](const Launch& on) {
+      if (sink_f32) gemm(rv.b.h, H, a.w_sink, nh, H, rv.b.sink, nh, R, false, on);
+      else gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, on);
+    });
   } else if (q_normed) {
     if (a.stacked_qgr) {
       gemm(rv.b.h, H, a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
