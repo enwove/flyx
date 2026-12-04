@@ -2698,6 +2698,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
+    // A group's weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask from.
+    if (m->need.round_q8 && m->opt.kernels.ahead_blocks > 0 && sm90_or_newer()) create_side(&s->ahead_side);
     if (m->offload && m->offload->maps_experts()) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));

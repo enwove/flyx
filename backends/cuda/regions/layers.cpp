@@ -1645,6 +1645,25 @@ static void warm_side(const Pass& ps, const L2Ranges& r) {
   ps.res->expert_work = true;
 }
 
+// Weights asked of L2 ahead of the launch that reads them (blocks_ahead), on the ahead stream: from the end of
+// the kernels this pass has launched so far, beside the ones it launches next.  The ahead stream rejoins the main
+// stream at the end of this pass.  false: nothing asked (no ahead stream: a GPU with no blocks to ask from,
+// KernelOptions::ahead_blocks, or one before sm_90; a pass that is not on its sequence's own stream).
+static bool ask_ahead(const Pass& ps, const AheadRanges& r) {
+  auto* s = ps.s;
+  const cudaStream_t st = ps.v.L.st;
+  if (!r.count || !ps.res || !s->ahead_side.st || st != s->st) return false;
+  const SideStream& as = s->ahead_side;
+  CK(cudaEventRecord(as.fork, st));
+  CK(cudaStreamWaitEvent(as.st, as.fork, 0));
+  Launch on = ps.v.L;
+  on.st = as.st;
+  const bool asked = blocks_ahead(r, on);
+  CK(cudaEventRecord(as.join, as.st));
+  ps.res->ahead_work = true;
+  return asked;
+}
+
 // A linear's round weights (Lin::round) of n values: binary16 or float32.
 static void add_round(L2Ranges& r, const Lin& w, size_t n) {
   if (w.round.b16) r.add(w.round.b16, n * 2);
@@ -1762,6 +1781,21 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const bool grouped = round_q8 && ko.attn_group && a.in_group && H % 32 == 0 && a.conv <= 64 && L.scratch &&
                        size_t(kRoundGroupInputs) * R * H <= L.scratch->q8_round_cap;
   bool group_staged = false;
+  // The projections' weights asked of L2 from here: the kernels before the group's launch (the boundary's, the loop
+  // controllers', the norms') leave the bus idle, so the weights travel beside them and the launch reads them from
+  // L2.  On the GPUs whose tuning table names the blocks to ask from (ahead_blocks: measured as the head of
+  // variants/sm120/tables/rtxpro6000.toml says; option ahead_blocks).
+  bool group_asked = false;
+  if (grouped) {
+    AheadRanges r;
+    r.add(a.w_qgr.blk[0], H);
+    r.add(a.w_sink.blk[0], H);
+    r.add(a.w_k.blk[0], H);
+    if (!is_swa) r.add(a.w_k_conv_proj.blk[0], H);
+    r.add(a.w_v.blk[0], H);
+    if (!is_swa) r.add(a.w_v_conv_proj.blk[0], H);
+    group_asked = ask_ahead(ps, r);
+  }
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
   // (A round of several sequences: the boundary's kernel with the round's tables, sublayer_seqs.)
@@ -1962,7 +1996,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (!is_swa) runs[n++] = {a.w_k_conv_proj.blk[0], k_in, rv.b.kv_dyn, taps};
     runs[n++] = {a.w_v.blk[0], v_in, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim};
     if (!is_swa) runs[n++] = {a.w_v_conv_proj.blk[0], v_in, rv.b.kv_dyn + size_t(R) * taps, taps};
-    gemm_group(runs, n, inputs, H, R, L);
+    gemm_group(runs, n, inputs, H, R, L, group_asked);
   } else if (q_staged) {
     gemm_presplit(a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
     gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);

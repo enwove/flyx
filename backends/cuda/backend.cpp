@@ -1015,6 +1015,18 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
+      {"ahead_blocks",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!parse_whole_val(key, val, &o->kernels.ahead_blocks, err)) return false;
+         if (o->kernels.ahead_blocks > 64) return *err = key + " takes 0 to 64", false;
+         o->ahead_blocks_given = true;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.kernels.ahead_blocks != def.kernels.ahead_blocks
+                    ? "ahead_blocks=" + std::to_string(o.kernels.ahead_blocks)
+                    : "";
+       }},
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
@@ -1530,6 +1542,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       resolved.kernels.guess_k = n;
     if (const int n = gemm_tuning_prefetch_experts(resolved.kernels.tuning); n > 0 && !resolved.prefetch_k_given)
       resolved.kernels.prefetch_k = n;
+    if (!resolved.ahead_blocks_given)
+      resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning);
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;

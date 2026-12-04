@@ -548,6 +548,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   }
   if (res_state.ple_prefetched) ple_prefetch_discard(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
@@ -748,15 +749,17 @@ void forward_layer_major(const Pass& ps) {
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
   }
-  bool expert_work = false;
+  bool expert_work = false, ahead_work = false;
   for (int j = 0; j < subs; ++j) {
     at(j);
     expert_work = expert_work || res[size_t(j)].expert_work;
+    ahead_work = ahead_work || res[size_t(j)].ahead_work;
     flush_pending_post_conv(sub[size_t(j)], true);
   }
   s->position = pos0;
   s->P = P0;
   if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
+  if (ahead_work) CK(cudaStreamWaitEvent(st, s->ahead_side.join, 0));
   s->stage_end(st);
   if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
   if (!prof) return;

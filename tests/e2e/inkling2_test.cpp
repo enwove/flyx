@@ -6781,6 +6781,8 @@ int main(int argc, char** argv) {
         const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_cpu_order=gpu,";
         test_fused_rounds(path, "Q8_0 projections", prompt, 0, 0, q8x, true);
         test_fused_rounds(path, "Q8_0 projections, a launch each", prompt, 0, 0, q8x + "attn_group=0,", true);
+        // (The weights asked of L2 ahead on every GPU of sm_90 or later, not only where the GPU's table says so.)
+        test_fused_rounds(path, "Q8_0 projections, asked ahead", prompt, 0, 0, q8x + "ahead_blocks=8,", true);
         // Every row of rounds of 1, 4, 8 and 16 rows (their drafts given: the generic layers' greedy tokens, all
         // accepted): the logits of the generic layers bit for bit, with the group launch, without it and without
         // graphs.
@@ -6835,6 +6837,8 @@ int main(int argc, char** argv) {
               "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, one launch == generic logits");
         check(rounds("attn_group=0") == generic,
               "Q8_0 projections Gate 2: every row of rounds of 1, 4, 8 and 16 rows, a launch each == generic logits");
+        check(rounds("ahead_blocks=0") == generic && rounds("ahead_blocks=8") == generic,
+              "Q8_0 projections: the projections' weights asked of L2 ahead or not == generic logits");
         check(rounds("graphs=0") == generic, "Q8_0 projections: launched kernel by kernel == generic logits");
         check(rounds("pdl=0") == generic && rounds("pdl=1") == generic,
               "Q8_0 projections: with and without programmatic dependent launch == generic logits");

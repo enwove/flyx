@@ -243,6 +243,7 @@ struct BackendOptions {
   bool pdl_given = false;        // option pdl was given: the GPU table's default does not apply
   bool guess_k_given = false;    // ... option guess_k (or its environment spelling), prefetch_k: the GPU table's
   bool prefetch_k_given = false; // counts of guessed experts do not apply
+  bool ahead_blocks_given = false;  // ... option ahead_blocks: nor its count of blocks that ask L2 ahead
   bool full_draft_head = false;  // draft_head=full: draft logits from the whole (NVFP4) head, not draft_pick
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
@@ -496,7 +497,7 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
 // A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
 // one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
-void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
+void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked = false);
 // A prefill MLP (rows > 16): gate|up with SwiGLU in the GEMM's epilogue (the
 // scratch's bf16 rows in, its glu rows out), then a GEMM on those rows.
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L);
@@ -1432,6 +1433,9 @@ struct flyx_seq {
   flyx::cuda::SideStream side{};  // a round's narrow GEMMs of a stack beside its wide ones (Launch::side)
   // A round's expert reads ahead (moe_prefetch): a stream of its own, so they never queue before Launch::side's GEMMs.
   flyx::cuda::SideStream expert_side{};
+  // A round's attention weights asked of L2 ahead of their launches (blocks_ahead): a stream of its own, so they
+  // queue neither before the experts' reads ahead nor before Launch::side's GEMMs.
+  flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
   // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
@@ -1683,6 +1687,7 @@ struct flyx_seq {
     if (stage_side.st) cudaStreamSynchronize(stage_side.st);
     if (side.st) cudaStreamSynchronize(side.st);
     if (expert_side.st) cudaStreamSynchronize(expert_side.st);
+    if (ahead_side.st) cudaStreamSynchronize(ahead_side.st);
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
@@ -1721,6 +1726,7 @@ struct flyx_seq {
     flyx::cuda::destroy_side(side);
     if (expert_read) cudaEventDestroy(expert_read);
     flyx::cuda::destroy_side(expert_side);
+    flyx::cuda::destroy_side(ahead_side);
     if (gather_gate) cudaEventDestroy(gather_gate);
     flyx::cuda::destroy_side(gather_side);
     flyx::cuda::destroy_side(qsa_side);
@@ -2126,6 +2132,7 @@ struct ResState {
   float* x_cur = nullptr;            // active residual buffer (rv.b.x or rv.b.post_out)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
+  bool ahead_work = false;           // ... onto ahead_side, likewise
   const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
   bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
   int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock

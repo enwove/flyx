@@ -38,9 +38,9 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
   if (bias) add_bias(y, ldy, bias, rows, N, L.st);
 }
 
-void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L) {
+void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
   for (int i = 0; i < n; ++i) log_shape(L.opt, "blocks", runs[i].W.rows, K, rows);
-  gemm_blocks_round_group(runs, n, inputs, K, rows, L);
+  gemm_blocks_round_group(runs, n, inputs, K, rows, L, asked);
 }
 
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L) {
