@@ -54,6 +54,8 @@ constexpr uint64_t kPriorWeight = 2;  // ExpertAddressSpace's (mapped_experts.cp
 namespace {
 
 constexpr size_t kProfileCacheEntries = 8;
+constexpr size_t kFingerprintMemos = 8;
+constexpr size_t kFingerprintLayerViews = 5;
 
 struct ProfileCacheKey {
   std::filesystem::path file;
@@ -81,18 +83,77 @@ std::vector<ProfileCacheEntry>& profile_file_cache() {
   return cache;
 }
 
-// A tensor view can be reused at the same address by another load. Hash the canonical bytes before consulting the
-// profile-file memo, which is keyed by this fingerprint.
-uint64_t offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
-  auto first = [](const flyx_moe_block& f) { return f.separate_gate_up ? f.gate : f.gate_up; };
-  uint64_t print = kFingerprintSeed;
+// The views a fingerprint hashes, a layer's five in order (its router and router bias whole, then its gate or gate|up,
+// down and separate up by their edges); absent ones null.
+std::vector<const flyx_tensor_view*> fingerprint_views(const flyx_model_desc& d,
+                                                       const std::vector<const flyx_moe_block*>& ordered) {
+  std::vector<const flyx_tensor_view*> views;
+  views.reserve(ordered.size() * kFingerprintLayerViews);
   for (const flyx_moe_block* f : ordered) {
-    const int g = first(*f);
-    const flyx_tensor_view* views[4] = {d.weights[f->router].t,
-                                        f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr,
-                                        d.weights[g].t, d.weights[f->down].t};
-    for (int v = 0; v < 4; ++v) print = fingerprint_tensor(print, views[v], v < 2);
-    print = fingerprint_tensor(print, f->separate_gate_up ? d.weights[f->up].t : nullptr, false);
+    views.push_back(d.weights[f->router].t);
+    views.push_back(f->router_bias >= 0 ? d.weights[f->router_bias].t : nullptr);
+    views.push_back(d.weights[f->separate_gate_up ? f->gate : f->gate_up].t);
+    views.push_back(d.weights[f->down].t);
+    views.push_back(f->separate_gate_up ? d.weights[f->up].t : nullptr);
+  }
+  return views;
+}
+
+// A model's fingerprint, read once while it lives: what the hash read, each view's place and shape, under the
+// instance whose bytes the description says do not change (flyx_model_desc::instance, ABI 79).
+struct FingerprintMemo {
+  uint64_t instance = 0;
+  std::vector<uint64_t> views;
+  uint64_t print = 0;
+};
+
+std::vector<FingerprintMemo>& fingerprint_memos() {
+  static std::vector<FingerprintMemo> memos;
+  return memos;
+}
+
+std::vector<uint64_t> memo_views(const std::vector<const flyx_tensor_view*>& views) {
+  std::vector<uint64_t> key;
+  key.reserve(views.size() * 7);
+  for (const flyx_tensor_view* v : views) {
+    if (!v) {
+      key.push_back(0);
+      continue;
+    }
+    key.insert(key.end(), {uint64_t(reinterpret_cast<uintptr_t>(v->data)), uint64_t(int64_t(v->dtype)),
+                           uint64_t(int64_t(v->ndim)), uint64_t(v->shape[0]), uint64_t(v->shape[1]),
+                           uint64_t(v->shape[2]), v->nbytes});
+  }
+  return key;
+}
+
+// The canonical bytes, not the views' addresses, name a model's profile: another load can map other weights at the
+// same address.  They are read again only for a model whose description does not say they stay as they are: a load's
+// estimates plan its offload again and again (each estimate_load at least once; the context trade's fit tries every
+// split, about 9,000 estimates for Qwen4-35B-A3B UD-Q5_K_XL on a 16 GB card), and hashing its 41 routers (86 MB) in
+// each took 140 s of one CPU thread a load.
+uint64_t offload_fingerprint(const flyx_model_desc& d, const std::vector<const flyx_moe_block*>& ordered) {
+  const std::vector<const flyx_tensor_view*> views = fingerprint_views(d, ordered);
+  const uint64_t instance = d.instance;
+  std::vector<uint64_t> key;
+  if (instance) {
+    key = memo_views(views);
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& memos = fingerprint_memos();
+    for (auto it = memos.begin(); it != memos.end(); ++it)
+      if (it->instance == instance && it->views == key) {
+        const uint64_t print = it->print;
+        std::rotate(memos.begin(), it, it + 1);
+        return print;
+      }
+  }
+  uint64_t print = kFingerprintSeed;
+  for (size_t i = 0; i < views.size(); ++i) print = fingerprint_tensor(print, views[i], i % kFingerprintLayerViews < 2);
+  if (instance) {
+    std::lock_guard lock(cpu_profile_cache_mutex());
+    auto& memos = fingerprint_memos();
+    memos.insert(memos.begin(), {instance, std::move(key), print});
+    if (memos.size() > kFingerprintMemos) memos.pop_back();
   }
   return print;
 }
