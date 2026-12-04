@@ -3963,6 +3963,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     opt_.max_ctx = initial_max_ctx;
     plan::KvTiers attempt_tiers = tiers;
     auto oo = make_open_options(*model_);
+    bool ple_host_by_auto = false;  // AUTO's estimate put the table in host memory
     if (ple) {
       if (oo.ple_placement == FLYX_PLE_AUTO) {
         flyx_load_estimate est{};
@@ -3972,6 +3973,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           return *err = std::string("PLE placement: ") + api_->last_error(), false;
         oo.ple_placement = est.ple_placement ? est.ple_placement :
             interfaces::host_ple_placement(ple->nbytes, ple->read_at != nullptr, oo.ple_host_room, oo.ple_hot_bytes);
+        ple_host_by_auto = oo.ple_placement == FLYX_PLE_HOST;
       }
       if (oo.ple_placement == FLYX_PLE_GPU || oo.ple_placement == FLYX_PLE_HOST) ahead.start(file_);
     }
@@ -4042,7 +4044,12 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     const os::HostMemory before_open = os::host_memory();
     opened_backend_opts = clean_backend_opts;
     bool opened = false;  // the weights fit: what ran short came after them
-    if (const int rc = api_->open(&model_->desc(), &oo, &bm_); rc != 0) {
+    // A table AUTO places in host memory is pinned where page-locked memory has room for it at bind and otherwise read
+    // from its file; one the options keep in host memory is copied whole into pageable memory (CUDA's bind.cpp).  So
+    // the open gets AUTO back, the same estimate's choice with that fallback; the engine counts the table as HOST.
+    flyx_open_options open_oo = oo;
+    if (ple_host_by_auto) open_oo.ple_placement = FLYX_PLE_AUTO;
+    if (const int rc = api_->open(&model_->desc(), &open_oo, &bm_); rc != 0) {
       attempt_err = std::string("backend open: ") + api_->last_error();
       ok = false;
       oom = rc == FLYX_ERR_OOM;

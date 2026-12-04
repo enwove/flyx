@@ -2557,12 +2557,16 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
   const auto& is_expert = offload.experts;
   uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0, ple_reader_pages = 0;
   bool file_backed = true;
+  std::vector<int> host_embeds;  // the embedding tables bind pins in host memory (pack_host / mat_host)
   std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (!is_draft_blk[size_t(i)] && (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN)) ++out->dense_layers;
     if (b.kind == FLYX_BLOCK_EMBED) {
-      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) mark(is_host_embed, b.embed.table);
+      if (bo.embed == 1 && !head_reads(*desc, b.embed.table)) {
+        mark(is_host_embed, b.embed.table);
+        host_embeds.push_back(b.embed.table);
+      }
     } else if (b.kind == FLYX_BLOCK_PLE) {
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
@@ -2880,10 +2884,15 @@ int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, ui
     if (out->ple_placement == FLYX_PLE_AUTO) {
       const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
       // On the host the table takes the room the split's offloaded weights leave, and whole there it is pinned (bind):
-      // out of the page-locked memory the split's pinned pages leave, as the load gives it (ple_pinned_room).
+      // out of the page-locked memory the split's pinned pages and a host embedding's leave, as the load gives it
+      // (ple_pinned_room; bind pins the embedding before the table).
       const uint64_t room = opts ? opts->ple_host_room : 0;
       const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
-      uint64_t pinned_left = ple_pinned_room(query_pinned_budget(bo), held_pinned, offload.pinned_bytes);
+      uint64_t embed_pins = 0;
+      for (const int w : host_embeds)
+        embed_pins = size_add(embed_pins, tensor_dev_bytes(desc->weights[w].t, false, DraftQuant::kNone));
+      uint64_t pinned_left =
+          ple_pinned_room(query_pinned_budget(bo), held_pinned, size_add(offload.pinned_bytes, embed_pins));
       // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
       // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
       BackendOptions commit_only = bo;

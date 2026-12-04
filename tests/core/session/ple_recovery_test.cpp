@@ -232,6 +232,61 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   // CUDA reads a round's rows on its own stream after the launch (a failure latched for its read): no launch fails.
   return cuda_backend || late_member_failure(engine, err);
 }
+
+// The engine resolves AUTO itself (the backend's estimate, or the host's room where the backend has none) and opens
+// with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
+// otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
+int open_placement = -1;
+int open_recording(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** model) {
+  open_placement = opts ? opts->ple_placement : -1;
+  return open_table(d, opts, model);
+}
+// A device short of room for the table: AUTO's estimate puts it in host memory.
+int estimate_on_host(const flyx_model_desc* d, const flyx_open_options* opts, uint64_t free, uint64_t total,
+                     flyx_load_estimate* out) {
+  const int rc = backend->estimate_load(d, opts, free, total, out);
+  if (rc == 0 && opts && opts->ple_placement == FLYX_PLE_AUTO) out->ple_placement = FLYX_PLE_HOST;
+  return rc;
+}
+bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
+  EngineOptions options;
+  options.backend = backend_name;
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  if (!open_backend(options, &lib, &backend, &device, err)) return false;
+  auto delegated = *backend;
+  delegated.open = open_recording;
+  if (delegated.estimate_load) delegated.estimate_load = estimate_on_host;
+  flyx_test_delegate(&delegated);
+  options.backend = "test-host-kv";
+  options.max_ctx = 128;
+  options.speculative = false;
+  fail_after = -1;
+  for (const int placement : {int(FLYX_PLE_AUTO), int(FLYX_PLE_HOST)}) {
+    options.ple_placement = placement;
+    open_placement = -1;
+    Engine engine;
+    if (!engine.load(file, options, err)) return false;
+    check(open_placement == placement, placement == FLYX_PLE_AUTO
+                                           ? "a table AUTO puts in host memory opens as AUTO, its file the fallback"
+                                           : "a table the options keep in host memory opens as HOST");
+    Session session(&engine);
+    if (!session.init(err)) return false;
+    GenerateRequest request;
+    request.prompt = {42, 43, 44};
+    request.max_new_tokens = 2;
+    request.ignore_eos = true;
+    GenerateResult result;
+    int n = 0;
+    auto count = [&](std::string_view, const int32_t*, int tokens) {
+      n += tokens;
+      return true;
+    };
+    if (generate(session, request, count, &result, err)) return false;
+    check(n == 2, "and it generates");
+  }
+  return true;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -241,5 +296,7 @@ int main(int argc, char** argv) {
   std::string err;
   const bool ok = session_recovery(argv[1], argv[2], &err);
   check(ok, err);
+  err.clear();
+  check(auto_keeps_fallback(argv[1], argv[2], &err), err);
   return test::finish("ple_recovery");
 }

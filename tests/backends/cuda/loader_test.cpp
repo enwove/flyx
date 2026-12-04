@@ -20,6 +20,7 @@
 
 #include <cuda.h>
 
+#include "backends/common/packed_rows.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -2800,12 +2801,21 @@ void ple_beside_offload() {
   // mapped->CPU fallback guard.
   opts.options = "blocks=packed,expert_path=cpu";
   opts.gpu_experts_plus_one = flyx_encode_cap(0);
-  flyx_load_estimate cold{};
+  flyx_load_estimate cold{}, held{};
   opts.ple_placement = FLYX_PLE_DISK;
   require(estimate_load(&d, &opts, 0, 0, &cold) == 0 && cold.ple_placement == FLYX_PLE_DISK,
           "estimate cold experts beside a PLE table on disk");
-  const uint64_t offloaded = cold.offload_pinned_bytes + cold.offload_pageable_bytes;
+  opts.ple_placement = FLYX_PLE_HOST;
+  require(estimate_load(&d, &opts, 0, 0, &held) == 0 && held.ple_placement == FLYX_PLE_HOST,
+          "estimate cold experts beside a PLE table in host memory");
+  const uint64_t offloaded = held.offload_pinned_bytes + held.offload_pageable_bytes - table.size();
   require(offloaded > 0, "cold experts take host storage");
+  // A table read from its file: its readers' pages too (ple_io_depth), a row of 34 bytes within two pages, a page each
+  // for the most rows a pass reads of its one order and head.
+  require(cold.offload_pinned_bytes == held.offload_pinned_bytes &&
+              cold.offload_pageable_bytes - (held.offload_pageable_bytes - table.size()) ==
+                  uint64_t(FLYX_MAX_ROWS) * 2 * backends::PackedRows::kPageSize,
+          "a PLE table read from its file counts its readers' pages in the host storage");
   opts.ple_placement = FLYX_PLE_AUTO;
   for (const auto& [room, placement] : {std::pair{offloaded + table.size(), int(FLYX_PLE_HOST)},
                                         std::pair{offloaded + table.size() - 1, int(FLYX_PLE_DISK)},
@@ -2815,8 +2825,7 @@ void ple_beside_offload() {
     require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
             "a PLE table on the host takes the room the cold experts leave");
     require(est.offload_pinned_bytes == cold.offload_pinned_bytes &&
-                est.offload_pageable_bytes == cold.offload_pageable_bytes +
-                                                  (placement == FLYX_PLE_HOST ? table.size() : 0),
+                est.offload_pageable_bytes == (placement == FLYX_PLE_HOST ? held : cold).offload_pageable_bytes,
             "a PLE table on the host counts in the host storage the load needs");
   }
   opts.ple_host_room = table.size();
@@ -2825,6 +2834,49 @@ void ple_beside_offload() {
   require(estimate_load(&d, &opts, 0, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
               hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
           "a hybrid PLE table counts its row cache in the host storage");
+}
+
+// A PLE table beside an embedding in host memory: bind pins the embedding first (pack_host / mat_host), so AUTO pins
+// the table whole only where the page-locked memory the embedding leaves has room for it, and otherwise reads it from
+// its file (bind.cpp would copy a table it placed on the host but cannot pin whole into pageable memory).
+void ple_beside_host_embedding() {
+  constexpr int vocab = 2048, hidden = 1024, rows = 1 << 15, row_bytes = 34;
+  std::vector<uint8_t> embedding(size_t(vocab) * hidden * 2), table(size_t(rows) * row_bytes);
+  flyx_tensor_view embed{"embed", FLYX_DT_BF16, 2, {vocab, hidden}, embedding.data(), embedding.size()};
+  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
+  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
+  flyx_weight weights[] = {{&embed}, {&ple}};
+  flyx_block blocks[2]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed.hidden = hidden;
+  blocks[0].embed.vocab = vocab;
+  blocks[0].embed.table = 0;
+  blocks[1].kind = FLYX_BLOCK_PLE;
+  blocks[1].ple.hidden = hidden;
+  blocks[1].ple.ngram = 2;
+  blocks[1].ple.heads_per_order = 1;
+  blocks[1].ple.table = 1;
+  flyx_model_desc d{};
+  d.weights = weights;
+  d.n_weights = 2;
+  d.blocks = blocks;
+  d.n_blocks = 2;
+  flyx_open_options opts{};
+  opts.ple_placement = FLYX_PLE_AUTO;
+  opts.ple_host_room = 1ull << 30;
+  // The table takes 1.06 MiB, the embedding 4 MiB: 2 MiB of page-locked memory hold the table alone, 6 MiB both.
+  require(table.size() <= (2u << 20) && embedding.size() + table.size() <= (6u << 20) &&
+              embedding.size() + table.size() > (2u << 20),
+          "fixture sizes");
+  for (const auto& [options, placement] :
+       {std::pair{"embed=gpu,pinned_host_mb=2", int(FLYX_PLE_HOST)},
+        std::pair{"embed=host,pinned_host_mb=6", int(FLYX_PLE_HOST)},
+        std::pair{"embed=host,pinned_host_mb=2", int(FLYX_PLE_DISK)}}) {
+    opts.options = options;
+    flyx_load_estimate est{};
+    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.ple_placement == placement,
+            (std::string("a PLE table is pinned in the page-locked memory a host embedding leaves: ") + options).c_str());
+  }
 }
 
 void staging_rollover() {
@@ -6045,6 +6097,7 @@ int main(int argc, char** argv) {
     router_f32_estimates();
     cold_planes_drop_copy();
     ple_beside_offload();
+    ple_beside_host_embedding();
     layer_estimates();
     staging_rollover();
     residual_query_extent();
