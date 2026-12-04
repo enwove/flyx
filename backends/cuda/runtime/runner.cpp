@@ -2607,7 +2607,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       if (it != B.graphs.end()) {
         it->second.used = uint64_t(B.launched);
         for (int i = 0; i < n; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-        CK(cudaGraphLaunch(it->second.exec, B.st));
+        CK(batch_graph_launch(it->second.exec, B.st));
         queued = true;
       } else {
         queued = true;
