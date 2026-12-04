@@ -161,8 +161,11 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // own row-by-row blocks do not take them, and the drafter beside them.  A stack is one of these, in a file of its
 // own: kRelStack (regions/batch_rel.cpp: relative-position attention and MoE blocks with their AttnRes bank, and
 // DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack chooses a model's
-// by what the model needs; run_batch calls the hooks through SharedRows and names no stack, so a further stack is
-// one more of these and its line in shared_stack.
+// by what the model needs; run_batch calls the hooks through SharedRows, launch_batch through shares_round, and
+// neither names a stack, so a further stack is one more of these and its line in shared_stack.
+//   shares: whether these sequences' rounds run as one; the rounds that share none run one after the other.  It
+//     runs before launch_batch validates the sequences: a round without its request shares none, and is refused
+//     where the rounds are then validated.
 //   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
 //     lands, unless node k is the one that takes it.
 //   node: a node of the stack's on every row of the round (false for any other node: run_batch's own blocks, or
@@ -175,6 +178,7 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     sequences (false for any other node).
 struct SharedRows;
 struct SharedStack {
+  bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
   void (*before)(SharedRows& sr, const flyx_plan* p, size_t k);
   bool (*node)(SharedRows& sr, const flyx_node& n, const Block* b, bool fused);
   bool (*drafts)(SharedRows& sr, size_t i);
@@ -186,6 +190,9 @@ extern const SharedStack kHcStack;
 // A model's stack of a shared round: the one of its AttnRes bank, else the one of its hyper-connection streams;
 // null for a model with neither, whose rounds are run_batch's own row-by-row blocks from end to end.
 const SharedStack* shared_stack(const flyx_bmodel* m);
+// Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack,
+// run_batch's own blocks take any rounds launch_batch validates.
+bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
 // The round's rows all together, for run_batch: the pass its row-by-row layers take (all: every row, Pass::batch
 // set) and the model's stack with what it keeps through the round: the residual's state between the nodes as a
 // sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's drafting sequences share and

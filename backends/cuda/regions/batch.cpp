@@ -451,6 +451,11 @@ const SharedStack* shared_stack(const flyx_bmodel* m) {
   return nullptr;
 }
 
+bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  const SharedStack* stack = shared_stack(seqs[0]->m);
+  return !stack || stack->shares(plans, seqs, gens, n);
+}
+
 SharedRows::SharedRows(const BatchPass& round)
     : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
   all.rows = bp.rows;

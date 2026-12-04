@@ -2441,6 +2441,10 @@ void sleep_us(int64_t us);
 // runtime/runner.cpp
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
+// What a stack's shared rounds ask of a batch (regions/layers.h SharedStack::shares): a request under a relaxed
+// acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
+bool relaxed(const flyx_gen_params* g);
+bool same_target(const flyx_plan* a, const flyx_plan* b);
 void sync_stream(flyx_seq* s);
 void set_params(flyx_seq* s, int position, int anchor, int round);  // and forget_canvas
 void reset_state(flyx_seq* s, int anchor);

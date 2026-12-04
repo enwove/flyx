@@ -416,8 +416,62 @@ bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
   return true;
 }
 
+// Whether a round plan's target is one a shared round of this stack runs: its embedding, relative attention and MoE
+// blocks and its head on every row, the AttnRes bank's and the loop's nodes, a DSpark drafter's taps and context,
+// each sequence's accept and commit, and no other.
+bool rel_round_target(const flyx_plan* p) {
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    const Block* b = p->block[k];
+    switch (n.kind) {
+      case FLYX_NODE_RUN:
+        if (!b || !(std::holds_alternative<EmbedBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
+                    std::holds_alternative<MoeBlock>(*b) || (std::holds_alternative<HeadBlock>(*b) && !n.arg0)))
+          return false;
+        break;
+      case FLYX_NODE_TAP:
+      case FLYX_NODE_CONTEXT:
+        if (!b || !std::holds_alternative<DSparkBlock>(*b)) return false;
+        break;
+      case FLYX_NODE_RES_RESET:
+      case FLYX_NODE_LOOP_PRELUDE:
+      case FLYX_NODE_LOOP_NEXT:
+      case FLYX_NODE_RES_MIX:
+      case FLYX_NODE_ACCEPT:
+      case FLYX_NODE_COMMIT:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+// Whether these sequences' round on this stack runs as one: the model has the round's tables (alloc_batch: each
+// attention block's visit a ShortConv state of its own), FLYX_MAX_ROWS rows at most, the plans' targets the same
+// nodes and those a shared round runs (rel_round_target), each sequence's a chain of a fixed width under the plain
+// acceptance rule, whose attention reads its K/V on the device and exactly this round (no cache in tiers, in
+// pageable memory or behind a QSA cache, no pool shared with the prefill buffers, no row past the switch to a
+// low-bit copy).
+bool rel_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  if (!seqs[0]->m->batch->seq_dev) return false;
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_plan* p = plans[i];
+    const flyx_seq* s = seqs[i];
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (i == 0 ? !rel_round_target(p) : !same_target(plans[0], p)) return false;
+    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty() || s->uses_shared_prefill())
+      return false;
+    for (const KvBuf& kb : s->kv)
+      if (kb.vk || kb.pageable || kb.qsa_host()) return false;
+    rows += p->width + 1;
+  }
+  return rows <= FLYX_MAX_ROWS;
+}
+
 }  // namespace
 
-const SharedStack kRelStack = {rel_before, rel_node, rel_drafts, rel_draft, rel_context};
+const SharedStack kRelStack = {rel_shares, rel_before, rel_node, rel_drafts, rel_draft, rel_context};
 
 }  // namespace flyx::cuda
